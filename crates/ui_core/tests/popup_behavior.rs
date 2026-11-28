@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use ui_core::{
     event::{Action, Event, ImeEvent, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
@@ -62,6 +63,7 @@ fn build_button(
             ..PaintSpec::default()
         })
         .on_click(Action::custom(action))
+        .focus(FocusBehavior::Tab)
         .build(
             app.app_mut().window_mut(window).expect("window").tree_mut(),
             parent,
@@ -122,6 +124,37 @@ fn open_sized(
             on_dismiss,
         )
         .expect("open popup")
+}
+
+fn open_sized_focusable(app: &mut TestApp, spec: PopupSpec, size: (f32, f32)) -> PopupId {
+    let window = win(app);
+    app.app_mut()
+        .open_popup(
+            window,
+            spec,
+            move |app, window, node| {
+                let target = app.window_mut(window).expect("window");
+                NodeBuilder::boxed()
+                    .style(StyleBuilder::new().size(px(size.0), px(size.1)).build())
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(target.tree_mut(), node)?;
+                NodeBuilder::boxed()
+                    .style(StyleBuilder::new().size(px(size.0), px(size.1)).build())
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .on_click(Action::custom("popup.item"))
+                    .focus(FocusBehavior::Tab)
+                    .build(target.tree_mut(), node)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("open focusable popup")
 }
 
 fn open_child(app: &mut TestApp, parent: PopupId, anchor: Anchor, size: (f32, f32)) -> PopupId {
@@ -683,7 +716,7 @@ fn opening_a_take_popup_moves_focus_and_closing_restores_it_once() {
     let trigger = root_button(&mut app, (100.0, 30.0), "trigger");
     frame(&mut app);
     assert!(app.app_mut().set_focus(window, Some(trigger)));
-    assert_eq!(app.app().focused(window), Some(trigger));
+    assert_eq!(app.app().focus(window).node, Some(trigger));
     let mut spec = base_spec(Anchor::NodeRect {
         node: trigger,
         rect: rect(0.0, 0.0, 100.0, 30.0),
@@ -692,28 +725,15 @@ fn opening_a_take_popup_moves_focus_and_closing_restores_it_once() {
         restore: RestoreFocus::Opener,
     };
     spec.opener = Some(trigger);
-    let target = app
-        .app_mut()
-        .open_popup(
-            window,
-            spec,
-            |app, window, node| {
-                NodeBuilder::boxed()
-                    .style(StyleBuilder::new().size(px(120.0), px(80.0)).build())
-                    .build(app.window_mut(window).expect("window").tree_mut(), node)?;
-                Ok(())
-            },
-            None,
-        )
-        .expect("open");
+    let target = open_sized_focusable(&mut app, spec, (120.0, 80.0));
     frame(&mut app);
-    let popup_focus = app.app().focused(window);
+    let popup_focus = app.app().focus(window).node;
     assert!(popup_focus.is_some());
     assert_ne!(popup_focus, Some(trigger), "Take 必须取走焦点");
     app.app_mut().close_popup(target).expect("close");
     frame(&mut app);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(trigger),
         "关闭必须恢复 opener 焦点"
     );
@@ -741,6 +761,7 @@ fn dialog_tab_cycles_inside_the_modal_scope() {
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -749,16 +770,16 @@ fn dialog_tab_cycles_inside_the_modal_scope() {
         )
         .expect("dialog");
     frame(&mut app);
-    let first = app.app().focused(window).expect("initial focus");
+    let first = app.app().focus(window).node.expect("initial focus");
     app.app_mut().focus_next(window);
-    let second = app.app().focused(window).expect("second");
+    let second = app.app().focus(window).node.expect("second");
     assert_ne!(second, first);
     app.app_mut().focus_next(window);
-    let wrapped = app.app().focused(window).expect("wrapped");
+    let wrapped = app.app().focus(window).node.expect("wrapped");
     assert_eq!(wrapped, first, "Tab 必须在 modal scope 内闭环");
     assert_ne!(wrapped, background);
     app.app_mut().focus_prev(window);
-    assert_eq!(app.app().focused(window), Some(second));
+    assert_eq!(app.app().focus(window).node, Some(second));
 }
 
 #[test]
@@ -806,10 +827,10 @@ fn opening_a_popup_from_an_editable_cancels_ime_composition() {
     spec.focus = FocusPolicy::Take {
         restore: RestoreFocus::Opener,
     };
-    let id = open_sized(&mut app, spec, (60.0, 30.0), None);
+    let id = open_sized_focusable(&mut app, spec, (60.0, 30.0));
     frame(&mut app);
     assert!(app.app().popup_rect(id).is_some());
-    assert_ne!(app.app().focused(window), Some(node));
+    assert_ne!(app.app().focus(window).node, Some(node));
     assert!(
         app.app()
             .text_edit_composition(window, node)
@@ -1092,6 +1113,7 @@ fn a_different_opener_closes_the_old_chain_and_dispatches_the_press() {
                     .build(),
             )
             .on_click(Action::custom("second"))
+            .focus(FocusBehavior::Tab)
             .build(tree.tree_mut(), parent)
             .expect("second trigger")
     };
@@ -1278,6 +1300,7 @@ fn closing_a_modal_closes_owner_modal_descendants() {
                 NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(200.0), px(120.0)).build())
                     .on_click(Action::custom("inside"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 Ok(())
             },
@@ -1392,6 +1415,7 @@ fn default_button_wins_the_trap_initial_focus() {
                             ..Default::default()
                         })
                         .on_click(Action::custom(if index == 0 { "first" } else { "second" }))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -1411,7 +1435,7 @@ fn default_button_wins_the_trap_initial_focus() {
         .children()
         .to_vec();
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(children[0]),
         "DefaultButton 必须取第一个可聚焦按钮"
     );
@@ -1433,9 +1457,9 @@ fn closing_a_popup_does_not_steal_the_newer_popup_focus() {
     };
     first_spec.opener = Some(trigger);
     first_spec.animation = PopupAnimation::Fade;
-    let first = open_sized(&mut app, first_spec, (120.0, 80.0), None);
+    let first = open_sized_focusable(&mut app, first_spec, (120.0, 80.0));
     frame(&mut app);
-    assert_ne!(app.app().focused(window), Some(trigger));
+    assert_ne!(app.app().focus(window).node, Some(trigger));
     let (_, consumed) = escape(&mut app);
     assert!(consumed, "Esc 启动第一个 popup 的关闭事务");
     let mut second_spec = base_spec(Anchor::WindowRect(rect(500.0, 100.0, 20.0, 20.0)));
@@ -1444,13 +1468,13 @@ fn closing_a_popup_does_not_steal_the_newer_popup_focus() {
     };
     let second = open_sized(&mut app, second_spec, (100.0, 40.0), None);
     frame(&mut app);
-    let second_focus = app.app().focused(window);
+    let second_focus = app.app().focus(window).node;
     assert!(second_focus.is_some());
     app.advance(Duration::from_millis(120));
     frame(&mut app);
     assert!(app.app().popup_rect(first).is_none(), "旧 popup 已移除");
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         second_focus,
         "关闭事务结束不得抢走新 popup 的焦点"
     );
@@ -1478,7 +1502,7 @@ fn removing_the_opener_falls_back_to_the_root() {
     app.app_mut().close_popup(id).expect("close");
     frame(&mut app);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         None,
         "opener 失效时关闭必须回落到 root（None）"
     );
@@ -1745,7 +1769,8 @@ fn closing_a_popup_ends_the_editable_composition() {
         .get(content)
         .expect("content")
         .children()[0];
-    assert!(app.app_mut().set_focus(window, Some(editable)));
+    let _ = app.app_mut().set_focus(window, Some(editable));
+    assert_eq!(app.app().focus(window).node, Some(editable));
     app.dispatch_event(Event::Ime(ImeEvent::Preedit {
         text: "ni".into(),
         caret: None,
@@ -1817,7 +1842,7 @@ fn programmatic_begin_close_animates_the_fade_and_removes_after_it() {
     );
     assert_eq!(reasons.get(), Some(DismissReason::Programmatic));
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(trigger),
         "关闭事务必须先释放焦点"
     );
@@ -1923,7 +1948,7 @@ fn open_take_for_restore(
     });
     spec.focus = FocusPolicy::Take { restore };
     spec.opener = Some(opener);
-    let id = open_sized(app, spec, (120.0, 80.0), None);
+    let id = open_sized_focusable(app, spec, (120.0, 80.0));
     frame(app);
     let _ = trigger;
     id
@@ -1938,10 +1963,10 @@ fn restore_previous_ignores_the_opener() {
     frame(&mut app);
     assert!(app.app_mut().set_focus(window, Some(first)));
     let id = open_take_for_restore(&mut app, first, second, RestoreFocus::Previous);
-    assert_ne!(app.app().focused(window), Some(first));
+    assert_ne!(app.app().focus(window).node, Some(first));
     app.app_mut().close_popup(id).expect("close");
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(first),
         "Previous 必须恢复关闭前焦点而不是 opener"
     );
@@ -1958,7 +1983,7 @@ fn restore_opener_wins_over_the_previous_focus() {
     let id = open_take_for_restore(&mut app, first, second, RestoreFocus::Opener);
     app.app_mut().close_popup(id).expect("close");
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(second),
         "Opener 必须恢复到 opener 节点"
     );
@@ -1978,7 +2003,7 @@ fn restore_opener_falls_back_to_the_previous_when_it_disappears() {
         .expect("remove opener");
     app.app_mut().close_popup(id).expect("close");
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(first),
         "opener 已被移除时必须回落到关闭前焦点"
     );
@@ -2003,7 +2028,7 @@ fn restore_opener_walks_to_the_nearest_focusable_ancestor() {
     let id = open_take_for_restore(&mut app, first, label, RestoreFocus::Opener);
     app.app_mut().close_popup(id).expect("close");
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(outer),
         "不可聚焦 opener 必须回落到最近可聚焦祖先"
     );
@@ -2087,6 +2112,7 @@ fn abs_button(
                 .build(),
         )
         .on_click(Action::custom(action))
+        .focus(FocusBehavior::Tab)
         .build(tree.tree_mut(), parent)
         .expect("button")
 }
@@ -2262,7 +2288,7 @@ fn pointer_transparent_tooltip_keeps_focus_and_a11y_intact() {
     let id = open_sized(&mut app, tooltip_spec(button), (300.0, 200.0), None);
     frame(&mut app);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(button),
         "Hint/Tooltip 的 FocusPolicy::None 不得改变焦点"
     );
@@ -2284,7 +2310,7 @@ fn pointer_transparent_tooltip_keeps_focus_and_a11y_intact() {
     let (_, _) = release(&mut app, point);
     assert_eq!(hits.get(), 1);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(button),
         "穿透点击不得改变焦点"
     );
@@ -2826,6 +2852,7 @@ fn an_owner_modal_popup_stays_interactive_and_closes_from_inside_the_dialog() {
                     .build(),
             )
             .on_click(Action::custom("trigger"))
+            .focus(FocusBehavior::Tab)
             .build(tree.tree_mut(), dialog)
             .expect("trigger")
     };
@@ -2853,6 +2880,7 @@ fn an_owner_modal_popup_stays_interactive_and_closes_from_inside_the_dialog() {
                 NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(100.0), px(80.0)).build())
                     .on_click(Action::custom("inside"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 Ok(())
             },
@@ -3253,6 +3281,7 @@ fn dialog_with_button(app: &mut TestApp) -> (PopupId, NodeId) {
                     .build(),
             )
             .on_click(Action::custom("dialog-button"))
+            .focus(FocusBehavior::Tab)
             .build(tree.tree_mut(), dialog)
             .expect("button")
     };
@@ -4000,7 +4029,7 @@ fn a_closing_modal_swallows_background_presses_until_it_is_removed() {
     assert!(up, "DismissPending 的 modal 必须消费背景抬起");
     assert_eq!(hits.get(), 0, "淡出期点击背景不得执行 action（E-01）");
     assert_eq!(
-        app.app().focused(win(&app)),
+        app.app().focus(win(&app)).node,
         None,
         "关闭期焦点已归还，但背景点击仍不得落到焦点控件"
     );
@@ -4104,6 +4133,7 @@ fn a_nested_modal_escape_sequence_closes_topmost_then_the_parent() {
         NodeBuilder::boxed()
             .style(StyleBuilder::new().size(px(120.0), px(32.0)).build())
             .on_click(Action::custom("inner"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), outer_content)
             .expect("inner button")
     };
@@ -4115,7 +4145,7 @@ fn a_nested_modal_escape_sequence_closes_topmost_then_the_parent() {
     app.advance(E01_MODAL_ANIMATION);
     frame(&mut app);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(popup_node(&app, inner)),
         "内层 modal 必须取焦"
     );
@@ -4222,7 +4252,7 @@ fn closing_the_lower_modal_cascades_and_keeps_input_blocked_until_all_leave() {
 }
 
 #[test]
-fn a_stale_focus_owner_is_repaired_when_the_next_tab_runs() {
+fn a_stale_focus_scope_node_is_repaired_when_the_next_tab_runs() {
     let mut app = TestApp::new();
     let window = win(&app);
     let first = root_button(&mut app, (100.0, 30.0), "first");
@@ -4234,10 +4264,18 @@ fn a_stale_focus_owner_is_repaired_when_the_next_tab_runs() {
         restore: RestoreFocus::Previous,
     };
     spec.animation = PopupAnimation::None;
-    let id = open_sized(&mut app, spec, (120.0, 80.0), None);
+    let id = open_sized_focusable(&mut app, spec, (120.0, 80.0));
     frame(&mut app);
     let content = popup_node(&app, id);
-    assert_eq!(app.app().focused(window), Some(content));
+    let child = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .get(content)
+        .expect("content")
+        .children()[1];
+    assert_eq!(app.app().focus(window).node, Some(child));
     app.app_mut()
         .window_mut(window)
         .expect("window")
@@ -4245,17 +4283,17 @@ fn a_stale_focus_owner_is_repaired_when_the_next_tab_runs() {
         .remove(content)
         .expect("remove content node directly");
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         None,
-        "内容节点消失后 stale owner 让焦点读数为 None"
+        "内容节点消失后焦点读数必须为 None"
     );
     let next = app.app_mut().focus_next(window);
     assert_eq!(
         next,
         Some(second),
-        "validate_owner 必须清除失效 owner 并让 Tab 继续遍历主树"
+        "focus repair 必须把作用域记录的还原点还给焦点，并让 Tab 继续遍历主树"
     );
-    assert_eq!(app.app().focused(window), Some(second));
+    assert_eq!(app.app().focus(window).node, Some(second));
 }
 
 #[test]
@@ -4271,10 +4309,21 @@ fn removing_a_take_popups_content_node_restores_main_focus_and_tab() {
         restore: RestoreFocus::Previous,
     };
     spec.animation = PopupAnimation::None;
-    let id = open_sized(&mut app, spec, (120.0, 80.0), None);
+    let id = open_sized_focusable(&mut app, spec, (120.0, 80.0));
     frame(&mut app);
     let content = popup_node(&app, id);
-    assert_eq!(app.app().focused(window), Some(content));
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(content)
+                .expect("content")
+                .children()[1]
+        )
+    );
     app.app_mut().remove_node(window, content).expect("remove");
     assert!(
         app.app()
@@ -4285,7 +4334,7 @@ fn removing_a_take_popups_content_node_restores_main_focus_and_tab() {
         "外部删除 content 必须同时修剪 popup 栈条目"
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(first),
         "外部删除 popup content 必须恢复主树焦点"
     );
@@ -4314,6 +4363,7 @@ fn window_focus_loss_does_not_swallow_the_next_background_click() {
                     .build(),
             )
             .on_click(Action::custom("background"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), root)
             .expect("background")
     };
@@ -4435,6 +4485,7 @@ fn popup_anchor_queries_track_scrolling_and_visibility() {
                     .build(),
             )
             .on_click(Action::custom("anchor"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), content)
             .expect("node")
     };
@@ -4599,6 +4650,7 @@ fn set_popup_initial_focus_moves_the_focus_within_a_trap() {
                 for action in ["first", "second"] {
                     let node = NodeBuilder::boxed()
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(state.tree_mut(), content)?;
                     sink.borrow_mut().push(node);
                 }
@@ -4613,7 +4665,7 @@ fn set_popup_initial_focus_moves_the_focus_within_a_trap() {
     let nodes = captured.borrow().clone();
     let (first, second, plain) = (nodes[0], nodes[1], nodes[2]);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(first),
         "Trap 初始焦点先按策略取第一可聚焦"
     );
@@ -4623,14 +4675,14 @@ fn set_popup_initial_focus_moves_the_focus_within_a_trap() {
             .expect("setter"),
         "Trap 弹层必须接受初始焦点修正"
     );
-    assert_eq!(app.app().focused(window), Some(second));
+    assert_eq!(app.app().focus(window).node, Some(second));
     assert!(
         !app.app_mut()
             .set_popup_initial_focus(id, plain)
             .expect("setter"),
         "不可聚焦节点必须被拒绝"
     );
-    assert_eq!(app.app().focused(window), Some(second));
+    assert_eq!(app.app().focus(window).node, Some(second));
     app.app_mut().close_popup(id).expect("close");
     assert!(
         app.app_mut().set_popup_initial_focus(id, second).is_err(),
@@ -4658,6 +4710,7 @@ fn set_popup_initial_focus_rejects_non_trap_popups() {
                 let state = app.window_mut(window).expect("window");
                 let node = NodeBuilder::boxed()
                     .on_click(Action::custom("only"))
+                    .focus(FocusBehavior::Tab)
                     .build(state.tree_mut(), content)?;
                 *sink.borrow_mut() = Some(node);
                 Ok(())
@@ -5019,6 +5072,7 @@ fn raising_a_modal_keeps_its_owner_modal_chain_above_it() {
         NodeBuilder::boxed()
             .style(StyleBuilder::new().size(px(120.0), px(30.0)).build())
             .on_click(Action::custom("inside-a"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), a_content)
             .expect("a button")
     };
@@ -5066,6 +5120,7 @@ fn raising_a_modal_keeps_its_owner_modal_chain_above_it() {
                 let button = NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                     .on_click(Action::custom("inside-b"))
+                    .focus(FocusBehavior::Tab)
                     .build(state.tree_mut(), content)?;
                 b_slot.set(Some(button));
                 Ok(())
@@ -5095,7 +5150,7 @@ fn raising_a_modal_keeps_its_owner_modal_chain_above_it() {
         Some(b_content),
         "raise 前 topmost modal 必须是内层 B"
     );
-    assert_eq!(app.app().focused(window), Some(b_button));
+    assert_eq!(app.app().focus(window).node, Some(b_button));
     let center = {
         let rect = app
             .app()
@@ -5126,7 +5181,7 @@ fn raising_a_modal_keeps_its_owner_modal_chain_above_it() {
         "raise A 后 topmost modal 必须仍是 B（E-17）"
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(b_button),
         "raise A 不得夺走 B 的焦点"
     );
@@ -6180,6 +6235,7 @@ fn a_non_modal_take_popup_tabs_out_to_the_main_tree_instead_of_wrapping() {
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -6188,14 +6244,18 @@ fn a_non_modal_take_popup_tabs_out_to_the_main_tree_instead_of_wrapping() {
         )
         .expect("take popup");
     frame(&mut app);
-    let a = app.app().focused(window).expect("take focus");
+    let a = app.app().focus(window).node.expect("take focus");
     assert_ne!(a, first, "Take 必须取走主树焦点");
     app.app_mut().focus_next(window);
-    let b = app.app().focused(window).expect("second popup focusable");
+    let b = app
+        .app()
+        .focus(window)
+        .node
+        .expect("second popup focusable");
     assert_ne!(b, a);
     app.app_mut().focus_next(window);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(second),
         "非 Trap popup 的 Tab 到边界必须跳到主树下一个可聚焦（打开前焦点之后）"
     );
@@ -6206,7 +6266,7 @@ fn a_non_modal_take_popup_tabs_out_to_the_main_tree_instead_of_wrapping() {
     );
     app.app_mut().focus_prev(window);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(first),
         "焦点已在主树后 Shift+Tab 继续主树顺序"
     );
@@ -6234,6 +6294,7 @@ fn a_non_modal_take_popup_shift_tab_escapes_backwards() {
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -6242,11 +6303,11 @@ fn a_non_modal_take_popup_shift_tab_escapes_backwards() {
         )
         .expect("take popup");
     frame(&mut app);
-    let a = app.app().focused(window).expect("take focus");
+    let a = app.app().focus(window).node.expect("take focus");
     assert_ne!(a, first, "Take 必须取走主树焦点");
     app.app_mut().focus_prev(window);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(second),
         "Shift+Tab 必须离开 popup scope，落到主树中打开前焦点之前的下一个可聚焦（环绕到 second）"
     );

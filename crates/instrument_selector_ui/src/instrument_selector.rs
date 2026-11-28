@@ -359,10 +359,8 @@ impl SelectorState {
         );
         let selected = app.signal_scoped(scope, None);
         let rows: Rc<RefCell<Arc<[ListingRow]>>> = Rc::new(RefCell::new(Arc::default()));
-        let hovered: Rc<Cell<Option<Signal<Option<usize>>>>> = Rc::new(Cell::new(None));
         let list = {
             let rows = Rc::clone(&rows);
-            let hovered = Rc::clone(&hovered);
             let selected_signal = selected;
             let row_theme = theme.clone();
             let language_signal = host.services().language;
@@ -382,7 +380,6 @@ impl SelectorState {
                         &row,
                         index,
                         selected_signal,
-                        hovered.get(),
                         &row_theme,
                         &translate,
                         language_signal,
@@ -390,7 +387,6 @@ impl SelectorState {
                 },
             )
         };
-        hovered.set(Some(list.hovered_signal()));
         let input_state = app.signal_scoped(scope, InputState::new(""));
         let input_placeholder = app.signal_scoped(
             scope,
@@ -1035,7 +1031,6 @@ fn build_listing_row(
     row: &ListingRow,
     index: usize,
     selected: Signal<Option<SmolStr>>,
-    hovered: Option<Signal<Option<usize>>>,
     theme: &ThemeHandle,
     translate: &Translate,
     language: Signal<i18n::language::codes::LanguageCode>,
@@ -1057,7 +1052,7 @@ fn build_listing_row(
         )
         .bind_style(move |cx| {
             let chosen = *cx.read(&selected) == Some(row_key.clone());
-            let pointer = hovered.is_some_and(|signal| *cx.read(&signal) == Some(index));
+            let pointer = cx.hover().within;
             StylePatch {
                 background: if chosen {
                     Some(row_theme.role(cx, Role::Selection))

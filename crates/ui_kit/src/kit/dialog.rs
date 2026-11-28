@@ -7,9 +7,10 @@ use std::{
 use smol_str::{SmolStr, format_smolstr};
 use taffy::style::Position;
 use ui_core::{
-    a11y::A11yRole,
+    a11y::{A11yPatch, A11yRole},
     app::App,
     error::EngineError,
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -36,7 +37,7 @@ use crate::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions},
         size::UnifiedSizable,
     },
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 
 const CONTENT_WIDTH: f32 = 384.0;
@@ -593,16 +594,21 @@ impl Dialog {
         body: NodeId,
     ) -> Result<(), EngineError> {
         let key = self.inner.panel.key().to_owned();
+        let root_theme = self.inner.theme.clone();
+        let mut root_style = StyleBuilder::new()
+            .flex_col()
+            .relative()
+            .width(px(self.inner.config.width))
+            .gap(px(CONTENT_GAP))
+            .build();
+        root_style.min_height_length(px(1.0));
         let root = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:content"))
-            .style(
-                StyleBuilder::new()
-                    .flex_col()
-                    .relative()
-                    .width(px(self.inner.config.width))
-                    .gap(px(CONTENT_GAP))
-                    .build(),
-            )
+            .style(root_style)
+            .bind_style(move |cx| StylePatch {
+                focus_ring: Some(focus_ring(cx, &root_theme)),
+                ..StylePatch::default()
+            })
             .build(tree_mut(app, window)?, body)?;
         {
             let mut state = self.inner.state.borrow_mut();
@@ -639,7 +645,6 @@ impl Dialog {
                     .overflow_hidden()
                     .build(),
             )
-            .tab_stop(false)
             .build(tree_mut(app, window)?, root)?;
         let viewport = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:scroll:viewport"))
@@ -653,7 +658,6 @@ impl Dialog {
                     .overflow_hidden()
                     .build(),
             )
-            .tab_stop(false)
             .build(tree_mut(app, window)?, scroll_outer)?;
         let content_body = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:content-body"))
@@ -673,7 +677,7 @@ impl Dialog {
             self.inner.theme.clone(),
             format_smolstr!("{key}:scroll:bar"),
             ScrollbarAxis::Vertical,
-            ScrollbarOptions::default().hover().tab_stop(false),
+            ScrollbarOptions::default().hover(),
         );
         bar.build(tree_mut(app, window)?, scroll_outer)?;
         bar.attach(app, window, viewport)?;
@@ -717,6 +721,23 @@ impl Dialog {
             position_close_button(app, window, node)?;
             *self.inner.close_button.borrow_mut() = Some(button);
         }
+        NodeBuilder::boxed()
+            .id(format_smolstr!("{key}:focus-host"))
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .bottom(px(0.0))
+                    .width_full()
+                    .height(px(1.0))
+                    .build(),
+            )
+            .focus(FocusBehavior::Programmatic)
+            .bind_a11y(|cx| A11yPatch {
+                hidden: Some(!cx.focus().focused),
+                ..A11yPatch::default()
+            })
+            .build(tree_mut(app, window)?, root)?;
         Ok(())
     }
 
@@ -1035,10 +1056,11 @@ mod tests {
     use smol_str::{SmolStr, format_smolstr};
     use taffy::style::Overflow;
     use ui_core::{
-        a11y::A11yRole,
+        a11y::{A11yAction, A11yRole},
         app::App,
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
-        math::{LogicalPoint, LogicalRect, LogicalSize, px},
+        focus::behavior::FocusBehavior,
+        math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
             color::{Color, ColorResolver},
@@ -1261,8 +1283,8 @@ mod tests {
             (node, clicks)
         }
 
-        fn focused(&self) -> Option<NodeId> {
-            self.app.app().focused(self.window)
+        fn focus(&self) -> ui_core::focus::FocusState {
+            self.app.app().focus(self.window)
         }
 
         fn stack(&self) -> ui_core::popup::PopupStackSnapshot {
@@ -1351,7 +1373,7 @@ mod tests {
             NodeBuilder::boxed()
                 .id("focusable-box")
                 .style(StyleBuilder::new().size(px(60.0), px(20.0)).build())
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .build(tree, parent)
                 .map(|_| ())
@@ -1620,14 +1642,23 @@ mod tests {
             NodeBuilder::boxed()
                 .id("trigger")
                 .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(40.0)))
+                .focus(FocusBehavior::Tab)
                 .on_click(trigger_action)
                 .build(tree, harness.root)
                 .expect("触发器")
         };
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(trigger)),
+            "触发器必须是可聚焦的 Tab 停靠点"
+        );
+        assert_eq!(
+            harness.focus().node,
+            Some(trigger),
+            "对话框打开前焦点必须落在触发器上"
+        );
         let dialog = harness.dialog(
             DialogBuilder::new("Modal")
                 .fade(false)
@@ -1644,7 +1675,7 @@ mod tests {
             "引擎遮罩覆盖整个视口"
         );
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             dialog.confirm_button().and_then(|button| button.node()),
             "初始焦点 = 默认按钮"
         );
@@ -1851,7 +1882,7 @@ mod tests {
             "focus",
         );
         let ok = dialog.confirm_button().expect("确认").node().expect("节点");
-        assert_eq!(harness.focused(), Some(ok), "初始焦点必须是默认按钮");
+        assert_eq!(harness.focus().node, Some(ok), "初始焦点必须是默认按钮");
     }
 
     #[test]
@@ -1866,7 +1897,7 @@ mod tests {
         );
         let expected = harness.find("focusable-box").expect("可聚焦盒");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(expected),
             "没有按钮时初始焦点 = 第一个可聚焦节点"
         );
@@ -1874,8 +1905,9 @@ mod tests {
     }
 
     #[test]
-    fn the_initial_focus_falls_back_to_the_container() {
+    fn the_initial_focus_falls_back_to_the_dialog_focus_host() {
         let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
         let dialog = harness.dialog(
             DialogBuilder::new("Focus container")
                 .fade(false)
@@ -1883,10 +1915,78 @@ mod tests {
                 .content(content_box(80.0, 20.0)),
             "focus-container",
         );
+        let content = harness.find("focus-container:content").expect("内容根");
+        let host = harness
+            .find("focus-container:focus-host")
+            .expect("焦点宿主");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
+            Some(host),
+            "无任何可聚焦节点时焦点落在对话框内容根的焦点宿主（§5.4 content 根承载语义）"
+        );
+        assert_ne!(
+            harness.focus().node,
             dialog.popup_node(),
-            "无任何可聚焦节点时焦点落在浮层内容容器"
+            "浮层内容根不是可聚焦节点，不得承载焦点（R6 旧回落）"
+        );
+        let bounds = harness.bounds(host);
+        assert!(
+            bounds.size.height > LogicalPx::ZERO && bounds.size.width > LogicalPx::ZERO,
+            "焦点宿主必须有非零面积：{bounds:?}"
+        );
+        let patch = harness
+            .app
+            .app()
+            .window(harness.window)
+            .expect("窗口")
+            .tree()
+            .get(content)
+            .expect("内容根")
+            .style_patch()
+            .clone();
+        assert!(
+            patch.focus_ring.is_some(),
+            "内容根必须常驻焦点环，作为焦点宿主与内容子树的环宿主"
+        );
+        let diagnostics = harness.app.app().focus_diagnostics(harness.window);
+        assert!(
+            diagnostics.is_empty(),
+            "无按钮对话框不得报焦点诊断：{diagnostics:?}"
+        );
+        harness
+            .app
+            .app_mut()
+            .request_repaint(harness.window)
+            .expect("请求重绘");
+        let repainted = harness.app.drain().expect("重绘帧");
+        let drawn = repainted
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == content && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(drawn, 1, "焦点宿主的环画在对话框内容根上");
+        let snapshot = full_a11y(&mut harness.app);
+        let record = snapshot.node_for(host).expect("焦点宿主在 a11y 树里");
+        assert!(!record.hidden, "焦点宿主被聚焦时不得对 AT 隐藏");
+        assert!(
+            record.actions.contains(&A11yAction::Focus),
+            "焦点宿主必须对 AT 暴露 Focus 动作"
+        );
+        let diagnostics = harness.app.app().a11y_diagnostics();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                ui_core::a11y::A11yDiagnostic::MissingFocusTarget { node } if *node == host
+            )),
+            "焦点宿主不得报 MissingFocusTarget：{diagnostics:?}"
         );
     }
 
@@ -1903,13 +2003,13 @@ mod tests {
         let ok = dialog.confirm_button().expect("确认").node().expect("节点");
         let cancel = dialog.cancel_button().expect("取消").node().expect("节点");
         let close = dialog.close_button().expect("关闭").node().expect("节点");
-        assert_eq!(harness.focused(), Some(ok), "起点 = 默认按钮");
+        assert_eq!(harness.focus().node, Some(ok), "起点 = 默认按钮");
         harness.tab();
-        assert_eq!(harness.focused(), Some(cancel), "Tab 进入取消");
+        assert_eq!(harness.focus().node, Some(cancel), "Tab 进入取消");
         harness.tab();
-        assert_eq!(harness.focused(), Some(close), "Tab 进入关闭");
+        assert_eq!(harness.focus().node, Some(close), "Tab 进入关闭");
         harness.tab();
-        assert_eq!(harness.focused(), Some(ok), "Tab 闭环回默认按钮");
+        assert_eq!(harness.focus().node, Some(ok), "Tab 闭环回默认按钮");
     }
 
     #[test]
@@ -1925,32 +2025,35 @@ mod tests {
             NodeBuilder::boxed()
                 .id("trigger")
                 .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(40.0)))
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(Action::Custom(format_smolstr!("trigger.click")))
                 .build(tree, harness.root)
                 .expect("触发器")
         };
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(trigger)),
+            "触发器必须是可聚焦的 Tab 停靠点"
+        );
         let dialog = harness.dialog(
             DialogBuilder::new("Restore")
                 .fade(false)
                 .confirm("OK", |_| {}),
             "restore",
         );
-        assert_ne!(harness.focused(), Some(trigger), "打开时焦点被取走");
+        assert_ne!(harness.focus().node, Some(trigger), "打开时焦点被取走");
         assert!(dialog.close_now(harness.app.app_mut()));
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(trigger),
             "关闭后焦点必须还给之前的焦点"
         );
         let _ = dialog.sync(harness.app.app_mut()).expect("同步");
         let _ = harness.app.drain().expect("帧");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(trigger),
             "恢复只发生一次，后续帧不抢焦点"
         );
@@ -2011,7 +2114,7 @@ mod tests {
             .node()
             .expect("确认按钮节点");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(confirm),
             "默认焦点必须是 Dialog 的确认按钮，内容里的第一个可聚焦控件不得抢占"
         );
@@ -3219,13 +3322,13 @@ mod tests {
         let input_root = harness.find("dialog-input.root").expect("输入框根");
         let input_text = harness.find("dialog-input.text").expect("输入框文本节点");
         assert_ne!(
-            harness.focused(),
+            harness.focus().node,
             Some(input_text),
             "初始焦点是默认按钮，不是输入框"
         );
         harness.click_node(input_root);
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(input_text),
             "点击模态对话框内的输入框必须取焦并保持模态作用域"
         );

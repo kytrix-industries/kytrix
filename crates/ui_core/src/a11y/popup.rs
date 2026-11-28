@@ -70,30 +70,6 @@ impl A11yPopupContext {
         false
     }
 
-    pub(crate) fn active_descendant(
-        &self,
-        tree: &NodeTree,
-        focus: Option<NodeId>,
-        node: NodeId,
-    ) -> Option<NodeId> {
-        let overlay = self.overlays.get(&node)?;
-        let focus = focus?;
-        let mut cursor = Some(focus);
-        while let Some(current) = cursor {
-            if overlay.items.contains(&current) {
-                return Some(focus);
-            }
-            if current == node {
-                return None;
-            }
-            cursor = tree
-                .get(current)
-                .ok()
-                .and_then(crate::node::tree::Node::parent);
-        }
-        None
-    }
-
     pub(crate) fn active_item_owners(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.overlays
             .iter()

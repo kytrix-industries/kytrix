@@ -3,6 +3,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     event::Action,
+    focus::behavior::FocusBehavior,
     math::{LogicalPx, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::style::{Cursor, PaintSpec, StylePatch},
@@ -51,7 +52,7 @@ pub(crate) fn build(
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("swatch.select"))
-            .focus_ring(ring())
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::RadioButton),
                 label: Some(SmolStr::new_static(LABELS[index])),
@@ -62,6 +63,7 @@ pub(crate) fn build(
                 StylePatch {
                     background: Some(if selected { highlight } else { base }),
                     cursor: Some(Cursor::Pointer),
+                    focus_ring: Some(ring()),
                     ..StylePatch::default()
                 }
             })
@@ -162,7 +164,8 @@ mod showcase_tests {
 
         let focused = test
             .app()
-            .focused(window)
+            .focus(window)
+            .node
             .expect("点击色块后焦点落在它上面");
         let snapshot = test.a11y().expect("选中态变化必须产生 a11y 交付");
         let record = snapshot

@@ -628,6 +628,7 @@ fn tab_focus_skips_the_popup_root_container() {
     let container = popup_root(&app);
     let main = NodeBuilder::boxed()
         .on_click(Action::custom("main"))
+        .focus(crate::focus::behavior::FocusBehavior::Tab)
         .build(
             app.app_mut().window_mut(window).expect("window").tree_mut(),
             root,
@@ -635,6 +636,7 @@ fn tab_focus_skips_the_popup_root_container() {
         .expect("main");
     let item = NodeBuilder::boxed()
         .on_click(Action::custom("item"))
+        .focus(crate::focus::behavior::FocusBehavior::Tab)
         .build(
             app.app_mut().window_mut(window).expect("window").tree_mut(),
             container,
@@ -644,13 +646,95 @@ fn tab_focus_skips_the_popup_root_container() {
 
     let tree = app.app().window(window).expect("window").tree();
     assert!(
-        !crate::interaction::focus::focusable(tree, container),
+        !crate::interaction::focus::structurally_focusable(tree, container),
         "容器自身不得可聚焦"
     );
-    assert!(crate::interaction::focus::focusable(tree, main));
+    assert!(crate::interaction::focus::structurally_focusable(
+        tree, main
+    ));
     app.app_mut().set_focus(window, Some(main));
     let next = app.app_mut().focus_next(window).expect("next focus");
     assert_eq!(next, item, "Tab 必须跳过 popup root 容器");
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn modal_tab_continues_from_a_programmatic_origin() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    spec.tier = PopupTier::Modal;
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::FirstFocusable,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .app_mut()
+        .open_popup(
+            window,
+            spec,
+            |app, window, content| {
+                let tree = app.window_mut(window).expect("window").tree_mut();
+                for (action, focus) in [
+                    ("modal.first", crate::focus::behavior::FocusBehavior::Tab),
+                    (
+                        "modal.row",
+                        crate::focus::behavior::FocusBehavior::Programmatic,
+                    ),
+                    ("modal.last", crate::focus::behavior::FocusBehavior::Tab),
+                ] {
+                    NodeBuilder::boxed()
+                        .on_click(Action::custom(action))
+                        .focus(focus)
+                        .build(tree, content)?;
+                }
+                Ok(())
+            },
+            None,
+        )
+        .expect("open modal");
+    app.drain().expect("frame");
+    let content = app
+        .app()
+        .popup_stack(window)
+        .expect("stack")
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .expect("entry")
+        .node;
+    let children = {
+        let tree = app.app().window(window).expect("window").tree();
+        tree.get(content).expect("content").children().to_vec()
+    };
+    assert_eq!(children.len(), 3, "模态内容必须是 first/row/last 三行");
+    let first = children[0];
+    let programmatic = children[1];
+    let last = children[2];
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(first),
+        "模态首焦点必须落在第一个 Tab 停靠点"
+    );
+    assert!(
+        app.app_mut().set_focus(window, Some(programmatic)),
+        "Programmatic 行必须可被程序聚焦"
+    );
+    assert_eq!(app.app().focus(window).node, Some(programmatic));
+    assert_eq!(
+        app.app_mut().focus_next(window),
+        Some(last),
+        "Tab 必须从 Programmatic 起点的下一站续走"
+    );
+    assert_eq!(app.app().focus(window).node, Some(last));
+    assert!(app.app_mut().set_focus(window, Some(programmatic)));
+    assert_eq!(
+        app.app_mut().focus_prev(window),
+        Some(first),
+        "Shift+Tab 必须从 Programmatic 起点的上一站续走"
+    );
+    assert_eq!(app.app().focus(window).node, Some(first));
 }
 
 #[cfg(feature = "test-support")]

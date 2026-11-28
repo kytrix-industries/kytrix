@@ -1671,7 +1671,7 @@ mod tests {
         let window = harness.window();
         let _ = harness.app_mut().set_focus(window, Some(filter.editable));
         assert_eq!(
-            harness.app().focused(window),
+            harness.app().focus(window).node,
             Some(filter.editable),
             "the field takes the focus"
         );

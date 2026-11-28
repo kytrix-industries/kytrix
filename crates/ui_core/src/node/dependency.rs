@@ -4,6 +4,8 @@ use smallvec::SmallVec;
 
 use crate::{
     error::EngineError,
+    focus::visible::FocusStyle,
+    interaction::style::{HoverStyle, InteractionStyle, PressStyle},
     node::{
         id::NodeId,
         signal::{
@@ -112,12 +114,22 @@ impl DependencyGraph {
 
 pub(crate) struct ReadTracker {
     deps: SmallVec<[SignalId; 8]>,
+    hover_ancestors: SmallVec<[NodeId; 2]>,
+    reads_focus: bool,
+    reads_hover: bool,
+    reads_pressed: bool,
+    wake: bool,
 }
 
 impl ReadTracker {
     pub(crate) fn new() -> Self {
         Self {
             deps: SmallVec::new(),
+            hover_ancestors: SmallVec::new(),
+            reads_focus: false,
+            reads_hover: false,
+            reads_pressed: false,
+            wake: false,
         }
     }
 
@@ -125,6 +137,53 @@ impl ReadTracker {
         if !self.deps.contains(&id) {
             self.deps.push(id);
         }
+    }
+
+    pub(crate) fn record_focus(&mut self) {
+        self.reads_focus = true;
+    }
+
+    pub(crate) fn record_hover(&mut self) {
+        self.reads_hover = true;
+    }
+
+    pub(crate) fn record_press(&mut self) {
+        self.reads_pressed = true;
+    }
+
+    pub(crate) fn record_hover_ancestor(&mut self, ancestor: NodeId) {
+        if !self.hover_ancestors.contains(&ancestor) {
+            self.hover_ancestors.push(ancestor);
+        }
+    }
+
+    pub(crate) fn record_wake(&mut self) {
+        self.wake = true;
+    }
+
+    #[must_use]
+    pub(crate) fn hover_ancestors(&self) -> &[NodeId] {
+        &self.hover_ancestors
+    }
+
+    #[must_use]
+    pub(crate) fn wake_requested(&self) -> bool {
+        self.wake
+    }
+
+    #[must_use]
+    pub(crate) fn reads_focus(&self) -> bool {
+        self.reads_focus
+    }
+
+    #[must_use]
+    pub(crate) fn reads_hover(&self) -> bool {
+        self.reads_hover
+    }
+
+    #[must_use]
+    pub(crate) fn reads_pressed(&self) -> bool {
+        self.reads_pressed
     }
 
     pub(crate) fn as_slice(&self) -> &[SignalId] {
@@ -193,6 +252,8 @@ impl Drop for EvalGuard<'_> {
 
 pub struct ReadCtx<'a> {
     values: &'a [SignalSlot],
+    focus: FocusStyle,
+    interaction: InteractionStyle<'a>,
     derived: &'a mut DerivedStore,
     graph: &'a mut DependencyGraph,
     tracker: &'a mut ReadTracker,
@@ -203,6 +264,8 @@ pub struct ReadCtx<'a> {
 impl<'a> ReadCtx<'a> {
     pub(crate) fn new(
         values: &'a [SignalSlot],
+        focus: FocusStyle,
+        interaction: InteractionStyle<'a>,
         derived: &'a mut DerivedStore,
         graph: &'a mut DependencyGraph,
         tracker: &'a mut ReadTracker,
@@ -211,6 +274,8 @@ impl<'a> ReadCtx<'a> {
     ) -> Self {
         Self {
             values,
+            focus,
+            interaction,
             derived,
             graph,
             tracker,
@@ -221,6 +286,31 @@ impl<'a> ReadCtx<'a> {
 
     pub(crate) fn owner(&self) -> Owner {
         self.owner
+    }
+
+    pub fn focus(&mut self) -> FocusStyle {
+        self.tracker.record_focus();
+        self.focus
+    }
+
+    pub fn hover(&mut self) -> HoverStyle {
+        self.tracker.record_hover();
+        self.interaction.hover
+    }
+
+    pub fn pressed(&mut self) -> PressStyle {
+        self.tracker.record_press();
+        self.interaction.press
+    }
+
+    pub fn hover_contains(&mut self, ancestor: NodeId) -> bool {
+        self.tracker.record_hover();
+        self.tracker.record_hover_ancestor(ancestor);
+        self.interaction.hover_chain.contains(&ancestor)
+    }
+
+    pub fn request_frame(&mut self) {
+        self.tracker.record_wake();
     }
 
     pub fn read<T: 'static>(&mut self, signal: &Signal<T>) -> SignalRef<T> {
@@ -248,6 +338,15 @@ impl<'a> ReadCtx<'a> {
         self.tracker.record(handle);
         if self.derived.is_dirty(id) {
             self.eval_derived(id)?;
+        }
+        if self.derived.reads_focus(id) {
+            self.tracker.record_focus();
+        }
+        if self.derived.reads_hover(id) {
+            self.tracker.record_hover();
+        }
+        if self.derived.reads_pressed(id) {
+            self.tracker.record_press();
         }
         Ok(self.derived.read_value::<T>(id))
     }
@@ -283,6 +382,8 @@ impl<'a> ReadCtx<'a> {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut nested_ctx = ReadCtx {
                 values: self.values,
+                focus: self.focus,
+                interaction: self.interaction,
                 derived: &mut *self.derived,
                 graph: &mut *self.graph,
                 tracker: &mut nested,
@@ -299,6 +400,29 @@ impl<'a> ReadCtx<'a> {
 
         self.derived.store_value(id, Rc::from(value));
 
+        let nested_reads_focus = nested.reads_focus();
+        if nested_reads_focus {
+            self.tracker.record_focus();
+        }
+        self.derived.set_reads_focus(id, nested_reads_focus);
+        let nested_reads_hover = nested.reads_hover();
+        if nested_reads_hover {
+            self.tracker.record_hover();
+        }
+        self.derived.set_reads_hover(id, nested_reads_hover);
+        let nested_reads_pressed = nested.reads_pressed();
+        if nested_reads_pressed {
+            self.tracker.record_press();
+        }
+        self.derived.set_reads_pressed(id, nested_reads_pressed);
+
+        for ancestor in nested.hover_ancestors() {
+            self.tracker.record_hover_ancestor(*ancestor);
+        }
+        if nested.wake_requested() {
+            self.tracker.record_wake();
+        }
+
         let old = self.derived.deps(id);
         self.graph
             .replace_deps(Owner::Derived(id), old, nested.as_slice());
@@ -313,6 +437,7 @@ impl<'a> ReadCtx<'a> {
 mod tests {
     use super::{DependencyGraph, EvalStack, Owner, OwnerSet, ReadCtx, ReadTracker};
     use crate::{
+        focus::visible::FocusStyle,
         node::{
             id::NodeId,
             signal::{DerivedId, SignalId},
@@ -447,6 +572,16 @@ mod tests {
         let signal = crate::node::signal::Signal::<u32>::new(id);
         let ctx = ReadCtx::new(
             values,
+            FocusStyle {
+                focused: false,
+                visible: false,
+                within: false,
+            },
+            crate::interaction::style::InteractionStyle {
+                hover: crate::interaction::style::HoverStyle::default(),
+                press: crate::interaction::style::PressStyle::default(),
+                hover_chain: &[],
+            },
             derived,
             graph,
             &mut tracker,

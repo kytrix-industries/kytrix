@@ -2,6 +2,8 @@ pub mod animation;
 pub mod drag;
 pub mod focus;
 pub mod scroll;
+pub mod style;
+pub(crate) mod target;
 pub mod virtual_list;
 
 use std::time::{Duration, Instant};
@@ -15,31 +17,6 @@ use crate::{
     paint::{color::Color, style::Cursor},
     window::WindowId,
 };
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FocusScope {
-    focused: Option<NodeId>,
-}
-
-impl FocusScope {
-    #[must_use]
-    pub fn focused(&self) -> Option<NodeId> {
-        self.focused
-    }
-
-    #[must_use]
-    pub fn is_focused(&self, node: NodeId) -> bool {
-        self.focused == Some(node)
-    }
-
-    pub(crate) fn set(&mut self, node: Option<NodeId>) -> bool {
-        if self.focused == node {
-            return false;
-        }
-        self.focused = node;
-        true
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PressRecord {
@@ -545,11 +522,11 @@ impl<'a> ActionCtx<'a> {
 pub(crate) struct NodeInteraction {
     pub action: Option<Action>,
     pub drag: Option<Action>,
-    pub press_focus_target: Option<NodeId>,
+    pub focus_delegate: Option<crate::focus::behavior::FocusDelegate>,
+    pub scope: Option<crate::focus::scope::ScopeState>,
     pub scroll: Option<ScrollSlot>,
     pub scroll_proxy: Option<NodeId>,
     pub virtual_list: Option<VirtualSlot>,
-    pub focus_ring: Option<crate::paint::style::FocusRing>,
     pub hit_focus_skip: crate::node::tree::HitFocusSkip,
 }
 
@@ -558,11 +535,11 @@ impl NodeInteraction {
         Self {
             action: None,
             drag: None,
-            press_focus_target: None,
+            focus_delegate: None,
+            scope: None,
             scroll: None,
             scroll_proxy: None,
             virtual_list: None,
-            focus_ring: None,
             hit_focus_skip: crate::node::tree::HitFocusSkip::None,
         }
     }
@@ -573,11 +550,11 @@ impl std::fmt::Debug for NodeInteraction {
         f.debug_struct("NodeInteraction")
             .field("action", &self.action)
             .field("drag", &self.drag)
-            .field("press_focus_target", &self.press_focus_target)
+            .field("focus_delegate", &self.focus_delegate)
+            .field("scope", &self.scope)
             .field("scroll", &self.scroll)
             .field("scroll_proxy", &self.scroll_proxy)
             .field("virtual_list", &self.virtual_list)
-            .field("focus_ring", &self.focus_ring)
             .field("hit_focus_skip", &self.hit_focus_skip)
             .finish()
     }
@@ -585,25 +562,8 @@ impl std::fmt::Debug for NodeInteraction {
 
 #[cfg(test)]
 mod tests {
-    use super::{Easing, FocusScope, InputThresholds, ScrollAxes, ScrollConfig, ScrollSlot};
-    use crate::{
-        math::{LogicalPoint, px},
-        node::id::NodeId,
-    };
-
-    #[test]
-    fn focus_scope_reports_and_dedupes() {
-        let mut scope = FocusScope::default();
-        let node = NodeId::for_test(1, 1);
-
-        assert_eq!(scope.focused(), None);
-        assert!(scope.set(Some(node)));
-        assert_eq!(scope.focused(), Some(node));
-        assert!(scope.is_focused(node));
-        assert!(!scope.set(Some(node)), "同值必须返回 false（不标脏）");
-        assert!(scope.set(None));
-        assert_eq!(scope.focused(), None);
-    }
+    use super::{Easing, InputThresholds, ScrollAxes, ScrollConfig, ScrollSlot};
+    use crate::math::{LogicalPoint, px};
 
     #[test]
     fn easing_is_monotonic_and_exact_at_the_end() {

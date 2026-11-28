@@ -226,6 +226,7 @@ impl A11yBridge {
         &mut self,
         tree: &mut NodeTree,
         focus: Option<NodeId>,
+        active_descendant: Option<NodeId>,
         scale: DevicePixelRatio,
         title: &str,
         caret: Option<(NodeId, usize)>,
@@ -296,7 +297,12 @@ impl A11yBridge {
                     batch.push(node);
                 }
             };
-        let build = A11yBuildContext::new(&self.popup, Some(focus_id), &self.patch_parents);
+        let build = A11yBuildContext::new(
+            &self.popup,
+            Some(focus_id),
+            active_descendant,
+            &self.patch_parents,
+        );
         let mut deferred: SmallVec<[NodeId; 8]> = SmallVec::new();
         for node in std::mem::take(&mut self.refresh) {
             if batch.len() >= A11Y_BATCH_BUDGET {
@@ -825,6 +831,7 @@ mod tests {
             A11yAction, A11yCustomAction, A11yOverride, A11yPatch, A11yRole, A11ySort,
             A11yTextSelection,
         },
+        focus::behavior::FocusBehavior,
         math::{DevicePixelRatio, dp, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         paint::style::StylePatch,
@@ -844,6 +851,7 @@ mod tests {
         bridge.take(
             tree,
             focus,
+            None,
             scale(),
             "Kytrix",
             None,
@@ -858,6 +866,7 @@ mod tests {
         let root = tree.root();
         let button = NodeBuilder::boxed()
             .on_click(crate::event::Action::custom("ok"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 label: Some(SmolStr::new_static("提交")),
                 ..A11yOverride::default()
@@ -1724,6 +1733,7 @@ mod tests {
             .take(
                 &mut tree,
                 Some(text),
+                None,
                 scale(),
                 "Kytrix",
                 Some((text, 3)),
@@ -2420,6 +2430,7 @@ mod tests {
             .take(
                 &mut tree,
                 Some(input),
+                None,
                 scale(),
                 "Kytrix",
                 Some((input, 2)),

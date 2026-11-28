@@ -316,7 +316,7 @@ struct EditableText {
   - 键盘：在 `on_key` 的"焦点激活/绑定"之后、`default_key_scroll` 之前插入 `text_edit::handle_key`；返回 consumed 则不执行默认滚动且不将事件入队。
   - 文本：平台 `InputEvent::Text` 在 `dispatch_input` 中交给 `text_edit::handle_text`（过滤控制字符、单行 `\r\n\t` 剔除、grapheme max_length 裁剪）。
   - IME：`Event::Ime` 交给 `text_edit::handle_ime`（compose 模型：Start/Preedit 更新显示；Commit 替换组合；End 取消；失焦取消）。
-- 焦点变化：引擎在 `set_focus`/失焦时结束组合、结束拖拽、重置闪烁状态、清除/重设 IME cursor area。
+- 焦点变化：全部经 `focus::apply::apply`（**唯一副作用入口**，见 `.docs/focus-design.md` §1）：写 `FocusRecord` → 派生 `visible` → 标 `BIND|PAINT` → 环伤害 → 结束组合 / 结束拖拽 / 重置闪烁 / 重设或清除 IME cursor area → 取消指针 press → 投递 `Event::NodeFocusChanged`。`App::{set_focus, focus_with, focus_next, focus_prev}`、作用域 `enter/exit`、`focus::repair` 都只是它的调用方。
 - disabled/readonly：disabled 节点不可聚焦、不进入编辑路由；readonly 允许选区/复制/导航，拒绝 insert/delete/paste/undo-redo 文本变更。
 
 **键盘映射（D9，Windows/Linux 为 Ctrl，macOS 为 Cmd/Alt）**
@@ -495,7 +495,7 @@ pub struct InputSpec {
 | 类型/方法 | 变化 |
 |---|---|
 | `InputSpec` | 新增 `visible_lines: Option<u16>`；`max_length` 单位改为 grapheme（文档） |
-| `InputState` | 变为镜像 + 业务态；删除编辑方法（insert/delete/move/set_caret/select_word/undo/redo/…）；保留 `text/is_focused/is_composing/selection/caret/error/validate/set_error/can_undo/can_redo` 只读面 |
+| `InputState` | 变为镜像 + 业务态；删除编辑方法（insert/delete/move/set_caret/select_word/undo/redo/…）；保留 `text/is_focused/is_composing/selection/caret/error/set_error/can_undo/can_redo` 只读面。**`is_focused` 语义 = 引擎焦点记录正是该 editable**（镜像 `TextEditSnapshot.focused`）；边框/焦点环的呈现不由它决定——边框读 `ReadCtx::focus().within`，环由引擎按 `paint_visible` 闸门画 |
 | `InputNode` | 新增 `scrollbar: Option<ScrollBar>`；删除 `text/placeholder/caret` 节点字段；`dispatch` 删除（宿主不再转发文本事件）；`install/sync/release/update_value/clear/update_placeholder/set_clearable/set_submit_on_blur` 保留（语义不变，内部委托引擎） |
 | `input::build` | 签名保留（`tree,parent,spec,theme,&state,&placeholder`），内部构建新结构；`install` 时把 `state.text()` 推入引擎 |
 | 删除 | `CaretMotion`（引擎内部化）、`InputState` 的 14 个编辑方法、组件内三套坐标换算/caret canvas/placeholder 节点/undo 快照、`kit-text.md §4.2` 已登记遗留项中可由引擎解决的条目 |
@@ -513,7 +513,8 @@ pub struct InputSpec {
 |---|---|---|
 | 真实文本 / display / selection / compose / undo / caret / 闪烁 / 滚动 | `ui_core::text_edit` | `App::text_edit_*`；kit 镜像到 `Signal<InputState>` |
 | `InputState.error`、submit-on-blur 开关、clearable 按钮 | `ui_kit::input` | 应用层 `read(&state)` |
-| border/背景/focus/error 边框、placeholder 文本/颜色、caret/selection 颜色、`visible_lines` 高度、ScrollBar | `ui_kit::input`（通过引擎 setter） | 组件 `sync` |
+| border/背景/error 边框颜色、placeholder 文本/颜色、caret/selection 颜色、`visible_lines` 高度、ScrollBar | `ui_kit::input`（在 `bind_style` 里读主题与 `cx.focus().within`） | 组件 `bind_style` |
+| 焦点环（root 整盒） | 引擎：`StylePatch.focus_ring` 常驻 + `paint_visible = window.is_active() && record.visible` 闸门；kit 不再自绘、不加宽边框 | `ui_kit::input` 的 root `bind_style` 只负责给环，画不画由引擎定 |
 | a11y value/selection/placeholder/readonly/disabled | 引擎自动；kit 只写业务字段 | AccessKit 快照 |
 | 业务校验（必填/格式/重复） | 应用层（读镜像） | 应用层自判 + `App::set_a11y_invalid` 回写 |
 
@@ -730,7 +731,7 @@ pub struct InputSpec {
 | ㉔ | 像素 golden 依赖**宿主 emoji 字体版本**：Windows 基线来自 Segoe UI Emoji（`crates/ui_core/tests/golden/warp/color_emoji_1_light.png`）。Segoe UI Emoji 无国旗字形（`🇨🇳` 渲染成两个字母/单色），Linux 全局字体栈不含 emoji 家族时部分 emoji 走单色轮廓（实测见 §11.7） | `eee0f04e` |
 | ㉕ | COLRv1 只有**单色回退**（swash 0.2.10 只读 COLR v0 记录）：Segoe UI Emoji 幸运地保留 3487 条 v0 base glyph，故 Windows 彩色可用；仅 v1 的字体退回单色并记 `ColorGlyphMonochrome` 诊断 | `eee0f04e` |
 | ㉖ | **caret 矩形按行盒归一**：parley 的 `Cursor::geometry` 返回 `min/max(block, content)` 的并集（Linux 字体下可高于行盒：20 行盒 vs 22 caret），引擎在 `inline_flow::caret_rect` 里把 caret 吸附到**所在行盒**（top = 行顶、height = `LineMetrics.line_height`），保证「行盒 / caret / 占位符 / 滚动步长 / IME 候选框」同一口径（§3.1 约束），并让 ensure-visible 的「留 1 行」在任意字体度量下可达 | P5 收尾（本篇 §11.9） |
-| ㉗ | 输入控件**整盒可点**：引擎新增 press 宿主代理（后续 ㊳ 收敛为 `NodeTree::set_press_focus_target`；press 落在该节点或其后代上时，若没有更近的焦点目标，则聚焦它承载的 editable；该节点不进入 Tab 序、不改变「点控件外失焦」语义）；`input.rs` 的 root 用它代理 padding/border，`kit::ScrollBar` 新增 `ScrollbarOptions::tab_stop(bool)`（输入框的 track/thumb 置 false，动作与拖拽不变）。恢复旧组件「整盒可点」行为，同时每个输入仍只有 editable 一个 Tab 停靠点。**P4-10 起该能力改为显式目标 `NodeTree::set_press_focus_target(host, target)`（建树后回填），见 ㊳** | 终审 round 1 修复（P3-1） |
+| ㉗ | 输入控件**整盒可点**：引擎提供**焦点委托宿主**——`NodeTree::set_focus_delegate(host, FocusDelegate::Node(editable))`（P2 取代旧 press 宿主 API `set_press_focus_target`）；press 落在该宿主或其后代上时，若没有更近的焦点目标，则聚焦该目标 editable 并把落点换算到文本节点局部后置 caret；宿主自身 `Never`、不进 Tab 序。`input.rs` 的 root 用它代理 padding/border，滚动条轨道/滑块默认 `FocusBehavior::Never`（动作与拖拽不变），输入框停靠点 = editable + clear 按钮。恢复旧组件「整盒可点」行为；旧「点控件外失焦」契约已由 C8/C8b 作废（点不可聚焦区域不清焦点，见 `.docs/focus-impl/state.md`） | 终审 round 1 修复（P3-1）；P2/P6 口径更新 |
 | ㉘ | `InputState::validate` **删除**：字段错误只有单一来源——`InputNode` 镜像按引擎文本（清洗后字素簇）+ `InputSpec.max_length` 派生 `TooLong`，业务错误仍由应用层 `InputState::set_error` 注入；`validate` 在生产代码 0 消费者（§5.3 应用层校验未落地），删除避免「按镜像文本 / 按请求文本」双源语义 | 终审 round 1 修复（P4-16） |
 | ㉙ | 彩色字形图集 tile 在上传时**复制 1 纹素边缘色**（padding 语义）：straight-alpha 纹素与 `FILTER = LINEAR` 在分数设备位置/缩放下不再出现「双线性 × straight alpha」导致的边缘偏暗；`render/shaders/contract.md` 增补彩色图集的 padding/纹素语义条目，Windows WARP 的 `golden/color_emoji_1_light.png` 随实现重出 | P4-01（§11.11.3 裁决 1） |
 | ㉚ | 像素用例**缺 emoji 字体 / 无呈现后端默认硬失败**：`color_emoji_glyphs_render_in_color` 与 `golden_color_emoji` 不再「打印 skip 后 return」；只有显式置 `KYTRIX_TEST_SKIP_GPU_PIXELS=1` 才允许跳过，且必须打印可读 reason（用途、限制与更新流程见 `crates/ui_core/tests/golden/README.md`） | P4-02（裁决 2） |
@@ -741,7 +742,7 @@ pub struct InputSpec {
 | ㉟ | IME 光标区写入的**可见性口径统一**：聚焦 editable 必须同时满足 `opacity > 0`、非零尺寸、未被祖先 scroll/clip 完全裁剪，才写 `set_ime_cursor_area`；否则不写（候选窗不再定位到不可见位置）。该口径**只用于 IME 定位**，paint / hit-test / a11y 的既有可见性判定不变（那部分另立任务） | P4-07（裁决 7） |
 | ㊱ | `stale_text` / `line_is_live` 修复路径加**去抖记账**：同一节点在同一帧内只记一次「需修复」，避免逐 tile LRU 淘汰导致每帧 `invalidate_text_line + request_frame` 的理论活锁 | P4-08（裁决 8） |
 | ㊲ | `MissingLabel` 诊断**纳入「有 value 无 label」**：条件不再是 `label.is_none() && value.is_none()`（该条件因 `EditableText::a11y_patch` 恒填 value 而永不触发）；未加 label 的输入框现在会报该诊断 | P4-09（裁决 9） |
-| ㊳ | press 宿主**显式目标 + 按点落 caret**：`NodeTree::set_press_focus_target(host, target)` 由宿主显式指定**唯一**目标 editable（builder 带参版本因 root 先于 editable 构建会成死 API，最终改为 build 后回填）（旧的「DFS 取子树第一个 editable」隐式解析删除），按下时聚焦 `target` 并按落点置 caret；契约约束「一个 press 宿主显式指定一个目标」，多个候选不再由遍历顺序决定（含 P4-11） | P4-10 / P4-11（裁决 10） |
+| ㊳ | **焦点委托宿主 + 按点落 caret**：`NodeTree::set_focus_delegate(host, delegate)` 由宿主显式指定**唯一**目标（`FocusDelegate::Node(target)`；`Auto` = 深度优先第一个可聚焦后代），按下时聚焦解析出的目标并按落点置 caret；契约约束「一个宿主显式指定一个目标」，多个候选不再由遍历顺序决定（含 P4-11）。**P2 起该 API 取代 `set_press_focus_target`（旧名已删除）**，宿主自身可聚焦由 `focus_diagnostics::FocusableDelegateHost` 兜底 | P4-10 / P4-11（裁决 10）；P2/P6 口径更新 |
 | ㊴ | `.gitattributes` **不入库**：`.gitignore` 的 `.*` 规则继续生效，且**不**新增 `!.gitattributes` 豁免；EOL 规则由各开发机按需自行配置（不随仓库分发，根 `CONTRIBUTING.md` 已删除），worktree/远端不依赖该文件 | P4-12（裁决 11） |
 | ㊵ | COLRv1 `numBaseGlyphPaintRecords` 读取后**按表长 clamp**（`min(count, 表中可用记录数)`）再迭代：损坏/恶意字体不再可能迭代 43 亿次，正常字体行为不变 | P4-13（裁决 12） |
 | ㊶ | ScrollBar 极短 track（`visible_lines = 1` 的 16 px）时**最小 thumb 按 track 比例收缩**：`min_thumb` 不再被 `min(track_len)` 截断成 `usable = 0`，拖拽与轨道点击保持可动（滚轮路径不受影响） | P4-14（裁决 13） |
@@ -762,7 +763,7 @@ pub struct InputSpec {
 ```rust
 // 构建
 NodeBuilder::editable_text(spec: EditableSpec) -> Self
-NodeTree::set_press_focus_target(host, target) -> Result<(), EngineError>  // press 宿主显式目标（§11.2 ㉗/㊳）
+NodeTree::set_focus_delegate(host, delegate: FocusDelegate) -> Result<(), EngineError>  // 焦点委托宿主（§11.2 ㉗/㊳）
 // 类型（不暴露 parley）
 text_edit::{TextAffinity, TextCursor, TextSelection, TextEditSnapshot, TextEditMetrics,
             TextEditComposition, EditableSpec, sanitize_text}
@@ -798,7 +799,7 @@ visible_lines,size,submit}`、`InputState`（镜像 + `error`，只读面 + `set
 `InputError{Empty,TooLong,Invalid}`、`InputNode{root,viewport,editable,scrollbar,placeholder_state,
 state,spec}`、`input::build`、`InputNode::{install,release,sync,value,update_value,update_label,
 update_placeholder,clear,set_clearable,set_submit_on_blur}`（`set_clearable(&self, …)`，与其它运行期
-setter 一致）、`kit::ScrollBar` 的 `ScrollbarOptions::tab_stop(bool)`；输入框文本折行模式：多行
+setter 一致）、`kit::ScrollBar` 的轨道/滑块永不进 Tab 序（`FocusBehavior::Never`，P2 删除 `tab_stop` API）；输入框文本折行模式：多行
 `TextWrap::BreakWord`、单行 `TextWrap::NoWrap`（偏差 ㊾）。
 
 ### 11.4 测试与门禁基线（Windows，HEAD `cb965b56` + P5 工作区改动）
@@ -987,7 +988,7 @@ ensure-visible 的「已达」判定改为「clamp 后目标」。二者都不�
 
 | # | 问题 | 修复 | 证据（测试） |
 |---|---|---|---|
-| P3-1 | 点击输入框 padding/border/滚动条 gutter 会清焦点（旧组件整盒可点；对 `submit_on_blur` 字段等同误触提交） | 引擎新增 press 宿主显式目标 `NodeTree::set_press_focus_target`（press 落在该节点或其非焦点后代上时，解析它承载的 editable；该节点不进入 Tab 序，点控件外仍失焦）→ kit root 声明代理；`kit::ScrollBar` 新增 `ScrollbarOptions::tab_stop(bool)`，输入框 track/thumb 置 `false`（动作/拖拽保留）→ 每个输入仍只有 editable 一个 Tab 停靠点 | `ui_kit::clicking_the_control_chrome_focuses_the_editable_without_blurring_it`（焦点/`submit_on_blur` 不触发/IME 不关不重开/无额外帧）、`clicking_the_multiline_padding_and_gutter_focuses_the_editable`、`the_input_contributes_exactly_one_tab_stop`（单行+多行 4 步 Tab 环）、`ui_core::interaction::focus::tests::a_press_host_*`（2 条）；变异 P3-1a/P3-1b 均 RED |
+| P3-1 | 点击输入框 padding/border/滚动条 gutter 会清焦点（旧组件整盒可点；对 `submit_on_blur` 字段等同误触提交） | 引擎提供**焦点委托宿主** `NodeTree::set_focus_delegate`（P2 前身 `set_press_focus_target`；press 落在该节点或其非焦点后代上时解析它承载的 editable；宿主自身不进 Tab 序）→ kit root 声明委托；滚动条轨道/滑块默认 `Never`（动作/拖拽保留）→ 普通输入恰好一个 Tab 停靠点；**C8/C8b 起「点控件外失焦」作废**（点不可聚焦区域不清焦点） | `ui_kit::clicking_the_control_chrome_focuses_the_editable_without_blurring_it`（焦点/`submit_on_blur` 不触发/IME 不关不重开/无额外帧）、`clicking_the_multiline_padding_and_gutter_focuses_the_editable`、`a_plain_input_contributes_exactly_one_sequential_focus_stop`（P5 重命名，原 `the_input_contributes_exactly_one_tab_stop` 收窄到非 clearable）、`ui_core::pointer_on_press_host_focuses_its_delegate_target`、`ui_core::a_press_host_places_the_caret_only_in_the_explicitly_targeted_editable`；变异 P3-1a/P3-1b 均 RED |
 | P3-2 | 失焦不打断 undo 合并组（D7 明文要求） | `EditableText::set_focused` 在焦点变化时 `break_undo_group()` | `ui_core::blurring_breaks_the_undo_group_between_typing_sessions`、`blurred_masked_and_multiline_fields_start_a_new_undo_group`；既有 Enter/导航/粘贴打断与同聚焦会话合并用例不变；变异 RED |
 | P3-3 | 空 label 的可编辑节点把内容文本当 a11y Name（组合期 Name 随 preedit 变化，违反 §4.12） | `effective_label` 只信显式 label：可编辑节点/文本输入角色不再回退到内容文本 | `ui_core::a11y::contract_tests::{an_unlabelled_editable_input_exposes_no_accessible_name, composition_never_changes_the_accessible_name}`（consumer `label()==None`、组合前后 name 恒定）；既有 TextRun/密码掩码/组合期不暴露 preedit 契约全绿；变异 RED |
 | P4-1 | 本表 ⑨ 与实现相反 | 重写 ⑨（见上） | — |
@@ -1012,8 +1013,8 @@ ensure-visible 的「已达」判定改为「clamp 后目标」。二者都不�
 | gallery `--theme-check` | **PASS：Dark/Light/Dark 0 failure** |
 | gallery `--probe --auto-close=18` | **exit 0**（输入几何与 P5 一致：input0 root 300×30 / editable 286×28；input3 滚动条 track 4 px） |
 
-**变异自检（8/8 RED，先改后还原并 SHA256 逐字节校验）**：P3-1a（去 root press 代理）、P3-1b（滚动条
-`tab_stop` 恢复）、P3-2（去 `break_undo_group`）、P3-3（恢复内容文本回退）、P4-2（kind 恒 Glyph）、
+**变异自检（8/8 RED，先改后还原并 SHA256 逐字节校验）**：P3-1a（去 root 焦点委托）、P3-1b（滚动条
+`tab_stop` 恢复；该 API 已在 P2 焦点重构删除，此条为当时记录）、P3-2（去 `break_undo_group`）、P3-3（恢复内容文本回退）、P4-2（kind 恒 Glyph）、
 P4-3（彩色页逐窗口入队改成跳过有渲染器的窗口）、P4-4a（恢复 `last_placeholder` 潜伏写）、
 P4-6（恒 `mirror_dirty=true`）→ 目标测试全部变红，每项 `restored_identical=True`。脚本/日志
 `.review/text-input/fix-mutate.ps1`、`fix-mutations.log`。
@@ -1039,7 +1040,7 @@ P4-6（恒 `mirror_dirty=true`）→ 目标测试全部变红，每项 `restored
 | P4-07 | IME 光标区可见性口径统一：`opacity > 0` + 非零尺寸 + 未被裁剪 | `text_edit.rs`（`sync_ime_cursor_area`）；㉟ |
 | P4-08 | `stale_text` / `line_is_live` 修复路径加去抖记账（一节点一帧一次） | `paint/pass.rs`、`app/frame.rs`；㊱ |
 | P4-09 | `MissingLabel` 诊断纳入「有 value 无 label」的可编辑节点 | `a11y/tree.rs`；㊲ |
-| P4-10 / P4-11 | `NodeTree::set_press_focus_target(host, target)`：宿主**显式指定唯一目标** + 按点落 caret；「一个 press 宿主一个目标」成文 | `node/tree.rs`、`interaction/focus.rs`、`app/input.rs`、`ui_kit/src/kit/input.rs`、引擎设计 §1.3；㊳ |
+| P4-10 / P4-11 | `NodeTree::set_focus_delegate(host, delegate)`（P2 前身 `set_press_focus_target(host, target)`）：宿主**显式指定唯一目标** + 按点落 caret；「一个宿主一个目标」成文 | `node/tree.rs`、`focus/behavior.rs`、`focus/traversal.rs`、`app/input.rs`、`ui_kit/src/kit/input.rs`、引擎设计 §1.3；㊳ |
 | P4-12 | `.gitattributes` **不跟踪**（不加 `!.gitattributes`），EOL 规则由各开发机按需配置、不随仓库分发 | ㊴ |
 | P4-13 | COLRv1 `numBaseGlyphPaintRecords` **按表长 clamp** 后再迭代 | `text/raster.rs`；㊵ |
 | P4-14 | ScrollBar 极短 track 的**最小 thumb 按 track 比例收缩** | `ui_kit/src/kit/scroll_bar.rs`；㊶ |

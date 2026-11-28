@@ -3219,7 +3219,7 @@ pub(crate) fn sync_ime_cursor_area(app: &mut App, window: WindowId) {
         clear_managed_ime_cursor_area(app, window);
         return;
     }
-    let focused = app.focused(window);
+    let focused = app.focus(window).node;
     let editable_focused = focused.and_then(|node| {
         let tree = app.window(window)?.tree();
         (tree.editable(node).is_some() && ime_cursor_area_visible(tree, node)).then_some(node)
@@ -3324,7 +3324,7 @@ fn ime_cursor_request(app: &App, window: WindowId, node: NodeId) -> Option<(Node
 }
 
 pub(crate) fn cancel_composition_on_focus_loss(app: &mut App, window: WindowId) {
-    let Some(node) = app.focused(window) else {
+    let Some(node) = app.focus(window).node else {
         return;
     };
     let _ = cancel_composition(app, window, node);
@@ -3422,7 +3422,7 @@ pub(crate) fn pointer_move(
         return false;
     };
     let node = press.node;
-    if app.focused(window) != Some(node) || !editable_accepts_pointer(app, window, node) {
+    if app.focus(window).node != Some(node) || !editable_accepts_pointer(app, window, node) {
         cancel_pointer_press(app, window);
         return false;
     }
@@ -3447,7 +3447,7 @@ pub(crate) fn pointer_release(app: &mut App, window: WindowId, position: Logical
     let Some(press) = text_pointer_press(app, window) else {
         return false;
     };
-    if app.focused(window) != Some(press.node) {
+    if app.focus(window).node != Some(press.node) {
         cancel_pointer_press(app, window);
         return false;
     }
@@ -3820,7 +3820,7 @@ struct KeyContext {
 }
 
 pub(crate) fn focused_node(app: &App, window: WindowId) -> Option<NodeId> {
-    let node = app.focused(window)?;
+    let node = app.focus(window).node?;
     let tree = app.window(window)?.tree();
     let editable = tree.editable(node)?;
     (!editable.spec().disabled).then_some(node)
@@ -3871,7 +3871,7 @@ pub(crate) fn resume_after_owner_release(app: &mut App) {
     let windows: Vec<WindowId> = app.windows().map(|(window, _)| window).collect();
     let mut marked = false;
     for window in windows {
-        let Some(focused) = app.focused(window) else {
+        let Some(focused) = app.focus(window).node else {
             continue;
         };
         if let Some(target) = app.window_mut(window) {
@@ -4079,7 +4079,7 @@ pub(crate) fn ensure_visible(app: &mut App, window: WindowId) {
                 geometry.multiline,
                 line_height,
             )?;
-            let target = clamp_reveal_target(&slot, geometry.viewport, candidate);
+            let target = scroll::clamp_reveal(&slot, geometry.viewport, candidate);
             reveal_keeps_focus_visible(&slot, geometry.viewport, geometry.focus, target)
                 .then_some(target)
         })
@@ -4088,7 +4088,7 @@ pub(crate) fn ensure_visible(app: &mut App, window: WindowId) {
         set_reveal(app, window, node, Some(geometry.key));
         return;
     };
-    let target = clamp_reveal_target(&slot, geometry.viewport, wanted);
+    let target = scroll::clamp_reveal(&slot, geometry.viewport, wanted);
     if target == slot.offset {
         set_reveal(app, window, node, Some(geometry.key));
         return;
@@ -4207,54 +4207,24 @@ fn reveal_offset(
     multiline: bool,
     line_height: LogicalPx,
 ) -> Option<LogicalPoint> {
-    let horizontal = if slot.axes.horizontal() && (!multiline || slot.axes.vertical()) {
-        let available = viewport.size.width;
-        let margin = px(CARET_REVEAL_MARGIN_X).min(available * 0.25);
-        let left = slot.offset.x + viewport.origin.x + margin;
-        let right = slot.offset.x + viewport.origin.x + available - margin;
-        if caret.origin.x < left {
-            Some(slot.offset.x + (caret.origin.x - left))
-        } else if caret.max().x > right {
-            Some(slot.offset.x + (caret.max().x - right))
-        } else {
-            None
-        }
+    let available_x = viewport.size.width;
+    let x_margin = px(CARET_REVEAL_MARGIN_X).min(available_x * 0.25);
+    let available_y = viewport.size.height;
+    let y_margin = line_height.max(px(1.0));
+    let y_margin = y_margin.min(((available_y - y_margin) * 0.5).max(LogicalPx::ZERO));
+    let axes = scroll::reveal_axes(slot, viewport, caret, LogicalPoint::new(x_margin, y_margin));
+    let horizontal = slot.axes.horizontal() && (!multiline || slot.axes.vertical());
+    let x = if horizontal {
+        axes.x.unwrap_or(slot.offset.x)
     } else {
-        None
+        slot.offset.x
     };
-    let vertical = if slot.axes.vertical() {
-        let available = viewport.size.height;
-        let margin = line_height.max(px(1.0));
-        let margin = margin.min(((available - margin) * 0.5).max(LogicalPx::ZERO));
-        let top = slot.offset.y + viewport.origin.y + margin;
-        let bottom = slot.offset.y + viewport.origin.y + available - margin;
-        if caret.origin.y < top {
-            Some(slot.offset.y + (caret.origin.y - top))
-        } else if caret.max().y > bottom {
-            Some(slot.offset.y + (caret.max().y - bottom))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let x = horizontal.unwrap_or(slot.offset.x);
-    let y = if multiline || horizontal.is_none() {
-        vertical.unwrap_or(slot.offset.y)
+    let y = if multiline || axes.x.is_none() {
+        axes.y.unwrap_or(slot.offset.y)
     } else {
         slot.offset.y
     };
-    (horizontal.is_some() || vertical.is_some()).then_some(LogicalPoint::new(x, y))
-}
-
-fn clamp_reveal_target(
-    slot: &crate::interaction::ScrollSlot,
-    viewport: LogicalRect,
-    target: LogicalPoint,
-) -> LogicalPoint {
-    let mut probe = *slot;
-    probe.offset = target;
-    scroll::clamp_offset(&probe, viewport.size)
+    (x != slot.offset.x || y != slot.offset.y).then_some(LogicalPoint::new(x, y))
 }
 
 fn reveal_keeps_focus_visible(
@@ -4275,7 +4245,7 @@ fn reveal_keeps_focus_visible(
 }
 
 fn focused_editable(app: &App, window: WindowId) -> Option<KeyContext> {
-    let node = app.focused(window)?;
+    let node = app.focus(window).node?;
     let tree = app.window(window)?.tree();
     let editable = tree.editable(node)?;
     if editable.spec().disabled {

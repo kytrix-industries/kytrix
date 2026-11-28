@@ -1,4 +1,4 @@
-use ui_core::{app::App, error::EngineError, event::Event, node::id::NodeId, window::WindowId};
+use ui_core::{app::App, error::EngineError, node::id::NodeId, window::WindowId};
 
 use crate::search::SearchFilter;
 
@@ -26,8 +26,6 @@ pub(crate) trait PageView {
     ) -> Result<(), EngineError>;
 
     fn sync(&mut self, app: &mut App) -> Result<(), EngineError>;
-
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool;
 
     fn release(&mut self, app: &mut App);
 

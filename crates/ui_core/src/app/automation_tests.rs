@@ -3,6 +3,7 @@ use std::{cell::Cell, rc::Rc};
 use super::App;
 use crate::{
     event::{Action, InputEvent, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     node::builder::NodeBuilder,
     paint::{
@@ -51,6 +52,7 @@ fn injected_input_should_take_the_platform_path() {
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(80.0), px(40.0)))
         .paint(background())
         .on_click(Action::custom("automation.hit"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     app.window_mut(window)

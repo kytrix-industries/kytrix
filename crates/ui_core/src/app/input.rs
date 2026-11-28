@@ -5,12 +5,16 @@ use smallvec::SmallVec;
 use super::{App, ClickRecord};
 use crate::{
     event::{
-        Action, ActionSource, Event, InputEvent, InputOutcome, KeyCode, KeyState, Modifiers,
+        Action, ActionSource, Event, InputEvent, InputOutcome, Key, KeyCode, KeyState, Modifiers,
         PointerButton, ScrollPhase, ScrollUnit,
+    },
+    focus::{
+        record::{FocusOptions, FocusOrigin},
+        traversal,
     },
     interaction::{
         ActionCtx, DragInfo, DragPhase, DragSession, DragState, InputThresholds, PendingDrag,
-        PressRecord, ScrollHandle, drag as drag_util, focus, scroll,
+        PressRecord, ScrollHandle, drag as drag_util, scroll, target,
     },
     layout::hit_test::HitResult,
     math::{LogicalPoint, LogicalPx},
@@ -46,7 +50,7 @@ pub(crate) fn dispatch_action_focused(
     action: Action,
     source: ActionSource,
 ) -> bool {
-    let Some(node) = app.focused(window) else {
+    let Some(node) = app.focus(window).node else {
         return false;
     };
     app.dispatch_action(window, node, action, source)
@@ -124,7 +128,7 @@ pub(crate) fn dispatch_input_tracked(
     {
         target.note_pointer_position(position);
     }
-    app.validate_focus(window);
+    crate::focus::repair::repair(app, window);
     match event {
         InputEvent::PointerEnter {
             position,
@@ -220,11 +224,10 @@ pub(crate) fn on_pointer_down(
         == crate::popup::dismiss::PressRouting::Consume
     {
         if let Some(target) = app.windows.get_mut(&window) {
-            let pointer = target.pointer_mut();
-            pointer.press = None;
-            pointer.pending_drag = None;
-            pointer.suppress_release = true;
+            target.pointer_mut().pending_drag = None;
+            target.pointer_mut().suppress_release = true;
         }
+        clear_press(app, window);
         return true;
     }
     crate::text_edit::cancel_pointer_press(app, window);
@@ -239,31 +242,43 @@ pub(crate) fn on_pointer_down(
         let pointer = target.pointer_mut();
         pointer.modifiers = modifiers;
         pointer.last_hit = hit;
-        pointer.press = Some(PressRecord {
+    }
+    set_press(
+        app,
+        window,
+        Some(PressRecord {
             node: hit.map(|result| result.node),
             position,
             button,
             at: timestamp,
-        });
-    }
+        }),
+    );
     update_hover(app, window, hit.map(|result| result.node));
     if button.is_primary()
         && let Some(result) = hit
-        && let Some(enabled) = app.windows.get(&window).and_then(|target| {
-            target
-                .tree()
-                .editable(result.node)
-                .map(|editable| !editable.spec().disabled)
-        })
+        && app
+            .windows
+            .get(&window)
+            .is_some_and(|target| target.tree().editable(result.node).is_some())
     {
-        if enabled {
+        if app
+            .windows
+            .get(&window)
+            .is_some_and(|target| traversal::focusable(target, result.node))
+        {
             let count = if modifiers.is_empty() {
                 app.click_count(window, result.node, position, button, timestamp)
             } else {
                 1
             };
             outcome.click_count = count;
-            let _ = app.set_focus(window, Some(result.node));
+            let _ = crate::app::focus::set_focus_with_options(
+                app,
+                window,
+                Some(result.node),
+                FocusOrigin::Pointer,
+                FocusOptions::default(),
+            );
             if crate::text_edit::pointer_press(
                 app,
                 window,
@@ -282,13 +297,21 @@ pub(crate) fn on_pointer_down(
         let press_target = app.windows.get(&window).and_then(|target| {
             let result = hit?;
             let tree = target.tree();
-            let focus_target = focus::nearest_focusable(tree, result.node)?;
+            let focus_target = traversal::nearest_focusable(target, result.node)?;
             let text_target = (tree.editable(focus_target).is_some()
                 && tree.is_ancestor(result.node, focus_target))
             .then_some(focus_target);
             Some((focus_target, text_target))
         });
-        app.set_focus(window, press_target.map(|(focus_target, _)| focus_target));
+        if let Some((focus_target, _)) = press_target {
+            let _ = crate::app::focus::set_focus_with_options(
+                app,
+                window,
+                Some(focus_target),
+                FocusOrigin::Pointer,
+                FocusOptions::default(),
+            );
+        }
         if let Some(text_target) = press_target.and_then(|(_, text_target)| text_target) {
             let count = if modifiers.is_empty() {
                 app.click_count(window, text_target, position, button, timestamp)
@@ -316,7 +339,7 @@ pub(crate) fn on_pointer_down(
     }
     if button.is_primary() {
         let drag = app.windows.get(&window).and_then(|target| {
-            hit.and_then(|result| focus::drag_target(target.tree(), result.node))
+            hit.and_then(|result| target::drag_target(target.tree(), result.node))
         });
         if let Some((node, action)) = drag
             && let Some(target) = app.windows.get_mut(&window)
@@ -433,9 +456,9 @@ pub(crate) fn on_pointer_up(
     outcome.hit = hit;
     if suppressed {
         if let Some(target) = app.windows.get_mut(&window) {
-            target.pointer_mut().press = None;
             target.pointer_mut().pending_drag = None;
         }
+        clear_press(app, window);
         return true;
     }
     if let Some(target) = app.windows.get_mut(&window) {
@@ -446,15 +469,11 @@ pub(crate) fn on_pointer_up(
     let text_press = crate::text_edit::text_pointer_press(app, window).is_some();
     if button.is_primary() {
         if crate::text_edit::pointer_release(app, window, position) {
-            if let Some(target) = app.windows.get_mut(&window) {
-                target.pointer_mut().press = None;
-            }
+            clear_press(app, window);
             return true;
         }
         if text_press {
-            if let Some(target) = app.windows.get_mut(&window) {
-                target.pointer_mut().press = None;
-            }
+            clear_press(app, window);
             return false;
         }
     }
@@ -468,9 +487,7 @@ pub(crate) fn on_pointer_up(
     });
     if let Some(session) = session {
         app.capture_requests.insert(window, false);
-        if let Some(target) = app.windows.get_mut(&window) {
-            target.pointer_mut().press = None;
-        }
+        clear_press(app, window);
         let delta = session.delta();
         let action = session.action;
         if app.dispatch_action_with_hit(
@@ -489,14 +506,7 @@ pub(crate) fn on_pointer_up(
         }
         return false;
     }
-    let press = app.windows.get_mut(&window).and_then(|target| {
-        let pointer = target.pointer_mut();
-        if pointer.press.is_some_and(|press| press.button == button) {
-            pointer.press.take()
-        } else {
-            None
-        }
-    });
+    let press = take_press(app, window, button);
     let Some(press) = press else {
         return false;
     };
@@ -525,7 +535,7 @@ pub(crate) fn on_pointer_up(
     let target_action = app
         .windows
         .get(&window)
-        .and_then(|target| focus::action_target(target.tree(), press_node));
+        .and_then(|target| target::action_target(target.tree(), press_node));
     if let Some((node, action)) = target_action {
         let handled = app.dispatch_action_with_hit(
             window,
@@ -554,7 +564,6 @@ pub(crate) fn on_pointer_leave(app: &mut App, window: WindowId, modifiers: Modif
         pointer.modifiers = modifiers;
         capture = pointer.capture.is_some();
         if !capture {
-            pointer.press = None;
             pointer.pending_drag = None;
         }
         if pointer.cursor != Cursor::Default {
@@ -564,6 +573,7 @@ pub(crate) fn on_pointer_leave(app: &mut App, window: WindowId, modifiers: Modif
     }
     if !capture {
         crate::text_edit::cancel_pointer_press(app, window);
+        clear_press(app, window);
     }
     update_hover(app, window, None);
     if changed {
@@ -620,6 +630,21 @@ pub(crate) fn on_key(
     match state {
         KeyState::Down => {
             app.held_keys.entry(window).or_default().insert(code);
+            let plain_key = Key::from_code(code).is_none_or(|key| !key.is_modifier())
+                && !modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
+            if plain_key {
+                let changed = app
+                    .windows
+                    .get_mut(&window)
+                    .is_some_and(|target| target.modality_mut().note_keyboard_event());
+                let has_focus = app
+                    .windows
+                    .get(&window)
+                    .is_some_and(|target| target.effective_focus().is_some());
+                if changed && has_focus {
+                    crate::focus::apply::refresh_visible(app, window);
+                }
+            }
         }
         KeyState::Up => {
             if let Some(held) = app.held_keys.get_mut(&window) {
@@ -645,21 +670,18 @@ pub(crate) fn on_key(
     }
     if !repeat {
         if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
-            let focused = app.focused(window);
+            let focused = app.focus(window).node;
             let activation = app.windows.get(&window).and_then(|target| {
                 focused
                     .filter(|node| crate::app::focus::in_input_scope(app, window, *node))
-                    .and_then(|node| focus::action_target(target.tree(), node))
+                    .and_then(|node| target::action_target(target.tree(), node))
             });
             if let Some((node, action)) = activation {
                 let handled = app.dispatch_action_with_hit(
                     window,
                     node,
                     action.clone(),
-                    ActionSource::Click {
-                        click_count: 1,
-                        button: PointerButton::Primary,
-                    },
+                    ActionSource::Activate,
                     None,
                     modifiers,
                 );
@@ -670,7 +692,7 @@ pub(crate) fn on_key(
                 return false;
             }
         }
-        let focused = app.focused(window);
+        let focused = app.focus(window).node;
         let mut scoped_actions: SmallVec<[Action; 4]> = SmallVec::new();
         if let Some(focused) = focused
             && let Some(tree) = app.windows.get(&window).map(Window::tree)
@@ -749,7 +771,7 @@ fn default_key_scroll(app: &mut App, window: WindowId, code: KeyCode) -> bool {
     let Some(key) = Key::from_code(code) else {
         return false;
     };
-    let Some(focused) = app.focused(window) else {
+    let Some(focused) = app.focus(window).node else {
         return false;
     };
     let Some(target) = app.windows.get(&window) else {
@@ -895,33 +917,69 @@ pub(crate) fn cancel_pointer_session(app: &mut App, window: WindowId) {
     }
     if let Some(target) = app.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
-        pointer.press = None;
         pointer.pending_drag = None;
         pointer.suppress_release = false;
         pointer.cursor = Cursor::Default;
     }
+    clear_press(app, window);
     update_hover(app, window, None);
 }
 
-pub(crate) fn hover_chain(
-    tree: &crate::node::tree::NodeTree,
-    node: Option<NodeId>,
-) -> SmallVec<[NodeId; 8]> {
-    let mut chain = SmallVec::new();
-    let mut cursor = node;
-    while let Some(current) = cursor {
-        if tree.get(current).is_err() {
-            break;
-        }
-        chain.push(current);
-        cursor = tree.get(current).ok().and_then(|target| target.parent());
+fn set_press(app: &mut App, window: WindowId, press: Option<PressRecord>) {
+    let previous = {
+        let Some(target) = app.windows.get_mut(&window) else {
+            return;
+        };
+        let previous = target.press_style_target();
+        target.pointer_mut().press = press;
+        previous
+    };
+    note_press_change(app, window, previous);
+}
+
+pub(crate) fn clear_press(app: &mut App, window: WindowId) {
+    set_press(app, window, None);
+}
+
+fn take_press(app: &mut App, window: WindowId, button: PointerButton) -> Option<PressRecord> {
+    let (taken, previous) = {
+        let target = app.windows.get_mut(&window)?;
+        let previous = target.press_style_target();
+        let taken = if target
+            .pointer()
+            .press
+            .is_some_and(|press| press.button == button)
+        {
+            target.pointer_mut().press.take()
+        } else {
+            None
+        };
+        (taken, previous)
+    };
+    note_press_change(app, window, previous);
+    taken
+}
+
+fn note_press_change(app: &mut App, window: WindowId, previous: Option<NodeId>) {
+    let Some(target) = app.windows.get_mut(&window) else {
+        return;
+    };
+    let next = target.press_style_target();
+    if previous == next {
+        return;
     }
-    chain.reverse();
-    chain
+    let tree = target.tree_mut();
+    let previous_chain = crate::interaction::style::chain(tree, previous);
+    let next_chain = crate::interaction::style::chain(tree, next);
+    let marked = crate::interaction::style::invalidate_press(tree, &previous_chain, &next_chain);
+    app.store.mark_press_readers_dirty();
+    if marked > 0 {
+        app.request_frame();
+    }
 }
 
 fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
-    let (left, entered) = {
+    let (old_chain, new_chain) = {
         let Some(target) = app.windows.get(&window) else {
             return;
         };
@@ -936,39 +994,27 @@ fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
         if previous == next {
             return;
         }
-        let old = hover_chain(tree, previous);
-        let new = hover_chain(tree, next);
-        let left: Vec<NodeId> = old
-            .iter()
-            .rev()
-            .filter(|node| !new.contains(node))
-            .copied()
-            .collect();
-        let entered: Vec<NodeId> = new
-            .iter()
-            .filter(|node| !old.contains(node))
-            .copied()
-            .collect();
-        (left, entered)
+        (
+            crate::interaction::style::chain(tree, previous),
+            crate::interaction::style::chain(tree, next),
+        )
     };
+    let left: Vec<NodeId> = old_chain
+        .iter()
+        .filter(|node| !new_chain.contains(node))
+        .copied()
+        .collect();
+    let entered: Vec<NodeId> = new_chain
+        .iter()
+        .rev()
+        .filter(|node| !old_chain.contains(node))
+        .copied()
+        .collect();
     if let Some(target) = app.windows.get_mut(&window) {
         target.pointer_mut().hovered = next;
-        let marked: SmallVec<[NodeId; 8]> = left
-            .iter()
-            .chain(entered.iter())
-            .copied()
-            .filter(|node| {
-                target
-                    .tree()
-                    .get(*node)
-                    .is_ok_and(|slot| slot.has_bindings())
-            })
-            .collect();
-        for node in marked {
-            target.tree_mut().mark_bind(node);
-            target.tree_mut().mark_paint(node);
-        }
+        crate::interaction::style::invalidate_hover(target.tree_mut(), &old_chain, &new_chain);
     }
+    app.store.mark_hover_readers_dirty();
     app.events.push(
         window,
         Event::HoverChanged {
@@ -997,17 +1043,18 @@ pub(crate) fn cleanup_removed_pointer_state(
     app: &mut App,
     window: WindowId,
     removed: &ahash::HashSet<NodeId>,
-    removed_hover_chain: Option<SmallVec<[NodeId; 8]>>,
+    removed_hover_chain: Option<crate::interaction::style::Chain>,
+    removed_press_chain: Option<crate::interaction::style::Chain>,
 ) {
     if crate::text_edit::text_pointer_press(app, window)
         .is_some_and(|press| removed.contains(&press.node))
     {
         crate::text_edit::cancel_pointer_press(app, window);
     }
-    let Some(target) = app.windows.get_mut(&window) else {
-        return;
-    };
     {
+        let Some(target) = app.windows.get_mut(&window) else {
+            return;
+        };
         let pointer = target.pointer_mut();
         if pointer
             .press
@@ -1035,25 +1082,21 @@ pub(crate) fn cleanup_removed_pointer_state(
             pointer.scroll_session = None;
         }
     }
+    if let Some(chain) = removed_press_chain {
+        if let Some(target) = app.windows.get_mut(&window) {
+            crate::interaction::style::invalidate_press(target.tree_mut(), &chain, &[]);
+        }
+        app.store.mark_press_readers_dirty();
+    }
     let Some(chain) = removed_hover_chain else {
         return;
     };
-    target.pointer_mut().hovered = None;
-    let marked: SmallVec<[NodeId; 8]> = chain
-        .iter()
-        .copied()
-        .filter(|node| {
-            target
-                .tree()
-                .get(*node)
-                .is_ok_and(|slot| slot.has_bindings())
-        })
-        .collect();
-    for node in marked {
-        target.tree_mut().mark_bind(node);
-        target.tree_mut().mark_paint(node);
+    if let Some(target) = app.windows.get_mut(&window) {
+        target.pointer_mut().hovered = None;
+        crate::interaction::style::invalidate_hover(target.tree_mut(), &chain, &[]);
     }
-    let left: Vec<NodeId> = chain.iter().rev().copied().collect();
+    app.store.mark_hover_readers_dirty();
+    let left: Vec<NodeId> = chain.to_vec();
     app.events.push(
         window,
         Event::HoverChanged {
@@ -1077,7 +1120,7 @@ fn update_cursor(app: &mut App, window: WindowId, hit: Option<HitResult>) {
         if editable {
             Cursor::Text
         } else {
-            focus::resolve_cursor(tree, hit.map(|result| result.node))
+            target::resolve_cursor(tree, hit.map(|result| result.node))
         }
     });
     let mut changed = false;

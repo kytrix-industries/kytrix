@@ -967,7 +967,6 @@ pub(super) fn build_canvas(
                 .min_height_0()
                 .build(),
         )
-        .tab_stop(false)
         .bind_style(move |read| {
             let _ = theme.appearance(read);
             StylePatch::default()

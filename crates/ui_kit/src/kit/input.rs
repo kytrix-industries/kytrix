@@ -11,6 +11,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::Action,
+    focus::behavior::FocusDelegate,
     interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalPx, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
@@ -32,14 +33,12 @@ use crate::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions, detach_proxy},
         size::UnifiedSizable,
     },
-    theme::{components::ControlSize, handle::ThemeHandle, role::Role},
+    theme::{components::ControlSize, focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 
 const CORNER_RADIUS: f32 = 4.0;
 
 const SCROLLBAR_GUTTER: f32 = 6.0;
-
-const SCROLLBAR_FOCUS_OPACITY: f32 = 0.5;
 
 const SINGLE_LINE_TRAILING_INSET: f32 = 5.0;
 
@@ -303,15 +302,15 @@ pub fn build(
         .style(root_style)
         .paint(root_paint)
         .id(format_smolstr!("{name}.root"))
-        .tab_stop(false)
         .bind_style(move |cx| {
             let state = cx.read(&style_state);
+            let focus = cx.focus();
             let colors = style_theme.components(cx).input;
             let border_color = if disabled {
                 colors.border.disabled
             } else if state.error().is_some() {
                 style_theme.role(cx, Role::StatusDangerBorder)
-            } else if state.is_focused() {
+            } else if focus.within {
                 colors.border.focused
             } else {
                 colors.border.normal
@@ -331,6 +330,7 @@ pub fn build(
                 } else {
                     ui_core::paint::style::Cursor::Text
                 }),
+                focus_ring: Some(focus_ring(cx, &style_theme)),
                 ..StylePatch::default()
             }
         })
@@ -361,7 +361,6 @@ pub fn build(
     let viewport = NodeBuilder::boxed()
         .style(viewport_style)
         .id(format_smolstr!("{name}.viewport"))
-        .tab_stop(false)
         .build(tree, root)
         .expect("input: viewport mounts under the fresh root");
 
@@ -409,7 +408,7 @@ pub fn build(
         .bind_style(move |cx| {
             cx.read(&style_state);
             StylePatch {
-                interactive: Some(!disabled),
+                interactive: disabled.then_some(false),
                 cursor: Some(if disabled {
                     ui_core::paint::style::Cursor::NotAllowed
                 } else {
@@ -420,7 +419,7 @@ pub fn build(
         })
         .build(tree, viewport)
         .expect("input: editable text mounts under the fresh viewport");
-    tree.set_press_focus_target(root, editable)
+    tree.set_focus_delegate(root, FocusDelegate::Node(editable))
         .expect("input: the press host targets the editable it just built");
 
     InputNode {
@@ -620,7 +619,7 @@ impl InputNode {
         changed |= self.sync_placeholder(app, window);
         changed |= self.sync_layout(app, window);
         changed |= self.sync_invalid(app, window);
-        changed |= self.sync_scroll(app, window, snapshot.focused);
+        changed |= self.sync_scroll(app, window);
         changed |= self.sync_clear_button(app);
         if blur_submit && let Some(submit) = &self.spec.submit {
             changed |= app.dispatch_action(
@@ -673,11 +672,7 @@ impl InputNode {
             self.theme.clone(),
             format_smolstr!("{}.scrollbar", self.spec.name),
             ScrollbarAxis::Vertical,
-            ScrollbarOptions::default()
-                .hover()
-                .inset(size.padding_x)
-                .focus_opacity(SCROLLBAR_FOCUS_OPACITY)
-                .tab_stop(false),
+            ScrollbarOptions::default().hover().inset(size.padding_x),
         );
         {
             let Some(target) = app.window_mut(window) else {
@@ -820,7 +815,7 @@ impl InputNode {
             .unwrap_or(false)
     }
 
-    fn sync_scroll(&self, app: &mut App, window: WindowId, focused: bool) -> bool {
+    fn sync_scroll(&self, app: &mut App, window: WindowId) -> bool {
         let Some(handle) = self.scroll_handle.get() else {
             return false;
         };
@@ -858,7 +853,6 @@ impl InputNode {
             changed = true;
         }
         if let Some(scrollbar) = self.scrollbar.borrow().as_ref() {
-            changed |= scrollbar.set_focused(app, focused);
             changed |= scrollbar.sync(app).unwrap_or(false);
         }
         changed
@@ -1022,6 +1016,7 @@ mod tests {
         app::App,
         error::EngineError,
         event::{Action, ImeEvent, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalPx, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeKind},
@@ -1032,7 +1027,7 @@ mod tests {
         },
         test_support::{
             app::TestApp,
-            record::{PrimitiveKind, QuadRecord},
+            record::{FrameRecord, PrimitiveKind, QuadRecord},
         },
         window::WindowId,
     };
@@ -1317,8 +1312,8 @@ mod tests {
             self.drain();
         }
 
-        fn focused(&self) -> Option<NodeId> {
-            self.app.app().focused(self.window())
+        fn focus_state(&self) -> ui_core::focus::FocusState {
+            self.app.app().focus(self.window())
         }
 
         fn frame_index(&self) -> ui_core::window::FrameIndex {
@@ -1352,6 +1347,18 @@ mod tests {
 
     fn resolved(color: Color) -> [f32; 4] {
         ColorResolver.resolve(color).components
+    }
+
+    fn ring_quads(record: &FrameRecord, node: NodeId) -> Vec<QuadRecord> {
+        let Some(frame) = record.frame.as_ref() else {
+            return Vec::new();
+        };
+        frame
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node && quad.fill.is_transparent() && quad.border.is_some())
+            .copied()
+            .collect()
     }
 
     #[test]
@@ -1481,7 +1488,7 @@ mod tests {
         );
         harness.focus();
         assert_eq!(
-            harness.app.app().focused(harness.window()),
+            harness.app.app().focus(harness.window()).node,
             Some(harness.node.editable)
         );
         harness.type_text("x");
@@ -1509,6 +1516,44 @@ mod tests {
     }
 
     #[test]
+    fn a_clearable_input_keeps_the_clear_button_as_its_own_focus_stop() {
+        let mut harness = harness(spec(), "text");
+        assert!(harness.node.set_clearable(harness.app.app_mut(), true));
+        harness.drain();
+        let window = harness.window();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(harness.node.editable),
+            "输入控件自身的唯一停靠点是 editable（root/viewport/滚动条不占）"
+        );
+        let clear = harness.clear_button_node();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(clear),
+            "清空按钮是独立 Button，仍占自己的停靠点（清除功能的唯一键盘路径）"
+        );
+    }
+
+    #[test]
+    fn the_input_focus_stops_report_no_focus_diagnostics() {
+        let mut harness = harness(spec(), "text");
+        assert!(harness.node.set_clearable(harness.app.app_mut(), true));
+        harness.drain();
+        let window = harness.window();
+        let editable = harness.node.editable;
+        let clear = harness.clear_button_node();
+        for node in [editable, clear] {
+            assert!(harness.app.app_mut().set_focus(window, Some(node)));
+            harness.drain();
+            let diagnostics = harness.app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "输入停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn blur_dispatches_the_submit_action_once() {
         let hits = Rc::new(Cell::new(0));
         let submit = Action::Custom(SmolStr::new_static("test.submit"));
@@ -1527,8 +1572,19 @@ mod tests {
         assert!(harness.node.set_submit_on_blur(true));
         harness.focus();
         harness.type_text("abc");
+        let root = harness.root_bounds();
+        harness.click_point(LogicalPoint::new(
+            root.origin.x + root.size.width * 0.5,
+            root.max().y + px(20.0),
+        ));
+        assert_eq!(
+            harness.focus_state().node,
+            Some(harness.node.editable),
+            "点击不可聚焦区域不清焦点（C8）"
+        );
+        assert_eq!(hits.get(), 0, "点空白不得触发 submit_on_blur（C8b）");
         harness.blur();
-        assert_eq!(hits.get(), 1, "失焦派发一次 submit");
+        assert_eq!(hits.get(), 1, "焦点真正移走时 submit 恰好一次");
         harness.drain();
         assert_eq!(hits.get(), 1, "再同步不重复派发");
     }
@@ -1551,7 +1607,7 @@ mod tests {
             .on_action(submit, move |_ctx| counter.set(counter.get() + 1));
         assert!(harness.node.set_submit_on_blur(true));
         harness.drain();
-        assert_eq!(harness.focused(), None, "前置：控件未聚焦");
+        assert_eq!(harness.focus_state().node, None, "前置：控件未聚焦");
 
         let root = harness.root_bounds();
         let center_y = root.origin.y + root.size.height * 0.5;
@@ -1560,7 +1616,7 @@ mod tests {
 
         harness.click_point(padding);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击内边距必须让 editable 获得焦点"
         );
@@ -1574,7 +1630,7 @@ mod tests {
 
         harness.click_point(border);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击边框必须保持 editable 焦点"
         );
@@ -1611,7 +1667,7 @@ mod tests {
             editable.origin.y + editable.size.height * 0.5,
         ));
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击文本区仍聚焦 editable"
         );
@@ -1621,8 +1677,12 @@ mod tests {
             root.origin.x + root.size.width * 0.5,
             root.max().y + px(20.0),
         ));
-        assert_eq!(harness.focused(), None, "点击控件外必须照旧失焦");
-        assert_eq!(hits.get(), 1, "真正的失焦只提交一次");
+        assert_eq!(
+            harness.focus_state().node,
+            Some(harness.node.editable),
+            "点击不可聚焦区域不清焦点（C8）"
+        );
+        assert_eq!(hits.get(), 0, "点空白不得触发 submit_on_blur（C8b）");
     }
 
     #[test]
@@ -1638,7 +1698,7 @@ mod tests {
         );
         harness.click_point(point);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击内边距必须让 editable 获得焦点"
         );
@@ -1665,7 +1725,7 @@ mod tests {
         );
         harness.click_point(gutter);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击滚动条 gutter 必须聚焦 editable"
         );
@@ -1675,7 +1735,7 @@ mod tests {
         );
         harness.click_point(top_padding);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击多行顶部内边距必须保持 editable 焦点"
         );
@@ -1691,6 +1751,7 @@ mod tests {
             .tree()
             .root();
         let before = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
             .on_click(Action::custom("test.tab.before"))
             .build(
                 harness
@@ -1703,6 +1764,7 @@ mod tests {
             )
             .expect("前置按钮");
         let after = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
             .on_click(Action::custom("test.tab.after"))
             .build(
                 harness
@@ -1715,7 +1777,7 @@ mod tests {
             )
             .expect("后置按钮");
         harness.drain();
-        assert_eq!(harness.focused(), None, "前置：没有焦点");
+        assert_eq!(harness.focus_state().node, None, "前置：没有焦点");
         let sequence: Vec<NodeId> = (0..4)
             .map(|_| {
                 harness
@@ -1734,14 +1796,36 @@ mod tests {
     }
 
     #[test]
-    fn the_input_contributes_exactly_one_tab_stop() {
+    fn a_plain_input_contributes_exactly_one_sequential_focus_stop() {
         let mut single = harness(spec(), "");
         tab_cycle_around_input(&mut single);
         let mut multiline = harness(multiline_spec(Some(3)), "");
         tab_cycle_around_input(&mut multiline);
+        let scrollbar = multiline
+            .node
+            .scrollbar
+            .borrow()
+            .clone()
+            .expect("前置：多行输入带 overlay 滚动条（其节点也不得进入 Tab 序）");
+        let window = multiline.window();
+        let root = multiline.node.root;
+        let viewport = multiline.node.viewport;
         assert!(
-            multiline.node.scrollbar.borrow().is_some(),
-            "前置：多行输入带 overlay 滚动条（其节点也不得进入 Tab 序）"
+            !multiline.app.app_mut().set_focus(window, Some(root)),
+            "root 是焦点委托宿主，自身不是焦点目标"
+        );
+        assert!(
+            !multiline.app.app_mut().set_focus(window, Some(viewport)),
+            "viewport 只是布局容器"
+        );
+        let (track, thumb) = scrollbar.nodes();
+        assert!(
+            !multiline.app.app_mut().set_focus(window, track),
+            "滚动条 track 永不进焦点"
+        );
+        assert!(
+            !multiline.app.app_mut().set_focus(window, thumb),
+            "滚动条 thumb 永不进焦点"
         );
     }
 
@@ -2396,25 +2480,84 @@ mod tests {
     #[test]
     fn the_root_takes_the_border_and_background_of_its_state() {
         let mut harness = harness(spec(), "");
-        let normal_border = {
-            let light = harness.theme.theme_for(Appearance::Light);
-            resolved(light.components().input.border.normal)
-        };
-        let focus_border = {
-            let light = harness.theme.theme_for(Appearance::Light);
-            resolved(light.components().input.border.focused)
-        };
+        let light = harness.theme.theme_for(Appearance::Light).clone();
+        let normal_border = resolved(light.components().input.border.normal);
+        let focus_border = resolved(light.components().input.border.focused);
+        let tokens = light.tokens().focus_ring;
         let normal = harness.style_patch(harness.node.root);
         assert_eq!(
             normal.border.map(|border| resolved(border.color)),
             Some(normal_border)
         );
+        let host_ring = normal.focus_ring.expect("root 是环宿主：环常驻 StylePatch");
+        assert_eq!(host_ring.width, tokens.width, "环宽来自主题 token");
+        assert_eq!(host_ring.offset, tokens.offset, "环外扩来自主题 token");
+        assert_eq!(
+            resolved(host_ring.color),
+            resolved(light.role(tokens.color)),
+            "环色来自主题角色"
+        );
+
         harness.focus();
+        let focused_frame = harness.app.frame_record().clone();
+        assert!(
+            focused_frame.rendered,
+            "焦点变化自身必须驱动重绘（root 环宿主必须被标 PAINT）"
+        );
         let focused = harness.style_patch(harness.node.root);
         assert_eq!(
             focused.border.map(|border| resolved(border.color)),
             Some(focus_border),
             "聚焦换边框色"
+        );
+        assert_eq!(
+            ring_quads(&focused_frame, harness.node.root).len(),
+            1,
+            "聚焦时环画在 root 上（editable 的环宿主是 root）"
+        );
+
+        harness.blur();
+        let blurred_frame = harness.app.frame_record().clone();
+        assert!(
+            blurred_frame.rendered,
+            "失焦变化自身必须驱动重绘（旧环必须被擦除）"
+        );
+        assert_eq!(
+            harness
+                .style_patch(harness.node.root)
+                .border
+                .map(|border| resolved(border.color)),
+            Some(normal_border),
+            "失焦边框回 normal"
+        );
+        assert!(
+            ring_quads(&blurred_frame, harness.node.root).is_empty(),
+            "未聚焦不画环"
+        );
+
+        let window = harness.window();
+        assert!(harness.app.app_mut().focus_with(
+            window,
+            Some(harness.node.editable),
+            ui_core::focus::record::FocusOptions {
+                visible: Some(false)
+            },
+        ));
+        harness.drain();
+        let invisible_frame = harness.app.frame_record().clone();
+        assert!(
+            invisible_frame.rendered,
+            "焦点可见性变化自身必须驱动重绘（旧环必须被擦除）"
+        );
+        let invisible = harness.style_patch(harness.node.root);
+        assert_eq!(
+            invisible.border.map(|border| resolved(border.color)),
+            Some(focus_border),
+            "语义焦点仍驱动边框色"
+        );
+        assert!(
+            ring_quads(&invisible_frame, harness.node.root).is_empty(),
+            "环由 visible 决定：visible == false 时不画"
         );
     }
 
@@ -2799,19 +2942,28 @@ mod tests {
             }
         };
 
-        app.app_mut().set_focus(window, Some(first.editable));
+        assert!(
+            app.app_mut().set_focus(window, Some(first.editable)),
+            "the first field must be focusable"
+        );
         settle(&mut app);
         assert!(
             app.app().ime_enabled(window),
             "the field the focus landed on asks for the IME"
         );
-        app.app_mut().set_focus(window, Some(second.editable));
+        assert!(
+            app.app_mut().set_focus(window, Some(second.editable)),
+            "the second field must be focusable"
+        );
         settle(&mut app);
         assert!(
             app.app().ime_enabled(window),
             "the field that took the focus next asks for the IME"
         );
-        app.app_mut().set_focus(window, Some(first.editable));
+        assert!(
+            app.app_mut().set_focus(window, Some(first.editable)),
+            "the first field must take the focus back"
+        );
         settle(&mut app);
         assert!(
             app.app().ime_enabled(window),
@@ -2875,6 +3027,7 @@ mod tests {
             .tree()
             .root();
         let button = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
             .on_click(Action::custom("test.ime.non-editable"))
             .build(
                 harness
@@ -2891,7 +3044,11 @@ mod tests {
             "非可编辑但可聚焦的节点可以拿走焦点"
         );
         harness.drain();
-        assert_eq!(harness.focused(), Some(button), "焦点落在非可编辑节点上");
+        assert_eq!(
+            harness.focus_state().node,
+            Some(button),
+            "焦点落在非可编辑节点上"
+        );
         assert!(
             !harness.app.app().ime_enabled(window),
             "焦点移到可聚焦但非可编辑节点必须关闭窗口 IME"
@@ -3025,7 +3182,7 @@ mod tests {
     }
 
     #[test]
-    fn focusing_an_overflowing_multiline_keeps_the_scrollbar_semi_visible() {
+    fn focusing_an_overflowing_multiline_keeps_the_scrollbar_hidden() {
         let mut harness = harness(multiline_spec(Some(3)), "one\ntwo\nthree\nfour\nfive\nsix");
         harness.drain();
         settle(&mut harness);
@@ -3034,15 +3191,11 @@ mod tests {
 
         harness.focus();
         settle(&mut harness);
-        let focused = bar.opacity(harness.app.app());
-        assert!(
-            (focused - 0.5).abs() < 0.01,
-            "聚焦时常驻低不透明度（0.5），实际 {focused}"
+        assert_eq!(
+            bar.opacity(harness.app.app()),
+            0.0,
+            "焦点不再驱动滚动条不透明度（§7：scroll_bar 无焦点视觉）"
         );
-
-        harness.blur();
-        settle(&mut harness);
-        assert_eq!(bar.opacity(harness.app.app()), 0.0, "失焦后淡出");
 
         let (track, _) = bar.nodes();
         let track = node_bounds(&harness, track.expect("轨道"));

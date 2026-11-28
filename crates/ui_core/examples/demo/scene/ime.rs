@@ -5,6 +5,7 @@ use ui_core::{
     a11y::{A11yAction, A11yOverride, A11yPatch, A11yRole},
     app::App,
     event::ImeEvent,
+    focus::behavior::FocusBehavior,
     math::{LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{
@@ -210,7 +211,6 @@ pub(crate) fn build(
             corner_radius: [px(10.0); 4],
             ..PaintSpec::default()
         })
-        .focus_ring(ring())
         .a11y(A11yOverride {
             role: Some(A11yRole::TextInput),
             label: Some(SmolStr::new_static("输入法测试输入框")),
@@ -220,9 +220,11 @@ pub(crate) fn build(
             actions: Some(vec![A11yAction::SetValue]),
             ..A11yOverride::default()
         })
+        .focus(FocusBehavior::Tab)
         .bind_style(|_cx| StylePatch {
             interactive: Some(true),
             cursor: Some(Cursor::Text),
+            focus_ring: Some(ring()),
             ..StylePatch::default()
         })
         .bind_a11y(move |cx| A11yPatch {
@@ -583,7 +585,7 @@ mod showcase_tests {
 
         let app = test.app_mut();
         let focused = app.focus_prev(window).expect("输入框");
-        assert_eq!(app.focused(window), Some(focused));
+        assert_eq!(app.focus(window).node, Some(focused));
 
         dispatch_event(&mut scene, app, &Event::Ime(ImeEvent::Start));
         dispatch_event(
@@ -723,7 +725,7 @@ mod showcase_tests {
         frame(&mut test);
         let app = test.app_mut();
         let input = app.focus_prev(window).expect("输入框");
-        assert_eq!(app.focused(window), Some(input));
+        assert_eq!(app.focus(window).node, Some(input));
 
         dispatch_event(
             &mut scene,
@@ -762,7 +764,11 @@ mod showcase_tests {
                 replace: None,
             }),
         );
-        dispatch_event(&mut scene, app, &Event::FocusChanged { focused: false });
+        dispatch_event(
+            &mut scene,
+            app,
+            &Event::WindowFocusChanged { active: false },
+        );
         dispatch_event(&mut scene, app, &Event::Input(press(KeyCode::Escape)));
 
         assert!(

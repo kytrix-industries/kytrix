@@ -402,6 +402,7 @@ mod tests {
     use crate::{
         a11y::{A11yOverride, A11yRole},
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, signal::Signal},
         paint::{
@@ -424,6 +425,7 @@ mod tests {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("press"))
+            .focus(FocusBehavior::Tab)
             .bind_style(move |cx| StylePatch {
                 background: Some(*cx.read(&source)),
                 ..StylePatch::default()
@@ -516,6 +518,7 @@ mod tests {
             .layout_override(LogicalRect::new(px(10.0), px(10.0), px(40.0), px(16.0)))
             .paint(PaintSpec::default())
             .on_click(Action::custom("press"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 label: Some(smol_str::SmolStr::new_static("提交")),
                 ..A11yOverride::default()
@@ -622,7 +625,7 @@ mod tests {
         let report = script.report();
         report.assert_rendered(0);
         assert!(
-            script.app().app().focused(window).is_some(),
+            script.app().app().focus(window).node.is_some(),
             "Tab 必须把焦点落到可聚焦节点上"
         );
     }

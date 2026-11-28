@@ -9,9 +9,10 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event, KeyBinding, KeyCode, Modifiers},
+    event::{Action, KeyBinding, KeyCode, Modifiers},
+    focus::{behavior::FocusBehavior, scope::FocusScopeSpec},
     interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
-    layout::LayoutOverride,
+    layout::{Axis, LayoutOverride},
     math::{LogicalPx, LogicalRect, px},
     node::{
         builder::NodeBuilder,
@@ -22,6 +23,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
+    popup::{InitialFocus, RestoreFocus},
     text::{TextOverflow, TextStyle, TextWrap},
     window::WindowId,
 };
@@ -267,6 +269,13 @@ impl TabBar {
                     .gap(px(TAB_GAP))
                     .build(),
             )
+            .focus(FocusBehavior::Tab)
+            .focus_scope(FocusScopeSpec {
+                roving: Some(Axis::X),
+                trap: false,
+                initial: InitialFocus::FirstFocusable,
+                restore: RestoreFocus::Previous,
+            })
             .build(
                 app.window_mut(window)
                     .ok_or(EngineError::UnknownWindow { window })?
@@ -306,7 +315,7 @@ impl TabBar {
                     Interactive::new(app, inner.theme.clone(), close_key)
                         .a11y_role(A11yRole::Button)
                         .label(format_smolstr!("Close {}", item.label))
-                        .tab_stop(false)
+                        .focus(FocusBehavior::Never)
                         .role_palette(close_palette())
                         .on_click(move |ctx| {
                             if let Some(callback) = inner_close.on_close.borrow().as_ref() {
@@ -325,6 +334,7 @@ impl TabBar {
                 .a11y_role(A11yRole::ListBoxOption)
                 .a11y_set(index, count)
                 .label(item.label.clone())
+                .focus(FocusBehavior::Programmatic)
                 .selected(index == 0)
                 .role_palette(tab_palette(
                     inner.options.indicator == IndicatorAnimation::Slide,
@@ -455,17 +465,6 @@ impl TabBar {
         Ok(changed)
     }
 
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        let mut changed = false;
-        for tab in self.inner.tabs.borrow().iter() {
-            changed |= tab.dispatch(app, event);
-        }
-        for close in self.inner.close_buttons.borrow().iter().flatten() {
-            changed |= close.dispatch(app, event);
-        }
-        changed
-    }
-
     pub fn release(&self, app: &mut App) -> usize {
         if let (Some(window), Some(row)) = (
             self.inner.geometry.borrow().window,
@@ -498,10 +497,6 @@ impl TabBar {
             return;
         }
         select(&self.inner, ctx.app_mut(), next, true);
-        let window = ctx.window();
-        if let Some(node) = self.inner.geometry.borrow().tabs.get(next).copied() {
-            ctx.app_mut().set_focus(window, Some(node));
-        }
     }
 
     fn sync_indicator_direct(&self, app: &mut App) -> Result<(), EngineError> {
@@ -623,6 +618,18 @@ fn select(inner: &Rc<TabBarInner>, app: &mut App, index: usize, notify: bool) {
     if !app.write(&inner.selected, index) {
         return;
     }
+    {
+        let geometry = inner.geometry.borrow();
+        if let (Some(window), Some(target)) = (geometry.window, geometry.tabs.get(index).copied())
+            && app
+                .focus(window)
+                .node
+                .is_some_and(|focused| geometry.tabs.contains(&focused))
+        {
+            drop(geometry);
+            app.set_focus(window, Some(target));
+        }
+    }
     if notify && let Some(callback) = inner.on_change.borrow().as_ref() {
         callback(index, app);
     }
@@ -720,8 +727,9 @@ mod tests {
     use ui_core::{
         a11y::A11yRole,
         event::{InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         math::{LogicalPoint, LogicalRect, px},
-        node::{id::NodeId, tree::NodeKind},
+        node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
         paint::color::{Color, ColorResolver},
         test_support::app::TestApp,
         text::{TextOverflow, TextWrap},
@@ -729,7 +737,7 @@ mod tests {
 
     use super::{IndicatorAnimation, TabBar, TabBarOptions, TabItem};
     use crate::{
-        kit::size::UnifiedSize,
+        kit::{interactive::Interactive, size::UnifiedSize},
         theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
     };
 
@@ -784,6 +792,31 @@ mod tests {
         let _ = harness.app.drain().expect("frame");
         let _ = harness.bar.sync(harness.app.app_mut());
         let _ = harness.app.drain().expect("frame");
+    }
+
+    fn mount_probe(harness: &mut Harness, id: &'static str, rect: LogicalRect) -> NodeId {
+        let window = harness.app.window_id();
+        let root = harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .root();
+        NodeBuilder::boxed()
+            .id(id)
+            .focus(FocusBehavior::Tab)
+            .layout_override(rect)
+            .build(
+                harness
+                    .app
+                    .app_mut()
+                    .window_mut(window)
+                    .expect("window")
+                    .tree_mut(),
+                root,
+            )
+            .expect("probe")
     }
 
     fn click(app: &mut TestApp, node: NodeId) {
@@ -875,7 +908,7 @@ mod tests {
             .inject(InputEvent::key_up(KeyCode::ArrowRight, Modifiers::empty()));
         assert_eq!(harness.bar.selected_index(harness.app.app()), 1);
         assert_eq!(
-            harness.app.app().focused(window),
+            harness.app.app().focus(window).node,
             Some(harness.bar.tab_nodes()[1]),
             "焦点跟到新标签"
         );
@@ -1232,5 +1265,46 @@ mod tests {
         );
         let record = harness.app.drain().expect("idle").clone();
         assert!(!record.rendered, "稳态不得出帧（I3）");
+    }
+
+    #[test]
+    fn tabbar_is_one_tab_stop() {
+        let mut harness = harness(IndicatorAnimation::Fade, true, 3);
+        let window = harness.app.window_id();
+        let after = mount_probe(
+            &mut harness,
+            "tabs-after",
+            LogicalRect::new(px(0.0), px(200.0), px(20.0), px(20.0)),
+        );
+        let tabs = harness.bar.tab_nodes();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(tabs[0]),
+            "页签栏整体只贡献一个 Tab 停靠点：进入落首个页签"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(after),
+            "页签与关闭按钮都不是独立停靠点：第二次 Tab 必须离开页签栏"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_prev(window),
+            Some(tabs[0]),
+            "Shift+Tab 回到页签栏必须落回记忆的页签"
+        );
+        for close in harness
+            .bar
+            .inner
+            .close_buttons
+            .borrow()
+            .iter()
+            .flatten()
+            .filter_map(Interactive::node)
+        {
+            assert!(
+                !harness.app.app_mut().set_focus(window, Some(close)),
+                "关闭按钮不接收焦点"
+            );
+        }
     }
 }

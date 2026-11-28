@@ -209,7 +209,6 @@ fn button(
     let node = NodeBuilder::boxed()
         .style(style)
         .on_click(action)
-        .tab_stop(false)
         .a11y(A11yOverride {
             role: Some(A11yRole::Button),
             label: Some(SmolStr::new_static(label)),

@@ -816,6 +816,7 @@ mod tests {
                     NodeBuilder::boxed()
                         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(60.0), px(24.0)))
                         .on_click(crate::event::Action::custom("modal.ok"))
+                        .focus(crate::focus::behavior::FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("窗口").tree_mut(), content)?;
                     Ok(())
                 },

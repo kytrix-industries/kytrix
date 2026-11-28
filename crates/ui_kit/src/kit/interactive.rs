@@ -1,11 +1,15 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event, InputEvent, PointerButton},
+    event::Action,
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
     math::LogicalPx,
     node::{
@@ -31,6 +35,7 @@ use crate::{
             ComponentColors, InteractiveElementColors, InteractiveState, InteractiveStateColors,
             InteractiveVariant,
         },
+        focus::focus_ring,
         handle::ThemeHandle,
         role::Role,
     },
@@ -76,7 +81,7 @@ pub struct Interactive {
     action: Option<Action>,
     callback: Option<Rc<dyn Fn(&mut ActionCtx<'_>)>>,
     corner_radii: [LogicalPx; 4],
-    tab_stop: bool,
+    focus: FocusBehavior,
     chrome: bool,
 }
 
@@ -84,9 +89,8 @@ struct InteractiveInner {
     key: SmolStr,
     theme: ThemeHandle,
     scope: SignalScope,
-    hovered: Signal<bool>,
-    pressed: Signal<bool>,
-    focused: Signal<bool>,
+    hovered: Cell<bool>,
+    pressed: Cell<bool>,
     disabled: Signal<bool>,
     loading: Signal<bool>,
     selected: Signal<bool>,
@@ -113,9 +117,8 @@ impl Interactive {
                 key: key.into(),
                 theme,
                 scope,
-                hovered: app.signal_scoped(scope, false),
-                pressed: app.signal_scoped(scope, false),
-                focused: app.signal_scoped(scope, false),
+                hovered: Cell::new(false),
+                pressed: Cell::new(false),
                 disabled: app.signal_scoped(scope, false),
                 loading: app.signal_scoped(scope, false),
                 selected: app.signal_scoped(scope, false),
@@ -145,7 +148,7 @@ impl Interactive {
             action: None,
             callback: None,
             corner_radii: [CORNER_RADIUS; 4],
-            tab_stop: true,
+            focus: FocusBehavior::Tab,
             chrome: true,
         }
     }
@@ -265,8 +268,8 @@ impl Interactive {
     }
 
     #[must_use]
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
+    pub fn focus(mut self, focus: FocusBehavior) -> Self {
+        self.focus = focus;
         self
     }
 
@@ -307,21 +310,6 @@ impl Interactive {
     #[must_use]
     pub fn state(&self, app: &App) -> InteractiveState {
         app.read_with(&self.inner.state, |state| *state)
-    }
-
-    #[must_use]
-    pub fn hovered(&self, app: &App) -> bool {
-        app.read_with(&self.inner.hovered, |hovered| *hovered)
-    }
-
-    #[must_use]
-    pub fn pressed(&self, app: &App) -> bool {
-        app.read_with(&self.inner.pressed, |pressed| *pressed)
-    }
-
-    #[must_use]
-    pub fn focused(&self, app: &App) -> bool {
-        app.read_with(&self.inner.focused, |focused| *focused)
     }
 
     #[must_use]
@@ -397,7 +385,6 @@ impl Interactive {
         let disabled = inner.disabled;
         let loading = inner.loading;
         let selected = inner.selected;
-        let focused = inner.focused;
         let a11y_label = self.label.clone();
         let a11y_label_signal = self.a11y_label_signal;
         let a11y_expanded = self.a11y_expanded;
@@ -431,14 +418,22 @@ impl Interactive {
             paint
         };
         let base_border = theme.tokens().border_width;
-        let focus_border = theme.tokens().border_width * 2.0;
+        let observed = Rc::clone(&self.inner);
 
         let mut builder = NodeBuilder::boxed()
             .id(format_smolstr!("{}:interactive", inner.key))
             .style(style)
             .paint(paint)
-            .tab_stop(self.tab_stop)
+            .focus(self.focus)
             .bind_style(move |cx| {
+                let hovered = cx.hover().within;
+                if observed.hovered.replace(hovered) != hovered {
+                    cx.request_frame();
+                }
+                let pressed = cx.pressed().within;
+                if observed.pressed.replace(pressed) != pressed {
+                    cx.request_frame();
+                }
                 let (current, last, progress) = {
                     let current = *cx.read(&state);
                     let last = *cx.read(&previous);
@@ -446,15 +441,13 @@ impl Interactive {
                     (current, last, progress)
                 };
                 let colors = lerped_colors(cx, &theme, variant, palette, last, current, progress);
-                let focus = *cx.read(&focused);
-                let focus_color = theme.role(cx, Role::LineFocus);
                 let enabled = !*cx.read(&disabled) && !*cx.read(&loading);
                 StylePatch {
                     background: chrome.then_some(colors.background),
                     foreground: Some(colors.foreground),
                     border: chrome.then_some(Border {
-                        width: if focus { focus_border } else { base_border },
-                        color: if focus { focus_color } else { colors.border },
+                        width: base_border,
+                        color: colors.border,
                     }),
                     interactive: Some(enabled),
                     cursor: Some(if enabled {
@@ -462,6 +455,7 @@ impl Interactive {
                     } else {
                         Cursor::NotAllowed
                     }),
+                    focus_ring: Some(focus_ring(cx, &theme)),
                     ..StylePatch::default()
                 }
             })
@@ -533,28 +527,20 @@ impl Interactive {
     }
 
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
-        let (window, node) = {
-            let geometry = self.inner.geometry.borrow();
-            (geometry.window, geometry.node)
-        };
-        let (Some(window), Some(node)) = (window, node) else {
+        let Some(window) = self.inner.geometry.borrow().window else {
             return Ok(false);
         };
-        let hovered = node_in_subtree(app, window, node, app.hovered(window));
-        let focused = node_in_subtree(app, window, node, app.focused(window));
-        let mut changed = app.write(&self.inner.hovered, hovered);
-        changed |= app.write(&self.inner.focused, focused);
-
+        let mut changed = false;
         let disabled = app.read_with(&self.inner.disabled, |value| *value);
         let loading = app.read_with(&self.inner.loading, |value| *value);
-        let pressed = app.read_with(&self.inner.pressed, |value| *value);
+        let pressed = self.inner.pressed.get();
         let selected = app.read_with(&self.inner.selected, |value| *value);
         let force_hover = app.read_with(&self.inner.force_hover, |value| *value);
         let next = if disabled || loading {
             InteractiveState::Disabled
         } else if pressed || selected {
             InteractiveState::Active
-        } else if hovered || force_hover {
+        } else if self.inner.hovered.get() || force_hover {
             InteractiveState::Hover
         } else {
             InteractiveState::Normal
@@ -580,42 +566,6 @@ impl Interactive {
             changed = true;
         }
         Ok(changed)
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        let (window, node) = {
-            let geometry = self.inner.geometry.borrow();
-            (geometry.window, geometry.node)
-        };
-        let (Some(window), Some(node)) = (window, node) else {
-            return false;
-        };
-        let Event::Input(input) = event else {
-            return false;
-        };
-        let enabled = !app.read_with(&self.inner.disabled, |value| *value)
-            && !app.read_with(&self.inner.loading, |value| *value);
-        match input {
-            InputEvent::PointerDown {
-                button: PointerButton::Primary,
-                ..
-            } => {
-                if !enabled {
-                    return false;
-                }
-                if !node_in_subtree(app, window, node, app.hovered(window)) {
-                    return false;
-                }
-                app.write(&self.inner.pressed, true)
-            }
-            InputEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            }
-            | InputEvent::PointerCancel { .. }
-            | InputEvent::PointerLeave { .. } => app.write(&self.inner.pressed, false),
-            _ => false,
-        }
     }
 
     pub fn watch(&self, node: NodeId) {
@@ -731,21 +681,6 @@ fn state_entry(
     }
 }
 
-fn node_in_subtree(app: &App, window: WindowId, root: NodeId, candidate: Option<NodeId>) -> bool {
-    let Some(target) = app.window(window) else {
-        return false;
-    };
-    let tree = target.tree();
-    let mut cursor = candidate;
-    while let Some(node) = cursor {
-        if node == root {
-            return true;
-        }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
-    }
-    false
-}
-
 pub(crate) fn mount_dynamic_icon(
     app: &mut App,
     window: WindowId,
@@ -787,14 +722,17 @@ mod tests {
     use taffy::style::Dimension;
     use ui_core::{
         a11y::A11yRole,
-        event::{ActionSource, Event, InputEvent, KeyCode, Modifiers, PointerButton},
+        event::{ActionSource, InputEvent, KeyCode, Modifiers, PointerButton},
         math::{LogicalPoint, px},
         node::{dirty::DirtyFlags, id::NodeId},
         paint::{
             color::{Color, ColorResolver},
             style::Cursor,
         },
-        test_support::app::TestApp,
+        test_support::{
+            app::TestApp,
+            record::{FrameRecord, QuadRecord},
+        },
     };
 
     use super::{Interactive, InteractiveState, InteractiveVariant};
@@ -885,6 +823,18 @@ mod tests {
         assert_eq!(actual.map(resolved), Some(resolved(expected)), "{message}");
     }
 
+    fn ring_quads(record: &FrameRecord, node: NodeId) -> Vec<QuadRecord> {
+        let Some(frame) = record.frame.as_ref() else {
+            return Vec::new();
+        };
+        frame
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node && quad.fill.is_transparent() && quad.border.is_some())
+            .copied()
+            .collect()
+    }
+
     #[test]
     fn hovering_switches_the_state_and_the_patch_to_the_hover_recipe() {
         let mut harness = harness();
@@ -898,7 +848,6 @@ mod tests {
             InteractiveState::Hover,
             "指针悬停后状态必须是 Hover"
         );
-        assert!(harness.interactive.hovered(harness.app.app()));
         let recipe = light_theme().components().interactive.filled.hover;
         assert_color(patch(&harness).background, recipe.background, "背景配方");
         assert_color(patch(&harness).foreground, recipe.foreground, "前景配方");
@@ -921,38 +870,118 @@ mod tests {
         let mut harness = harness();
         hover(&mut harness);
         let point = center(&harness.app, harness.node);
-        let down = Event::Input(InputEvent::pointer_down(
+        let _ = harness.app.inject(InputEvent::pointer_down(
             point,
             PointerButton::Primary,
             Modifiers::empty(),
         ));
-        assert!(
-            harness.interactive.dispatch(harness.app.app_mut(), &down),
-            "按下必须更新按下信号"
-        );
-        assert!(harness.interactive.pressed(harness.app.app()));
+        let _ = harness.app.drain().expect("按下帧");
         let _ = harness.interactive.sync(harness.app.app_mut());
         assert_eq!(
             harness.interactive.state(harness.app.app()),
-            InteractiveState::Active
+            InteractiveState::Active,
+            "按下必须让引擎的 press 链进入 Active"
         );
         settle(&mut harness);
         let recipe = light_theme().components().interactive.filled.active;
         assert_color(patch(&harness).background, recipe.background, "背景配方");
 
-        let up = Event::Input(InputEvent::pointer_up(
+        let _ = harness.app.inject(InputEvent::pointer_up(
             point,
             PointerButton::Primary,
             Modifiers::empty(),
         ));
-        assert!(harness.interactive.dispatch(harness.app.app_mut(), &up));
-        assert!(!harness.interactive.pressed(harness.app.app()));
+        let _ = harness.app.drain().expect("抬起帧");
         let _ = harness.interactive.sync(harness.app.app_mut());
         assert_eq!(
             harness.interactive.state(harness.app.app()),
             InteractiveState::Hover,
             "抬起后回到悬停（指针仍在控件上）"
         );
+    }
+
+    #[test]
+    fn a_press_that_is_the_last_message_reaches_active_without_new_input() {
+        let mut harness = harness();
+        hover(&mut harness);
+        let point = center(&harness.app, harness.node);
+        let _ = harness.app.inject(InputEvent::pointer_down(
+            point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let requests = harness.app.app().frame_requests();
+        let _ = harness.app.drain().expect("观测帧");
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Hover,
+            "观测帧的帧钩子早于样式求值，只能看到旧的观测"
+        );
+        assert!(
+            harness.app.app().frame_requests() > requests,
+            "观测帧必须安排后续帧，否则按住不放永远等不到状态迁移"
+        );
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Active,
+            "无新输入的下一次泵迭代必须消费观测并进入 Active"
+        );
+        harness.app.advance(Duration::from_millis(200));
+        let _ = harness.app.drain().expect("动画帧");
+        let recipe = light_theme().components().interactive.filled.active;
+        assert_color(patch(&harness).background, recipe.background, "背景配方");
+        assert_color(patch(&harness).foreground, recipe.foreground, "前景配方");
+    }
+
+    #[test]
+    fn a_hover_that_is_the_last_message_reaches_hover_without_new_input() {
+        let mut harness = harness();
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let requests = harness.app.app().frame_requests();
+        let _ = harness.app.drain().expect("观测帧");
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Normal,
+            "观测帧的帧钩子早于样式求值，只能看到旧的观测"
+        );
+        assert!(
+            harness.app.app().frame_requests() > requests,
+            "悬停作为最后一条消息时同样必须安排后续帧"
+        );
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Hover,
+            "无新输入的下一次泵迭代必须消费观测并进入 Hover"
+        );
+        harness.app.advance(Duration::from_millis(200));
+        let _ = harness.app.drain().expect("动画帧");
+        let recipe = light_theme().components().interactive.filled.hover;
+        assert_color(patch(&harness).background, recipe.background, "背景配方");
+
+        let away = LogicalPoint::new(px(400.0), px(300.0));
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(away, Modifiers::empty()));
+        let _ = harness.app.drain().expect("离开观测帧");
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Hover
+        );
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Normal,
+            "指针离开作为最后一条消息时同样必须在下一次迭代回到 Normal"
+        );
+        harness.app.advance(Duration::from_millis(200));
+        let _ = harness.app.drain().expect("动画帧");
+        let recipe = light_theme().components().interactive.filled.normal;
+        assert_color(patch(&harness).background, recipe.background, "背景配方");
     }
 
     #[test]
@@ -969,16 +998,24 @@ mod tests {
         assert_eq!(patch(&harness).cursor, Some(Cursor::NotAllowed));
 
         let point = center(&harness.app, harness.node);
-        let down = Event::Input(InputEvent::pointer_down(
+        let _ = harness.app.inject(InputEvent::pointer_down(
             point,
             PointerButton::Primary,
             Modifiers::empty(),
         ));
-        assert!(
-            !harness.interactive.dispatch(harness.app.app_mut(), &down),
-            "禁用控件不得进入按下态（变异：去掉这里的守卫）"
+        let _ = harness.app.drain().expect("按下帧");
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        settle(&mut harness);
+        assert_eq!(
+            harness.interactive.state(harness.app.app()),
+            InteractiveState::Disabled,
+            "禁用控件不得进入按下态"
         );
-        assert!(!harness.interactive.pressed(harness.app.app()));
+        assert_color(
+            patch(&harness).background,
+            recipe.background,
+            "禁用配方不变",
+        );
     }
 
     #[test]
@@ -1000,24 +1037,149 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_control_draws_the_focus_border() {
+    fn a_focused_control_paints_the_engine_ring_and_keeps_its_border() {
         let mut harness = harness();
         let window = harness.app.window_id();
+        let theme = light_theme();
+        let tokens = theme.tokens().focus_ring;
+        let unfocused = patch(&harness);
+        assert_eq!(unfocused.border.expect("普通边框").width, px(1.0));
+        assert!(
+            unfocused.focus_ring.is_some(),
+            "环常驻 StylePatch，由引擎按 ring host 与 visible 决定画不画"
+        );
+        let initial = harness.app.frame_record().clone();
+        assert!(initial.rendered, "构建帧必须提交像素");
+        assert!(
+            ring_quads(&initial, harness.node).is_empty(),
+            "无焦点不得画环"
+        );
+
         assert!(harness.app.app_mut().set_focus(window, Some(harness.node)));
         let _ = harness.interactive.sync(harness.app.app_mut());
-        settle(&mut harness);
-        assert!(harness.interactive.focused(harness.app.app()));
-        let border = patch(&harness).border.expect("焦点边框");
-        assert_eq!(border.width, px(2.0), "焦点环是 2 px");
-        assert_eq!(
-            resolved(border.color),
-            resolved(light_theme().role(crate::theme::role::Role::LineFocus))
+        let focused_frame = harness.app.drain().expect("焦点帧").clone();
+        assert!(
+            focused_frame.rendered,
+            "焦点变化自身必须驱动重绘（环宿主必须被标 PAINT）"
         );
-        assert!(harness.app.app_mut().set_focus(window, None));
-        let _ = harness.interactive.sync(harness.app.app_mut());
         settle(&mut harness);
-        assert!(!harness.interactive.focused(harness.app.app()));
-        assert_eq!(patch(&harness).border.expect("普通边框").width, px(1.0));
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(harness.node),
+            "前置：焦点落在控件上"
+        );
+        let focused = patch(&harness);
+        let border = focused.border.expect("普通边框");
+        assert_eq!(border.width, px(1.0), "聚焦不得加宽边框");
+        assert_color(
+            Some(border.color),
+            theme.components().interactive.filled.normal.border,
+            "边框色仍是语义配方色，不承载焦点",
+        );
+        let ring = focused.focus_ring.expect("环来自 StylePatch");
+        assert_eq!(ring.width, tokens.width, "环宽来自主题 token");
+        assert_eq!(ring.offset, tokens.offset, "环外扩来自主题 token");
+        assert_color(
+            Some(ring.color),
+            theme.role(tokens.color),
+            "环色来自主题角色",
+        );
+        let drawn = ring_quads(&focused_frame, harness.node);
+        assert_eq!(drawn.len(), 1, "聚焦且可见时只画一个环：{drawn:?}");
+        let bounds = harness.app.probe().bounds(harness.node).expect("bounds");
+        assert_eq!(
+            drawn[0].bounds,
+            bounds.outset(tokens.offset),
+            "环按 token 的 offset 外扩节点边界"
+        );
+        assert_eq!(
+            drawn[0].border.map(|(width, _)| width),
+            Some(tokens.width),
+            "环图元边框宽度来自主题 token"
+        );
+        assert!(drawn[0].fill.is_transparent(), "环只有边框，不填充");
+
+        let point = center(&harness.app, harness.node);
+        let _ = harness.app.inject(InputEvent::pointer_down(
+            point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let _ = harness.app.inject(InputEvent::pointer_up(
+            point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        let pointer_frame = harness.app.drain().expect("指针帧").clone();
+        assert!(
+            pointer_frame.rendered,
+            "指针夺焦必须驱动重绘（旧环必须被擦除）"
+        );
+        settle(&mut harness);
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(harness.node),
+            "点击控件自身仍持有焦点"
+        );
+        assert!(
+            ring_quads(&pointer_frame, harness.node).is_empty(),
+            "指针夺焦后 focus.visible == false ⇒ 不画环"
+        );
+        assert_eq!(
+            patch(&harness).border.expect("普通边框").width,
+            px(1.0),
+            "环消失不改边框"
+        );
+    }
+
+    #[test]
+    fn switching_the_appearance_repaints_the_ring_in_the_new_theme_color() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let light = light_theme();
+        let tokens = light.tokens().focus_ring;
+        let light_color = light.role(tokens.color);
+        assert!(harness.app.app_mut().set_focus(window, Some(harness.node)));
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        let focused = harness.app.drain().expect("焦点帧").clone();
+        assert!(focused.rendered, "焦点变化自身必须驱动重绘");
+        assert_color(
+            patch(&harness).focus_ring.map(|ring| ring.color),
+            light_color,
+            "浅色外观下的环色来自主题角色",
+        );
+        let light_rings = ring_quads(&focused, harness.node);
+        assert_eq!(light_rings.len(), 1, "浅色外观只画一个环：{light_rings:?}");
+        assert_eq!(
+            light_rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(light_color)),
+            "帧内环色 = 浅色 LineFocus"
+        );
+
+        let theme = harness.interactive.inner.theme.clone();
+        assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        let switched = harness.app.drain().expect("切主题帧").clone();
+        assert!(switched.rendered, "切主题必须重绘环");
+        let dark = Theme::of(Appearance::Dark);
+        let dark_color = dark.role(tokens.color);
+        assert_ne!(
+            resolved(dark_color),
+            resolved(light_color),
+            "两种外观的 LineFocus 必须不同，否则测不出跟随"
+        );
+        assert_color(
+            patch(&harness).focus_ring.map(|ring| ring.color),
+            dark_color,
+            "环 patch 颜色随主题重算",
+        );
+        let dark_rings = ring_quads(&switched, harness.node);
+        assert_eq!(dark_rings.len(), 1, "深色外观仍只画一个环：{dark_rings:?}");
+        assert_eq!(
+            dark_rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(dark_color)),
+            "帧内环色 = 深色 LineFocus"
+        );
     }
 
     #[test]
@@ -1257,12 +1419,23 @@ mod tests {
     #[test]
     fn the_state_transition_is_animated_by_the_engine() {
         let mut harness = harness();
+        let window = harness.app.window_id();
         let point = center(&harness.app, harness.node);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        let normal = light_theme().components().interactive.filled.normal;
+        assert_color(
+            patch(&harness).background,
+            normal.background,
+            "观测帧仍画旧状态（与焦点失效前的逐帧视觉一致）",
+        );
+        assert!(
+            !harness.app.app().animations_running(window),
+            "观测帧只登记 hover 读取，不启动过渡"
+        );
         let _ = harness.interactive.sync(harness.app.app_mut());
-        let window = harness.app.window_id();
         assert!(
             harness.app.app().animations_running(window),
             "状态变化必须注册动画"
@@ -1309,7 +1482,7 @@ mod tests {
     fn releasing_the_control_reclaims_its_slots() {
         let mut harness = harness();
         let first = harness.interactive.release(harness.app.app_mut());
-        assert!(first >= 9, "9 个信号 / 瞬态槽都该被回收（实际 {first}）");
+        assert!(first >= 7, "7 个信号 / 瞬态槽都该被回收（实际 {first}）");
         assert_eq!(harness.interactive.release(harness.app.app_mut()), 0);
     }
 

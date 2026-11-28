@@ -201,7 +201,7 @@ mod tests {
             Event::Input(InputEvent::PointerCancel {
                 timestamp: Instant::now(),
             }),
-            Event::FocusChanged { focused: true },
+            Event::WindowFocusChanged { active: true },
         ];
         for event in &events {
             assert_eq!(

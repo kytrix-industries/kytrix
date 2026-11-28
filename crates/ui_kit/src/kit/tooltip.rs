@@ -341,11 +341,11 @@ impl Tooltip {
             return false;
         };
         let hovered = app.hovered(window);
-        let focused = app.focused(window);
+        let focused = app.focus(window).node;
         if [hovered, focused]
             .into_iter()
             .flatten()
-            .any(|node| is_within(tree, node, trigger))
+            .any(|node| node == trigger || tree.is_ancestor(trigger, node))
         {
             return true;
         }
@@ -473,17 +473,6 @@ impl Tooltip {
     }
 }
 
-fn is_within(tree: &NodeTree, node: NodeId, ancestor: NodeId) -> bool {
-    let mut cursor = Some(node);
-    while let Some(current) = cursor {
-        if current == ancestor {
-            return true;
-        }
-        cursor = tree.get(current).ok().and_then(|target| target.parent());
-    }
-    false
-}
-
 fn build_content(
     tree: &mut NodeTree,
     panel: NodeId,
@@ -554,6 +543,7 @@ mod tests {
         a11y::{A11yAction, A11yRole, A11yTreeSnapshot},
         error::EngineError,
         event::{Action, InputEvent, KeyCode, Modifiers},
+        focus::behavior::FocusBehavior,
         interaction::ScrollConfig,
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
@@ -596,6 +586,7 @@ mod tests {
                 NodeBuilder::boxed()
                     .id("trigger")
                     .layout_override(TRIGGER)
+                    .focus(FocusBehavior::Tab)
                     .on_click(Action::Custom(format_smolstr!("trigger.click")))
                     .build(tree, root)
                     .expect("触发器")
@@ -855,10 +846,13 @@ mod tests {
     #[test]
     fn focusing_the_trigger_opens_the_tooltip() {
         let mut harness = Harness::new(TooltipOptions::default().immediate());
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(harness.trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(harness.trigger)),
+            "触发器必须是可聚焦的 Tab 停靠点"
+        );
         let _ = harness.sync();
         assert!(
             harness.tip.is_visible(harness.app.app()),
@@ -1034,7 +1028,7 @@ mod tests {
                     LogicalPoint::new(px(10.0), px(10.0)),
                     LogicalSize::new(px(20.0), px(20.0)),
                 ))
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(Action::Custom(format_smolstr!("focusable.click")))
                 .build(tree, root)
                 .expect("可聚焦节点")
@@ -1045,7 +1039,7 @@ mod tests {
         harness.settle();
         assert!(harness.tip.is_visible(harness.app.app()));
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(other),
             "提示打开不得夺走焦点（FocusPolicy::None）"
         );
@@ -1105,6 +1099,7 @@ mod tests {
             NodeBuilder::boxed()
                 .id("target")
                 .layout_override(target_rect)
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .build(tree, root)
                 .expect("下层控件")
@@ -1220,10 +1215,13 @@ mod tests {
     #[test]
     fn losing_focus_hides_the_tooltip() {
         let mut harness = Harness::new(TooltipOptions::default().immediate());
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(harness.trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(harness.trigger)),
+            "触发器必须是可聚焦的 Tab 停靠点"
+        );
         let _ = harness.sync();
         assert!(harness.tip.is_visible(harness.app.app()), "焦点显示");
 

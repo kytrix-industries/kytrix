@@ -268,7 +268,7 @@ pub(super) fn apply_event(
             if !focused {
                 app.clear_ime_cursor_area(id);
             }
-            Event::FocusChanged { focused }
+            Event::WindowFocusChanged { active: focused }
         }
         PlatformEvent::Appearance(dark) => Event::AppearanceChanged { dark },
         PlatformEvent::Close => Event::CloseRequested,
@@ -475,7 +475,7 @@ mod tests {
         );
         assert!(
             app.drain_events().iter().any(|(window, event)| {
-                *window == id && matches!(event, Event::FocusChanged { focused: false })
+                *window == id && matches!(event, Event::WindowFocusChanged { active: false })
             }),
             "失焦事件本身仍必须派发"
         );

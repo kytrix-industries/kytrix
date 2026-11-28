@@ -33,7 +33,8 @@ use crate::render::present_evidence::clamp_presented_at;
 use crate::test_support::record::{FrameRecord, FrameStats};
 use crate::{
     error::EngineError,
-    interaction::{FocusScope, PointerState},
+    focus::{modality::Modality, record::FocusRecord},
+    interaction::PointerState,
     layout::LayoutReport,
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{id::NodeId, tree::NodeTree},
@@ -287,7 +288,12 @@ pub struct Window {
     #[cfg(feature = "test-support")]
     record: Option<FrameRecord>,
     inline_box_image_diagnostics: Vec<crate::text::TextDiagnostic>,
-    focus: FocusScope,
+    focus: FocusRecord,
+    focus_order: crate::focus::traversal::OrderCache,
+    pending_initial: bool,
+    pending_reveal: Option<NodeId>,
+    modality: Modality,
+    active: bool,
     pointer: PointerState,
     pointer_position: Option<LogicalPoint>,
     pending_damage: Option<LogicalRect>,
@@ -373,7 +379,12 @@ impl Window {
             #[cfg(feature = "test-support")]
             record: None,
             inline_box_image_diagnostics: Vec::new(),
-            focus: FocusScope::default(),
+            focus: FocusRecord::default(),
+            focus_order: crate::focus::traversal::OrderCache::default(),
+            pending_initial: false,
+            pending_reveal: None,
+            modality: Modality::default(),
+            active: true,
             pointer: PointerState::new(),
             pointer_position: None,
             pending_damage: None,
@@ -517,6 +528,14 @@ impl Window {
 
     pub(crate) fn pointer_mut(&mut self) -> &mut PointerState {
         &mut self.pointer
+    }
+
+    #[must_use]
+    pub(crate) fn press_style_target(&self) -> Option<crate::node::id::NodeId> {
+        self.pointer
+            .press
+            .filter(|press| press.button.is_primary())
+            .and_then(|press| press.node)
     }
 
     #[must_use]
@@ -970,16 +989,66 @@ impl Window {
     }
 
     #[must_use]
-    pub fn focus(&self) -> &FocusScope {
-        focus::focus(self)
+    pub(crate) fn focus_record(&self) -> &FocusRecord {
+        focus::focus_record(self)
+    }
+
+    #[must_use]
+    pub(crate) fn pending_initial(&self) -> bool {
+        self.pending_initial
+    }
+
+    pub(crate) fn set_pending_initial(&mut self, pending: bool) {
+        self.pending_initial = pending;
+    }
+
+    #[must_use]
+    pub(crate) fn take_pending_reveal(&mut self) -> Option<NodeId> {
+        self.pending_reveal.take()
+    }
+
+    pub(crate) fn set_pending_reveal(&mut self, node: Option<NodeId>) {
+        self.pending_reveal = node;
+    }
+
+    #[must_use]
+    pub(crate) fn modality(&self) -> &Modality {
+        &self.modality
+    }
+
+    pub(crate) fn modality_mut(&mut self) -> &mut Modality {
+        &mut self.modality
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn note_active(&mut self, active: bool) {
+        self.active = active;
     }
 
     #[must_use]
     pub(crate) fn effective_focus(&self) -> Option<NodeId> {
         focus::effective_focus(self)
     }
-    pub(crate) fn focus_mut(&mut self) -> &mut FocusScope {
-        focus::focus_mut(self)
+    #[must_use]
+    pub(crate) fn paint_target(&self) -> Option<NodeId> {
+        focus::paint_target(self)
+    }
+    pub(crate) fn ensure_focus_order(&mut self) {
+        let Self {
+            tree, focus_order, ..
+        } = self;
+        focus_order.ensure(tree);
+    }
+    #[must_use]
+    pub(crate) fn focus_order(&self) -> &[NodeId] {
+        self.focus_order.ids()
+    }
+    pub(crate) fn focus_record_mut(&mut self) -> &mut FocusRecord {
+        focus::focus_record_mut(self)
     }
     pub fn text_caret_rect(
         &self,

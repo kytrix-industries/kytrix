@@ -1,7 +1,7 @@
 use i18n::language::codes::LanguageCode;
 use ui_core::{
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     interaction::{ScrollConfig, ScrollHandle},
     math::{LogicalSize, px},
     node::{
@@ -108,14 +108,6 @@ pub(super) enum Control {
 }
 
 impl Control {
-    fn dispatch(&mut self, cx: &mut WidgetCx<'_>, event: &Event) -> bool {
-        match self {
-            Self::Button(button) => button.dispatch(cx.app_mut(), event),
-            Self::Toggle(toggle) => toggle.dispatch(cx.app_mut(), event),
-            _ => false,
-        }
-    }
-
     fn release(self, cx: &mut WidgetCx<'_>) {
         match self {
             Self::Button(button) => {
@@ -350,20 +342,6 @@ impl IndicatorPanel {
         changed |= self.sync_hover(cx);
         changed |= self.sync_scroll(cx)?;
         Ok(changed)
-    }
-
-    pub(crate) fn dispatch(&mut self, cx: &mut WidgetCx<'_>, event: &Event) -> bool {
-        let Some(root) = self.root else {
-            return false;
-        };
-        if cx.tree().get(root).is_err() {
-            return false;
-        }
-        let mut consumed = false;
-        for control in &mut self.controls {
-            consumed |= control.dispatch(cx, event);
-        }
-        consumed
     }
 
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {

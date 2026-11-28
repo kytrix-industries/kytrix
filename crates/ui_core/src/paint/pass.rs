@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use crate::test_support::record::{LaneOutcome, LanePaintEntry, PaintLog};
 use crate::{
     error::EngineError,
+    focus::visible::FocusPaint,
     math::{
         DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, PhysicalPx, dp,
         physical_px, px,
@@ -38,7 +39,7 @@ pub(crate) struct PaintPass<'a> {
     pub scale: DevicePixelRatio,
     pub frame: DeviceRect,
     pub order: &'a mut Vec<LaneId>,
-    pub focused: Option<NodeId>,
+    pub focus: FocusPaint,
     pub atlases: Option<crate::window::canvas_text::GlyphAtlases<'a>>,
     pub resources: Option<&'a ResourceCache>,
     pub canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
@@ -98,6 +99,10 @@ impl PaintPass<'_> {
 
     fn execute(&mut self, mode: PaintMode) -> Result<PaintReport, EngineError> {
         let tree = &mut *self.tree;
+        let focus_host = self
+            .focus
+            .target
+            .and_then(|target| crate::focus::visible::ring_host(tree, target));
         let scene = &mut *self.scene;
         let damage = &mut *self.damage;
         let order = &mut *self.order;
@@ -127,7 +132,8 @@ impl PaintPass<'_> {
             order,
             scroll_slots,
             scroll_slot_nodes,
-            focused: self.focused,
+            focus: self.focus,
+            focus_host,
             atlases: self.atlases,
             resources: self.resources,
             canvas_text: self.canvas_text,
@@ -213,7 +219,8 @@ struct PaintContext<'a> {
     order: &'a mut Vec<LaneId>,
     scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
     scroll_slot_nodes: &'a mut Vec<NodeId>,
-    focused: Option<NodeId>,
+    focus: FocusPaint,
+    focus_host: Option<NodeId>,
     atlases: Option<crate::window::canvas_text::GlyphAtlases<'a>>,
     canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
     stale_text: SmallVec<[NodeId; 4]>,
@@ -840,7 +847,7 @@ fn rebuild_lane(
         spec,
         content,
         node_damage,
-        ring,
+        focused,
         content_clip,
         geometry_transform,
         needs_screen_bake,
@@ -862,9 +869,7 @@ fn rebuild_lane(
         let content_offset = context.tree.content_offset(node);
         let content_clip =
             (target.clip() == Clip::Bounds).then(|| bounds.inset(target.layout().border));
-        let ring = (context.focused == Some(node))
-            .then(|| context.tree.focus_ring(node))
-            .flatten();
+        let focused = context.focus.visible && context.focus_host == Some(node);
         let geometry_transform = crate::math::Transform::IDENTITY;
         let needs_screen_bake = matches!(target.kind(), NodeKind::Canvas(_));
         (
@@ -874,7 +879,7 @@ fn rebuild_lane(
             spec,
             content,
             node_damage,
-            ring,
+            focused,
             content_clip,
             geometry_transform,
             needs_screen_bake,
@@ -908,7 +913,7 @@ fn rebuild_lane(
         node_damage,
         offset: total,
         damage_shift: negate(slot_offset),
-        ring,
+        focused,
         content_clip,
         geometry_transform,
         opacity,
@@ -994,7 +999,7 @@ struct GeometryNodeState {
     patch: StylePatch,
     spec: Option<PaintSpec>,
     node_damage: LogicalRect,
-    ring: Option<crate::paint::style::FocusRing>,
+    focused: bool,
     content_clip: Option<LogicalRect>,
     geometry_transform: crate::math::Transform,
     bake: LogicalPoint,
@@ -1017,9 +1022,7 @@ fn geometry_node_state(
     let content_offset = context.tree.content_offset(node);
     let content_clip =
         (target.clip() == Clip::Bounds).then(|| bounds.inset(target.layout().border));
-    let ring = (context.focused == Some(node))
-        .then(|| context.tree.focus_ring(node))
-        .flatten();
+    let focused = context.focus.visible && context.focus_host == Some(node);
     let geometry_transform = context.tree.geometry_transform(node);
     Some(GeometryNodeState {
         bounds,
@@ -1027,7 +1030,7 @@ fn geometry_node_state(
         patch,
         spec,
         node_damage,
-        ring,
+        focused,
         content_clip,
         geometry_transform,
         bake,
@@ -1153,7 +1156,7 @@ fn paint_geometry_node(
         patch,
         spec,
         node_damage,
-        ring,
+        focused,
         content_clip,
         geometry_transform,
         bake,
@@ -1270,7 +1273,7 @@ fn paint_geometry_node(
             },
             offset: total,
             damage_shift: negate(LogicalPoint::ZERO),
-            ring: if chunk == 0 { ring } else { None },
+            focused: chunk == 0 && focused,
             geometry_transform,
             content_clip,
             opacity,
@@ -1479,7 +1482,7 @@ struct PrimitiveEmitter {
     node_damage: LogicalRect,
     offset: LogicalPoint,
     damage_shift: LogicalPoint,
-    ring: Option<crate::paint::style::FocusRing>,
+    focused: bool,
     geometry_transform: crate::math::Transform,
     content_clip: Option<LogicalRect>,
     opacity: f32,
@@ -1919,8 +1922,11 @@ impl PrimitiveEmitter {
     }
 
     fn emit_focus_ring(&mut self, context: &mut PaintContext<'_>, opacity: f32) {
+        if !self.focused {
+            return;
+        }
         let radii = self.spec.clone().unwrap_or_default().corner_radius;
-        if let Some(ring) = self.ring
+        if let Some(ring) = self.patch.focus_ring
             && ring.width > LogicalPx::ZERO
             && !ring.color.with_opacity(opacity).is_transparent()
         {
@@ -2412,6 +2418,7 @@ mod tests {
 
     use super::PaintPass;
     use crate::{
+        focus::visible::FocusPaint,
         math::{
             DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, Transform, dp,
             physical_px, px,
@@ -2498,7 +2505,10 @@ mod tests {
                 scale: self.scale,
                 frame: frame(),
                 order: &mut self.order,
-                focused: self.focused,
+                focus: FocusPaint {
+                    target: self.focused,
+                    visible: true,
+                },
                 atlases: self.atlas.as_ref().map(|glyph| {
                     crate::window::canvas_text::GlyphAtlases {
                         glyph,
@@ -2534,7 +2544,10 @@ mod tests {
                 scale: self.scale,
                 frame: frame(),
                 order: &mut self.order,
-                focused: self.focused,
+                focus: FocusPaint {
+                    target: self.focused,
+                    visible: true,
+                },
                 atlases: self.atlas.as_ref().map(|glyph| {
                     crate::window::canvas_text::GlyphAtlases {
                         glyph,
@@ -3817,9 +3830,15 @@ mod tests {
         let node = NodeBuilder::boxed()
             .style(fixed_style(40.0, 20.0))
             .paint(shadowed())
-            .focus_ring(FocusRing::new(px(2.0), px(3.0), Color::BLACK))
             .build(&mut h.tree, root)
             .expect("挂载");
+        let _ = h.tree.set_style_patch_for_test(
+            node,
+            StylePatch {
+                focus_ring: Some(FocusRing::new(px(2.0), px(3.0), Color::BLACK)),
+                ..StylePatch::default()
+            },
+        );
         h.focused = Some(node);
         set_layout(
             &mut h.tree,
@@ -6296,9 +6315,15 @@ mod tests {
             .expect("geometry");
         let focus = NodeBuilder::boxed()
             .style(fixed_style(20.0, 20.0))
-            .focus_ring(FocusRing::new(px(2.0), px(1.0), Color::BLACK))
             .build(&mut h.tree, group)
             .expect("focus ring");
+        let _ = h.tree.set_style_patch_for_test(
+            focus,
+            StylePatch {
+                focus_ring: Some(FocusRing::new(px(2.0), px(1.0), Color::BLACK)),
+                ..StylePatch::default()
+            },
+        );
         layout_all(&mut h.tree);
         h.focused = Some(focus);
 

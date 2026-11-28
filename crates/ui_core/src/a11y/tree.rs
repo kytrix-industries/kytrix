@@ -26,6 +26,7 @@ use crate::{
 pub(crate) struct A11yBuildContext<'a> {
     pub popup: &'a A11yPopupContext,
     pub focus: Option<NodeId>,
+    pub active_descendant: Option<NodeId>,
     pub patch_parents: &'a PatchParentIndex,
     parents: std::cell::RefCell<ahash::HashMap<NodeId, Option<NodeId>>>,
     depths: std::cell::RefCell<ahash::HashMap<NodeId, usize>>,
@@ -35,11 +36,13 @@ impl<'a> A11yBuildContext<'a> {
     pub(crate) fn new(
         popup: &'a A11yPopupContext,
         focus: Option<NodeId>,
+        active_descendant: Option<NodeId>,
         patch_parents: &'a PatchParentIndex,
     ) -> Self {
         Self {
             popup,
             focus,
+            active_descendant,
             patch_parents,
             parents: std::cell::RefCell::new(ahash::HashMap::default()),
             depths: std::cell::RefCell::new(ahash::HashMap::default()),
@@ -210,7 +213,7 @@ pub(crate) fn node_a11y(
         title,
         ids,
         &mut tables,
-        &A11yBuildContext::new(&context, None, &PatchParentIndex::default()),
+        &A11yBuildContext::new(&context, None, None, &PatchParentIndex::default()),
         diagnostics,
     )
     .map(|record| record.node)
@@ -234,7 +237,7 @@ pub(crate) fn node_a11y_with_cache(
         title,
         ids,
         tables,
-        &A11yBuildContext::new(&context, None, &PatchParentIndex::default()),
+        &A11yBuildContext::new(&context, None, None, &PatchParentIndex::default()),
         diagnostics,
     )
     .map(|record| record.node)
@@ -434,10 +437,12 @@ pub(crate) fn node_a11y_records_with_cache(
     let declared_described_by = patch
         .and_then(|patch| patch.described_by)
         .or_else(|| overlay.and_then(|overlay| overlay.described_by));
-    let declared_active = patch
-        .and_then(|patch| patch.active_descendant)
-        .or_else(|| overlay.and_then(|overlay| overlay.active_descendant))
-        .or_else(|| context.popup.active_descendant(tree, context.focus, node));
+    let focused = patch
+        .and_then(|patch| patch.focused)
+        .unwrap_or(context.focus == Some(node));
+    let record_active = focused.then_some(context.active_descendant).flatten();
+    let declared_active =
+        record_active.or_else(|| overlay.and_then(|overlay| overlay.active_descendant));
     let busy = patch
         .and_then(|patch| patch.busy)
         .or_else(|| over.map(|over| over.busy))
@@ -1110,7 +1115,13 @@ pub(crate) fn write_a11y_patch(
         return false;
     }
     let affects_descendants = patch.affects_descendants(&previous);
+    let declares_focus = patch.focused == Some(true);
     tree.set_a11y_patch(node, patch);
+    if declares_focus {
+        tree.set_a11y_focus_declaration(Some(node));
+    } else if tree.a11y_focus_declaration() == Some(node) {
+        tree.set_a11y_focus_declaration(None);
+    }
     tree.mark_a11y(node);
     if affects_descendants {
         tree.mark_subtree_a11y(node);

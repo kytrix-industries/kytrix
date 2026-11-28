@@ -254,7 +254,7 @@ pub struct A11yPatch {
     pub controls: Option<SmallVec<[NodeId; 2]>>,
     pub described_by: Option<NodeId>,
     pub a11y_parent: Option<NodeId>,
-    pub active_descendant: Option<NodeId>,
+    pub focused: Option<bool>,
     pub live: Option<A11yLive>,
     pub pos_in_set: Option<usize>,
     pub size_of_set: Option<usize>,
@@ -670,6 +670,8 @@ mod tests {
 
 pub(crate) mod action;
 pub(crate) mod adapter;
+#[cfg(all(test, feature = "test-support"))]
+mod consistency_tests;
 #[cfg(test)]
 mod contract_tests;
 pub(crate) mod identity;

@@ -1526,7 +1526,10 @@ fn losing_window_focus_clears_the_ime_cursor_hint() {
         "前置：失焦前应有 caret hint"
     );
 
-    app.dispatch(window, crate::event::Event::FocusChanged { focused: false });
+    app.dispatch(
+        window,
+        crate::event::Event::WindowFocusChanged { active: false },
+    );
 
     assert_eq!(
         app.ime_cursor_area(window).expect("窗口存在"),

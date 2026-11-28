@@ -5,6 +5,7 @@ use smol_str::SmolStr;
 use crate::{
     a11y::{A11yOverride, A11yRole, A11yTreeSnapshot},
     event::{Action, ActionSource, Event, ImeEvent, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     interaction::{DragPhase, ScrollAxes, ScrollConfig},
     math::{DevicePixelRatio, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, dp, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
@@ -104,6 +105,10 @@ pub fn run_all() -> SmokeReport {
             scenario_drag_drop_with_pointer_capture(),
             scenario_focus_tab_and_modal_trap(),
             scenario_a11y_tree_with_focus(),
+            scenario_click_button_has_no_ring(),
+            scenario_tab_button_has_ring(),
+            scenario_click_input_has_ring(),
+            scenario_window_deactivation_hides_ring(),
         ],
     }
 }
@@ -130,6 +135,7 @@ fn scenario_button_click_and_pointer_cancel() -> ScenarioReport {
                 ..StylePatch::default()
             })
             .on_click(Action::custom("smoke.button.press"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(SmolStr::new_static("确认")),
@@ -301,6 +307,7 @@ fn scenario_text_input_keyboard_and_ime() -> ScenarioReport {
                 ..A11yOverride::default()
             })
             .on_click(Action::custom("smoke.input.focus"))
+            .focus(FocusBehavior::Tab)
             .id("input"),
     );
     let text_node = {
@@ -317,7 +324,7 @@ fn scenario_text_input_keyboard_and_ime() -> ScenarioReport {
     let window = app.window_id();
     assert!(
         app.app_mut().set_focus(window, Some(input)),
-        "输入框必须可获得焦点（声明了动作 ⇒ 可聚焦）"
+        "输入框必须可获得焦点（声明了焦点行为 ⇒ 可聚焦）"
     );
     frame(&mut app);
     let before = read_pixels(&app);
@@ -340,7 +347,7 @@ fn scenario_text_input_keyboard_and_ime() -> ScenarioReport {
         "Text 事件必须经观测队列到达应用侧（drain_events）：{delivered:?}"
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(input),
         "文本输入必须先有焦点"
     );
@@ -858,8 +865,12 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                     background: color(BUTTON_IDLE),
                     ..PaintSpec::default()
                 })
-                .focus_ring(focus_ring())
+                .bind_style(|_| StylePatch {
+                    focus_ring: Some(focus_ring()),
+                    ..StylePatch::default()
+                })
                 .on_click(action.clone())
+                .focus(FocusBehavior::Tab)
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Button),
                     label: Some(SmolStr::new_static(match slot {
@@ -889,11 +900,11 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
         LogicalRect::new(px(240.0), px(80.0), px(140.0), px(56.0)),
         LogicalRect::new(px(400.0), px(80.0), px(140.0), px(56.0)),
     ];
-    assert_eq!(app.app().focused(window), None, "初始无焦点");
+    assert_eq!(app.app().focus(window).node, None, "初始无焦点");
     for expected in [0usize, 1, 2, 0] {
         key(&mut app, KeyCode::Tab, Modifiers::empty());
         assert_eq!(
-            app.app().focused(window),
+            app.app().focus(window).node,
             Some(buttons[expected]),
             "Tab 第 {} 次必须落到按钮 {}",
             expected + 1,
@@ -902,7 +913,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
     }
     key(&mut app, KeyCode::Tab, Modifiers::SHIFT);
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(buttons[2]),
         "Shift+Tab 必须反向回绕到 C"
     );
@@ -946,7 +957,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
         escape: true,
     };
     spec.animation = PopupAnimation::None;
-    spec.opener = app.app().focused(window);
+    spec.opener = app.app().focus(window).node;
     let _modal = app
         .app_mut()
         .open_popup(
@@ -982,8 +993,12 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                     background: color(BUTTON_IDLE),
                     ..PaintSpec::default()
                 })
-                .focus_ring(focus_ring())
+                .bind_style(|_| StylePatch {
+                    focus_ring: Some(focus_ring()),
+                    ..StylePatch::default()
+                })
                 .on_click(action.clone())
+                .focus(FocusBehavior::Tab)
                 .id(match slot {
                     2 => "modal.m1",
                     _ => "modal.m2",
@@ -1010,7 +1025,8 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
         key(&mut app, KeyCode::Tab, Modifiers::empty());
         let focused = app
             .app()
-            .focused(window)
+            .focus(window)
+            .node
             .expect("模态作用域内必须始终有焦点");
         assert!(
             modal_buttons.contains(&focused),
@@ -1026,7 +1042,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
     );
     app.app_mut().set_focus(window, Some(modal_buttons[0]));
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(modal_buttons[0]),
         "模态内可以直接指定焦点"
     );
@@ -1035,7 +1051,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
         "模态作用域必须拒绝背景节点获得焦点"
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(modal_buttons[0]),
         "被拒绝的 set_focus 不得改变焦点"
     );
@@ -1071,7 +1087,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
         "Esc（Action::Dismiss）必须关闭最上层浮层"
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(buttons[0]),
         "关闭后焦点必须还给 opener（A）"
     );
@@ -1107,7 +1123,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                 app.app()
                     .popup_stack(window)
                     .map_or(0, |stack| stack.entries.len()),
-                app.app().focused(window).map(|node| node.index()),
+                app.app().focus(window).node.map(|node| node.index()),
                 pixels::pixel(&modal_pixels, 330, 240),
                 pixels::pixel(&closed, 330, 240),
             ),
@@ -1115,6 +1131,276 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
     }
 }
 
+fn scenario_click_button_has_no_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let rect = LogicalRect::new(px(120.0), px(100.0), px(160.0), px(64.0));
+    let button = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .layout_override(rect)
+            .paint(PaintSpec {
+                background: color(BUTTON_IDLE),
+                ..PaintSpec::default()
+            })
+            .bind_style(|cx| StylePatch {
+                focus_ring: cx.focus().within.then(focus_ring),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("smoke.ring.click"))
+            .focus(FocusBehavior::Tab)
+            .id("ring.click"),
+    );
+    let window = app.window_id();
+    frame(&mut app);
+    let baseline = read_pixels(&app);
+    let baseline_ring = ring_pixels(&baseline, rect);
+    assert_eq!(
+        baseline_ring, 0,
+        "点击前不得有焦点环（基线，实际 {baseline_ring}）"
+    );
+
+    let center = LogicalPoint::new(px(200.0), px(132.0));
+    app.inject(InputEvent::pointer_down(
+        center,
+        PointerButton::Primary,
+        Modifiers::empty(),
+    ));
+    app.inject(InputEvent::pointer_up(
+        center,
+        PointerButton::Primary,
+        Modifiers::empty(),
+    ));
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(button),
+        "点击按钮必须聚焦（起点）"
+    );
+    frame(&mut app);
+    let clicked = read_pixels(&app);
+    let ring = ring_pixels(&clicked, rect);
+    assert_eq!(ring, 0, "点击按钮不得出现焦点环（实际环像素 {ring}）");
+
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    frame(&mut app);
+    let tabbed = read_pixels(&app);
+    let tab_ring = ring_pixels(&tabbed, rect);
+    assert!(
+        tab_ring > 40,
+        "同一按钮改用 Tab 夺焦后必须出现焦点环（实际 {tab_ring}）"
+    );
+
+    let idle = frame(&mut app);
+    assert!(!idle.rendered, "焦点帧之后必须回到 Idle");
+    assert_eq!(idle.stats.styles.evaluated, 0, "稳态 evaluated 必须为 0");
+
+    ScenarioReport {
+        name: "⑦ 点击按钮无焦点环（条件环由键盘闩锁点亮）",
+        evidence: vec![format!(
+            "点击前环像素={baseline_ring}；点击后焦点=#{:?} 环像素={ring}；Tab 后焦点=#{:?} 环像素={tab_ring}；下一帧 evaluated=0 rendered=false",
+            app.app().focus(window).node.map(|node| node.index()),
+            app.app().focus(window).node.map(|node| node.index()),
+        )],
+    }
+}
+
+fn scenario_tab_button_has_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let rect = LogicalRect::new(px(120.0), px(100.0), px(160.0), px(64.0));
+    let button = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .layout_override(rect)
+            .paint(PaintSpec {
+                background: color(BUTTON_IDLE),
+                ..PaintSpec::default()
+            })
+            .bind_style(|_| StylePatch {
+                focus_ring: Some(focus_ring()),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("smoke.ring.tab"))
+            .focus(FocusBehavior::Tab)
+            .id("ring.tab"),
+    );
+    let window = app.window_id();
+    frame(&mut app);
+
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(button),
+        "Tab 必须聚焦按钮"
+    );
+    frame(&mut app);
+    let tabbed = read_pixels(&app);
+    let ring = ring_pixels(&tabbed, rect);
+    assert!(ring > 40, "Tab 夺焦后必须画出焦点环（实际环像素 {ring}）");
+
+    ScenarioReport {
+        name: "⑧ Tab 按钮有焦点环",
+        evidence: vec![format!(
+            "Tab 后焦点=#{:?}，环像素={ring}",
+            app.app().focus(window).node.map(|node| node.index()),
+        )],
+    }
+}
+fn scenario_click_input_has_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let shell_rect = LogicalRect::new(px(120.0), px(120.0), px(240.0), px(56.0));
+    let shell = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(shell_rect.origin.x)
+                    .top(shell_rect.origin.y)
+                    .size(shell_rect.size.width, shell_rect.size.height)
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: color(INPUT_FIELD),
+                ..PaintSpec::default()
+            })
+            .bind_style(|cx| StylePatch {
+                focus_ring: cx.focus().visible.then(focus_ring),
+                ..StylePatch::default()
+            })
+            .id("ring.input"),
+    );
+    let editable = mount(
+        &mut app,
+        shell,
+        NodeBuilder::editable_text(crate::text_edit::EditableSpec {
+            role: A11yRole::TextInput,
+            label: SmolStr::new_static("焦点环输入框"),
+            placeholder: SmolStr::new_static(""),
+            multiline: false,
+            masked: false,
+            readonly: false,
+            disabled: false,
+            max_length: None,
+            submit: None,
+            text_style: text_style(px(16.0)),
+            caret_color: color([230, 230, 230, 255]),
+            selection_color: color([60, 120, 220, 255]),
+            placeholder_color: color([120, 120, 120, 255]),
+            composition_color: color([60, 120, 220, 255]),
+        })
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(40.0))),
+    );
+    let window = app.window_id();
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style_patch(
+            editable,
+            StylePatch {
+                interactive: Some(true),
+                ..StylePatch::default()
+            },
+        );
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_focus_delegate(shell, crate::focus::behavior::FocusDelegate::Node(editable))
+        .expect("focus delegate");
+    frame(&mut app);
+
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(editable),
+        "Tab 必须进入输入框（键盘路径，不依赖点击）"
+    );
+    frame(&mut app);
+    let tabbed = read_pixels(&app);
+    let ring = ring_pixels(&tabbed, shell_rect);
+    assert!(
+        ring > 40,
+        "Tab 进入输入框后必须画出环（环宿主是 press 宿主 root，实际 {ring}）"
+    );
+
+    ScenarioReport {
+        name: "⑨ Tab 进入输入框有焦点环（root 承载环）",
+        evidence: vec![format!(
+            "Tab 后焦点=#{:?}（editable），环宿主=#{:?}，环像素={ring}",
+            app.app().focus(window).node.map(|node| node.index()),
+            Some(shell.index()),
+        )],
+    }
+}
+
+fn scenario_window_deactivation_hides_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let rect = LogicalRect::new(px(120.0), px(100.0), px(160.0), px(64.0));
+    let button = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .layout_override(rect)
+            .paint(PaintSpec {
+                background: color(BUTTON_IDLE),
+                ..PaintSpec::default()
+            })
+            .bind_style(|_| StylePatch {
+                focus_ring: Some(focus_ring()),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("smoke.ring.window"))
+            .focus(FocusBehavior::Tab)
+            .id("ring.window"),
+    );
+    let window = app.window_id();
+    frame(&mut app);
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    frame(&mut app);
+    let focused = read_pixels(&app);
+    let ring = ring_pixels(&focused, rect);
+    assert_eq!(app.app().focus(window).node, Some(button), "前置：Tab 夺焦");
+    assert!(ring > 40, "窗口激活时必须画出焦点环（实际 {ring}）");
+
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
+    assert!(
+        !app.app().window(window).expect("window").is_active(),
+        "失焦事件必须让窗口失活"
+    );
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(button),
+        "失活不得丢节点焦点"
+    );
+    frame(&mut app);
+    let deactivated = read_pixels(&app);
+    let hidden = ring_pixels(&deactivated, rect);
+    assert_eq!(hidden, 0, "窗口失活后焦点环必须消失（实际 {hidden}）");
+
+    app.dispatch_event(Event::WindowFocusChanged { active: true });
+    frame(&mut app);
+    let reactivated = read_pixels(&app);
+    let restored = ring_pixels(&reactivated, rect);
+    assert!(
+        restored > 40,
+        "重新激活后焦点环必须按原状态恢复（实际 {restored}）"
+    );
+
+    ScenarioReport {
+        name: "⑩ 窗口失活隐藏焦点环 / 激活恢复",
+        evidence: vec![format!(
+            "激活环像素={ring} → 失活环像素={hidden} → 重新激活环像素={restored}；焦点始终=#{:?}",
+            app.app().focus(window).node.map(|node| node.index()),
+        )],
+    }
+}
 fn scenario_a11y_tree_with_focus() -> ScenarioReport {
     let mut app = app();
     app.enable_a11y_capture();
@@ -1131,6 +1417,7 @@ fn scenario_a11y_tree_with_focus() -> ScenarioReport {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("smoke.a11y.button"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(SmolStr::new_static("提交")),
@@ -1148,6 +1435,7 @@ fn scenario_a11y_tree_with_focus() -> ScenarioReport {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("smoke.a11y.input"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::TextInput),
                 label: Some(SmolStr::new_static("搜索")),
@@ -1193,7 +1481,7 @@ fn scenario_a11y_tree_with_focus() -> ScenarioReport {
     }
 
     key(&mut app, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.app().focused(window), Some(button));
+    assert_eq!(app.app().focus(window).node, Some(button));
     frame(&mut app);
     app.assert_a11y_contract();
     let focused = a11y_snapshot(&app);
@@ -1229,7 +1517,7 @@ fn scenario_a11y_tree_with_focus() -> ScenarioReport {
     );
 
     key(&mut app, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.app().focused(window), Some(input));
+    assert_eq!(app.app().focus(window).node, Some(input));
     frame(&mut app);
     app.assert_a11y_contract();
     let input_focus = a11y_snapshot(&app);

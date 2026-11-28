@@ -74,6 +74,59 @@ pub(crate) fn clamp_offset(slot: &ScrollSlot, viewport: LogicalSize) -> LogicalP
     LogicalPoint::new(x, y)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RevealAxes {
+    pub x: Option<LogicalPx>,
+    pub y: Option<LogicalPx>,
+}
+
+#[must_use]
+pub(crate) fn reveal_axes(
+    slot: &ScrollSlot,
+    viewport: LogicalRect,
+    rect: LogicalRect,
+    margins: LogicalPoint,
+) -> RevealAxes {
+    let x = if slot.axes.horizontal() {
+        let start = slot.offset.x + viewport.origin.x + margins.x;
+        let end = slot.offset.x + viewport.origin.x + viewport.size.width - margins.x;
+        if rect.origin.x < start {
+            Some(rect.origin.x - viewport.origin.x - margins.x)
+        } else if rect.max().x > end {
+            Some(rect.max().x - viewport.origin.x - viewport.size.width + margins.x)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let y = if slot.axes.vertical() {
+        let start = slot.offset.y + viewport.origin.y + margins.y;
+        let end = slot.offset.y + viewport.origin.y + viewport.size.height - margins.y;
+        if rect.origin.y < start {
+            Some(rect.origin.y - viewport.origin.y - margins.y)
+        } else if rect.max().y > end {
+            Some(rect.max().y - viewport.origin.y - viewport.size.height + margins.y)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    RevealAxes { x, y }
+}
+
+#[must_use]
+pub(crate) fn clamp_reveal(
+    slot: &ScrollSlot,
+    viewport: LogicalRect,
+    target: LogicalPoint,
+) -> LogicalPoint {
+    let mut probe = *slot;
+    probe.offset = target;
+    clamp_offset(&probe, viewport.size)
+}
+
 #[must_use]
 pub(crate) fn viewport(tree: &NodeTree, node: NodeId) -> LogicalRect {
     tree.get(node).map_or_else(

@@ -18,6 +18,10 @@ use self::{content::TextSlot, layout::LayoutStats};
 use crate::{
     error::EngineError,
     event::Action,
+    focus::{
+        behavior::{FocusBehavior, FocusDelegate},
+        scope::{FocusScopeSpec, ScopeSlot, ScopeState},
+    },
     interaction::{NodeInteraction, ScrollSlot, VirtualSlot},
     layout::{
         Axis, LayoutOverride, LayoutReport, MeasureFn,
@@ -151,10 +155,10 @@ pub(crate) struct NodeSpec {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
-    focus_ring: Option<crate::paint::style::FocusRing>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
-    tab_stop: bool,
+    focus: FocusBehavior,
+    focus_scope: Option<FocusScopeSpec>,
     hit_focus_skip: HitFocusSkip,
 }
 
@@ -166,8 +170,13 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     visible: None,
     interactive: None,
     cursor: None,
+    focus_ring: None,
     affects_layout: false,
 };
+
+pub(crate) const READS_FOCUS: u8 = 0b0000_0001;
+pub(crate) const READS_HOVER: u8 = 0b0000_0010;
+pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
 
 pub struct Node {
     id: NodeId,
@@ -181,7 +190,7 @@ pub struct Node {
     measure: Option<MeasureFn>,
     hit_shape: Option<Box<HitShape>>,
     layout_override: Option<LayoutOverride>,
-    tab_stop: bool,
+    focus: FocusBehavior,
     paint: Option<Box<PaintSpec>>,
     content_offset: LogicalPoint,
     text_bind: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
@@ -194,6 +203,7 @@ pub struct Node {
     damage: LogicalRect,
     lanes: SmallVec<[LaneId; 2]>,
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
+    reads: u8,
     dirty: DirtyFlags,
     interaction: Option<Box<NodeInteraction>>,
     lane_offset: LogicalPoint,
@@ -258,15 +268,20 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn tab_stop(&self) -> bool {
-        self.tab_stop
+    pub(crate) fn focus(&self) -> FocusBehavior {
+        self.focus
     }
 
     #[must_use]
-    pub(crate) fn press_focus_target(&self) -> Option<NodeId> {
+    pub(crate) fn focus_delegate(&self) -> Option<FocusDelegate> {
         self.interaction
             .as_deref()
-            .and_then(|slot| slot.press_focus_target)
+            .and_then(|slot| slot.focus_delegate)
+    }
+
+    #[must_use]
+    pub(crate) fn focus_scope(&self) -> Option<ScopeState> {
+        self.interaction.as_deref().and_then(|slot| slot.scope)
     }
 
     #[must_use]
@@ -334,11 +349,6 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn has_bindings(&self) -> bool {
-        self.bind_style.is_some() || self.text_bind.is_some()
-    }
-
-    #[must_use]
     pub(crate) fn paint_spec(&self) -> Option<&PaintSpec> {
         self.paint.as_deref()
     }
@@ -346,6 +356,21 @@ impl Node {
     #[must_use]
     pub(crate) fn deps(&self) -> Option<&[SignalId]> {
         self.deps.as_deref().map(SmallVec::as_slice)
+    }
+
+    #[must_use]
+    pub(crate) fn reads_focus(&self) -> bool {
+        self.reads & READS_FOCUS != 0
+    }
+
+    #[must_use]
+    pub(crate) fn reads_hover(&self) -> bool {
+        self.reads & READS_HOVER != 0
+    }
+
+    #[must_use]
+    pub(crate) fn reads_pressed(&self) -> bool {
+        self.reads & READS_PRESSED != 0
     }
 
     fn accumulate_damage(&mut self) {
@@ -454,6 +479,9 @@ pub struct NodeTree {
     dirty_scratch: Vec<NodeId>,
     paint_tail: SmallVec<[NodeId; 2]>,
     order_dirty: bool,
+    order_epoch: u32,
+    retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
+    a11y_focus: Option<NodeId>,
     popup_root: Option<NodeId>,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,
@@ -504,18 +532,47 @@ impl NodeTree {
     ) -> Result<NodeId, EngineError> {
         arena::insert_child(self, parent, spec)
     }
-    pub fn set_press_focus_target(
+    pub fn set_focus_delegate(
         &mut self,
         host: NodeId,
-        target: NodeId,
+        delegate: FocusDelegate,
     ) -> Result<(), EngineError> {
-        arena::set_press_focus_target(self, host, target)
+        arena::set_focus_delegate(self, host, delegate)
+    }
+    pub(crate) fn set_scope_slot(&mut self, node: NodeId, slot: ScopeSlot) -> bool {
+        arena::set_scope_slot(self, node, slot)
+    }
+    pub(crate) fn take_retired_scopes(&mut self) -> SmallVec<[(NodeId, ScopeState); 4]> {
+        std::mem::take(&mut self.retired_scopes)
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn retired_scope_count(&self) -> usize {
+        self.retired_scopes.len()
+    }
+    #[must_use]
+    pub(crate) fn a11y_focus_declaration(&self) -> Option<NodeId> {
+        self.a11y_focus
+    }
+    pub(crate) fn set_a11y_focus_declaration(&mut self, node: Option<NodeId>) {
+        self.a11y_focus = node;
+    }
+    #[must_use]
+    pub(crate) fn order_epoch(&self) -> u32 {
+        self.order_epoch
     }
     pub fn remove(
         &mut self,
         node: NodeId,
     ) -> Result<Vec<(NodeId, SmallVec<[SignalId; 8]>)>, EngineError> {
-        arena::remove(self, node)
+        let removed = arena::remove(self, node)?;
+        if self
+            .a11y_focus
+            .is_some_and(|focus| self.get(focus).is_err())
+        {
+            self.a11y_focus = None;
+        }
+        Ok(removed)
     }
     #[must_use]
     pub fn debug_id(&self, node: NodeId) -> Option<&str> {
@@ -562,7 +619,7 @@ impl NodeTree {
     pub fn hit_test_skips(&self) -> u64 {
         content::hit_test_skips(self)
     }
-    pub(crate) fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+    pub fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         traverse::is_ancestor(self, ancestor, node)
     }
     pub(crate) fn hoisted_clear(&mut self, node: NodeId) {
@@ -632,6 +689,11 @@ impl NodeTree {
 
     pub(crate) fn mark_order_dirty(&mut self) {
         self.order_dirty = true;
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn note_order_epoch(&mut self) {
+        self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn take_order_dirty(&mut self) -> bool {
@@ -779,6 +841,9 @@ impl NodeTree {
     }
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)
+    }
+    pub(crate) fn mark_reads_focus(&mut self) {
+        dirty::mark_reads_focus(self)
     }
     pub(crate) fn clear_bind(&mut self, node: NodeId) -> bool {
         dirty::clear_bind(self, node)
@@ -1400,6 +1465,17 @@ impl NodeTree {
     pub(crate) fn set_deps(&mut self, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
         content::set_deps(self, node, deps)
     }
+    pub(crate) fn set_reads_focus(&mut self, node: NodeId, reads_focus: bool) -> bool {
+        content::set_reads_focus(self, node, reads_focus)
+    }
+
+    pub(crate) fn set_reads_hover(&mut self, node: NodeId, reads_hover: bool) -> bool {
+        content::set_reads_hover(self, node, reads_hover)
+    }
+
+    pub(crate) fn set_reads_pressed(&mut self, node: NodeId, reads_pressed: bool) -> bool {
+        content::set_reads_pressed(self, node, reads_pressed)
+    }
     pub(crate) fn set_style_patch(&mut self, node: NodeId, patch: StylePatch) -> bool {
         content::set_style_patch(self, node, patch)
     }
@@ -1420,10 +1496,6 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn focus_ring(&self, node: NodeId) -> Option<crate::paint::style::FocusRing> {
         content::focus_ring(self, node)
-    }
-    #[must_use]
-    pub(crate) fn is_explicitly_interactive(&self, node: NodeId) -> bool {
-        content::is_explicitly_interactive(self, node)
     }
     #[must_use]
     pub(crate) fn scroll_slot(&self, node: NodeId) -> Option<ScrollSlot> {

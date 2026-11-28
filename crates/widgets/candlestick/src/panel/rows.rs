@@ -4,6 +4,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     error::EngineError,
     event::Action,
+    focus::behavior::FocusBehavior,
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, dependency::ReadCtx, id::NodeId, signal::Signal},
     paint::{
@@ -256,7 +257,7 @@ impl Rows<'_, '_> {
             });
         if expandable {
             let action = self.register_expand(id, &format_smolstr!("panel.node.{name}.row"));
-            row = row.on_click(action);
+            row = row.on_click(action).focus(FocusBehavior::Programmatic);
         }
         let row = row.build(self.cx.tree_mut(), parent)?;
         if expandable {

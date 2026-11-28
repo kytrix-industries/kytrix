@@ -7,6 +7,7 @@ use crate::paint::instance::InstanceBuffer;
 use crate::test_support::record::{DeltaRecord, PaintLog};
 use crate::{
     error::EngineError,
+    focus::visible::FocusPaint,
     math::{LogicalRect, physical_px},
     node::id::NodeId,
     paint::{
@@ -137,7 +138,10 @@ pub(crate) fn paint_frame(
                 window.tree.mark_paint_closure(&dirty);
             }
             window.tree.recycle(dirty);
-            let focused = window.effective_focus();
+            let focus = FocusPaint {
+                target: window.paint_target(),
+                visible: window.is_active() && window.focus_record().visible(),
+            };
             let canvas_text = &window.canvas_text;
             let mut pass = PaintPass {
                 tree: &mut window.tree,
@@ -147,7 +151,7 @@ pub(crate) fn paint_frame(
                 scale,
                 frame,
                 order: &mut window.paint_order,
-                focused,
+                focus,
                 atlases,
                 resources,
                 canvas_text,

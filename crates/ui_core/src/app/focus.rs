@@ -1,28 +1,38 @@
 use super::App;
 use crate::{
     error::EngineError,
-    interaction::{focus, scroll},
+    focus::{
+        FocusState, apply,
+        record::{FocusOptions, FocusOrigin},
+        scope,
+        traversal::{self, Direction},
+        visible,
+    },
     math::LogicalRect,
     node::id::NodeId,
-    popup::focus as popup_focus,
     window::{Window, WindowId},
 };
 
 #[must_use]
-pub(crate) fn focused(app: &App, window: WindowId) -> Option<NodeId> {
-    let target = app.windows.get(&window)?;
-    if target.popups().focus_owner().is_some() {
-        return popup_focus::effective_focus(app, window);
+pub(crate) fn focus_state(app: &App, window: WindowId) -> FocusState {
+    let Some(target) = app.windows.get(&window) else {
+        return FocusState::default();
+    };
+    let record = target.focus_record();
+    FocusState {
+        node: target.effective_focus(),
+        origin: record.origin(),
+        visible: record.visible(),
     }
-    let node = target.focus().focused()?;
-    target.tree().get(node).is_ok().then_some(node)
+}
+
+pub(crate) fn invalidate_derived_focus_readers(app: &mut App) {
+    app.store.mark_focus_readers_dirty();
 }
 
 #[must_use]
 pub(crate) fn focus_scope(app: &App, window: WindowId) -> Option<NodeId> {
-    let target = app.windows.get(&window)?;
-    let modal = target.popups().topmost_modal()?;
-    target.popups().entry(modal).ok().map(|entry| entry.node)
+    app.windows.get(&window).and_then(scope::topmost_trap)
 }
 
 #[must_use]
@@ -30,9 +40,8 @@ pub(crate) fn in_input_scope(app: &App, window: WindowId, node: NodeId) -> bool 
     let Some(target) = app.windows.get(&window) else {
         return false;
     };
-    let tree = target.tree();
-    match target.popups().topmost_modal() {
-        Some(modal) => target.popups().node_in_popup_scope(tree, node, modal),
+    match scope::topmost_trap(target) {
+        Some(trap) => scope::contains(target, trap, node),
         None => true,
     }
 }
@@ -41,7 +50,7 @@ pub(crate) fn in_input_scope(app: &App, window: WindowId, node: NodeId) -> bool 
 pub(crate) fn scope_active(app: &App, window: WindowId) -> bool {
     app.windows
         .get(&window)
-        .is_some_and(|target| target.popups().topmost_modal().is_some())
+        .is_some_and(|target| scope::topmost_trap(target).is_some())
 }
 
 #[must_use]
@@ -51,118 +60,184 @@ pub(crate) fn hovered(app: &App, window: WindowId) -> Option<NodeId> {
     in_input_scope(app, window, node).then_some(node)
 }
 
-pub(crate) fn apply_effective_focus(
-    app: &mut App,
-    window: WindowId,
-    previous: Option<NodeId>,
-    next: Option<NodeId>,
-) {
-    if previous == next {
-        return;
-    }
-    {
-        let Some(target) = app.windows.get_mut(&window) else {
-            return;
-        };
-        for changed in [previous, next].into_iter().flatten() {
-            crate::text_edit::apply_focus(target.tree_mut(), changed, Some(changed) == next);
-            let has_ring = target.tree().focus_ring(changed).is_some();
-            target.tree_mut().mark_a11y(changed);
-            if has_ring {
-                target.tree_mut().mark_paint(changed);
-            }
-        }
-        let mut ring_damage = LogicalRect::default();
-        for changed in [previous, next].into_iter().flatten() {
-            if let Some(ring) = target.tree().focus_ring(changed)
-                && let Some(screen) = target.tree().node_screen_rect(changed)
-            {
-                ring_damage = ring_damage.union(screen.outset(ring.offset + ring.width));
-            }
-        }
-        if !ring_damage.is_empty() {
-            target.request_damage(ring_damage);
-        }
-    }
-    if let Some(previous) = previous {
-        let _ = crate::text_edit::cancel_composition(app, window, previous);
-    }
-    crate::text_edit::cancel_pointer_press(app, window);
-    crate::text_edit::note_focus_change(app, window);
-    app.request_frame();
+fn focusable_target(app: &App, window: WindowId, node: NodeId) -> bool {
+    app.windows
+        .get(&window)
+        .is_some_and(|target| traversal::focusable(target, node))
 }
 
-pub(crate) fn validate_focus(app: &mut App, window: WindowId) {
-    {
-        let Some(target) = app.windows.get(&window) else {
-            return;
-        };
-        if target.popups().focus_owner().is_some() {
-            popup_focus::validate_owner(app, window);
-            return;
-        }
+pub(crate) fn set_focus_with_options(
+    app: &mut App,
+    window: WindowId,
+    node: Option<NodeId>,
+    origin: FocusOrigin,
+    opts: FocusOptions,
+) -> bool {
+    if !app.windows.contains_key(&window) {
+        return false;
     }
-    let stale = app.windows.get(&window).is_some_and(|target| {
-        target
-            .focus()
-            .focused()
-            .is_some_and(|node| target.tree().get(node).is_err())
-    });
-    if stale && let Some(target) = app.windows.get_mut(&window) {
-        target.focus_mut().set(None);
+    if node.is_some_and(|node| !focusable_target(app, window, node)) {
+        return false;
     }
+    apply::apply(app, window, node, origin, opts)
 }
 
 pub(crate) fn set_focus(app: &mut App, window: WindowId, node: Option<NodeId>) -> bool {
-    if app
+    set_focus_with_options(
+        app,
+        window,
+        node,
+        FocusOrigin::Programmatic,
+        FocusOptions::default(),
+    )
+}
+
+pub(crate) fn focus_with(
+    app: &mut App,
+    window: WindowId,
+    node: Option<NodeId>,
+    opts: FocusOptions,
+) -> bool {
+    set_focus_with_options(app, window, node, FocusOrigin::Programmatic, opts)
+}
+
+pub(crate) fn set_active_descendant(app: &mut App, window: WindowId, node: Option<NodeId>) -> bool {
+    let Some(target) = app.windows.get(&window) else {
+        return false;
+    };
+    if let Some(node) = node
+        && !active_descendant_allowed(target, node)
+    {
+        return false;
+    }
+    write_active_descendant(app, window, node)
+}
+
+pub(crate) fn set_scope_active_descendant(app: &mut App, window: WindowId, scope: NodeId) -> bool {
+    let alive = app
         .windows
         .get(&window)
-        .is_some_and(|target| target.popups().focus_owner().is_some())
-    {
-        return popup_focus::set_owner_focus(app, window, node);
+        .is_some_and(|target| target.tree().get(scope).is_ok());
+    write_active_descendant(app, window, alive.then_some(scope))
+}
+
+fn active_descendant_allowed(window: &Window, node: NodeId) -> bool {
+    let tree = window.tree();
+    if tree.get(node).is_err() {
+        return false;
     }
-    let previous = focused(app, window);
+    let Some(focus) = window.effective_focus() else {
+        return false;
+    };
+    if node != focus && !tree.is_ancestor(focus, node) {
+        return false;
+    }
+    scope::topmost_trap(window).is_none_or(|trap| scope::contains(window, trap, node))
+}
+
+fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>) -> bool {
+    let Some(target) = app.windows.get(&window) else {
+        return false;
+    };
+    let record = *target.focus_record();
+    if record.active_descendant() == next {
+        return false;
+    }
+    let previous_painted = target.paint_target();
+    let focus_node = target.effective_focus();
+    let Some(window_state) = app.windows.get_mut(&window) else {
+        return false;
+    };
+    window_state.focus_record_mut().set_active_descendant(next);
+    let painted = window_state.paint_target();
+    let visible = visible::derive(
+        window_state.tree(),
+        painted,
+        record.forced(),
+        window_state.modality(),
+    );
+    let visible_changed = visible != record.visible();
+    window_state.focus_record_mut().set_visible(visible);
     {
-        let Some(target) = app.windows.get_mut(&window) else {
-            return false;
-        };
-        if let Some(node) = node
-            && !focus::focusable(target.tree(), node)
-            && !focus::editable_focusable(target.tree(), node)
-        {
-            return false;
+        let tree = window_state.tree_mut();
+        if let Some(node) = focus_node {
+            tree.mark_a11y(node);
         }
-        let old = target.focus().focused();
-        if !target.focus_mut().set(node) {
-            return false;
+        if let Some(node) = next {
+            tree.mark_a11y(node);
         }
-        if let Some(previous) = old
-            && let Some(ring) = target.tree().focus_ring(previous)
-            && let Ok(slot) = target.tree().get(previous)
-        {
-            let bounds = slot.layout().bounds;
-            let screen =
-                scroll::to_screen(target.tree(), previous, bounds).outset(ring.offset + ring.width);
-            target.request_damage(screen);
+        apply::mark_reads_focus_chain(tree, previous_painted);
+        apply::mark_reads_focus_chain(tree, painted);
+        if visible_changed {
+            tree.mark_reads_focus();
         }
-        for changed in [old, node].into_iter().flatten() {
-            crate::text_edit::apply_focus(target.tree_mut(), changed, Some(changed) == node);
-            let has_ring = target.tree().focus_ring(changed).is_some();
-            target.tree_mut().mark_a11y(changed);
-            if has_ring {
-                target.tree_mut().mark_paint(changed);
-            }
+        let mut damage = LogicalRect::default();
+        for target in [previous_painted, painted] {
+            damage = damage.union(apply::damage_ring(tree, target));
+        }
+        if !damage.is_empty() {
+            window_state.request_damage(damage);
         }
     }
-    if let Some(previous) = previous
-        && Some(previous) != node
-    {
-        let _ = crate::text_edit::cancel_composition(app, window, previous);
+    invalidate_derived_focus_readers(app);
+    if let Some(node) = next {
+        crate::focus::reveal::apply(app, window, node);
     }
-    crate::text_edit::cancel_pointer_press(app, window);
-    crate::text_edit::note_focus_change(app, window);
+    app.push_event(
+        window,
+        crate::event::Event::NodeFocusChanged {
+            window,
+            previous: focus_node,
+            current: focus_node,
+            active_descendant: next,
+            origin: record.origin(),
+            visible,
+        },
+    );
     app.request_frame();
     true
+}
+
+pub(crate) fn focus_next(app: &mut App, window: WindowId) -> Option<NodeId> {
+    crate::focus::repair::repair(app, window);
+    let next = {
+        let target = app.windows.get_mut(&window)?;
+        let containment = scope::topmost_trap(target);
+        let from = target.effective_focus();
+        traversal::step(target, from, Direction::Forward, containment)
+    }?;
+    if set_focus_with_options(
+        app,
+        window,
+        Some(next),
+        FocusOrigin::Sequential,
+        FocusOptions::default(),
+    ) {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn focus_prev(app: &mut App, window: WindowId) -> Option<NodeId> {
+    crate::focus::repair::repair(app, window);
+    let next = {
+        let target = app.windows.get_mut(&window)?;
+        let containment = scope::topmost_trap(target);
+        let from = target.effective_focus();
+        traversal::step(target, from, Direction::Backward, containment)
+    }?;
+    if set_focus_with_options(
+        app,
+        window,
+        Some(next),
+        FocusOrigin::Sequential,
+        FocusOptions::default(),
+    ) {
+        Some(next)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn set_ime_cursor_area(
@@ -225,62 +300,6 @@ pub(crate) fn ime_cursor_area(
         .get(&window)
         .ok_or(EngineError::UnknownWindow { window })?
         .ime_cursor_area()
-}
-
-pub(crate) fn focus_next(app: &mut App, window: WindowId) -> Option<NodeId> {
-    app.validate_focus(window);
-    let (modal, owner) = app.windows.get(&window).map_or((false, false), |target| {
-        (
-            target.popups().topmost_modal().is_some(),
-            target.popups().focus_owner().is_some(),
-        )
-    });
-    let focused = app.focused(window);
-    let next = if modal {
-        popup_focus::next_in_popup_scope(app, window, focused, false)
-    } else if owner {
-        match popup_focus::next_in_owner_scope(app, window, focused, false) {
-            Some(next) => Some(next),
-            None => popup_focus::leave_owner_scope(app, window, false),
-        }
-    } else {
-        app.windows.get(&window).and_then(|target| {
-            focus::next_focusable(target.tree(), target.focus().focused(), false)
-        })
-    };
-    if app.set_focus(window, next) {
-        next
-    } else {
-        None
-    }
-}
-
-pub(crate) fn focus_prev(app: &mut App, window: WindowId) -> Option<NodeId> {
-    app.validate_focus(window);
-    let (modal, owner) = app.windows.get(&window).map_or((false, false), |target| {
-        (
-            target.popups().topmost_modal().is_some(),
-            target.popups().focus_owner().is_some(),
-        )
-    });
-    let focused = app.focused(window);
-    let next = if modal {
-        popup_focus::next_in_popup_scope(app, window, focused, true)
-    } else if owner {
-        match popup_focus::next_in_owner_scope(app, window, focused, true) {
-            Some(next) => Some(next),
-            None => popup_focus::leave_owner_scope(app, window, true),
-        }
-    } else {
-        app.windows
-            .get(&window)
-            .and_then(|target| focus::next_focusable(target.tree(), target.focus().focused(), true))
-    };
-    if app.set_focus(window, next) {
-        next
-    } else {
-        None
-    }
 }
 
 pub(crate) fn ime_enabled(app: &App, window: WindowId) -> bool {

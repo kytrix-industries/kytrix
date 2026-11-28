@@ -78,7 +78,7 @@ fn leaving_keeps_the_last_known_position() {
         "悬停已结束（保留坐标 ≠ 还在窗口内）"
     );
 
-    app.dispatch_event(Event::FocusChanged { focused: false });
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
     assert_eq!(
         app.pointer_position(),
         Some(leave),
@@ -173,6 +173,57 @@ fn a_capture_drag_keeps_updating_the_position_outside_the_window() {
 }
 
 #[test]
+fn window_activation_follows_focus_events_in_both_directions() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "建窗默认激活"
+    );
+
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
+    assert!(
+        !app.app().window(window).expect("窗口").is_active(),
+        "失焦事件必须清 Window.active"
+    );
+
+    app.dispatch_event(Event::WindowFocusChanged { active: true });
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "聚焦事件必须置 Window.active"
+    );
+}
+
+#[test]
+fn window_focus_entries_match_the_production_path() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+
+    app.app_mut().window_focus_lost(window);
+    assert!(
+        !app.app().window(window).expect("窗口").is_active(),
+        "公开失焦入口必须与生产路径同样维护 Window.active"
+    );
+
+    app.app_mut().window_focus_gained(window);
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "公开聚焦入口必须与 window_focus_lost 对称"
+    );
+
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
+    assert!(
+        !app.app().window(window).expect("窗口").is_active(),
+        "失焦事件路径与公开入口一致"
+    );
+    app.dispatch_event(Event::WindowFocusChanged { active: true });
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "重新激活后必须恢复 active"
+    );
+}
+
+#[test]
 fn reading_or_recording_the_position_never_requests_a_frame() {
     let mut app = TestApp::new();
     let _ = app.drain().expect("首帧");
@@ -199,4 +250,94 @@ fn reading_or_recording_the_position_never_requests_a_frame() {
 
     app.move_pointer(P2);
     assert_eq!(app.app().frame_requests(), requests);
+}
+
+#[test]
+fn repeated_window_focus_transitions_are_idempotent() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let root = app.app().window(window).expect("窗口").tree().root();
+    let button = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
+        .on_click(Action::custom("e17.window_focus"))
+        .focus(crate::focus::behavior::FocusBehavior::Tab)
+        .bind_style(|_| crate::paint::style::StylePatch {
+            focus_ring: Some(crate::paint::style::FocusRing::new(
+                px(2.0),
+                px(1.0),
+                crate::paint::color::Color::BLACK,
+            )),
+            ..crate::paint::style::StylePatch::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("环宿主");
+    let _ = app.drain().expect("首帧");
+    assert!(app.app_mut().set_focus(window, Some(button)));
+    let _ = app.drain().expect("焦点帧");
+    let _ = app.drain().expect("稳态帧");
+
+    app.app_mut().window_focus_lost(window);
+    let _ = app.drain().expect("失焦帧");
+    let after_lost = app.app().frame_requests();
+    let lost_index = app.frame_record().frame_index;
+    assert!(!app.app().window(window).expect("窗口").is_active());
+
+    app.app_mut().window_focus_lost(window);
+    assert_eq!(
+        app.app().frame_requests(),
+        after_lost,
+        "重复失焦不得再请求帧（各清理均幂等）"
+    );
+    let record = app.drain().expect("重复失焦帧");
+    assert!(!record.rendered, "重复失焦不得产生像素帧");
+    assert_eq!(record.frame_index, lost_index, "重复失焦不得提交新帧");
+
+    app.app_mut().window_focus_gained(window);
+    let _ = app.drain().expect("激活帧");
+    let after_gained = app.app().frame_requests();
+    let gained_index = app.frame_record().frame_index;
+    assert!(app.app().window(window).expect("窗口").is_active());
+
+    app.app_mut().window_focus_gained(window);
+    assert_eq!(
+        app.app().frame_requests(),
+        after_gained,
+        "重复激活不得再请求帧"
+    );
+    let record = app.drain().expect("重复激活帧");
+    assert!(!record.rendered, "重复激活不得产生像素帧");
+    assert_eq!(record.frame_index, gained_index, "重复激活不得提交新帧");
+}
+
+#[test]
+fn window_focus_transitions_stay_symmetric_across_windows() {
+    let mut app = TestApp::new();
+    let first = app.window_id();
+    let second = app.app_mut().create_window(WindowOptions::default());
+    let _ = app.drain().expect("首帧");
+
+    app.app_mut().window_focus_lost(first);
+    app.app_mut().window_focus_gained(second);
+    assert!(
+        !app.app().window(first).expect("窗口").is_active(),
+        "失焦入口只影响目标窗口"
+    );
+    assert!(
+        app.app().window(second).expect("窗口").is_active(),
+        "激活入口只影响目标窗口"
+    );
+
+    app.app_mut().window_focus_lost(second);
+    app.app_mut().window_focus_gained(first);
+    assert!(app.app().window(first).expect("窗口").is_active());
+    assert!(!app.app().window(second).expect("窗口").is_active());
+
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
+    assert!(
+        !app.app().window(app.window_id()).expect("窗口").is_active(),
+        "事件路径与公开入口对同一窗口等价"
+    );
 }

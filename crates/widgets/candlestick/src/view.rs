@@ -490,11 +490,6 @@ impl WidgetView for CandlestickWidget {
     }
 
     fn dispatch(&mut self, event: &Event, cx: &mut WidgetCx<'_>) -> bool {
-        if let Some(panel) = self.panel.as_mut()
-            && panel.dispatch(cx, event)
-        {
-            return true;
-        }
         let Event::Input(input) = event else {
             return false;
         };

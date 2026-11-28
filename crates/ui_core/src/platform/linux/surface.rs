@@ -1728,7 +1728,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 let window = state.windows[index].id;
                 state
                     .events
-                    .push((window, Event::FocusChanged { focused: true }));
+                    .push((window, Event::WindowFocusChanged { active: true }));
                 state.ime_focus_in(index);
             }
             wl_keyboard::Event::Leave { surface, .. } => {
@@ -1740,7 +1740,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
                 let window = state.windows[index].id;
                 state
                     .events
-                    .push((window, Event::FocusChanged { focused: false }));
+                    .push((window, Event::WindowFocusChanged { active: false }));
                 state.ime_focus_out(index);
             }
             _ => {}

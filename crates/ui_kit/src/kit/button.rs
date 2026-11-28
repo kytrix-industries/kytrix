@@ -5,7 +5,7 @@ use taffy::style::{Dimension, JustifyContent};
 use ui_core::{
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId},
@@ -295,10 +295,6 @@ impl Button {
 
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
         self.interactive.sync(app)
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.interactive.dispatch(app, event)
     }
 
     pub fn set_disabled(&self, app: &mut App, disabled: bool) -> bool {

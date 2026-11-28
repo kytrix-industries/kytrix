@@ -13,6 +13,7 @@ use crate::{
     },
     app::App,
     event::Action,
+    focus::behavior::FocusBehavior,
     node::{builder::NodeBuilder, id::NodeId},
     popup::{
         Anchor, DismissOutcome, DismissReason, FocusPolicy, HasPopup, InitialFocus, PlacementSpec,
@@ -44,7 +45,7 @@ fn mount(
             label: Some(SmolStr::new_static(label)),
             ..A11yOverride::default()
         })
-        .tab_stop(true)
+        .focus(FocusBehavior::Tab)
         .on_click(Action::custom("activate"))
         .build(tree, parent)
         .expect("mount")
@@ -705,83 +706,53 @@ fn a_menu_separator_is_a_hidden_focusless_splitter() {
 }
 
 #[test]
-fn the_active_descendant_follows_the_focused_menu_item() {
+fn the_active_descendant_of_the_focus_record_follows_the_engine_state() {
     let mut app = TestApp::new();
     app.enable_a11y_capture();
     let window = window(&app);
     let root = app.app().window(window).expect("window").tree().root();
-    let trigger = mount(app.app_mut(), window, root, A11yRole::Button, "菜单");
-    let popup_spec = spec(trigger, A11yRole::Menu, "菜单");
-    let popup = app
-        .app_mut()
-        .open_popup(
-            window,
-            popup_spec,
-            |app, window, content| {
-                let first = mount(app, window, content, A11yRole::MenuItem, "一");
-                let second = mount(app, window, content, A11yRole::MenuItem, "二");
-                let tree = app.window_mut(window).expect("window").tree_mut();
-                crate::a11y::tree::write_a11y_patch(
-                    tree,
-                    content,
-                    crate::a11y::A11yPatch {
-                        owns: Some(smallvec::smallvec![first, second]),
-                        ..crate::a11y::A11yPatch::default()
-                    },
-                );
-                Ok(())
-            },
-            None,
-        )
-        .expect("menu");
-    let menu_node = popup_node(&app, popup);
-    let _ = app.drain().expect("open frame");
-    app.assert_a11y_contract();
-    let children: Vec<NodeId> = app
-        .app()
-        .window(window)
-        .expect("window")
-        .tree()
-        .get(menu_node)
-        .expect("menu")
-        .children()
-        .to_vec();
-    let first = children[0];
-    let second = children[1];
-    assert!(app.app_mut().set_focus(window, Some(second)));
-    let _ = app.drain().expect("focus frame");
-    app.assert_a11y_contract();
-    let snapshot = app.a11y().expect("focus delivery").clone();
+    let container = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::ListBox),
+                ..A11yOverride::default()
+            })
+            .focus(FocusBehavior::Tab)
+            .build(tree, root)
+            .expect("container")
+    };
+    let first = plain(app.app_mut(), window, container, A11yRole::ListBoxOption);
+    let second = plain(app.app_mut(), window, container, A11yRole::ListBoxOption);
+    assert!(app.app_mut().set_focus(window, Some(container)));
+    assert!(app.app_mut().set_active_descendant(window, Some(second)));
+    let snapshot = full_a11y(&mut app);
     assert_eq!(
         snapshot
-            .node_for(menu_node)
-            .expect("menu")
+            .node_for(container)
+            .expect("container a11y")
             .active_descendant,
         Some(a11y_id(&snapshot, second)),
-        "active_descendant 跟随焦点菜单项"
+        "§5.9：a11y active descendant 只从 FocusRecord 派生"
     );
-    assert!(app.app_mut().set_focus(window, Some(first)));
-    let _ = app.drain().expect("second focus frame");
-    app.assert_a11y_contract();
-    let snapshot = app.a11y().expect("focus delivery").clone();
+    assert!(app.app_mut().set_active_descendant(window, Some(first)));
+    let snapshot = full_a11y(&mut app);
     assert_eq!(
         snapshot
-            .node_for(menu_node)
-            .expect("menu")
+            .node_for(container)
+            .expect("container a11y")
             .active_descendant,
         Some(a11y_id(&snapshot, first))
     );
-    assert!(app.app_mut().set_focus(window, None));
-    let _ = app.drain().expect("blur frame");
-    app.assert_a11y_contract();
-    let snapshot = app.a11y().expect("blur delivery").clone();
+    assert!(app.app_mut().set_active_descendant(window, None));
+    let snapshot = full_a11y(&mut app);
     assert_eq!(
         snapshot
-            .node_for(menu_node)
-            .expect("menu")
+            .node_for(container)
+            .expect("container a11y")
             .active_descendant,
         None,
-        "焦点离开后 active_descendant 必须清除"
+        "清除 FocusRecord.active_descendant 后不得残留"
     );
 }
 
@@ -1028,7 +999,7 @@ fn a_modal_dialog_and_its_inner_popup_accept_at_actions() {
         },
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(inner),
         "Dialog 内 AT Focus 必须生效"
     );
@@ -1477,67 +1448,123 @@ fn hide_tooltip_closes_the_tooltip_even_below_another_popup() {
 }
 
 #[test]
-fn a11y_patch_active_descendant_is_a_hover_channel() {
+fn a_focused_patch_moves_the_record_active_descendant_to_the_declared_node() {
     let mut app = TestApp::new();
     app.enable_a11y_capture();
     let window = window(&app);
     let root = app.app().window(window).expect("window").tree().root();
-    let trigger = mount(app.app_mut(), window, root, A11yRole::Button, "菜单");
-    let mut menu_spec = spec(trigger, A11yRole::Menu, "菜单");
-    menu_spec.a11y.owns = smallvec::smallvec![];
-    let menu = app
-        .app_mut()
-        .open_popup(
-            window,
-            menu_spec,
-            |app, window, content| {
-                mount(app, window, content, A11yRole::MenuItem, "一");
-                mount(app, window, content, A11yRole::MenuItem, "二");
-                Ok(())
-            },
-            None,
-        )
-        .expect("menu");
-    let menu_node = popup_node(&app, menu);
-    let children: Vec<NodeId> = app
-        .app()
-        .window(window)
-        .expect("window")
-        .tree()
-        .get(menu_node)
-        .expect("menu")
-        .children()
-        .to_vec();
-    let second = children[1];
+    let panel = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::GenericContainer),
+                ..A11yOverride::default()
+            })
+            .focus(FocusBehavior::Tab)
+            .build(tree, root)
+            .expect("panel")
+    };
+    let list = plain(app.app_mut(), window, panel, A11yRole::ListBox);
+    let row = plain(app.app_mut(), window, list, A11yRole::ListBoxOption);
+    assert!(app.app_mut().set_focus(window, Some(panel)));
+    assert!(app.app_mut().set_active_descendant(window, Some(row)));
     app.app_mut()
         .set_a11y_patch(
             window,
-            menu_node,
+            panel,
             crate::a11y::A11yPatch {
-                active_descendant: Some(second),
+                focused: Some(false),
                 ..crate::a11y::A11yPatch::default()
             },
         )
-        .expect("patch active descendant");
-    let snapshot = full_a11y(&mut app);
-    assert_eq!(
-        snapshot
-            .node_for(menu_node)
-            .expect("menu")
-            .active_descendant,
-        Some(a11y_id(&snapshot, second)),
-        "A11yPatch.active_descendant 是 hover active_item 的 P1 通道"
-    );
+        .expect("panel patch");
     app.app_mut()
-        .set_a11y_patch(window, menu_node, crate::a11y::A11yPatch::default())
-        .expect("clear patch");
+        .set_a11y_patch(
+            window,
+            list,
+            crate::a11y::A11yPatch {
+                focused: Some(true),
+                ..crate::a11y::A11yPatch::default()
+            },
+        )
+        .expect("list patch");
     let snapshot = full_a11y(&mut app);
+
+    assert_eq!(
+        snapshot.focus,
+        a11y_id(&snapshot, list),
+        "focused: Some(true) 必须成为 accesskit 焦点节点（覆盖 record 派生）"
+    );
     assert_eq!(
         snapshot
-            .node_for(menu_node)
-            .expect("menu")
+            .node_for(panel)
+            .expect("panel a11y")
             .active_descendant,
-        None
+        None,
+        "focused: Some(false) 必须抑制焦点节点上的 active descendant 投影"
+    );
+    assert_eq!(
+        snapshot
+            .node_for(list)
+            .expect("list a11y")
+            .active_descendant,
+        Some(a11y_id(&snapshot, row)),
+        "focused: Some(true) 的声明节点接管 FocusRecord.active_descendant 投影"
+    );
+}
+
+#[test]
+fn an_empty_take_popup_projects_the_record_active_descendant_across_containers() {
+    let mut app = TestApp::new();
+    app.enable_a11y_capture();
+    let window = window(&app);
+    let root = app.app().window(window).expect("window").tree().root();
+    let trigger = mount(app.app_mut(), window, root, A11yRole::Button, "trigger");
+    assert!(app.app_mut().set_focus(window, Some(trigger)));
+    let mut popup_spec = spec(trigger, A11yRole::Menu, "menu");
+    popup_spec.anchor = Anchor::WindowRect(crate::math::LogicalRect::new(
+        crate::math::px(150.0),
+        crate::math::px(50.0),
+        crate::math::px(0.0),
+        crate::math::px(0.0),
+    ));
+    popup_spec.opener = None;
+    popup_spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    let popup = app
+        .app_mut()
+        .open_popup(window, popup_spec, |_app, _window, _content| Ok(()), None)
+        .expect("empty take popup");
+    let content = popup_node(&app, popup);
+    let _ = app.drain().expect("open frame");
+
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(trigger),
+        "R6：无可聚焦子项时焦点留在触发点"
+    );
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        Some(content),
+        "R6：active descendant 记录为 popup content 根"
+    );
+    let snapshot = full_a11y(&mut app);
+    let trigger_record = snapshot.node_for(trigger).expect("trigger a11y");
+    assert_eq!(
+        trigger_record.active_descendant,
+        Some(a11y_id(&snapshot, content)),
+        "§5.9：a11y active descendant 必须来自 FocusRecord（R6 跨容器口径）"
+    );
+    assert!(
+        !trigger_record
+            .children
+            .contains(&a11y_id(&snapshot, content)),
+        "R6 的 active descendant 跨容器（content 不在 trigger 的 a11y children 内）"
     );
 }
 
@@ -1860,5 +1887,61 @@ fn a_declared_active_descendant_is_projected_updated_and_cleared() {
             .active_descendant,
         None,
         "清除后同一帧必须消失"
+    );
+}
+
+#[test]
+fn the_active_descendant_of_the_focus_record_is_projected() {
+    let mut app = TestApp::new();
+    app.enable_a11y_capture();
+    let window = window(&app);
+    let root = app.app().window(window).expect("window").tree().root();
+    let container = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::ListBox),
+                ..A11yOverride::default()
+            })
+            .focus(FocusBehavior::Programmatic)
+            .build(tree, root)
+            .expect("list container")
+    };
+    let _first = mount(
+        app.app_mut(),
+        window,
+        container,
+        A11yRole::ListBoxOption,
+        "一",
+    );
+    let second = mount(
+        app.app_mut(),
+        window,
+        container,
+        A11yRole::ListBoxOption,
+        "二",
+    );
+    assert!(app.app_mut().set_focus(window, Some(container)));
+    assert!(app.app_mut().set_active_descendant(window, Some(second)));
+    let _ = app.drain().expect("frame");
+    app.assert_a11y_contract();
+    let snapshot = full_a11y(&mut app);
+    let record = snapshot.node_for(container).expect("container record");
+    assert_eq!(
+        record.active_descendant,
+        Some(a11y_id(&snapshot, second)),
+        "§5.9：a11y 的 active descendant 必须从 FocusRecord 派生"
+    );
+
+    assert!(app.app_mut().set_active_descendant(window, None));
+    let _ = app.drain().expect("frame");
+    let snapshot = full_a11y(&mut app);
+    assert_eq!(
+        snapshot
+            .node_for(container)
+            .expect("container record")
+            .active_descendant,
+        None,
+        "清除 active descendant 后 a11y 不得残留"
     );
 }

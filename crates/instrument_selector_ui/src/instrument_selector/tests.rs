@@ -886,7 +886,7 @@ fn a_narrow_window_clamps_the_selector_dialog_and_keeps_the_footer_reachable() {
     click_node(&mut harness, &format_smolstr!("{key}:filter.root"));
     harness.settle(2);
     assert_eq!(
-        harness.app().focused(harness.window()),
+        harness.app().focus(harness.window()).node,
         harness.find(&format_smolstr!("{key}:filter.text")),
         "the filter the clamped panel shows still takes focus"
     );
@@ -1503,7 +1503,7 @@ fn the_filter_takes_its_own_text_and_leaves_every_other_event_queued() {
     click_selector(&mut harness, ":filter.root");
     harness.settle(2);
     assert_eq!(
-        harness.app().focused(harness.window()),
+        harness.app().focus(harness.window()).node,
         harness.find(&format_smolstr!("{key}:filter.text")),
         "the click focuses the filter input"
     );

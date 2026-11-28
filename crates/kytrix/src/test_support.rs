@@ -264,7 +264,7 @@ impl Harness {
         self.tick();
     }
     pub(crate) fn focused_id(&self) -> Option<SmolStr> {
-        let node = self.app.app().focused(self.window)?;
+        let node = self.app.app().focus(self.window).node?;
         self.tree().debug_id(node).map(SmolStr::from)
     }
     pub(crate) fn settle(&mut self) {

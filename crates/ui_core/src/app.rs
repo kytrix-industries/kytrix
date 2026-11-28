@@ -37,6 +37,7 @@ use crate::{
         Action, ActionHandler, ActionSource, CloseHandler, Event, InputEvent, InputOutcome,
         KeyBinding, KeyCode, KeyState, Modifiers, PointerButton,
     },
+    focus::FocusState,
     interaction::{
         ActionCtx, AnimatedValue, AnimationId, AnimationSpec, DragInfo, DragState, Easing,
         InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
@@ -77,6 +78,7 @@ pub struct StylePassReport {
     pub layout_dirty: bool,
     pub paint_dirty: bool,
     pub wake_requested: bool,
+    pub follow_up: bool,
     pub text_evaluated: usize,
     pub text_changed: usize,
 }
@@ -785,6 +787,10 @@ impl App {
         invalidate::request_node_repaint(self, window, node)
     }
 
+    pub(crate) fn push_event(&mut self, window: WindowId, event: crate::event::Event) {
+        self.events.push(window, event);
+    }
+
     pub(crate) fn request_frame(&mut self) {
         if self.batch_depth > 0 {
             self.batch_wake = true;
@@ -1014,8 +1020,15 @@ impl App {
         input::click_count(self, window, node, position, button, timestamp)
     }
 
-    fn on_window_focus_lost(&mut self, window: WindowId) {
-        input::on_window_focus_lost(self, window)
+    fn apply_window_focus(&mut self, window: WindowId, focused: bool) {
+        let was_active = self.windows.get(&window).map(Window::is_active);
+        if !focused {
+            input::on_window_focus_lost(self, window);
+        }
+        self.note_window_focus(window, focused);
+        if was_active.is_some_and(|active| active != focused) {
+            crate::focus::apply::note_window_active(self, window);
+        }
     }
 
     fn cancel_pointer_session(&mut self, window: WindowId) {
@@ -1023,12 +1036,8 @@ impl App {
     }
 
     #[must_use]
-    pub fn focused(&self, window: WindowId) -> Option<NodeId> {
-        focus::focused(self, window)
-    }
-
-    fn validate_focus(&mut self, window: WindowId) {
-        focus::validate_focus(self, window)
+    pub fn focus(&self, window: WindowId) -> FocusState {
+        focus::focus_state(self, window)
     }
 
     #[must_use]
@@ -1070,6 +1079,19 @@ impl App {
         focus::set_focus(self, window, node)
     }
 
+    pub fn set_active_descendant(&mut self, window: WindowId, node: Option<NodeId>) -> bool {
+        focus::set_active_descendant(self, window, node)
+    }
+
+    pub fn focus_with(
+        &mut self,
+        window: WindowId,
+        node: Option<NodeId>,
+        opts: crate::focus::record::FocusOptions,
+    ) -> bool {
+        focus::focus_with(self, window, node, opts)
+    }
+
     pub fn set_ime_cursor_area(
         &mut self,
         window: WindowId,
@@ -1102,6 +1124,17 @@ impl App {
 
     pub fn focus_prev(&mut self, window: WindowId) -> Option<NodeId> {
         focus::focus_prev(self, window)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn focus_diagnostics(
+        &self,
+        window: WindowId,
+    ) -> Vec<crate::focus::diagnostics::FocusDiagnostic> {
+        self.windows
+            .get(&window)
+            .map_or_else(Vec::new, crate::focus::diagnostics::collect)
     }
 
     pub fn make_scroll(
@@ -1328,9 +1361,12 @@ impl App {
         input::dispatch_input_tracked(self, window, event)
     }
 
-    #[cfg(feature = "test-support")]
     pub fn window_focus_lost(&mut self, window: WindowId) {
-        self.on_window_focus_lost(window);
+        self.apply_window_focus(window, false);
+    }
+
+    pub fn window_focus_gained(&mut self, window: WindowId) {
+        self.apply_window_focus(window, true);
     }
 
     pub fn remove_node(
@@ -1641,6 +1677,9 @@ impl App {
         let report = style_pass::refresh_styles(self, window);
         if report.is_some() {
             self.refresh_a11y_bindings(window);
+        }
+        if report.is_some_and(|report| report.follow_up) {
+            self.request_frame();
         }
         report
     }
@@ -1988,6 +2027,9 @@ impl App {
     }
 
     pub(crate) fn note_window_focus(&mut self, window: WindowId, focused: bool) {
+        if let Some(target) = self.windows.get_mut(&window) {
+            target.note_active(focused);
+        }
         if focused {
             self.focused_window = Some(window);
         } else if self.focused_window == Some(window) {
@@ -2089,6 +2131,8 @@ mod text_edit_pointer_tests;
 #[cfg(all(test, feature = "test-support"))]
 mod text_edit_p3_tests;
 
+#[cfg(test)]
+mod focus_tests;
 #[cfg(test)]
 mod interaction_tests;
 

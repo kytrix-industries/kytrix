@@ -4,10 +4,12 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
+    focus::record::FocusOrigin,
     interaction::DragPhase,
     layout::hit_test::HitResult,
     math::{LogicalPoint, LogicalSize, px},
     node::id::NodeId,
+    window::WindowId,
 };
 
 bitflags::bitflags! {
@@ -738,8 +740,16 @@ pub enum Event {
     AppearanceChanged {
         dark: bool,
     },
-    FocusChanged {
-        focused: bool,
+    WindowFocusChanged {
+        active: bool,
+    },
+    NodeFocusChanged {
+        window: WindowId,
+        previous: Option<NodeId>,
+        current: Option<NodeId>,
+        active_descendant: Option<NodeId>,
+        origin: FocusOrigin,
+        visible: bool,
     },
     Resized {
         size: LogicalSize,
@@ -777,11 +787,24 @@ pub enum ActionSource {
         button: PointerButton,
     },
     Key,
+    Activate,
     Drag {
         phase: DragPhase,
         delta: LogicalPoint,
     },
     Programmatic,
+}
+
+impl ActionSource {
+    #[must_use]
+    pub fn is_pointer(self) -> bool {
+        matches!(self, Self::Click { .. } | Self::Drag { .. })
+    }
+
+    #[must_use]
+    pub fn is_keyboard(self) -> bool {
+        matches!(self, Self::Key | Self::Activate)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

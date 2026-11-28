@@ -8,7 +8,8 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
+    focus::behavior::FocusBehavior,
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{
@@ -469,13 +470,6 @@ impl PageView for ProxyTablePage {
         Ok(())
     }
 
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        if let Some(editor) = self.editor.as_mut() {
-            return editor.dispatch(app, event);
-        }
-        false
-    }
-
     fn release(&mut self, app: &mut App) {
         if let Some(editor) = self.editor.take() {
             editor.release(app);
@@ -662,7 +656,7 @@ fn row_controls(
         let button = NodeBuilder::boxed()
             .id(format_smolstr!("SETTINGS_PROXY_ROW_{row}_{suffix}"))
             .style(StyleBuilder::new().flex_none().padding(px(4.0)).build())
-            .tab_stop(true)
+            .focus(FocusBehavior::Tab)
             .on_click(action)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),

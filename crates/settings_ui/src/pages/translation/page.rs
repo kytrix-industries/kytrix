@@ -11,7 +11,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     math::px,
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{style::PaintSpec, style_builder::StyleBuilder},
@@ -568,17 +568,6 @@ impl PageView for TranslationPage {
         }
 
         Ok(())
-    }
-
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        let mut consumed = false;
-        if let Some(select) = &self.site {
-            consumed |= select.dispatch(app, event);
-        }
-        if let Some(select) = &self.model {
-            consumed |= select.dispatch(app, event);
-        }
-        consumed
     }
 
     fn release(&mut self, app: &mut App) {

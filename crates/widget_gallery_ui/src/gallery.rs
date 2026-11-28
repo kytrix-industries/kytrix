@@ -12,6 +12,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalSize, px},
     node::{
@@ -38,7 +39,7 @@ use ui_kit::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions},
         separator::Separator,
     },
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 use widget::{
     any::AnyWidget, category::WidgetCategory, descriptor::WidgetDescriptor, identity::WidgetId,
@@ -605,7 +606,7 @@ impl GalleryCore {
         app: &mut App,
         weak: &Weak<RefCell<GalleryCore>>,
     ) -> Result<(), EngineError> {
-        let focused = app.focused(self.window);
+        let focused = app.focus(self.window).node;
         let had_search_focus = self
             .chrome
             .as_ref()
@@ -1210,6 +1211,7 @@ fn build_row(
                 .build(),
         )
         .paint(PaintBuilder::new().rounded(px(8.0)).build())
+        .focus(FocusBehavior::Tab)
         .on_click(row_action.clone())
         .a11y(A11yOverride {
             role: Some(A11yRole::Button),
@@ -1233,6 +1235,7 @@ fn build_row(
                     width: px(1.0),
                     color: line,
                 }),
+                focus_ring: Some(focus_ring(cx, &row_theme)),
                 ..StylePatch::default()
             }
         })
@@ -2086,7 +2089,7 @@ mod tests {
         harness.click_row("kytrix.test.news");
         assert_eq!(harness.selection().as_deref(), Some("kytrix.test.news"));
         assert_eq!(
-            harness.app.app().focused(harness.app.window()),
+            harness.app.app().focus(harness.app.window()).node,
             Some(harness.input_root()),
             "choosing a row leaves the keyboard in the search field"
         );
@@ -2258,7 +2261,7 @@ mod tests {
         for modifiers in [Modifiers::empty(), Modifiers::SHIFT] {
             harness.press(KeyCode::Tab, modifiers);
             assert_eq!(
-                harness.app.app().focused(harness.app.window()),
+                harness.app.app().focus(harness.app.window()).node,
                 Some(input),
                 "Tab should leave the keyboard on the page's field"
             );
@@ -2314,7 +2317,7 @@ mod tests {
         };
         assert_eq!(text, "candle", "the typed text survives the rebuild");
         assert_eq!(
-            harness.app.app().focused(harness.app.window()),
+            harness.app.app().focus(harness.app.window()).node,
             Some(input),
             "the field keeps the caret"
         );
@@ -2522,5 +2525,80 @@ mod tests {
             "the page still on screen keeps its own handlers"
         );
         second.release(app.app_mut());
+    }
+
+    #[test]
+    fn the_real_gallery_page_has_no_focus_diagnostics() {
+        let mut harness = Harness::mount(Some("kytrix.test.candlestick"));
+        let window = harness.app.window();
+        let assert_empty = |app: &WidgetTestApp, what: &str| {
+            let diagnostics = app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "{what}：真实 gallery 的焦点诊断必须为空：{diagnostics:?}"
+            );
+        };
+        assert_empty(&harness.app, "静置");
+
+        let categories = {
+            let core = harness.gallery.core.borrow();
+            core.chrome.as_ref().expect("chrome").categories.len()
+        };
+        let mut stops = Vec::with_capacity(categories + 4);
+        stops.push(harness.input_root());
+        for index in 0..categories {
+            stops.push(harness.category_button(index));
+        }
+        stops.push(harness.confirm_button());
+        stops.push(harness.cancel_button());
+        for node in stops {
+            if harness.app.app().focus(window).node != Some(node) {
+                assert!(
+                    harness.app.app_mut().set_focus(window, Some(node)),
+                    "真实 gallery 的停靠点必须可聚焦：{node:?}"
+                );
+            }
+            harness.app.drain();
+            harness.app.drain();
+            assert_empty(&harness.app, "聚焦真实停靠点后");
+        }
+
+        let rows = {
+            let core = harness.gallery.core.borrow();
+            core.rows
+                .iter()
+                .map(|row| (row.node, row.widget.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert!(!rows.is_empty(), "前置：真实 gallery 必须有行停靠点");
+        for (node, widget) in rows {
+            if harness.app.app().focus(window).node != Some(node) {
+                assert!(
+                    harness.app.app_mut().set_focus(window, Some(node)),
+                    "真实 gallery 的行必须是可聚焦停靠点：{widget}"
+                );
+            }
+            harness.app.drain();
+            harness.app.drain();
+            assert_empty(&harness.app, "聚焦真实行后");
+        }
+
+        let editable = harness.input_root();
+        let tree = harness.app.tree();
+        let mut cursor = tree.get(editable).expect("the search input").parent();
+        let mut ring_host = None;
+        while let Some(node) = cursor {
+            let target = tree.get(node).expect("the input ancestor");
+            if target.style_patch().focus_ring.is_some() {
+                ring_host = Some(node);
+                break;
+            }
+            cursor = target.parent();
+        }
+        assert!(
+            ring_host.is_some(),
+            "输入框的焦点环必须由其 delegate 宿主（祖先）承载"
+        );
+        assert_ne!(ring_host, Some(editable), "编辑节点自身不得承载焦点环");
     }
 }

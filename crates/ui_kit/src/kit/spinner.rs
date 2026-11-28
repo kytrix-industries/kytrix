@@ -126,7 +126,6 @@ impl Spinner {
         let builder = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(format_smolstr!("{}:spinner", self.inner.key))
             .style(style)
-            .tab_stop(false)
             .a11y(match &self.label {
                 Some(label) => A11yOverride {
                     role: Some(A11yRole::ProgressIndicator),

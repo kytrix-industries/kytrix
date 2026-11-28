@@ -10,7 +10,8 @@ use ui_core::{
     a11y::{A11yAction, A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
+    focus::behavior::FocusBehavior,
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{
@@ -138,28 +139,6 @@ impl WorkspaceMenu {
         workspaces: &Workspaces,
     ) -> Result<(), EngineError> {
         self.inner.borrow_mut().sync(app, workspaces)
-    }
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        let (trigger, buttons) = {
-            let inner = self.inner.borrow();
-            let mut buttons = Vec::new();
-            if let Some(content) = &inner.content {
-                buttons.push(content.add.clone());
-                for row in content.rows.values() {
-                    buttons.push(row.rename.clone());
-                    if let Some(delete) = &row.delete {
-                        buttons.push(delete.clone());
-                    }
-                }
-            }
-            (inner.trigger.clone(), buttons)
-        };
-        if let Some(trigger) = trigger {
-            let _ = trigger.dispatch(app, event);
-        }
-        for button in buttons {
-            let _ = button.dispatch(app, event);
-        }
     }
     pub(crate) fn release(&mut self, app: &mut App) {
         self.inner.borrow_mut().release(app);
@@ -325,7 +304,7 @@ impl MenuInner {
             if self.content.is_none() {
                 self.build_content(app)?;
             }
-            if app.focused(self.window).is_some() {
+            if app.focus(self.window).node.is_some() {
                 match self.focus_position(app) {
                     FocusPosition::Inside => self.escape_armed = true,
                     FocusPosition::Wrapper => self.focus_add(app),
@@ -358,7 +337,7 @@ impl MenuInner {
         let Some(content) = &self.content else {
             return FocusPosition::Outside;
         };
-        let Some(focused) = app.focused(self.window) else {
+        let Some(focused) = app.focus(self.window).node else {
             return FocusPosition::Outside;
         };
         let Some(target) = app.window(self.window) else {
@@ -547,6 +526,21 @@ impl MenuInner {
             role: Some(A11yRole::GenericContainer),
             ..A11yPatch::default()
         });
+        {
+            let activate_entries = Rc::clone(&entries);
+            let activate_intents = Rc::clone(&intents);
+            let activate_panel = self.panel.clone();
+            list.on_activate(move |app, index| {
+                let Some(name) = activate_entries.get(index) else {
+                    return;
+                };
+                activate_intents
+                    .borrow_mut()
+                    .push(Intent::SelectWorkspace(name.clone()));
+                let _ = app.request_repaint(window);
+                activate_panel.close(app);
+            });
+        }
         list.set_initial_count(app, entries.len());
         list.build(ui::tree(app, window)?, list_area)?;
         list.attach(app, window)?;
@@ -632,7 +626,7 @@ impl MenuContent {
     ) -> Result<(), EngineError> {
         self.list.sync(app)?;
         self.add.sync(app)?;
-        let hovered = app.read_with(&self.list.hovered_signal(), |row| *row);
+        let hovered = self.list.hovered_row(app);
         let focused = focused_row(app, window, &self.list);
         self.mount_row_actions(
             app, window, theme, entries, translate, intents, panel, hovered, focused,
@@ -782,7 +776,11 @@ fn build_row(
             description: (index == active).then(|| current.clone()),
             ..A11yPatch::default()
         })
-        .focus_ring(FocusRing::new(px(2.0), px(-2.0), focus_color))
+        .focus(FocusBehavior::Tab)
+        .bind_style(move |_| StylePatch {
+            focus_ring: Some(FocusRing::new(px(2.0), px(-2.0), focus_color)),
+            ..StylePatch::default()
+        })
         .on_click(select)
         .build(tree, parent)?;
     NodeBuilder::text(
@@ -816,7 +814,7 @@ fn build_row(
                 .padding_sides(px(0.0), ROW_PADDING_RIGHT, px(0.0), px(0.0))
                 .build(),
         )
-        .tab_stop(false)
+        .focus(FocusBehavior::Never)
         .a11y(A11yOverride {
             role: Some(A11yRole::GenericContainer),
             actions: Some(Vec::new()),
@@ -932,7 +930,7 @@ fn release_row_actions(app: &mut App, window: WindowId, row: RowActions) {
     }
 }
 fn focused_row(app: &App, window: WindowId, list: &List) -> Option<usize> {
-    let focused = app.focused(window)?;
+    let focused = app.focus(window).node?;
     let mounted = list.mounted_rows(app);
     let tree = app.window(window)?.tree();
     let mut cursor = Some(focused);

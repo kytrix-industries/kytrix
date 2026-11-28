@@ -1,13 +1,23 @@
 use super::Window;
 use crate::node::id::NodeId;
 
-fn effective_focus(window: &Window) -> Option<NodeId> {
+fn a11y_focus(window: &Window) -> Option<NodeId> {
+    let tree = &window.tree;
+    if let Some(node) = tree
+        .a11y_focus_declaration()
+        .filter(|node| tree.get(*node).is_ok())
+    {
+        return Some(node);
+    }
     let focus = window.effective_focus()?;
-    window.tree.get(focus).is_ok().then_some(focus)
+    let suppressed = tree
+        .a11y_of(focus)
+        .is_some_and(|slot| slot.patch.focused == Some(false));
+    (!suppressed).then_some(focus)
 }
 
 pub(crate) fn a11y_pending(window: &Window) -> bool {
-    window.a11y.pending(&window.tree, effective_focus(window)) || popup_a11y_pending(window)
+    window.a11y.pending(&window.tree, a11y_focus(window)) || popup_a11y_pending(window)
 }
 
 fn popup_a11y_pending(window: &Window) -> bool {
@@ -17,9 +27,7 @@ fn popup_a11y_pending(window: &Window) -> bool {
 }
 
 pub(crate) fn a11y_focus_pending(window: &Window) -> bool {
-    window
-        .a11y
-        .focus_pending(&window.tree, effective_focus(window))
+    window.a11y.focus_pending(&window.tree, a11y_focus(window))
 }
 
 pub(crate) fn a11y_consumer_epoch(window: &Window) -> crate::a11y::adapter::A11yConsumerEpoch {
@@ -61,7 +69,11 @@ pub(crate) fn a11y_take(
     window: &mut Window,
     diagnostics: &mut Vec<crate::a11y::A11yDiagnostic>,
 ) -> Option<crate::a11y::A11yTreeSnapshot> {
-    let focus = effective_focus(window);
+    let focus = a11y_focus(window);
+    let active_descendant = window
+        .focus_record()
+        .active_descendant()
+        .filter(|node| window.tree.get(*node).is_ok());
     let popup = crate::a11y::popup::project(&window.tree, window.popups(), diagnostics);
     let Window {
         tree,
@@ -75,6 +87,7 @@ pub(crate) fn a11y_take(
     a11y.take(
         tree,
         focus,
+        active_descendant,
         *scale,
         options.title.as_str(),
         caret,

@@ -524,7 +524,7 @@ fn window_focus_loss_hides_the_caret_and_restoring_it_shows_again() {
     focus(&mut app, node);
     drain(&mut app);
 
-    app.dispatch_event(Event::FocusChanged { focused: false });
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
     drain(&mut app);
     assert_eq!(visible(&app, window), Some(false), "窗口失焦隐藏 caret");
     assert_eq!(app.app().next_wake_deadline(), None, "窗口失焦取消唤醒");
@@ -537,7 +537,7 @@ fn window_focus_loss_hides_the_caret_and_restoring_it_shows_again() {
         index
     );
 
-    app.dispatch_event(Event::FocusChanged { focused: true });
+    app.dispatch_event(Event::WindowFocusChanged { active: true });
     drain(&mut app);
     assert_eq!(visible(&app, window), Some(true), "窗口恢复立即亮");
     assert_eq!(caret_quads(&app, node).len(), 1);
@@ -1356,12 +1356,12 @@ fn ownerless_takeover_requires_the_os_focused_window() {
     drain(&mut app);
     assert!(app.app().next_wake_deadline().is_some());
     app.app_mut()
-        .dispatch(window_a, Event::FocusChanged { focused: false });
+        .dispatch(window_a, Event::WindowFocusChanged { active: false });
     drain(&mut app);
     assert_eq!(visible(&app, window_a), Some(false), "窗口失焦隐藏 caret");
 
     app.app_mut()
-        .dispatch(window_b, Event::FocusChanged { focused: true });
+        .dispatch(window_b, Event::WindowFocusChanged { active: true });
     drain(&mut app);
     assert_eq!(
         app.app().next_wake_deadline(),
@@ -1769,7 +1769,7 @@ fn a_non_owner_window_focus_loss_keeps_the_owner_blink_timer() {
 
     app.app_mut().dispatch(
         window_b,
-        crate::event::Event::FocusChanged { focused: false },
+        crate::event::Event::WindowFocusChanged { active: false },
     );
     assert!(
         app.app().next_wake_deadline().is_some(),

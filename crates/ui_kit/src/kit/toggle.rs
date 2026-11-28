@@ -8,7 +8,6 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    event::Event,
     interaction::ActionCtx,
     layout::LayoutOverride,
     math::{LogicalPx, LogicalRect, LogicalSize, px},
@@ -306,10 +305,6 @@ impl Toggle {
             ToggleKind::Checkbox | ToggleKind::Radio => false,
         };
         Ok(changed)
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.inner.interactive.dispatch(app, event)
     }
 
     pub fn set_disabled(&self, app: &mut App, disabled: bool) -> bool {
@@ -678,7 +673,11 @@ mod tests {
             color::{Color, ColorResolver},
             style_builder::StyleBuilder,
         },
-        test_support::{app::TestApp, diagnostics::frame_dump},
+        test_support::{
+            app::TestApp,
+            diagnostics::frame_dump,
+            record::{FrameRecord, QuadRecord},
+        },
     };
 
     use super::{Toggle, ToggleKind};
@@ -814,8 +813,34 @@ mod tests {
             .clone()
     }
 
+    fn root_patch(harness: &Harness) -> ui_core::paint::style::StylePatch {
+        let window = harness.app.window_id();
+        harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(harness.node)
+            .expect("root")
+            .style_patch()
+            .clone()
+    }
+
     fn resolved(color: Color) -> [f32; 4] {
         ColorResolver.resolve(color).components
+    }
+
+    fn ring_quads(record: &FrameRecord, node: NodeId) -> Vec<QuadRecord> {
+        let Some(frame) = record.frame.as_ref() else {
+            return Vec::new();
+        };
+        frame
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node && quad.fill.is_transparent() && quad.border.is_some())
+            .copied()
+            .collect()
     }
 
     fn mark_node(harness: &Harness) -> NodeId {
@@ -935,6 +960,52 @@ mod tests {
             .inject(InputEvent::key_up(KeyCode::Space, Modifiers::empty()));
         assert!(harness.toggle.is_checked(harness.app.app()));
         assert_eq!(harness.reported.get(), Some(true));
+    }
+
+    #[test]
+    fn a_focused_toggle_draws_the_engine_ring_without_chrome() {
+        let mut harness = harness(ToggleKind::Checkbox, false);
+        let window = harness.app.window_id();
+        let theme = light_theme();
+        let tokens = theme.tokens().focus_ring;
+        assert!(
+            root_patch(&harness).border.is_none(),
+            "chrome(false) 不画边框"
+        );
+
+        assert!(harness.app.app_mut().set_focus(window, Some(harness.node)));
+        let _ = harness.toggle.sync(harness.app.app_mut());
+        let focused_frame = harness.app.drain().expect("焦点帧").clone();
+        assert!(
+            focused_frame.rendered,
+            "焦点变化自身必须驱动重绘（环宿主必须被标 PAINT）"
+        );
+        settle(&mut harness);
+        let patch = root_patch(&harness);
+        assert!(patch.border.is_none(), "环独立于边框");
+        let ring = patch.focus_ring.expect("无边框的开关仍承载焦点环");
+        assert_eq!(ring.width, tokens.width);
+        assert_eq!(ring.offset, tokens.offset);
+        assert_eq!(resolved(ring.color), resolved(theme.role(tokens.color)));
+        let rings = ring_quads(&focused_frame, harness.node);
+        assert_eq!(rings.len(), 1, "chrome(false) 仍画出环图元：{rings:?}");
+        let bounds = harness.app.probe().bounds(harness.node).expect("bounds");
+        assert_eq!(
+            rings[0].bounds,
+            bounds.outset(tokens.offset),
+            "环按 token 的 offset 外扩开关根节点"
+        );
+        assert_eq!(
+            rings[0].border.map(|(width, _)| width),
+            Some(tokens.width),
+            "环图元边框宽度来自主题 token"
+        );
+        assert_eq!(
+            rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(theme.role(tokens.color))),
+            "环图元颜色来自主题角色"
+        );
+        assert!(rings[0].fill.is_transparent(), "环只有边框，不填充");
     }
 
     #[test]

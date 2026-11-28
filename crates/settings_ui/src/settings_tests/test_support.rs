@@ -341,20 +341,7 @@ impl Harness {
         if self.app.app().window(self.window).is_none() {
             return;
         }
-        let events = self
-            .app
-            .app_mut()
-            .drain_events()
-            .into_iter()
-            .filter_map(|(window, event)| (window == self.window).then_some(event))
-            .collect::<Vec<_>>();
         let app = self.app.app_mut();
-        for event in &events {
-            self.page.dispatch(app, event);
-            if let Some(second) = self.second.as_mut() {
-                second.dispatch(app, event);
-            }
-        }
         self.page.sync(app).expect("the settings page syncs");
         if let Some(second) = self.second.as_mut() {
             second.sync(app).expect("the second settings page syncs");

@@ -3,7 +3,6 @@ use std::rc::Rc;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
-    event::Event,
     math::px,
     node::signal::{Signal, SignalScope},
     window::WindowId,
@@ -225,20 +224,6 @@ impl Dialogs {
                 continue;
             }
             index += 1;
-        }
-    }
-
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        for open in &mut self.open {
-            if let Some(button) = open.dialog.confirm_button() {
-                let _ = button.dispatch(app, event);
-            }
-            if let Some(button) = open.dialog.cancel_button() {
-                let _ = button.dispatch(app, event);
-            }
-            if let Some(button) = open.dialog.close_button() {
-                let _ = button.dispatch(app, event);
-            }
         }
     }
 

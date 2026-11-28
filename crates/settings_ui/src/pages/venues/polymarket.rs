@@ -8,7 +8,7 @@ use app_config::{
 use i18n::translate::Translate;
 use market_participants_model::identifier::VenueId;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{app::App, error::EngineError, event::Event, node::id::NodeId, window::WindowId};
+use ui_core::{app::App, error::EngineError, node::id::NodeId, window::WindowId};
 
 use crate::{
     host::SettingsHost,
@@ -178,15 +178,6 @@ impl PageView for VenuePage {
         }
 
         Ok(())
-    }
-
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        let mut consumed = false;
-        for select in &self.selects {
-            consumed |= select.dispatch(app, event);
-        }
-
-        consumed
     }
 
     fn release(&mut self, app: &mut App) {

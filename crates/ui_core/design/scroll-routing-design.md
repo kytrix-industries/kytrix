@@ -513,7 +513,7 @@ impl App {
 - **虚拟列表**：`scroll_to` 已调用 `rewindow_virtual`（`app/scroll.rs:143`）；滚轮立即路径无需新增钩子。嵌套虚拟列表的槽位裁剪/烘焙仍走既有 `paint.rs` 逻辑（§2.1），本批不改渲染。
 - **绘制/damage**：只复用 `scroll_to` 的 damage/`a11y_note_scroll` 路径；`refresh_hover_under_pointer` 只更新 hover 绑定（`update_hover` 已有 hover 链 diff + `mark_bind/mark_paint`），不触发样式全量重算。
 - **hover**：滚轮导致的实际滚动后刷新一次；程序化滚动是否刷新不在本批（避免 `ensure_visible` 等高频路径额外命中测试；§9-O4）。
-- **光标/滚动条淡入**：`ScrollBar::sync` 用 `app.hovered()` 判 `node_in_subtree(track, hovered)`；hover 刷新后自然得到正确状态。
+- **光标/滚动条淡入**：`ScrollBar` 的 active 配色与 fade 目标来自引擎预计算——`thumb` 的 `bind_style` 用 `cx.hover_contains(track)` 写 `observed_hover` 并在翻转时 `cx.request_frame()`，`sync` 读 `observed_hover` + `drag` 瞬态驱动淡入动画；不再有 `app.hovered()` 轮询与 `node_in_subtree` 副本（P4/P5）。
 - **模块可见性**：`app::input` **保持私有**；仅以窄导出 `pub(crate) use refresh_hover_under_pointer`（或同义窄入口）供 `interaction/scroll.rs` 复用，不把整个 `app::input` 提升为 `pub(crate)`。
 
 ### 4.10 边界情况

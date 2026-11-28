@@ -7,6 +7,7 @@ use ui_core::{
 
 use super::{
     color::{black_with_alpha, over, with_alpha},
+    role::Role,
     roles::RoleColors,
 };
 
@@ -58,6 +59,13 @@ pub struct ScrollbarTokens {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
+pub struct FocusRingTokens {
+    pub width: LogicalPx,
+    pub offset: LogicalPx,
+    pub color: Role,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct ComponentTokens {
     pub small: SizeTokens,
     pub medium: SizeTokens,
@@ -66,6 +74,7 @@ pub struct ComponentTokens {
     pub animation_tick: Duration,
     pub shadow: ShadowTokens,
     pub scrollbar: ScrollbarTokens,
+    pub focus_ring: FocusRingTokens,
 }
 
 impl ComponentTokens {
@@ -91,6 +100,11 @@ impl ComponentTokens {
             scrollbar: ScrollbarTokens {
                 resting_alpha: 0.22,
                 active_alpha: 0.40,
+            },
+            focus_ring: FocusRingTokens {
+                width: px(2.0),
+                offset: px(1.0),
+                color: Role::LineFocus,
             },
         }
     }
@@ -801,5 +815,15 @@ mod tests {
         assert_eq!(tokens.shadow.menu_alpha, 0.12);
         assert_eq!(tokens.scrollbar.resting_alpha, 0.22);
         assert_eq!(tokens.scrollbar.active_alpha, 0.40);
+    }
+
+    #[test]
+    fn the_focus_ring_token_meets_the_two_pixel_ring_budget() {
+        let tokens = ComponentTokens::standard();
+        let ring = tokens.focus_ring;
+
+        assert_eq!(ring.width, px(2.0), "环宽 2 px（WCAG 2.4.13）");
+        assert_eq!(ring.offset, px(1.0), "环外扩 1 px");
+        assert_eq!(ring.color, Role::LineFocus, "环颜色来自 line.focus 角色");
     }
 }

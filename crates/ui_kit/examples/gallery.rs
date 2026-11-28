@@ -14,6 +14,7 @@ use ui_core::{
     app::{App, Application},
     error::EngineError,
     event::{Action, ActionSource, Event, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -3126,7 +3127,6 @@ impl Gallery {
         match event {
             Event::CloseRequested => {
                 app.close_window(self.window);
-                return;
             }
 
             Event::Input(InputEvent::PointerDown { position, .. }) => {
@@ -3147,8 +3147,8 @@ impl Gallery {
                     ),
                 );
             }
-            Event::FocusChanged { focused } => {
-                log_line(app, &self.log, format_smolstr!("window: focus={focused}"));
+            Event::WindowFocusChanged { active } => {
+                log_line(app, &self.log, format_smolstr!("window: focus={active}"));
             }
             Event::Resized { size } => {
                 log_line(
@@ -3175,15 +3175,6 @@ impl Gallery {
             }
             _ => {}
         }
-        for button in &self.buttons {
-            button.dispatch(app, event);
-        }
-        for toggle in &self.toggles {
-            toggle.dispatch(app, event);
-        }
-        self.tab_bar.dispatch(app, event);
-        self.dropdown.dispatch(app, event);
-        self.select.dispatch(app, event);
     }
     fn wheel_stage(&self, app: &mut App, stage: u8) {
         if app.window(self.window).is_none() {
@@ -3823,7 +3814,7 @@ fn demo_trigger(
                 .build(),
         )
         .paint(PaintBuilder::new().rounded(px(6.0)).build())
-        .tab_stop(true)
+        .focus(FocusBehavior::Tab)
         .on_click(action)
         .bind_style(move |cx| StylePatch {
             background: Some(theme_style.role(cx, Role::SurfaceControl)),
@@ -6227,6 +6218,7 @@ impl RealPixelAcceptance {
         let replay_node = NodeBuilder::boxed()
             .id("gallery.real-pixel:replay")
             .layout_override(replay_rect)
+            .focus(FocusBehavior::Tab)
             .on_click(replay_action.clone())
             .bind_style(move |cx| StylePatch {
                 background: Some(if *cx.read(&replay_signal) {
@@ -6835,11 +6827,11 @@ impl RealPixelAcceptance {
             }
             (RealPixelStage::InteractKeyboard, 0) => {
                 let mut tabs = 0u8;
-                let mut focused = app.focused(self.window);
+                let mut focused = app.focus(self.window).node;
                 while focused != Some(self.interact_trigger) && tabs < 8 {
                     self.dispatch_key(app, KeyCode::Tab);
                     tabs = tabs.saturating_add(1);
-                    focused = app.focused(self.window);
+                    focused = app.focus(self.window).node;
                 }
                 report.record(
                     focused == Some(self.interact_trigger),

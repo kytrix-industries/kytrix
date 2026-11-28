@@ -5,6 +5,7 @@ use smol_str::SmolStr;
 use crate::{
     error::EngineError,
     event::Action,
+    focus::behavior::FocusBehavior,
     layout::{LayoutOverride, MeasureFn, hit_test::HitShape},
     math::LogicalRect,
     node::{
@@ -34,10 +35,10 @@ pub struct NodeBuilder {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
-    focus_ring: Option<crate::paint::style::FocusRing>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
-    tab_stop: bool,
+    focus: FocusBehavior,
+    focus_scope: Option<crate::focus::scope::FocusScopeSpec>,
     hit_focus_skip: crate::node::tree::HitFocusSkip,
 }
 
@@ -63,10 +64,10 @@ impl NodeBuilder {
             debug_id: None,
             action: None,
             drag: None,
-            focus_ring: None,
             a11y: None,
             bind_a11y: None,
-            tab_stop: true,
+            focus: FocusBehavior::Never,
+            focus_scope: None,
             hit_focus_skip: crate::node::tree::HitFocusSkip::None,
         }
     }
@@ -89,20 +90,20 @@ impl NodeBuilder {
     }
 
     #[must_use]
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
+    pub fn focus(mut self, focus: FocusBehavior) -> Self {
+        self.focus = focus;
+        self
+    }
+
+    #[must_use]
+    pub fn focus_scope(mut self, spec: crate::focus::scope::FocusScopeSpec) -> Self {
+        self.focus_scope = Some(spec);
         self
     }
 
     #[must_use]
     pub fn hit_focus_skip(mut self, skip: crate::node::tree::HitFocusSkip) -> Self {
         self.hit_focus_skip = skip;
-        self
-    }
-
-    #[must_use]
-    pub fn focus_ring(mut self, ring: crate::paint::style::FocusRing) -> Self {
-        self.focus_ring = Some(ring);
         self
     }
 
@@ -190,6 +191,7 @@ impl NodeBuilder {
         Self {
             kind: NodeKind::Text(Box::new(content)),
             editable: Some(spec),
+            focus: FocusBehavior::Tab,
             ..Self::boxed()
         }
     }
@@ -313,17 +315,17 @@ impl NodeBuilder {
         if let Some(drag) = self.drag {
             spec = spec.with_drag(drag);
         }
-        if let Some(ring) = self.focus_ring {
-            spec = spec.with_focus_ring(ring);
-        }
         if let Some(a11y) = self.a11y {
             spec = spec.with_a11y(a11y);
         }
         if let Some(bind_a11y) = self.bind_a11y {
             spec = spec.with_bind_a11y(bind_a11y);
         }
-        if !self.tab_stop {
-            spec = spec.with_tab_stop(false);
+        if self.focus != FocusBehavior::Never {
+            spec = spec.with_focus(self.focus);
+        }
+        if let Some(focus_scope) = self.focus_scope {
+            spec = spec.with_focus_scope(focus_scope);
         }
         if self.hit_focus_skip != crate::node::tree::HitFocusSkip::None {
             spec = spec.with_hit_focus_skip(self.hit_focus_skip);

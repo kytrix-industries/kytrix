@@ -1148,12 +1148,14 @@ mod tests {
         let child = NodeBuilder::boxed()
             .style(fixed(px(50.0), px(50.0)))
             .on_click(crate::event::Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(&mut tree, container)
             .expect("挂载成功");
         let active_container = add(&mut tree, root, fixed(px(100.0), px(100.0)));
         let active_child = NodeBuilder::boxed()
             .style(fixed(px(50.0), px(50.0)))
             .on_click(crate::event::Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(&mut tree, active_container)
             .expect("挂载成功");
         tree.set_style_patch_for_test(
@@ -1171,7 +1173,7 @@ mod tests {
             "祖先禁用 ⇒ 子树不命中（旧实现会落到子节点上）"
         );
         assert!(
-            !crate::interaction::focus::focusable(&tree, child),
+            !crate::interaction::focus::structurally_focusable(&tree, child),
             "焦点遍历必须与命中同源（禁用子树的节点不可聚焦）"
         );
         assert_eq!(
@@ -1185,7 +1187,7 @@ mod tests {
             "对照子树必须可命中（证明上面不是「没有被命中目标」的巧合）"
         );
         assert!(
-            crate::interaction::focus::focusable(&tree, active_child),
+            crate::interaction::focus::structurally_focusable(&tree, active_child),
             "对照子节点必须可聚焦（证明继承规则只影响禁用子树）"
         );
     }

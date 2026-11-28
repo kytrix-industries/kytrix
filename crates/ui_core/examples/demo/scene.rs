@@ -420,7 +420,7 @@ impl Scene {
         if app.window(self.window).is_none() {
             return;
         }
-        let focused = app.focused(self.window);
+        let focused = app.focus(self.window).node;
         let on_input = focused == Some(self.ime_field);
         if !on_input && app.read(&self.ime).composing() {
             self.update_ime(app, ImeField::cancel_composition);
@@ -439,7 +439,7 @@ impl Scene {
     }
 
     fn handle_event(&mut self, app: &mut App, event: &Event) {
-        let focused = app.focused(self.window);
+        let focused = app.focus(self.window).node;
         match event {
             #[cfg(feature = "hud")]
             Event::Input(InputEvent::Key {
@@ -463,7 +463,7 @@ impl Scene {
             Event::CloseRequested => {
                 app.close_window(self.window);
             }
-            Event::FocusChanged { focused: false } => {
+            Event::WindowFocusChanged { active: false } => {
                 self.update_ime(app, ImeField::cancel_composition);
             }
             Event::Ime(ime_event) => {
@@ -629,7 +629,7 @@ mod tests {
             "所有交互节点都有可访问名、自绘节点都有替代文本：{:?}",
             app.a11y_diagnostics()
         );
-        assert_eq!(app.focused(window), None, "`build_into` 不预置焦点");
+        assert_eq!(app.focus(window).node, None, "`build_into` 不预置焦点");
     }
 
     #[test]
@@ -785,7 +785,7 @@ mod tests {
             .expect("色块 2");
         assert_eq!(swatch_2.checked, Some(true), "种子必须选中色块 2");
 
-        let preview_focus = test.app().focused(window).expect("preview 必须给焦点");
+        let preview_focus = test.app().focus(window).node.expect("preview 必须给焦点");
         let input = {
             let app = test.app_mut();
             let _ = app.set_focus(window, None);

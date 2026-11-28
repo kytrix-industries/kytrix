@@ -6,7 +6,8 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
+    focus::behavior::FocusBehavior,
     interaction::ScrollHandle,
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
@@ -603,15 +604,8 @@ impl SettingsPage {
         Ok(())
     }
 
-    pub fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        if let Event::AppearanceChanged { dark } = event {
-            self.system_dark = *dark;
-        }
-        let mut consumed = false;
-        if let Some(page) = self.page.as_mut() {
-            consumed |= page.dispatch(app, event);
-        }
-        consumed
+    pub fn set_system_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
     }
 
     pub fn release(&mut self, app: &mut App) {
@@ -737,7 +731,7 @@ fn build_sidebar_row(
                         .padding_sides(px(0.0), px(8.0), px(0.0), px(8.0))
                         .build(),
                 )
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Button),
                     label: Some(label.clone()),

@@ -4,7 +4,6 @@ use ui_core::{
     a11y::{A11yLive, A11yOverride, A11yPatch},
     app::App,
     error::EngineError,
-    event::Event,
     math::px,
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
@@ -157,20 +156,6 @@ impl WidgetSurface {
         }
 
         Ok(())
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        let banner = self
-            .rendered_banner
-            .as_ref()
-            .and_then(|(_, _, button)| button.as_ref())
-            .is_some_and(|button| button.dispatch(app, event));
-        let placeholder = self
-            .rendered_placeholder
-            .as_ref()
-            .is_some_and(|(_, _, placeholder)| placeholder.dispatch(app, event));
-
-        banner || placeholder
     }
 
     pub fn release(&self, app: &mut App) -> usize {

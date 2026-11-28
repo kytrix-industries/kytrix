@@ -10,6 +10,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::Action,
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, ScrollHandle},
     math::{LogicalPoint, LogicalPx, px},
     node::{
@@ -32,7 +33,7 @@ use crate::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions, detach_proxy},
         text_value::TextValue,
     },
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 
 const SCROLLBAR_THICKNESS: LogicalPx = px(4.0);
@@ -391,6 +392,7 @@ impl Table {
                 Ok(())
             },
         );
+        list.set_rows_focus(FocusBehavior::Programmatic);
         list.set_row_a11y(|_cx, _| A11yPatch {
             role: Some(A11yRole::Row),
             ..A11yPatch::default()
@@ -610,6 +612,7 @@ impl Table {
                 .style(style)
                 .bind_style(move |cx| StylePatch {
                     foreground: Some(header_theme.role(cx, Role::FgMuted)),
+                    focus_ring: Some(focus_ring(cx, &header_theme)),
                     ..StylePatch::default()
                 })
                 .a11y(A11yOverride {
@@ -632,6 +635,7 @@ impl Table {
                 });
             let cell = if column.sortable {
                 cell.on_click(inner.sort_action.clone())
+                    .focus(FocusBehavior::Tab)
             } else {
                 cell
             };
@@ -992,13 +996,15 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
     use smol_str::SmolStr;
     use taffy::style::{ExpandedDimension, ExpandedLengthPercentageAuto};
     use ui_core::{
         a11y::{A11yAction, A11yRole, A11ySort},
         app::App,
         error::EngineError,
-        event::{InputEvent, Modifiers, PointerButton},
+        event::{InputEvent, KeyCode, Modifiers, PointerButton},
         interaction::{ItemAlign, ScrollAxes, ScrollConfig},
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{
@@ -3052,6 +3058,397 @@ mod tests {
         assert!(
             !harness.table.sync(harness.app.app_mut()).expect("sync"),
             "夹紧后 sync 稳态不再变化"
+        );
+    }
+
+    #[test]
+    fn only_sortable_headers_join_the_tab_order() {
+        let mut harness = page_table(420.0, demo_columns(), 4);
+        let window = harness.app.window_id();
+        let first = harness
+            .table
+            .header_node(harness.app.app(), 0)
+            .expect("header 0");
+        let second = harness
+            .table
+            .header_node(harness.app.app(), 1)
+            .expect("header 1");
+        let plain = harness
+            .table
+            .header_node(harness.app.app(), 2)
+            .expect("header 2");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(first),
+            "可排序列头是 Tab 停靠点"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(second),
+            "第二个可排序列头同样是停靠点"
+        );
+        let first_row = harness
+            .table
+            .list()
+            .row_node(harness.app.app(), 0)
+            .expect("首行已挂载");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(first_row),
+            "不可排序列头不占停靠点：Tab 从末个可排序列头进入表体落首个可聚焦行"
+        );
+        assert!(
+            !harness.app.app_mut().set_focus(window, Some(plain)),
+            "不可排序列头不是焦点目标"
+        );
+    }
+
+    fn key(app: &mut TestApp, code: KeyCode) -> ui_core::event::InputOutcome {
+        app.inject(InputEvent::key_down(code, Modifiers::empty()))
+    }
+
+    fn focused_row(app: &TestApp, table: &Table) -> Option<usize> {
+        table.list().focused_row(app.app())
+    }
+
+    fn settle_idle(app: &mut TestApp, table: &Table) {
+        for _ in 0..6 {
+            app.advance(std::time::Duration::from_millis(200));
+            let _ = app.drain().expect("frame");
+            let _ = table.sync(app.app_mut()).expect("sync");
+        }
+        app.advance(std::time::Duration::from_millis(200));
+        let _ = app.drain().expect("frame");
+    }
+
+    fn mount_body_rows(app: &mut TestApp, rows: usize) -> Table {
+        let table = table_with_rows(app, rows);
+        mount_in(app, &table, 320.0, 200.0);
+        let window = app.window_id();
+        let header = table.header_node(app.app(), 0).expect("header 0");
+        assert_eq!(
+            app.app_mut().focus_next(window),
+            Some(header),
+            "前置：可排序列头是首个 Tab 停靠点"
+        );
+        assert_eq!(
+            app.app_mut().focus_next(window),
+            table.list().row_node(app.app(), 0),
+            "前置：Tab 从列头进入表体落首个可聚焦行"
+        );
+        table
+    }
+
+    #[test]
+    fn arrow_keys_move_the_row_focus_and_the_selection() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 8);
+        assert_eq!(focused_row(&app, &table), Some(0));
+        key(&mut app, KeyCode::ArrowDown);
+        assert_eq!(focused_row(&app, &table), Some(1), "↓ 移动真实行焦点");
+        assert_eq!(table.selection(app.app()).first(), Some(1), "↓ 同步选中行");
+        key(&mut app, KeyCode::ArrowUp);
+        assert_eq!(focused_row(&app, &table), Some(0));
+        assert_eq!(table.selection(app.app()).first(), Some(0));
+    }
+
+    #[test]
+    fn home_and_end_move_the_row_focus_to_the_first_and_last_rows() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 40);
+        key(&mut app, KeyCode::End);
+        assert_eq!(focused_row(&app, &table), Some(39), "End 落末行");
+        assert_eq!(table.selection(app.app()).first(), Some(39));
+        key(&mut app, KeyCode::Home);
+        assert_eq!(focused_row(&app, &table), Some(0), "Home 落首行");
+        assert_eq!(table.selection(app.app()).first(), Some(0));
+    }
+
+    #[test]
+    fn page_down_and_page_up_step_by_the_visible_row_count() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 40);
+        let viewport = table
+            .list()
+            .state(app.app())
+            .expect("state")
+            .viewport
+            .height;
+        let page = (0..)
+            .take_while(|index| px(28.0) * (*index as f32) < viewport)
+            .count();
+        assert!(page > 1, "前置：视口可容纳多行（page={page}）");
+        key(&mut app, KeyCode::PageDown);
+        assert_eq!(focused_row(&app, &table), Some(page), "PageDown 步进一页");
+        assert_eq!(table.selection(app.app()).first(), Some(page));
+        key(&mut app, KeyCode::PageDown);
+        assert_eq!(focused_row(&app, &table), Some(page * 2));
+        key(&mut app, KeyCode::PageUp);
+        assert_eq!(focused_row(&app, &table), Some(page), "PageUp 反向步进一页");
+    }
+
+    #[test]
+    fn enter_activates_the_focused_row() {
+        let mut app = TestApp::new();
+        let table = table_with_rows(&mut app, 6);
+        let activated: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = activated.clone();
+        table.on_row_activate(move |_app, index| {
+            sink.borrow_mut().push(index);
+        });
+        mount_in(&mut app, &table, 320.0, 200.0);
+        let window = app.window_id();
+        let row2 = table.list().row_node(app.app(), 2).expect("row 2");
+        assert!(app.app_mut().set_focus(window, Some(row2)));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(*activated.borrow(), vec![2], "Enter = 行激活");
+        key(&mut app, KeyCode::ArrowDown);
+        key(&mut app, KeyCode::Space);
+        assert_eq!(
+            *activated.borrow(),
+            vec![2, 3],
+            "Space 与 Enter 同走引擎 Activate"
+        );
+    }
+
+    #[test]
+    fn arrows_skip_disabled_rows() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 6);
+        table.list().set_disabled_rows([1usize, 2, 5]);
+        key(&mut app, KeyCode::ArrowDown);
+        assert_eq!(focused_row(&app, &table), Some(3), "↓ 跳过禁用行");
+        assert_eq!(table.selection(app.app()).first(), Some(3));
+        key(&mut app, KeyCode::ArrowUp);
+        assert_eq!(focused_row(&app, &table), Some(0), "↑ 跳过禁用行");
+        key(&mut app, KeyCode::End);
+        assert_eq!(focused_row(&app, &table), Some(4), "End 落末个可用行");
+    }
+
+    #[test]
+    fn an_empty_table_ignores_navigation_keys() {
+        let mut app = TestApp::new();
+        let table = table_with_rows(&mut app, 0);
+        mount_in(&mut app, &table, 320.0, 200.0);
+        let window = app.window_id();
+        let viewport = table.list().viewport_node().expect("viewport");
+        assert!(app.app_mut().set_focus(window, Some(viewport)));
+        for code in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Enter,
+            KeyCode::Space,
+        ] {
+            key(&mut app, code);
+        }
+        assert_eq!(
+            app.app().focus(window).node,
+            Some(viewport),
+            "空表键导航不得改焦点"
+        );
+        assert!(table.selection(app.app()).is_empty());
+        assert_eq!(table.rows(), 0);
+    }
+
+    #[test]
+    fn enter_on_a_focused_header_cycles_the_sort() {
+        let mut app = TestApp::new();
+        let table = table_with_rows(&mut app, 4);
+        mount_in(&mut app, &table, 320.0, 200.0);
+        let window = app.window_id();
+        let header = table.header_node(app.app(), 0).expect("header 0");
+        assert_eq!(app.app_mut().focus_next(window), Some(header));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            table.sort(app.app()),
+            Some((0, SortOrder::Ascending)),
+            "列头 Enter 仍走排序动作"
+        );
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            table.sort(app.app()),
+            Some((0, SortOrder::Descending)),
+            "列头 Enter 排序语义不变"
+        );
+        assert_eq!(focused_row(&app, &table), None, "排序不移动表体行焦点");
+        assert_eq!(app.app().focus(window).node, Some(header), "焦点留在列头");
+    }
+
+    #[test]
+    fn navigation_keys_are_scoped_to_the_table_body() {
+        let mut app = TestApp::new();
+        let table = table_with_rows(&mut app, 5);
+        mount_in(&mut app, &table, 320.0, 200.0);
+        let window = app.window_id();
+        let header = table.header_node(app.app(), 0).expect("header 0");
+        assert_eq!(app.app_mut().focus_next(window), Some(header));
+        for code in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+        ] {
+            key(&mut app, code);
+        }
+        assert_eq!(
+            app.app().focus(window).node,
+            Some(header),
+            "焦点在列头时表体导航不得抢焦"
+        );
+        assert!(table.selection(app.app()).is_empty(), "表体选中不变");
+        assert_eq!(focused_row(&app, &table), None);
+    }
+
+    #[test]
+    fn a_move_that_cannot_go_further_requests_no_frame() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 3);
+        settle_idle(&mut app, &table);
+        assert!(
+            !app.drain().expect("frame").rendered,
+            "前置：静止表格不出帧"
+        );
+        key(&mut app, KeyCode::ArrowDown);
+        settle_idle(&mut app, &table);
+        assert_eq!(focused_row(&app, &table), Some(1));
+        assert!(
+            !app.drain().expect("frame").rendered,
+            "焦点移动收敛后不得继续出帧（I3）"
+        );
+        key(&mut app, KeyCode::End);
+        settle_idle(&mut app, &table);
+        key(&mut app, KeyCode::ArrowDown);
+        assert_eq!(focused_row(&app, &table), Some(2), "末行不越界");
+        assert!(
+            !app.drain().expect("frame").rendered,
+            "边界处不移动焦点不得出帧"
+        );
+    }
+
+    #[test]
+    fn the_table_focus_stops_paint_the_engine_ring_and_report_no_diagnostics() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 5);
+        let window = app.window_id();
+        let header = table.header_node(app.app(), 0).expect("sortable header");
+        let row0 = table.list().row_node(app.app(), 0).expect("row 0");
+        for node in [header, row0] {
+            assert!(
+                app.app_mut().set_focus(window, Some(node)),
+                "表停靠点必须可聚焦：{node:?}"
+            );
+            let _ = app.drain().expect("frame");
+            let diagnostics = app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "表停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+            let patch = app
+                .app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(node)
+                .expect("node")
+                .style_patch()
+                .clone();
+            assert!(
+                patch.focus_ring.is_some(),
+                "表停靠点 {node:?} 的环必须常驻 StylePatch"
+            );
+        }
+        let drawn = app
+            .frame_record()
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == row0 && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(drawn, 1, "聚焦行只画一个引擎环");
+    }
+
+    #[test]
+    fn set_rows_keeps_the_row_focus() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 8);
+        let window = app.window_id();
+        let row2 = table.list().row_node(app.app(), 2).expect("row 2");
+        assert!(app.app_mut().set_focus(window, Some(row2)));
+        table.set_rows(app.app_mut(), 12).expect("set rows");
+        let rebuilt = table
+            .list()
+            .row_node(app.app(), 2)
+            .expect("重建后的第 2 行");
+        assert_ne!(rebuilt, row2, "set_rows 必须整批重建行节点");
+        assert_eq!(
+            app.app().focus(window).node,
+            Some(rebuilt),
+            "重建后焦点按逻辑行（下标 2）回到新节点"
+        );
+        assert_eq!(focused_row(&app, &table), Some(2));
+    }
+
+    #[test]
+    fn set_rows_falls_back_to_the_viewport_when_the_focused_row_is_deleted() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 8);
+        let window = app.window_id();
+        let viewport = table.list().viewport_node().expect("viewport");
+        let row7 = table.list().row_node(app.app(), 7).expect("row 7");
+        assert!(app.app_mut().set_focus(window, Some(row7)));
+        table.set_rows(app.app_mut(), 3).expect("set rows");
+        assert_eq!(
+            app.app().focus(window).node,
+            Some(viewport),
+            "聚焦行随数据消失 ⇒ 回退 viewport，保持键盘可达"
+        );
+        assert_eq!(focused_row(&app, &table), None);
+    }
+
+    #[test]
+    fn a_sort_rebuild_keeps_the_row_focus() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 8);
+        let window = app.window_id();
+        let row3 = table.list().row_node(app.app(), 3).expect("row 3");
+        assert!(app.app_mut().set_focus(window, Some(row3)));
+        app.app_mut()
+            .write(&table.sort_signal(), Some((0, SortOrder::Ascending)));
+        table.set_rows(app.app_mut(), 8).expect("sorted rows");
+        let rebuilt = table.list().row_node(app.app(), 3).expect("row 3");
+        assert_ne!(rebuilt, row3, "排序后应用重灌数据必须重建行");
+        assert_eq!(
+            app.app().focus(window).node,
+            Some(rebuilt),
+            "排序重建后焦点按同一下标回到表体行"
+        );
+    }
+
+    #[test]
+    fn a_rebuild_never_steals_the_focus_from_a_header() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 6);
+        let window = app.window_id();
+        let header = table.header_node(app.app(), 0).expect("header 0");
+        assert!(app.app_mut().set_focus(window, Some(header)));
+        table.set_rows(app.app_mut(), 4).expect("set rows");
+        assert_eq!(
+            app.app().focus(window).node,
+            Some(header),
+            "焦点不在表体行时重建不得抢焦"
         );
     }
 }

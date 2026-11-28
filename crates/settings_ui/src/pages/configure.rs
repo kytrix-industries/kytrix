@@ -6,7 +6,7 @@ use i18n::translate::Translate;
 use market_participants_connector::venue::definition::supported_venues;
 use market_participants_model::identifier::VenueId;
 use smol_str::SmolStr;
-use ui_core::{app::App, error::EngineError, event::Event, node::id::NodeId, window::WindowId};
+use ui_core::{app::App, error::EngineError, node::id::NodeId, window::WindowId};
 use ui_kit::{
     kit::select::{Select, SelectItem},
     theme::handle::ThemeHandle,
@@ -422,14 +422,6 @@ impl PageView for ConfigurePage {
         }
 
         Ok(())
-    }
-
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        let mut consumed = false;
-        for row in &self.rows {
-            consumed |= row.select.dispatch(app, event);
-        }
-        consumed
     }
 
     fn release(&mut self, app: &mut App) {

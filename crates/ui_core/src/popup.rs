@@ -1,7 +1,6 @@
 pub(crate) mod anchor;
 pub(crate) mod animation;
 pub(crate) mod dismiss;
-pub(crate) mod focus;
 pub mod placement;
 pub(crate) mod settle;
 mod stack;
@@ -189,14 +188,6 @@ impl FocusPolicy {
     #[must_use]
     pub fn is_modal(self) -> bool {
         matches!(self, Self::Trap { .. })
-    }
-
-    #[must_use]
-    pub fn restore(self) -> RestoreFocus {
-        match self {
-            Self::None => RestoreFocus::Previous,
-            Self::Take { restore } | Self::Trap { restore, .. } => restore,
-        }
     }
 }
 
@@ -566,7 +557,6 @@ pub struct PopupStack {
     dirty: PopupDirty,
     viewport: LogicalSize,
     animations: Vec<PopupAnimationState>,
-    focus: PopupFocusState,
     diagnostics: SmallVec<[PopupDiagnostic; 4]>,
     max_sizes: SmallVec<[(PopupId, crate::node::tree::MaxSize); 8]>,
 }
@@ -601,20 +591,6 @@ pub enum PopupDiagnostic {
     Unsettled { id: PopupId },
     AnchorLost { id: PopupId },
     Resized { id: PopupId, size: LogicalSize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FocusSnapshot {
-    pub node: Option<NodeId>,
-    pub owner: Option<PopupId>,
-    pub opener: Option<NodeId>,
-    pub restore: RestoreFocus,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PopupFocusState {
-    pub records: SmallVec<[(PopupId, FocusSnapshot); 4]>,
-    pub owner: Option<(PopupId, Option<NodeId>)>,
 }
 
 pub(crate) struct SettleOutcome {

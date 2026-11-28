@@ -969,6 +969,32 @@ pub(crate) fn set_deps(tree: &mut NodeTree, node: NodeId, deps: SmallVec<[Signal
     true
 }
 
+fn set_reads_flag(tree: &mut NodeTree, node: NodeId, flag: u8, value: bool) -> bool {
+    match tree.arena.get_mut(node) {
+        Some(target) => {
+            if value {
+                target.reads |= flag;
+            } else {
+                target.reads &= !flag;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn set_reads_focus(tree: &mut NodeTree, node: NodeId, reads_focus: bool) -> bool {
+    set_reads_flag(tree, node, super::READS_FOCUS, reads_focus)
+}
+
+pub(crate) fn set_reads_hover(tree: &mut NodeTree, node: NodeId, reads_hover: bool) -> bool {
+    set_reads_flag(tree, node, super::READS_HOVER, reads_hover)
+}
+
+pub(crate) fn set_reads_pressed(tree: &mut NodeTree, node: NodeId, reads_pressed: bool) -> bool {
+    set_reads_flag(tree, node, super::READS_PRESSED, reads_pressed)
+}
+
 pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePatch) -> bool {
     match tree.arena.get_mut(node) {
         Some(target) => match &mut target.style_patch {
@@ -1033,13 +1059,9 @@ pub(crate) fn hit_test_skips(tree: &NodeTree) -> u64 {
 }
 
 pub(crate) fn focus_ring(tree: &NodeTree, node: NodeId) -> Option<crate::paint::style::FocusRing> {
-    tree.interaction(node).and_then(|slot| slot.focus_ring)
-}
-
-pub(crate) fn is_explicitly_interactive(tree: &NodeTree, node: NodeId) -> bool {
     tree.arena
         .get(node)
-        .is_some_and(|target| target.style_patch().interactive == Some(true))
+        .and_then(|target| target.style_patch().focus_ring)
 }
 
 pub(crate) fn scroll_slot(tree: &NodeTree, node: NodeId) -> Option<ScrollSlot> {
