@@ -37,14 +37,18 @@ use ui_core::{
 use crate::{
     kit::{
         input::{self as kit_input, InputNode, InputSpec, InputState},
+        interactive::Interactive,
         popup_panel::{
             AnchorChange, AnchorWatch, PanelWidth, PopupPanel, PopupPanelOptions, PopupSurface,
         },
-        size::UnifiedSize,
+        size::{UnifiedSizable, UnifiedSize},
     },
     theme::{
         appearance::Appearance,
-        components::{ControlSize, InteractiveElementColors, InteractiveStateColors},
+        components::{
+            ControlSize, InteractiveElementColors, InteractiveStateColors, InteractiveVariant,
+        },
+        focus::focus_ring,
         handle::ThemeHandle,
         role::Role,
     },
@@ -669,8 +673,8 @@ struct Inner {
     labels: Signal<ColorPickerLabels>,
     hex_state: Signal<InputState>,
     hex_placeholder: Signal<SmolStr>,
-    trigger_hovered: Signal<bool>,
-    trigger_focused: Signal<bool>,
+    trigger_label: Signal<SmolStr>,
+    trigger_control: Interactive,
     tab_hover: Signal<Option<usize>>,
     confirm_hovered: Signal<bool>,
     change: RefCell<Option<Rc<dyn Fn(&mut App, Color)>>>,
@@ -684,7 +688,6 @@ struct Inner {
     last_trigger_color: Cell<Option<Color>>,
     last_trigger_bounds: Cell<Option<LogicalRect>>,
     last_color: Cell<Color>,
-    appearance: Rc<Cell<Appearance>>,
     last_appearance: Cell<Appearance>,
 }
 
@@ -729,6 +732,16 @@ impl ColorPicker {
             format_smolstr!("{key}:overlay"),
             PopupPanelOptions::new(picker_surface(), PanelWidth::Auto),
         );
+        let initial_hex = hex_string(initial_color);
+        let trigger_label = app.signal_scoped(scope, initial_hex.clone());
+        let trigger_control =
+            Interactive::new(app, theme.clone(), format_smolstr!("{key}:trigger"))
+                .variant(InteractiveVariant::Tonal)
+                .with_unified_size(size)
+                .a11y_role(A11yRole::Button)
+                .label(initial_hex)
+                .a11y_label_signal(trigger_label)
+                .action(actions.trigger.clone());
         let inner = Rc::new(Inner {
             key,
             theme,
@@ -744,8 +757,8 @@ impl ColorPicker {
             hex_state: app
                 .signal_scoped(scope, InputState::new(hex_string(initial_color).as_str())),
             hex_placeholder: app.signal_scoped(scope, SmolStr::new_static("#RRGGBB")),
-            trigger_hovered: app.signal_scoped(scope, false),
-            trigger_focused: app.signal_scoped(scope, false),
+            trigger_label,
+            trigger_control,
             tab_hover: app.signal_scoped(scope, None),
             confirm_hovered: app.signal_scoped(scope, false),
             change: RefCell::new(None),
@@ -759,7 +772,6 @@ impl ColorPicker {
             last_trigger_color: Cell::new(None),
             last_trigger_bounds: Cell::new(None),
             last_color: Cell::new(initial_color),
-            appearance: Rc::new(Cell::new(Appearance::Light)),
             last_appearance: Cell::new(Appearance::Light),
         });
         let weak = Rc::downgrade(&inner);
@@ -927,74 +939,27 @@ impl ColorPicker {
 
         let inner = &self.inner;
         let side = inner.size.h();
-        let style = StyleBuilder::new()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .size(side, side)
-            .padding(px(TRIGGER_PADDING))
-            .border(inner.theme.tokens().border_width)
-            .relative()
-            .build();
-        let mut paint = PaintBuilder::new().build();
-        paint.corner_radius = [px(TRIGGER_RADIUS); 4];
-
-        let theme = inner.theme.clone();
-        let open = inner.popup.open_state();
-        let hovered = inner.trigger_hovered;
-        let focused = inner.trigger_focused;
-        let appearance = inner.appearance.clone();
-        let color = inner.color;
-        let initial_hex = hex_string(*app.read(&color));
-        let trigger = NodeBuilder::boxed()
-            .id(format_smolstr!("{}:trigger", inner.key))
-            .style(style)
-            .paint(paint)
-            .tab_stop(true)
-            .a11y(A11yOverride {
-                role: Some(A11yRole::Button),
-                label: Some(initial_hex),
-                ..A11yOverride::default()
-            })
-            .bind_a11y(move |cx| A11yPatch {
-                label: Some(hex_string(*cx.read(&color))),
-                ..A11yPatch::default()
-            })
-            .bind_style(move |cx| {
-                appearance.set(theme.appearance(cx));
-                let is_hovered = *cx.read(&hovered);
-                let is_open = *cx.read(&open);
-                let is_focused = *cx.read(&focused);
-                let tonal = theme.components(cx).interactive.tonal;
-                let recipe = recipe_for(&tonal, is_hovered, is_open);
-                StylePatch {
-                    background: Some(recipe.background),
-                    foreground: Some(recipe.foreground),
-                    border: Some(Border {
-                        width: if is_focused {
-                            theme.tokens().border_width * 2.0
-                        } else {
-                            theme.tokens().border_width
-                        },
-                        color: if is_focused {
-                            theme.role(cx, Role::LineFocus)
-                        } else {
-                            recipe.border
-                        },
-                    }),
-                    interactive: Some(true),
-                    cursor: Some(Cursor::Pointer),
-                    ..StylePatch::default()
-                }
-            })
-            .on_click(inner.actions.trigger.clone())
-            .build(
-                app.window_mut(window)
-                    .ok_or(EngineError::UnknownWindow { window })?
-                    .tree_mut(),
-                parent,
-            )?;
-        let well_side = side - TRIGGER_PADDING * 2.0 - inner.theme.tokens().border_width * 2.0;
+        let border = inner.theme.tokens().border_width;
+        let well_side = side - TRIGGER_PADDING * 2.0 - border * 2.0;
+        let control = inner
+            .trigger_control
+            .clone()
+            .corner_radius(px(TRIGGER_RADIUS));
+        let trigger = control.build_bare(app, window, parent)?;
+        let mut style = app
+            .window_mut(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .tree_mut()
+            .get(trigger)?
+            .style()
+            .clone();
+        style.width_length(side);
+        style.padding_x(px(TRIGGER_PADDING));
+        let _ = app
+            .window_mut(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .tree_mut()
+            .set_style(trigger, style);
         let well = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(format_smolstr!("{}:trigger.well", inner.key))
             .style(StyleBuilder::new().size(well_side, well_side).build())
@@ -1081,7 +1046,7 @@ impl ColorPicker {
             panel.input.release(app);
         }
         *inner.trigger.borrow_mut() = None;
-        app.release_scope(inner.scope)
+        inner.trigger_control.release(app) + app.release_scope(inner.scope)
     }
 
     fn action_list(&self) -> Vec<Action> {
@@ -1497,7 +1462,7 @@ impl ColorPicker {
         let inner = &self.inner;
         let labels = app.read(&inner.labels).clone();
         let active = *app.read(&inner.active_tab);
-        let appearance = inner.appearance.get();
+        let appearance = inner.theme.current(app);
         let labels_signal = inner.labels;
         let active_signal = inner.active_tab;
         let tab_hover = inner.tab_hover;
@@ -1591,6 +1556,7 @@ impl ColorPicker {
                             color: recipe.border,
                         }),
                         cursor: Some(Cursor::Pointer),
+                        focus_ring: Some(focus_ring(cx, &owner)),
                         ..StylePatch::default()
                     }
                 })
@@ -1742,6 +1708,7 @@ impl ColorPicker {
                         color: recipe.border,
                     }),
                     cursor: Some(Cursor::Pointer),
+                    focus_ring: Some(focus_ring(cx, &owner)),
                     ..StylePatch::default()
                 }
             })
@@ -1897,7 +1864,7 @@ impl ColorPicker {
         body: NodeId,
     ) -> Result<SliderView, EngineError> {
         let inner = &self.inner;
-        let appearance = inner.appearance.get();
+        let appearance = inner.theme.current(app);
         let theme = inner.theme.theme_for(appearance);
         let thumb_fill = theme.role(Role::SurfaceOverlay);
         let theme_handle = inner.theme.clone();
@@ -2081,18 +2048,19 @@ impl ColorPicker {
             return Ok(false);
         };
         let mut changed = false;
-        let hovered = node_in_subtree(app, window, view.node, app.hovered(window));
-        changed |= app.write(&inner.trigger_hovered, hovered);
-        let focused = node_in_subtree(app, window, view.node, app.focused(window));
-        changed |= app.write(&inner.trigger_focused, focused);
+        changed |= inner
+            .trigger_control
+            .set_selected(app, inner.popup.is_open(app));
+        changed |= inner.trigger_control.sync(app)?;
 
-        let appearance = inner.appearance.get();
+        let appearance = inner.theme.current(app);
         if appearance != inner.last_appearance.get() {
             inner.last_appearance.set(appearance);
             inner.last_trigger_color.set(None);
         }
 
         let color = *app.read(&inner.color);
+        changed |= app.write(&inner.trigger_label, hex_string(color));
         let Some(bounds) = node_canvas_bounds(app, window, view.well) else {
             return Ok(changed);
         };
@@ -2124,7 +2092,7 @@ impl ColorPicker {
         changed |= self.sync_hex(app, panel);
         changed |= self.rebuild_body_if_needed(app, panel);
 
-        let appearance = inner.appearance.get();
+        let appearance = inner.theme.current(app);
         if appearance != panel.appearance {
             panel.appearance = appearance;
             panel.well_last = None;
@@ -3041,8 +3009,11 @@ mod ui_tests {
             id::NodeId,
             tree::{NodeKind, NodeTree},
         },
-        paint::{canvas::Canvas, primitive::Primitive, style::Clip},
-        test_support::app::TestApp,
+        paint::{canvas::Canvas, color::ColorResolver, primitive::Primitive, style::Clip},
+        test_support::{
+            app::TestApp,
+            record::{FrameRecord, QuadRecord},
+        },
     };
 
     use super::{
@@ -3151,6 +3122,14 @@ mod ui_tests {
             let _ = self.app.inject(InputEvent::key_down(code, modifiers));
             let _ = self.app.inject(InputEvent::key_up(code, modifiers));
             self.pump();
+        }
+
+        fn key_frame(&mut self, code: KeyCode, modifiers: Modifiers) -> FrameRecord {
+            let _ = self.app.inject(InputEvent::key_down(code, modifiers));
+            let _ = self.app.inject(InputEvent::key_up(code, modifiers));
+            let record = self.app.drain().expect("键帧").clone();
+            self.pump_times(1);
+            record
         }
 
         fn focused_debug_id(&self) -> Option<String> {
@@ -3449,6 +3428,11 @@ mod ui_tests {
             tree.get(node).expect("文本节点").style_patch().foreground
         }
 
+        fn patch(&self, node: NodeId) -> ui_core::paint::style::StylePatch {
+            let tree = self.app.app().window(self.window).expect("窗口").tree();
+            tree.get(node).expect("节点").style_patch().clone()
+        }
+
         fn trigger_well(&self) -> NodeId {
             self.picker
                 .inner
@@ -3483,6 +3467,22 @@ mod ui_tests {
                 other => panic!("期望 Canvas，实际 {other:?}"),
             }
         }
+    }
+
+    fn resolved(color: Color) -> [f32; 4] {
+        ColorResolver.resolve(color).components
+    }
+
+    fn ring_quads(record: &FrameRecord, node: NodeId) -> Vec<QuadRecord> {
+        let Some(frame) = record.frame.as_ref() else {
+            return Vec::new();
+        };
+        frame
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node && quad.fill.is_transparent() && quad.border.is_some())
+            .copied()
+            .collect()
     }
 
     #[test]
@@ -3661,6 +3661,106 @@ mod ui_tests {
             Some(after),
             "焦点落到触发器之后的下一个 tab stop"
         );
+    }
+
+    #[test]
+    fn the_panel_tabs_and_confirm_paint_the_engine_ring_from_the_theme_tokens() {
+        let mut harness = Harness::new();
+        harness.open();
+        assert!(harness.panel_open(), "面板打开");
+        harness.settle();
+        let tokens = harness.theme.tokens().focus_ring;
+        let light = harness.theme.theme_for(Appearance::Light);
+        let light_color = light.role(tokens.color);
+        let tabs = harness.tabs();
+        let tab_bounds = harness.bounds(tabs[1]);
+
+        let tab_frame = harness.key_frame(KeyCode::Tab, Modifiers::empty());
+        assert!(
+            tab_frame.rendered,
+            "键盘焦点变化自身必须驱动重绘（页签环宿主必须被标 PAINT）"
+        );
+        assert_eq!(
+            harness.focused_debug_id().as_deref(),
+            Some("picker:panel.tab.1"),
+            "前置：焦点在第二个页签"
+        );
+        let tab_ring = harness.patch(tabs[1]).focus_ring.expect("页签承载焦点环");
+        assert_eq!(tab_ring.width, tokens.width, "页签环宽来自主题 token");
+        assert_eq!(tab_ring.offset, tokens.offset, "页签环外扩来自主题 token");
+        assert_eq!(
+            resolved(tab_ring.color),
+            resolved(light_color),
+            "页签环色来自主题角色"
+        );
+        let tab_rings = ring_quads(&tab_frame, tabs[1]);
+        assert_eq!(tab_rings.len(), 1, "页签帧里恰有一个环图元：{tab_rings:?}");
+        assert_eq!(
+            tab_rings[0].bounds,
+            tab_bounds.outset(tokens.offset),
+            "页签环按 token 的 offset 外扩节点边界"
+        );
+        assert_eq!(
+            tab_rings[0].border.map(|(width, _)| width),
+            Some(tokens.width),
+            "页签环图元边框宽度来自主题 token"
+        );
+        assert_eq!(
+            tab_rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(light_color)),
+            "页签环图元颜色来自主题角色"
+        );
+        assert!(tab_rings[0].fill.is_transparent(), "页签环只有边框");
+
+        let _ = harness.key_frame(KeyCode::Tab, Modifiers::empty());
+        let confirm_frame = harness.key_frame(KeyCode::Tab, Modifiers::empty());
+        assert!(
+            confirm_frame.rendered,
+            "键盘焦点变化自身必须驱动重绘（确认按钮环宿主必须被标 PAINT）"
+        );
+        assert_eq!(
+            harness.focused_debug_id().as_deref(),
+            Some("picker:panel.confirm"),
+            "前置：焦点在确认按钮"
+        );
+        let confirm = harness.confirm();
+        let confirm_bounds = harness.bounds(confirm);
+        let confirm_ring = harness
+            .patch(confirm)
+            .focus_ring
+            .expect("确认按钮承载焦点环");
+        assert_eq!(confirm_ring.width, tokens.width, "确认环宽来自主题 token");
+        assert_eq!(
+            confirm_ring.offset, tokens.offset,
+            "确认环外扩来自主题 token"
+        );
+        assert_eq!(
+            resolved(confirm_ring.color),
+            resolved(light_color),
+            "确认环色来自主题角色"
+        );
+        let confirm_rings = ring_quads(&confirm_frame, confirm);
+        assert_eq!(
+            confirm_rings.len(),
+            1,
+            "确认按钮帧里恰有一个环图元：{confirm_rings:?}"
+        );
+        assert_eq!(
+            confirm_rings[0].bounds,
+            confirm_bounds.outset(tokens.offset),
+            "确认环按 token 的 offset 外扩节点边界"
+        );
+        assert_eq!(
+            confirm_rings[0].border.map(|(width, _)| width),
+            Some(tokens.width),
+            "确认环图元边框宽度来自主题 token"
+        );
+        assert_eq!(
+            confirm_rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(light_color)),
+            "确认环图元颜色来自主题角色"
+        );
+        assert!(confirm_rings[0].fill.is_transparent(), "确认环只有边框");
     }
 
     #[test]

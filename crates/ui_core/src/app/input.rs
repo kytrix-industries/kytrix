@@ -5,9 +5,10 @@ use smallvec::SmallVec;
 use super::{App, ClickRecord};
 use crate::{
     event::{
-        Action, ActionSource, Event, InputEvent, InputOutcome, KeyCode, KeyState, Modifiers,
+        Action, ActionSource, Event, InputEvent, InputOutcome, Key, KeyCode, KeyState, Modifiers,
         PointerButton, ScrollPhase, ScrollUnit,
     },
+    focus::record::{FocusOptions, FocusOrigin},
     interaction::{
         ActionCtx, DragInfo, DragPhase, DragSession, DragState, InputThresholds, PendingDrag,
         PressRecord, ScrollHandle, drag as drag_util, focus, scroll,
@@ -263,7 +264,13 @@ pub(crate) fn on_pointer_down(
                 1
             };
             outcome.click_count = count;
-            let _ = app.set_focus(window, Some(result.node));
+            let _ = crate::app::focus::set_focus_with_options(
+                app,
+                window,
+                Some(result.node),
+                FocusOrigin::Pointer,
+                FocusOptions::default(),
+            );
             if crate::text_edit::pointer_press(
                 app,
                 window,
@@ -288,7 +295,15 @@ pub(crate) fn on_pointer_down(
             .then_some(focus_target);
             Some((focus_target, text_target))
         });
-        app.set_focus(window, press_target.map(|(focus_target, _)| focus_target));
+        if let Some((focus_target, _)) = press_target {
+            let _ = crate::app::focus::set_focus_with_options(
+                app,
+                window,
+                Some(focus_target),
+                FocusOrigin::Pointer,
+                FocusOptions::default(),
+            );
+        }
         if let Some(text_target) = press_target.and_then(|(_, text_target)| text_target) {
             let count = if modifiers.is_empty() {
                 app.click_count(window, text_target, position, button, timestamp)
@@ -620,6 +635,21 @@ pub(crate) fn on_key(
     match state {
         KeyState::Down => {
             app.held_keys.entry(window).or_default().insert(code);
+            let plain_key = Key::from_code(code).is_none_or(|key| !key.is_modifier())
+                && !modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
+            if plain_key {
+                let changed = app
+                    .windows
+                    .get_mut(&window)
+                    .is_some_and(|target| target.modality_mut().note_keyboard_event());
+                let has_focus = app
+                    .windows
+                    .get(&window)
+                    .is_some_and(|target| target.effective_focus().is_some());
+                if changed && has_focus {
+                    crate::focus::apply::refresh_visible(app, window);
+                }
+            }
         }
         KeyState::Up => {
             if let Some(held) = app.held_keys.get_mut(&window) {

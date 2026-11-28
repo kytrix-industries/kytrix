@@ -2217,6 +2217,7 @@ fn consumed_edit_events_stay_out_of_the_drain_events_queue() {
         None,
         "",
     );
+    let _ = app.drain_events();
     app.dispatch(
         window,
         Event::Input(InputEvent::key_down(KeyCode::ArrowDown, Modifiers::empty())),
@@ -2234,7 +2235,11 @@ fn consumed_edit_events_stay_out_of_the_drain_events_queue() {
         window,
         Event::Input(InputEvent::key_down(KeyCode::Tab, Modifiers::empty())),
     );
-    let queued = app.drain_events();
+    let queued: Vec<_> = app
+        .drain_events()
+        .into_iter()
+        .filter(|(_, event)| matches!(event, Event::Input(_)))
+        .collect();
     assert_eq!(queued.len(), 1, "Tab 交给引擎焦点导航，事件仍入队");
     assert!(matches!(queued[0].1, Event::Input(InputEvent::Key { .. })));
 }
@@ -2249,6 +2254,7 @@ fn a_consumed_key_up_stays_out_of_the_event_queue() {
         None,
         "abc",
     );
+    let _ = app.drain_events();
     app.dispatch(
         window,
         Event::Input(InputEvent::key_down(KeyCode::ArrowLeft, Modifiers::empty())),

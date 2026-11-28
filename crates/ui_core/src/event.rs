@@ -4,10 +4,12 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
+    focus::record::FocusOrigin,
     interaction::DragPhase,
     layout::hit_test::HitResult,
     math::{LogicalPoint, LogicalSize, px},
     node::id::NodeId,
+    window::WindowId,
 };
 
 bitflags::bitflags! {
@@ -740,6 +742,14 @@ pub enum Event {
     },
     FocusChanged {
         focused: bool,
+    },
+    NodeFocusChanged {
+        window: WindowId,
+        previous: Option<NodeId>,
+        current: Option<NodeId>,
+        active_descendant: Option<NodeId>,
+        origin: FocusOrigin,
+        visible: bool,
     },
     Resized {
         size: LogicalSize,

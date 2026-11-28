@@ -162,6 +162,8 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         return;
     };
     let nodes = target.a11y_take_bindings();
+    let focus_target = target.effective_focus();
+    let focus_visible = target.focus_record().visible();
     let tree = target.tree_mut();
     for node in nodes.iter().copied() {
         if tree.get(node).is_err() {
@@ -175,9 +177,11 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         };
         let (values, derived) = store.split();
         let mut tracker = ReadTracker::new();
+        let focus = crate::focus::visible::style(tree, node, focus_target, focus_visible);
         let (value, owner) = {
             let mut ctx = ReadCtx::new(
                 values,
+                focus,
                 derived,
                 graph,
                 &mut tracker,
@@ -188,6 +192,7 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         };
         let old_deps = tree.deps(node).unwrap_or(&[]);
         graph.replace_deps(owner, old_deps, tracker.as_slice());
+        tree.set_reads_focus(node, tracker.reads_focus());
         tree.set_deps(node, tracker.into_inner());
         let _ = crate::a11y::tree::write_a11y_patch(tree, node, value);
         tree.put_bind_a11y(node, bind);

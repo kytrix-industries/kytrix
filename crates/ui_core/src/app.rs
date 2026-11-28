@@ -785,6 +785,10 @@ impl App {
         invalidate::request_node_repaint(self, window, node)
     }
 
+    pub(crate) fn push_event(&mut self, window: WindowId, event: crate::event::Event) {
+        self.events.push(window, event);
+    }
+
     pub(crate) fn request_frame(&mut self) {
         if self.batch_depth > 0 {
             self.batch_wake = true;
@@ -1015,10 +1019,14 @@ impl App {
     }
 
     fn apply_window_focus(&mut self, window: WindowId, focused: bool) {
+        let was_active = self.windows.get(&window).map(Window::is_active);
         if !focused {
             input::on_window_focus_lost(self, window);
         }
         self.note_window_focus(window, focused);
+        if was_active.is_some_and(|active| active != focused) {
+            crate::focus::apply::note_window_active(self, window);
+        }
     }
 
     fn cancel_pointer_session(&mut self, window: WindowId) {
@@ -1071,6 +1079,15 @@ impl App {
 
     pub fn set_focus(&mut self, window: WindowId, node: Option<NodeId>) -> bool {
         focus::set_focus(self, window, node)
+    }
+
+    pub fn focus_with(
+        &mut self,
+        window: WindowId,
+        node: Option<NodeId>,
+        opts: crate::focus::record::FocusOptions,
+    ) -> bool {
+        focus::focus_with(self, window, node, opts)
     }
 
     pub fn set_ime_cursor_area(
@@ -2106,6 +2123,8 @@ mod text_edit_pointer_tests;
 #[cfg(all(test, feature = "test-support"))]
 mod text_edit_p3_tests;
 
+#[cfg(test)]
+mod focus_tests;
 #[cfg(test)]
 mod interaction_tests;
 

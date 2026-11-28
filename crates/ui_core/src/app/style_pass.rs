@@ -3,6 +3,7 @@ use smallvec::{SmallVec, smallvec};
 use super::{App, StylePassReport};
 use crate::{
     event::{Action, KeyBinding, KeyCode, Modifiers},
+    focus::visible,
     interaction::ActionCtx,
     node::{
         dependency::{Owner, ReadCtx, ReadTracker},
@@ -120,6 +121,8 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         ..
     } = app;
     let window_state = windows.get_mut(&window)?;
+    let focus_target = window_state.effective_focus();
+    let focus_visible = window_state.focus_record().visible();
     let tree = window_state.tree_mut();
     debug_assert!(eval_stack.is_empty(), "上一帧的派生求值栈泄漏");
     eval_stack.clear();
@@ -146,15 +149,18 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
             let ghost_deps = tree.deps(node).unwrap_or(&[]);
             graph.replace_deps(Owner::Node { window, node }, ghost_deps, &[]);
             tree.set_deps(node, SmallVec::new());
+            tree.set_reads_focus(node, false);
             tree.clear_bind(node);
             continue;
         }
 
         let (values, derived) = store.split();
         let mut tracker = ReadTracker::new();
+        let focus = visible::style(tree, node, focus_target, focus_visible);
         let (patch, text_value, a11y_value, owner) = {
             let mut ctx = ReadCtx::new(
                 values,
+                focus,
                 derived,
                 graph,
                 &mut tracker,
@@ -179,6 +185,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
 
         let old_deps = tree.deps(node).unwrap_or(&[]);
         graph.replace_deps(owner, old_deps, tracker.as_slice());
+        tree.set_reads_focus(node, tracker.reads_focus());
         tree.set_deps(node, tracker.into_inner());
 
         if let Some(compute) = compute {

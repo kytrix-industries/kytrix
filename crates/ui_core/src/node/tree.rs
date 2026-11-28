@@ -194,6 +194,7 @@ pub struct Node {
     damage: LogicalRect,
     lanes: SmallVec<[LaneId; 2]>,
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
+    reads_focus: bool,
     dirty: DirtyFlags,
     interaction: Option<Box<NodeInteraction>>,
     lane_offset: LogicalPoint,
@@ -346,6 +347,11 @@ impl Node {
     #[must_use]
     pub(crate) fn deps(&self) -> Option<&[SignalId]> {
         self.deps.as_deref().map(SmallVec::as_slice)
+    }
+
+    #[must_use]
+    pub(crate) fn reads_focus(&self) -> bool {
+        self.reads_focus
     }
 
     fn accumulate_damage(&mut self) {
@@ -779,6 +785,9 @@ impl NodeTree {
     }
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)
+    }
+    pub(crate) fn mark_reads_focus(&mut self) {
+        dirty::mark_reads_focus(self)
     }
     pub(crate) fn clear_bind(&mut self, node: NodeId) -> bool {
         dirty::clear_bind(self, node)
@@ -1399,6 +1408,9 @@ impl NodeTree {
     }
     pub(crate) fn set_deps(&mut self, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
         content::set_deps(self, node, deps)
+    }
+    pub(crate) fn set_reads_focus(&mut self, node: NodeId, reads_focus: bool) -> bool {
+        content::set_reads_focus(self, node, reads_focus)
     }
     pub(crate) fn set_style_patch(&mut self, node: NodeId, patch: StylePatch) -> bool {
         content::set_style_patch(self, node, patch)

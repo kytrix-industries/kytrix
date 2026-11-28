@@ -33,7 +33,8 @@ use crate::render::present_evidence::clamp_presented_at;
 use crate::test_support::record::{FrameRecord, FrameStats};
 use crate::{
     error::EngineError,
-    interaction::{FocusScope, PointerState},
+    focus::{modality::Modality, record::FocusRecord},
+    interaction::PointerState,
     layout::LayoutReport,
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{id::NodeId, tree::NodeTree},
@@ -287,7 +288,8 @@ pub struct Window {
     #[cfg(feature = "test-support")]
     record: Option<FrameRecord>,
     inline_box_image_diagnostics: Vec<crate::text::TextDiagnostic>,
-    focus: FocusScope,
+    focus: FocusRecord,
+    modality: Modality,
     active: bool,
     pointer: PointerState,
     pointer_position: Option<LogicalPoint>,
@@ -374,7 +376,8 @@ impl Window {
             #[cfg(feature = "test-support")]
             record: None,
             inline_box_image_diagnostics: Vec::new(),
-            focus: FocusScope::default(),
+            focus: FocusRecord::default(),
+            modality: Modality::default(),
             active: true,
             pointer: PointerState::new(),
             pointer_position: None,
@@ -972,8 +975,17 @@ impl Window {
     }
 
     #[must_use]
-    pub fn focus(&self) -> &FocusScope {
-        focus::focus(self)
+    pub(crate) fn focus_record(&self) -> &FocusRecord {
+        focus::focus_record(self)
+    }
+
+    #[must_use]
+    pub(crate) fn modality(&self) -> &Modality {
+        &self.modality
+    }
+
+    pub(crate) fn modality_mut(&mut self) -> &mut Modality {
+        &mut self.modality
     }
 
     #[must_use]
@@ -989,8 +1001,8 @@ impl Window {
     pub(crate) fn effective_focus(&self) -> Option<NodeId> {
         focus::effective_focus(self)
     }
-    pub(crate) fn focus_mut(&mut self) -> &mut FocusScope {
-        focus::focus_mut(self)
+    pub(crate) fn focus_record_mut(&mut self) -> &mut FocusRecord {
+        focus::focus_record_mut(self)
     }
     pub fn text_caret_rect(
         &self,

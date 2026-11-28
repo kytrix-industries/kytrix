@@ -104,6 +104,10 @@ pub fn run_all() -> SmokeReport {
             scenario_drag_drop_with_pointer_capture(),
             scenario_focus_tab_and_modal_trap(),
             scenario_a11y_tree_with_focus(),
+            scenario_click_button_has_no_ring(),
+            scenario_tab_button_has_ring(),
+            scenario_click_input_has_ring(),
+            scenario_window_deactivation_hides_ring(),
         ],
     }
 }
@@ -1121,6 +1125,269 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
     }
 }
 
+fn scenario_click_button_has_no_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let rect = LogicalRect::new(px(120.0), px(100.0), px(160.0), px(64.0));
+    let button = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .layout_override(rect)
+            .paint(PaintSpec {
+                background: color(BUTTON_IDLE),
+                ..PaintSpec::default()
+            })
+            .bind_style(|cx| StylePatch {
+                focus_ring: cx.focus().within.then(focus_ring),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("smoke.ring.click"))
+            .id("ring.click"),
+    );
+    let window = app.window_id();
+    frame(&mut app);
+    let baseline = read_pixels(&app);
+    let baseline_ring = ring_pixels(&baseline, rect);
+    assert_eq!(
+        baseline_ring, 0,
+        "点击前不得有焦点环（基线，实际 {baseline_ring}）"
+    );
+
+    let center = LogicalPoint::new(px(200.0), px(132.0));
+    app.inject(InputEvent::pointer_down(
+        center,
+        PointerButton::Primary,
+        Modifiers::empty(),
+    ));
+    app.inject(InputEvent::pointer_up(
+        center,
+        PointerButton::Primary,
+        Modifiers::empty(),
+    ));
+    assert_eq!(
+        app.app().focused(window),
+        Some(button),
+        "点击按钮必须聚焦（起点）"
+    );
+    frame(&mut app);
+    let clicked = read_pixels(&app);
+    let ring = ring_pixels(&clicked, rect);
+    assert_eq!(ring, 0, "点击按钮不得出现焦点环（实际环像素 {ring}）");
+
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    frame(&mut app);
+    let tabbed = read_pixels(&app);
+    let tab_ring = ring_pixels(&tabbed, rect);
+    assert!(
+        tab_ring > 40,
+        "同一按钮改用 Tab 夺焦后必须出现焦点环（实际 {tab_ring}）"
+    );
+
+    let idle = frame(&mut app);
+    assert!(!idle.rendered, "焦点帧之后必须回到 Idle");
+    assert_eq!(idle.stats.styles.evaluated, 0, "稳态 evaluated 必须为 0");
+
+    ScenarioReport {
+        name: "⑦ 点击按钮无焦点环（条件环由键盘闩锁点亮）",
+        evidence: vec![format!(
+            "点击前环像素={baseline_ring}；点击后焦点=#{:?} 环像素={ring}；Tab 后焦点=#{:?} 环像素={tab_ring}；下一帧 evaluated=0 rendered=false",
+            app.app().focused(window).map(|node| node.index()),
+            app.app().focused(window).map(|node| node.index()),
+        )],
+    }
+}
+
+fn scenario_tab_button_has_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let rect = LogicalRect::new(px(120.0), px(100.0), px(160.0), px(64.0));
+    let button = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .layout_override(rect)
+            .paint(PaintSpec {
+                background: color(BUTTON_IDLE),
+                ..PaintSpec::default()
+            })
+            .bind_style(|_| StylePatch {
+                focus_ring: Some(focus_ring()),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("smoke.ring.tab"))
+            .id("ring.tab"),
+    );
+    let window = app.window_id();
+    frame(&mut app);
+
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(app.app().focused(window), Some(button), "Tab 必须聚焦按钮");
+    frame(&mut app);
+    let tabbed = read_pixels(&app);
+    let ring = ring_pixels(&tabbed, rect);
+    assert!(ring > 40, "Tab 夺焦后必须画出焦点环（实际环像素 {ring}）");
+
+    ScenarioReport {
+        name: "⑧ Tab 按钮有焦点环",
+        evidence: vec![format!(
+            "Tab 后焦点=#{:?}，环像素={ring}",
+            app.app().focused(window).map(|node| node.index()),
+        )],
+    }
+}
+fn scenario_click_input_has_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let shell_rect = LogicalRect::new(px(120.0), px(120.0), px(240.0), px(56.0));
+    let shell = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(shell_rect.origin.x)
+                    .top(shell_rect.origin.y)
+                    .size(shell_rect.size.width, shell_rect.size.height)
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: color(INPUT_FIELD),
+                ..PaintSpec::default()
+            })
+            .bind_style(|cx| StylePatch {
+                focus_ring: cx.focus().visible.then(focus_ring),
+                ..StylePatch::default()
+            })
+            .id("ring.input"),
+    );
+    let editable = mount(
+        &mut app,
+        shell,
+        NodeBuilder::editable_text(crate::text_edit::EditableSpec {
+            role: A11yRole::TextInput,
+            label: SmolStr::new_static("焦点环输入框"),
+            placeholder: SmolStr::new_static(""),
+            multiline: false,
+            masked: false,
+            readonly: false,
+            disabled: false,
+            max_length: None,
+            submit: None,
+            text_style: text_style(px(16.0)),
+            caret_color: color([230, 230, 230, 255]),
+            selection_color: color([60, 120, 220, 255]),
+            placeholder_color: color([120, 120, 120, 255]),
+            composition_color: color([60, 120, 220, 255]),
+        })
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(40.0))),
+    );
+    let window = app.window_id();
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style_patch(
+            editable,
+            StylePatch {
+                interactive: Some(true),
+                ..StylePatch::default()
+            },
+        );
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_press_focus_target(shell, editable)
+        .expect("press host");
+    frame(&mut app);
+
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.app().focused(window),
+        Some(editable),
+        "Tab 必须进入输入框（键盘路径，不依赖点击）"
+    );
+    frame(&mut app);
+    let tabbed = read_pixels(&app);
+    let ring = ring_pixels(&tabbed, shell_rect);
+    assert!(
+        ring > 40,
+        "Tab 进入输入框后必须画出环（环宿主是 press 宿主 root，实际 {ring}）"
+    );
+
+    ScenarioReport {
+        name: "⑨ Tab 进入输入框有焦点环（root 承载环）",
+        evidence: vec![format!(
+            "Tab 后焦点=#{:?}（editable），环宿主=#{:?}，环像素={ring}",
+            app.app().focused(window).map(|node| node.index()),
+            Some(shell.index()),
+        )],
+    }
+}
+
+fn scenario_window_deactivation_hides_ring() -> ScenarioReport {
+    let mut app = app();
+    let root = scene(&mut app);
+    let rect = LogicalRect::new(px(120.0), px(100.0), px(160.0), px(64.0));
+    let button = mount(
+        &mut app,
+        root,
+        NodeBuilder::boxed()
+            .layout_override(rect)
+            .paint(PaintSpec {
+                background: color(BUTTON_IDLE),
+                ..PaintSpec::default()
+            })
+            .bind_style(|_| StylePatch {
+                focus_ring: Some(focus_ring()),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("smoke.ring.window"))
+            .id("ring.window"),
+    );
+    let window = app.window_id();
+    frame(&mut app);
+    key(&mut app, KeyCode::Tab, Modifiers::empty());
+    frame(&mut app);
+    let focused = read_pixels(&app);
+    let ring = ring_pixels(&focused, rect);
+    assert_eq!(app.app().focused(window), Some(button), "前置：Tab 夺焦");
+    assert!(ring > 40, "窗口激活时必须画出焦点环（实际 {ring}）");
+
+    app.dispatch_event(Event::FocusChanged { focused: false });
+    assert!(
+        !app.app().window(window).expect("window").is_active(),
+        "失焦事件必须让窗口失活"
+    );
+    assert_eq!(
+        app.app().focused(window),
+        Some(button),
+        "失活不得丢节点焦点"
+    );
+    frame(&mut app);
+    let deactivated = read_pixels(&app);
+    let hidden = ring_pixels(&deactivated, rect);
+    assert_eq!(hidden, 0, "窗口失活后焦点环必须消失（实际 {hidden}）");
+
+    app.dispatch_event(Event::FocusChanged { focused: true });
+    frame(&mut app);
+    let reactivated = read_pixels(&app);
+    let restored = ring_pixels(&reactivated, rect);
+    assert!(
+        restored > 40,
+        "重新激活后焦点环必须按原状态恢复（实际 {restored}）"
+    );
+
+    ScenarioReport {
+        name: "⑩ 窗口失活隐藏焦点环 / 激活恢复",
+        evidence: vec![format!(
+            "激活环像素={ring} → 失活环像素={hidden} → 重新激活环像素={restored}；焦点始终=#{:?}",
+            app.app().focused(window).map(|node| node.index()),
+        )],
+    }
+}
 fn scenario_a11y_tree_with_focus() -> ScenarioReport {
     let mut app = app();
     app.enable_a11y_capture();

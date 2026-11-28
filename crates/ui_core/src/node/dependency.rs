@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 
 use crate::{
     error::EngineError,
+    focus::visible::FocusStyle,
     node::{
         id::NodeId,
         signal::{
@@ -112,12 +113,14 @@ impl DependencyGraph {
 
 pub(crate) struct ReadTracker {
     deps: SmallVec<[SignalId; 8]>,
+    reads_focus: bool,
 }
 
 impl ReadTracker {
     pub(crate) fn new() -> Self {
         Self {
             deps: SmallVec::new(),
+            reads_focus: false,
         }
     }
 
@@ -125,6 +128,15 @@ impl ReadTracker {
         if !self.deps.contains(&id) {
             self.deps.push(id);
         }
+    }
+
+    pub(crate) fn record_focus(&mut self) {
+        self.reads_focus = true;
+    }
+
+    #[must_use]
+    pub(crate) fn reads_focus(&self) -> bool {
+        self.reads_focus
     }
 
     pub(crate) fn as_slice(&self) -> &[SignalId] {
@@ -193,6 +205,7 @@ impl Drop for EvalGuard<'_> {
 
 pub struct ReadCtx<'a> {
     values: &'a [SignalSlot],
+    focus: FocusStyle,
     derived: &'a mut DerivedStore,
     graph: &'a mut DependencyGraph,
     tracker: &'a mut ReadTracker,
@@ -203,6 +216,7 @@ pub struct ReadCtx<'a> {
 impl<'a> ReadCtx<'a> {
     pub(crate) fn new(
         values: &'a [SignalSlot],
+        focus: FocusStyle,
         derived: &'a mut DerivedStore,
         graph: &'a mut DependencyGraph,
         tracker: &'a mut ReadTracker,
@@ -211,6 +225,7 @@ impl<'a> ReadCtx<'a> {
     ) -> Self {
         Self {
             values,
+            focus,
             derived,
             graph,
             tracker,
@@ -221,6 +236,11 @@ impl<'a> ReadCtx<'a> {
 
     pub(crate) fn owner(&self) -> Owner {
         self.owner
+    }
+
+    pub fn focus(&mut self) -> FocusStyle {
+        self.tracker.record_focus();
+        self.focus
     }
 
     pub fn read<T: 'static>(&mut self, signal: &Signal<T>) -> SignalRef<T> {
@@ -248,6 +268,9 @@ impl<'a> ReadCtx<'a> {
         self.tracker.record(handle);
         if self.derived.is_dirty(id) {
             self.eval_derived(id)?;
+        }
+        if self.derived.reads_focus(id) {
+            self.tracker.record_focus();
         }
         Ok(self.derived.read_value::<T>(id))
     }
@@ -283,6 +306,7 @@ impl<'a> ReadCtx<'a> {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut nested_ctx = ReadCtx {
                 values: self.values,
+                focus: self.focus,
                 derived: &mut *self.derived,
                 graph: &mut *self.graph,
                 tracker: &mut nested,
@@ -299,6 +323,12 @@ impl<'a> ReadCtx<'a> {
 
         self.derived.store_value(id, Rc::from(value));
 
+        let nested_reads_focus = nested.reads_focus();
+        if nested_reads_focus {
+            self.tracker.record_focus();
+        }
+        self.derived.set_reads_focus(id, nested_reads_focus);
+
         let old = self.derived.deps(id);
         self.graph
             .replace_deps(Owner::Derived(id), old, nested.as_slice());
@@ -313,6 +343,7 @@ impl<'a> ReadCtx<'a> {
 mod tests {
     use super::{DependencyGraph, EvalStack, Owner, OwnerSet, ReadCtx, ReadTracker};
     use crate::{
+        focus::visible::FocusStyle,
         node::{
             id::NodeId,
             signal::{DerivedId, SignalId},
@@ -447,6 +478,11 @@ mod tests {
         let signal = crate::node::signal::Signal::<u32>::new(id);
         let ctx = ReadCtx::new(
             values,
+            FocusStyle {
+                focused: false,
+                visible: false,
+                within: false,
+            },
             derived,
             graph,
             &mut tracker,

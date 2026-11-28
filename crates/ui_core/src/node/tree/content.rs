@@ -969,6 +969,16 @@ pub(crate) fn set_deps(tree: &mut NodeTree, node: NodeId, deps: SmallVec<[Signal
     true
 }
 
+pub(crate) fn set_reads_focus(tree: &mut NodeTree, node: NodeId, reads_focus: bool) -> bool {
+    match tree.arena.get_mut(node) {
+        Some(target) => {
+            target.reads_focus = reads_focus;
+            true
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePatch) -> bool {
     match tree.arena.get_mut(node) {
         Some(target) => match &mut target.style_patch {

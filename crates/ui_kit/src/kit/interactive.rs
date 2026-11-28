@@ -31,6 +31,7 @@ use crate::{
             ComponentColors, InteractiveElementColors, InteractiveState, InteractiveStateColors,
             InteractiveVariant,
         },
+        focus::focus_ring,
         handle::ThemeHandle,
         role::Role,
     },
@@ -86,7 +87,6 @@ struct InteractiveInner {
     scope: SignalScope,
     hovered: Signal<bool>,
     pressed: Signal<bool>,
-    focused: Signal<bool>,
     disabled: Signal<bool>,
     loading: Signal<bool>,
     selected: Signal<bool>,
@@ -115,7 +115,6 @@ impl Interactive {
                 scope,
                 hovered: app.signal_scoped(scope, false),
                 pressed: app.signal_scoped(scope, false),
-                focused: app.signal_scoped(scope, false),
                 disabled: app.signal_scoped(scope, false),
                 loading: app.signal_scoped(scope, false),
                 selected: app.signal_scoped(scope, false),
@@ -320,11 +319,6 @@ impl Interactive {
     }
 
     #[must_use]
-    pub fn focused(&self, app: &App) -> bool {
-        app.read_with(&self.inner.focused, |focused| *focused)
-    }
-
-    #[must_use]
     pub fn mix(&self, app: &App) -> f32 {
         *app.read_transient(&self.inner.mix)
     }
@@ -397,7 +391,6 @@ impl Interactive {
         let disabled = inner.disabled;
         let loading = inner.loading;
         let selected = inner.selected;
-        let focused = inner.focused;
         let a11y_label = self.label.clone();
         let a11y_label_signal = self.a11y_label_signal;
         let a11y_expanded = self.a11y_expanded;
@@ -431,7 +424,6 @@ impl Interactive {
             paint
         };
         let base_border = theme.tokens().border_width;
-        let focus_border = theme.tokens().border_width * 2.0;
 
         let mut builder = NodeBuilder::boxed()
             .id(format_smolstr!("{}:interactive", inner.key))
@@ -446,15 +438,13 @@ impl Interactive {
                     (current, last, progress)
                 };
                 let colors = lerped_colors(cx, &theme, variant, palette, last, current, progress);
-                let focus = *cx.read(&focused);
-                let focus_color = theme.role(cx, Role::LineFocus);
                 let enabled = !*cx.read(&disabled) && !*cx.read(&loading);
                 StylePatch {
                     background: chrome.then_some(colors.background),
                     foreground: Some(colors.foreground),
                     border: chrome.then_some(Border {
-                        width: if focus { focus_border } else { base_border },
-                        color: if focus { focus_color } else { colors.border },
+                        width: base_border,
+                        color: colors.border,
                     }),
                     interactive: Some(enabled),
                     cursor: Some(if enabled {
@@ -462,6 +452,7 @@ impl Interactive {
                     } else {
                         Cursor::NotAllowed
                     }),
+                    focus_ring: Some(focus_ring(cx, &theme)),
                     ..StylePatch::default()
                 }
             })
@@ -541,9 +532,7 @@ impl Interactive {
             return Ok(false);
         };
         let hovered = node_in_subtree(app, window, node, app.hovered(window));
-        let focused = node_in_subtree(app, window, node, app.focused(window));
         let mut changed = app.write(&self.inner.hovered, hovered);
-        changed |= app.write(&self.inner.focused, focused);
 
         let disabled = app.read_with(&self.inner.disabled, |value| *value);
         let loading = app.read_with(&self.inner.loading, |value| *value);
@@ -794,7 +783,10 @@ mod tests {
             color::{Color, ColorResolver},
             style::Cursor,
         },
-        test_support::app::TestApp,
+        test_support::{
+            app::TestApp,
+            record::{FrameRecord, QuadRecord},
+        },
     };
 
     use super::{Interactive, InteractiveState, InteractiveVariant};
@@ -883,6 +875,18 @@ mod tests {
 
     fn assert_color(actual: Option<Color>, expected: Color, message: &str) {
         assert_eq!(actual.map(resolved), Some(resolved(expected)), "{message}");
+    }
+
+    fn ring_quads(record: &FrameRecord, node: NodeId) -> Vec<QuadRecord> {
+        let Some(frame) = record.frame.as_ref() else {
+            return Vec::new();
+        };
+        frame
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node && quad.fill.is_transparent() && quad.border.is_some())
+            .copied()
+            .collect()
     }
 
     #[test]
@@ -1000,24 +1004,149 @@ mod tests {
     }
 
     #[test]
-    fn a_focused_control_draws_the_focus_border() {
+    fn a_focused_control_paints_the_engine_ring_and_keeps_its_border() {
         let mut harness = harness();
         let window = harness.app.window_id();
+        let theme = light_theme();
+        let tokens = theme.tokens().focus_ring;
+        let unfocused = patch(&harness);
+        assert_eq!(unfocused.border.expect("普通边框").width, px(1.0));
+        assert!(
+            unfocused.focus_ring.is_some(),
+            "环常驻 StylePatch，由引擎按 ring host 与 visible 决定画不画"
+        );
+        let initial = harness.app.frame_record().clone();
+        assert!(initial.rendered, "构建帧必须提交像素");
+        assert!(
+            ring_quads(&initial, harness.node).is_empty(),
+            "无焦点不得画环"
+        );
+
         assert!(harness.app.app_mut().set_focus(window, Some(harness.node)));
         let _ = harness.interactive.sync(harness.app.app_mut());
-        settle(&mut harness);
-        assert!(harness.interactive.focused(harness.app.app()));
-        let border = patch(&harness).border.expect("焦点边框");
-        assert_eq!(border.width, px(2.0), "焦点环是 2 px");
-        assert_eq!(
-            resolved(border.color),
-            resolved(light_theme().role(crate::theme::role::Role::LineFocus))
+        let focused_frame = harness.app.drain().expect("焦点帧").clone();
+        assert!(
+            focused_frame.rendered,
+            "焦点变化自身必须驱动重绘（环宿主必须被标 PAINT）"
         );
-        assert!(harness.app.app_mut().set_focus(window, None));
-        let _ = harness.interactive.sync(harness.app.app_mut());
         settle(&mut harness);
-        assert!(!harness.interactive.focused(harness.app.app()));
-        assert_eq!(patch(&harness).border.expect("普通边框").width, px(1.0));
+        assert_eq!(
+            harness.app.app().focused(window),
+            Some(harness.node),
+            "前置：焦点落在控件上"
+        );
+        let focused = patch(&harness);
+        let border = focused.border.expect("普通边框");
+        assert_eq!(border.width, px(1.0), "聚焦不得加宽边框");
+        assert_color(
+            Some(border.color),
+            theme.components().interactive.filled.normal.border,
+            "边框色仍是语义配方色，不承载焦点",
+        );
+        let ring = focused.focus_ring.expect("环来自 StylePatch");
+        assert_eq!(ring.width, tokens.width, "环宽来自主题 token");
+        assert_eq!(ring.offset, tokens.offset, "环外扩来自主题 token");
+        assert_color(
+            Some(ring.color),
+            theme.role(tokens.color),
+            "环色来自主题角色",
+        );
+        let drawn = ring_quads(&focused_frame, harness.node);
+        assert_eq!(drawn.len(), 1, "聚焦且可见时只画一个环：{drawn:?}");
+        let bounds = harness.app.probe().bounds(harness.node).expect("bounds");
+        assert_eq!(
+            drawn[0].bounds,
+            bounds.outset(tokens.offset),
+            "环按 token 的 offset 外扩节点边界"
+        );
+        assert_eq!(
+            drawn[0].border.map(|(width, _)| width),
+            Some(tokens.width),
+            "环图元边框宽度来自主题 token"
+        );
+        assert!(drawn[0].fill.is_transparent(), "环只有边框，不填充");
+
+        let point = center(&harness.app, harness.node);
+        let _ = harness.app.inject(InputEvent::pointer_down(
+            point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let _ = harness.app.inject(InputEvent::pointer_up(
+            point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        let pointer_frame = harness.app.drain().expect("指针帧").clone();
+        assert!(
+            pointer_frame.rendered,
+            "指针夺焦必须驱动重绘（旧环必须被擦除）"
+        );
+        settle(&mut harness);
+        assert_eq!(
+            harness.app.app().focused(window),
+            Some(harness.node),
+            "点击控件自身仍持有焦点"
+        );
+        assert!(
+            ring_quads(&pointer_frame, harness.node).is_empty(),
+            "指针夺焦后 focus.visible == false ⇒ 不画环"
+        );
+        assert_eq!(
+            patch(&harness).border.expect("普通边框").width,
+            px(1.0),
+            "环消失不改边框"
+        );
+    }
+
+    #[test]
+    fn switching_the_appearance_repaints_the_ring_in_the_new_theme_color() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let light = light_theme();
+        let tokens = light.tokens().focus_ring;
+        let light_color = light.role(tokens.color);
+        assert!(harness.app.app_mut().set_focus(window, Some(harness.node)));
+        let _ = harness.interactive.sync(harness.app.app_mut());
+        let focused = harness.app.drain().expect("焦点帧").clone();
+        assert!(focused.rendered, "焦点变化自身必须驱动重绘");
+        assert_color(
+            patch(&harness).focus_ring.map(|ring| ring.color),
+            light_color,
+            "浅色外观下的环色来自主题角色",
+        );
+        let light_rings = ring_quads(&focused, harness.node);
+        assert_eq!(light_rings.len(), 1, "浅色外观只画一个环：{light_rings:?}");
+        assert_eq!(
+            light_rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(light_color)),
+            "帧内环色 = 浅色 LineFocus"
+        );
+
+        let theme = harness.interactive.inner.theme.clone();
+        assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        let switched = harness.app.drain().expect("切主题帧").clone();
+        assert!(switched.rendered, "切主题必须重绘环");
+        let dark = Theme::of(Appearance::Dark);
+        let dark_color = dark.role(tokens.color);
+        assert_ne!(
+            resolved(dark_color),
+            resolved(light_color),
+            "两种外观的 LineFocus 必须不同，否则测不出跟随"
+        );
+        assert_color(
+            patch(&harness).focus_ring.map(|ring| ring.color),
+            dark_color,
+            "环 patch 颜色随主题重算",
+        );
+        let dark_rings = ring_quads(&switched, harness.node);
+        assert_eq!(dark_rings.len(), 1, "深色外观仍只画一个环：{dark_rings:?}");
+        assert_eq!(
+            dark_rings[0].border.map(|(_, color)| color.components),
+            Some(resolved(dark_color)),
+            "帧内环色 = 深色 LineFocus"
+        );
     }
 
     #[test]

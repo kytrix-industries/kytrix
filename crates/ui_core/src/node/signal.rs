@@ -414,6 +414,7 @@ pub(crate) struct DerivedSlot {
     compute: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>>>,
     cache: Option<Rc<dyn Any>>,
     dirty: bool,
+    reads_focus: bool,
     deps: SmallVec<[SignalId; 8]>,
 }
 
@@ -442,6 +443,7 @@ impl DerivedStore {
             compute: Some(compute),
             cache: None,
             dirty: true,
+            reads_focus: false,
             deps: SmallVec::new(),
         });
     }
@@ -486,6 +488,22 @@ impl DerivedStore {
 
     pub(crate) fn deps(&self, id: DerivedId) -> &[SignalId] {
         &self.slot(id).deps
+    }
+
+    pub(crate) fn reads_focus(&self, id: DerivedId) -> bool {
+        self.slot(id).reads_focus
+    }
+
+    pub(crate) fn set_reads_focus(&mut self, id: DerivedId, reads_focus: bool) {
+        self.slot_mut(id).reads_focus = reads_focus;
+    }
+
+    pub(crate) fn mark_focus_readers_dirty(&mut self) {
+        for slot in &mut self.slots {
+            if slot.reads_focus {
+                slot.dirty = true;
+            }
+        }
     }
 
     pub(crate) fn set_deps(&mut self, id: DerivedId, deps: SmallVec<[SignalId; 8]>) {
@@ -694,6 +712,10 @@ impl StateStore {
 
     pub(crate) fn mark_derived_dirty(&mut self, id: DerivedId) -> bool {
         self.derived.mark_dirty(id)
+    }
+
+    pub(crate) fn mark_focus_readers_dirty(&mut self) {
+        self.derived.mark_focus_readers_dirty();
     }
 
     pub(crate) fn derived_handle(&self, id: DerivedId) -> SignalId {

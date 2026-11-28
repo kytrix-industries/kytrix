@@ -1,16 +1,17 @@
 use super::{ImeCursorRequest, Window};
 use crate::{
     error::EngineError,
-    interaction::{FocusScope, scroll},
+    focus::record::FocusRecord,
+    interaction::scroll,
     math::{LogicalPoint, LogicalRect},
     node::id::NodeId,
 };
 
-pub(crate) fn focus(window: &Window) -> &FocusScope {
+pub(crate) fn focus_record(window: &Window) -> &FocusRecord {
     &window.focus
 }
 
-pub(crate) fn focus_mut(window: &mut Window) -> &mut FocusScope {
+pub(crate) fn focus_record_mut(window: &mut Window) -> &mut FocusRecord {
     &mut window.focus
 }
 
@@ -19,7 +20,7 @@ pub(crate) fn effective_focus(window: &Window) -> Option<NodeId> {
     if let Some((_, node)) = window.popups.focus_owner() {
         return node.filter(|node| window.tree.get(*node).is_ok());
     }
-    window.focus.focused()
+    window.focus.node()
 }
 
 pub(crate) fn text_caret_rect(

@@ -99,6 +99,19 @@ pub(crate) fn mark_subtree_a11y(tree: &mut NodeTree, node: NodeId) -> usize {
     touched
 }
 
+pub(crate) fn mark_reads_focus(tree: &mut NodeTree) {
+    let mut nodes: Vec<NodeId> = Vec::new();
+    tree.for_each_dfs(|node| {
+        if tree.get(node).is_ok_and(|target| target.reads_focus()) {
+            nodes.push(node);
+        }
+    });
+    for node in nodes.iter().copied() {
+        tree.touch(node, DirtyFlags::BIND | DirtyFlags::PAINT);
+    }
+    tree.recycle(nodes);
+}
+
 pub(crate) fn clear_bind(tree: &mut NodeTree, node: NodeId) -> bool {
     let present = match tree.arena.get_mut(node) {
         Some(target) => {

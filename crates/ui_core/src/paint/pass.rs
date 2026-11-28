@@ -99,6 +99,10 @@ impl PaintPass<'_> {
 
     fn execute(&mut self, mode: PaintMode) -> Result<PaintReport, EngineError> {
         let tree = &mut *self.tree;
+        let focus_host = self
+            .focus
+            .target
+            .and_then(|target| crate::focus::visible::ring_host(tree, target));
         let scene = &mut *self.scene;
         let damage = &mut *self.damage;
         let order = &mut *self.order;
@@ -129,6 +133,7 @@ impl PaintPass<'_> {
             scroll_slots,
             scroll_slot_nodes,
             focus: self.focus,
+            focus_host,
             atlases: self.atlases,
             resources: self.resources,
             canvas_text: self.canvas_text,
@@ -215,6 +220,7 @@ struct PaintContext<'a> {
     scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
     scroll_slot_nodes: &'a mut Vec<NodeId>,
     focus: FocusPaint,
+    focus_host: Option<NodeId>,
     atlases: Option<crate::window::canvas_text::GlyphAtlases<'a>>,
     canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
     stale_text: SmallVec<[NodeId; 4]>,
@@ -863,7 +869,7 @@ fn rebuild_lane(
         let content_offset = context.tree.content_offset(node);
         let content_clip =
             (target.clip() == Clip::Bounds).then(|| bounds.inset(target.layout().border));
-        let focused = context.focus.visible && context.focus.target == Some(node);
+        let focused = context.focus.visible && context.focus_host == Some(node);
         let geometry_transform = crate::math::Transform::IDENTITY;
         let needs_screen_bake = matches!(target.kind(), NodeKind::Canvas(_));
         (
@@ -1016,7 +1022,7 @@ fn geometry_node_state(
     let content_offset = context.tree.content_offset(node);
     let content_clip =
         (target.clip() == Clip::Bounds).then(|| bounds.inset(target.layout().border));
-    let focused = context.focus.visible && context.focus.target == Some(node);
+    let focused = context.focus.visible && context.focus_host == Some(node);
     let geometry_transform = context.tree.geometry_transform(node);
     Some(GeometryNodeState {
         bounds,

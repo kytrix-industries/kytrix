@@ -9,6 +9,7 @@ use crate::{
     },
     app::App,
     event::ActionSource,
+    focus::record::{FocusOptions, FocusOrigin},
     interaction::{
         ScrollAxes,
         focus::{action_target, focusable},
@@ -459,7 +460,14 @@ fn on_focus(app: &mut App, window: WindowId, node: crate::node::id::NodeId) -> b
     let focusable_node = app
         .window(window)
         .is_some_and(|window_state| focusable(window_state.tree(), node));
-    focusable_node && app.set_focus(window, Some(node))
+    focusable_node
+        && crate::app::focus::set_focus_with_options(
+            app,
+            window,
+            Some(node),
+            FocusOrigin::Accessibility,
+            FocusOptions::default(),
+        )
 }
 
 fn a11y_action_in_scope(app: &App, window: WindowId, node: NodeId) -> bool {
@@ -843,9 +851,26 @@ mod tests {
 
         dispatch_request(&mut app, window, AkAction::Focus, node, None);
         assert_eq!(app.focused(window), Some(node));
+        assert_eq!(
+            app.window(window)
+                .expect("window")
+                .modality()
+                .last_user_origin(),
+            Some(crate::focus::record::FocusOrigin::Accessibility),
+            "AT 的 Focus 动作必须写 last_user_origin=Accessibility"
+        );
+        assert!(
+            app.window(window).expect("window").focus_record().visible(),
+            "AT 夺焦属于非指针来源 ⇒ 焦点环可见"
+        );
 
         dispatch_request(&mut app, window, AkAction::Blur, node, None);
         assert_eq!(app.focused(window), None);
+        assert_eq!(
+            app.window(window).expect("window").focus_record().node(),
+            None,
+            "Blur 必须清记录里的焦点节点"
+        );
     }
 
     #[test]

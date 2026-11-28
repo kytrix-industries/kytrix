@@ -15,8 +15,8 @@ fn gui_end_to_end_smoke() {
     }
     assert_eq!(
         report.scenarios.len(),
-        6,
-        "六个场景必须全部执行（实际 {}）",
+        10,
+        "十个场景必须全部执行（实际 {}）",
         report.scenarios.len()
     );
     assert!(

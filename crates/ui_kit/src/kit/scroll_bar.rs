@@ -72,7 +72,6 @@ pub struct ScrollbarOptions {
     pub min_thumb: LogicalPx,
     pub mode: ScrollbarMode,
     pub inset: LogicalPx,
-    pub focus_opacity: f32,
     pub tab_stop: bool,
 }
 
@@ -84,7 +83,6 @@ impl Default for ScrollbarOptions {
             min_thumb: px(20.0),
             mode: ScrollbarMode::Always,
             inset: LogicalPx::ZERO,
-            focus_opacity: 0.0,
             tab_stop: true,
         }
     }
@@ -110,12 +108,6 @@ impl ScrollbarOptions {
     }
 
     #[must_use]
-    pub fn focus_opacity(mut self, opacity: f32) -> Self {
-        self.focus_opacity = opacity.clamp(0.0, 1.0);
-        self
-    }
-
-    #[must_use]
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.tab_stop = tab_stop;
         self
@@ -137,7 +129,6 @@ struct ScrollBarInner {
     scope: SignalScope,
     hovered: Signal<bool>,
     scrollable: Signal<bool>,
-    focused: Signal<bool>,
     fade: Transient<f32>,
     fade_target: Cell<Option<f32>>,
     drag: Transient<Option<DragStart>>,
@@ -180,7 +171,6 @@ impl ScrollBar {
                 scope,
                 hovered: app.signal_scoped(scope, false),
                 scrollable: app.signal_scoped(scope, false),
-                focused: app.signal_scoped(scope, false),
                 fade: app.transient_scoped(scope, initial_fade),
                 fade_target: Cell::new(None),
                 drag: app.transient_scoped(scope, None),
@@ -355,10 +345,6 @@ impl ScrollBar {
         app.read_with(&self.inner.scrollable, |scrollable| *scrollable)
     }
 
-    pub fn set_focused(&self, app: &mut App, focused: bool) -> bool {
-        app.write(&self.inner.focused, focused)
-    }
-
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
         let (Some(window), Some(track), Some(thumb), Some(handle)) = (
             self.inner.geometry.borrow().window,
@@ -413,7 +399,6 @@ impl ScrollBar {
             changed = true;
         }
         let dragging = (*app.read_transient(&self.inner.drag)).is_some();
-        let focused = app.read_with(&self.inner.focused, |focused| *focused);
         let target_opacity = match self.inner.options.mode {
             ScrollbarMode::Always => f32::from(scrollable),
             ScrollbarMode::Hover => {
@@ -421,8 +406,6 @@ impl ScrollBar {
                     0.0
                 } else if hovered || dragging {
                     1.0
-                } else if focused {
-                    self.inner.options.focus_opacity
                 } else {
                     0.0
                 }

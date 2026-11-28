@@ -25,3 +25,41 @@ pub struct FocusRecord {
     visible: bool,
     forced: Option<bool>,
 }
+
+impl FocusRecord {
+    #[must_use]
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        self.node
+    }
+
+    #[must_use]
+    pub(crate) fn active_descendant(&self) -> Option<NodeId> {
+        self.active_descendant
+    }
+
+    #[must_use]
+    pub(crate) fn visible(&self) -> bool {
+        self.visible
+    }
+
+    #[must_use]
+    pub(crate) fn forced(&self) -> Option<bool> {
+        self.forced
+    }
+
+    pub(crate) fn set_node(&mut self, node: Option<NodeId>) {
+        self.node = node;
+    }
+
+    pub(crate) fn set_origin(&mut self, origin: FocusOrigin) {
+        self.origin = origin;
+    }
+
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+
+    pub(crate) fn set_forced(&mut self, forced: Option<bool>) {
+        self.forced = forced;
+    }
+}

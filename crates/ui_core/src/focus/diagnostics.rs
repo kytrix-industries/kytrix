@@ -21,7 +21,7 @@ pub(crate) fn collect(window: &Window) -> Vec<FocusDiagnostic> {
         return Vec::new();
     };
     let mut diagnostics = Vec::with_capacity(2);
-    if tree.focus_ring(node).is_none() {
+    if crate::focus::visible::ring_host(tree, node).is_none() {
         diagnostics.push(FocusDiagnostic {
             node,
             kind: FocusDiagnosticKind::MissingRing,
@@ -81,7 +81,7 @@ mod tests {
     }
 
     fn focus(window: &mut Window, node: NodeId) {
-        assert!(window.focus_mut().set(Some(node)));
+        window.focus_record_mut().set_node(Some(node));
     }
 
     fn ring() -> FocusRing {
@@ -118,6 +118,34 @@ mod tests {
         focus(&mut window, node);
 
         assert!(collect(&window).is_empty());
+    }
+
+    #[test]
+    fn missing_ring_is_not_reported_when_an_ancestor_carries_the_ring() {
+        let mut window = window();
+        let parent = mount(
+            &mut window,
+            Some(ring()),
+            LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0)),
+        );
+        let child = NodeBuilder::boxed()
+            .on_click(Action::custom("focus.diagnostics.child"))
+            .build(window.tree_mut(), parent)
+            .expect("挂载子节点");
+        window.tree_mut().set_layout_for_test(
+            child,
+            LayoutBox {
+                bounds: LogicalRect::new(px(10.0), px(10.0), px(40.0), px(40.0)),
+                border: LogicalEdges::ZERO,
+            },
+        );
+        focus(&mut window, child);
+
+        assert!(
+            collect(&window).is_empty(),
+            "环宿主是祖先时必须视为「有环」：{:?}",
+            collect(&window)
+        );
     }
 
     #[test]

@@ -16,31 +16,6 @@ use crate::{
     window::WindowId,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FocusScope {
-    focused: Option<NodeId>,
-}
-
-impl FocusScope {
-    #[must_use]
-    pub fn focused(&self) -> Option<NodeId> {
-        self.focused
-    }
-
-    #[must_use]
-    pub fn is_focused(&self, node: NodeId) -> bool {
-        self.focused == Some(node)
-    }
-
-    pub(crate) fn set(&mut self, node: Option<NodeId>) -> bool {
-        if self.focused == node {
-            return false;
-        }
-        self.focused = node;
-        true
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PressRecord {
     pub node: Option<NodeId>,
@@ -582,25 +557,8 @@ impl std::fmt::Debug for NodeInteraction {
 
 #[cfg(test)]
 mod tests {
-    use super::{Easing, FocusScope, InputThresholds, ScrollAxes, ScrollConfig, ScrollSlot};
-    use crate::{
-        math::{LogicalPoint, px},
-        node::id::NodeId,
-    };
-
-    #[test]
-    fn focus_scope_reports_and_dedupes() {
-        let mut scope = FocusScope::default();
-        let node = NodeId::for_test(1, 1);
-
-        assert_eq!(scope.focused(), None);
-        assert!(scope.set(Some(node)));
-        assert_eq!(scope.focused(), Some(node));
-        assert!(scope.is_focused(node));
-        assert!(!scope.set(Some(node)), "同值必须返回 false（不标脏）");
-        assert!(scope.set(None));
-        assert_eq!(scope.focused(), None);
-    }
+    use super::{Easing, InputThresholds, ScrollAxes, ScrollConfig, ScrollSlot};
+    use crate::math::{LogicalPoint, px};
 
     #[test]
     fn easing_is_monotonic_and_exact_at_the_end() {

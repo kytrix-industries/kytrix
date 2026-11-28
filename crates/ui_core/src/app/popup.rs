@@ -1,6 +1,7 @@
 use super::App;
 use crate::{
     error::EngineError,
+    focus::record::{FocusOptions, FocusOrigin},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
@@ -813,8 +814,7 @@ pub(crate) fn reap_orphan_scrims(app: &mut App, window: WindowId) {
         .get(&window)
         .and_then(|target| target.popups().focus_owner());
     if owner_before.is_some() && owner_after.is_none() {
-        let next = crate::app::focus::focused(app, window);
-        crate::app::focus::apply_effective_focus(app, window, previous_effective, next);
+        crate::popup::focus::resync_after_reap(app, window, previous_effective);
     }
 }
 
@@ -851,6 +851,8 @@ pub(crate) fn set_popup_initial_focus(
         app,
         window,
         Some(node),
+        FocusOrigin::Programmatic,
+        FocusOptions::default(),
     ))
 }
 

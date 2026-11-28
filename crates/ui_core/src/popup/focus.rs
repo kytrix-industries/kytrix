@@ -1,6 +1,10 @@
 use crate::{
     a11y::A11yRole,
     app::{App, focus as app_focus},
+    focus::{
+        apply,
+        record::{FocusOptions, FocusOrigin},
+    },
     interaction::focus,
     node::{id::NodeId, tree::NodeTree},
     popup::{FocusPolicy, FocusSnapshot, InitialFocus, PopupId, RestoreFocus},
@@ -78,7 +82,14 @@ pub(crate) fn take_focus_on_open(app: &mut App, window: WindowId, id: PopupId, c
         );
         stack.set_focus_owner(Some((id, initial)));
     }
-    app_focus::apply_effective_focus(app, window, previous, initial);
+    apply::apply_transition(
+        app,
+        window,
+        previous,
+        initial,
+        FocusOrigin::Popup,
+        FocusOptions::default(),
+    );
 }
 
 fn restore_target(snapshot: FocusSnapshot, tree: &NodeTree) -> Option<NodeId> {
@@ -125,7 +136,6 @@ pub(crate) fn release_focus_on_close(app: &mut App, window: WindowId, id: PopupI
         let tree = app.window(window)?.tree();
         restore_target(snapshot, tree)
     });
-    let restore_main = !owner_alive;
     if let Some(target) = app.window_mut(window) {
         match snapshot.and_then(|snapshot| snapshot.owner) {
             Some(owner) if owner_alive => {
@@ -135,12 +145,28 @@ pub(crate) fn release_focus_on_close(app: &mut App, window: WindowId, id: PopupI
             }
             _ => target.popups_mut().set_focus_owner(None),
         }
-        if restore_main {
-            target.focus_mut().set(target_node);
-        }
     }
-    app_focus::apply_effective_focus(app, window, previous, target_node);
+    apply::apply_transition(
+        app,
+        window,
+        previous,
+        target_node,
+        FocusOrigin::Popup,
+        FocusOptions::default(),
+    );
 }
+pub(crate) fn resync_after_reap(app: &mut App, window: WindowId, previous: Option<NodeId>) {
+    let next = app_focus::focused(app, window);
+    apply::apply_transition(
+        app,
+        window,
+        previous,
+        next,
+        FocusOrigin::Popup,
+        FocusOptions::default(),
+    );
+}
+
 enum OwnerRepair {
     Clear,
     Focus(PopupId, NodeId),
@@ -193,19 +219,39 @@ pub(crate) fn validate_owner(app: &mut App, window: WindowId) {
                 target.popups_mut().set_focus_owner(None);
             }
             let next = app_focus::focused(app, window);
-            app_focus::apply_effective_focus(app, window, previous, next);
+            apply::apply_transition(
+                app,
+                window,
+                previous,
+                next,
+                FocusOrigin::Popup,
+                FocusOptions::default(),
+            );
         }
         Some(OwnerRepair::Focus(owner, fallback)) => {
             let previous = app_focus::focused(app, window);
             if let Some(target) = app.window_mut(window) {
                 target.popups_mut().set_owner_node(owner, Some(fallback));
             }
-            app_focus::apply_effective_focus(app, window, previous, Some(fallback));
+            apply::apply_transition(
+                app,
+                window,
+                previous,
+                Some(fallback),
+                FocusOrigin::Popup,
+                FocusOptions::default(),
+            );
         }
     }
 }
 
-pub(crate) fn set_owner_focus(app: &mut App, window: WindowId, node: Option<NodeId>) -> bool {
+pub(crate) fn set_owner_focus(
+    app: &mut App,
+    window: WindowId,
+    node: Option<NodeId>,
+    origin: FocusOrigin,
+    opts: FocusOptions,
+) -> bool {
     let (owner, valid) = {
         let Some(target) = app.window(window) else {
             return false;
@@ -233,7 +279,7 @@ pub(crate) fn set_owner_focus(app: &mut App, window: WindowId, node: Option<Node
     if let Some(target) = app.window_mut(window) {
         target.popups_mut().set_owner_node(owner, node);
     }
-    app_focus::apply_effective_focus(app, window, previous, node);
+    apply::apply_transition(app, window, previous, node, origin, opts);
     true
 }
 
@@ -314,6 +360,7 @@ pub(crate) fn leave_owner_scope(
     app: &mut App,
     window: WindowId,
     backwards: bool,
+    origin: FocusOrigin,
 ) -> Option<NodeId> {
     let anchor = {
         let target = app.window(window)?;
@@ -328,9 +375,8 @@ pub(crate) fn leave_owner_scope(
     };
     if let Some(target) = app.window_mut(window) {
         target.popups_mut().set_focus_owner(None);
-        target.focus_mut().set(next);
     }
-    app_focus::apply_effective_focus(app, window, previous, next);
+    apply::apply_transition(app, window, previous, next, origin, FocusOptions::default());
     next
 }
 
