@@ -5,7 +5,6 @@ use smol_str::SmolStr;
 use ui_core::{
     app::App,
     error::EngineError,
-    event::Event,
     math::{LogicalRect, px},
     node::id::NodeId,
     paint::style_builder::StyleBuilder,
@@ -422,18 +421,6 @@ impl TitleBar {
         &self.drag_regions
     }
 
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        if let Some(toggle) = &self.toggle {
-            let _ = toggle.dispatch(app, event);
-        }
-        if let Some(profile) = &mut self.profile {
-            profile.dispatch(app, event);
-        }
-        for (_, button) in &self.system_buttons {
-            let _ = button.dispatch(app, event);
-        }
-    }
-
     pub(crate) fn release(&mut self, app: &mut App) {
         if let Some(profile) = &mut self.profile {
             if let Some(node) = profile.trigger_node() {
@@ -459,6 +446,10 @@ impl TitleBar {
             }
         }
         let _ = app.remove_node(self.window, self.node);
+    }
+
+    pub(crate) fn profile_mut(&mut self) -> Option<&mut ProfileMenu> {
+        self.profile.as_mut()
     }
 
     #[cfg(test)]

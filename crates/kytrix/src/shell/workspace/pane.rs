@@ -4,7 +4,6 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    event::Event,
     math::{LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
@@ -311,12 +310,6 @@ impl Pane {
     pub(crate) fn sync(&self, app: &mut App) {
         for button in &self.window_buttons {
             let _ = button.sync(app);
-        }
-    }
-
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        for button in &self.window_buttons {
-            let _ = button.dispatch(app, event);
         }
     }
 

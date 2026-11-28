@@ -33,7 +33,7 @@ use crate::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions, detach_proxy},
         text_value::TextValue,
     },
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 
 const SCROLLBAR_THICKNESS: LogicalPx = px(4.0);
@@ -612,6 +612,7 @@ impl Table {
                 .style(style)
                 .bind_style(move |cx| StylePatch {
                     foreground: Some(header_theme.role(cx, Role::FgMuted)),
+                    focus_ring: Some(focus_ring(cx, &header_theme)),
                     ..StylePatch::default()
                 })
                 .a11y(A11yOverride {
@@ -3328,6 +3329,55 @@ mod tests {
             !app.drain().expect("frame").rendered,
             "边界处不移动焦点不得出帧"
         );
+    }
+
+    #[test]
+    fn the_table_focus_stops_paint_the_engine_ring_and_report_no_diagnostics() {
+        let mut app = TestApp::new();
+        let table = mount_body_rows(&mut app, 5);
+        let window = app.window_id();
+        let header = table.header_node(app.app(), 0).expect("sortable header");
+        let row0 = table.list().row_node(app.app(), 0).expect("row 0");
+        for node in [header, row0] {
+            assert!(
+                app.app_mut().set_focus(window, Some(node)),
+                "表停靠点必须可聚焦：{node:?}"
+            );
+            let _ = app.drain().expect("frame");
+            let diagnostics = app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "表停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+            let patch = app
+                .app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(node)
+                .expect("node")
+                .style_patch()
+                .clone();
+            assert!(
+                patch.focus_ring.is_some(),
+                "表停靠点 {node:?} 的环必须常驻 StylePatch"
+            );
+        }
+        let drawn = app
+            .frame_record()
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == row0 && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(drawn, 1, "聚焦行只画一个引擎环");
     }
 
     #[test]

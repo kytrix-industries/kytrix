@@ -6,7 +6,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     focus::behavior::FocusBehavior,
     interaction::ScrollHandle,
     math::{LogicalPx, px},
@@ -604,15 +604,8 @@ impl SettingsPage {
         Ok(())
     }
 
-    pub fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        if let Event::AppearanceChanged { dark } = event {
-            self.system_dark = *dark;
-        }
-        let mut consumed = false;
-        if let Some(page) = self.page.as_mut() {
-            consumed |= page.dispatch(app, event);
-        }
-        consumed
+    pub fn set_system_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
     }
 
     pub fn release(&mut self, app: &mut App) {

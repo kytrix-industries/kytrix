@@ -8,7 +8,6 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    event::Event,
     interaction::ActionCtx,
     layout::LayoutOverride,
     math::{LogicalPx, LogicalRect, LogicalSize, px},
@@ -306,10 +305,6 @@ impl Toggle {
             ToggleKind::Checkbox | ToggleKind::Radio => false,
         };
         Ok(changed)
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.inner.interactive.dispatch(app, event)
     }
 
     pub fn set_disabled(&self, app: &mut App, disabled: bool) -> bool {

@@ -234,30 +234,17 @@ impl ProfileMenu {
         result
     }
 
-    pub fn dispatch(&mut self, app: &mut App, event: &Event) {
-        let tab = match event {
+    pub fn close_menu_on_tab(&mut self, app: &mut App, event: &Event) {
+        let backwards = match event {
             Event::Input(InputEvent::Key {
                 code: KeyCode::Tab,
                 state: KeyState::Down,
                 modifiers,
                 ..
-            }) => Some(modifiers.contains(Modifiers::SHIFT)),
-            _ => None,
+            }) => modifiers.contains(Modifiers::SHIFT),
+            _ => return,
         };
-        {
-            let Some(state) = self.state.as_mut() else {
-                return;
-            };
-            let _ = state.trigger.button.dispatch(app, event);
-            if let Some(content) = &state.menu {
-                let _ = content.open_account.dispatch(app, event);
-                let _ = content.sign_out.dispatch(app, event);
-                let _ = content.copy.dispatch(app, event);
-            }
-        }
-        if let Some(backwards) = tab {
-            self.close_menu_after_tab(app, backwards);
-        }
+        self.close_menu_after_tab(app, backwards);
     }
 
     fn close_menu_after_tab(&self, app: &mut App, backwards: bool) {

@@ -39,7 +39,7 @@ use ui_kit::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions},
         separator::Separator,
     },
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 use widget::{
     any::AnyWidget, category::WidgetCategory, descriptor::WidgetDescriptor, identity::WidgetId,
@@ -1235,6 +1235,7 @@ fn build_row(
                     width: px(1.0),
                     color: line,
                 }),
+                focus_ring: Some(focus_ring(cx, &row_theme)),
                 ..StylePatch::default()
             }
         })
@@ -1415,7 +1416,6 @@ mod tests {
     use ui_core::{
         error::EngineError,
         event::{Event, InputEvent, KeyCode, Modifiers, PointerButton},
-        focus::diagnostics::{FocusDiagnostic, FocusDiagnosticKind},
         math::{LogicalPoint, LogicalRect, px},
         node::{
             builder::NodeBuilder,
@@ -2528,7 +2528,7 @@ mod tests {
     }
 
     #[test]
-    fn the_real_gallery_page_only_reports_the_row_ring_debt() {
+    fn the_real_gallery_page_has_no_focus_diagnostics() {
         let mut harness = Harness::mount(Some("kytrix.test.candlestick"));
         let window = harness.app.window();
         let assert_empty = |app: &WidgetTestApp, what: &str| {
@@ -2580,14 +2580,7 @@ mod tests {
             }
             harness.app.drain();
             harness.app.drain();
-            assert_eq!(
-                harness.app.app().focus_diagnostics(window),
-                vec![FocusDiagnostic {
-                    node,
-                    kind: FocusDiagnosticKind::MissingRing,
-                }],
-                "P4E-06 债务：真实 gallery 行 {widget} 无焦点环，诊断必须恰好只报 MissingRing（P5 补齐行环后本断言翻转为空）"
-            );
+            assert_empty(&harness.app, "聚焦真实行后");
         }
 
         let editable = harness.input_root();

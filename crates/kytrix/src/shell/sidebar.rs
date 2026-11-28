@@ -4,7 +4,6 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    event::Event,
     math::px,
     node::{id::NodeId, signal::Signal},
     paint::style_builder::StyleBuilder,
@@ -461,12 +460,6 @@ impl Sidebar {
     fn release_controls(&mut self, app: &mut App) {
         for button in std::mem::take(&mut self.buttons) {
             button.release(app);
-        }
-    }
-
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        for button in &self.buttons {
-            let _ = button.dispatch(app, event);
         }
     }
 

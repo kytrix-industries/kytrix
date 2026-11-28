@@ -6,7 +6,7 @@ use smol_str::SmolStr;
 use ui_core::{
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     interaction::DragPhase,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
@@ -583,12 +583,6 @@ impl Stage {
         }
 
         Ok(())
-    }
-
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        for pane in &mut self.panes {
-            pane.dispatch(app, event);
-        }
     }
 
     pub(crate) fn release(&mut self, app: &mut App) {

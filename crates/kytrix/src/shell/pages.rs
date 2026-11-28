@@ -3,7 +3,6 @@ use smol_str::SmolStr;
 use ui_core::{
     app::App,
     error::EngineError,
-    event::Event,
     node::{id::NodeId, signal::Signal},
     paint::style_builder::StyleBuilder,
     window::WindowId,
@@ -185,14 +184,9 @@ impl Pages {
         self.pending_write_failure.take()
     }
 
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        match self.page {
-            Page::Workspace => self.stage.dispatch(app, event),
-            Page::Settings => {
-                if let Some(page) = &mut self.settings {
-                    let _ = page.dispatch(app, event);
-                }
-            }
+    pub(crate) fn apply_system_appearance(&mut self, dark: bool) {
+        if let Some(page) = &mut self.settings {
+            page.set_system_dark(dark);
         }
     }
 

@@ -1535,6 +1535,25 @@ mod tests {
     }
 
     #[test]
+    fn the_input_focus_stops_report_no_focus_diagnostics() {
+        let mut harness = harness(spec(), "text");
+        assert!(harness.node.set_clearable(harness.app.app_mut(), true));
+        harness.drain();
+        let window = harness.window();
+        let editable = harness.node.editable;
+        let clear = harness.clear_button_node();
+        for node in [editable, clear] {
+            assert!(harness.app.app_mut().set_focus(window, Some(node)));
+            harness.drain();
+            let diagnostics = harness.app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "输入停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn blur_dispatches_the_submit_action_once() {
         let hits = Rc::new(Cell::new(0));
         let submit = Action::Custom(SmolStr::new_static("test.submit"));
@@ -1777,7 +1796,7 @@ mod tests {
     }
 
     #[test]
-    fn the_input_contributes_exactly_one_sequential_focus_stop() {
+    fn a_plain_input_contributes_exactly_one_sequential_focus_stop() {
         let mut single = harness(spec(), "");
         tab_cycle_around_input(&mut single);
         let mut multiline = harness(multiline_spec(Some(3)), "");

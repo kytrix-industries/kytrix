@@ -193,13 +193,8 @@ impl WidgetSlot {
             return false;
         }
 
-        let surface = self.surface.dispatch(app, event);
-        let view = {
-            let mut cx = WidgetCx::new(app, self.window, &self.services, self.scope);
-            (self.vtable.dispatch)(&self.body, event, &mut cx)
-        };
-
-        surface || view
+        let mut cx = WidgetCx::new(app, self.window, &self.services, self.scope);
+        (self.vtable.dispatch)(&self.body, event, &mut cx)
     }
 
     fn release(&mut self, app: &mut App) -> usize {

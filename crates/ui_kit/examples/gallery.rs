@@ -3127,7 +3127,6 @@ impl Gallery {
         match event {
             Event::CloseRequested => {
                 app.close_window(self.window);
-                return;
             }
 
             Event::Input(InputEvent::PointerDown { position, .. }) => {
@@ -3176,15 +3175,6 @@ impl Gallery {
             }
             _ => {}
         }
-        for button in &self.buttons {
-            button.dispatch(app, event);
-        }
-        for toggle in &self.toggles {
-            toggle.dispatch(app, event);
-        }
-        self.tab_bar.dispatch(app, event);
-        self.dropdown.dispatch(app, event);
-        self.select.dispatch(app, event);
     }
     fn wheel_stage(&self, app: &mut App, stage: u8) {
         if app.window(self.window).is_none() {

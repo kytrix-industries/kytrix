@@ -9,7 +9,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event, KeyBinding, KeyCode, Modifiers},
+    event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::{behavior::FocusBehavior, scope::FocusScopeSpec},
     interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
     layout::{Axis, LayoutOverride},
@@ -463,17 +463,6 @@ impl TabBar {
             changed |= self.sync_indicator(app)?;
         }
         Ok(changed)
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        let mut changed = false;
-        for tab in self.inner.tabs.borrow().iter() {
-            changed |= tab.dispatch(app, event);
-        }
-        for close in self.inner.close_buttons.borrow().iter().flatten() {
-            changed |= close.dispatch(app, event);
-        }
-        changed
     }
 
     pub fn release(&self, app: &mut App) -> usize {

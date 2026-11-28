@@ -10,7 +10,6 @@ pub struct HoverStyle {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PressStyle {
-    pub pressed: bool,
     pub within: bool,
 }
 
@@ -45,7 +44,6 @@ pub(crate) fn hover(chain: &[NodeId], node: NodeId) -> HoverStyle {
 
 pub(crate) fn press(chain: &[NodeId], node: NodeId) -> PressStyle {
     PressStyle {
-        pressed: chain.first() == Some(&node),
         within: chain.contains(&node),
     }
 }
@@ -205,20 +203,8 @@ mod tests {
         let window = app.window_id();
         let tree = app.app().window(window).expect("window").tree();
         let chain = chain(tree, Some(nodes[1]));
-        assert_eq!(
-            press(&chain, nodes[1]),
-            super::PressStyle {
-                pressed: true,
-                within: true
-            }
-        );
-        assert_eq!(
-            press(&chain, nodes[2]),
-            super::PressStyle {
-                pressed: false,
-                within: false
-            }
-        );
+        assert_eq!(press(&chain, nodes[1]), super::PressStyle { within: true });
+        assert_eq!(press(&chain, nodes[2]), super::PressStyle { within: false });
         let empty = super::chain(tree, None);
         assert_eq!(press(&empty, nodes[1]), super::PressStyle::default());
     }

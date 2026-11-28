@@ -9,7 +9,6 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    event::Event,
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{
@@ -566,18 +565,6 @@ impl ProxyEditor {
 
     pub(crate) fn is_open(&self, app: &App) -> bool {
         self.dialog.is_open(app)
-    }
-
-    pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        let controls = self.controls.borrow();
-        let mut consumed = false;
-        if let Some(select) = &controls.authorization {
-            consumed |= select.dispatch(app, event);
-        }
-        if let Some(select) = &controls.dns_mode {
-            consumed |= select.dispatch(app, event);
-        }
-        consumed
     }
 
     pub(crate) fn release(self, app: &mut App) {

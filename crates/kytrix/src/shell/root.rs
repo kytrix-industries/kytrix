@@ -218,13 +218,13 @@ impl Shell {
             }
             Event::AppearanceChanged { dark } => {
                 self.composition.hub.apply_system_appearance(app, *dark);
+                self.pages.apply_system_appearance(*dark);
             }
             _ => {}
         }
-        self.title_bar.dispatch(app, event);
-        self.sidebar.dispatch(app, event);
-        self.pages.dispatch(app, event);
-        self.dialogs.dispatch(app, event);
+        if let Some(profile) = self.title_bar.profile_mut() {
+            profile.close_menu_on_tab(app, event);
+        }
     }
 
     fn apply_intent(&mut self, app: &mut App, intent: Intent) -> Result<(), EngineError> {

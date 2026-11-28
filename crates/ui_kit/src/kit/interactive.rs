@@ -8,7 +8,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     focus::behavior::FocusBehavior,
     interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
     math::LogicalPx,
@@ -566,10 +566,6 @@ impl Interactive {
             changed = true;
         }
         Ok(changed)
-    }
-
-    pub fn dispatch(&self, _app: &mut App, _event: &Event) -> bool {
-        false
     }
 
     pub fn watch(&self, node: NodeId) {

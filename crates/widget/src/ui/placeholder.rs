@@ -5,7 +5,6 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    event::Event,
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::style::StylePatch,
@@ -137,12 +136,6 @@ impl Placeholder {
             markdown.sync(app);
         }
         Ok(())
-    }
-
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.button
-            .as_ref()
-            .is_some_and(|button| button.dispatch(app, event))
     }
 
     pub fn release(&self, app: &mut App) -> usize {

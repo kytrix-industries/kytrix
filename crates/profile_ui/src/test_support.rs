@@ -577,12 +577,10 @@ impl Harness {
 
     pub(crate) fn press_key(&mut self, code: KeyCode, modifiers: Modifiers) {
         let down = Event::Input(InputEvent::key_down(code, modifiers));
-        let up = Event::Input(InputEvent::key_up(code, modifiers));
         self.app.inject(InputEvent::key_down(code, modifiers));
         self.app.inject(InputEvent::key_up(code, modifiers));
         let Harness { app, menu, .. } = self;
-        menu.dispatch(app.app_mut(), &down);
-        menu.dispatch(app.app_mut(), &up);
+        menu.close_menu_on_tab(app.app_mut(), &down);
         self.drain();
     }
 

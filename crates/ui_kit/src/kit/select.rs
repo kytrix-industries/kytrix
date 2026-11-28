@@ -10,7 +10,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event, KeyBinding, KeyCode, Modifiers},
+    event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::behavior::FocusBehavior,
     interaction::ActionCtx,
     math::{LogicalPx, px},
@@ -58,7 +58,7 @@ const SELECT_DISMISS: DismissPolicy = DismissPolicy::Chain {
     focus_lost: true,
 };
 const SELECT_ROLES: PanelRoles = PanelRoles {
-    panel: None,
+    panel: Some(A11yRole::ListBox),
     row: A11yRole::ListBoxOption,
 };
 
@@ -829,10 +829,6 @@ impl Select {
         Ok(changed)
     }
 
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.inner.trigger.dispatch(app, event)
-    }
-
     pub fn release(&self, app: &mut App) -> usize {
         self.inner.watch.borrow_mut().reset();
         for action in [
@@ -1305,7 +1301,7 @@ mod tests {
     use smol_str::{SmolStr, format_smolstr};
     use ui_core::{
         a11y::{A11yAction, A11yRole},
-        event::{Action, ActionSource, Event, InputEvent, KeyCode, Modifiers, PointerButton},
+        event::{Action, ActionSource, InputEvent, KeyCode, Modifiers, PointerButton},
         focus::behavior::FocusBehavior,
         interaction::{ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
@@ -1321,6 +1317,22 @@ mod tests {
         kit::{icon::IconKind, test_support::a11y_snapshot_without_oracle},
         theme::{appearance::Appearance, handle::ThemeHandle},
     };
+
+    fn ring_quads(record: &ui_core::test_support::record::FrameRecord, node: NodeId) -> usize {
+        record
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == node && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
 
     struct Harness {
         app: TestApp,
@@ -1910,30 +1922,56 @@ mod tests {
     fn the_panel_declares_list_and_list_box_option_roles() {
         let mut harness = Harness::new();
         harness.app.enable_a11y_capture();
-        let select = harness.select(SelectOptions::default());
+        let select = harness.select(SelectOptions::default().label("账户"));
         harness.mount(&select, items());
         let trigger = select.trigger_node().expect("触发器");
         harness.click(&select, harness.center(trigger));
         let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
         let panel = select.panel_node().expect("面板");
+        let surface = harness.find("select:panel:surface").expect("面板表面");
         let wrapper = select.popup_node().expect("浮层内容节点");
+        let wrapper_record = snapshot.node_for(wrapper).expect("包装");
         assert_eq!(
-            snapshot.node_for(wrapper).expect("包装").role,
+            wrapper_record.role,
             A11yRole::GenericContainer,
-            "Select 面板不声明 Menu/ListBox 角色"
+            "Select 浮层内容根不声明角色"
         );
+        assert_eq!(wrapper_record.label, None, "浮层内容根不再承载面板名");
         assert_eq!(
             snapshot
                 .nodes()
                 .iter()
                 .filter(|node| node.role == A11yRole::List)
                 .count(),
-            1,
-            "集合语义只来自内层虚拟列表容器（不得双 List）"
+            0,
+            "ListBox 面板抑制内层虚拟列表窗口的 List 角色（不得双集合容器）"
         );
         assert_eq!(
             snapshot.node_for(panel).expect("面板").role,
             A11yRole::GenericContainer
+        );
+        let surface_record = snapshot.node_for(surface).expect("面板表面");
+        assert_eq!(
+            surface_record.role,
+            A11yRole::ListBox,
+            "持有 active descendant 的面板表面声明 ListBox"
+        );
+        assert_eq!(
+            surface_record
+                .label
+                .as_ref()
+                .map(|label| label.text().to_owned())
+                .as_deref(),
+            Some("账户"),
+            "SelectOptions::label 必须落在持 ListBox 角色的面板表面"
+        );
+        let diagnostics = harness.app.app().a11y_diagnostics();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                ui_core::a11y::A11yDiagnostic::MissingLabel { node } if *node == surface
+            )),
+            "ListBox 角色节点必须有名字：{diagnostics:?}"
         );
         let options: Vec<String> = snapshot
             .nodes()
@@ -1944,6 +1982,58 @@ mod tests {
         assert!(
             options.contains(&"Alpha".to_owned()),
             "选项角色：{options:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_select_panel_keeps_a_ringable_focus_target_without_diagnostics() {
+        let mut harness = Harness::new();
+        let select = harness.select(SelectOptions::default());
+        harness.mount(&select, Vec::new());
+        let trigger = select.trigger_node().expect("触发器");
+        harness.click(&select, harness.center(trigger));
+        assert!(select.is_open(harness.app.app()), "空选择器仍打开面板");
+        let surface = harness.find("select:panel:surface").expect("面板表面");
+        let bounds = harness.bounds(surface);
+        assert!(
+            bounds.size.height > LogicalPx::ZERO,
+            "空面板的焦点目标必须有面积：{bounds:?}"
+        );
+        assert_eq!(
+            harness.app.app().focus(harness.window).node,
+            Some(surface),
+            "空选择器的焦点落在面板表面"
+        );
+        let diagnostics = harness.app.app().focus_diagnostics(harness.window);
+        assert!(
+            diagnostics.is_empty(),
+            "空选择器不得报焦点诊断：{diagnostics:?}"
+        );
+        harness
+            .app
+            .app_mut()
+            .request_repaint(harness.window)
+            .expect("请求重绘");
+        let pointer_frame = harness.drain(&select);
+        assert_eq!(
+            ring_quads(&pointer_frame, surface),
+            0,
+            "指针打开的焦点不得画环"
+        );
+        let _ = harness
+            .app
+            .inject(InputEvent::key_down(KeyCode::KeyA, Modifiers::empty()));
+        harness.settle(&select);
+        harness
+            .app
+            .app_mut()
+            .request_repaint(harness.window)
+            .expect("请求重绘");
+        let keyboard_frame = harness.drain(&select);
+        assert_eq!(
+            ring_quads(&keyboard_frame, surface),
+            1,
+            "键盘闩锁后空面板必须画出引擎环"
         );
     }
 
@@ -2023,41 +2113,6 @@ mod tests {
         harness.mount(&select, items());
         assert!(!select.sync(harness.app.app_mut()).expect("同步"));
         assert!(harness.idles(), "稳态不出帧（I3）");
-    }
-
-    #[test]
-    fn a_forwarded_pointer_up_does_not_toggle_the_row_twice() {
-        let mut harness = Harness::new();
-        let select = harness.select(SelectOptions {
-            multiple: true,
-            ..SelectOptions::default()
-        });
-        harness.mount(&select, items());
-        let trigger = select.trigger_node().expect("触发器");
-        harness.click(&select, harness.center(trigger));
-        let at = harness.row_center(0);
-        harness.click(&select, at);
-        assert_eq!(
-            select.chosen(harness.app.app()),
-            vec![SmolStr::new_static("a")],
-            "一次点击只切换一次"
-        );
-
-        let forwarded = Event::Input(InputEvent::pointer_up(
-            at,
-            PointerButton::Primary,
-            Modifiers::empty(),
-        ));
-        assert!(
-            !select.dispatch(harness.app.app_mut(), &forwarded),
-            "dispatch 不再兜底行点击"
-        );
-        harness.settle(&select);
-        assert_eq!(
-            select.chosen(harness.app.app()),
-            vec![SmolStr::new_static("a")],
-            "转发同一 PointerUp 后不重复切换"
-        );
     }
 
     #[test]

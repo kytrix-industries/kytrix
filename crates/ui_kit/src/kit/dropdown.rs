@@ -5,7 +5,7 @@ use ui_core::{
     a11y::{A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event, KeyBinding, KeyCode, Modifiers},
+    event::{Action, KeyBinding, KeyCode, Modifiers},
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
@@ -564,10 +564,6 @@ impl Dropdown {
         Ok(changed)
     }
 
-    pub fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.inner.trigger.dispatch(app, event)
-    }
-
     pub fn release(&self, app: &mut App) -> usize {
         self.inner.watch.borrow_mut().reset();
         for action in [
@@ -866,6 +862,22 @@ mod tests {
         kit::{icon::IconKind, test_support::a11y_snapshot_without_oracle},
         theme::{appearance::Appearance, handle::ThemeHandle},
     };
+
+    fn ring_quads(record: &ui_core::test_support::record::FrameRecord, node: NodeId) -> usize {
+        record
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == node && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
 
     struct Harness {
         app: TestApp,
@@ -1901,20 +1913,43 @@ mod tests {
     fn the_panel_declares_menu_and_menu_item_roles() {
         let mut harness = Harness::new();
         harness.app.enable_a11y_capture();
-        let dropdown = harness.dropdown(DropdownOptions::default());
+        let dropdown = harness.dropdown(DropdownOptions::default().label("账户"));
         harness.mount(&dropdown, items());
         let trigger = dropdown.trigger_node().expect("触发器");
         harness.click(&dropdown, harness.center(trigger));
         let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
         let panel = dropdown.panel_node().expect("面板");
+        let surface = dropdown.inner.panel.surface_node().expect("surface");
         let wrapper = dropdown.popup_node().expect("浮层内容节点");
-        assert_eq!(
-            snapshot.node_for(wrapper).expect("包装").role,
-            A11yRole::Menu
-        );
+        let wrapper_record = snapshot.node_for(wrapper).expect("包装");
+        assert_eq!(wrapper_record.role, A11yRole::GenericContainer);
+        assert_eq!(wrapper_record.label, None, "浮层内容根不再承载面板名");
         assert_eq!(
             snapshot.node_for(panel).expect("面板").role,
             A11yRole::GenericContainer
+        );
+        let surface_record = snapshot.node_for(surface).expect("surface");
+        assert_eq!(
+            surface_record.role,
+            A11yRole::Menu,
+            "持有 active descendant 的面板节点声明 Menu"
+        );
+        assert_eq!(
+            surface_record
+                .label
+                .as_ref()
+                .map(|label| label.text().to_owned())
+                .as_deref(),
+            Some("账户"),
+            "DropdownOptions::label 必须落在持 Menu 角色的面板节点"
+        );
+        let diagnostics = harness.app.app().a11y_diagnostics();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                ui_core::a11y::A11yDiagnostic::MissingLabel { node } if *node == surface
+            )),
+            "Menu 角色节点必须有名字：{diagnostics:?}"
         );
         let labels: Vec<String> = snapshot
             .nodes()
@@ -1927,6 +1962,58 @@ mod tests {
             "行可访问名：{labels:?}"
         );
         assert!(labels.contains(&"Gamma".to_owned()), "禁用行也在 a11y 树里");
+    }
+
+    #[test]
+    fn an_empty_dropdown_panel_keeps_a_ringable_focus_target_without_diagnostics() {
+        let mut harness = Harness::new();
+        let dropdown = harness.dropdown(DropdownOptions::default());
+        harness.mount(&dropdown, Vec::new());
+        let trigger = dropdown.trigger_node().expect("触发器");
+        harness.click(&dropdown, harness.center(trigger));
+        assert!(dropdown.is_open(harness.app.app()), "空下拉仍打开面板");
+        let surface = dropdown.inner.panel.surface_node().expect("surface");
+        let bounds = harness.bounds(surface);
+        assert!(
+            bounds.size.height > LogicalPx::ZERO,
+            "空面板的焦点目标必须有面积：{bounds:?}"
+        );
+        assert_eq!(
+            harness.app.app().focus(harness.window).node,
+            Some(surface),
+            "空下拉的焦点落在面板表面"
+        );
+        let diagnostics = harness.app.app().focus_diagnostics(harness.window);
+        assert!(
+            diagnostics.is_empty(),
+            "空下拉不得报焦点诊断：{diagnostics:?}"
+        );
+        harness
+            .app
+            .app_mut()
+            .request_repaint(harness.window)
+            .expect("请求重绘");
+        let pointer_frame = harness.drain(&dropdown);
+        assert_eq!(
+            ring_quads(&pointer_frame, surface),
+            0,
+            "指针打开的焦点不得画环"
+        );
+        let _ = harness
+            .app
+            .inject(InputEvent::key_down(KeyCode::KeyA, Modifiers::empty()));
+        harness.settle(&dropdown);
+        harness
+            .app
+            .app_mut()
+            .request_repaint(harness.window)
+            .expect("请求重绘");
+        let keyboard_frame = harness.drain(&dropdown);
+        assert_eq!(
+            ring_quads(&keyboard_frame, surface),
+            1,
+            "键盘闩锁后空面板必须画出引擎环"
+        );
     }
 
     #[test]

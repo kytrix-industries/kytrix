@@ -2897,30 +2897,6 @@ mod ui_tests {
         theme::{appearance::Appearance, handle::ThemeHandle, role::Role},
     };
 
-    fn node_in_subtree(
-        app: &ui_core::app::App,
-        window: ui_core::window::WindowId,
-        root: NodeId,
-        candidate: Option<NodeId>,
-    ) -> bool {
-        let Some(candidate) = candidate else {
-            return false;
-        };
-        let Some(target) = app.window(window) else {
-            return false;
-        };
-        let tree = target.tree();
-        let mut cursor = Some(candidate);
-        while let Some(node) = cursor {
-            if node == root {
-                return true;
-            }
-            cursor = tree.get(node).ok().and_then(|target| target.parent());
-        }
-
-        false
-    }
-
     const DEFAULT: Hsla = hsla(0.2, 0.5, 0.4, 1.0);
 
     fn default_color() -> Color {
@@ -3680,6 +3656,31 @@ mod ui_tests {
     }
 
     #[test]
+    fn the_picker_panel_focus_stops_report_no_focus_diagnostics() {
+        let mut harness = Harness::new();
+        harness.open();
+        assert!(harness.panel_open(), "面板打开");
+        harness.settle();
+        let window = harness.window;
+        let tabs = harness.tabs();
+        let confirm = harness.confirm();
+        for node in [tabs[0], tabs[1], confirm] {
+            if harness.app.app().focus(window).node != Some(node) {
+                assert!(
+                    harness.app.app_mut().set_focus(window, Some(node)),
+                    "面板停靠点必须可聚焦：{node:?}"
+                );
+            }
+            harness.settle();
+            let diagnostics = harness.app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "ColorPicker 停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
     fn shift_tab_cycles_backwards_inside_the_trap_scope() {
         let mut harness = Harness::new();
         let before = harness.mount_focusable_before(
@@ -3747,12 +3748,13 @@ mod ui_tests {
         }
         let snapshot = full_a11y(&mut harness.app);
         let app = harness.app.app();
+        let tree = app.window(harness.window).expect("窗口").tree();
         let a11y: Vec<NodeId> = snapshot
             .nodes()
             .iter()
             .filter(|node| node.actions.contains(&ui_core::a11y::A11yAction::Focus))
             .map(|node| node.engine)
-            .filter(|node| node_in_subtree(app, harness.window, content, Some(*node)))
+            .filter(|node| *node == content || tree.is_ancestor(content, *node))
             .collect();
         assert_eq!(
             visited.len(),

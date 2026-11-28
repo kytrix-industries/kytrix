@@ -345,7 +345,7 @@ impl Tooltip {
         if [hovered, focused]
             .into_iter()
             .flatten()
-            .any(|node| is_within(tree, node, trigger))
+            .any(|node| node == trigger || tree.is_ancestor(trigger, node))
         {
             return true;
         }
@@ -471,17 +471,6 @@ impl Tooltip {
         self.inner.watch.borrow_mut().reset();
         let _ = self.inner.panel.close_now(app);
     }
-}
-
-fn is_within(tree: &NodeTree, node: NodeId, ancestor: NodeId) -> bool {
-    let mut cursor = Some(node);
-    while let Some(current) = cursor {
-        if current == ancestor {
-            return true;
-        }
-        cursor = tree.get(current).ok().and_then(|target| target.parent());
-    }
-    false
 }
 
 fn build_content(

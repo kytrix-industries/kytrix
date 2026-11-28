@@ -720,23 +720,12 @@ impl Tree {
         let in_scope = ctx
             .app_mut()
             .window(window)
-            .is_some_and(|target| node_in_subtree(target.tree(), focused, viewport));
+            .is_some_and(|target| target.tree().is_ancestor(viewport, focused));
         if !in_scope {
             return;
         }
         let _ = self.handle_key(ctx.app_mut(), key);
     }
-}
-
-fn node_in_subtree(tree: &NodeTree, node: NodeId, ancestor: NodeId) -> bool {
-    let mut cursor = Some(node);
-    while let Some(current) = cursor {
-        if current == ancestor {
-            return true;
-        }
-        cursor = tree.get(current).ok().and_then(|target| target.parent());
-    }
-    false
 }
 
 fn disabled_rows(rows: &[FlatRow]) -> Vec<usize> {
@@ -837,7 +826,6 @@ fn build_row(
                 Role::FgDefault
             },
         )),
-        interactive: Some(!disabled),
         ..StylePatch::default()
     })
     .build(tree, parent)?;
@@ -2088,6 +2076,60 @@ mod ui_tests {
             harness.app.app_mut().set_focus(window, Some(row1)),
             "树行是真实焦点目标（Programmatic），不再是 Never"
         );
+    }
+
+    #[test]
+    fn the_tree_focus_stops_paint_the_engine_ring_and_report_no_diagnostics() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let rows: Vec<ui_core::node::id::NodeId> =
+            (0..harness.tree.list().count(harness.app.app()))
+                .filter_map(|index| harness.tree.list().row_node(harness.app.app(), index))
+                .collect();
+        assert!(!rows.is_empty(), "前置：树至少挂载一行");
+        let viewport = harness.tree.list().viewport_node().expect("viewport");
+        for node in std::iter::once(viewport).chain(rows.iter().copied()) {
+            assert!(harness.app.app_mut().set_focus(window, Some(node)));
+            let _ = harness.app.drain().expect("frame");
+            let diagnostics = harness.app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "树停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+            let patch = harness
+                .app
+                .app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(node)
+                .expect("node")
+                .style_patch()
+                .clone();
+            assert!(
+                patch.focus_ring.is_some(),
+                "树停靠点 {node:?} 的环必须常驻 StylePatch"
+            );
+        }
+        let row = rows[0];
+        assert!(harness.app.app_mut().set_focus(window, Some(row)));
+        settle(&mut harness);
+        let drawn = harness
+            .app
+            .frame_record()
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == row && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(drawn, 1, "聚焦树行只画一个引擎环");
     }
 
     #[test]

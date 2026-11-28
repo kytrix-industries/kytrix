@@ -1,7 +1,7 @@
 use app_config::time_zone::DataTimeZone;
 use i18n::translate::Translate;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{app::App, error::EngineError, event::Event, node::id::NodeId, window::WindowId};
+use ui_core::{app::App, error::EngineError, node::id::NodeId, window::WindowId};
 use ui_kit::kit::select::Select;
 
 use crate::{
@@ -118,14 +118,6 @@ impl PageView for DataFormatPage {
         self.applied = Some(zone);
 
         Ok(())
-    }
-
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        let mut consumed = false;
-        if let Some(select) = &self.offset {
-            consumed |= select.dispatch(app, event);
-        }
-        consumed
     }
 
     fn release(&mut self, app: &mut App) {

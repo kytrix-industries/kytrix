@@ -9,7 +9,7 @@ use app_config::{
 };
 use market_participants_model::identifier::VenueId;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{app::App, error::EngineError, event::Event, window::WindowId};
+use ui_core::{app::App, error::EngineError, window::WindowId};
 use ui_kit::{kit::select::Select, theme::handle::ThemeHandle};
 
 use crate::{
@@ -194,10 +194,6 @@ impl VenueSelect {
         self.select.set_chosen(app, [value.as_str()], false);
         self.select.sync(app)?;
         Ok(())
-    }
-
-    pub(crate) fn dispatch(&self, app: &mut App, event: &Event) -> bool {
-        self.select.dispatch(app, event)
     }
 
     pub(crate) fn release(&self, app: &mut App) {

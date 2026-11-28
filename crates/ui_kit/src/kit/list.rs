@@ -30,7 +30,7 @@ use ui_core::{
 
 use crate::{
     kit::scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions},
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -665,22 +665,30 @@ impl List {
             .overflow_hidden()
             .build();
         let count = self.inner.count;
-        let viewport = NodeBuilder::boxed()
+        let viewport_theme = self.inner.theme.clone();
+        let viewport_focus = self.inner.viewport_focus.get();
+        let mut viewport = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:viewport"))
             .style(viewport_style)
-            .focus(self.inner.viewport_focus.get())
-            .focus_scope(FocusScopeSpec {
-                roving: Some(Axis::Y),
-                trap: false,
-                initial: InitialFocus::FirstFocusable,
-                restore: RestoreFocus::Previous,
+            .focus(viewport_focus)
+            .bind_style(move |cx| StylePatch {
+                focus_ring: Some(focus_ring(cx, &viewport_theme)),
+                ..StylePatch::default()
             })
             .on_click(self.inner.select_action.clone())
             .bind_a11y(move |cx| A11yPatch {
                 size_of_set: Some(*cx.read(&count)),
                 ..A11yPatch::default()
-            })
-            .build(tree, outer)?;
+            });
+        if viewport_focus != FocusBehavior::Never {
+            viewport = viewport.focus_scope(FocusScopeSpec {
+                roving: Some(Axis::Y),
+                trap: false,
+                initial: InitialFocus::FirstFocusable,
+                restore: RestoreFocus::Previous,
+            });
+        }
+        let viewport = viewport.build(tree, outer)?;
         if self.inner.options.scrollbar {
             self.inner.scrollbar.build(tree, outer)?;
         }
@@ -1370,6 +1378,7 @@ impl List {
                     };
                     StylePatch {
                         background,
+                        focus_ring: Some(focus_ring(cx, &row_theme)),
                         ..StylePatch::default()
                     }
                 })
@@ -3343,6 +3352,98 @@ mod ui_tests {
         harness
             .app
             .inject(InputEvent::key_down(code, Modifiers::empty()))
+    }
+
+    fn node_patch(app: &TestApp, node: NodeId) -> ui_core::paint::style::StylePatch {
+        let window = app.window_id();
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("node")
+            .style_patch()
+            .clone()
+    }
+
+    fn ring_quads(
+        record: &ui_core::test_support::record::FrameRecord,
+        node: NodeId,
+    ) -> Vec<ui_core::test_support::record::QuadRecord> {
+        let Some(frame) = record.frame.as_ref() else {
+            return Vec::new();
+        };
+        frame
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node && quad.fill.is_transparent() && quad.border.is_some())
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn the_list_focus_stops_paint_the_engine_ring_and_report_no_diagnostics() {
+        let mut harness = harness(3);
+        let (before, _after) = roving_page(&mut harness);
+        let window = harness.app.window_id();
+        assert!(harness.app.app_mut().set_focus(window, Some(before)));
+        let first = harness.app.app_mut().focus_next(window).expect("进入列表");
+        let rows: Vec<NodeId> = (0..3)
+            .filter_map(|index| harness.list.row_node(harness.app.app(), index))
+            .collect();
+        assert!(rows.contains(&first), "前置：Tab 落在行上：{first:?}");
+        let viewport = harness.list.viewport_node().expect("viewport");
+        for node in std::iter::once(viewport).chain(rows.iter().copied()) {
+            assert!(harness.app.app_mut().set_focus(window, Some(node)));
+            let _ = harness.app.drain().expect("frame");
+            let diagnostics = harness.app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "列表停靠点 {node:?} 不得报焦点诊断：{diagnostics:?}"
+            );
+        }
+        let row = rows[0];
+        assert!(harness.app.app_mut().set_focus(window, Some(row)));
+        settle(&mut harness);
+        assert!(
+            node_patch(&harness.app, row).focus_ring.is_some(),
+            "行的环必须常驻 StylePatch，由引擎按 visible + ring host 闸门绘制"
+        );
+        let drawn = ring_quads(harness.app.frame_record(), row);
+        assert_eq!(drawn.len(), 1, "聚焦行只画一个引擎环：{drawn:?}");
+    }
+
+    #[test]
+    fn a_pointer_focused_row_paints_no_ring_until_the_keyboard_takes_over() {
+        let mut harness = harness(3);
+        let window = harness.app.window_id();
+        let row = harness.list.row_node(harness.app.app(), 1).expect("row 1");
+        let point = center(&harness.app, row);
+        click(&mut harness.app, point);
+        let pointer_frame = harness.app.drain().expect("指针帧").clone();
+        let _ = harness.list.sync(harness.app.app_mut()).expect("sync");
+        let focus = harness.app.app().focus(window);
+        assert_eq!(focus.node, Some(row), "点击行必须把焦点落到行上");
+        assert_eq!(focus.origin, ui_core::focus::record::FocusOrigin::Pointer);
+        assert!(!focus.visible, "指针来源不得点亮焦点环");
+        assert!(
+            ring_quads(&pointer_frame, row).is_empty(),
+            "点击聚焦的行不得画环：{:?}",
+            ring_quads(&pointer_frame, row)
+        );
+        let _ = harness
+            .app
+            .inject(InputEvent::key_down(KeyCode::KeyA, Modifiers::empty()));
+        let keyboard_frame = harness.app.drain().expect("键盘帧").clone();
+        let focus = harness.app.app().focus(window);
+        assert_eq!(focus.node, Some(row), "普通按键不得移动焦点");
+        assert!(focus.visible, "键盘事件必须点亮焦点环");
+        let drawn = ring_quads(&keyboard_frame, row);
+        assert_eq!(
+            drawn.len(),
+            1,
+            "键盘接管后同一行必须画出一个引擎环：{drawn:?}"
+        );
     }
 
     fn focused_row(harness: &Harness) -> Option<usize> {

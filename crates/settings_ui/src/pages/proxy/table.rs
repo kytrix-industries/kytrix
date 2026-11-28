@@ -8,7 +8,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, Event},
+    event::Action,
     focus::behavior::FocusBehavior,
     interaction::ActionCtx,
     math::{LogicalPx, px},
@@ -468,13 +468,6 @@ impl PageView for ProxyTablePage {
         }
 
         Ok(())
-    }
-
-    fn dispatch(&mut self, app: &mut App, event: &Event) -> bool {
-        if let Some(editor) = self.editor.as_mut() {
-            return editor.dispatch(app, event);
-        }
-        false
     }
 
     fn release(&mut self, app: &mut App) {

@@ -734,15 +734,29 @@ mod tests {
         let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
         let wrapper = menu.popup_node().expect("浮层内容节点");
         let record = snapshot.node_for(wrapper).expect("包装节点在 a11y 树里");
-        assert_eq!(record.role, A11yRole::Menu);
+        assert_eq!(record.role, A11yRole::GenericContainer);
+        assert_eq!(record.label, None, "浮层内容根不再承载菜单名");
+        let surface = harness
+            .find("context:menu:panel:surface")
+            .expect("面板表面");
+        let surface_record = snapshot.node_for(surface).expect("面板表面在 a11y 树里");
+        assert_eq!(surface_record.role, A11yRole::Menu);
         assert_eq!(
-            record
+            surface_record
                 .label
                 .as_ref()
                 .map(|label| label.text().to_owned())
                 .as_deref(),
             Some("编辑"),
-            "ContextMenuOptions::label 透传到浮层包装节点的可访问名"
+            "ContextMenuOptions::label 透传到持 Menu 角色的面板节点"
+        );
+        let diagnostics = harness.app.app().a11y_diagnostics();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                ui_core::a11y::A11yDiagnostic::MissingLabel { node } if *node == surface
+            )),
+            "Menu 角色节点必须有名字：{diagnostics:?}"
         );
     }
 

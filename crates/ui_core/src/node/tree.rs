@@ -619,7 +619,7 @@ impl NodeTree {
     pub fn hit_test_skips(&self) -> u64 {
         content::hit_test_skips(self)
     }
-    pub(crate) fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
+    pub fn is_ancestor(&self, ancestor: NodeId, node: NodeId) -> bool {
         traverse::is_ancestor(self, ancestor, node)
     }
     pub(crate) fn hoisted_clear(&mut self, node: NodeId) {

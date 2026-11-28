@@ -1,8 +1,8 @@
 use i18n::translate::Translate;
 use smol_str::SmolStr;
 use ui_core::{
-    app::App, error::EngineError, event::Event, node::id::NodeId,
-    paint::style_builder::StyleBuilder, window::WindowId,
+    app::App, error::EngineError, node::id::NodeId, paint::style_builder::StyleBuilder,
+    window::WindowId,
 };
 use ui_kit::theme::role::Role;
 
@@ -85,10 +85,6 @@ impl PageView for AboutPage {
 
     fn sync(&mut self, _app: &mut App) -> Result<(), EngineError> {
         Ok(())
-    }
-
-    fn dispatch(&mut self, _app: &mut App, _event: &Event) -> bool {
-        false
     }
 
     fn release(&mut self, _app: &mut App) {}

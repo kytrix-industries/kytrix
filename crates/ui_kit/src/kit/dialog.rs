@@ -7,9 +7,10 @@ use std::{
 use smol_str::{SmolStr, format_smolstr};
 use taffy::style::Position;
 use ui_core::{
-    a11y::A11yRole,
+    a11y::{A11yPatch, A11yRole},
     app::App,
     error::EngineError,
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -36,7 +37,7 @@ use crate::{
         scroll_bar::{ScrollBar, ScrollbarAxis, ScrollbarOptions},
         size::UnifiedSizable,
     },
-    theme::{handle::ThemeHandle, role::Role},
+    theme::{focus::focus_ring, handle::ThemeHandle, role::Role},
 };
 
 const CONTENT_WIDTH: f32 = 384.0;
@@ -593,16 +594,21 @@ impl Dialog {
         body: NodeId,
     ) -> Result<(), EngineError> {
         let key = self.inner.panel.key().to_owned();
+        let root_theme = self.inner.theme.clone();
+        let mut root_style = StyleBuilder::new()
+            .flex_col()
+            .relative()
+            .width(px(self.inner.config.width))
+            .gap(px(CONTENT_GAP))
+            .build();
+        root_style.min_height_length(px(1.0));
         let root = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:content"))
-            .style(
-                StyleBuilder::new()
-                    .flex_col()
-                    .relative()
-                    .width(px(self.inner.config.width))
-                    .gap(px(CONTENT_GAP))
-                    .build(),
-            )
+            .style(root_style)
+            .bind_style(move |cx| StylePatch {
+                focus_ring: Some(focus_ring(cx, &root_theme)),
+                ..StylePatch::default()
+            })
             .build(tree_mut(app, window)?, body)?;
         {
             let mut state = self.inner.state.borrow_mut();
@@ -715,6 +721,23 @@ impl Dialog {
             position_close_button(app, window, node)?;
             *self.inner.close_button.borrow_mut() = Some(button);
         }
+        NodeBuilder::boxed()
+            .id(format_smolstr!("{key}:focus-host"))
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .bottom(px(0.0))
+                    .width_full()
+                    .height(px(1.0))
+                    .build(),
+            )
+            .focus(FocusBehavior::Programmatic)
+            .bind_a11y(|cx| A11yPatch {
+                hidden: Some(!cx.focus().focused),
+                ..A11yPatch::default()
+            })
+            .build(tree_mut(app, window)?, root)?;
         Ok(())
     }
 
@@ -1033,11 +1056,11 @@ mod tests {
     use smol_str::{SmolStr, format_smolstr};
     use taffy::style::Overflow;
     use ui_core::{
-        a11y::A11yRole,
+        a11y::{A11yAction, A11yRole},
         app::App,
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
         focus::behavior::FocusBehavior,
-        math::{LogicalPoint, LogicalRect, LogicalSize, px},
+        math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
             color::{Color, ColorResolver},
@@ -1882,8 +1905,9 @@ mod tests {
     }
 
     #[test]
-    fn the_initial_focus_falls_back_to_the_container() {
+    fn the_initial_focus_falls_back_to_the_dialog_focus_host() {
         let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
         let dialog = harness.dialog(
             DialogBuilder::new("Focus container")
                 .fade(false)
@@ -1891,10 +1915,78 @@ mod tests {
                 .content(content_box(80.0, 20.0)),
             "focus-container",
         );
+        let content = harness.find("focus-container:content").expect("内容根");
+        let host = harness
+            .find("focus-container:focus-host")
+            .expect("焦点宿主");
         assert_eq!(
             harness.focus().node,
+            Some(host),
+            "无任何可聚焦节点时焦点落在对话框内容根的焦点宿主（§5.4 content 根承载语义）"
+        );
+        assert_ne!(
+            harness.focus().node,
             dialog.popup_node(),
-            "无任何可聚焦节点时焦点落在浮层内容容器"
+            "浮层内容根不是可聚焦节点，不得承载焦点（R6 旧回落）"
+        );
+        let bounds = harness.bounds(host);
+        assert!(
+            bounds.size.height > LogicalPx::ZERO && bounds.size.width > LogicalPx::ZERO,
+            "焦点宿主必须有非零面积：{bounds:?}"
+        );
+        let patch = harness
+            .app
+            .app()
+            .window(harness.window)
+            .expect("窗口")
+            .tree()
+            .get(content)
+            .expect("内容根")
+            .style_patch()
+            .clone();
+        assert!(
+            patch.focus_ring.is_some(),
+            "内容根必须常驻焦点环，作为焦点宿主与内容子树的环宿主"
+        );
+        let diagnostics = harness.app.app().focus_diagnostics(harness.window);
+        assert!(
+            diagnostics.is_empty(),
+            "无按钮对话框不得报焦点诊断：{diagnostics:?}"
+        );
+        harness
+            .app
+            .app_mut()
+            .request_repaint(harness.window)
+            .expect("请求重绘");
+        let repainted = harness.app.drain().expect("重绘帧");
+        let drawn = repainted
+            .frame
+            .as_ref()
+            .map(|frame| {
+                frame
+                    .quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.node == content && quad.fill.is_transparent() && quad.border.is_some()
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(drawn, 1, "焦点宿主的环画在对话框内容根上");
+        let snapshot = full_a11y(&mut harness.app);
+        let record = snapshot.node_for(host).expect("焦点宿主在 a11y 树里");
+        assert!(!record.hidden, "焦点宿主被聚焦时不得对 AT 隐藏");
+        assert!(
+            record.actions.contains(&A11yAction::Focus),
+            "焦点宿主必须对 AT 暴露 Focus 动作"
+        );
+        let diagnostics = harness.app.app().a11y_diagnostics();
+        assert!(
+            !diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                ui_core::a11y::A11yDiagnostic::MissingFocusTarget { node } if *node == host
+            )),
+            "焦点宿主不得报 MissingFocusTarget：{diagnostics:?}"
         );
     }
 
