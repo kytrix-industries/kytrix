@@ -151,7 +151,6 @@ pub(crate) struct NodeSpec {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
-    focus_ring: Option<crate::paint::style::FocusRing>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     tab_stop: bool,
@@ -166,6 +165,7 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     visible: None,
     interactive: None,
     cursor: None,
+    focus_ring: None,
     affects_layout: false,
 };
 

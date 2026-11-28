@@ -173,6 +173,46 @@ fn a_capture_drag_keeps_updating_the_position_outside_the_window() {
 }
 
 #[test]
+fn window_activation_follows_focus_events_in_both_directions() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "建窗默认激活"
+    );
+
+    app.dispatch_event(Event::FocusChanged { focused: false });
+    assert!(
+        !app.app().window(window).expect("窗口").is_active(),
+        "失焦事件必须清 Window.active"
+    );
+
+    app.dispatch_event(Event::FocusChanged { focused: true });
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "聚焦事件必须置 Window.active"
+    );
+}
+
+#[test]
+fn window_focus_lost_test_support_entry_matches_the_production_path() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+
+    app.app_mut().window_focus_lost(window);
+    assert!(
+        !app.app().window(window).expect("窗口").is_active(),
+        "test-support 失焦入口必须与生产路径同样维护 Window.active"
+    );
+
+    app.dispatch_event(Event::FocusChanged { focused: true });
+    assert!(
+        app.app().window(window).expect("窗口").is_active(),
+        "重新激活后必须恢复 active"
+    );
+}
+
+#[test]
 fn reading_or_recording_the_position_never_requests_a_frame() {
     let mut app = TestApp::new();
     let _ = app.drain().expect("首帧");

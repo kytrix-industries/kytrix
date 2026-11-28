@@ -1033,7 +1033,9 @@ pub(crate) fn hit_test_skips(tree: &NodeTree) -> u64 {
 }
 
 pub(crate) fn focus_ring(tree: &NodeTree, node: NodeId) -> Option<crate::paint::style::FocusRing> {
-    tree.interaction(node).and_then(|slot| slot.focus_ring)
+    tree.arena
+        .get(node)
+        .and_then(|target| target.style_patch().focus_ring)
 }
 
 pub(crate) fn is_explicitly_interactive(tree: &NodeTree, node: NodeId) -> bool {

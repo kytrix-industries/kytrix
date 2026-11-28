@@ -2,6 +2,7 @@ pub mod a11y;
 pub mod app;
 pub mod error;
 pub mod event;
+pub mod focus;
 pub mod interaction;
 pub mod layout;
 pub mod math;

@@ -549,7 +549,6 @@ pub(crate) struct NodeInteraction {
     pub scroll: Option<ScrollSlot>,
     pub scroll_proxy: Option<NodeId>,
     pub virtual_list: Option<VirtualSlot>,
-    pub focus_ring: Option<crate::paint::style::FocusRing>,
     pub hit_focus_skip: crate::node::tree::HitFocusSkip,
 }
 
@@ -562,7 +561,6 @@ impl NodeInteraction {
             scroll: None,
             scroll_proxy: None,
             virtual_list: None,
-            focus_ring: None,
             hit_focus_skip: crate::node::tree::HitFocusSkip::None,
         }
     }
@@ -577,7 +575,6 @@ impl std::fmt::Debug for NodeInteraction {
             .field("scroll", &self.scroll)
             .field("scroll_proxy", &self.scroll_proxy)
             .field("virtual_list", &self.virtual_list)
-            .field("focus_ring", &self.focus_ring)
             .field("hit_focus_skip", &self.hit_focus_skip)
             .finish()
     }

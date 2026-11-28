@@ -210,7 +210,6 @@ pub(crate) fn build(
             corner_radius: [px(10.0); 4],
             ..PaintSpec::default()
         })
-        .focus_ring(ring())
         .a11y(A11yOverride {
             role: Some(A11yRole::TextInput),
             label: Some(SmolStr::new_static("输入法测试输入框")),
@@ -223,6 +222,7 @@ pub(crate) fn build(
         .bind_style(|_cx| StylePatch {
             interactive: Some(true),
             cursor: Some(Cursor::Text),
+            focus_ring: Some(ring()),
             ..StylePatch::default()
         })
         .bind_a11y(move |cx| A11yPatch {

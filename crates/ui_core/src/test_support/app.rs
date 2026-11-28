@@ -1246,13 +1246,19 @@ mod p10_tests {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("a"))
-            .focus_ring(crate::paint::style::FocusRing::new(
-                px(2.0),
-                px(2.0),
-                crate::paint::color::Color::from_rgba8([0, 120, 255, 255]),
-            ))
             .build(tree, root)
             .expect("ringed");
+        let _ = tree.set_style_patch(
+            ringed,
+            StylePatch {
+                focus_ring: Some(crate::paint::style::FocusRing::new(
+                    px(2.0),
+                    px(2.0),
+                    crate::paint::color::Color::from_rgba8([0, 120, 255, 255]),
+                )),
+                ..StylePatch::default()
+            },
+        );
         let other = NodeBuilder::boxed()
             .layout_override(LogicalRect::new(px(100.0), px(10.0), px(40.0), px(40.0)))
             .on_click(Action::custom("b"))

@@ -51,7 +51,6 @@ pub(crate) fn build(
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("swatch.select"))
-            .focus_ring(ring())
             .a11y(A11yOverride {
                 role: Some(A11yRole::RadioButton),
                 label: Some(SmolStr::new_static(LABELS[index])),
@@ -62,6 +61,7 @@ pub(crate) fn build(
                 StylePatch {
                     background: Some(if selected { highlight } else { base }),
                     cursor: Some(Cursor::Pointer),
+                    focus_ring: Some(ring()),
                     ..StylePatch::default()
                 }
             })

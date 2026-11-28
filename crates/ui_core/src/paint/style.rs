@@ -402,6 +402,7 @@ pub struct StylePatch {
     pub visible: Option<bool>,
     pub interactive: Option<bool>,
     pub cursor: Option<Cursor>,
+    pub focus_ring: Option<FocusRing>,
     pub affects_layout: bool,
 }
 
@@ -809,6 +810,7 @@ mod tests {
         assert!(patch.visible.is_none());
         assert!(patch.interactive.is_none());
         assert!(patch.cursor.is_none());
+        assert!(patch.focus_ring.is_none());
         assert!(!patch.affects_layout, "affects_layout 默认必须是 false");
         assert_eq!(patch, StylePatch::default());
     }

@@ -139,7 +139,6 @@ fn radio_row(
             px(24.0),
         )))
         .on_click(Action::custom(RADIO_ACTIONS[usize::from(index)]))
-        .focus_ring(ring())
         .a11y(A11yOverride {
             role: Some(A11yRole::RadioButton),
             label: Some(SmolStr::new_static(label)),
@@ -148,6 +147,7 @@ fn radio_row(
         })
         .bind_style(|_cx| StylePatch {
             cursor: Some(Cursor::Pointer),
+            focus_ring: Some(ring()),
             ..StylePatch::default()
         })
         .bind_a11y(move |cx| A11yPatch {
@@ -204,7 +204,6 @@ fn slider(app: &mut App, window: WindowId, panel: NodeId, state: Signal<A11yStat
             px(42.0),
         )))
         .on_click(Action::custom("a11y.slider.next"))
-        .focus_ring(ring())
         .a11y(A11yOverride {
             role: Some(A11yRole::Slider),
             label: Some(SmolStr::new_static("缩放比例")),
@@ -214,6 +213,7 @@ fn slider(app: &mut App, window: WindowId, panel: NodeId, state: Signal<A11yStat
         })
         .bind_style(|_cx| StylePatch {
             cursor: Some(Cursor::Pointer),
+            focus_ring: Some(ring()),
             ..StylePatch::default()
         })
         .bind_a11y(move |cx| A11yPatch {

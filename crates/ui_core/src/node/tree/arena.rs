@@ -206,22 +206,17 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         debug_id,
         action,
         drag,
-        focus_ring,
         a11y,
         bind_a11y,
         tab_stop,
         hit_focus_skip,
     } = spec;
     let bound = bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some();
-    let interaction = (action.is_some()
-        || drag.is_some()
-        || focus_ring.is_some()
-        || hit_focus_skip != HitFocusSkip::None)
+    let interaction = (action.is_some() || drag.is_some() || hit_focus_skip != HitFocusSkip::None)
         .then(|| {
             let mut slot = NodeInteraction::new();
             slot.action = action;
             slot.drag = drag;
-            slot.focus_ring = focus_ring;
             slot.hit_focus_skip = hit_focus_skip;
             Box::new(slot)
         });
@@ -725,7 +720,6 @@ impl NodeSpec {
             debug_id: None,
             action: None,
             drag: None,
-            focus_ring: None,
             a11y: None,
             bind_a11y: None,
             tab_stop: true,
@@ -753,11 +747,6 @@ impl NodeSpec {
 
     pub(crate) fn with_hit_focus_skip(mut self, hit_focus_skip: HitFocusSkip) -> Self {
         self.hit_focus_skip = hit_focus_skip;
-        self
-    }
-
-    pub(crate) fn with_focus_ring(mut self, ring: crate::paint::style::FocusRing) -> Self {
-        self.focus_ring = Some(ring);
         self
     }
 

@@ -19,7 +19,7 @@ use crate::{
     math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
     node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
     paint::{
-        color::Color,
+        color::{Color, ColorResolver},
         primitive::Primitive,
         style::{Clip, FocusRing, PaintSpec, Style, StylePatch},
         style_builder::StyleBuilder,
@@ -493,13 +493,23 @@ fn focus_ring_marks_paint() {
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("a"))
-        .focus_ring(FocusRing::new(
-            px(2.0),
-            px(2.0),
-            Color::from_rgba8([0, 120, 255, 255]),
-        ))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
+    let _ = app
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style_patch_for_test(
+            node,
+            StylePatch {
+                focus_ring: Some(FocusRing::new(
+                    px(2.0),
+                    px(2.0),
+                    Color::from_rgba8([0, 120, 255, 255]),
+                )),
+                ..StylePatch::default()
+            },
+        );
     frame(&mut app, window);
     app.window_mut(window)
         .expect("window")
@@ -512,6 +522,92 @@ fn focus_ring_marks_paint() {
     let dirty = tree.get(node).expect("node").dirty();
     assert!(dirty.contains(DirtyFlags::PAINT), "有 ring ⇒ PAINT");
     assert!(!dirty.contains(DirtyFlags::REUSABLE));
+}
+
+#[test]
+fn focus_ring_only_change_repaints_without_relayout() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let ringed = app.signal(false);
+    let node = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+        .on_click(Action::custom("a"))
+        .bind_style(move |cx| StylePatch {
+            focus_ring: cx
+                .read(&ringed)
+                .then(|| FocusRing::new(px(2.0), px(2.0), Color::BLACK)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(node)));
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.write(&ringed, true), "只改环必须失效");
+    {
+        let tree = app.window(window).expect("window").tree();
+        let dirty = tree.get(node).expect("node").dirty();
+        assert!(dirty.contains(DirtyFlags::BIND), "环来自 bind ⇒ BIND");
+        assert!(dirty.contains(DirtyFlags::PAINT), "环变化必须重画");
+        assert!(
+            !dirty.contains(DirtyFlags::LAYOUT),
+            "环不参与布局 ⇒ 不得标 LAYOUT"
+        );
+    }
+
+    let outcome = frame(&mut app, window);
+    assert!(
+        matches!(outcome, FrameOutcome::Committed(_)),
+        "环变化必须提交像素（实际 {outcome:?}）"
+    );
+    {
+        let rendered = app
+            .window(window)
+            .expect("window")
+            .record()
+            .expect("环重画帧必须留下记录")
+            .frame
+            .as_ref()
+            .expect("环重画帧必须提交像素");
+        let rings: Vec<_> = rendered
+            .quads
+            .iter()
+            .filter(|quad| quad.node == node)
+            .collect();
+        assert_eq!(rings.len(), 1, "只改环必须产出唯一一个环图元：{rings:?}");
+        let ring = rings[0];
+        assert_eq!(
+            ring.bounds,
+            LogicalRect::new(px(-2.0), px(-2.0), px(44.0), px(44.0)),
+            "环图元必须按 offset 外扩节点边界"
+        );
+        assert_eq!(ring.corner_radius, [px(2.0); 4], "环圆角必须随 offset 外扩");
+        assert!(ring.fill.is_transparent(), "环图元填充必须透明");
+        assert_eq!(
+            ring.border,
+            Some((px(2.0), ColorResolver.resolve(Color::BLACK))),
+            "环图元边框必须按 ring 的宽度与颜色绘制"
+        );
+    }
+    {
+        let stats = app
+            .window(window)
+            .expect("window")
+            .frame_stats()
+            .expect("frame stats");
+        assert!(stats.layout.is_none(), "环变化不得触发布局 pass");
+        assert!(!stats.styles.layout_dirty, "布局脏位必须保持为空");
+        assert_eq!(stats.styles.evaluated, 1, "只重算该节点的 bind");
+    }
+
+    assert!(
+        matches!(frame(&mut app, window), FrameOutcome::Idle),
+        "稳态重复求值不得产生新帧（I3）"
+    );
 }
 
 #[test]
@@ -5315,7 +5411,7 @@ fn window_focus_loss_clears_scroll_sequence() {
     assert_eq!(slot_offset(&app, window, inner).y, px(48.0), "内层到边界");
     assert!(scroll_session_of(&app, window).is_some());
 
-    app.on_window_focus_lost(window);
+    app.apply_window_focus(window, false);
     assert!(
         scroll_session_of(&app, window).is_none(),
         "窗口失焦必须清会话"

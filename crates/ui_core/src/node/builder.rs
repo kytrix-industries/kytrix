@@ -34,7 +34,6 @@ pub struct NodeBuilder {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
-    focus_ring: Option<crate::paint::style::FocusRing>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     tab_stop: bool,
@@ -63,7 +62,6 @@ impl NodeBuilder {
             debug_id: None,
             action: None,
             drag: None,
-            focus_ring: None,
             a11y: None,
             bind_a11y: None,
             tab_stop: true,
@@ -97,12 +95,6 @@ impl NodeBuilder {
     #[must_use]
     pub fn hit_focus_skip(mut self, skip: crate::node::tree::HitFocusSkip) -> Self {
         self.hit_focus_skip = skip;
-        self
-    }
-
-    #[must_use]
-    pub fn focus_ring(mut self, ring: crate::paint::style::FocusRing) -> Self {
-        self.focus_ring = Some(ring);
         self
     }
 
@@ -312,9 +304,6 @@ impl NodeBuilder {
         }
         if let Some(drag) = self.drag {
             spec = spec.with_drag(drag);
-        }
-        if let Some(ring) = self.focus_ring {
-            spec = spec.with_focus_ring(ring);
         }
         if let Some(a11y) = self.a11y {
             spec = spec.with_a11y(a11y);

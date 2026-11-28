@@ -288,6 +288,7 @@ pub struct Window {
     record: Option<FrameRecord>,
     inline_box_image_diagnostics: Vec<crate::text::TextDiagnostic>,
     focus: FocusScope,
+    active: bool,
     pointer: PointerState,
     pointer_position: Option<LogicalPoint>,
     pending_damage: Option<LogicalRect>,
@@ -374,6 +375,7 @@ impl Window {
             record: None,
             inline_box_image_diagnostics: Vec::new(),
             focus: FocusScope::default(),
+            active: true,
             pointer: PointerState::new(),
             pointer_position: None,
             pending_damage: None,
@@ -972,6 +974,15 @@ impl Window {
     #[must_use]
     pub fn focus(&self) -> &FocusScope {
         focus::focus(self)
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn note_active(&mut self, active: bool) {
+        self.active = active;
     }
 
     #[must_use]

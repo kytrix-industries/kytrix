@@ -777,11 +777,24 @@ pub enum ActionSource {
         button: PointerButton,
     },
     Key,
+    Activate,
     Drag {
         phase: DragPhase,
         delta: LogicalPoint,
     },
     Programmatic,
+}
+
+impl ActionSource {
+    #[must_use]
+    pub fn is_pointer(self) -> bool {
+        matches!(self, Self::Click { .. } | Self::Drag { .. })
+    }
+
+    #[must_use]
+    pub fn is_keyboard(self) -> bool {
+        matches!(self, Self::Key | Self::Activate)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

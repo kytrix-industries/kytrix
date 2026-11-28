@@ -858,7 +858,10 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                     background: color(BUTTON_IDLE),
                     ..PaintSpec::default()
                 })
-                .focus_ring(focus_ring())
+                .bind_style(|_| StylePatch {
+                    focus_ring: Some(focus_ring()),
+                    ..StylePatch::default()
+                })
                 .on_click(action.clone())
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Button),
@@ -982,7 +985,10 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                     background: color(BUTTON_IDLE),
                     ..PaintSpec::default()
                 })
-                .focus_ring(focus_ring())
+                .bind_style(|_| StylePatch {
+                    focus_ring: Some(focus_ring()),
+                    ..StylePatch::default()
+                })
                 .on_click(action.clone())
                 .id(match slot {
                     2 => "modal.m1",

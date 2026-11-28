@@ -1014,8 +1014,11 @@ impl App {
         input::click_count(self, window, node, position, button, timestamp)
     }
 
-    fn on_window_focus_lost(&mut self, window: WindowId) {
-        input::on_window_focus_lost(self, window)
+    fn apply_window_focus(&mut self, window: WindowId, focused: bool) {
+        if !focused {
+            input::on_window_focus_lost(self, window);
+        }
+        self.note_window_focus(window, focused);
     }
 
     fn cancel_pointer_session(&mut self, window: WindowId) {
@@ -1102,6 +1105,17 @@ impl App {
 
     pub fn focus_prev(&mut self, window: WindowId) -> Option<NodeId> {
         focus::focus_prev(self, window)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn focus_diagnostics(
+        &self,
+        window: WindowId,
+    ) -> Vec<crate::focus::diagnostics::FocusDiagnostic> {
+        self.windows
+            .get(&window)
+            .map_or_else(Vec::new, crate::focus::diagnostics::collect)
     }
 
     pub fn make_scroll(
@@ -1330,7 +1344,7 @@ impl App {
 
     #[cfg(feature = "test-support")]
     pub fn window_focus_lost(&mut self, window: WindowId) {
-        self.on_window_focus_lost(window);
+        self.apply_window_focus(window, false);
     }
 
     pub fn remove_node(
@@ -1988,6 +2002,9 @@ impl App {
     }
 
     pub(crate) fn note_window_focus(&mut self, window: WindowId, focused: bool) {
+        if let Some(target) = self.windows.get_mut(&window) {
+            target.note_active(focused);
+        }
         if focused {
             self.focused_window = Some(window);
         } else if self.focused_window == Some(window) {
