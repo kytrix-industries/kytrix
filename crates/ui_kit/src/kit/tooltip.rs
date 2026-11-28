@@ -340,16 +340,36 @@ impl Tooltip {
         let Some(tree) = app.window(window).map(|target| target.tree()) else {
             return false;
         };
-        let hovered = app.hovered(window);
-        let focused = app.focus(window).node;
-        if [hovered, focused]
-            .into_iter()
-            .flatten()
-            .any(|node| node == trigger || tree.is_ancestor(trigger, node))
+        if self.trigger_popup_open(app, window, trigger) {
+            return false;
+        }
+        if app
+            .hovered(window)
+            .is_some_and(|node| node == trigger || tree.is_ancestor(trigger, node))
+        {
+            return true;
+        }
+        let focus = app.focus(window);
+        if focus.visible
+            && focus
+                .node
+                .is_some_and(|node| node == trigger || tree.is_ancestor(trigger, node))
         {
             return true;
         }
         self.pointer_within_panel(app, window)
+    }
+
+    fn trigger_popup_open(&self, app: &App, window: WindowId, trigger: NodeId) -> bool {
+        let own = self.inner.panel.id();
+        app.popup_stack(window).is_some_and(|stack| {
+            stack.entries.iter().any(|entry| {
+                entry.state.is_dismissable()
+                    && entry.opener == Some(trigger)
+                    && entry.tier != PopupTier::Hint
+                    && Some(entry.id) != own
+            })
+        })
     }
 
     fn pointer_within_panel(&self, app: &App, window: WindowId) -> bool {
@@ -568,6 +588,7 @@ mod tests {
         app: TestApp,
         window: WindowId,
         trigger: NodeId,
+        theme: ThemeHandle,
         tip: Tooltip,
     }
 
@@ -591,7 +612,7 @@ mod tests {
                     .build(tree, root)
                     .expect("触发器")
             };
-            let tip = Tooltip::new(app.app_mut(), theme, "tip", options);
+            let tip = Tooltip::new(app.app_mut(), theme.clone(), "tip", options);
             tip.attach(app.app_mut(), window, trigger);
             tip.set_content(Some(content));
             let _ = app.drain().expect("首帧");
@@ -599,6 +620,7 @@ mod tests {
                 app,
                 window,
                 trigger,
+                theme,
                 tip,
             }
         }
@@ -607,6 +629,27 @@ mod tests {
             let _ = self
                 .app
                 .inject(InputEvent::pointer_move(at, Modifiers::empty()));
+            let _ = self.app.drain().expect("帧");
+        }
+
+        fn press_pointer(&mut self, at: LogicalPoint) {
+            let _ = self.app.inject(InputEvent::pointer_down(
+                at,
+                ui_core::event::PointerButton::Primary,
+                Modifiers::empty(),
+            ));
+            let _ = self.app.inject(InputEvent::pointer_up(
+                at,
+                ui_core::event::PointerButton::Primary,
+                Modifiers::empty(),
+            ));
+            let _ = self.app.drain().expect("帧");
+        }
+
+        fn focus_trigger_with_tab(&mut self) {
+            let _ = self
+                .app
+                .inject(InputEvent::key_down(KeyCode::Tab, Modifiers::empty()));
             let _ = self.app.drain().expect("帧");
         }
 
@@ -726,6 +769,40 @@ mod tests {
             let _ = self.app.drain().expect("a11y 帧");
             self.app.a11y().expect("a11y 快照").clone()
         }
+
+        fn open_trigger_popup(&mut self) -> PopupId {
+            let mut spec = PopupSpec::new(
+                ui_core::popup::Anchor::Node { node: self.trigger },
+                PlacementSpec::default(),
+            );
+            spec.focus = FocusPolicy::None;
+            spec.dismiss = DismissPolicy::Explicit {
+                outside: false,
+                escape: true,
+            };
+            spec.animation = ui_core::popup::PopupAnimation::None;
+            spec.opener = Some(self.trigger);
+            let app = self.app.app_mut();
+            let window = self.window;
+            let id = app
+                .open_popup(window, spec, |_, _, _| Ok(()), None)
+                .expect("打开触发器自己的弹层");
+            let _ = self.app.drain().expect("帧");
+            id
+        }
+
+        fn another_tooltip(&mut self, key: &str) -> Tooltip {
+            let tip = Tooltip::new(
+                self.app.app_mut(),
+                self.theme.clone(),
+                key,
+                TooltipOptions::default().immediate(),
+            );
+            tip.attach(self.app.app_mut(), self.window, self.trigger);
+            tip.set_content(Some(TooltipContent::new("另存")));
+            let _ = self.app.drain().expect("帧");
+            tip
+        }
     }
 
     fn collect_texts(tree: &NodeTree, node: NodeId, out: &mut BTreeSet<String>) {
@@ -844,20 +921,79 @@ mod tests {
     }
 
     #[test]
-    fn focusing_the_trigger_opens_the_tooltip() {
+    fn pointer_focus_does_not_open_the_tooltip() {
         let mut harness = Harness::new(TooltipOptions::default().immediate());
-        assert!(
-            harness
-                .app
-                .app_mut()
-                .set_focus(harness.window, Some(harness.trigger)),
-            "触发器必须是可聚焦的 Tab 停靠点"
+        let centre = harness.trigger_center();
+        harness.press_pointer(centre);
+        let _ = harness.app.leave_pointer(centre);
+        let _ = harness.app.drain().expect("帧");
+
+        let focus = harness.app.app().focus(harness.window);
+        assert_eq!(
+            focus.node,
+            Some(harness.trigger),
+            "指针点击把焦点留在触发器上"
         );
+        assert!(!focus.visible, "指针来源的焦点不可见");
+        let _ = harness.sync();
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "不可见的指针焦点不得打开提示"
+        );
+        assert!(harness.tip.popup_node().is_none(), "提示不得被构建");
+    }
+
+    #[test]
+    fn keyboard_focus_opens_the_tooltip() {
+        let mut harness = Harness::new(TooltipOptions::default().immediate());
+        harness.focus_trigger_with_tab();
+        let focus = harness.app.app().focus(harness.window);
+        assert_eq!(
+            focus.node,
+            Some(harness.trigger),
+            "Tab 必须把焦点落到触发器上"
+        );
+        assert!(focus.visible, "键盘来源的焦点必须可见");
+
         let _ = harness.sync();
         assert!(
             harness.tip.is_visible(harness.app.app()),
-            "焦点落在触发器上时也要显示（键盘用户）"
+            "键盘可见焦点必须打开提示"
         );
+    }
+
+    #[test]
+    fn a_plain_key_flips_the_pointer_focus_visible_and_shows_the_tooltip() {
+        let mut harness = Harness::new(TooltipOptions::default().immediate());
+        let centre = harness.trigger_center();
+        harness.press_pointer(centre);
+        harness.hover(LogicalPoint::new(px(10.0), px(10.0)));
+        let before = harness.app.app().focus(harness.window);
+        assert_eq!(
+            before.node,
+            Some(harness.trigger),
+            "前置：指针点击把焦点留在触发器上"
+        );
+        assert!(!before.visible, "前置：指针来源的焦点不可见");
+        let _ = harness.sync();
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "前置：指针焦点不得打开提示"
+        );
+
+        let _ = harness
+            .app
+            .inject(InputEvent::key_down(KeyCode::KeyA, Modifiers::empty()));
+        let _ = harness.app.drain().expect("按键帧");
+        let after = harness.app.app().focus(harness.window);
+        assert_eq!(after.node, before.node, "普通按键不得移动焦点节点");
+        assert!(after.visible, "键盘事件必须把指针来源的焦点翻转为可见");
+        let _ = harness.sync();
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "焦点可见后提示必须出现"
+        );
+        assert!(harness.tip.popup_node().is_some(), "提示面板必须被构建");
     }
 
     #[test]
@@ -1215,15 +1351,12 @@ mod tests {
     #[test]
     fn losing_focus_hides_the_tooltip() {
         let mut harness = Harness::new(TooltipOptions::default().immediate());
-        assert!(
-            harness
-                .app
-                .app_mut()
-                .set_focus(harness.window, Some(harness.trigger)),
-            "触发器必须是可聚焦的 Tab 停靠点"
-        );
+        harness.focus_trigger_with_tab();
         let _ = harness.sync();
-        assert!(harness.tip.is_visible(harness.app.app()), "焦点显示");
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "前置：键盘焦点打开提示"
+        );
 
         harness.app.app_mut().set_focus(harness.window, None);
         let _ = harness.sync();
@@ -1231,6 +1364,195 @@ mod tests {
             !harness.tip.is_visible(harness.app.app()),
             "失焦必须关闭提示"
         );
+    }
+
+    #[test]
+    fn an_open_menu_opened_by_the_trigger_suppresses_the_tooltip() {
+        let mut harness = Harness::new(TooltipOptions::default().immediate());
+        harness.focus_trigger_with_tab();
+        let _ = harness.sync();
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "前置：键盘焦点打开提示"
+        );
+
+        let menu = harness.open_trigger_popup();
+        let _ = harness.sync();
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "触发器自己打开的弹层必须抑制提示"
+        );
+        assert!(
+            harness.pump_until_unloaded(20),
+            "抑制后提示的浮层必须在 20 轮内卸载"
+        );
+        assert!(
+            harness.app.app().popup_state(menu).is_some(),
+            "前置：抑制不得关闭触发器的弹层"
+        );
+        assert_eq!(
+            harness.app.app().focus(harness.window).node,
+            Some(harness.trigger),
+            "前置：弹层不夺焦，键盘可见焦点仍在触发器"
+        );
+
+        assert!(harness.app.app_mut().close_popup(menu).is_ok());
+        let _ = harness.app.drain().expect("帧");
+        let _ = harness.sync();
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "弹层关闭后键盘可见焦点重新打开提示"
+        );
+    }
+
+    #[test]
+    fn hover_is_suppressed_while_the_trigger_popup_is_open() {
+        let mut harness = Harness::new(TooltipOptions::default().immediate());
+        harness.hover(harness.trigger_center());
+        let _ = harness.sync();
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "前置：悬停打开提示"
+        );
+
+        let menu = harness.open_trigger_popup();
+        let _ = harness.sync();
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "触发器自己打开的弹层必须抑制悬停打开的提示"
+        );
+        assert!(
+            harness.pump_until_unloaded(20),
+            "抑制后提示的浮层必须在 20 轮内卸载"
+        );
+        assert!(
+            harness.app.app().popup_state(menu).is_some(),
+            "前置：抑制不得关闭触发器的弹层"
+        );
+        assert_eq!(
+            harness.app.app().hovered(harness.window),
+            Some(harness.trigger),
+            "前置：抑制期间指针仍悬停在触发器上"
+        );
+
+        assert!(harness.app.app_mut().close_popup(menu).is_ok());
+        let _ = harness.app.drain().expect("帧");
+        let _ = harness.sync();
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "弹层关闭后仍悬停则提示重新显示"
+        );
+    }
+
+    #[test]
+    fn two_tooltips_on_the_same_trigger_do_not_suppress_each_other() {
+        let mut harness = Harness::new(TooltipOptions::default().immediate());
+        let second = harness.another_tooltip("tip-second");
+        harness.hover(harness.trigger_center());
+        let _ = harness.sync();
+        let _ = second.sync(harness.app.app_mut());
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "前置：第一个提示显示"
+        );
+        assert!(
+            second.is_visible(harness.app.app()),
+            "同一触发器上的第二个提示不得被第一个抑制"
+        );
+
+        harness.settle();
+        let _ = second.sync(harness.app.app_mut());
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "多帧后第一个提示仍保持显示"
+        );
+        assert!(
+            second.is_visible(harness.app.app()),
+            "多帧后第二个提示仍保持显示"
+        );
+
+        let menu = harness.open_trigger_popup();
+        let _ = harness.sync();
+        let _ = second.sync(harness.app.app_mut());
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "触发器自己的真实菜单仍必须抑制第一个提示"
+        );
+        assert!(
+            !second.is_visible(harness.app.app()),
+            "触发器自己的真实菜单仍必须抑制第二个提示"
+        );
+        for _ in 0..20 {
+            harness.pump(Duration::from_millis(16));
+            let _ = second.sync(harness.app.app_mut());
+            if harness.tip.popup_node().is_none() && second.popup_node().is_none() {
+                break;
+            }
+        }
+        assert!(harness.tip.popup_node().is_none(), "第一个提示必须卸载");
+        assert!(second.popup_node().is_none(), "第二个提示必须卸载");
+        assert!(
+            harness.app.app().popup_state(menu).is_some(),
+            "抑制不得关闭真实菜单"
+        );
+
+        assert!(harness.app.app_mut().close_popup(menu).is_ok());
+        let _ = harness.app.drain().expect("帧");
+        let _ = harness.sync();
+        let _ = second.sync(harness.app.app_mut());
+        assert!(
+            harness.tip.is_visible(harness.app.app()),
+            "菜单关闭后第一个提示重新显示"
+        );
+        assert!(
+            second.is_visible(harness.app.app()),
+            "菜单关闭后第二个提示重新显示"
+        );
+    }
+
+    #[test]
+    fn pointer_focus_then_mouse_leave_keeps_the_tooltip_hidden() {
+        let mut harness = Harness::new(TooltipOptions::default());
+        let centre = harness.trigger_center();
+        harness.press_pointer(centre);
+        harness.hover(LogicalPoint::new(px(10.0), px(10.0)));
+
+        let focus = harness.app.app().focus(harness.window);
+        assert_eq!(
+            focus.node,
+            Some(harness.trigger),
+            "前置：焦点仍停在触发器上"
+        );
+        assert!(!focus.visible, "前置：指针来源的焦点不可见");
+        assert_ne!(
+            harness.app.app().hovered(harness.window),
+            Some(harness.trigger),
+            "前置：指针已离开触发器"
+        );
+        let _ = harness.sync();
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "移开鼠标的当帧不得显示提示"
+        );
+
+        harness.app.advance(Duration::from_millis(700));
+        let _ = harness.app.drain().expect("到期帧");
+        let _ = harness.sync();
+        assert!(
+            !harness.tip.is_visible(harness.app.app()),
+            "用户复现：移开鼠标后提示不得自己弹出"
+        );
+        assert!(harness.tip.popup_node().is_none());
+
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(100));
+            let _ = harness.app.drain().expect("帧");
+            let _ = harness.sync();
+            assert!(
+                !harness.tip.is_visible(harness.app.app()),
+                "焦点驻留不得让提示在后续帧里出现"
+            );
+        }
     }
 
     #[test]

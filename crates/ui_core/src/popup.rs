@@ -311,6 +311,7 @@ pub struct PopupSnapshotEntry {
     pub node: NodeId,
     pub tier: PopupTier,
     pub parent: Option<PopupId>,
+    pub opener: Option<NodeId>,
     pub z: u64,
     pub state: PopupState,
     pub hit_rect: LogicalRect,

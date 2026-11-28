@@ -774,6 +774,7 @@ pub(crate) fn popup_stack(app: &App, window: WindowId) -> Option<PopupStackSnaps
             node: entry.node,
             tier: entry.tier,
             parent: entry.parent,
+            opener: entry.opener,
             z: entry.z,
             state: entry.state,
             hit_rect: rect.hit,
