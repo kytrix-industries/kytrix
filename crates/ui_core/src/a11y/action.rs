@@ -10,7 +10,7 @@ use crate::{
     app::App,
     event::ActionSource,
     focus::record::{FocusOptions, FocusOrigin},
-    interaction::{ScrollAxes, focus::action_target},
+    interaction::{ScrollAxes, target::action_target},
     math::{LogicalPoint, LogicalPx, px},
     node::{
         id::NodeId,

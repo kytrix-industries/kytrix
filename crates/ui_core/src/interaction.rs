@@ -3,6 +3,7 @@ pub mod drag;
 pub mod focus;
 pub mod scroll;
 pub mod style;
+pub(crate) mod target;
 pub mod virtual_list;
 
 use std::time::{Duration, Instant};

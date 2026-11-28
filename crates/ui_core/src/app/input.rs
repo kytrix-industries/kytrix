@@ -14,7 +14,7 @@ use crate::{
     },
     interaction::{
         ActionCtx, DragInfo, DragPhase, DragSession, DragState, InputThresholds, PendingDrag,
-        PressRecord, ScrollHandle, drag as drag_util, focus, scroll,
+        PressRecord, ScrollHandle, drag as drag_util, scroll, target,
     },
     layout::hit_test::HitResult,
     math::{LogicalPoint, LogicalPx},
@@ -339,7 +339,7 @@ pub(crate) fn on_pointer_down(
     }
     if button.is_primary() {
         let drag = app.windows.get(&window).and_then(|target| {
-            hit.and_then(|result| focus::drag_target(target.tree(), result.node))
+            hit.and_then(|result| target::drag_target(target.tree(), result.node))
         });
         if let Some((node, action)) = drag
             && let Some(target) = app.windows.get_mut(&window)
@@ -535,7 +535,7 @@ pub(crate) fn on_pointer_up(
     let target_action = app
         .windows
         .get(&window)
-        .and_then(|target| focus::action_target(target.tree(), press_node));
+        .and_then(|target| target::action_target(target.tree(), press_node));
     if let Some((node, action)) = target_action {
         let handled = app.dispatch_action_with_hit(
             window,
@@ -674,7 +674,7 @@ pub(crate) fn on_key(
             let activation = app.windows.get(&window).and_then(|target| {
                 focused
                     .filter(|node| crate::app::focus::in_input_scope(app, window, *node))
-                    .and_then(|node| focus::action_target(target.tree(), node))
+                    .and_then(|node| target::action_target(target.tree(), node))
             });
             if let Some((node, action)) = activation {
                 let handled = app.dispatch_action_with_hit(
@@ -1120,7 +1120,7 @@ fn update_cursor(app: &mut App, window: WindowId, hit: Option<HitResult>) {
         if editable {
             Cursor::Text
         } else {
-            focus::resolve_cursor(tree, hit.map(|result| result.node))
+            target::resolve_cursor(tree, hit.map(|result| result.node))
         }
     });
     let mut changed = false;

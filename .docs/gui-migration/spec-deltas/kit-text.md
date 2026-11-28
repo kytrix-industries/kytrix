@@ -122,8 +122,8 @@ selection_anchor / is_composing / is_focused / error / can_undo / can_redo`。�
 - 点击定位走引擎 Action（`Action::Custom`，key = `base_ui.input.{name}.click`，**`name` 在同一
   App 内必须唯一**）；处理器从 `ActionCtx::hit()` 的 border-box 局部点换算到文本节点局部坐标 →
   E5 → caret，并 `App::set_focus`；`disabled` 时不注册。
-- 焦点：根节点 `tab_stop(true)` + `on_click(Action)`（引擎 `focusable = visible && interactive &&
-  tab_stop && (accepts_action || explicit interactive)`），a11y 角色 `TextInput` /
+- 焦点：根节点是焦点委托宿主（`NodeTree::set_focus_delegate`，P2 取代 `tab_stop(true)` + 旧 `focusable` 谓词；见
+  `.docs/focus-design.md` §3），可聚焦性由 `FocusBehavior` 三态 + `FocusDelegate` 表达，a11y 角色 `TextInput` /
   `MultilineTextInput`（`disabled` 透传）。
 - 渲染：文本节点 `bind_text`（已提交 + 内联组合串；掩码逐字符 `•`）+ `bind_style`（禁用/错误
   边框色 `StatusDangerBorder`/焦点色）；占位符是**独立文本节点**（`opacity` 由空值切换）；
@@ -156,8 +156,10 @@ selection_anchor / is_composing / is_focused / error / can_undo / can_redo`。�
   （`set_focused(false)`）同样丢弃未提交的组合。
 - 组合期**不**把 `InputEvent::Text` 当正文插入（避免与 IME 双重输入，见 `dispatch`）；
   `Backspace`/`Delete` 在组合期先取消组合（不再向组合串内部退格——平台输入法自己处理组合串编辑）。
-- 焦点变化：`sync` 检测 `Window::focus().is_focused(root)` 并镜像到 `InputState.focused`；
-  失焦时 `set_ime_enabled(false)` + `clear_ime_cursor_area`，只读/禁用不登记 IME 区域。
+- 焦点变化：`sync` 不再读焦点——引擎在 `focus::apply` 里把焦点投影到 editable，`App::text_edit_snapshot(..).focused`
+  即「焦点记录正是该 editable」，kit 只把它镜像到 `InputState.focused`；失焦（真失焦，**不是**点控件外：C8b 点不可聚焦
+  区域不清焦点）时 `set_ime_enabled(false)` + `clear_ime_cursor_area`，只读/禁用不登记 IME 区域。边框读
+  `cx.focus().within`，焦点环由引擎按 `StylePatch.focus_ring` + `paint_visible` 画（现行规范见 `.docs/focus-design.md`）。
 
 ## 4. 与旧实现的差异 / 遗留（需 Lead 裁决或后续批次）
 

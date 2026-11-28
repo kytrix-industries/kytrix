@@ -150,7 +150,7 @@ pub trait WidgetView: Sized + 'static {
 | `build(tree, parent)` | `WidgetView::body` / `header` | 框架（body 首次有内容时）/ pane | 只建节点 |
 | `mount` / `attach` | —（框架） | 框架 | 建 surface 壳，把正文槽交给 widget |
 | `sync(app)` | `WidgetView::sync` + `WidgetSurface::sync` | `FrameRouter`（每帧） | 自绘重画 / 倒计时 / 行同步 + 展示规则 |
-| `dispatch(app, &Event)` | `WidgetView::dispatch` + `WidgetSurface::dispatch` | pane 把事件转发进来 | 框架控件先消费 |
+| `dispatch(app, &Event)` | `WidgetView::dispatch`（经冻结契约入口 `AnyWidget::dispatch`） | `WidgetView::dispatch` 只能经冻结契约入口 `AnyWidget::dispatch` 到达，后者当前无调用者（P6 已知边界） | 框架控件先消费 |
 | `release(app)` | `WidgetView::release` | `AnyWidget::release` | 释放 kit 组件 / 解绑 / 取消定时器 |
 
 **`AnyWidget::mount` 的不可交换顺序**（框架负责，widget 只需知道）：scope → `WidgetStatus` → surface 壳 → body 单元与

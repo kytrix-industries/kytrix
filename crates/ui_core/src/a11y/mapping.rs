@@ -337,7 +337,7 @@ pub(crate) fn effective_actions(
     if tree.editable(node).is_some() {
         actions.retain(|action| *action != A11yAction::SetValue);
     }
-    if crate::interaction::focus::action_target(tree, node).is_some()
+    if crate::interaction::target::action_target(tree, node).is_some()
         && !actions.contains(&A11yAction::Click)
     {
         actions.push(A11yAction::Click);
