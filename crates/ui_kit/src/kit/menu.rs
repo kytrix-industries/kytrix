@@ -10,6 +10,7 @@ use ui_core::{
     app::{App, TimerId},
     error::EngineError,
     event::{Action, ActionSource, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::ItemAlign,
     math::{LogicalPoint, LogicalPx, px},
     node::{
@@ -280,7 +281,6 @@ impl ItemPanel {
                                 .min_width_0()
                                 .build(),
                         )
-                        .tab_stop(false)
                         .on_click(row_action.clone())
                         .a11y(A11yOverride {
                             hidden: true,
@@ -292,7 +292,7 @@ impl ItemPanel {
             )
         };
         list.set_row_action(row_action.clone());
-        list.set_rows_tab_stop(false);
+        list.set_rows_focus(FocusBehavior::Never);
         let typeahead_actions = if options.typeahead {
             TYPEAHEAD_KEYS
                 .iter()
@@ -523,7 +523,7 @@ impl ItemPanel {
                                 .overflow_hidden()
                                 .build(),
                         )
-                        .tab_stop(true)
+                        .focus(FocusBehavior::Tab)
                         .a11y(A11yOverride {
                             role: Some(A11yRole::GenericContainer),
                             ..A11yOverride::default()
@@ -3398,6 +3398,7 @@ mod tests {
     use ui_core::{
         a11y::{A11yAction, A11yRole},
         event::{Action, ActionSource, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::ScrollConfig,
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
@@ -4936,7 +4937,7 @@ mod tests {
         harness.app.app_mut().on_action(action.clone(), move |_| {});
         NodeBuilder::boxed()
             .id(id)
-            .tab_stop(true)
+            .focus(FocusBehavior::Tab)
             .on_click(action)
             .layout_override(rect)
             .build(
@@ -4964,10 +4965,13 @@ mod tests {
             "tab-after",
             LogicalRect::new(px(600.0), px(40.0), px(80.0), px(32.0)),
         );
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(opener));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(opener)),
+            "打开菜单前 opener 必须持有焦点"
+        );
         let menu = harness.menu(entries(), options());
         menu.open(
             harness.app.app_mut(),
@@ -6052,10 +6056,13 @@ mod tests {
             .expect("首次绑定");
         menu.bind_trigger(harness.app.app_mut(), harness.window, trigger)
             .expect("重复绑定");
-        let _ = harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(trigger)),
+            "重复绑定前触发节点必须持有焦点"
+        );
         let _ = harness
             .app
             .inject(InputEvent::key_down(KeyCode::F10, Modifiers::ALT));
@@ -6482,5 +6489,33 @@ mod tests {
             after > before,
             "面板滚动条上的滚轮必须滚面板列表：{before} -> {after}"
         );
+    }
+
+    #[test]
+    fn menu_rows_never_take_focus_and_the_surface_stays_a_sequential_focus_stop() {
+        let mut harness = Harness::new();
+        let menu = harness.menu(entries(), options());
+        assert!(harness.open(&menu));
+        let surface = harness.find("menu:panel:surface").expect("surface");
+        assert_eq!(
+            harness.app.app().focused(harness.window),
+            Some(surface),
+            "菜单打开后焦点落在面板表面"
+        );
+        let row = harness.row(0);
+        assert!(
+            !harness.app.app_mut().set_focus(harness.window, Some(row)),
+            "菜单行不接收真实焦点（活动行由面板 active descendant 表达）"
+        );
+        let viewport = harness
+            .find("menu:panel:list:viewport")
+            .expect("面板列表 viewport");
+        let next = harness.app.app_mut().focus_next(harness.window);
+        assert_eq!(
+            next,
+            Some(viewport),
+            "面板表面之后的下一个 Tab 停靠点是内层列表 viewport"
+        );
+        assert_ne!(next, Some(row), "菜单行不占 Tab 停靠点");
     }
 }

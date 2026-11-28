@@ -18,6 +18,7 @@ use self::{content::TextSlot, layout::LayoutStats};
 use crate::{
     error::EngineError,
     event::Action,
+    focus::behavior::{FocusBehavior, FocusDelegate},
     interaction::{NodeInteraction, ScrollSlot, VirtualSlot},
     layout::{
         Axis, LayoutOverride, LayoutReport, MeasureFn,
@@ -153,7 +154,7 @@ pub(crate) struct NodeSpec {
     drag: Option<Action>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
-    tab_stop: bool,
+    focus: FocusBehavior,
     hit_focus_skip: HitFocusSkip,
 }
 
@@ -181,7 +182,7 @@ pub struct Node {
     measure: Option<MeasureFn>,
     hit_shape: Option<Box<HitShape>>,
     layout_override: Option<LayoutOverride>,
-    tab_stop: bool,
+    focus: FocusBehavior,
     paint: Option<Box<PaintSpec>>,
     content_offset: LogicalPoint,
     text_bind: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
@@ -259,15 +260,15 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn tab_stop(&self) -> bool {
-        self.tab_stop
+    pub(crate) fn focus(&self) -> FocusBehavior {
+        self.focus
     }
 
     #[must_use]
-    pub(crate) fn press_focus_target(&self) -> Option<NodeId> {
+    pub(crate) fn focus_delegate(&self) -> Option<FocusDelegate> {
         self.interaction
             .as_deref()
-            .and_then(|slot| slot.press_focus_target)
+            .and_then(|slot| slot.focus_delegate)
     }
 
     #[must_use]
@@ -510,12 +511,12 @@ impl NodeTree {
     ) -> Result<NodeId, EngineError> {
         arena::insert_child(self, parent, spec)
     }
-    pub fn set_press_focus_target(
+    pub fn set_focus_delegate(
         &mut self,
         host: NodeId,
-        target: NodeId,
+        delegate: FocusDelegate,
     ) -> Result<(), EngineError> {
-        arena::set_press_focus_target(self, host, target)
+        arena::set_focus_delegate(self, host, delegate)
     }
     pub fn remove(
         &mut self,
@@ -1432,10 +1433,6 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn focus_ring(&self, node: NodeId) -> Option<crate::paint::style::FocusRing> {
         content::focus_ring(self, node)
-    }
-    #[must_use]
-    pub(crate) fn is_explicitly_interactive(&self, node: NodeId) -> bool {
-        content::is_explicitly_interactive(self, node)
     }
     #[must_use]
     pub(crate) fn scroll_slot(&self, node: NodeId) -> Option<ScrollSlot> {

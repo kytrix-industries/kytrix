@@ -520,7 +520,7 @@ impl<'a> ActionCtx<'a> {
 pub(crate) struct NodeInteraction {
     pub action: Option<Action>,
     pub drag: Option<Action>,
-    pub press_focus_target: Option<NodeId>,
+    pub focus_delegate: Option<crate::focus::behavior::FocusDelegate>,
     pub scroll: Option<ScrollSlot>,
     pub scroll_proxy: Option<NodeId>,
     pub virtual_list: Option<VirtualSlot>,
@@ -532,7 +532,7 @@ impl NodeInteraction {
         Self {
             action: None,
             drag: None,
-            press_focus_target: None,
+            focus_delegate: None,
             scroll: None,
             scroll_proxy: None,
             virtual_list: None,
@@ -546,7 +546,7 @@ impl std::fmt::Debug for NodeInteraction {
         f.debug_struct("NodeInteraction")
             .field("action", &self.action)
             .field("drag", &self.drag)
-            .field("press_focus_target", &self.press_focus_target)
+            .field("focus_delegate", &self.focus_delegate)
             .field("scroll", &self.scroll)
             .field("scroll_proxy", &self.scroll_proxy)
             .field("virtual_list", &self.virtual_list)

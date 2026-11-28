@@ -25,6 +25,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch},
     error::EngineError,
     event::{Action, Event, InputEvent, PointerButton},
+    focus::behavior::FocusBehavior,
     math::{LogicalPx, px},
     node::{
         builder::NodeBuilder,
@@ -2161,7 +2162,9 @@ fn build_media_tile(
             }
         });
     if matches!(state, Some(MediaState::Failed)) {
-        tile = tile.on_action(context.retry.clone());
+        tile = tile
+            .on_action(context.retry.clone())
+            .focus(FocusBehavior::Tab);
     }
     let tile = tile.build(tree, parent)?;
 

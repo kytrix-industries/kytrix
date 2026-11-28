@@ -5,6 +5,7 @@ use crate::{
     event::{Action, Event, InputEvent, KeyCode, Modifiers, PointerButton},
     focus::{
         apply,
+        behavior::{FocusBehavior, FocusDelegate},
         record::{FocusOptions, FocusOrigin as Origin},
         visible::FocusStyle,
     },
@@ -15,7 +16,10 @@ use crate::{
         style::{FocusRing, StylePatch},
         style_builder::StyleBuilder,
     },
-    popup::{Anchor, FocusPolicy, PlacementSpec, PopupAnimation, PopupSpec, PopupTier},
+    popup::{
+        Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation, PopupSpec, PopupTier,
+        RestoreFocus,
+    },
     window::{FrameOutcome, WindowId, WindowOptions},
 };
 
@@ -57,6 +61,7 @@ fn mount_button(app: &mut App, window: WindowId, parent: NodeId, rect: LogicalRe
     NodeBuilder::boxed()
         .layout_override(rect)
         .on_click(Action::custom("focus.test.button"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), parent)
         .expect("button")
 }
@@ -236,7 +241,6 @@ fn pointer_on_press_host_focuses_its_delegate_target() {
                 .size(px(160.0), px(48.0))
                 .build(),
         )
-        .tab_stop(false)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("shell");
     let editable = mount_editable(
@@ -248,8 +252,8 @@ fn pointer_on_press_host_focuses_its_delegate_target() {
     app.window_mut(window)
         .expect("window")
         .tree_mut()
-        .set_press_focus_target(shell, editable)
-        .expect("press host");
+        .set_focus_delegate(shell, FocusDelegate::Node(editable))
+        .expect("focus delegate");
     frame(&mut app, window);
 
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
@@ -335,6 +339,85 @@ fn tab_shows_ring() {
             }]
         ),
         "Tab 必须投递一条 origin=Sequential / visible=true 的焦点事件：{events:?}"
+    );
+}
+
+#[test]
+fn tab_from_a_programmatic_focus_continues_after_it() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let first = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let programmatic = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(120.0), px(20.0), px(80.0), px(40.0)))
+        .focus(FocusBehavior::Programmatic)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("programmatic");
+    let last = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(220.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+
+    assert!(
+        app.set_focus(window, Some(programmatic)),
+        "Programmatic 必须可被程序聚焦"
+    );
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+
+    assert_eq!(
+        app.focused(window),
+        Some(last),
+        "Tab 必须从 Programmatic 当前焦点之后续走（不得回到窗口首个 Tab stop）"
+    );
+    assert_ne!(
+        app.focused(window),
+        Some(first),
+        "Tab 不得回到窗口首个 Tab stop"
+    );
+}
+
+#[test]
+fn shift_tab_from_a_programmatic_focus_continues_before_it() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let first = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let programmatic = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(120.0), px(20.0), px(80.0), px(40.0)))
+        .focus(FocusBehavior::Programmatic)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("programmatic");
+    let last = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(220.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+
+    assert!(app.set_focus(window, Some(programmatic)));
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
+
+    assert_eq!(
+        app.focused(window),
+        Some(first),
+        "Shift+Tab 必须从 Programmatic 当前焦点之前续走（不得回到窗口末个 Tab stop）"
+    );
+    assert_ne!(
+        app.focused(window),
+        Some(last),
+        "Shift+Tab 不得回到窗口末个 Tab stop"
     );
 }
 
@@ -452,6 +535,7 @@ fn open_popup_with_button(app: &mut App, window: WindowId) -> (crate::popup::Pop
                 let button = NodeBuilder::boxed()
                     .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
                     .on_click(Action::custom("focus.test.popup"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), content)?;
                 authored.set(Some(button));
                 Ok(())
@@ -564,6 +648,84 @@ fn popup_close_from_mouse_keeps_hidden() {
             }]
         ),
         "关闭还原必须投递 origin=Popup 的事件：{events:?}"
+    );
+}
+
+#[test]
+fn modal_scope_rejects_outside_focus_although_the_background_stays_focusable() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let background = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(background)));
+
+    let slot = Rc::new(Cell::new(None));
+    let authored = Rc::clone(&slot);
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.tier = PopupTier::Modal;
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::FirstFocusable,
+    };
+    spec.animation = PopupAnimation::None;
+    let _modal = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                let tree = app.window_mut(window).expect("window").tree_mut();
+                let first = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.modal.first"))
+                    .focus(FocusBehavior::Tab)
+                    .build(tree, content)?;
+                let second = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(30.0), px(60.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.modal.second"))
+                    .focus(FocusBehavior::Tab)
+                    .build(tree, content)?;
+                authored.set(Some((first, second)));
+                Ok(())
+            },
+            None,
+        )
+        .expect("modal");
+    let (first, second) = slot.get().expect("modal buttons");
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focused(window),
+        Some(first),
+        "模态打开必须把焦点移进作用域"
+    );
+    assert!(
+        crate::interaction::focus::focusable(
+            app.window(window).expect("window").tree(),
+            background
+        ),
+        "可聚焦谓词不含模态作用域：背景节点仍然可聚焦"
+    );
+    assert!(
+        !app.set_focus(window, Some(background)),
+        "模态作用域必须拒绝作用域外的程序聚焦"
+    );
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(app.focused(window), Some(second), "Tab 必须在作用域内前进");
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(app.focused(window), Some(first), "Tab 必须在作用域内回绕");
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
+    assert_eq!(
+        app.focused(window),
+        Some(second),
+        "Shift+Tab 必须在作用域内反向回绕"
     );
 }
 
@@ -1124,6 +1286,7 @@ fn ring_damage_covers_the_popup_transformed_origin() {
                 let button = NodeBuilder::boxed()
                     .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
                     .on_click(Action::custom("focus.test.popup.ring"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), content)?;
                 authored.set(Some((content, button)));
                 Ok(())
@@ -1211,6 +1374,7 @@ fn read_ctx_focus_reports_focused_visible_and_within() {
     let child = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(8.0), px(8.0), px(120.0), px(40.0)))
         .on_click(Action::custom("focus.test.read"))
+        .focus(FocusBehavior::Tab)
         .bind_style(move |cx| {
             child_seen.set(Some(cx.focus()));
             StylePatch::default()
@@ -1254,6 +1418,7 @@ fn conditional_ring_appears_when_focus_becomes_visible() {
     let button = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
         .on_click(Action::custom("focus.test.conditional"))
+        .focus(FocusBehavior::Tab)
         .bind_style(|cx| StylePatch {
             focus_ring: cx.focus().within.then(ring),
             ..StylePatch::default()
@@ -1313,6 +1478,7 @@ fn conditional_ring_follows_focus_between_sibling_readers() {
     let first = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
         .on_click(Action::custom("focus.test.ring.first"))
+        .focus(FocusBehavior::Tab)
         .bind_style(|cx| StylePatch {
             focus_ring: cx.focus().focused.then(ring),
             ..StylePatch::default()
@@ -1322,6 +1488,7 @@ fn conditional_ring_follows_focus_between_sibling_readers() {
     let second = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(140.0), px(20.0), px(80.0), px(40.0)))
         .on_click(Action::custom("focus.test.ring.second"))
+        .focus(FocusBehavior::Tab)
         .bind_style(|cx| StylePatch {
             focus_ring: cx.focus().focused.then(ring),
             ..StylePatch::default()
@@ -1460,6 +1627,7 @@ fn derived_focus_reads_are_rebound_on_focus_change() {
     let button = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
         .on_click(Action::custom("focus.test.derived"))
+        .focus(FocusBehavior::Tab)
         .bind_style(move |cx| StylePatch {
             focus_ring: (*cx.read_derived(&derived).expect("无环")).then(ring),
             ..StylePatch::default()

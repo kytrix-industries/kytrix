@@ -9,6 +9,7 @@ use smol_str::SmolStr;
 use crate::{
     a11y::A11yRole,
     event::{Action, Event, InputEvent, InputOutcome, Modifiers, PointerButton},
+    focus::behavior::{FocusBehavior, FocusDelegate},
     interaction::{ScrollAxes, ScrollConfig},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
@@ -775,6 +776,7 @@ fn editable_pointer_events_are_consumed_and_skip_host_actions() {
         NodeBuilder::boxed()
             .style(StyleBuilder::new().size(px(300.0), px(80.0)).build())
             .on_click(Action::custom("host.click"))
+            .focus(FocusBehavior::Tab)
             .build(target.tree_mut(), root)
             .expect("宿主容器")
     };
@@ -1153,7 +1155,6 @@ fn mount_press_host(app: &mut TestApp) -> (NodeId, NodeId) {
                     .padding_y(px(8.0))
                     .build(),
             )
-            .tab_stop(false)
             .build(target.tree_mut(), root)
             .expect("挂载按压宿主")
     };
@@ -1162,8 +1163,8 @@ fn mount_press_host(app: &mut TestApp) -> (NodeId, NodeId) {
         .window_mut(id)
         .expect("窗口存在")
         .tree_mut()
-        .set_press_focus_target(host, editable)
-        .expect("登记按压宿主");
+        .set_focus_delegate(host, FocusDelegate::Node(editable))
+        .expect("登记焦点代理");
     (host, editable)
 }
 
@@ -1230,8 +1231,8 @@ fn a_press_host_places_the_caret_only_in_the_explicitly_targeted_editable() {
         .window_mut(id)
         .expect("窗口存在")
         .tree_mut()
-        .set_press_focus_target(host, target)
-        .expect("登记按压宿主");
+        .set_focus_delegate(host, FocusDelegate::Node(target))
+        .expect("登记焦点代理");
     app.app_mut()
         .text_edit_set_value(id, first, "aaa")
         .expect("写入文本");

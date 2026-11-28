@@ -9,6 +9,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Event},
+    focus::behavior::FocusBehavior,
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{
@@ -662,7 +663,7 @@ fn row_controls(
         let button = NodeBuilder::boxed()
             .id(format_smolstr!("SETTINGS_PROXY_ROW_{row}_{suffix}"))
             .style(StyleBuilder::new().flex_none().padding(px(4.0)).build())
-            .tab_stop(true)
+            .focus(FocusBehavior::Tab)
             .on_click(action)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),

@@ -10,6 +10,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, ActionSource, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, DragPhase},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -963,7 +964,6 @@ impl ColorPicker {
         let well = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(format_smolstr!("{}:trigger.well", inner.key))
             .style(StyleBuilder::new().size(well_side, well_side).build())
-            .tab_stop(false)
             .a11y(A11yOverride {
                 hidden: true,
                 ..A11yOverride::default()
@@ -1530,7 +1530,7 @@ impl ColorPicker {
                         .build(),
                 )
                 .paint(paint)
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Tab),
                     label: Some(label_fn(&labels)),
@@ -1625,7 +1625,6 @@ impl ColorPicker {
                     .size(px(FOOTER_WELL_SIZE), px(FOOTER_WELL_SIZE))
                     .build(),
             )
-            .tab_stop(false)
             .a11y(A11yOverride {
                 hidden: true,
                 ..A11yOverride::default()
@@ -1687,7 +1686,7 @@ impl ColorPicker {
                 paint.corner_radius = [px(CONTROL_RADIUS); 4];
                 paint
             })
-            .tab_stop(true)
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(labels.confirm.clone()),
@@ -1797,7 +1796,6 @@ impl ColorPicker {
                     .overflow_hidden()
                     .build(),
             )
-            .tab_stop(false)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Group),
                 label: Some(initial_label),
@@ -1816,7 +1814,6 @@ impl ColorPicker {
         let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(format_smolstr!("{}:palette.canvas", inner.key))
             .style(StyleBuilder::new().absolute().size_full().build())
-            .tab_stop(false)
             .a11y(A11yOverride {
                 hidden: true,
                 ..A11yOverride::default()
@@ -1840,7 +1837,6 @@ impl ColorPicker {
                         .size(px(PALETTE_CELL), px(PALETTE_CELL))
                         .build(),
                 )
-                .tab_stop(false)
                 .a11y(A11yOverride {
                     hidden: true,
                     ..A11yOverride::default()
@@ -1937,7 +1933,6 @@ impl ColorPicker {
                         .height(px(TRACK_HEIGHT))
                         .build(),
                 )
-                .tab_stop(false)
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Slider),
                     label: Some(channel.label(&labels)),
@@ -1972,7 +1967,6 @@ impl ColorPicker {
                     channel.id()
                 ))
                 .style(StyleBuilder::new().absolute().size_full().build())
-                .tab_stop(false)
                 .a11y(A11yOverride {
                     hidden: true,
                     ..A11yOverride::default()
@@ -3003,6 +2997,7 @@ mod ui_tests {
     use ui_core::{
         a11y::A11yRole,
         event::{Action, Event, InputEvent, KeyCode, KeyState, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         math::{LogicalPoint, LogicalRect, px},
         node::{
             builder::NodeBuilder,
@@ -3089,7 +3084,7 @@ mod ui_tests {
                 .tree_mut();
             NodeBuilder::boxed()
                 .id(id)
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .layout_override(rect)
                 .build(tree, root)

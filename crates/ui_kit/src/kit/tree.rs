@@ -6,6 +6,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, ItemAlign},
     math::{LogicalPx, px},
     node::{
@@ -393,6 +394,7 @@ impl Tree {
                 Ok(())
             },
         );
+        list.set_rows_focus(FocusBehavior::Never);
         let count = flat.borrow().len();
         list.set_initial_count(app, count);
         let disabled = disabled_rows(&flat.borrow());
@@ -977,6 +979,7 @@ mod ui_tests {
     use ui_core::{
         a11y::A11yRole,
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::ScrollConfig,
         math::{LogicalPx, LogicalSize, px},
         node::{builder::NodeBuilder, tree::NodeKind},
@@ -1281,6 +1284,7 @@ mod ui_tests {
                         .overflow_hidden()
                         .build(),
                 )
+                .focus(FocusBehavior::Tab)
                 .on_click(Action::custom("external-scroll-focus"))
                 .build(tree, root)
                 .expect("external")
@@ -1300,17 +1304,26 @@ mod ui_tests {
         let first_viewport = first.list().viewport_node().expect("first viewport");
         let second_viewport = second.list().viewport_node().expect("second viewport");
 
-        app.app_mut().set_focus(window, Some(first_viewport));
+        assert!(
+            app.app_mut().set_focus(window, Some(first_viewport)),
+            "第一棵树的 viewport 必须是可聚焦的 Tab 停靠点"
+        );
         key_on(&mut app, KeyCode::ArrowDown);
         assert_eq!(first.selected_row(app.app()), Some(1));
         assert_eq!(second.selected_row(app.app()), None, "未聚焦的树不动");
 
-        app.app_mut().set_focus(window, Some(second_viewport));
+        assert!(
+            app.app_mut().set_focus(window, Some(second_viewport)),
+            "第二棵树的 viewport 必须是可聚焦的 Tab 停靠点"
+        );
         key_on(&mut app, KeyCode::ArrowDown);
         assert_eq!(second.selected_row(app.app()), Some(1));
         assert_eq!(first.selected_row(app.app()), Some(1), "第一棵树保持不动");
 
-        app.app_mut().set_focus(window, Some(external));
+        assert!(
+            app.app_mut().set_focus(window, Some(external)),
+            "外部滚动容器必须是可聚焦的 Tab 停靠点"
+        );
         key_on(&mut app, KeyCode::ArrowDown);
         let offset = app
             .app()
@@ -1810,6 +1823,27 @@ mod ui_tests {
             resolved(light.role(Role::FgDefault)),
             resolved(dark.role(Role::FgDefault)),
             "两套外观的 FgDefault 必须不同（否则上面的断言无意义）"
+        );
+    }
+
+    #[test]
+    fn the_tree_viewport_is_its_only_focus_stop() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let viewport = harness.tree.list().viewport_node().expect("tree viewport");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(viewport),
+            "整棵树只占 viewport 一个 Tab 停靠点"
+        );
+        let row = harness
+            .tree
+            .list()
+            .row_node(harness.app.app(), 0)
+            .expect("第一行已挂载");
+        assert!(
+            !harness.app.app_mut().set_focus(window, Some(row)),
+            "树行不接收焦点（键盘模型在 viewport，展开会整批重建行）"
         );
     }
 }

@@ -5,6 +5,7 @@ use ui_core::{
     a11y::{A11yAction, A11yOverride, A11yPatch, A11yRole},
     app::App,
     event::ImeEvent,
+    focus::behavior::FocusBehavior,
     math::{LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{
@@ -219,6 +220,7 @@ pub(crate) fn build(
             actions: Some(vec![A11yAction::SetValue]),
             ..A11yOverride::default()
         })
+        .focus(FocusBehavior::Tab)
         .bind_style(|_cx| StylePatch {
             interactive: Some(true),
             cursor: Some(Cursor::Text),

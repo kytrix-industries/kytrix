@@ -9,6 +9,7 @@ use super::{AnimationEndKind, App};
 use crate::{
     error::EngineError,
     event::{Action, Event, InputEvent, KeyBinding, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     interaction::{
         AnimatedValue, AnimationSpec, Easing, ScrollConfig, ScrollHandle, VirtualListConfig,
     },
@@ -55,6 +56,7 @@ fn mount_box(app: &mut App, window: WindowId, parent: NodeId) -> NodeId {
     NodeBuilder::boxed()
         .style(boxed_style(40.0, 40.0))
         .on_click(Action::custom("focusable"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), parent)
         .expect("mount box")
 }
@@ -63,6 +65,7 @@ fn mount_bound(app: &mut App, window: WindowId, parent: NodeId, signal: Signal<u
     NodeBuilder::boxed()
         .style(boxed_style(40.0, 40.0))
         .on_click(Action::custom("focusable"))
+        .focus(FocusBehavior::Tab)
         .bind_style(move |cx| {
             let _ = *cx.read(&signal);
             StylePatch::default()

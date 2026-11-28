@@ -10,6 +10,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::Action,
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, ScrollHandle},
     math::{LogicalPoint, LogicalPx, px},
     node::{
@@ -631,6 +632,7 @@ impl Table {
                 });
             let cell = if column.sortable {
                 cell.on_click(inner.sort_action.clone())
+                    .focus(FocusBehavior::Tab)
             } else {
                 cell
             };
@@ -3051,6 +3053,44 @@ mod tests {
         assert!(
             !harness.table.sync(harness.app.app_mut()).expect("sync"),
             "夹紧后 sync 稳态不再变化"
+        );
+    }
+
+    #[test]
+    fn only_sortable_headers_join_the_tab_order() {
+        let mut harness = page_table(420.0, demo_columns(), 4);
+        let window = harness.app.window_id();
+        let first = harness
+            .table
+            .header_node(harness.app.app(), 0)
+            .expect("header 0");
+        let second = harness
+            .table
+            .header_node(harness.app.app(), 1)
+            .expect("header 1");
+        let plain = harness
+            .table
+            .header_node(harness.app.app(), 2)
+            .expect("header 2");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(first),
+            "可排序列头是 Tab 停靠点"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(second),
+            "第二个可排序列头同样是停靠点"
+        );
+        let viewport = harness.table.list().viewport_node().expect("viewport");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(viewport),
+            "不可排序列头与表体行都不占停靠点"
+        );
+        assert!(
+            !harness.app.app_mut().set_focus(window, Some(plain)),
+            "不可排序列头不是焦点目标"
         );
     }
 }

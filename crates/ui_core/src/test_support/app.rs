@@ -965,6 +965,7 @@ mod p10_tests {
     use super::TestApp;
     use crate::{
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         math::{LogicalPoint, LogicalRect, dp, px},
         node::builder::NodeBuilder,
         paint::{
@@ -985,6 +986,7 @@ mod p10_tests {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("press"))
+            .focus(FocusBehavior::Tab)
             .build(tree, root)
             .expect("mount");
         app.app_mut().on_action(Action::custom("press"), |_ctx| {});
@@ -1246,6 +1248,7 @@ mod p10_tests {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("a"))
+            .focus(FocusBehavior::Tab)
             .build(tree, root)
             .expect("ringed");
         let _ = tree.set_style_patch(
@@ -1262,6 +1265,7 @@ mod p10_tests {
         let other = NodeBuilder::boxed()
             .layout_override(LogicalRect::new(px(100.0), px(10.0), px(40.0), px(40.0)))
             .on_click(Action::custom("b"))
+            .focus(FocusBehavior::Tab)
             .build(tree, root)
             .expect("other");
         app.drain().expect("first frame");
@@ -1296,6 +1300,7 @@ mod p11_tests {
     use crate::{
         a11y::{A11yAction, A11yDiagnostic, A11yOverride, A11yPatch, A11yRole, A11yTreeSnapshot},
         event::Action,
+        focus::behavior::FocusBehavior,
         math::{DevicePixelRatio, LogicalPoint, LogicalPx, LogicalRect, px},
         node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
         paint::{
@@ -1374,6 +1379,7 @@ mod p11_tests {
                 .layout_override(LogicalRect::new(px(0.0), px(24.0), px(60.0), px(24.0)))
                 .paint(white())
                 .on_click(Action::custom("submit"))
+                .focus(FocusBehavior::Tab)
                 .a11y(A11yOverride {
                     label: Some(SmolStr::new_static("提交")),
                     ..A11yOverride::default()
@@ -1453,6 +1459,7 @@ mod p11_tests {
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
                 .paint(white())
                 .on_click(Action::custom("press"))
+                .focus(FocusBehavior::Tab)
                 .bind_a11y(move |cx| A11yPatch {
                     label: Some(cx.read(&label_signal).clone()),
                     ..A11yPatch::default()
@@ -1496,6 +1503,7 @@ mod p11_tests {
             NodeBuilder::boxed()
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
                 .on_click(Action::custom("press"))
+                .focus(FocusBehavior::Tab)
                 .id("press")
                 .build(tree, root)
                 .expect("button")
@@ -1589,6 +1597,7 @@ mod p11_tests {
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
                 .paint(white())
                 .on_click(Action::custom("press"))
+                .focus(FocusBehavior::Tab)
                 .bind_a11y(move |cx| A11yPatch {
                     disabled: Some(*cx.read(&signal)),
                     ..A11yPatch::default()
@@ -1796,7 +1805,7 @@ mod p11_tests {
                 .expect("panel");
             NodeBuilder::boxed()
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(Action::custom("tab"))
                 .id("tab")
                 .build(tree, panel)
@@ -1854,7 +1863,7 @@ mod p11_tests {
                 .expect("panel");
             NodeBuilder::boxed()
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(Action::custom("buy"))
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Button),
@@ -1925,7 +1934,7 @@ mod p11_tests {
                             px(100.0),
                             px(32.0),
                         ))
-                        .tab_stop(true)
+                        .focus(FocusBehavior::Tab)
                         .on_click(action)
                         .a11y(A11yOverride {
                             role: Some(A11yRole::Tab),
@@ -2494,6 +2503,7 @@ mod p11_fix_tests {
     use crate::{
         a11y::{A11yOverride, A11yPatch, A11yRole},
         event::Action,
+        focus::behavior::FocusBehavior,
         interaction::ScrollConfig,
         layout::LayoutOverride,
         math::{DevicePixelRatio, LogicalRect, LogicalSize, px},
@@ -2744,6 +2754,7 @@ mod p11_fix_tests {
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
                 .paint(white())
                 .on_click(Action::custom("press"))
+                .focus(FocusBehavior::Tab)
                 .bind_a11y(move |cx| A11yPatch {
                     disabled: Some(*cx.read(&signal)),
                     ..A11yPatch::default()
@@ -2802,6 +2813,7 @@ mod p11_fix_tests {
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
                 .paint(white())
                 .on_click(Action::custom("press"))
+                .focus(FocusBehavior::Tab)
                 .id("press")
                 .build(tree, root)
                 .expect("button")

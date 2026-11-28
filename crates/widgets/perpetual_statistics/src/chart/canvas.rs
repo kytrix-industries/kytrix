@@ -92,7 +92,6 @@ impl<D: ChartData> Chart<D> {
                     .min_height_0()
                     .build(),
             )
-            .tab_stop(false)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Group),
                 label: Some(label),

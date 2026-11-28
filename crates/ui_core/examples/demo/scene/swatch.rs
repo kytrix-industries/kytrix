@@ -3,6 +3,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     event::Action,
+    focus::behavior::FocusBehavior,
     math::{LogicalPx, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::style::{Cursor, PaintSpec, StylePatch},
@@ -51,6 +52,7 @@ pub(crate) fn build(
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("swatch.select"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::RadioButton),
                 label: Some(SmolStr::new_static(LABELS[index])),

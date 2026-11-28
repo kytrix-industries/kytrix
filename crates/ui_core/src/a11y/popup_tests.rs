@@ -13,6 +13,7 @@ use crate::{
     },
     app::App,
     event::Action,
+    focus::behavior::FocusBehavior,
     node::{builder::NodeBuilder, id::NodeId},
     popup::{
         Anchor, DismissOutcome, DismissReason, FocusPolicy, HasPopup, InitialFocus, PlacementSpec,
@@ -44,7 +45,7 @@ fn mount(
             label: Some(SmolStr::new_static(label)),
             ..A11yOverride::default()
         })
-        .tab_stop(true)
+        .focus(FocusBehavior::Tab)
         .on_click(Action::custom("activate"))
         .build(tree, parent)
         .expect("mount")

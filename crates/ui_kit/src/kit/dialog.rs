@@ -639,7 +639,6 @@ impl Dialog {
                     .overflow_hidden()
                     .build(),
             )
-            .tab_stop(false)
             .build(tree_mut(app, window)?, root)?;
         let viewport = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:scroll:viewport"))
@@ -653,7 +652,6 @@ impl Dialog {
                     .overflow_hidden()
                     .build(),
             )
-            .tab_stop(false)
             .build(tree_mut(app, window)?, scroll_outer)?;
         let content_body = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:content-body"))
@@ -673,7 +671,7 @@ impl Dialog {
             self.inner.theme.clone(),
             format_smolstr!("{key}:scroll:bar"),
             ScrollbarAxis::Vertical,
-            ScrollbarOptions::default().hover().tab_stop(false),
+            ScrollbarOptions::default().hover(),
         );
         bar.build(tree_mut(app, window)?, scroll_outer)?;
         bar.attach(app, window, viewport)?;
@@ -1038,6 +1036,7 @@ mod tests {
         a11y::A11yRole,
         app::App,
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
@@ -1351,7 +1350,7 @@ mod tests {
             NodeBuilder::boxed()
                 .id("focusable-box")
                 .style(StyleBuilder::new().size(px(60.0), px(20.0)).build())
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .build(tree, parent)
                 .map(|_| ())
@@ -1620,14 +1619,23 @@ mod tests {
             NodeBuilder::boxed()
                 .id("trigger")
                 .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(40.0)))
+                .focus(FocusBehavior::Tab)
                 .on_click(trigger_action)
                 .build(tree, harness.root)
                 .expect("触发器")
         };
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(trigger)),
+            "触发器必须是可聚焦的 Tab 停靠点"
+        );
+        assert_eq!(
+            harness.focused(),
+            Some(trigger),
+            "对话框打开前焦点必须落在触发器上"
+        );
         let dialog = harness.dialog(
             DialogBuilder::new("Modal")
                 .fade(false)
@@ -1925,15 +1933,18 @@ mod tests {
             NodeBuilder::boxed()
                 .id("trigger")
                 .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(40.0)))
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(Action::Custom(format_smolstr!("trigger.click")))
                 .build(tree, harness.root)
                 .expect("触发器")
         };
-        harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(trigger)),
+            "触发器必须是可聚焦的 Tab 停靠点"
+        );
         let dialog = harness.dialog(
             DialogBuilder::new("Restore")
                 .fade(false)

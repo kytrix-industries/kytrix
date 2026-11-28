@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use ui_core::{
     event::{Action, Event, ImeEvent, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
@@ -62,6 +63,7 @@ fn build_button(
             ..PaintSpec::default()
         })
         .on_click(Action::custom(action))
+        .focus(FocusBehavior::Tab)
         .build(
             app.app_mut().window_mut(window).expect("window").tree_mut(),
             parent,
@@ -741,6 +743,7 @@ fn dialog_tab_cycles_inside_the_modal_scope() {
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -1092,6 +1095,7 @@ fn a_different_opener_closes_the_old_chain_and_dispatches_the_press() {
                     .build(),
             )
             .on_click(Action::custom("second"))
+            .focus(FocusBehavior::Tab)
             .build(tree.tree_mut(), parent)
             .expect("second trigger")
     };
@@ -1278,6 +1282,7 @@ fn closing_a_modal_closes_owner_modal_descendants() {
                 NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(200.0), px(120.0)).build())
                     .on_click(Action::custom("inside"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 Ok(())
             },
@@ -1392,6 +1397,7 @@ fn default_button_wins_the_trap_initial_focus() {
                             ..Default::default()
                         })
                         .on_click(Action::custom(if index == 0 { "first" } else { "second" }))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -2087,6 +2093,7 @@ fn abs_button(
                 .build(),
         )
         .on_click(Action::custom(action))
+        .focus(FocusBehavior::Tab)
         .build(tree.tree_mut(), parent)
         .expect("button")
 }
@@ -2826,6 +2833,7 @@ fn an_owner_modal_popup_stays_interactive_and_closes_from_inside_the_dialog() {
                     .build(),
             )
             .on_click(Action::custom("trigger"))
+            .focus(FocusBehavior::Tab)
             .build(tree.tree_mut(), dialog)
             .expect("trigger")
     };
@@ -2853,6 +2861,7 @@ fn an_owner_modal_popup_stays_interactive_and_closes_from_inside_the_dialog() {
                 NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(100.0), px(80.0)).build())
                     .on_click(Action::custom("inside"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 Ok(())
             },
@@ -3253,6 +3262,7 @@ fn dialog_with_button(app: &mut TestApp) -> (PopupId, NodeId) {
                     .build(),
             )
             .on_click(Action::custom("dialog-button"))
+            .focus(FocusBehavior::Tab)
             .build(tree.tree_mut(), dialog)
             .expect("button")
     };
@@ -4104,6 +4114,7 @@ fn a_nested_modal_escape_sequence_closes_topmost_then_the_parent() {
         NodeBuilder::boxed()
             .style(StyleBuilder::new().size(px(120.0), px(32.0)).build())
             .on_click(Action::custom("inner"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), outer_content)
             .expect("inner button")
     };
@@ -4314,6 +4325,7 @@ fn window_focus_loss_does_not_swallow_the_next_background_click() {
                     .build(),
             )
             .on_click(Action::custom("background"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), root)
             .expect("background")
     };
@@ -4435,6 +4447,7 @@ fn popup_anchor_queries_track_scrolling_and_visibility() {
                     .build(),
             )
             .on_click(Action::custom("anchor"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), content)
             .expect("node")
     };
@@ -4599,6 +4612,7 @@ fn set_popup_initial_focus_moves_the_focus_within_a_trap() {
                 for action in ["first", "second"] {
                     let node = NodeBuilder::boxed()
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(state.tree_mut(), content)?;
                     sink.borrow_mut().push(node);
                 }
@@ -4658,6 +4672,7 @@ fn set_popup_initial_focus_rejects_non_trap_popups() {
                 let state = app.window_mut(window).expect("window");
                 let node = NodeBuilder::boxed()
                     .on_click(Action::custom("only"))
+                    .focus(FocusBehavior::Tab)
                     .build(state.tree_mut(), content)?;
                 *sink.borrow_mut() = Some(node);
                 Ok(())
@@ -5019,6 +5034,7 @@ fn raising_a_modal_keeps_its_owner_modal_chain_above_it() {
         NodeBuilder::boxed()
             .style(StyleBuilder::new().size(px(120.0), px(30.0)).build())
             .on_click(Action::custom("inside-a"))
+            .focus(FocusBehavior::Tab)
             .build(state.tree_mut(), a_content)
             .expect("a button")
     };
@@ -5066,6 +5082,7 @@ fn raising_a_modal_keeps_its_owner_modal_chain_above_it() {
                 let button = NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                     .on_click(Action::custom("inside-b"))
+                    .focus(FocusBehavior::Tab)
                     .build(state.tree_mut(), content)?;
                 b_slot.set(Some(button));
                 Ok(())
@@ -6180,6 +6197,7 @@ fn a_non_modal_take_popup_tabs_out_to_the_main_tree_instead_of_wrapping() {
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())
@@ -6234,6 +6252,7 @@ fn a_non_modal_take_popup_shift_tab_escapes_backwards() {
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(px(100.0), px(30.0)).build())
                         .on_click(Action::custom(action))
+                        .focus(FocusBehavior::Tab)
                         .build(app.window_mut(window).expect("window").tree_mut(), node)?;
                 }
                 Ok(())

@@ -11,6 +11,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Event, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::{
@@ -646,6 +647,7 @@ impl Select {
                         label: Some(SmolStr::new_static("Clear")),
                         ..A11yOverride::default()
                     })
+                    .focus(FocusBehavior::Tab)
                     .on_click(clear_action.clone())
                     .bind_style(move |cx| StylePatch {
                         visible: Some(!cx.read(&chosen).is_empty()),
@@ -1304,6 +1306,7 @@ mod tests {
     use ui_core::{
         a11y::{A11yAction, A11yRole},
         event::{Action, ActionSource, Event, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::{ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
@@ -1493,7 +1496,7 @@ mod tests {
                 .tree_mut();
             NodeBuilder::boxed()
                 .id(id)
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .layout_override(rect)
                 .build(tree, root)

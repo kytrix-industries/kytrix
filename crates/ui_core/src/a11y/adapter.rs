@@ -825,6 +825,7 @@ mod tests {
             A11yAction, A11yCustomAction, A11yOverride, A11yPatch, A11yRole, A11ySort,
             A11yTextSelection,
         },
+        focus::behavior::FocusBehavior,
         math::{DevicePixelRatio, dp, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         paint::style::StylePatch,
@@ -858,6 +859,7 @@ mod tests {
         let root = tree.root();
         let button = NodeBuilder::boxed()
             .on_click(crate::event::Action::custom("ok"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 label: Some(SmolStr::new_static("提交")),
                 ..A11yOverride::default()

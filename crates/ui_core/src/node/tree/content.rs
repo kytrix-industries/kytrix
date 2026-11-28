@@ -1048,12 +1048,6 @@ pub(crate) fn focus_ring(tree: &NodeTree, node: NodeId) -> Option<crate::paint::
         .and_then(|target| target.style_patch().focus_ring)
 }
 
-pub(crate) fn is_explicitly_interactive(tree: &NodeTree, node: NodeId) -> bool {
-    tree.arena
-        .get(node)
-        .is_some_and(|target| target.style_patch().interactive == Some(true))
-}
-
 pub(crate) fn scroll_slot(tree: &NodeTree, node: NodeId) -> Option<ScrollSlot> {
     tree.interaction(node).and_then(|slot| slot.scroll)
 }

@@ -7,6 +7,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Event},
+    focus::behavior::FocusBehavior,
     interaction::ScrollHandle,
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
@@ -737,7 +738,7 @@ fn build_sidebar_row(
                         .padding_sides(px(0.0), px(8.0), px(0.0), px(8.0))
                         .build(),
                 )
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Button),
                     label: Some(label.clone()),

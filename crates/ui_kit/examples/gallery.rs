@@ -14,6 +14,7 @@ use ui_core::{
     app::{App, Application},
     error::EngineError,
     event::{Action, ActionSource, Event, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -3823,7 +3824,7 @@ fn demo_trigger(
                 .build(),
         )
         .paint(PaintBuilder::new().rounded(px(6.0)).build())
-        .tab_stop(true)
+        .focus(FocusBehavior::Tab)
         .on_click(action)
         .bind_style(move |cx| StylePatch {
             background: Some(theme_style.role(cx, Role::SurfaceControl)),
@@ -6227,6 +6228,7 @@ impl RealPixelAcceptance {
         let replay_node = NodeBuilder::boxed()
             .id("gallery.real-pixel:replay")
             .layout_override(replay_rect)
+            .focus(FocusBehavior::Tab)
             .on_click(replay_action.clone())
             .bind_style(move |cx| StylePatch {
                 background: Some(if *cx.read(&replay_signal) {

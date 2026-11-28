@@ -5,6 +5,7 @@ use crate::{
     a11y::{A11yAction, A11yNodeId, A11yRole, A11yTextSelection},
     error::EngineError,
     event::{Action, Event, ImeEvent, InputEvent, KeyCode, KeyState, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{ScrollAxes, ScrollConfig},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
@@ -2303,6 +2304,7 @@ fn default_key_scroll_is_skipped_while_an_input_is_focused() {
             .expect("输入节点");
         let button = NodeBuilder::boxed()
             .on_click(Action::custom("row"))
+            .focus(FocusBehavior::Tab)
             .build(tree, container)
             .expect("按钮");
         (container, node, button)
@@ -2902,20 +2904,33 @@ fn unmapped_keys_are_left_to_the_host_with_focus_intact() {
 }
 
 #[test]
-fn tab_is_left_to_engine_focus_navigation() {
+fn tab_is_left_to_engine_focus_navigation_and_editables_take_part() {
     let (_rt, mut app, window) = new_app();
-    let _node = mount_editable(
+    let first = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStyle::new(px(16.0)), false),
         None,
         "hello",
     );
+    let second = mount(
+        &mut app,
+        window,
+        spec(TextStyle::new(px(16.0)), false),
+        None,
+    );
+    assert_eq!(app.focused(window), Some(first));
     assert!(!press(&mut app, window, KeyCode::Tab, Modifiers::empty()));
     assert_eq!(
         app.focused(window),
-        None,
-        "editable 目前不在 Tab 序（P1c 接入），Tab 交给引擎焦点导航"
+        Some(second),
+        "editable 已进入 Tab 序，Tab 交给引擎焦点导航"
+    );
+    assert!(!press(&mut app, window, KeyCode::Tab, Modifiers::SHIFT));
+    assert_eq!(
+        app.focused(window),
+        Some(first),
+        "Shift+Tab 必须反向回到上一个 editable"
     );
 }
 

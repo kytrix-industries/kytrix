@@ -3,6 +3,7 @@ use ui_core::{
     a11y::{A11yAction, A11yActionData, A11yOverride, A11yPatch, A11yRole},
     app::App,
     event::Action,
+    focus::behavior::FocusBehavior,
     math::{LogicalPx, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{
@@ -139,6 +140,7 @@ fn radio_row(
             px(24.0),
         )))
         .on_click(Action::custom(RADIO_ACTIONS[usize::from(index)]))
+        .focus(FocusBehavior::Tab)
         .a11y(A11yOverride {
             role: Some(A11yRole::RadioButton),
             label: Some(SmolStr::new_static(label)),
@@ -204,6 +206,7 @@ fn slider(app: &mut App, window: WindowId, panel: NodeId, state: Signal<A11yStat
             px(42.0),
         )))
         .on_click(Action::custom("a11y.slider.next"))
+        .focus(FocusBehavior::Tab)
         .a11y(A11yOverride {
             role: Some(A11yRole::Slider),
             label: Some(SmolStr::new_static("缩放比例")),

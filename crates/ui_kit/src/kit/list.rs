@@ -10,6 +10,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{
         ActionCtx, ItemAlign, ScrollHandle, VirtualList, VirtualListConfig, VirtualListState,
     },
@@ -496,7 +497,7 @@ struct ListInner {
     geometry: RefCell<Geometry>,
     select_action: Action,
     row_action: RefCell<Option<Action>>,
-    rows_tab_stop: Cell<bool>,
+    rows_focus: Cell<FocusBehavior>,
     activate: RefCell<Option<Rc<dyn Fn(&mut App, usize)>>>,
     scrollbar: ScrollBar,
 }
@@ -541,7 +542,7 @@ impl List {
                 content: Rc::new(content),
                 select_action: Action::Custom(format_smolstr!("{key}.select")),
                 row_action: RefCell::new(None),
-                rows_tab_stop: Cell::new(true),
+                rows_focus: Cell::new(FocusBehavior::Programmatic),
                 activate: RefCell::new(None),
                 scrollbar,
                 theme,
@@ -565,8 +566,8 @@ impl List {
         *self.inner.disabled.borrow_mut() = rows.into_iter().collect();
     }
 
-    pub(crate) fn set_rows_tab_stop(&self, tab_stop: bool) {
-        self.inner.rows_tab_stop.set(tab_stop);
+    pub(crate) fn set_rows_focus(&self, focus: FocusBehavior) {
+        self.inner.rows_focus.set(focus);
     }
 
     #[must_use]
@@ -607,6 +608,7 @@ impl List {
         let viewport = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:viewport"))
             .style(viewport_style)
+            .focus(FocusBehavior::Tab)
             .on_click(self.inner.select_action.clone())
             .bind_a11y(move |cx| A11yPatch {
                 size_of_set: Some(*cx.read(&count)),
@@ -1131,7 +1133,7 @@ impl List {
             let mut row = NodeBuilder::boxed()
                 .id(format_smolstr!("{key}:row:{index}"))
                 .style(row_style)
-                .tab_stop(inner.rows_tab_stop.get())
+                .focus(inner.rows_focus.get())
                 .bind_style(move |cx| {
                     let selected = cx.read(&selection).contains(index);
                     let hovered = *cx.read(&hovered) == Some(index);
@@ -2966,6 +2968,31 @@ mod ui_tests {
         println!("kit: thumb wheel page_offset={page:.1} list_offset={list:.1}");
         assert_eq!(page, px(0.0), "滚轮落在列表滚动条 thumb 上不得滚外层页面");
         assert_eq!(list, px(48.0), "滚轮必须滚列表自身");
+    }
+
+    #[test]
+    fn the_viewport_is_the_sequential_focus_stop_and_rows_are_programmatic() {
+        let mut harness = harness(3);
+        let window = harness.app.window_id();
+        let viewport = harness.list.viewport_node().expect("viewport");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(viewport),
+            "列表整体只贡献 viewport 一个 Tab 停靠点"
+        );
+        let row = harness
+            .list
+            .row_node(harness.app.app(), 1)
+            .expect("第二行已挂载");
+        assert!(
+            harness.app.app_mut().set_focus(window, Some(row)),
+            "行可被指针/程序聚焦（Programmatic）"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(viewport),
+            "行不占 Tab 停靠点，Tab 从行上继续走回 viewport"
+        );
     }
 }
 

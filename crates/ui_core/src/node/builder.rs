@@ -5,6 +5,7 @@ use smol_str::SmolStr;
 use crate::{
     error::EngineError,
     event::Action,
+    focus::behavior::FocusBehavior,
     layout::{LayoutOverride, MeasureFn, hit_test::HitShape},
     math::LogicalRect,
     node::{
@@ -36,7 +37,7 @@ pub struct NodeBuilder {
     drag: Option<Action>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
-    tab_stop: bool,
+    focus: FocusBehavior,
     hit_focus_skip: crate::node::tree::HitFocusSkip,
 }
 
@@ -64,7 +65,7 @@ impl NodeBuilder {
             drag: None,
             a11y: None,
             bind_a11y: None,
-            tab_stop: true,
+            focus: FocusBehavior::Never,
             hit_focus_skip: crate::node::tree::HitFocusSkip::None,
         }
     }
@@ -87,8 +88,8 @@ impl NodeBuilder {
     }
 
     #[must_use]
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
+    pub fn focus(mut self, focus: FocusBehavior) -> Self {
+        self.focus = focus;
         self
     }
 
@@ -182,6 +183,7 @@ impl NodeBuilder {
         Self {
             kind: NodeKind::Text(Box::new(content)),
             editable: Some(spec),
+            focus: FocusBehavior::Tab,
             ..Self::boxed()
         }
     }
@@ -311,8 +313,8 @@ impl NodeBuilder {
         if let Some(bind_a11y) = self.bind_a11y {
             spec = spec.with_bind_a11y(bind_a11y);
         }
-        if !self.tab_stop {
-            spec = spec.with_tab_stop(false);
+        if self.focus != FocusBehavior::Never {
+            spec = spec.with_focus(self.focus);
         }
         if self.hit_focus_skip != crate::node::tree::HitFocusSkip::None {
             spec = spec.with_hit_focus_skip(self.hit_focus_skip);

@@ -4,6 +4,7 @@ use super::App;
 use crate::{
     error::EngineError,
     event::{Action, InputEvent, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{AnimatedValue, AnimationSpec, Easing, ScrollAxes, ScrollConfig},
     math::{LogicalSize, px},
     node::{
@@ -37,6 +38,7 @@ fn mount_box(app: &mut App, window: WindowId, parent: NodeId) -> NodeId {
     NodeBuilder::boxed()
         .style(style)
         .on_click(Action::custom("focusable"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), parent)
         .expect("node")
 }

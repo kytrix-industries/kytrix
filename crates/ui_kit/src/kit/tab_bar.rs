@@ -10,6 +10,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Event, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
     layout::LayoutOverride,
     math::{LogicalPx, LogicalRect, px},
@@ -306,7 +307,7 @@ impl TabBar {
                     Interactive::new(app, inner.theme.clone(), close_key)
                         .a11y_role(A11yRole::Button)
                         .label(format_smolstr!("Close {}", item.label))
-                        .tab_stop(false)
+                        .focus(FocusBehavior::Never)
                         .role_palette(close_palette())
                         .on_click(move |ctx| {
                             if let Some(callback) = inner_close.on_close.borrow().as_ref() {
@@ -1232,5 +1233,27 @@ mod tests {
         );
         let record = harness.app.drain().expect("idle").clone();
         assert!(!record.rendered, "稳态不得出帧（I3）");
+    }
+
+    #[test]
+    fn the_close_button_does_not_add_a_sequential_focus_stop() {
+        let mut harness = harness(IndicatorAnimation::Fade, true, 2);
+        let window = harness.app.window_id();
+        let tabs = harness.bar.tab_nodes();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(tabs[0]),
+            "第一个 Tab 停靠点是页签本身"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(tabs[1]),
+            "关闭按钮不占停靠点"
+        );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(tabs[0]),
+            "Tab 序在页签之间环绕"
+        );
     }
 }

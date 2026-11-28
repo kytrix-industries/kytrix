@@ -6,6 +6,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Event, InputEvent, PointerButton},
+    focus::behavior::FocusBehavior,
     interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
     math::LogicalPx,
     node::{
@@ -77,7 +78,7 @@ pub struct Interactive {
     action: Option<Action>,
     callback: Option<Rc<dyn Fn(&mut ActionCtx<'_>)>>,
     corner_radii: [LogicalPx; 4],
-    tab_stop: bool,
+    focus: FocusBehavior,
     chrome: bool,
 }
 
@@ -144,7 +145,7 @@ impl Interactive {
             action: None,
             callback: None,
             corner_radii: [CORNER_RADIUS; 4],
-            tab_stop: true,
+            focus: FocusBehavior::Tab,
             chrome: true,
         }
     }
@@ -264,8 +265,8 @@ impl Interactive {
     }
 
     #[must_use]
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
+    pub fn focus(mut self, focus: FocusBehavior) -> Self {
+        self.focus = focus;
         self
     }
 
@@ -429,7 +430,7 @@ impl Interactive {
             .id(format_smolstr!("{}:interactive", inner.key))
             .style(style)
             .paint(paint)
-            .tab_stop(self.tab_stop)
+            .focus(self.focus)
             .bind_style(move |cx| {
                 let (current, last, progress) = {
                     let current = *cx.read(&state);

@@ -5,6 +5,7 @@ use super::{HitFocusSkip, LayoutBox, Node, NodeKind, NodeSpec, NodeTree, layout:
 use crate::{
     error::EngineError,
     event::Action,
+    focus::behavior::{FocusBehavior, FocusDelegate},
     interaction::NodeInteraction,
     layout::{LayoutOverride, MeasureFn},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize},
@@ -34,7 +35,7 @@ pub(crate) fn new() -> NodeTree {
         measure: None,
         hit_shape: None,
         layout_override: None,
-        tab_stop: true,
+        focus: FocusBehavior::Never,
         paint: None,
         content_offset: LogicalPoint::ZERO,
         text_bind: None,
@@ -209,7 +210,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         drag,
         a11y,
         bind_a11y,
-        tab_stop,
+        focus,
         hit_focus_skip,
     } = spec;
     let bound = bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some();
@@ -233,7 +234,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         measure,
         hit_shape: hit_shape.map(Box::new),
         layout_override,
-        tab_stop,
+        focus,
         paint,
         content_offset: LogicalPoint::ZERO,
         text_bind: bind_text,
@@ -682,17 +683,19 @@ pub(crate) fn remove(
     Ok(detached)
 }
 
-pub(crate) fn set_press_focus_target(
+pub(crate) fn set_focus_delegate(
     tree: &mut NodeTree,
     host: NodeId,
-    target: NodeId,
+    delegate: FocusDelegate,
 ) -> Result<(), EngineError> {
     tree.get(host)?;
-    tree.get(target)?;
+    if let FocusDelegate::Node(target) = delegate {
+        tree.get(target)?;
+    }
     let node = tree
         .ensure_interaction(host)
         .ok_or(EngineError::StaleNode { node: host })?;
-    node.press_focus_target = Some(target);
+    node.focus_delegate = Some(delegate);
     Ok(())
 }
 
@@ -724,7 +727,7 @@ impl NodeSpec {
             drag: None,
             a11y: None,
             bind_a11y: None,
-            tab_stop: true,
+            focus: FocusBehavior::Never,
             hit_focus_skip: HitFocusSkip::None,
         }
     }
@@ -742,8 +745,8 @@ impl NodeSpec {
         self
     }
 
-    pub(crate) fn with_tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
+    pub(crate) fn with_focus(mut self, focus: FocusBehavior) -> Self {
+        self.focus = focus;
         self
     }
 

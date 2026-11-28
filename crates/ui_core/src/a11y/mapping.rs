@@ -236,10 +236,9 @@ pub(crate) fn role_by_kind(tree: &NodeTree, node: NodeId, target: &Node) -> A11y
     if is_virtual_row(tree, node) {
         return R::ListBoxOption;
     }
-    if focusable(tree, node)
-        || tree
-            .interaction(node)
-            .is_some_and(|slot| slot.action.is_some())
+    if tree
+        .interaction(node)
+        .is_some_and(|slot| slot.action.is_some())
     {
         return R::Button;
     }
@@ -647,15 +646,16 @@ pub(crate) fn is_disabled(
 mod tests {
     use super::{
         a11y_disabled, a11y_read_only, action_allowed, action_from_accesskit, action_to_accesskit,
-        bounds_of, default_actions, effective_actions, effective_actions_of, is_disabled,
-        is_hidden, is_value_mutation, orientation_to_accesskit, role_by_kind, role_to_accesskit,
-        sort_to_accesskit,
+        bounds_of, default_actions, effective_actions, effective_actions_of, effective_role_of,
+        is_disabled, is_hidden, is_value_mutation, orientation_to_accesskit, role_by_kind,
+        role_to_accesskit, sort_to_accesskit,
     };
     use crate::{
         a11y::{
             A11yAction, A11yLabel, A11yLabelSource, A11yOrientation, A11yOverride, A11yPatch,
             A11yRole, A11ySort,
         },
+        focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollSlot},
         layout::hit_test::HitShape,
         math::{
@@ -1007,6 +1007,7 @@ mod tests {
 
         let clickable = NodeBuilder::boxed()
             .on_click(crate::event::Action::custom("pick"))
+            .focus(FocusBehavior::Tab)
             .build(&mut tree, root)
             .expect("mount");
         let actions = effective_actions(
@@ -1026,6 +1027,47 @@ mod tests {
         let slider = default_actions(A11yRole::Slider);
         assert!(slider.contains(&A11yAction::SetValue));
         assert!(slider.contains(&A11yAction::Increment));
+    }
+
+    #[test]
+    fn focus_only_node_is_not_announced_as_button() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        for behavior in [FocusBehavior::Tab, FocusBehavior::Programmatic] {
+            let node = NodeBuilder::boxed()
+                .focus(behavior)
+                .build(&mut tree, root)
+                .expect("mount");
+            let role = effective_role_of(&tree, node);
+            assert_ne!(
+                role,
+                A11yRole::Button,
+                "{behavior:?} 只声明焦点时不得被推导成 Button"
+            );
+            let actions = effective_actions_of(&tree, node);
+            assert!(
+                actions.contains(&A11yAction::Focus),
+                "可聚焦节点必须宣告 Focus：{actions:?}"
+            );
+            assert!(
+                !actions.contains(&A11yAction::Click),
+                "没有动作能力的节点不得宣告 Click：{actions:?}"
+            );
+        }
+
+        let clickable = NodeBuilder::boxed()
+            .on_click(crate::event::Action::custom("press"))
+            .build(&mut tree, root)
+            .expect("mount");
+        assert_eq!(
+            effective_role_of(&tree, clickable),
+            A11yRole::Button,
+            "动作能力仍然必须推导出 Button"
+        );
+        assert!(
+            effective_actions_of(&tree, clickable).contains(&A11yAction::Click),
+            "动作能力仍然必须宣告 Click"
+        );
     }
 
     #[test]
@@ -1136,6 +1178,7 @@ mod tests {
         let root = tree.root();
         let button = NodeBuilder::boxed()
             .on_click(crate::event::Action::custom("buy"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(smol_str::SmolStr::new_static("买入")),
@@ -1189,6 +1232,7 @@ mod tests {
         let panel = NodeBuilder::boxed().build(&mut tree, root).expect("panel");
         let child = NodeBuilder::boxed()
             .on_click(crate::event::Action::custom("buy"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(smol_str::SmolStr::new_static("买入")),

@@ -1148,12 +1148,14 @@ mod tests {
         let child = NodeBuilder::boxed()
             .style(fixed(px(50.0), px(50.0)))
             .on_click(crate::event::Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(&mut tree, container)
             .expect("挂载成功");
         let active_container = add(&mut tree, root, fixed(px(100.0), px(100.0)));
         let active_child = NodeBuilder::boxed()
             .style(fixed(px(50.0), px(50.0)))
             .on_click(crate::event::Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(&mut tree, active_container)
             .expect("挂载成功");
         tree.set_style_patch_for_test(

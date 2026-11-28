@@ -266,9 +266,7 @@ pub(crate) fn set_owner_focus(
                 Some(modal) => stack.node_in_popup_scope(tree, node, modal),
                 None => stack.node_in_focus_scope(tree, node, owner),
             };
-            in_scope
-                && (focus::focusable(tree, node)
-                    || (focus::editable_focusable(tree, node) && in_scope))
+            in_scope && focus::focusable(tree, node)
         });
         (owner, valid)
     };
@@ -307,12 +305,10 @@ pub(crate) fn next_in_popup_scope(
             Some(modal) => stack.node_in_popup_scope(tree, *node, modal),
             None => owner.is_some_and(|owner| stack.node_in_focus_scope(tree, *node, owner)),
         };
-        in_scope && focus::focusable(tree, *node)
+        in_scope && focus::tab_reachable(tree, *node)
     };
     let order = tree.dfs_ids();
-    let start = from
-        .filter(|from| candidate(from))
-        .and_then(|from| order.iter().position(|node| *node == from));
+    let start = from.and_then(|from| order.iter().position(|node| *node == from));
     let Some(start) = start else {
         return if backwards {
             order.iter().rev().copied().find(candidate)
@@ -345,7 +341,7 @@ pub(crate) fn next_in_owner_scope(
     let tree = target.tree();
     let (owner, _) = stack.focus_owner()?;
     let candidate = |node: &NodeId| {
-        stack.node_in_focus_scope(tree, *node, owner) && focus::focusable(tree, *node)
+        stack.node_in_focus_scope(tree, *node, owner) && focus::tab_reachable(tree, *node)
     };
     let order = tree.dfs_ids();
     let start = from.and_then(|from| order.iter().position(|node| *node == from))?;
@@ -388,7 +384,7 @@ fn next_main_focusable(
 ) -> Option<NodeId> {
     let order = tree.dfs_ids();
     let candidate =
-        |node: &NodeId| stack.enclosing(tree, *node).is_none() && focus::focusable(tree, *node);
+        |node: &NodeId| stack.enclosing(tree, *node).is_none() && focus::tab_reachable(tree, *node);
     let start = from.and_then(|from| order.iter().position(|node| *node == from));
     let Some(start) = start else {
         return if backwards {

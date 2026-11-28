@@ -851,6 +851,7 @@ mod tests {
     use ui_core::{
         a11y::{A11yAction, A11yRole},
         event::{Action, ActionSource, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::{ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
@@ -1009,7 +1010,10 @@ mod tests {
 
         fn focus_trigger(&mut self, dropdown: &Dropdown) {
             let trigger = dropdown.trigger_node().expect("触发器");
-            self.app.app_mut().set_focus(self.window, Some(trigger));
+            assert!(
+                self.app.app_mut().set_focus(self.window, Some(trigger)),
+                "触发器必须是可聚焦的 Tab 停靠点"
+            );
         }
 
         fn key(&mut self, dropdown: &Dropdown, code: KeyCode) {
@@ -1040,7 +1044,7 @@ mod tests {
                 .tree_mut();
             NodeBuilder::boxed()
                 .id(id)
-                .tab_stop(true)
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .layout_override(rect)
                 .build(tree, root)

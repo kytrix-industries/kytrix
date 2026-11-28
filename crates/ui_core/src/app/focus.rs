@@ -60,9 +60,9 @@ pub(crate) fn hovered(app: &App, window: WindowId) -> Option<NodeId> {
 }
 
 fn focusable_target(app: &App, window: WindowId, node: NodeId) -> bool {
-    app.windows.get(&window).is_some_and(|target| {
-        focus::focusable(target.tree(), node) || focus::editable_focusable(target.tree(), node)
-    })
+    app.windows
+        .get(&window)
+        .is_some_and(|target| focus::focusable(target.tree(), node))
 }
 
 pub(crate) fn set_focus_with_options(

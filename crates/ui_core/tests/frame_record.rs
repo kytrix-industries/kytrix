@@ -271,6 +271,7 @@ fn idle_frames_still_record_the_a11y_snapshot() {
     let button = NodeBuilder::boxed()
         .layout_override(LABEL)
         .on_click(ui_core::event::Action::custom("press"))
+        .focus(ui_core::focus::behavior::FocusBehavior::Tab)
         .a11y(ui_core::a11y::A11yOverride {
             label: Some(smol_str::SmolStr::new_static("提交")),
             ..ui_core::a11y::A11yOverride::default()

@@ -5,6 +5,7 @@ use smol_str::SmolStr;
 use crate::{
     a11y::{A11yOverride, A11yRole, A11yTreeSnapshot},
     event::{Action, ActionSource, Event, ImeEvent, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     interaction::{DragPhase, ScrollAxes, ScrollConfig},
     math::{DevicePixelRatio, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, dp, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
@@ -134,6 +135,7 @@ fn scenario_button_click_and_pointer_cancel() -> ScenarioReport {
                 ..StylePatch::default()
             })
             .on_click(Action::custom("smoke.button.press"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(SmolStr::new_static("确认")),
@@ -305,6 +307,7 @@ fn scenario_text_input_keyboard_and_ime() -> ScenarioReport {
                 ..A11yOverride::default()
             })
             .on_click(Action::custom("smoke.input.focus"))
+            .focus(FocusBehavior::Tab)
             .id("input"),
     );
     let text_node = {
@@ -321,7 +324,7 @@ fn scenario_text_input_keyboard_and_ime() -> ScenarioReport {
     let window = app.window_id();
     assert!(
         app.app_mut().set_focus(window, Some(input)),
-        "输入框必须可获得焦点（声明了动作 ⇒ 可聚焦）"
+        "输入框必须可获得焦点（声明了焦点行为 ⇒ 可聚焦）"
     );
     frame(&mut app);
     let before = read_pixels(&app);
@@ -867,6 +870,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                     ..StylePatch::default()
                 })
                 .on_click(action.clone())
+                .focus(FocusBehavior::Tab)
                 .a11y(A11yOverride {
                     role: Some(A11yRole::Button),
                     label: Some(SmolStr::new_static(match slot {
@@ -994,6 +998,7 @@ fn scenario_focus_tab_and_modal_trap() -> ScenarioReport {
                     ..StylePatch::default()
                 })
                 .on_click(action.clone())
+                .focus(FocusBehavior::Tab)
                 .id(match slot {
                     2 => "modal.m1",
                     _ => "modal.m2",
@@ -1143,6 +1148,7 @@ fn scenario_click_button_has_no_ring() -> ScenarioReport {
                 ..StylePatch::default()
             })
             .on_click(Action::custom("smoke.ring.click"))
+            .focus(FocusBehavior::Tab)
             .id("ring.click"),
     );
     let window = app.window_id();
@@ -1216,6 +1222,7 @@ fn scenario_tab_button_has_ring() -> ScenarioReport {
                 ..StylePatch::default()
             })
             .on_click(Action::custom("smoke.ring.tab"))
+            .focus(FocusBehavior::Tab)
             .id("ring.tab"),
     );
     let window = app.window_id();
@@ -1299,8 +1306,8 @@ fn scenario_click_input_has_ring() -> ScenarioReport {
         .window_mut(window)
         .expect("window")
         .tree_mut()
-        .set_press_focus_target(shell, editable)
-        .expect("press host");
+        .set_focus_delegate(shell, crate::focus::behavior::FocusDelegate::Node(editable))
+        .expect("focus delegate");
     frame(&mut app);
 
     key(&mut app, KeyCode::Tab, Modifiers::empty());
@@ -1345,6 +1352,7 @@ fn scenario_window_deactivation_hides_ring() -> ScenarioReport {
                 ..StylePatch::default()
             })
             .on_click(Action::custom("smoke.ring.window"))
+            .focus(FocusBehavior::Tab)
             .id("ring.window"),
     );
     let window = app.window_id();
@@ -1404,6 +1412,7 @@ fn scenario_a11y_tree_with_focus() -> ScenarioReport {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("smoke.a11y.button"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::Button),
                 label: Some(SmolStr::new_static("提交")),
@@ -1421,6 +1430,7 @@ fn scenario_a11y_tree_with_focus() -> ScenarioReport {
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("smoke.a11y.input"))
+            .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::TextInput),
                 label: Some(SmolStr::new_static("搜索")),

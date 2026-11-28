@@ -826,6 +826,7 @@ mod tests {
         let node = NodeBuilder::boxed()
             .layout_override(LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)))
             .on_click(Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("mount");
         let hits = Rc::new(Cell::new(0));
@@ -846,6 +847,7 @@ mod tests {
         let root = app.window(window).expect("window").tree().root();
         let node = NodeBuilder::boxed()
             .on_click(Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("mount");
 
@@ -874,11 +876,37 @@ mod tests {
     }
 
     #[test]
+    fn a11y_focus_accepts_a_programmatic_only_node() {
+        let (_runtime, mut app, window) = setup();
+        let root = app.window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .focus(crate::focus::behavior::FocusBehavior::Programmatic)
+            .build(app.window_mut(window).expect("window").tree_mut(), root)
+            .expect("mount");
+        assert!(
+            !crate::interaction::focus::tab_reachable(
+                app.window(window).expect("window").tree(),
+                node
+            ),
+            "前置：Programmatic 不进 Tab 序"
+        );
+
+        dispatch_request(&mut app, window, AkAction::Focus, node, None);
+
+        assert_eq!(
+            app.focused(window),
+            Some(node),
+            "AT Focus 必须接受 Programmatic"
+        );
+    }
+
+    #[test]
     fn a11y_focus_wakes_the_event_loop() {
         let (_runtime, mut app, window) = setup();
         let root = app.window(window).expect("window").tree().root();
         let node = NodeBuilder::boxed()
             .on_click(Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("mount");
         let _ = app.dispatcher().take_frame_wake();
@@ -1880,6 +1908,7 @@ mod tests {
         let root = app.window(window).expect("window").tree().root();
         let node = NodeBuilder::boxed()
             .on_click(Action::custom("focus"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(crate::a11y::A11yRole::TextInput),
                 label: Some(SmolStr::new_static("搜索")),
@@ -1955,6 +1984,7 @@ mod tests {
         };
         let node = NodeBuilder::boxed()
             .on_click(Action::custom("focus"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(crate::a11y::A11yRole::TextInput),
                 label: Some(SmolStr::new_static("搜索")),
@@ -2134,6 +2164,7 @@ mod tests {
         let root = app.window(window).expect("window").tree().root();
         let button = NodeBuilder::boxed()
             .on_click(Action::custom("press"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
             .a11y(A11yOverride {
                 label: Some(SmolStr::new_static("下单")),
                 ..A11yOverride::default()

@@ -250,14 +250,16 @@ pub(crate) fn on_pointer_down(
     update_hover(app, window, hit.map(|result| result.node));
     if button.is_primary()
         && let Some(result) = hit
-        && let Some(enabled) = app.windows.get(&window).and_then(|target| {
-            target
-                .tree()
-                .editable(result.node)
-                .map(|editable| !editable.spec().disabled)
-        })
+        && app
+            .windows
+            .get(&window)
+            .is_some_and(|target| target.tree().editable(result.node).is_some())
     {
-        if enabled {
+        if app
+            .windows
+            .get(&window)
+            .is_some_and(|target| focus::focusable(target.tree(), result.node))
+        {
             let count = if modifiers.is_empty() {
                 app.click_count(window, result.node, position, button, timestamp)
             } else {

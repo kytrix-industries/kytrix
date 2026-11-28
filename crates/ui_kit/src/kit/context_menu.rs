@@ -328,6 +328,7 @@ mod tests {
     use ui_core::{
         a11y::A11yRole,
         event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::ScrollConfig,
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
@@ -913,7 +914,7 @@ mod tests {
         harness.app.app_mut().on_action(action.clone(), move |_| {});
         NodeBuilder::boxed()
             .id(id)
-            .tab_stop(true)
+            .focus(FocusBehavior::Tab)
             .on_click(action)
             .layout_override(rect)
             .build(
@@ -1111,10 +1112,18 @@ mod tests {
             .expect("首次绑定");
         menu.bind_trigger(harness.app.app_mut(), harness.window, trigger)
             .expect("重复绑定");
-        let _ = harness
-            .app
-            .app_mut()
-            .set_focus(harness.window, Some(trigger));
+        assert!(
+            harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(trigger)),
+            "触发节点必须是可聚焦的 Tab 停靠点"
+        );
+        assert_eq!(
+            harness.app.app().focused(harness.window),
+            Some(trigger),
+            "重复绑定前焦点必须落在触发节点上"
+        );
         let _ = harness
             .app
             .inject(InputEvent::key_down(KeyCode::F10, Modifiers::SHIFT));

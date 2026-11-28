@@ -72,7 +72,6 @@ pub struct ScrollbarOptions {
     pub min_thumb: LogicalPx,
     pub mode: ScrollbarMode,
     pub inset: LogicalPx,
-    pub tab_stop: bool,
 }
 
 impl Default for ScrollbarOptions {
@@ -83,7 +82,6 @@ impl Default for ScrollbarOptions {
             min_thumb: px(20.0),
             mode: ScrollbarMode::Always,
             inset: LogicalPx::ZERO,
-            tab_stop: true,
         }
     }
 }
@@ -104,12 +102,6 @@ impl ScrollbarOptions {
     #[must_use]
     pub fn inset(mut self, inset: LogicalPx) -> Self {
         self.inset = inset.max(LogicalPx::ZERO);
-        self
-    }
-
-    #[must_use]
-    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.tab_stop = tab_stop;
         self
     }
 }
@@ -206,7 +198,6 @@ impl ScrollBar {
         let track = NodeBuilder::boxed()
             .id(format_smolstr!("{}:track", inner.key))
             .style(track_style.build())
-            .tab_stop(inner.options.tab_stop)
             .on_click(inner.track_action.clone())
             .build(tree, parent)?;
         let initial = match inner.axis {
@@ -230,7 +221,6 @@ impl ScrollBar {
         let thumb = NodeBuilder::boxed()
             .id(format_smolstr!("{}:thumb", inner.key))
             .layout_override(initial)
-            .tab_stop(inner.options.tab_stop)
             .paint(
                 PaintBuilder::new()
                     .rounded(inner.options.corner_radius)
@@ -847,6 +837,7 @@ mod ui_tests {
     use ui_core::{
         error::EngineError,
         event::{Action, InputEvent, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
@@ -1866,5 +1857,46 @@ mod ui_tests {
         assert!(bar.thumb_rect(app.app()).is_some());
         assert!(bar.release(app.app_mut()) > 0);
         assert_eq!(bar.release(app.app_mut()), 0, "重复释放幂等");
+    }
+
+    #[test]
+    fn the_scrollbar_never_joins_the_tab_order_and_never_takes_focus() {
+        let mut harness = harness(ScrollbarMode::Always);
+        let window = harness.app.window_id();
+        let root = harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .root();
+        let button = {
+            let tree = harness
+                .app
+                .app_mut()
+                .window_mut(window)
+                .expect("window")
+                .tree_mut();
+            NodeBuilder::boxed()
+                .id("focusable")
+                .focus(FocusBehavior::Tab)
+                .on_click(Action::custom("focusable.click"))
+                .build(tree, root)
+                .expect("按钮")
+        };
+        let (track, thumb) = harness.bar.nodes();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(button),
+            "track/thumb 都不占 Tab 停靠点"
+        );
+        assert!(
+            !harness.app.app_mut().set_focus(window, track),
+            "track 永不聚焦"
+        );
+        assert!(
+            !harness.app.app_mut().set_focus(window, thumb),
+            "thumb 永不聚焦"
+        );
     }
 }

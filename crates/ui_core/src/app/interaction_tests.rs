@@ -11,6 +11,7 @@ use crate::{
         Action, ActionSource, Event, InputEvent, KeyBinding, KeyCode, KeyState, Modifiers,
         PointerButton, ScrollPhase, ScrollUnit,
     },
+    focus::behavior::FocusBehavior,
     interaction::{
         AnimatedValue, AnimationSpec, DragPhase, Easing, InputThresholds, ScrollAxes, ScrollConfig,
         ScrollHandle, VirtualListConfig,
@@ -315,6 +316,7 @@ fn click_dispatches_the_action_and_marks_only_the_target() {
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(80.0), px(40.0)))
         .paint(background())
         .on_click(Action::custom("hit"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     let tree = app.window_mut(window).expect("window").tree_mut();
@@ -381,6 +383,7 @@ fn enter_activates_the_focused_node() {
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)))
         .on_action(Action::custom("activate"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -441,11 +444,13 @@ fn tab_moves_focus_and_marks_a11y_only() {
     let first = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("a"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     let second = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(60.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("b"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -493,6 +498,7 @@ fn focus_ring_marks_paint() {
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("a"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     let _ = app
@@ -532,6 +538,7 @@ fn focus_ring_only_change_repaints_without_relayout() {
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("a"))
+        .focus(FocusBehavior::Tab)
         .bind_style(move |cx| StylePatch {
             focus_ring: cx
                 .read(&ringed)
@@ -2122,11 +2129,13 @@ fn stale_focus_is_cleared_and_tab_recovers() {
     let first = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("a"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     let second = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(60.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("b"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -2286,6 +2295,7 @@ fn key_modifiers_reach_the_handler() {
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_action(Action::custom("activate"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -2507,6 +2517,7 @@ fn moving_past_the_drag_threshold_suppresses_the_click() {
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)))
         .paint(background())
         .on_click(Action::custom("hit"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -2618,6 +2629,7 @@ fn auto_repeat_neither_fires_bindings_nor_activation() {
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_action(Action::custom("activate"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -2657,12 +2669,14 @@ fn secondary_button_neither_clicks_nor_takes_focus() {
     let other = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("other"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     let target = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(100.0), px(0.0), px(60.0), px(60.0)))
         .paint(background())
         .on_click(Action::custom("hit"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -2813,6 +2827,7 @@ fn a_press_below_the_drag_threshold_is_a_click() {
     let grip = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(100.0), px(0.0), px(60.0), px(100.0)))
         .on_click(Action::custom("click"))
+        .focus(FocusBehavior::Tab)
         .on_drag(Action::custom("split"))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -2941,6 +2956,7 @@ fn key_up_lands_and_arrow_keys_scroll_the_focused_container() {
     let button = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(
             app.window_mut(window).expect("window").tree_mut(),
             container,
@@ -3041,11 +3057,13 @@ fn keyboard_scrolls_focused_container_through_proxy() {
     let track = NodeBuilder::boxed()
         .style(StyleBuilder::new().size(px(20.0), px(80.0)).build())
         .on_click(Action::custom("track"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), page)
         .expect("track");
     let thumb = NodeBuilder::boxed()
         .style(StyleBuilder::new().size(px(20.0), px(20.0)).build())
         .on_click(Action::custom("thumb"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), track)
         .expect("thumb");
     app.set_scroll_proxy(window, track, Some(pane))
@@ -3093,11 +3111,13 @@ fn keyboard_both_axis_mapping_and_bar_focus_proxy() {
     let row = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), pane)
         .expect("row");
     let track = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(180.0), px(0.0), px(20.0), px(80.0)))
         .on_click(Action::custom("bar"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("track");
     app.set_scroll_proxy(window, track, Some(pane))
@@ -3180,6 +3200,7 @@ fn keyboard_page_falls_through_horizontal_inner_to_vertical_page() {
     );
     let row = NodeBuilder::boxed()
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), inner)
         .expect("row");
     frame(&mut app, window);
@@ -3236,6 +3257,7 @@ fn keyboard_arrow_down_falls_through_horizontal_inner_to_vertical_page() {
     );
     let row = NodeBuilder::boxed()
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), inner)
         .expect("row");
     frame(&mut app, window);
@@ -3288,6 +3310,7 @@ fn keyboard_skips_hidden_and_disabled_scroll_candidates() {
     );
     let row = NodeBuilder::boxed()
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), inner)
         .expect("row");
     frame(&mut app, window);
@@ -3368,6 +3391,7 @@ fn keyboard_page_down_falls_back_to_horizontal_when_chain_has_no_vertical() {
     );
     let row = NodeBuilder::boxed()
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), inner)
         .expect("row");
     frame(&mut app, window);
@@ -3409,6 +3433,7 @@ fn keyboard_boundary_does_not_chain_to_the_outer_container() {
     );
     let row = NodeBuilder::boxed()
         .on_click(Action::custom("row"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), inner)
         .expect("row");
     frame(&mut app, window);
@@ -3463,6 +3488,7 @@ fn click_count_uses_the_event_time_stamp() {
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0)))
         .paint(background())
         .on_click(Action::custom("hit"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -3569,6 +3595,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
                 let ok = NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(60.0), px(24.0)).build())
                     .on_click(Action::custom("modal.ok"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), content)?;
                 created.set(Some(ok));
                 Ok(())
@@ -3611,6 +3638,7 @@ fn enter_cannot_activate_a_background_button_behind_a_modal() {
     let background = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(100.0), px(40.0)))
         .on_click(Action::custom("background"))
+        .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     frame(&mut app, window);
@@ -3637,6 +3665,7 @@ fn enter_cannot_activate_a_background_button_behind_a_modal() {
                 let ok = NodeBuilder::boxed()
                     .style(StyleBuilder::new().size(px(60.0), px(24.0)).build())
                     .on_click(Action::custom("modal.ok"))
+                    .focus(FocusBehavior::Tab)
                     .build(app.window_mut(window).expect("window").tree_mut(), content)?;
                 created.set(Some(ok));
                 Ok(())

@@ -11,6 +11,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::Action,
+    focus::behavior::FocusDelegate,
     interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalPx, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
@@ -301,7 +302,6 @@ pub fn build(
         .style(root_style)
         .paint(root_paint)
         .id(format_smolstr!("{name}.root"))
-        .tab_stop(false)
         .bind_style(move |cx| {
             let state = cx.read(&style_state);
             let focus = cx.focus();
@@ -361,7 +361,6 @@ pub fn build(
     let viewport = NodeBuilder::boxed()
         .style(viewport_style)
         .id(format_smolstr!("{name}.viewport"))
-        .tab_stop(false)
         .build(tree, root)
         .expect("input: viewport mounts under the fresh root");
 
@@ -409,7 +408,7 @@ pub fn build(
         .bind_style(move |cx| {
             cx.read(&style_state);
             StylePatch {
-                interactive: Some(!disabled),
+                interactive: disabled.then_some(false),
                 cursor: Some(if disabled {
                     ui_core::paint::style::Cursor::NotAllowed
                 } else {
@@ -420,7 +419,7 @@ pub fn build(
         })
         .build(tree, viewport)
         .expect("input: editable text mounts under the fresh viewport");
-    tree.set_press_focus_target(root, editable)
+    tree.set_focus_delegate(root, FocusDelegate::Node(editable))
         .expect("input: the press host targets the editable it just built");
 
     InputNode {
@@ -673,10 +672,7 @@ impl InputNode {
             self.theme.clone(),
             format_smolstr!("{}.scrollbar", self.spec.name),
             ScrollbarAxis::Vertical,
-            ScrollbarOptions::default()
-                .hover()
-                .inset(size.padding_x)
-                .tab_stop(false),
+            ScrollbarOptions::default().hover().inset(size.padding_x),
         );
         {
             let Some(target) = app.window_mut(window) else {
@@ -1020,6 +1016,7 @@ mod tests {
         app::App,
         error::EngineError,
         event::{Action, ImeEvent, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalPx, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeKind},
@@ -1519,6 +1516,25 @@ mod tests {
     }
 
     #[test]
+    fn a_clearable_input_keeps_the_clear_button_as_its_own_focus_stop() {
+        let mut harness = harness(spec(), "text");
+        assert!(harness.node.set_clearable(harness.app.app_mut(), true));
+        harness.drain();
+        let window = harness.window();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(harness.node.editable),
+            "输入控件自身的唯一停靠点是 editable（root/viewport/滚动条不占）"
+        );
+        let clear = harness.clear_button_node();
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(clear),
+            "清空按钮是独立 Button，仍占自己的停靠点（清除功能的唯一键盘路径）"
+        );
+    }
+
+    #[test]
     fn blur_dispatches_the_submit_action_once() {
         let hits = Rc::new(Cell::new(0));
         let submit = Action::Custom(SmolStr::new_static("test.submit"));
@@ -1716,6 +1732,7 @@ mod tests {
             .tree()
             .root();
         let before = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
             .on_click(Action::custom("test.tab.before"))
             .build(
                 harness
@@ -1728,6 +1745,7 @@ mod tests {
             )
             .expect("前置按钮");
         let after = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
             .on_click(Action::custom("test.tab.after"))
             .build(
                 harness
@@ -1759,14 +1777,36 @@ mod tests {
     }
 
     #[test]
-    fn the_input_contributes_exactly_one_tab_stop() {
+    fn the_input_contributes_exactly_one_sequential_focus_stop() {
         let mut single = harness(spec(), "");
         tab_cycle_around_input(&mut single);
         let mut multiline = harness(multiline_spec(Some(3)), "");
         tab_cycle_around_input(&mut multiline);
+        let scrollbar = multiline
+            .node
+            .scrollbar
+            .borrow()
+            .clone()
+            .expect("前置：多行输入带 overlay 滚动条（其节点也不得进入 Tab 序）");
+        let window = multiline.window();
+        let root = multiline.node.root;
+        let viewport = multiline.node.viewport;
         assert!(
-            multiline.node.scrollbar.borrow().is_some(),
-            "前置：多行输入带 overlay 滚动条（其节点也不得进入 Tab 序）"
+            !multiline.app.app_mut().set_focus(window, Some(root)),
+            "root 是焦点委托宿主，自身不是焦点目标"
+        );
+        assert!(
+            !multiline.app.app_mut().set_focus(window, Some(viewport)),
+            "viewport 只是布局容器"
+        );
+        let (track, thumb) = scrollbar.nodes();
+        assert!(
+            !multiline.app.app_mut().set_focus(window, track),
+            "滚动条 track 永不进焦点"
+        );
+        assert!(
+            !multiline.app.app_mut().set_focus(window, thumb),
+            "滚动条 thumb 永不进焦点"
         );
     }
 
@@ -2883,19 +2923,28 @@ mod tests {
             }
         };
 
-        app.app_mut().set_focus(window, Some(first.editable));
+        assert!(
+            app.app_mut().set_focus(window, Some(first.editable)),
+            "the first field must be focusable"
+        );
         settle(&mut app);
         assert!(
             app.app().ime_enabled(window),
             "the field the focus landed on asks for the IME"
         );
-        app.app_mut().set_focus(window, Some(second.editable));
+        assert!(
+            app.app_mut().set_focus(window, Some(second.editable)),
+            "the second field must be focusable"
+        );
         settle(&mut app);
         assert!(
             app.app().ime_enabled(window),
             "the field that took the focus next asks for the IME"
         );
-        app.app_mut().set_focus(window, Some(first.editable));
+        assert!(
+            app.app_mut().set_focus(window, Some(first.editable)),
+            "the first field must take the focus back"
+        );
         settle(&mut app);
         assert!(
             app.app().ime_enabled(window),
@@ -2959,6 +3008,7 @@ mod tests {
             .tree()
             .root();
         let button = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
             .on_click(Action::custom("test.ime.non-editable"))
             .build(
                 harness

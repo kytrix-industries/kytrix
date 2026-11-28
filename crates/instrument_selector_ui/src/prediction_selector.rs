@@ -30,6 +30,7 @@ use ui_core::{
     app::{App, AppHandle},
     error::EngineError,
     event::Action,
+    focus::behavior::FocusBehavior,
     math::{LogicalPx, px},
     node::{
         builder::NodeBuilder,
@@ -1667,6 +1668,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                     }),
                     ..StylePatch::default()
                 })
+                .focus(FocusBehavior::Tab)
                 .on_click(action)
                 .build(tree, parent)
         });

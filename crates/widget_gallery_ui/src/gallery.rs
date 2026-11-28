@@ -12,6 +12,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, KeyBinding, KeyCode, Modifiers},
+    focus::behavior::FocusBehavior,
     interaction::{ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalSize, px},
     node::{
@@ -1210,6 +1211,7 @@ fn build_row(
                 .build(),
         )
         .paint(PaintBuilder::new().rounded(px(8.0)).build())
+        .focus(FocusBehavior::Tab)
         .on_click(row_action.clone())
         .a11y(A11yOverride {
             role: Some(A11yRole::Button),

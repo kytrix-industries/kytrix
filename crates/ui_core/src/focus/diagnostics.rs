@@ -1,4 +1,4 @@
-use crate::{node::id::NodeId, window::Window};
+use crate::{focus::behavior::FocusBehavior, node::id::NodeId, window::Window};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FocusDiagnostic {
@@ -10,17 +10,28 @@ pub struct FocusDiagnostic {
 pub enum FocusDiagnosticKind {
     MissingRing,
     ZeroAreaFocused,
+    FocusableDelegateHost,
 }
 
 pub(crate) fn collect(window: &Window) -> Vec<FocusDiagnostic> {
-    let Some(node) = window.effective_focus() else {
-        return Vec::new();
-    };
     let tree = window.tree();
-    let Ok(target) = tree.get(node) else {
-        return Vec::new();
-    };
     let mut diagnostics = Vec::with_capacity(2);
+    for node in tree.dfs_ids() {
+        if tree.get(node).is_ok_and(|target| {
+            target.focus_delegate().is_some() && target.focus() != FocusBehavior::Never
+        }) {
+            diagnostics.push(FocusDiagnostic {
+                node,
+                kind: FocusDiagnosticKind::FocusableDelegateHost,
+            });
+        }
+    }
+    let Some(node) = window.effective_focus() else {
+        return diagnostics;
+    };
+    let Ok(target) = tree.get(node) else {
+        return diagnostics;
+    };
     if crate::focus::visible::ring_host(tree, node).is_none() {
         diagnostics.push(FocusDiagnostic {
             node,
@@ -41,6 +52,7 @@ mod tests {
     use super::{FocusDiagnostic, FocusDiagnosticKind, collect};
     use crate::{
         event::Action,
+        focus::behavior::{FocusBehavior, FocusDelegate},
         math::{LogicalEdges, LogicalRect, px},
         node::{builder::NodeBuilder, id::NodeId, tree::LayoutBox},
         paint::{
@@ -104,6 +116,31 @@ mod tests {
                 node,
                 kind: FocusDiagnosticKind::MissingRing
             }]
+        );
+    }
+
+    #[test]
+    fn a_focusable_delegate_host_is_reported_and_a_never_host_is_not() {
+        let mut window = window();
+        let tree = window.tree_mut();
+        let root = tree.root();
+        let focusable_host = NodeBuilder::boxed()
+            .focus(FocusBehavior::Tab)
+            .build(tree, root)
+            .expect("挂载可聚焦宿主");
+        tree.set_focus_delegate(focusable_host, FocusDelegate::Auto)
+            .expect("登记焦点代理");
+        let never_host = NodeBuilder::boxed().build(tree, root).expect("挂载宿主");
+        tree.set_focus_delegate(never_host, FocusDelegate::Auto)
+            .expect("登记焦点代理");
+
+        assert_eq!(
+            collect(&window),
+            vec![FocusDiagnostic {
+                node: focusable_host,
+                kind: FocusDiagnosticKind::FocusableDelegateHost
+            }],
+            "可聚焦宿主声明 delegate 必须报诊断，Never 宿主不报"
         );
     }
 
