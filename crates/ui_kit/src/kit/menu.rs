@@ -246,6 +246,7 @@ impl ItemPanel {
             padding_y: LogicalPx::ZERO,
             row_stretch: true,
             scrollbar: true,
+            scroll_tab_stops: true,
             separator: false,
             content_width: None,
         };

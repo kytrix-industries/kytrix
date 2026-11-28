@@ -21,7 +21,6 @@ use crate::{
     network::{Config as NetworkConfig, NetworkRouteGeneration, NetworkRuntimeGenerations},
     time_zone::DataTimeZone,
     translation::TranslationConfig,
-    ui::UiConfig,
     workspace::WorkspacesConfig,
 };
 
@@ -73,8 +72,6 @@ pub struct Config {
     #[serde(default)]
     pub language: Language,
     #[serde(default)]
-    pub ui: UiConfig,
-    #[serde(default)]
     pub data_time_zone: DataTimeZone,
     #[serde(default)]
     pub account: Option<AccountConfig>,
@@ -101,7 +98,6 @@ impl PartialEq for Config {
     fn eq(&self, other: &Self) -> bool {
         self.appearance == other.appearance
             && self.language == other.language
-            && self.ui == other.ui
             && self.data_time_zone == other.data_time_zone
             && self.account == other.account
             && self.avatar == other.avatar
@@ -427,7 +423,6 @@ impl Config {
         let Config {
             appearance: previous_appearance,
             language: previous_language,
-            ui: UiConfig { .. },
             data_time_zone: previous_data_time_zone,
             account: previous_account,
             avatar: previous_avatar,
@@ -506,7 +501,6 @@ impl Default for Config {
         Self {
             appearance: Appearance::System,
             language: Language::default(),
-            ui: UiConfig::default(),
             data_time_zone: DataTimeZone::default(),
             account: None,
             avatar: None,
@@ -554,7 +548,6 @@ mod tests {
             AccountConfig, AccountWalletKind, Appearance, Config, Language, ReplaceProxyError,
         },
         time_zone::DataTimeZone,
-        ui::{SidebarMode, UiConfig},
         workspace::{WorkspaceConfig, WorkspaceLayout, WorkspacesConfig},
     };
 
@@ -1164,6 +1157,18 @@ mod tests {
             serde_json::from_value::<Config>(serialized).expect("config should deserialize"),
             config
         );
+    }
+
+    #[test]
+    fn a_file_with_a_removed_ui_section_should_still_decode() {
+        let mut json = serde_json::to_value(Config::default()).expect("config should serialize");
+        json.as_object_mut()
+            .expect("config serializes as an object")
+            .insert("ui".into(), json!({ "sidebar": "Full" }));
+
+        let decoded: Config = serde_json::from_value(json).expect("the file should decode");
+
+        assert_eq!(decoded, Config::default());
     }
 
     #[test]
@@ -1832,23 +1837,6 @@ mod tests {
     }
 
     #[test]
-    fn a_config_without_ui_should_decode_as_the_full_sidebar() {
-        let mut json = serde_json::to_value(configured_settings())
-            .expect("configured settings should serialize");
-        let serialized_sidebar = json["ui"]["sidebar"].clone();
-        json.as_object_mut()
-            .expect("config should serialize as an object")
-            .remove("ui");
-
-        let decoded: Config = serde_json::from_value(json)
-            .expect("a config without interface settings should decode");
-
-        assert_eq!(serialized_sidebar, json!("full"));
-        assert_eq!(decoded.ui.sidebar, SidebarMode::Full);
-        assert_eq!(decoded.ui, UiConfig::default());
-    }
-
-    #[test]
     fn default_data_time_zone_should_be_utc() {
         assert_eq!(Config::default().data_time_zone, DataTimeZone::UTC);
     }
@@ -1943,27 +1931,6 @@ mod tests {
 
         assert_ne!(with_workspace("Workspace 1"), with_workspace("Workspace 2"));
         assert_ne!(Config::default(), with_workspace("Workspace 1"));
-    }
-
-    #[test]
-    fn config_equality_should_notice_a_sidebar_change() {
-        let hidden = Config {
-            ui: UiConfig {
-                sidebar: SidebarMode::Hidden,
-            },
-            ..Config::default()
-        };
-
-        assert_ne!(Config::default(), hidden);
-        assert_ne!(
-            hidden,
-            Config {
-                ui: UiConfig {
-                    sidebar: SidebarMode::IconOnly,
-                },
-                ..Config::default()
-            }
-        );
     }
 
     #[test]
@@ -2451,16 +2418,6 @@ mod tests {
         };
 
         assert_ne!(changed, previous, "a workspace write is a real difference");
-        assert_eq!(changed.changes_since(&previous), ConfigChangeSet::default());
-    }
-
-    #[test]
-    fn a_sidebar_only_change_should_report_nothing() {
-        let previous = configured_settings();
-        let mut changed = previous.clone();
-        changed.ui.sidebar = SidebarMode::Hidden;
-
-        assert_ne!(changed, previous, "a sidebar write is a real difference");
         assert_eq!(changed.changes_since(&previous), ConfigChangeSet::default());
     }
 

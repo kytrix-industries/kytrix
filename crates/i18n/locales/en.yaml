@@ -1157,12 +1157,7 @@ window:
     split_keep_left: Split then keep on the left
     split_keep_right: Split then keep on the right
     split_keep_top: Split then keep on the top
-  sidebar:
-    delete: Delete
-    menu: Workspace menu
-    rename: Rename
-    settings: Settings
-    toggle: Toggle sidebar
+  settings: Settings
   system:
     close: Close
     maximize: Maximize
@@ -1187,13 +1182,16 @@ window:
     add: Add New Workspace
     add_message: <p align="center">Name the new workspace.</p>
     add_title: Add Workspace
-    close: Close workspace
+    current: Current workspace
     default_name: Workspace %{index}
+    delete: Delete
     delete_message: '<p align="center">Delete the workspace "%{name}"? Its pane layout is deleted with it.</p>'
     delete_title: Delete Workspace
+    menu: Workspace menu
     name_exists: <p align="center">Another workspace already uses this name</p>
     name_placeholder: Workspace name
     name_required: <p align="center">Enter a workspace name</p>
+    rename: Rename
     rename_message: '<p align="center">Enter the new name of "%{name}".</p>'
     rename_title: Rename Workspace
 settings_ui:

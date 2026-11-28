@@ -316,6 +316,7 @@ impl Table {
                 padding_y: LogicalPx::ZERO,
                 row_stretch: fixed_rows,
                 scrollbar: false,
+                scroll_tab_stops: true,
                 separator: false,
                 content_width: list_content_width,
             },

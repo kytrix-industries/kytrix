@@ -19,8 +19,7 @@ use super::{
     dialogs::{AlertCopy, Dialogs, NameAlert},
     intent::{Intent, IntentQueue},
     metrics,
-    pages::Pages,
-    sidebar::Sidebar,
+    pages::{Page, Pages},
     title_bar::TitleBar,
     ui,
     workspaces::Workspaces,
@@ -31,7 +30,6 @@ pub(crate) struct Shell {
     composition: Rc<Composition>,
     window: WindowId,
     title_bar: TitleBar,
-    sidebar: Sidebar,
     pages: Pages,
     workspaces: Workspaces,
     dialogs: Dialogs,
@@ -66,15 +64,6 @@ impl Shell {
             let _ = composition.write_workspaces(app, workspaces.config());
         }
         let intents = ui::intents();
-        let sidebar = Sidebar::build(
-            app,
-            window,
-            root,
-            &composition,
-            composition.hub.read(|config| config.ui.sidebar),
-            Rc::clone(&intents),
-            &workspaces,
-        )?;
         let page_column = ui::container(
             app,
             window,
@@ -105,14 +94,20 @@ impl Shell {
             &workspaces,
         )?;
         let stage_dirty = pages.stage().dirty_flag();
-        let title_bar = TitleBar::build(app, window, root, &composition, Rc::clone(&intents))?;
+        let title_bar = TitleBar::build(
+            app,
+            window,
+            root,
+            &composition,
+            Rc::clone(&intents),
+            &workspaces,
+        )?;
         let dialogs = Dialogs::new(window, &composition);
 
         Ok(Self {
             composition,
             window,
             title_bar,
-            sidebar,
             pages,
             workspaces,
             dialogs,
@@ -198,8 +193,7 @@ impl Shell {
 
         self.composition.sync_catalog_generation(app);
         self.composition.sync_downloads(app);
-        self.title_bar.sync(app)?;
-        self.sidebar.sync(app, &self.workspaces)?;
+        self.title_bar.sync(app, &self.workspaces)?;
         self.pages.sync(app, &self.composition)?;
         self.dialogs.sync(app);
         if let Some(reason) = self.pages.take_write_failure() {
@@ -222,7 +216,6 @@ impl Shell {
             _ => {}
         }
         self.title_bar.dispatch(app, event);
-        self.sidebar.dispatch(app, event);
         self.pages.dispatch(app, event);
         self.dialogs.dispatch(app, event);
     }
@@ -235,12 +228,7 @@ impl Shell {
         }
         match intent {
             Intent::CloseWindow => self.close(app),
-            Intent::ToggleSidebar => {
-                let mode = metrics::next_mode(self.sidebar.mode());
-                self.composition.write_sidebar_mode(app, mode);
-                self.sidebar.set_mode(app, mode, &self.workspaces)?;
-            }
-            Intent::ShowSettings => self.pages.show_settings(app, &self.composition)?,
+            Intent::ToggleSettings => self.toggle_settings(app)?,
             Intent::SelectWorkspace(name) => self.select_workspace(app, &name)?,
             Intent::AddWorkspace => self.ask_add_workspace(app),
             Intent::RenameWorkspace(name) => self.ask_rename_workspace(app, &name),
@@ -259,18 +247,25 @@ impl Shell {
         Ok(())
     }
 
+    fn toggle_settings(&mut self, app: &mut App) -> Result<(), EngineError> {
+        match self.pages.page() {
+            Page::Settings => {
+                self.pages.show_workspace(app);
+                Ok(())
+            }
+            Page::Workspace => self.pages.show_settings(app, &self.composition),
+        }
+    }
+
     fn select_workspace(&mut self, app: &mut App, name: &SmolStr) -> Result<(), EngineError> {
         self.persist_stage(app)?;
-        if !self.workspaces.select(name) {
-            self.pages.show_workspace(app);
-            return Ok(());
-        }
         self.pages.show_workspace(app);
-        self.rebuild_stage(app)?;
-        let _ = self
-            .composition
-            .write_workspaces(app, self.workspaces.config());
-        self.sidebar.rebuild(app, &self.workspaces)?;
+        if self.workspaces.select(name) {
+            self.rebuild_stage(app)?;
+            let _ = self
+                .composition
+                .write_workspaces(app, self.workspaces.config());
+        }
 
         Ok(())
     }
@@ -286,7 +281,6 @@ impl Shell {
         let _ = self
             .composition
             .write_workspaces(app, self.workspaces.config());
-        self.sidebar.rebuild(app, &self.workspaces)?;
 
         Ok(())
     }
@@ -302,7 +296,6 @@ impl Shell {
                 let _ = self
                     .composition
                     .write_workspaces(app, self.workspaces.config());
-                self.sidebar.rebuild(app, &self.workspaces)?;
             }
             Ok(false) => {}
             Err(error) => log::error!("failed to rename the workspace `{from}`: {error}"),
@@ -320,7 +313,6 @@ impl Shell {
         if changed {
             self.rebuild_stage(app)?;
         }
-        self.sidebar.rebuild(app, &self.workspaces)?;
 
         Ok(())
     }
@@ -487,7 +479,6 @@ impl Shell {
         self.persist_stage(app).ok();
         self.dialogs.release(app);
         self.title_bar.release(app);
-        self.sidebar.release(app);
         self.pages.release(app);
         app.close_window(self.window);
     }

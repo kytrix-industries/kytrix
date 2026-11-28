@@ -397,10 +397,6 @@ impl Composition {
     ) -> Result<(), ConfigPersistenceError> {
         self.hub.edit(app, |config| config.workspaces = workspaces)
     }
-
-    pub(crate) fn write_sidebar_mode(&self, app: &mut App, mode: app_config::ui::SidebarMode) {
-        let _ = self.hub.edit(app, |config| config.ui.sidebar = mode);
-    }
 }
 
 fn spawn_connector(

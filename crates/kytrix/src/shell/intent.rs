@@ -7,8 +7,7 @@ use super::workspace::tree::{PaneId, PaneOrientation, SplitId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Intent {
-    ToggleSidebar,
-    ShowSettings,
+    ToggleSettings,
 
     SelectWorkspace(SmolStr),
     AddWorkspace,
@@ -74,12 +73,12 @@ mod tests {
     #[test]
     fn the_queue_should_preserve_order_and_empty_on_drain() {
         let mut queue = IntentQueue::default();
-        queue.push(Intent::ShowSettings);
-        queue.push(Intent::ToggleSidebar);
+        queue.push(Intent::ToggleSettings);
+        queue.push(Intent::AddWorkspace);
 
         assert_eq!(
             queue.drain(),
-            vec![Intent::ShowSettings, Intent::ToggleSidebar]
+            vec![Intent::ToggleSettings, Intent::AddWorkspace]
         );
         assert!(queue.drain().is_empty());
     }

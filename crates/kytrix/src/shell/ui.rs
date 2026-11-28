@@ -62,23 +62,6 @@ pub(crate) fn named_owned(
         .build(tree(app, window)?, parent)
 }
 
-pub(crate) fn label_named(
-    app: &mut App,
-    window: WindowId,
-    parent: NodeId,
-    id: &'static str,
-    text: impl Into<SmolStr>,
-    size: LogicalPx,
-    weight: u16,
-    role: Role,
-    theme: &ThemeHandle,
-) -> Result<NodeId, EngineError> {
-    let wrapper = named(app, window, parent, id, StyleBuilder::new().build())?;
-    label(app, window, wrapper, text, size, weight, role, theme)?;
-
-    Ok(wrapper)
-}
-
 pub(crate) fn color(theme: &ThemeHandle, app: &App, role: Role) -> Color {
     theme.theme_for(theme.current(app)).role(role)
 }
