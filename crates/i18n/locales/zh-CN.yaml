@@ -1157,12 +1157,7 @@ window:
     split_keep_left: 拆分并保留左侧
     split_keep_right: 拆分并保留右侧
     split_keep_top: 拆分并保留上方
-  sidebar:
-    delete: 删除
-    menu: 工作区菜单
-    rename: 修改名称
-    settings: 设置
-    toggle: 显示或隐藏侧边栏
+  settings: 设置
   system:
     close: 关闭
     maximize: 最大化
@@ -1187,13 +1182,16 @@ window:
     add: 新增工作区
     add_message: <p align="center">为新工作区命名。</p>
     add_title: 新增工作区
-    close: 关闭工作区
+    current: 当前工作区
     default_name: 工作区 %{index}
+    delete: 删除
     delete_message: <p align="center">确定删除工作区「%{name}」吗？其中的面板布局也会一并删除。</p>
     delete_title: 删除工作区
+    menu: 工作区菜单
     name_exists: <p align="center">该名称已被其它工作区使用</p>
     name_placeholder: 工作区名称
     name_required: <p align="center">请输入工作区名称</p>
+    rename: 修改名称
     rename_message: <p align="center">输入「%{name}」的新名称。</p>
     rename_title: 重命名工作区
 settings_ui:

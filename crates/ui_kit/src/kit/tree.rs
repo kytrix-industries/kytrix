@@ -382,6 +382,7 @@ impl Tree {
                 padding_y: px(2.0),
                 row_stretch: false,
                 scrollbar: options.scrollbar,
+                scroll_tab_stops: true,
                 separator: false,
                 content_width: None,
             },

@@ -6,7 +6,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::Event,
-    math::{LogicalRect, px},
+    math::{LogicalPx, LogicalRect, px},
     node::id::NodeId,
     paint::style_builder::StyleBuilder,
     window::{WindowId, WindowState},
@@ -21,12 +21,14 @@ use super::{
     intent::Intent,
     metrics,
     ui::{self, Intents},
+    workspace_menu::WorkspaceMenu,
+    workspaces::Workspaces,
 };
 use crate::composition::Composition;
 
-pub(crate) const TITLE_BAR_SIDEBAR_TOGGLE: &str = "TITLE_BAR_SIDEBAR_TOGGLE";
-
 pub(crate) const TITLE_BAR: &str = "TITLE_BAR";
+pub(crate) const TITLE_BAR_CENTER: &str = "TITLE_BAR_CENTER";
+pub(crate) const TITLE_BAR_SETTINGS: &str = "TITLE_BAR_SETTINGS";
 
 pub(crate) const WINDOW_MINIMIZE: &str = "WINDOW_MINIMIZE";
 pub(crate) const WINDOW_MAXIMIZE: &str = "WINDOW_MAXIMIZE";
@@ -43,18 +45,21 @@ pub(crate) struct TitleBar {
     window: WindowId,
     node: NodeId,
     left: NodeId,
+    center: NodeId,
     right: NodeId,
     intents: Intents,
     theme: ThemeHandle,
     translate: Translate,
     language: LanguageCode,
-    toggle: Option<Button>,
-    system_buttons: Vec<(SystemButton, Button)>,
+    settings: Option<Button>,
+    settings_node: Option<NodeId>,
+    system_buttons: Vec<(SystemButton, Button, NodeId)>,
     market: Option<MarketParticipants>,
-    market_host: Option<MarketParticipantsHost>,
     profile: Option<ProfileMenu>,
+    workspace_menu: Option<WorkspaceMenu>,
     updater: Option<Updater>,
     indicator: Option<UpdateIndicator>,
+    right_inset: Option<NodeId>,
     maximized: bool,
     drag_regions: Vec<LogicalRect>,
 }
@@ -66,6 +71,7 @@ impl TitleBar {
         root: NodeId,
         composition: &Composition,
         intents: Intents,
+        workspaces: &Workspaces,
     ) -> Result<Self, EngineError> {
         let node = ui::named(
             app,
@@ -87,43 +93,50 @@ impl TitleBar {
             window,
             node,
             StyleBuilder::new()
+                .flex_1()
+                .min_width_0()
                 .flex_row()
                 .items_center()
-                .flex_none()
                 .height_full()
-                .gap(metrics::CONTROL_GAP)
-                .padding_x(metrics::bar_inset())
                 .build(),
         )?;
-        let drag_strip = ui::container(
+        ui::container(
+            app,
+            window,
+            left,
+            StyleBuilder::new()
+                .flex_none()
+                .width(metrics::bar_inset())
+                .height_full()
+                .build(),
+        )?;
+        let center = ui::named(
+            app,
+            window,
+            node,
+            TITLE_BAR_CENTER,
+            StyleBuilder::new()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .height_full()
+                .build(),
+        )?;
+        let right = ui::container(
             app,
             window,
             node,
             StyleBuilder::new()
                 .flex_1()
                 .min_width_0()
-                .height_full()
-                .build(),
-        )?;
-        let _ = drag_strip;
-        let right = ui::container(
-            app,
-            window,
-            node,
-            StyleBuilder::new()
                 .flex_row()
                 .items_center()
                 .justify_end()
-                .flex_none()
                 .height_full()
                 .gap(metrics::CONTROL_GAP)
-                .padding_x(metrics::bar_right_inset())
                 .build(),
         )?;
 
-        let language = composition
-            .hub
-            .read(|config| crate::language::code(config.language));
         let maximized = app
             .window(window)
             .is_some_and(|target| target.state().maximized);
@@ -132,73 +145,65 @@ impl TitleBar {
             window,
             node,
             left,
+            center,
             right,
             intents,
             theme: composition.theme.clone(),
             translate: composition.translate.clone(),
-            language,
-            toggle: None,
+            language: composition.translate.language(),
+            settings: None,
+            settings_node: None,
             system_buttons: Vec::new(),
             market: None,
-            market_host: None,
             profile: None,
+            workspace_menu: None,
             updater: None,
             indicator: None,
+            right_inset: None,
             maximized,
             drag_regions: Vec::new(),
         };
-        bar.build_toggle(app)?;
         bar.build_market_menu(app, composition)?;
         bar.build_updater(app, composition)?;
         bar.build_profile(app, composition)?;
+        bar.build_settings(app)?;
         if metrics::draws_system_buttons() {
             for which in [
                 SystemButton::Minimize,
                 SystemButton::Maximize,
                 SystemButton::Close,
             ] {
-                let button = bar.build_system_button(app, which)?;
-                bar.system_buttons.push((which, button));
+                let (button, wrapper) = bar.build_system_button(app, which)?;
+                bar.system_buttons.push((which, button, wrapper));
             }
         }
+        let workspace_parent = if cfg!(target_os = "macos") {
+            bar.right
+        } else {
+            bar.left
+        };
+        let workspace_menu = WorkspaceMenu::build(
+            app,
+            window,
+            workspace_parent,
+            composition,
+            std::rc::Rc::clone(&bar.intents),
+            workspaces,
+        )?;
+        bar.workspace_menu = Some(workspace_menu);
+        let right_inset = ui::container(
+            app,
+            window,
+            right,
+            StyleBuilder::new()
+                .flex_none()
+                .width((metrics::bar_right_inset() - metrics::CONTROL_GAP).max(LogicalPx::ZERO))
+                .height_full()
+                .build(),
+        )?;
+        bar.right_inset = Some(right_inset);
 
         Ok(bar)
-    }
-
-    fn build_toggle(&mut self, app: &mut App) -> Result<(), EngineError> {
-        let label = t_smol!(self.translate, "window.sidebar.toggle");
-        let intents = self.intents.clone();
-        let button = Button::new(
-            app,
-            self.theme.clone(),
-            SmolStr::new_static("kytrix.titlebar.sidebar-toggle"),
-        )
-        .ghost()
-        .small()
-        .icon(IconKind::Sidebar)
-        .tooltip_text(label.clone())
-        .a11y_label(label)
-        .on_click(move |ctx| ui::report(ctx, &intents, Intent::ToggleSidebar));
-        let wrapper = ui::named(
-            app,
-            self.window,
-            self.left,
-            TITLE_BAR_SIDEBAR_TOGGLE,
-            StyleBuilder::new().build(),
-        )?;
-        button.build(app, self.window, wrapper)?;
-        self.toggle = Some(button);
-
-        Ok(())
-    }
-
-    fn release_toggle(&mut self, app: &mut App) {
-        if let Some(toggle) = self.toggle.take()
-            && let Some(node) = toggle.node()
-        {
-            toggle.release(app);
-            let _ = app.remove_node(self.window, node);
-        }
     }
 
     fn build_market_menu(
@@ -212,13 +217,12 @@ impl TitleBar {
             log::warn!("the market participants menu is unavailable: no directory connector");
             return Ok(());
         };
-        let mut menu = MarketParticipants::new(host.clone(), app);
-        if let Err(error) = menu.build(app, self.window, self.left) {
+        let mut menu = MarketParticipants::new(host, app);
+        if let Err(error) = menu.build(app, self.window, self.center) {
             log::error!("the market participants menu could not be built: {error}");
             return Ok(());
         }
         self.market = Some(menu);
-        self.market_host = Some(host);
 
         Ok(())
     }
@@ -260,11 +264,43 @@ impl TitleBar {
         Ok(())
     }
 
+    fn build_settings(&mut self, app: &mut App) -> Result<(), EngineError> {
+        let wrapper = ui::named(
+            app,
+            self.window,
+            self.right,
+            TITLE_BAR_SETTINGS,
+            StyleBuilder::new().build(),
+        )?;
+        self.settings_node = Some(wrapper);
+        self.build_settings_button(app, wrapper)
+    }
+
+    fn build_settings_button(&mut self, app: &mut App, wrapper: NodeId) -> Result<(), EngineError> {
+        let label = t_smol!(self.translate, "window.settings");
+        let intents = self.intents.clone();
+        let button = Button::new(
+            app,
+            self.theme.clone(),
+            SmolStr::new_static("kytrix.titlebar.settings"),
+        )
+        .ghost()
+        .small()
+        .icon(IconKind::GearSix)
+        .tooltip_text(label.clone())
+        .a11y_label(label)
+        .on_click(move |ctx| ui::report(ctx, &intents, Intent::ToggleSettings));
+        button.build(app, self.window, wrapper)?;
+        self.settings = Some(button);
+
+        Ok(())
+    }
+
     fn build_system_button(
         &mut self,
         app: &mut App,
         which: SystemButton,
-    ) -> Result<Button, EngineError> {
+    ) -> Result<(Button, NodeId), EngineError> {
         let (label, icon, selector) = match which {
             SystemButton::Minimize => (
                 t_smol!(self.translate, "window.system.minimize"),
@@ -314,10 +350,14 @@ impl TitleBar {
         )?;
         button.build(app, self.window, wrapper)?;
 
-        Ok(button)
+        Ok((button, wrapper))
     }
 
-    pub(crate) fn sync(&mut self, app: &mut App) -> Result<(), EngineError> {
+    pub(crate) fn sync(
+        &mut self,
+        app: &mut App,
+        workspaces: &Workspaces,
+    ) -> Result<(), EngineError> {
         if app.window(self.window).is_none() {
             return Ok(());
         }
@@ -332,12 +372,59 @@ impl TitleBar {
         {
             log::error!("the account control could not be synchronized: {error}");
         }
+        if let Some(workspace_menu) = &mut self.workspace_menu
+            && let Err(error) = workspace_menu.sync(app, workspaces)
+        {
+            log::error!("the workspace menu could not be synchronized: {error}");
+        }
+        if let Some(settings) = &self.settings
+            && let Err(error) = settings.sync(app)
+        {
+            log::error!("the settings button could not be synchronized: {error}");
+        }
+        for (_, button, _) in &self.system_buttons {
+            if let Err(error) = button.sync(app) {
+                log::error!("a window button could not be synchronized: {error}");
+            }
+        }
+
+        let language = self.translate.language();
+        if language != self.language {
+            self.language = language;
+            self.rebuild_chrome(app)?;
+        }
 
         self.sync_window_state(app)?;
-        self.sync_language(app)?;
         self.publish_drag_regions(app);
 
         Ok(())
+    }
+
+    fn rebuild_chrome(&mut self, app: &mut App) -> Result<(), EngineError> {
+        if let Some(settings) = self.settings.take() {
+            if let Some(node) = settings.node() {
+                let _ = app.remove_node(self.window, node);
+            }
+            settings.release(app);
+        }
+        if let Some(wrapper) = self.settings_node {
+            self.build_settings_button(app, wrapper)?;
+        }
+        for (_, button, wrapper) in std::mem::take(&mut self.system_buttons) {
+            button.release(app);
+            let _ = app.remove_node(self.window, wrapper);
+        }
+        if metrics::draws_system_buttons() {
+            for which in [
+                SystemButton::Minimize,
+                SystemButton::Maximize,
+                SystemButton::Close,
+            ] {
+                let (button, wrapper) = self.build_system_button(app, which)?;
+                self.system_buttons.push((which, button, wrapper));
+            }
+        }
+        self.order_right_children(app)
     }
 
     fn sync_window_state(&mut self, app: &mut App) -> Result<(), EngineError> {
@@ -350,37 +437,41 @@ impl TitleBar {
         }
         self.maximized = state.maximized;
 
-        if let Some(index) = self
+        let Some(index) = self
             .system_buttons
             .iter()
-            .position(|(which, _)| *which == SystemButton::Maximize)
-        {
-            let (_, old) = self.system_buttons.remove(index);
-            if let Some(node) = old.node() {
-                old.release(app);
-                let _ = app.remove_node(self.window, node);
-            }
-        }
-        let button = self.build_system_button(app, SystemButton::Maximize)?;
-        self.system_buttons.push((SystemButton::Maximize, button));
-
-        Ok(())
+            .position(|(which, _, _)| *which == SystemButton::Maximize)
+        else {
+            return Ok(());
+        };
+        let (_, old, old_wrapper) = self.system_buttons.remove(index);
+        old.release(app);
+        let _ = app.remove_node(self.window, old_wrapper);
+        let (button, wrapper) = self.build_system_button(app, SystemButton::Maximize)?;
+        self.system_buttons
+            .insert(index, (SystemButton::Maximize, button, wrapper));
+        self.order_right_children(app)
     }
 
-    fn sync_language(&mut self, app: &mut App) -> Result<(), EngineError> {
-        let language = self
-            .market_host
-            .as_ref()
-            .map(|host| host.language(app))
-            .unwrap_or(self.language);
-        if language == self.language {
-            return Ok(());
+    fn order_right_children(&self, app: &mut App) -> Result<(), EngineError> {
+        let wrappers: Vec<NodeId> = self
+            .system_buttons
+            .iter()
+            .map(|(_, _, wrapper)| *wrapper)
+            .collect();
+        let tree = ui::tree(app, self.window)?;
+        let mut order: Vec<NodeId> = tree
+            .get(self.right)?
+            .children()
+            .iter()
+            .copied()
+            .filter(|child| !wrappers.contains(child) && Some(*child) != self.right_inset)
+            .collect();
+        order.extend(wrappers);
+        if let Some(inset) = self.right_inset {
+            order.push(inset);
         }
-        self.language = language;
-        self.release_toggle(app);
-        self.build_toggle(app)?;
-
-        Ok(())
+        tree.reorder_children(self.right, &order)
     }
 
     fn publish_drag_regions(&mut self, app: &mut App) {
@@ -394,21 +485,33 @@ impl TitleBar {
                 .unwrap_or_default()
         };
         let bar = bounds(self.node);
-        let left = bounds(self.left);
-        let right = bounds(self.right);
+        if bar.size.height <= px(0.0) {
+            return;
+        }
+        let center = bounds(self.center);
         let gap = metrics::CONTROL_GAP;
-        let start = left.origin.x + left.size.width + gap;
-        let end = right.origin.x - gap;
-        let regions = if end > start && bar.size.height > px(0.0) {
-            vec![LogicalRect::new(
-                start,
-                bar.origin.y,
-                end - start,
-                bar.size.height,
-            )]
-        } else {
-            Vec::new()
-        };
+        let left_cluster = cluster_span(tree, self.left).unwrap_or((bar.origin.x, bar.origin.x));
+        let right_cluster = cluster_span(tree, self.right)
+            .unwrap_or((bar.origin.x + bar.size.width, bar.origin.x + bar.size.width));
+        let mut regions = Vec::with_capacity(2);
+        let left_region = span(
+            left_cluster.1 + gap,
+            center.origin.x - gap,
+            bar.origin.y,
+            bar.size.height,
+        );
+        if let Some(region) = left_region {
+            regions.push(region);
+        }
+        let right_region = span(
+            center.origin.x + center.size.width + gap,
+            right_cluster.0 - gap,
+            bar.origin.y,
+            bar.size.height,
+        );
+        if let Some(region) = right_region {
+            regions.push(region);
+        }
         if regions != self.drag_regions {
             self.drag_regions = regions.clone();
             if let Some(target) = app.window_mut(self.window) {
@@ -423,18 +526,24 @@ impl TitleBar {
     }
 
     pub(crate) fn dispatch(&mut self, app: &mut App, event: &Event) {
-        if let Some(toggle) = &self.toggle {
-            let _ = toggle.dispatch(app, event);
+        if let Some(settings) = &self.settings {
+            let _ = settings.dispatch(app, event);
+        }
+        if let Some(workspace_menu) = &mut self.workspace_menu {
+            workspace_menu.dispatch(app, event);
         }
         if let Some(profile) = &mut self.profile {
             profile.dispatch(app, event);
         }
-        for (_, button) in &self.system_buttons {
+        for (_, button, _) in &self.system_buttons {
             let _ = button.dispatch(app, event);
         }
     }
 
     pub(crate) fn release(&mut self, app: &mut App) {
+        if let Some(workspace_menu) = &mut self.workspace_menu {
+            workspace_menu.release(app);
+        }
         if let Some(profile) = &mut self.profile {
             if let Some(node) = profile.trigger_node() {
                 let _ = app.remove_node(self.window, node);
@@ -450,13 +559,15 @@ impl TitleBar {
         if let Some(mut market) = self.market.take() {
             market.release(app);
         }
-        self.market_host = None;
-        self.release_toggle(app);
-        for (_, button) in std::mem::take(&mut self.system_buttons) {
-            if let Some(node) = button.node() {
-                button.release(app);
-                let _ = app.remove_node(self.window, node);
-            }
+        if let Some(settings) = self.settings.take() {
+            settings.release(app);
+        }
+        if let Some(node) = self.settings_node.take() {
+            let _ = app.remove_node(self.window, node);
+        }
+        for (_, button, wrapper) in std::mem::take(&mut self.system_buttons) {
+            button.release(app);
+            let _ = app.remove_node(self.window, wrapper);
         }
         let _ = app.remove_node(self.window, self.node);
     }
@@ -475,11 +586,48 @@ impl TitleBar {
     pub(crate) fn profile(&self) -> Option<&ProfileMenu> {
         self.profile.as_ref()
     }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_menu(&self) -> Option<&WorkspaceMenu> {
+        self.workspace_menu.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_label(&self) -> Option<&str> {
+        self.settings.as_ref()?.a11y_label_text()
+    }
+}
+
+fn cluster_span(
+    tree: &ui_core::node::tree::NodeTree,
+    parent: NodeId,
+) -> Option<(LogicalPx, LogicalPx)> {
+    let entry = tree.get(parent).ok()?;
+    let mut span: Option<(LogicalPx, LogicalPx)> = None;
+    for child in entry.children() {
+        let Ok(child) = tree.get(*child) else {
+            continue;
+        };
+        let bounds = child.layout().bounds;
+        if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+            continue;
+        }
+        let end = bounds.origin.x + bounds.size.width;
+        span = Some(match span {
+            Some((start, current_end)) => (start.min(bounds.origin.x), current_end.max(end)),
+            None => (bounds.origin.x, end),
+        });
+    }
+
+    span
+}
+
+fn span(start: LogicalPx, end: LogicalPx, y: LogicalPx, height: LogicalPx) -> Option<LogicalRect> {
+    (end > start).then(|| LogicalRect::new(start, y, end - start, height))
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
 
     #[test]
@@ -493,6 +641,6 @@ mod tests {
             Some(ui_core::window::WindowControl::ToggleMaximize)
         );
         assert!(Intent::CloseWindow.window_control().is_none());
-        assert!(Intent::ToggleSidebar.window_control().is_none());
+        assert!(Intent::ToggleSettings.window_control().is_none());
     }
 }

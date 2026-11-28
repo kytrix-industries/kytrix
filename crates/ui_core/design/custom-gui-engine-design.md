@@ -3934,28 +3934,29 @@ tokio multi-thread runtime → `App::new(handle)` → `Composition` → `Shell::
 启动恢复弹窗）→ `Application::new().run(app)`；启动失败走 stderr + `exit 1`。
 
 **窗口与自绘标题栏（E6 接线）**：`WindowOptions { size 1280×960, min_size 800×600, decorations: Windows = frameless / 其它 Native,
-background = canvas }`；40 px 标题栏 = 左控制组（侧栏 toggle + market participants 菜单宿主）+ **flex 拖拽条** + 右控制组
-（min / max / close + `ProfileMenu` + updater indicator）；每帧由左右控制组实测 bounds 计算并 `Window::set_drag_regions`（变化才写；
-Windows 走 `WM_NCHITTEST → HTCAPTION`，保 Aero Snap / 双击最大化）；最大化图标随 `Window::state().maximized` 重建；macOS 不画按钮、
-由系统交通灯承担（`traffic_light_inset` 78/12）。关闭 → 释放各区 + `unregister(route)` + `close_window`。
+background = canvas }`；40 px 标题栏 = 三个等宽 `flex_1` 区（左右两区 + 居中的 `flex_none` 市场菜单宿主）：左区放固定 230 px 的
+工作区下拉（非 macOS），右区放更新指示 / `ProfileMenu` / 设置按钮 / 窗口按钮，macOS 把工作区下拉移到最右侧（左侧留给交通灯，inset 78/12）；
+每帧由左右控制组实测 bounds 计算并 `Window::set_drag_regions`（变化才写；Windows 走 `WM_NCHITTEST → HTCAPTION`，保 Aero Snap / 双击最大化）；
+最大化图标随 `Window::state().maximized` 重建并复位窗口按钮顺序；语言变化重建设置与窗口按钮；macOS 不画按钮、由系统交通灯承担。
+关闭 → 释放各区 + `unregister(route)` + `close_window`。
 
 **页面接线**：
 
 | 区域 | 形态 |
 |---|---|
-| 侧栏 | 三态（hidden 0 px / icon-only 40 px / full 220 px）+ 行（图标 / 名称 / 活动行改名 + 删除）+ 新增按钮 + 设置入口；模式经 `ConfigHub` 写回 `ui.sidebar`；语言变化按 §13.10 重建 |
+| 工作区下拉 | 标题栏内固定 230 px 触发（当前工作区名 + caret）；菜单 = 新增入口 + 分隔线 + 工作区列表（`Role::Selection` 高亮当前项；悬停/聚焦行才挂改名 + 删除按钮；唯一工作区不提供删除）；改名与删除先关菜单再开 Alert；语言变化按 §13.10 重建 |
 | 页面区 | 工作区 stage ↔ 设置页（`SettingsHost::new(services_rc, SettingsStore)` + `SettingsPage::{mount, sync, dispatch, release}` 每帧 `sync`、`take_write_failure` 上报为 kit alert）；工作区只隐藏不释放（`StylePatch.visible` 信号），离开时释放画廊页 |
 | pane 树 | `PaneTree` 纯拓扑 + 纯几何（分裂分数、min/compact 宽夹紧、分隔条 4 px、每帧只读 stage 实测尺寸）；`Pane` = absolute frame + header slot + body |
 | widget 挂载 | `registry.mount(..., WidgetConfigChange)` 挂 body；`AnyWidget::header(app, Left/Right, ..)` 填两组；快照 `widget.config()`；**换 widget / 关 pane 先 `AnyWidget::release` 再移除**；split/close 只增删自己的 pane（存活 pane 的状态不动）；分隔条拖拽走 `on_drag` + `ActionSource::Drag` → intent → 分数写回 |
 | 画廊页 | `WidgetGallery::mount` + `RegistryCatalogue` 适配器（15 行，`WidgetConfigChange::default()`）；`take_event` → Confirm 应用到 pane 后 release / Cancel 直接 release |
 
 **每帧（外壳路由，单槽）**：`drain_events` 分区 dispatch → intent 队列（控件 / 对话框的唯一写入口）→ 目录世代镜像 →
-titlebar / sidebar / pages / dialogs `sync` → 写失败上报 → dirty 持久化。**外壳与任何组件都不再自注册
+titlebar / 工作区菜单 / pages / dialogs `sync` → 写失败上报 → dirty 持久化。**外壳与任何组件都不再自注册
 `App::on_frame` / `App::on_animation_complete`**。
 
 **测试装置**：`test_support::Harness` = `ui_core::test_support::TestApp` 真窗口 + 真实 `Composition`（in-memory `ConfigStore`）+
 `Shell::install` 的路由 + `Harness::click`（wrapper → interactive 后代 → `inject(PointerDown/Up)` → `tick` = `router.tick` + `drain`）。
-终态 **80 passed**（P4-3 时点 54 → P4-3b 64 → P4-5 61 → 合并 71 → P6-1 +9 验收用例 = 80）。
+终态 **104 passed**（P4-3 时点 54 → P4-3b 64 → P4-5 61 → 合并 71 → P6-1 +9 验收用例 = 80 → 标题栏/工作区下拉重构后 104）。
 
 ### 12.12 验收构建 feature 形状与 `--acceptance` 自检（P6-1 / E25 实现后规格）
 
@@ -3997,8 +3998,8 @@ pub fn texts(&self, window: WindowId) -> Vec<SmolStr>;                          
 读取不改 `frame_requests`、`frame_index` = 提交游标、图元计数 = `Scene::primitive_count`、`texts` 树序、已关窗口读空且注入空回执。
 
 **脚本（`crates/kytrix/src/acceptance/`：`mod/options/script/report/host/tests`）**：7 步 = `startup.frames`（等 3 帧提交）→
-`painted`（图元数 ≥ 地板 + 文本数）→ `pointer.move` → `language`（`ZhCn → En`，文本节点数与 `Settings` 绘制）→ `theme`
-（dark → light：quad fill 变化 + 偏好落 Light）→ `scroll` → `pointer.click`（侧栏 Full → Hidden，2 帧内生效）。
+`painted`（图元数 ≥ 地板 + 文本数）→ `pointer.move` → `language`（`ZhCn → En`，打开工作区下拉并校验译文，Escape 释放）→ `theme`
+（dark → light：quad fill 变化 + 偏好落 Light）→ `scroll` → `pointer.click`（点开 230 px 工作区下拉并提交一帧，Escape 释放）。
 - **驱动**：由 E10 定时器链（`App::after(4ms)`）逐 tick 驱动，**不是**帧 route（帧请求的唤醒会被发起请求的同一轮消费 ⇒ 帧 route 实测
   卡在 frame 2/3）；tick 内按已提交帧节流请求重绘。
 - **报告**：`kytrix acceptance (P6-1)` / `window <id>: <N> committed frame(s), <s> s` / 每步 `PASS|FAIL <name>: <detail>` /
@@ -4801,7 +4802,7 @@ kytrix（外壳）         widget_gallery_ui        market_participants_ui / pro
 
 ### 14.2 应用层最终形态
 
-组合根、启动时序、自绘标题栏、侧栏/页面/pane/画廊接线与每帧顺序见 **§12.11**；验收构建 feature 形状与 `--acceptance` 自检见 **§12.12**。
+组合根、启动时序、自绘标题栏、工作区下拉/页面/pane/画廊接线与每帧顺序见 **§12.11**；验收构建 feature 形状与 `--acceptance` 自检见 **§12.12**。
 一句话概括：**`ui_core` 提供全部 GUI 能力，`ui_kit` 提供设计系统，`widget` 冻结契约，`kytrix` 只做装配与产品逻辑**；
 整个应用只有 **一条** `App::on_frame` 注册者（组合根的 `Rc<FrameRouter>`）与 **一条** `App::on_animation_complete` 注册者
 （`Rc<AnimationRouter>`）。
@@ -4825,7 +4826,7 @@ kytrix（外壳）         widget_gallery_ui        market_participants_ui / pro
 
 | 端 | 主机 / 渲染 | 构建 | 结果 | 真窗口证据 | 证据目录 |
 |---|---|---|---|---|---|
-| **Windows**（P6-2） | Win11 10.0.26300 / RTX 5080 D3D12 | 验收构建 77.0 s、全量+acceptance 67.7 s，均 exit 0 | 两种二进制各 **7/7 PASS**（14 committed frames，报告内 0.61 s / 0.65 s；193 primitives / 4 texts）（**1**） | 两张 1600×1200 截图（非空白、深色壳 + 自绘标题栏 + 侧栏 + 空工作区提示）；窗口标题 `Kytrix`；优雅关闭 0.08 s、退出码 0、无残留 | `.review/p6-2-*`、`p6-win-*` |
+| **Windows**（P6-2） | Win11 10.0.26300 / RTX 5080 D3D12 | 验收构建 77.0 s、全量+acceptance 67.7 s，均 exit 0 | 两种二进制各 **7/7 PASS**（14 committed frames，报告内 0.61 s / 0.65 s；193 primitives / 4 texts）（**1**） | 两张 1600×1200 截图（非空白、深色壳 + 自绘标题栏（工作区下拉）+ 空工作区提示）；窗口标题 `Kytrix`；优雅关闭 0.08 s、退出码 0、无残留 | `.review/p6-2-*`、`p6-win-*` |
 | **macOS**（P6-3） | macOS 15.8.3 / Intel x86_64 / Metal | 验收构建 4m01s、exit 0（1 条 `unused_mut` warning，已在 `752d653` 修）（**2**） | **10/10** 运行 exit 0、**10/10** `RESULT: PASS (7 steps)`（10–12 committed frames，0.33–1.73 s；190 primitives / 4 texts） | `CGWindowList`：`WIN id=283 pid=… layer=0 alpha=1.00 bounds=1280x960+80+42 owner=kytrix`，运行期位于 window list 最前；菜单栏切到 `kytrix`（`p6-mac-shot-3.jpg`）。**截图不作为像素证据**（TCC 限制，**3**） | `.review/p6-mac-*` |
 | **Linux**（P6-4） | Ubuntu 26.04 / VMware 2 核 / GNOME Wayland / llvmpipe（无硬件 Vulkan） | 验收构建 5m03s、exit 0（1 条既有 `unused_mut` warning，已在 `752d653` 修）（**2**） | 首次 **7/7 PASS** + 追加 3 次重复 = **4/4** exit 0、7/7 PASS（9 committed frames，0.49–0.68 s；193 primitives / 4 texts） | **真窗口实证 = Vulkan 交换链**：`extent=(1280,960) format=B8G8R8A8_SRGB present_mode=MAILBOX composite_alpha=OPAQUE images=4` + `wayland_surface=true` + 逐 tick/逐步骤日志 + `PASSED`；**无截图**（Mutter 无 `wlr-screencopy`、D-Bus/portal 截图被拒、装工具需 sudo，**4**） | `.review/p6-linux-*` |
 

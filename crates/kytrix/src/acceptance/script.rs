@@ -4,14 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app_config::{
-    settings::{Appearance, Language},
-    ui::SidebarMode,
-};
+use app_config::settings::{Appearance, Language};
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
-    event::{InputEvent, Modifiers, PointerButton},
+    event::{InputEvent, KeyCode, Modifiers, PointerButton},
     math::{LogicalPoint, LogicalRect, px},
     node::id::NodeId,
     paint::{
@@ -25,12 +22,19 @@ use ui_kit::theme::appearance::Appearance as ThemeAppearance;
 use super::report::Report;
 use crate::{
     composition::Composition,
-    shell::{metrics, title_bar::TITLE_BAR_SIDEBAR_TOGGLE},
+    shell::{
+        metrics,
+        workspace_menu::{WORKSPACE_MENU_PANEL, WORKSPACE_MENU_TRIGGER},
+    },
 };
 
 const STARTUP_FRAMES: u32 = 3;
 
 const SETTLE_FRAMES: u32 = 2;
+
+const ESCAPE_SETTLE: u32 = 72;
+
+const POINTER_CLEAR_FRAMES: u32 = 8;
 
 const MINIMUM_PRIMITIVES: usize = 10;
 
@@ -38,8 +42,8 @@ const TICK_BUDGET: u32 = 20_000;
 
 const TIME_BUDGET: Duration = Duration::from_secs(90);
 
-const SETTINGS_LABEL_EN: &str = "Settings";
-const SETTINGS_LABEL_ZH_CN: &str = "设置";
+const MENU_ADD_EN: &str = "Add New Workspace";
+const MENU_ADD_ZH_CN: &str = "新增工作区";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -75,10 +79,14 @@ pub(crate) struct Script {
     index_before: u32,
     texts_before: Vec<SmolStr>,
     colors_before: Vec<Color>,
-    mode_before: SidebarMode,
     language_before: Language,
     requested_at: Option<u32>,
     was_dark: bool,
+    language_menu_opened: bool,
+    pointer_escape_sent: bool,
+    pointer_precleared: bool,
+    pointer_clicked: bool,
+    language_escape_sent: bool,
 }
 
 impl Script {
@@ -99,9 +107,13 @@ impl Script {
             index_before: 0,
             texts_before: Vec::new(),
             colors_before: Vec::new(),
-            mode_before: SidebarMode::default(),
             language_before: Language::default(),
             was_dark: false,
+            language_menu_opened: false,
+            pointer_escape_sent: false,
+            pointer_precleared: false,
+            pointer_clicked: false,
+            language_escape_sent: false,
         }
     }
 
@@ -285,8 +297,8 @@ impl Script {
         StepOutcome::Pass
     }
 
-    fn step_pointer_move(&mut self, app: &mut App, composition: &Composition) -> StepOutcome {
-        let Some(centre) = pane_centre(app, self.window, composition) else {
+    fn step_pointer_move(&mut self, app: &mut App, _composition: &Composition) -> StepOutcome {
+        let Some(centre) = pane_centre(app, self.window) else {
             return StepOutcome::Fail("pointer.move", SmolStr::new_static("no window to aim at"));
         };
         let outcome = app.inject_input(
@@ -327,17 +339,29 @@ impl Script {
     fn step_pointer_click(
         &mut self,
         app: &mut App,
-        composition: &Composition,
+        _composition: &Composition,
         index: u32,
     ) -> StepOutcome {
-        if !std::mem::take(&mut self.resumed) {
+        if !self.pointer_precleared {
+            let _ = app.inject_input(
+                self.window,
+                InputEvent::key_down(KeyCode::Escape, Modifiers::empty()),
+            );
+            let _ = app.inject_input(
+                self.window,
+                InputEvent::key_up(KeyCode::Escape, Modifiers::empty()),
+            );
+            self.pointer_precleared = true;
+            return StepOutcome::Wait(POINTER_CLEAR_FRAMES);
+        }
+        if !self.pointer_clicked {
             let Some((target, bounds)) =
-                click_target_for_debug_id(app, self.window, TITLE_BAR_SIDEBAR_TOGGLE)
+                click_target_for_debug_id(app, self.window, WORKSPACE_MENU_TRIGGER)
             else {
                 return StepOutcome::Fail(
                     "pointer.click",
                     format_smolstr!(
-                        "{TITLE_BAR_SIDEBAR_TOGGLE} draws no interactive box with an area"
+                        "{WORKSPACE_MENU_TRIGGER} draws no interactive box with an area"
                     ),
                 );
             };
@@ -362,42 +386,65 @@ impl Script {
                     SmolStr::new_static("the action was dispatched to another target"),
                 );
             }
-            self.mode_before = composition.hub.read(|config| config.ui.sidebar);
+            self.pointer_clicked = true;
             self.index_before = index;
+            move_pointer_away(app, self.window);
             return StepOutcome::Wait(SETTLE_FRAMES);
         }
 
-        let mode = composition.hub.read(|config| config.ui.sidebar);
-        let expected = metrics::next_mode(self.mode_before);
-        if mode != expected {
+        if self.pointer_escape_sent {
+            if find_debug_id(app, self.window, WORKSPACE_MENU_PANEL).is_some() {
+                return StepOutcome::Fail(
+                    "pointer.click.settle",
+                    SmolStr::new_static("escape left the workspace menu open"),
+                );
+            }
+            self.report.pass(
+                "pointer.click",
+                format_smolstr!(
+                    "{} opened a 230px workspace menu in {} committed frame(s) and escape released it",
+                    WORKSPACE_MENU_TRIGGER,
+                    index.saturating_sub(self.index_before)
+                ),
+            );
+            self.advance(Phase::Done);
+            return StepOutcome::Pass;
+        }
+
+        let Some(panel) = find_debug_id(app, self.window, WORKSPACE_MENU_PANEL) else {
             return StepOutcome::Fail(
                 "pointer.click.settle",
-                format_smolstr!(
-                    "sidebar mode {:?} -> {:?}, expected {expected:?}",
-                    self.mode_before,
-                    mode
-                ),
+                SmolStr::new_static("the workspace menu did not open"),
+            );
+        };
+        let width = app
+            .window(self.window)
+            .and_then(|window| window.tree().get(panel).ok())
+            .map(|node| node.layout().bounds.size.width)
+            .unwrap_or_default();
+        if width != px(230.0) {
+            return StepOutcome::Fail(
+                "pointer.click.settle",
+                format_smolstr!("the workspace menu panel is {width} wide"),
             );
         }
         if index <= self.index_before {
             return StepOutcome::Fail(
                 "pointer.click.settle",
-                SmolStr::new_static("the shell did not commit the new layout"),
+                SmolStr::new_static("the shell did not commit the menu frame"),
             );
         }
-        self.report.pass(
-            "pointer.click",
-            format_smolstr!(
-                "sidebar {:?} -> {:?} in {} committed frame(s)",
-                self.mode_before,
-                mode,
-                index - self.index_before
-            ),
+        let _ = app.inject_input(
+            self.window,
+            InputEvent::key_down(KeyCode::Escape, Modifiers::empty()),
         );
-        self.advance(Phase::Done);
-        StepOutcome::Pass
+        let _ = app.inject_input(
+            self.window,
+            InputEvent::key_up(KeyCode::Escape, Modifiers::empty()),
+        );
+        self.pointer_escape_sent = true;
+        StepOutcome::Wait(ESCAPE_SETTLE)
     }
-
     fn step_language(
         &mut self,
         app: &mut App,
@@ -423,8 +470,8 @@ impl Script {
 
         let language = composition.hub.read(|config| config.language);
         let expected = match language {
-            Language::ZhCn => SETTINGS_LABEL_ZH_CN,
-            Language::En => SETTINGS_LABEL_EN,
+            Language::ZhCn => MENU_ADD_ZH_CN,
+            Language::En => MENU_ADD_EN,
         };
         let texts = app.texts(self.window);
         if texts == self.texts_before {
@@ -436,25 +483,79 @@ impl Script {
                 ),
             );
         }
-        if !texts.iter().any(|text| text.as_str() == expected) {
-            return StepOutcome::Fail(
-                "language",
-                format_smolstr!("the drawn text does not contain `{expected}`"),
+        if !self.language_menu_opened {
+            let Some((target, bounds)) =
+                click_target_for_debug_id(app, self.window, WORKSPACE_MENU_TRIGGER)
+            else {
+                return StepOutcome::Fail(
+                    "language",
+                    format_smolstr!("{WORKSPACE_MENU_TRIGGER} draws no clickable box"),
+                );
+            };
+            let centre = centre_of(bounds);
+            let _ = app.inject_input(
+                self.window,
+                InputEvent::pointer_down(centre, PointerButton::Primary, Modifiers::empty()),
             );
+            let up = app.inject_input(
+                self.window,
+                InputEvent::pointer_up(centre, PointerButton::Primary, Modifiers::empty()),
+            );
+            if up.action.is_none() || up.target != Some(target) {
+                return StepOutcome::Fail(
+                    "language",
+                    SmolStr::new_static("the language-step press missed the workspace trigger"),
+                );
+            }
+            self.language_menu_opened = true;
+            self.index_before = index;
+            move_pointer_away(app, self.window);
+            return StepOutcome::Wait(SETTLE_FRAMES);
         }
-        if index <= self.index_before {
+        if !self.language_escape_sent {
+            if find_debug_id(app, self.window, WORKSPACE_MENU_PANEL).is_none() {
+                return StepOutcome::Fail(
+                    "language",
+                    SmolStr::new_static("the workspace menu did not open after the language write"),
+                );
+            }
+            let texts = app.texts(self.window);
+            if !texts.iter().any(|text| text.contains(expected)) {
+                return StepOutcome::Fail(
+                    "language",
+                    format_smolstr!(
+                        "the shell draws no `{expected}` after switching to {language:?}"
+                    ),
+                );
+            }
+            if index <= self.index_before {
+                return StepOutcome::Fail(
+                    "language",
+                    SmolStr::new_static("the language write committed no frame"),
+                );
+            }
+            let _ = app.inject_input(
+                self.window,
+                InputEvent::key_down(KeyCode::Escape, Modifiers::empty()),
+            );
+            let _ = app.inject_input(
+                self.window,
+                InputEvent::key_up(KeyCode::Escape, Modifiers::empty()),
+            );
+            self.language_escape_sent = true;
+            return StepOutcome::Wait(ESCAPE_SETTLE);
+        }
+        if find_debug_id(app, self.window, WORKSPACE_MENU_PANEL).is_some() {
             return StepOutcome::Fail(
                 "language",
-                SmolStr::new_static("the language write committed no frame"),
+                SmolStr::new_static("escape left the workspace menu open"),
             );
         }
         self.report.pass(
             "language",
             format_smolstr!(
-                "{:?} -> {language:?}: text nodes {} -> {}, `{expected}` drawn",
-                self.language_before,
-                self.texts_before.len(),
-                texts.len()
+                "{:?} -> {language:?}: the workspace menu draws `{expected}` and escape releases it",
+                self.language_before
             ),
         );
         self.advance(Phase::Theme);
@@ -530,8 +631,8 @@ impl Script {
         StepOutcome::Pass
     }
 
-    fn step_scroll(&mut self, app: &mut App, composition: &Composition) -> StepOutcome {
-        let Some(centre) = pane_centre(app, self.window, composition) else {
+    fn step_scroll(&mut self, app: &mut App, _composition: &Composition) -> StepOutcome {
+        let Some(centre) = pane_centre(app, self.window) else {
             return StepOutcome::Fail("scroll", SmolStr::new_static("no window to aim at"));
         };
         let outcome = app.inject_input(
@@ -584,11 +685,10 @@ impl Script {
     }
 }
 
-fn pane_centre(app: &App, window: WindowId, composition: &Composition) -> Option<LogicalPoint> {
+fn pane_centre(app: &App, window: WindowId) -> Option<LogicalPoint> {
     let size = app.window(window)?.size();
-    let sidebar = metrics::width(composition.hub.read(|config| config.ui.sidebar));
     Some(LogicalPoint::new(
-        (sidebar + size.width) / 2.0,
+        size.width / 2.0,
         (metrics::TITLE_BAR_HEIGHT + size.height) / 2.0,
     ))
 }
@@ -614,6 +714,20 @@ fn click_target_for_debug_id(
         .into_iter()
         .filter_map(|wrapper| click_target(app, window, wrapper))
         .max_by(|(_, left), (_, right)| area(left).total_cmp(&area(right)))
+}
+
+fn find_debug_id(app: &App, window: WindowId, debug_id: &str) -> Option<NodeId> {
+    let tree = app.window(window)?.tree();
+    let mut stack = vec![tree.root()];
+    while let Some(node) = stack.pop() {
+        if tree.debug_id(node) == Some(debug_id) {
+            return Some(node);
+        }
+        if let Ok(entry) = tree.get(node) {
+            stack.extend(entry.children().iter().rev().copied());
+        }
+    }
+    None
 }
 
 fn click_target(app: &App, window: WindowId, wrapper: NodeId) -> Option<(NodeId, LogicalRect)> {
@@ -652,6 +766,15 @@ fn node_bounds(app: &App, window: WindowId, node: NodeId) -> Option<LogicalRect>
         .get(node)
         .ok()
         .map(|entry| entry.layout().bounds)
+}
+
+fn move_pointer_away(app: &mut App, window: WindowId) {
+    let Some(target) = app.window(window) else {
+        return;
+    };
+    let size = target.size();
+    let away = LogicalPoint::new(size.width / 2.0, size.height / 2.0);
+    let _ = app.inject_input(window, InputEvent::pointer_move(away, Modifiers::empty()));
 }
 
 fn centre_of(bounds: LogicalRect) -> LogicalPoint {

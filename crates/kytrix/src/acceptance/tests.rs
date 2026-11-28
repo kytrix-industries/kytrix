@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::script::Script;
 use crate::test_support::Harness;
 
@@ -16,6 +18,7 @@ fn rehearse() -> Script {
         if finished {
             return script;
         }
+        harness.app.advance(Duration::from_millis(16));
         let _ = harness.app.drain();
     }
     panic!(
@@ -71,6 +74,7 @@ fn the_acceptance_steps_should_commit_what_they_wrote() {
         if finished {
             break;
         }
+        harness.app.advance(Duration::from_millis(16));
         let _ = harness.app.drain();
     }
 

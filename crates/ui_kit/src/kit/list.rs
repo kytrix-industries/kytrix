@@ -70,6 +70,7 @@ pub struct ListOptions {
     pub padding_y: LogicalPx,
     pub row_stretch: bool,
     pub scrollbar: bool,
+    pub scroll_tab_stops: bool,
     pub separator: bool,
     pub content_width: Option<LogicalPx>,
 }
@@ -88,6 +89,7 @@ impl ListOptions {
             padding_y: px(2.0),
             row_stretch: false,
             scrollbar: true,
+            scroll_tab_stops: true,
             separator: false,
             content_width: None,
         }
@@ -123,6 +125,12 @@ impl ListOptions {
     pub fn padding(mut self, x: LogicalPx, y: LogicalPx) -> Self {
         self.padding_x = x.max(LogicalPx::ZERO);
         self.padding_y = y.max(LogicalPx::ZERO);
+        self
+    }
+
+    #[must_use]
+    pub fn scroll_tab_stops(mut self, tab_stops: bool) -> Self {
+        self.scroll_tab_stops = tab_stops;
         self
     }
 
@@ -524,7 +532,10 @@ impl List {
             theme.clone(),
             format_smolstr!("{key}:scrollbar"),
             ScrollbarAxis::Vertical,
-            ScrollbarOptions::default(),
+            ScrollbarOptions {
+                tab_stop: options.scroll_tab_stops,
+                ..ScrollbarOptions::default()
+            },
         );
         let scope = app.signal_scope();
         Self {
@@ -607,6 +618,7 @@ impl List {
         let viewport = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:viewport"))
             .style(viewport_style)
+            .tab_stop(self.inner.options.scroll_tab_stops)
             .on_click(self.inner.select_action.clone())
             .bind_a11y(move |cx| A11yPatch {
                 size_of_set: Some(*cx.read(&count)),

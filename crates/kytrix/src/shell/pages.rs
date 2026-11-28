@@ -79,7 +79,6 @@ impl Pages {
         })
     }
 
-    #[cfg(test)]
     pub(crate) const fn page(&self) -> Page {
         self.page
     }

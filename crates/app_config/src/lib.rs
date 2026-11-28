@@ -5,6 +5,5 @@ pub mod paths;
 pub mod settings;
 pub mod time_zone;
 pub mod translation;
-pub mod ui;
 pub mod widget;
 pub mod workspace;
