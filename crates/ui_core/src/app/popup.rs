@@ -824,7 +824,7 @@ pub(crate) fn reap_orphan_scrims(app: &mut App, window: WindowId) {
     for id in orphans {
         close_popup_now(app, id);
     }
-    scope::repair_removed(app, window);
+    crate::focus::repair::repair(app, window);
 }
 
 pub(crate) fn begin_close_popup(

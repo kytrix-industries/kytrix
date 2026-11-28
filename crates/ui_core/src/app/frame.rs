@@ -59,7 +59,7 @@ pub(crate) fn frame(
     #[cfg(feature = "hud")]
     app.prepare_debug_hud(window);
     app.normalize_scroll_offsets(window);
-    crate::focus::scope::resolve_pending(app, window);
+    crate::focus::repair::repair(app, window);
     let wake = app.take_wake_request();
     app.tick_animations(window);
     let popup_tick = crate::popup::animation::tick(app, window);
@@ -92,10 +92,17 @@ pub(crate) fn frame(
     let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
         return Some(Ok(FrameOutcome::Idle));
     };
-    let Some(styles) = app.refresh_styles(window) else {
+    let Some(mut styles) = app.refresh_styles(window) else {
         app.abort_frame(window, ticket);
         return None;
     };
+    if crate::focus::repair::pass_focus(app, window) {
+        let Some(extra) = app.refresh_styles(window) else {
+            app.abort_frame(window, ticket);
+            return None;
+        };
+        merge_style_report(&mut styles, extra);
+    }
     #[cfg(feature = "hud")]
     app.apply_debug_hud(window);
     if app
@@ -218,6 +225,7 @@ pub(crate) fn frame(
     };
     merge_layout_report(&mut layout, settlement.layout);
     merge_text_layout_report(&mut text_layout, settlement.text_layout);
+    crate::focus::reveal::flush_pending(app, window);
     crate::text_edit::ensure_visible(app, window);
     crate::text_edit::sync_blink(app, window);
     crate::text_edit::sync_ime_cursor_area(app, window);
@@ -396,6 +404,19 @@ pub(crate) fn frame(
         target.reset_atlas_deferrals();
     }
     Some(Ok(outcome))
+}
+
+fn merge_style_report(
+    target: &mut crate::app::StylePassReport,
+    extra: crate::app::StylePassReport,
+) {
+    target.evaluated += extra.evaluated;
+    target.text_evaluated += extra.text_evaluated;
+    target.text_changed += extra.text_changed;
+    target.layout_dirty |= extra.layout_dirty;
+    target.paint_dirty |= extra.paint_dirty;
+    target.wake_requested = extra.wake_requested;
+    target.follow_up |= extra.follow_up;
 }
 
 fn merge_layout_report(

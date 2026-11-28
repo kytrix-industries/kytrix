@@ -4,7 +4,7 @@ use super::{App, StylePassReport};
 use crate::{
     event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::visible,
-    interaction::ActionCtx,
+    interaction::{ActionCtx, style},
     node::{
         dependency::{Owner, ReadCtx, ReadTracker},
         dirty::DirtyFlags,
@@ -123,13 +123,18 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
     let window_state = windows.get_mut(&window)?;
     let focus_target = window_state.paint_target();
     let focus_visible = window_state.focus_record().visible();
+    let hover_target = window_state.pointer().hovered;
+    let press_target = window_state.press_style_target();
     let tree = window_state.tree_mut();
+    let hover_chain = style::chain(tree, hover_target);
+    let press_chain = style::chain(tree, press_target);
     debug_assert!(eval_stack.is_empty(), "上一帧的派生求值栈泄漏");
     eval_stack.clear();
 
     let mut evaluated = 0usize;
     let mut text_evaluated = 0usize;
     let mut text_changed = 0usize;
+    let mut follow_up = false;
     let nodes = tree.take_dirty_bind();
     for node in nodes.iter().copied() {
         let needs_eval = tree
@@ -150,6 +155,8 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
             graph.replace_deps(Owner::Node { window, node }, ghost_deps, &[]);
             tree.set_deps(node, SmallVec::new());
             tree.set_reads_focus(node, false);
+            tree.set_reads_hover(node, false);
+            tree.set_reads_pressed(node, false);
             tree.clear_bind(node);
             continue;
         }
@@ -157,10 +164,16 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         let (values, derived) = store.split();
         let mut tracker = ReadTracker::new();
         let focus = visible::style(tree, node, focus_target, focus_visible);
+        let interaction = style::InteractionStyle {
+            hover: style::hover(&hover_chain, node),
+            press: style::press(&press_chain, node),
+            hover_chain: &hover_chain,
+        };
         let (patch, text_value, a11y_value, owner) = {
             let mut ctx = ReadCtx::new(
                 values,
                 focus,
+                interaction,
                 derived,
                 graph,
                 &mut tracker,
@@ -186,6 +199,15 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         let old_deps = tree.deps(node).unwrap_or(&[]);
         graph.replace_deps(owner, old_deps, tracker.as_slice());
         tree.set_reads_focus(node, tracker.reads_focus());
+        tree.set_reads_hover(node, tracker.reads_hover());
+        tree.set_reads_pressed(node, tracker.reads_pressed());
+        follow_up |= tracker.wake_requested();
+        for ancestor in tracker.hover_ancestors() {
+            debug_assert!(
+                *ancestor == node || tree.is_ancestor(*ancestor, node),
+                "hover_contains 的查询节点必须是读取节点的自身或祖先"
+            );
+        }
         tree.set_deps(node, tracker.into_inner());
 
         if let Some(compute) = compute {
@@ -249,6 +271,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         layout_dirty,
         paint_dirty,
         wake_requested: app.wake_requested,
+        follow_up,
         text_evaluated,
         text_changed,
     })

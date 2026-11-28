@@ -528,11 +528,13 @@ struct Panel {
     body_view: BodyView,
     tab_active: ColorPickerTab,
     appearance: Appearance,
-    tabs: [NodeId; 2],
-    confirm: NodeId,
     well: NodeId,
     input: InputNode,
     well_last: Option<(LogicalRect, Color)>,
+    #[cfg(test)]
+    tabs: [NodeId; 2],
+    #[cfg(test)]
+    confirm: NodeId,
 }
 
 enum BodyView {
@@ -648,15 +650,14 @@ struct Inner {
     size: UnifiedSize,
     color: Signal<Color>,
     draft: Signal<Option<Color>>,
-    hovered: Signal<Option<usize>>,
+    hovered: Cell<Option<usize>>,
+    observed_swatch: Cell<Option<usize>>,
     active_tab: Signal<ColorPickerTab>,
     labels: Signal<ColorPickerLabels>,
     hex_state: Signal<InputState>,
     hex_placeholder: Signal<SmolStr>,
     trigger_label: Signal<SmolStr>,
     trigger_control: Interactive,
-    tab_hover: Signal<Option<usize>>,
-    confirm_hovered: Signal<bool>,
     change: RefCell<Option<Rc<dyn Fn(&mut App, Color)>>>,
     open_callback: RefCell<Option<Rc<dyn Fn(&mut App)>>>,
     close_callback: RefCell<Option<Rc<dyn Fn(&mut App)>>>,
@@ -729,7 +730,8 @@ impl ColorPicker {
             size,
             color: app.signal_scoped(scope, initial_color),
             draft: app.signal_scoped(scope, None),
-            hovered: app.signal_scoped(scope, None),
+            hovered: Cell::new(None),
+            observed_swatch: Cell::new(None),
             active_tab: app.signal_scoped(scope, ColorPickerTab::default()),
             labels: app.signal_scoped(scope, labels),
             hex_state: app
@@ -737,8 +739,6 @@ impl ColorPicker {
             hex_placeholder: app.signal_scoped(scope, SmolStr::new_static("#RRGGBB")),
             trigger_label,
             trigger_control,
-            tab_hover: app.signal_scoped(scope, None),
-            confirm_hovered: app.signal_scoped(scope, false),
             change: RefCell::new(None),
             open_callback: RefCell::new(None),
             close_callback: RefCell::new(None),
@@ -788,8 +788,8 @@ impl ColorPicker {
     }
 
     #[must_use]
-    pub fn hovered_swatch(&self, app: &App) -> Option<usize> {
-        *app.read(&self.inner.hovered)
+    pub fn hovered_swatch(&self) -> Option<usize> {
+        self.inner.hovered.get()
     }
 
     #[must_use]
@@ -890,10 +890,10 @@ impl ColorPicker {
         let inner = &self.inner;
         let changed = *app.read(&inner.color) != color
             || app.read(&inner.draft).is_some()
-            || app.read(&inner.hovered).is_some();
+            || inner.hovered.get().is_some();
         app.write(&inner.color, color);
         app.write(&inner.draft, None);
-        app.write(&inner.hovered, None);
+        inner.hovered.set(None);
         self.with_input(|input| self.store_hex(app, color, input));
         inner.last_trigger_color.set(None);
         inner.last_color.set(color);
@@ -971,7 +971,7 @@ impl ColorPicker {
         if current != inner.last_color.get() {
             inner.last_color.set(current);
             app.write(&inner.draft, None);
-            app.write(&inner.hovered, None);
+            inner.hovered.set(None);
             self.with_input(|input| self.store_hex(app, current, input));
             inner.last_trigger_color.set(None);
             changed = true;
@@ -1082,7 +1082,7 @@ impl ColorPicker {
     fn on_confirm(&self, app: &mut App) {
         let inner = &self.inner;
         let draft = *app.read(&inner.draft);
-        app.write(&inner.hovered, None);
+        inner.hovered.set(None);
 
         if let Some(color) = draft {
             app.write(&inner.color, color);
@@ -1233,10 +1233,10 @@ impl ColorPicker {
     fn set_preview_swatch(&self, app: &mut App, index: Option<usize>, input: Option<&InputNode>) {
         let inner = &self.inner;
         let index = index.filter(|index| *index < PALETTE.len());
-        if *app.read(&inner.hovered) == index {
+        if inner.hovered.get() == index {
             return;
         }
-        app.write(&inner.hovered, index);
+        inner.hovered.set(index);
         let preview = index
             .map(|index| hsla_to_color(PALETTE[index]))
             .unwrap_or_else(|| self.display_color(app));
@@ -1244,7 +1244,7 @@ impl ColorPicker {
     }
 
     fn clear_preview(&self, app: &mut App) {
-        if app.read(&self.inner.hovered).is_none() {
+        if self.inner.hovered.get().is_none() {
             return;
         }
         self.with_input(|input| self.set_preview_swatch(app, None, input));
@@ -1277,7 +1277,7 @@ impl ColorPicker {
         }
 
         let confirmed = *app.read(&inner.color);
-        app.write(&inner.hovered, None);
+        inner.hovered.set(None);
         app.write(
             &inner.draft,
             (rgba8(color) != rgba8(confirmed)).then_some(color),
@@ -1375,8 +1375,6 @@ impl ColorPicker {
         let appearance = inner.theme.current(app);
         let labels_signal = inner.labels;
         let active_signal = inner.active_tab;
-        let tab_hover = inner.tab_hover;
-        let confirm_hovered = inner.confirm_hovered;
         let theme_handle = inner.theme.clone();
         let border = inner.theme.tokens().border_width;
         let small = UnifiedSize::Small;
@@ -1417,7 +1415,6 @@ impl ColorPicker {
         for (index, label_fn) in label_fns.into_iter().enumerate() {
             let owner = theme_handle.clone();
             let owner_for_text = theme_handle.clone();
-            let hover = tab_hover;
             let selected = active_signal;
             let selected_for_text = active_signal;
             let labels_for_text = labels_signal;
@@ -1456,8 +1453,7 @@ impl ColorPicker {
                 .bind_style(move |cx| {
                     let tonal = owner.components(cx).interactive.tonal;
                     let is_selected = *cx.read(&selected) == tab_of(index);
-                    let is_hovered = *cx.read(&hover) == Some(index);
-                    let recipe = recipe_for(&tonal, is_hovered, is_selected);
+                    let recipe = recipe_for(&tonal, cx.hover().within, is_selected);
                     StylePatch {
                         background: Some(recipe.background),
                         foreground: Some(recipe.foreground),
@@ -1479,9 +1475,10 @@ impl ColorPicker {
                 .bind_style(move |cx| {
                     let tonal = owner_for_text.components(cx).interactive.tonal;
                     let is_selected = *cx.read(&selected_for_text) == tab_of(index);
-                    let is_hovered = *cx.read(&hover) == Some(index);
                     StylePatch {
-                        foreground: Some(recipe_for(&tonal, is_hovered, is_selected).foreground),
+                        foreground: Some(
+                            recipe_for(&tonal, cx.hover_contains(tab), is_selected).foreground,
+                        ),
                         ..StylePatch::default()
                     }
                 })
@@ -1608,7 +1605,7 @@ impl ColorPicker {
             })
             .bind_style(move |cx| {
                 let filled = owner.components(cx).interactive.filled;
-                let recipe = recipe_for(&filled, *cx.read(&confirm_hovered), false);
+                let recipe = recipe_for(&filled, cx.hover().within, false);
                 StylePatch {
                     background: Some(recipe.background),
                     foreground: Some(recipe.foreground),
@@ -1630,7 +1627,7 @@ impl ColorPicker {
                 let filled = owner_for_text.components(cx).interactive.filled;
                 StylePatch {
                     foreground: Some(
-                        recipe_for(&filled, *cx.read(&confirm_hovered), false).foreground,
+                        recipe_for(&filled, cx.hover_contains(confirm), false).foreground,
                     ),
                     ..StylePatch::default()
                 }
@@ -1646,11 +1643,13 @@ impl ColorPicker {
             body_view,
             tab_active: active,
             appearance,
-            tabs: tab_nodes,
-            confirm,
             well,
             input,
             well_last: None,
+            #[cfg(test)]
+            tabs: tab_nodes,
+            #[cfg(test)]
+            confirm,
         };
         *inner.panel.borrow_mut() = Some(panel);
 
@@ -1688,6 +1687,7 @@ impl ColorPicker {
         body: NodeId,
     ) -> Result<PaletteView, EngineError> {
         let inner = &self.inner;
+        inner.observed_swatch.set(inner.hovered.get());
         let labels = inner.labels;
         let initial_label = self.labels_text(app).palette;
         let tree = app
@@ -1712,9 +1712,17 @@ impl ColorPicker {
                 label: Some(cx.read(&labels).palette.clone()),
                 ..A11yPatch::default()
             })
-            .bind_style(|_cx| StylePatch {
-                cursor: Some(Cursor::Pointer),
-                ..StylePatch::default()
+            .bind_style({
+                let observed = Rc::clone(inner);
+                move |cx| {
+                    if !cx.hover().within && observed.observed_swatch.replace(None).is_some() {
+                        cx.request_frame();
+                    }
+                    StylePatch {
+                        cursor: Some(Cursor::Pointer),
+                        ..StylePatch::default()
+                    }
+                }
             })
             .on_click(inner.actions.palette.clone())
             .build(tree, body)?;
@@ -1734,6 +1742,7 @@ impl ColorPicker {
         for index in 0..PALETTE.len() {
             let row = index / PALETTE_COLS;
             let col = index % PALETTE_COLS;
+            let observed = Rc::clone(inner);
             let cell = NodeBuilder::boxed()
                 .id(format_smolstr!("{}:palette.cell.{index}", inner.key))
                 .style(
@@ -1747,6 +1756,14 @@ impl ColorPicker {
                 .a11y(A11yOverride {
                     hidden: true,
                     ..A11yOverride::default()
+                })
+                .bind_style(move |cx| {
+                    if cx.hover().hovered
+                        && observed.observed_swatch.replace(Some(index)) != Some(index)
+                    {
+                        cx.request_frame();
+                    }
+                    StylePatch::default()
                 })
                 .build(tree, root)?;
             cells.push(cell);
@@ -1927,6 +1944,8 @@ impl ColorPicker {
         if panel.tab_active == active {
             return;
         }
+        self.inner.observed_swatch.set(None);
+        self.inner.hovered.set(None);
         let old_root = match &panel.body_view {
             BodyView::Palette(view) => view.root,
             BodyView::Sliders(view) => view.root,
@@ -1987,7 +2006,6 @@ impl ColorPicker {
 
     fn sync_panel(&self, app: &mut App, panel: &mut Panel) -> Result<bool, EngineError> {
         let inner = &self.inner;
-        let window = panel.window;
         let mut changed = panel.input.sync(app);
 
         changed |= self.sync_hex(app, panel);
@@ -2007,21 +2025,7 @@ impl ColorPicker {
             }
         }
 
-        let hovered = app.hovered(window);
-        let tab_hover = if node_in_subtree(app, window, panel.tabs[0], hovered) {
-            Some(0)
-        } else if node_in_subtree(app, window, panel.tabs[1], hovered) {
-            Some(1)
-        } else {
-            None
-        };
-        changed |= app.write(&inner.tab_hover, tab_hover);
-        changed |= app.write(
-            &inner.confirm_hovered,
-            node_in_subtree(app, window, panel.confirm, hovered),
-        );
-
-        changed |= self.sync_palette_hover(app, panel, hovered);
+        changed |= self.sync_palette_hover(app, panel);
         changed |= self.sync_body_canvases(app, panel)?;
         changed |= self.sync_footer_well(app, panel)?;
 
@@ -2063,32 +2067,14 @@ impl ColorPicker {
         true
     }
 
-    fn sync_palette_hover(
-        &self,
-        app: &mut App,
-        panel: &mut Panel,
-        hovered: Option<NodeId>,
-    ) -> bool {
-        let BodyView::Palette(view) = &panel.body_view else {
-            return false;
-        };
-        let current = *app.read(&self.inner.hovered);
-        let next = match hovered {
-            Some(node) => {
-                if let Some(index) = view.cells.iter().position(|cell| *cell == node) {
-                    Some(index)
-                } else if node_in_subtree(app, panel.window, view.root, hovered) {
-                    current
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        if next == current {
+    fn sync_palette_hover(&self, app: &mut App, panel: &mut Panel) -> bool {
+        if !matches!(&panel.body_view, BodyView::Palette(_)) {
             return false;
         }
-        self.set_preview_swatch(app, next, Some(&panel.input));
+        if self.inner.observed_swatch.get() == self.inner.hovered.get() {
+            return false;
+        }
+        self.set_preview_swatch(app, self.inner.observed_swatch.get(), Some(&panel.input));
 
         true
     }
@@ -2098,7 +2084,7 @@ impl ColorPicker {
         let mut changed = false;
         match &mut panel.body_view {
             BodyView::Palette(view) => {
-                let hovered = *app.read(&self.inner.hovered);
+                let hovered = self.inner.hovered.get();
                 let Some(bounds) = node_canvas_bounds(app, window, view.canvas) else {
                     return Ok(changed);
                 };
@@ -2138,8 +2124,10 @@ impl ColorPicker {
     }
 
     fn sync_footer_well(&self, app: &mut App, panel: &mut Panel) -> Result<bool, EngineError> {
-        let preview = app
-            .read(&self.inner.hovered)
+        let preview = self
+            .inner
+            .hovered
+            .get()
             .map(|index| hsla_to_color(PALETTE[index]));
         let color = preview.unwrap_or_else(|| self.display_color(app));
         let window = panel.window;
@@ -2169,9 +2157,10 @@ impl ColorPicker {
         if let Some(panel) = inner.panel.borrow_mut().take() {
             panel.input.release(app);
         }
-        let hovered = *app.read(&inner.hovered);
+        let hovered = inner.hovered.get();
         let draft = *app.read(&inner.draft);
-        app.write(&inner.hovered, None);
+        inner.hovered.set(None);
+        inner.observed_swatch.set(None);
         app.write(&inner.draft, None);
         if hovered.is_some() || draft.is_some() {
             let color = *app.read(&inner.color);
@@ -2241,25 +2230,6 @@ fn apply_canvas(
     app.window_mut(window)
         .ok_or(EngineError::UnknownWindow { window })?
         .set_canvas(node, canvas)
-}
-
-fn node_in_subtree(app: &App, window: WindowId, root: NodeId, candidate: Option<NodeId>) -> bool {
-    let Some(candidate) = candidate else {
-        return false;
-    };
-    let Some(target) = app.window(window) else {
-        return false;
-    };
-    let tree = target.tree();
-    let mut cursor = Some(candidate);
-    while let Some(node) = cursor {
-        if node == root {
-            return true;
-        }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
-    }
-
-    false
 }
 
 #[cfg(test)]
@@ -2920,12 +2890,36 @@ mod ui_tests {
 
     use super::{
         BodyView, Color, ColorPicker, ColorPickerTab, Hsla, UnifiedSize, hex_string, hsla,
-        hsla_to_color, node_in_subtree, palette_index_at, rgba8,
+        hsla_to_color, palette_index_at, rgba8,
     };
     use crate::{
         kit::test_support::full_a11y,
         theme::{appearance::Appearance, handle::ThemeHandle, role::Role},
     };
+
+    fn node_in_subtree(
+        app: &ui_core::app::App,
+        window: ui_core::window::WindowId,
+        root: NodeId,
+        candidate: Option<NodeId>,
+    ) -> bool {
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        let Some(target) = app.window(window) else {
+            return false;
+        };
+        let tree = target.tree();
+        let mut cursor = Some(candidate);
+        while let Some(node) = cursor {
+            if node == root {
+                return true;
+            }
+            cursor = tree.get(node).ok().and_then(|target| target.parent());
+        }
+
+        false
+    }
 
     const DEFAULT: Hsla = hsla(0.2, 0.5, 0.4, 1.0);
 
@@ -4104,7 +4098,7 @@ mod ui_tests {
         );
         harness.hover_at(cell);
         let hovered = super::hsla_to_color(super::PALETTE[28]);
-        assert_eq!(harness.picker.hovered_swatch(harness.app.app()), Some(28));
+        assert_eq!(harness.picker.hovered_swatch(), Some(28));
         assert_eq!(
             harness.picker.hex_text(harness.app.app()),
             hex_string(hovered),
@@ -4126,7 +4120,7 @@ mod ui_tests {
         let gap = LogicalPoint::new(cell.x + 12.0, cell.y);
         harness.hover_at(gap);
         assert_eq!(
-            harness.picker.hovered_swatch(harness.app.app()),
+            harness.picker.hovered_swatch(),
             Some(28),
             "跨色板间隙保留上一个预览"
         );
@@ -4134,15 +4128,11 @@ mod ui_tests {
 
         let next = LogicalPoint::new(cell.x + super::PALETTE_STEP, cell.y);
         harness.hover_at(next);
-        assert_eq!(harness.picker.hovered_swatch(harness.app.app()), Some(29));
+        assert_eq!(harness.picker.hovered_swatch(), Some(29));
         assert_eq!(harness.picker.draft(harness.app.app()), None);
 
         harness.hover_at(LogicalPoint::new(px(760.0), px(560.0)));
-        assert_eq!(
-            harness.picker.hovered_swatch(harness.app.app()),
-            None,
-            "离开色板清掉预览"
-        );
+        assert_eq!(harness.picker.hovered_swatch(), None, "离开色板清掉预览");
         assert_eq!(harness.picker.draft(harness.app.app()), None);
         assert_eq!(
             harness.picker.hex_text(harness.app.app()),
@@ -4150,6 +4140,46 @@ mod ui_tests {
             "离开色板恢复确认色的 HEX"
         );
         assert!(harness.changes.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_palette_hover_ring_is_driven_by_the_bind_observation() {
+        let mut harness = Harness::new();
+        harness.open();
+        let (grid, _) = harness.palette().expect("色板");
+        let canvas = harness.palette_canvas().expect("画布");
+        let cell = LogicalPoint::new(
+            grid.origin.x + super::PALETTE_STEP * 4.0 + 10.0,
+            grid.origin.y + super::PALETTE_STEP * 2.0 + 10.0,
+        );
+        assert_eq!(
+            palette_quads(&harness, canvas),
+            super::PALETTE.len(),
+            "无悬停时画布只画色块"
+        );
+
+        harness.hover_at(cell);
+        assert_eq!(
+            palette_quads(&harness, canvas),
+            super::PALETTE.len() + 1,
+            "悬停环必须由 bind 观测驱动画进画布"
+        );
+
+        harness.hover_at(LogicalPoint::new(px(760.0), px(560.0)));
+        assert_eq!(
+            palette_quads(&harness, canvas),
+            super::PALETTE.len(),
+            "离开色板后悬停环必须消失"
+        );
+    }
+
+    fn palette_quads(harness: &Harness, canvas: NodeId) -> usize {
+        harness
+            .canvas_content(canvas)
+            .primitives()
+            .iter()
+            .filter(|primitive| matches!(primitive, Primitive::Quad(_)))
+            .count()
     }
 
     #[test]
@@ -4162,7 +4192,7 @@ mod ui_tests {
             grid.origin.y + super::PALETTE_STEP * 2.0 + 10.0,
         );
         harness.hover_at(cell);
-        assert_eq!(harness.picker.hovered_swatch(harness.app.app()), Some(28));
+        assert_eq!(harness.picker.hovered_swatch(), Some(28));
         assert_eq!(
             harness.picker.draft(harness.app.app()),
             None,
@@ -4194,11 +4224,11 @@ mod ui_tests {
             grid.origin.y + super::PALETTE_STEP * 2.0 + 10.0,
         );
         harness.hover_at(cell);
-        assert_eq!(harness.picker.hovered_swatch(harness.app.app()), Some(28));
+        assert_eq!(harness.picker.hovered_swatch(), Some(28));
         harness.open();
         harness.settle();
         assert!(!harness.panel_open());
-        assert_eq!(harness.picker.hovered_swatch(harness.app.app()), None);
+        assert_eq!(harness.picker.hovered_swatch(), None);
         assert_eq!(harness.picker.draft(harness.app.app()), None);
         assert_eq!(
             harness.picker.hex_text(harness.app.app()),
@@ -5142,6 +5172,56 @@ mod ui_tests {
         assert!(
             !harness.picker.is_open(harness.app.app()),
             "锚点节点消失必须关闭取色器（设计 §4.7 矩阵）"
+        );
+    }
+    #[test]
+    fn hovering_the_tab_and_the_confirm_paints_the_hover_recipe() {
+        let theme = crate::theme::resolved::Theme::of(Appearance::Light);
+        let tonal = theme.components().interactive.tonal;
+        let filled = theme.components().interactive.filled;
+        let mut harness = Harness::new();
+        harness.open();
+        let [first, second] = harness.tabs();
+        let confirm = harness.confirm();
+        let second_bounds = harness.bounds(second);
+        assert_eq!(
+            harness.patch(first).background,
+            Some(tonal.active.background),
+            "前置：活动页签用选中配方"
+        );
+        assert_eq!(
+            harness.patch(second).background,
+            Some(tonal.normal.background),
+            "前置：非活动页签用普通配方"
+        );
+
+        harness.hover_at(Harness::center(second_bounds));
+        assert_eq!(
+            harness.patch(second).background,
+            Some(tonal.hover.background),
+            "页签悬停由 cx.hover() 驱动"
+        );
+        assert_eq!(
+            harness.patch(first).background,
+            Some(tonal.active.background),
+            "未悬停页签不受影响"
+        );
+        assert_eq!(
+            harness.patch(confirm).background,
+            Some(filled.normal.background),
+            "确认按钮未悬停"
+        );
+
+        harness.hover_at(Harness::center(harness.bounds(confirm)));
+        assert_eq!(
+            harness.patch(confirm).background,
+            Some(filled.hover.background),
+            "确认按钮悬停由 cx.hover() 驱动"
+        );
+        assert_eq!(
+            harness.patch(second).background,
+            Some(tonal.normal.background),
+            "离开页签后回到普通配方"
         );
     }
 }

@@ -9,7 +9,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch},
     app::App,
     error::EngineError,
-    event::{Action, Modifiers},
+    event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::{behavior::FocusBehavior, scope::FocusScopeSpec},
     interaction::{
         ActionCtx, ItemAlign, ScrollHandle, VirtualList, VirtualListConfig, VirtualListState,
@@ -490,7 +490,6 @@ struct ListInner {
     content: Rc<RowContent>,
     scope: SignalScope,
     selection: Signal<Selection>,
-    hovered: Signal<Option<usize>>,
     count: Signal<usize>,
     disabled: RefCell<BTreeSet<usize>>,
     row_a11y: RefCell<Option<Rc<dyn Fn(&mut ReadCtx<'_>, usize) -> A11yPatch>>>,
@@ -502,7 +501,34 @@ struct ListInner {
     viewport_focus: Cell<FocusBehavior>,
     rows_focus: Cell<FocusBehavior>,
     activate: RefCell<Option<Rc<dyn Fn(&mut App, usize)>>>,
+    navigation: ListNavigation,
     scrollbar: ScrollBar,
+}
+
+struct ListNavigation {
+    up: Action,
+    down: Action,
+    home: Action,
+    end: Action,
+    page_up: Action,
+    page_down: Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKey {
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowFocus {
+    Applied,
+    AlreadyFocused,
+    Rejected,
 }
 
 #[derive(Default)]
@@ -531,11 +557,18 @@ impl List {
             ScrollbarOptions::default(),
         );
         let scope = app.signal_scope();
+        let navigation = ListNavigation {
+            up: Action::Custom(format_smolstr!("{key}.up")),
+            down: Action::Custom(format_smolstr!("{key}.down")),
+            home: Action::Custom(format_smolstr!("{key}.home")),
+            end: Action::Custom(format_smolstr!("{key}.end")),
+            page_up: Action::Custom(format_smolstr!("{key}.page-up")),
+            page_down: Action::Custom(format_smolstr!("{key}.page-down")),
+        };
         Self {
             inner: Rc::new(ListInner {
                 scope,
                 selection: app.signal_scoped(scope, Selection::new()),
-                hovered: app.signal_scoped(scope, None),
                 count: app.signal_scoped(scope, 0usize),
                 disabled: RefCell::new(BTreeSet::new()),
                 row_a11y: RefCell::new(None),
@@ -548,6 +581,7 @@ impl List {
                 viewport_focus: Cell::new(FocusBehavior::Tab),
                 rows_focus: Cell::new(FocusBehavior::Programmatic),
                 activate: RefCell::new(None),
+                navigation,
                 scrollbar,
                 theme,
                 options,
@@ -563,7 +597,25 @@ impl List {
 
     pub fn release(&self, app: &mut App) -> usize {
         app.off_action(&self.inner.select_action);
-        self.inner.scrollbar.release(app) + app.release_scope(self.inner.scope)
+        let navigation = &self.inner.navigation;
+        for action in [
+            &navigation.up,
+            &navigation.down,
+            &navigation.home,
+            &navigation.end,
+            &navigation.page_up,
+            &navigation.page_down,
+        ] {
+            app.off_action(action);
+        }
+        let unbound = match (
+            self.inner.geometry.borrow().window,
+            self.inner.geometry.borrow().viewport,
+        ) {
+            (Some(window), Some(viewport)) => app.unbind_scope_keys(window, viewport),
+            _ => 0,
+        };
+        self.inner.scrollbar.release(app) + app.release_scope(self.inner.scope) + unbound
     }
 
     pub(crate) fn set_disabled_rows(&self, rows: impl IntoIterator<Item = usize>) {
@@ -674,6 +726,7 @@ impl List {
         app.on_action(self.inner.select_action.clone(), move |ctx| {
             select.on_click(ctx);
         });
+        self.bind_keys(app)?;
         self.populate_first_frame(app, window)?;
         Ok(())
     }
@@ -730,8 +783,9 @@ impl List {
     }
 
     #[must_use]
-    pub fn hovered_signal(&self) -> Signal<Option<usize>> {
-        self.inner.hovered
+    pub fn hovered_row(&self, app: &App) -> Option<usize> {
+        let window = self.inner.geometry.borrow().window?;
+        self.row_index_at_node(app, app.hovered(window))
     }
 
     #[cfg(test)]
@@ -802,6 +856,12 @@ impl List {
     }
 
     pub fn set_items(&self, app: &mut App, count: usize) -> Result<(), EngineError> {
+        let focused = self.focused_row(app);
+        self.replace_items(app, count)?;
+        self.restore_row_focus(app, focused)
+    }
+
+    pub(crate) fn replace_items(&self, app: &mut App, count: usize) -> Result<(), EngineError> {
         self.inner.ensure_heights(count);
         self.rebuild(app, count, Some(LogicalPx::ZERO))?;
         app.write(&self.inner.selection, Selection::new());
@@ -809,6 +869,12 @@ impl List {
     }
 
     pub fn set_count(&self, app: &mut App, count: usize) -> Result<(), EngineError> {
+        let focused = self.focused_row(app);
+        self.replace_count(app, count)?;
+        self.restore_row_focus(app, focused)
+    }
+
+    pub(crate) fn replace_count(&self, app: &mut App, count: usize) -> Result<(), EngineError> {
         self.inner.ensure_heights(count);
         let offset = self.offset(app).unwrap_or(LogicalPx::ZERO);
         self.rebuild(app, count, Some(offset))?;
@@ -903,10 +969,6 @@ impl List {
         let rows = self.mounted_rows(app);
         let populated_now = self.fill_row_contents(app, window)?;
         if !populated_now.is_empty() {
-            changed = true;
-        }
-        let hovered = self.row_index_at_node(app, app.hovered(window));
-        if app.write(&self.inner.hovered, hovered) {
             changed = true;
         }
         if self.inner.options.row_height.is_variable() {
@@ -1070,11 +1132,154 @@ impl List {
         None
     }
 
+    fn bind_keys(&self, app: &mut App) -> Result<(), EngineError> {
+        let (Some(window), Some(viewport)) = (
+            self.inner.geometry.borrow().window,
+            self.inner.geometry.borrow().viewport,
+        ) else {
+            return Ok(());
+        };
+        let navigation = &self.inner.navigation;
+        for (code, action, key) in [
+            (KeyCode::ArrowUp, &navigation.up, ListKey::Up),
+            (KeyCode::ArrowDown, &navigation.down, ListKey::Down),
+            (KeyCode::Home, &navigation.home, ListKey::Home),
+            (KeyCode::End, &navigation.end, ListKey::End),
+            (KeyCode::PageUp, &navigation.page_up, ListKey::PageUp),
+            (KeyCode::PageDown, &navigation.page_down, ListKey::PageDown),
+        ] {
+            app.bind_key_scoped(
+                window,
+                viewport,
+                KeyBinding {
+                    key: code,
+                    modifiers: Modifiers::empty(),
+                    action: action.clone(),
+                },
+            )?;
+            let list = self.clone();
+            app.on_action(action.clone(), move |ctx| {
+                list.on_navigation_key(ctx, key);
+            });
+        }
+        Ok(())
+    }
+
+    fn on_navigation_key(&self, ctx: &mut ActionCtx<'_>, key: ListKey) {
+        let app = ctx.app_mut();
+        let count = self.count(app);
+        let current = self
+            .focused_row(app)
+            .or_else(|| self.selection(app).first().filter(|index| *index < count));
+        let Some(target) = self.key_target(app, current, key) else {
+            return;
+        };
+        if current == Some(target) {
+            return;
+        }
+        if self.inner.options.selection != SelectionMode::None {
+            self.select(app, Some(target));
+        }
+        let _ = self.focus_row(app, target);
+    }
+
+    fn key_target(&self, app: &App, current: Option<usize>, key: ListKey) -> Option<usize> {
+        let count = self.count(app);
+        if count == 0 {
+            return None;
+        }
+        let last = count - 1;
+        let enabled = |index: usize| !self.is_disabled(index);
+        let Some(current) = current else {
+            return match key {
+                ListKey::Up | ListKey::End | ListKey::PageUp => {
+                    (0..count).rev().find(|index| enabled(*index))
+                }
+                _ => (0..count).find(|index| enabled(*index)),
+            };
+        };
+        let desired = match key {
+            ListKey::Up => current.saturating_sub(1),
+            ListKey::Down => (current + 1).min(last),
+            ListKey::Home => 0,
+            ListKey::End => last,
+            ListKey::PageUp => current.saturating_sub(self.page_rows(app)),
+            ListKey::PageDown => (current + self.page_rows(app)).min(last),
+        };
+        match key {
+            ListKey::Up | ListKey::PageUp => (0..=desired).rev().find(|index| enabled(*index)),
+            ListKey::End => (0..count).rev().find(|index| enabled(*index)),
+            _ => (desired..count).find(|index| enabled(*index)),
+        }
+    }
+
+    fn page_rows(&self, app: &App) -> usize {
+        let count = self.count(app);
+        if count == 0 {
+            return 1;
+        }
+        let Some(state) = self.state(app) else {
+            return 1;
+        };
+        let end = state.offset.y + state.viewport.height;
+        let (first, _) = self.inner.index_at(state.offset.y, count);
+        let visible = (first..count)
+            .take_while(|index| self.inner.row_top(*index, count) < end)
+            .count();
+        visible.max(1)
+    }
+
+    #[must_use]
+    pub(crate) fn focused_row(&self, app: &App) -> Option<usize> {
+        let window = self.inner.geometry.borrow().window?;
+        let focused = app.focus(window).node?;
+        self.row_index_at_node(app, Some(focused))
+    }
+
+    pub(crate) fn focus_row(&self, app: &mut App, index: usize) -> Result<RowFocus, EngineError> {
+        let Some(window) = self.inner.geometry.borrow().window else {
+            return Ok(RowFocus::Rejected);
+        };
+        if index >= self.count(app) {
+            return Ok(RowFocus::Rejected);
+        }
+        self.scroll_to_item(app, index, ItemAlign::Nearest)?;
+        let Some(row) = self.row_node(app, index) else {
+            return Ok(RowFocus::Rejected);
+        };
+        if app.set_focus(window, Some(row)) {
+            return Ok(RowFocus::Applied);
+        }
+        if app.focus(window).node == Some(row) {
+            return Ok(RowFocus::AlreadyFocused);
+        }
+        Ok(RowFocus::Rejected)
+    }
+
+    fn restore_row_focus(&self, app: &mut App, focused: Option<usize>) -> Result<(), EngineError> {
+        let Some(index) = focused else {
+            return Ok(());
+        };
+        if self.focus_row(app, index)? != RowFocus::Rejected {
+            return Ok(());
+        }
+        let (Some(window), Some(viewport)) = (
+            self.inner.geometry.borrow().window,
+            self.inner.geometry.borrow().viewport,
+        ) else {
+            return Ok(());
+        };
+        app.set_focus(window, Some(viewport));
+        Ok(())
+    }
+
     fn on_click(&self, ctx: &mut ActionCtx<'_>) {
         let hit_node = ctx.hit().map(|hit| hit.node);
         if hit_node.is_none() {
-            let selected = self.selection(ctx.app_mut()).first();
-            if let Some(index) = selected
+            let index = self
+                .focused_row(ctx.app_mut())
+                .or_else(|| self.selection(ctx.app_mut()).first());
+            if let Some(index) = index
                 && !self.is_disabled(index)
             {
                 let callback = self.inner.activate.borrow().clone();
@@ -1114,7 +1319,6 @@ impl List {
         let key = self.inner.key.clone();
         let theme = self.inner.theme.clone();
         let selection = self.inner.selection;
-        let hovered = self.inner.hovered;
         let count = self.inner.count;
         let options = self.inner.options.clone();
         let inner = self.inner.clone();
@@ -1144,13 +1348,18 @@ impl List {
             }
             let row_theme = theme.clone();
             let a11y_inner = inner.clone();
+            let focus = if inner.disabled.borrow().contains(&index) {
+                FocusBehavior::Never
+            } else {
+                inner.rows_focus.get()
+            };
             let mut row = NodeBuilder::boxed()
                 .id(format_smolstr!("{key}:row:{index}"))
                 .style(row_style)
-                .focus(inner.rows_focus.get())
+                .focus(focus)
                 .bind_style(move |cx| {
                     let selected = cx.read(&selection).contains(index);
-                    let hovered = *cx.read(&hovered) == Some(index);
+                    let hovered = cx.hover().within;
                     let focused = cx.focus().focused;
                     let background = if selected || focused {
                         Some(row_theme.role(cx, Role::Selection))
@@ -1479,7 +1688,7 @@ mod ui_tests {
     use ui_core::{
         a11y::{A11yPatch, A11yRole},
         error::EngineError,
-        event::{InputEvent, Modifiers, PointerButton},
+        event::{InputEvent, KeyCode, Modifiers, PointerButton},
         focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
@@ -1489,10 +1698,10 @@ mod ui_tests {
         text::TextStyle,
     };
 
-    use super::{List, ListOptions, RowHeight, SelectionMode};
+    use super::{List, ListOptions, RowFocus, RowHeight, SelectionMode};
     use crate::{
         kit::test_support::a11y_of,
-        theme::{appearance::Appearance, handle::ThemeHandle},
+        theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
     };
 
     const BOX_WIDTH: f32 = 200.0;
@@ -2334,20 +2543,40 @@ mod ui_tests {
     }
 
     #[test]
-    fn hover_is_mirrored_to_the_row_signal() {
+    fn hover_paints_only_the_hovered_row() {
         let mut harness = harness(10);
+        let window = harness.app.window_id();
         let row = harness.list.row_node(harness.app.app(), 2).expect("row 2");
+        let other = harness.list.row_node(harness.app.app(), 1).expect("row 1");
         let point = center(&harness.app, row);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(point, Modifiers::empty()));
-        let _ = harness.app.drain().expect("frame");
-        let _ = harness.list.sync(harness.app.app_mut()).expect("sync");
-        let hovered = harness
-            .app
-            .app()
-            .read_with(&harness.list.hovered_signal(), |hovered| *hovered);
-        assert_eq!(hovered, Some(2), "悬停镜像到行下标");
+        let _ = harness.app.drain().expect("hover frame");
+        let theme = Theme::of(Appearance::Light);
+        let patch = |node| {
+            harness
+                .app
+                .app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(node)
+                .expect("row")
+                .style_patch()
+                .clone()
+        };
+        assert_eq!(
+            patch(row).background,
+            Some(theme.role(Role::VeilHover)),
+            "行背景由 cx.hover() 驱动"
+        );
+        assert_eq!(patch(other).background, None, "未悬停的行不得被重绘");
+        assert_eq!(
+            harness.list.hovered_row(harness.app.app()),
+            Some(2),
+            "行为层读取同一 hover 源"
+        );
     }
 
     #[test]
@@ -3108,6 +3337,448 @@ mod ui_tests {
         let left = harness.app.app_mut().focus_next(window).expect("离开列表");
         assert_eq!(left, after, "行不是停靠点：第二次 Tab 必须离开整个列表");
         assert!(!rows.contains(&left));
+    }
+
+    fn key(harness: &mut Harness, code: KeyCode) -> ui_core::event::InputOutcome {
+        harness
+            .app
+            .inject(InputEvent::key_down(code, Modifiers::empty()))
+    }
+
+    fn focused_row(harness: &Harness) -> Option<usize> {
+        harness.list.focused_row(harness.app.app())
+    }
+
+    fn settle_idle(harness: &mut Harness) {
+        for _ in 0..6 {
+            harness.app.advance(std::time::Duration::from_millis(200));
+            let _ = harness.app.drain().expect("frame");
+            let _ = harness.list.sync(harness.app.app_mut()).expect("sync");
+        }
+        harness.app.advance(std::time::Duration::from_millis(200));
+        let _ = harness.app.drain().expect("frame");
+    }
+
+    #[test]
+    fn arrow_keys_move_the_focus_and_the_selection() {
+        let mut harness = harness(5);
+        let window = harness.app.window_id();
+        let first = harness.list.row_node(harness.app.app(), 0).expect("row 0");
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(first),
+            "Tab 进入列表落首行"
+        );
+        assert_eq!(focused_row(&harness), Some(0));
+        key(&mut harness, KeyCode::ArrowDown);
+        assert_eq!(focused_row(&harness), Some(1), "↓ 移动真实焦点");
+        assert_eq!(
+            harness.list.selection(harness.app.app()).first(),
+            Some(1),
+            "↓ 同步选中"
+        );
+        key(&mut harness, KeyCode::ArrowUp);
+        assert_eq!(focused_row(&harness), Some(0));
+        assert_eq!(harness.list.selection(harness.app.app()).first(), Some(0));
+    }
+
+    #[test]
+    fn home_and_end_move_the_focus_to_the_first_and_last_rows() {
+        let mut harness = harness(10);
+        let window = harness.app.window_id();
+        let row4 = harness.list.row_node(harness.app.app(), 4).expect("row 4");
+        assert!(harness.app.app_mut().set_focus(window, Some(row4)));
+        key(&mut harness, KeyCode::End);
+        assert_eq!(focused_row(&harness), Some(9), "End 落末行");
+        assert_eq!(harness.list.selection(harness.app.app()).first(), Some(9));
+        assert_eq!(
+            harness.list.offset(harness.app.app()),
+            Some(px(180.0)),
+            "末行入视（内容 300 - 视口 120）"
+        );
+        key(&mut harness, KeyCode::Home);
+        assert_eq!(focused_row(&harness), Some(0), "Home 落首行");
+        assert_eq!(harness.list.selection(harness.app.app()).first(), Some(0));
+        assert_eq!(harness.list.offset(harness.app.app()), Some(px(0.0)));
+    }
+
+    #[test]
+    fn page_down_and_page_up_step_by_the_visible_row_count() {
+        let mut harness = harness(20);
+        let window = harness.app.window_id();
+        let first = harness.list.row_node(harness.app.app(), 0).expect("row 0");
+        assert_eq!(harness.app.app_mut().focus_next(window), Some(first));
+        assert_eq!(
+            harness
+                .list
+                .state(harness.app.app())
+                .expect("state")
+                .viewport
+                .height,
+            px(120.0),
+            "前置：视口 120 / 行高 30 ⇒ 一页 4 行"
+        );
+        key(&mut harness, KeyCode::PageDown);
+        assert_eq!(focused_row(&harness), Some(4), "PageDown 步进一页");
+        assert_eq!(harness.list.selection(harness.app.app()).first(), Some(4));
+        key(&mut harness, KeyCode::PageDown);
+        assert_eq!(focused_row(&harness), Some(8));
+        key(&mut harness, KeyCode::PageUp);
+        assert_eq!(focused_row(&harness), Some(4), "PageUp 反向步进一页");
+        assert!(
+            harness.list.offset(harness.app.app()) > Some(px(0.0)),
+            "翻页必须把目标行滚入视口"
+        );
+    }
+
+    #[test]
+    fn enter_activates_the_focused_row() {
+        let mut harness = harness(4);
+        let activated: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = activated.clone();
+        harness.list.on_activate(move |_app, index| {
+            sink.borrow_mut().push(index);
+        });
+        let window = harness.app.window_id();
+        let first = harness.list.row_node(harness.app.app(), 0).expect("row 0");
+        assert_eq!(harness.app.app_mut().focus_next(window), Some(first));
+        key(&mut harness, KeyCode::Enter);
+        assert_eq!(*activated.borrow(), vec![0], "Enter = 确认/单击语义");
+        key(&mut harness, KeyCode::ArrowDown);
+        key(&mut harness, KeyCode::Enter);
+        assert_eq!(*activated.borrow(), vec![0, 1], "激活跟随 roving 行");
+    }
+
+    #[test]
+    fn space_activates_the_focused_row_like_enter() {
+        let mut harness = harness(4);
+        let activated: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = activated.clone();
+        harness.list.on_activate(move |_app, index| {
+            sink.borrow_mut().push(index);
+        });
+        let window = harness.app.window_id();
+        let row1 = harness.list.row_node(harness.app.app(), 1).expect("row 1");
+        assert!(harness.app.app_mut().set_focus(window, Some(row1)));
+        key(&mut harness, KeyCode::Space);
+        assert_eq!(
+            *activated.borrow(),
+            vec![1],
+            "Space 与 Enter 同走引擎 Activate"
+        );
+    }
+
+    #[test]
+    fn arrows_skip_disabled_rows() {
+        let mut harness = harness(6);
+        harness.list.set_disabled_rows([1usize, 2, 5]);
+        let window = harness.app.window_id();
+        let first = harness.list.row_node(harness.app.app(), 0).expect("row 0");
+        assert_eq!(harness.app.app_mut().focus_next(window), Some(first));
+        key(&mut harness, KeyCode::ArrowDown);
+        assert_eq!(focused_row(&harness), Some(3), "↓ 跳过禁用行");
+        assert_eq!(harness.list.selection(harness.app.app()).first(), Some(3));
+        key(&mut harness, KeyCode::ArrowUp);
+        assert_eq!(focused_row(&harness), Some(0), "↑ 跳过禁用行");
+        key(&mut harness, KeyCode::End);
+        assert_eq!(focused_row(&harness), Some(4), "End 落末个可用行");
+        key(&mut harness, KeyCode::Home);
+        assert_eq!(focused_row(&harness), Some(0), "Home 落首个可用行");
+    }
+
+    #[test]
+    fn an_empty_list_ignores_navigation_keys() {
+        let mut harness = harness(0);
+        let window = harness.app.window_id();
+        let viewport = harness.list.viewport_node().expect("viewport");
+        assert!(harness.app.app_mut().set_focus(window, Some(viewport)));
+        for code in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Enter,
+            KeyCode::Space,
+        ] {
+            key(&mut harness, code);
+        }
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(viewport),
+            "空列表键导航不得改焦点"
+        );
+        assert!(harness.list.selection(harness.app.app()).is_empty());
+        assert_eq!(harness.list.count(harness.app.app()), 0);
+    }
+
+    #[test]
+    fn navigation_keys_do_not_steal_focus_from_another_control() {
+        let mut harness = harness(4);
+        harness.list.select(harness.app.app_mut(), Some(2));
+        let window = harness.app.window_id();
+        let outside = mount_probe(
+            &mut harness,
+            "outside",
+            LogicalRect::new(px(0.0), px(600.0), px(20.0), px(20.0)),
+        );
+        assert!(harness.app.app_mut().set_focus(window, Some(outside)));
+        for code in [
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Enter,
+            KeyCode::Space,
+        ] {
+            key(&mut harness, code);
+        }
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(outside),
+            "焦点不在列表时不抢焦"
+        );
+        assert_eq!(
+            harness.list.selection(harness.app.app()).first(),
+            Some(2),
+            "既有选中不得被未聚焦列表的按键改动"
+        );
+        assert_eq!(focused_row(&harness), None);
+    }
+
+    #[test]
+    fn end_home_and_down_land_on_the_ends_when_no_row_is_current() {
+        for (code, expected) in [
+            (KeyCode::End, 2usize),
+            (KeyCode::Home, 0usize),
+            (KeyCode::ArrowDown, 0usize),
+        ] {
+            let mut harness = harness(3);
+            let window = harness.app.window_id();
+            let viewport = harness.list.viewport_node().expect("viewport");
+            let bounds = harness
+                .app
+                .probe()
+                .bounds(viewport)
+                .expect("viewport bounds");
+            let blank = LogicalPoint::new(
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height - px(6.0),
+            );
+            click(&mut harness.app, blank);
+            assert_eq!(
+                harness.app.app().focus(window).node,
+                Some(viewport),
+                "前置：点击列表空白区让 viewport 获焦"
+            );
+            assert_eq!(focused_row(&harness), None, "前置：无当前行");
+            assert!(
+                harness.list.selection(harness.app.app()).is_empty(),
+                "前置：空白区点击不选中任何行"
+            );
+            key(&mut harness, code);
+            assert_eq!(
+                focused_row(&harness),
+                Some(expected),
+                "无当前行时 {code:?} 的落点"
+            );
+            assert_eq!(
+                harness.list.selection(harness.app.app()).first(),
+                Some(expected),
+                "无当前行时 {code:?} 同时写选中"
+            );
+        }
+    }
+
+    #[test]
+    fn entering_with_no_current_row_does_not_activate() {
+        let mut harness = harness(3);
+        let activated: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = activated.clone();
+        harness.list.on_activate(move |_app, index| {
+            sink.borrow_mut().push(index);
+        });
+        let window = harness.app.window_id();
+        let viewport = harness.list.viewport_node().expect("viewport");
+        assert!(harness.app.app_mut().set_focus(window, Some(viewport)));
+        key(&mut harness, KeyCode::Enter);
+        key(&mut harness, KeyCode::Space);
+        assert!(
+            activated.borrow().is_empty(),
+            "无聚焦行/选中行时 Enter/Space 不得激活任意条目"
+        );
+    }
+
+    #[test]
+    fn a_move_that_cannot_go_further_requests_no_frame() {
+        let mut harness = harness(3);
+        let window = harness.app.window_id();
+        let first = harness.list.row_node(harness.app.app(), 0).expect("row 0");
+        assert_eq!(harness.app.app_mut().focus_next(window), Some(first));
+        settle_idle(&mut harness);
+        assert!(
+            !harness.app.drain().expect("frame").rendered,
+            "前置：静止列表不出帧"
+        );
+        key(&mut harness, KeyCode::ArrowDown);
+        settle_idle(&mut harness);
+        assert_eq!(focused_row(&harness), Some(1));
+        assert!(
+            !harness.app.drain().expect("frame").rendered,
+            "焦点移动收敛后不得继续出帧（I3）"
+        );
+        key(&mut harness, KeyCode::End);
+        settle_idle(&mut harness);
+        key(&mut harness, KeyCode::ArrowDown);
+        assert_eq!(focused_row(&harness), Some(2), "末行不越界");
+        assert!(
+            !harness.app.drain().expect("frame").rendered,
+            "边界处不移动焦点不得出帧"
+        );
+    }
+
+    #[test]
+    fn focus_row_reports_applied_already_focused_and_rejected() {
+        let mut harness = harness(4);
+        let window = harness.app.window_id();
+        let row2 = harness.list.row_node(harness.app.app(), 2).expect("row 2");
+        assert_eq!(
+            harness
+                .list
+                .focus_row(harness.app.app_mut(), 2)
+                .expect("focus row"),
+            RowFocus::Applied,
+            "首次落焦是真正的焦点移动"
+        );
+        assert_eq!(
+            harness
+                .list
+                .focus_row(harness.app.app_mut(), 2)
+                .expect("focus row again"),
+            RowFocus::AlreadyFocused,
+            "焦点已在同一行必须与失败区分：不得让回焦补偿误回退 viewport"
+        );
+        assert_eq!(harness.app.app().focus(window).node, Some(row2));
+        assert_eq!(
+            harness
+                .list
+                .focus_row(harness.app.app_mut(), 9)
+                .expect("out of range"),
+            RowFocus::Rejected,
+            "下标越界是拒绝，不是“未变化”"
+        );
+    }
+
+    #[test]
+    fn set_items_keeps_the_focus_on_the_same_row() {
+        let mut harness = harness(6);
+        let window = harness.app.window_id();
+        let row2 = harness.list.row_node(harness.app.app(), 2).expect("row 2");
+        assert!(harness.app.app_mut().set_focus(window, Some(row2)));
+        harness
+            .list
+            .set_items(harness.app.app_mut(), 6)
+            .expect("set items");
+        let rebuilt = harness.list.row_node(harness.app.app(), 2).expect("row 2");
+        assert_ne!(rebuilt, row2, "set_items 必须整批重建行节点");
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(rebuilt),
+            "重建后焦点按逻辑行（下标 2）回到新节点"
+        );
+        assert_eq!(focused_row(&harness), Some(2));
+        assert!(
+            harness.list.selection(harness.app.app()).is_empty(),
+            "回焦不得把 set_items 的“清空选中”语义改回去"
+        );
+    }
+
+    #[test]
+    fn set_items_falls_back_to_the_viewport_when_the_focused_row_is_deleted() {
+        let mut harness = harness(6);
+        let window = harness.app.window_id();
+        let viewport = harness.list.viewport_node().expect("viewport");
+        let row5 = harness.list.row_node(harness.app.app(), 5).expect("row 5");
+        assert!(harness.app.app_mut().set_focus(window, Some(row5)));
+        harness
+            .list
+            .set_items(harness.app.app_mut(), 3)
+            .expect("set items");
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(viewport),
+            "聚焦行随数据消失 ⇒ 回退 viewport，保持键盘可达"
+        );
+        assert_eq!(focused_row(&harness), None);
+    }
+
+    #[test]
+    fn set_count_keeps_the_focus_on_the_same_row_or_falls_back_to_the_viewport() {
+        let mut harness = harness(4);
+        let window = harness.app.window_id();
+        let viewport = harness.list.viewport_node().expect("viewport");
+        let row3 = harness.list.row_node(harness.app.app(), 3).expect("row 3");
+        assert!(harness.app.app_mut().set_focus(window, Some(row3)));
+        harness
+            .list
+            .set_count(harness.app.app_mut(), 10)
+            .expect("set count");
+        assert_eq!(
+            focused_row(&harness),
+            Some(3),
+            "set_count 重建后焦点按逻辑行恢复"
+        );
+        harness
+            .list
+            .set_count(harness.app.app_mut(), 2)
+            .expect("shrink");
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(viewport),
+            "行被裁掉 ⇒ 回退 viewport"
+        );
+        assert_eq!(focused_row(&harness), None);
+    }
+
+    #[test]
+    fn scrolling_the_row_window_keeps_the_focus_of_a_mounted_row() {
+        let mut harness = harness(10);
+        let window = harness.app.window_id();
+        let row2 = harness.list.row_node(harness.app.app(), 2).expect("row 2");
+        assert!(harness.app.app_mut().set_focus(window, Some(row2)));
+        harness
+            .list
+            .scroll_by(harness.app.app_mut(), px(90.0))
+            .expect("scroll");
+        settle(&mut harness);
+        let mounted: Vec<usize> = harness
+            .list
+            .mounted_rows(harness.app.app())
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        assert!(
+            !mounted.contains(&0),
+            "前置：滚动已重绑行窗口，行 0 卸载：{mounted:?}"
+        );
+        assert!(
+            mounted.contains(&2),
+            "前置：聚焦行仍在行窗口内：{mounted:?}"
+        );
+        assert_eq!(
+            harness.list.row_node(harness.app.app(), 2),
+            Some(row2),
+            "仍在窗口内的行不被重绑替换"
+        );
+        assert_eq!(
+            harness.app.app().focus(window).node,
+            Some(row2),
+            "滚动重绑不得丢掉仍挂载的聚焦行"
+        );
+        assert_eq!(focused_row(&harness), Some(2));
     }
 }
 

@@ -174,6 +174,10 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     affects_layout: false,
 };
 
+pub(crate) const READS_FOCUS: u8 = 0b0000_0001;
+pub(crate) const READS_HOVER: u8 = 0b0000_0010;
+pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
+
 pub struct Node {
     id: NodeId,
     parent: Option<NodeId>,
@@ -199,7 +203,7 @@ pub struct Node {
     damage: LogicalRect,
     lanes: SmallVec<[LaneId; 2]>,
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
-    reads_focus: bool,
+    reads: u8,
     dirty: DirtyFlags,
     interaction: Option<Box<NodeInteraction>>,
     lane_offset: LogicalPoint,
@@ -345,11 +349,6 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn has_bindings(&self) -> bool {
-        self.bind_style.is_some() || self.text_bind.is_some()
-    }
-
-    #[must_use]
     pub(crate) fn paint_spec(&self) -> Option<&PaintSpec> {
         self.paint.as_deref()
     }
@@ -361,7 +360,17 @@ impl Node {
 
     #[must_use]
     pub(crate) fn reads_focus(&self) -> bool {
-        self.reads_focus
+        self.reads & READS_FOCUS != 0
+    }
+
+    #[must_use]
+    pub(crate) fn reads_hover(&self) -> bool {
+        self.reads & READS_HOVER != 0
+    }
+
+    #[must_use]
+    pub(crate) fn reads_pressed(&self) -> bool {
+        self.reads & READS_PRESSED != 0
     }
 
     fn accumulate_damage(&mut self) {
@@ -472,6 +481,7 @@ pub struct NodeTree {
     order_dirty: bool,
     order_epoch: u32,
     retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
+    a11y_focus: Option<NodeId>,
     popup_root: Option<NodeId>,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,
@@ -535,6 +545,18 @@ impl NodeTree {
     pub(crate) fn take_retired_scopes(&mut self) -> SmallVec<[(NodeId, ScopeState); 4]> {
         std::mem::take(&mut self.retired_scopes)
     }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn retired_scope_count(&self) -> usize {
+        self.retired_scopes.len()
+    }
+    #[must_use]
+    pub(crate) fn a11y_focus_declaration(&self) -> Option<NodeId> {
+        self.a11y_focus
+    }
+    pub(crate) fn set_a11y_focus_declaration(&mut self, node: Option<NodeId>) {
+        self.a11y_focus = node;
+    }
     #[must_use]
     pub(crate) fn order_epoch(&self) -> u32 {
         self.order_epoch
@@ -543,7 +565,14 @@ impl NodeTree {
         &mut self,
         node: NodeId,
     ) -> Result<Vec<(NodeId, SmallVec<[SignalId; 8]>)>, EngineError> {
-        arena::remove(self, node)
+        let removed = arena::remove(self, node)?;
+        if self
+            .a11y_focus
+            .is_some_and(|focus| self.get(focus).is_err())
+        {
+            self.a11y_focus = None;
+        }
+        Ok(removed)
     }
     #[must_use]
     pub fn debug_id(&self, node: NodeId) -> Option<&str> {
@@ -1438,6 +1467,14 @@ impl NodeTree {
     }
     pub(crate) fn set_reads_focus(&mut self, node: NodeId, reads_focus: bool) -> bool {
         content::set_reads_focus(self, node, reads_focus)
+    }
+
+    pub(crate) fn set_reads_hover(&mut self, node: NodeId, reads_hover: bool) -> bool {
+        content::set_reads_hover(self, node, reads_hover)
+    }
+
+    pub(crate) fn set_reads_pressed(&mut self, node: NodeId, reads_pressed: bool) -> bool {
+        content::set_reads_pressed(self, node, reads_pressed)
     }
     pub(crate) fn set_style_patch(&mut self, node: NodeId, patch: StylePatch) -> bool {
         content::set_style_patch(self, node, patch)

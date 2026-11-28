@@ -437,16 +437,12 @@ pub(crate) fn node_a11y_records_with_cache(
     let declared_described_by = patch
         .and_then(|patch| patch.described_by)
         .or_else(|| overlay.and_then(|overlay| overlay.described_by));
-    let record_active = if context.focus == Some(node) {
-        context.active_descendant
-    } else {
-        None
-    };
-    let declared_active = patch
-        .and_then(|patch| patch.active_descendant)
-        .or_else(|| overlay.and_then(|overlay| overlay.active_descendant))
-        .or(record_active)
-        .or_else(|| context.popup.active_descendant(tree, context.focus, node));
+    let focused = patch
+        .and_then(|patch| patch.focused)
+        .unwrap_or(context.focus == Some(node));
+    let record_active = focused.then_some(context.active_descendant).flatten();
+    let declared_active =
+        record_active.or_else(|| overlay.and_then(|overlay| overlay.active_descendant));
     let busy = patch
         .and_then(|patch| patch.busy)
         .or_else(|| over.map(|over| over.busy))
@@ -1119,7 +1115,13 @@ pub(crate) fn write_a11y_patch(
         return false;
     }
     let affects_descendants = patch.affects_descendants(&previous);
+    let declares_focus = patch.focused == Some(true);
     tree.set_a11y_patch(node, patch);
+    if declares_focus {
+        tree.set_a11y_focus_declaration(Some(node));
+    } else if tree.a11y_focus_declaration() == Some(node) {
+        tree.set_a11y_focus_declaration(None);
+    }
     tree.mark_a11y(node);
     if affects_descendants {
         tree.mark_subtree_a11y(node);

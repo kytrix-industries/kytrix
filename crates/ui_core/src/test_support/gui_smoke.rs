@@ -1369,7 +1369,7 @@ fn scenario_window_deactivation_hides_ring() -> ScenarioReport {
     assert_eq!(app.app().focus(window).node, Some(button), "前置：Tab 夺焦");
     assert!(ring > 40, "窗口激活时必须画出焦点环（实际 {ring}）");
 
-    app.dispatch_event(Event::FocusChanged { focused: false });
+    app.dispatch_event(Event::WindowFocusChanged { active: false });
     assert!(
         !app.app().window(window).expect("window").is_active(),
         "失焦事件必须让窗口失活"
@@ -1384,7 +1384,7 @@ fn scenario_window_deactivation_hides_ring() -> ScenarioReport {
     let hidden = ring_pixels(&deactivated, rect);
     assert_eq!(hidden, 0, "窗口失活后焦点环必须消失（实际 {hidden}）");
 
-    app.dispatch_event(Event::FocusChanged { focused: true });
+    app.dispatch_event(Event::WindowFocusChanged { active: true });
     frame(&mut app);
     let reactivated = read_pixels(&app);
     let restored = ring_pixels(&reactivated, rect);

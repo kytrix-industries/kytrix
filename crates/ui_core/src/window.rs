@@ -291,6 +291,7 @@ pub struct Window {
     focus: FocusRecord,
     focus_order: crate::focus::traversal::OrderCache,
     pending_initial: bool,
+    pending_reveal: Option<NodeId>,
     modality: Modality,
     active: bool,
     pointer: PointerState,
@@ -381,6 +382,7 @@ impl Window {
             focus: FocusRecord::default(),
             focus_order: crate::focus::traversal::OrderCache::default(),
             pending_initial: false,
+            pending_reveal: None,
             modality: Modality::default(),
             active: true,
             pointer: PointerState::new(),
@@ -526,6 +528,14 @@ impl Window {
 
     pub(crate) fn pointer_mut(&mut self) -> &mut PointerState {
         &mut self.pointer
+    }
+
+    #[must_use]
+    pub(crate) fn press_style_target(&self) -> Option<crate::node::id::NodeId> {
+        self.pointer
+            .press
+            .filter(|press| press.button.is_primary())
+            .and_then(|press| press.node)
     }
 
     #[must_use]
@@ -990,6 +1000,15 @@ impl Window {
 
     pub(crate) fn set_pending_initial(&mut self, pending: bool) {
         self.pending_initial = pending;
+    }
+
+    #[must_use]
+    pub(crate) fn take_pending_reveal(&mut self) -> Option<NodeId> {
+        self.pending_reveal.take()
+    }
+
+    pub(crate) fn set_pending_reveal(&mut self, node: Option<NodeId>) {
+        self.pending_reveal = node;
     }
 
     #[must_use]

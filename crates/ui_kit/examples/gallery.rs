@@ -3148,8 +3148,8 @@ impl Gallery {
                     ),
                 );
             }
-            Event::FocusChanged { focused } => {
-                log_line(app, &self.log, format_smolstr!("window: focus={focused}"));
+            Event::WindowFocusChanged { active } => {
+                log_line(app, &self.log, format_smolstr!("window: focus={active}"));
             }
             Event::Resized { size } => {
                 log_line(

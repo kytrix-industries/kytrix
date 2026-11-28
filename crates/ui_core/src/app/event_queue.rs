@@ -59,14 +59,14 @@ mod tests {
     #[test]
     fn events_come_out_in_production_order() {
         let mut queue = EventQueue::new();
-        queue.push(window(), Event::FocusChanged { focused: true });
-        queue.push(window(), Event::FocusChanged { focused: false });
+        queue.push(window(), Event::WindowFocusChanged { active: true });
+        queue.push(window(), Event::WindowFocusChanged { active: false });
 
         assert_eq!(
             queue.drain(),
             vec![
-                (window(), Event::FocusChanged { focused: true }),
-                (window(), Event::FocusChanged { focused: false }),
+                (window(), Event::WindowFocusChanged { active: true }),
+                (window(), Event::WindowFocusChanged { active: false }),
             ]
         );
         assert_eq!(queue.len(), 0, "drain 之后回到空态");

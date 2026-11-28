@@ -4291,7 +4291,7 @@ fn a_stale_focus_scope_node_is_repaired_when_the_next_tab_runs() {
     assert_eq!(
         next,
         Some(second),
-        "validate_focus 必须把作用域记录的还原点还给焦点，并让 Tab 继续遍历主树"
+        "focus repair 必须把作用域记录的还原点还给焦点，并让 Tab 继续遍历主树"
     );
     assert_eq!(app.app().focus(window).node, Some(second));
 }

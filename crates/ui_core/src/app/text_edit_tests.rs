@@ -3682,7 +3682,7 @@ fn window_focus_loss_cancels_the_composition() {
         smallvec::SmallVec::new(),
         None,
     ));
-    app.dispatch(window, Event::FocusChanged { focused: false });
+    app.dispatch(window, Event::WindowFocusChanged { active: false });
     let snapshot = snapshot_of(&app, window, node);
     assert!(!snapshot.composing);
     assert_eq!(display_mirror(&app, window, node), "abcd");
@@ -6320,6 +6320,11 @@ fn hiding_a_focused_editable_clears_the_ime_cursor_area() {
             .ime_cursor_node(),
         None
     );
+    assert_eq!(
+        app.app().focus(window).node,
+        None,
+        "§5.3/§5.9：隐藏使焦点失效，repair 必须清掉不可见的焦点"
+    );
 
     app.app_mut()
         .window_mut(window)
@@ -6333,8 +6338,17 @@ fn hiding_a_focused_editable_clears_the_ime_cursor_area() {
         app.app()
             .ime_cursor_area(window)
             .expect("窗口存在")
+            .is_none(),
+        "焦点已被修复清除，恢复可见不得凭空重建 IME area"
+    );
+    assert!(app.app_mut().set_focus(window, Some(node)));
+    app.drain().expect("重新聚焦帧");
+    assert!(
+        app.app()
+            .ime_cursor_area(window)
+            .expect("窗口存在")
             .is_some(),
-        "恢复可见后 IME area 必须重新写入"
+        "恢复可见后重新聚焦必须重新写入 IME area"
     );
 }
 
@@ -7161,7 +7175,7 @@ fn consumed_keys_are_cleared_by_focus_loss_and_window_close() {
         Modifiers::empty()
     ));
     assert_eq!(app.consumed_key_window_count_for_test(), 1);
-    app.dispatch(other_window, Event::FocusChanged { focused: false });
+    app.dispatch(other_window, Event::WindowFocusChanged { active: false });
     let _ = app.drain_events();
     assert_eq!(
         app.consumed_key_window_count_for_test(),
@@ -7177,7 +7191,7 @@ fn consumed_keys_are_cleared_by_focus_loss_and_window_close() {
         "失焦前已消费的键必须随 KeyUp 一起消费"
     );
 
-    app.dispatch(window, Event::FocusChanged { focused: false });
+    app.dispatch(window, Event::WindowFocusChanged { active: false });
     let _ = app.drain_events();
     assert_eq!(
         app.consumed_key_window_count_for_test(),

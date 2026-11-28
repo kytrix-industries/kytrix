@@ -24,12 +24,22 @@ pub struct FocusRecord {
     origin: FocusOrigin,
     visible: bool,
     forced: Option<bool>,
+    epoch: u64,
 }
 
 impl FocusRecord {
     #[must_use]
     pub(crate) fn node(&self) -> Option<NodeId> {
         self.node
+    }
+
+    #[must_use]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     #[must_use]

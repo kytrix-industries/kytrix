@@ -27,6 +27,7 @@ pub(crate) struct ScopeSlot {
     pub last_focused_child: Option<NodeId>,
     pub previous_focus: Option<NodeId>,
     pub pending_initial: bool,
+    pub enter_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +211,7 @@ pub(crate) fn enter(app: &mut App, window: WindowId, scope: NodeId, origin: Focu
         return false;
     };
     let previous = target.effective_focus();
+    let enter_epoch = target.focus_record().epoch();
     let initial = initial_target(target, scope, spec.initial);
     let pending_initial = initial.is_none();
     let Some(window_state) = app.window_mut(window) else {
@@ -221,6 +223,7 @@ pub(crate) fn enter(app: &mut App, window: WindowId, scope: NodeId, origin: Focu
             last_focused_child: None,
             previous_focus: previous,
             pending_initial,
+            enter_epoch,
         },
     );
     if pending_initial {
@@ -246,6 +249,35 @@ fn pending_scopes(window: &Window) -> smallvec::SmallVec<[NodeId; 4]> {
         .collect()
 }
 
+pub(crate) fn pending_fallback(window: &Window, node: NodeId) -> bool {
+    pending_scopes(window).iter().any(|scope| {
+        slot(window, *scope)
+            .is_some_and(|value| value.pending_initial && value.previous_focus == Some(node))
+    })
+}
+
+pub(crate) fn note_repaired_fallback(app: &mut App, window: WindowId, fallback: NodeId) {
+    let Some(scopes) = app.window(window).map(pending_scopes) else {
+        return;
+    };
+    let Some(epoch) = app.window(window).map(|state| state.focus_record().epoch()) else {
+        return;
+    };
+    for scope in scopes {
+        let Some(state) = app.window_mut(window) else {
+            return;
+        };
+        let Some(mut value) = slot(state, scope) else {
+            continue;
+        };
+        if !value.pending_initial || value.previous_focus != Some(fallback) {
+            continue;
+        }
+        value.enter_epoch = epoch;
+        state.tree_mut().set_scope_slot(scope, value);
+    }
+}
+
 fn clear_pending(app: &mut App, window: WindowId, scope: NodeId) {
     let Some(window_state) = app.window_mut(window) else {
         return;
@@ -266,18 +298,18 @@ pub(crate) fn resolve_pending(app: &mut App, window: WindowId) {
         .map_or_else(smallvec::SmallVec::new, pending_scopes);
     let mut remaining = false;
     for scope in scopes {
-        let Some((initial, fallback, current)) = app.window(window).and_then(|state| {
+        let Some((initial, enter_epoch, epoch)) = app.window(window).and_then(|state| {
             let scope_spec = spec(state.tree(), scope)?;
             Some((
                 initial_target(state, scope, scope_spec.initial),
-                slot(state, scope)?.previous_focus,
-                state.effective_focus(),
+                slot(state, scope)?.enter_epoch,
+                state.focus_record().epoch(),
             ))
         }) else {
             continue;
         };
         match initial {
-            Some(node) if current == fallback => {
+            Some(node) if epoch == enter_epoch => {
                 clear_pending(app, window, scope);
                 apply::apply(
                     app,
@@ -296,7 +328,11 @@ pub(crate) fn resolve_pending(app: &mut App, window: WindowId) {
     }
 }
 
-fn restore_target(window: &Window, scope: NodeId, scope_state: ScopeState) -> Option<NodeId> {
+pub(crate) fn restore_target(
+    window: &Window,
+    scope: NodeId,
+    scope_state: ScopeState,
+) -> Option<NodeId> {
     let alive = |node: NodeId| window.tree().get(node).is_ok();
     let previous = scope_state.slot.previous_focus.filter(|node| alive(*node));
     match scope_state.spec.restore {
@@ -407,60 +443,4 @@ pub(crate) fn exit_removed_subtree(
     for node in scopes.into_iter().rev() {
         exit_removed(app, window, node);
     }
-}
-
-pub(crate) fn discard_retired(app: &mut App, window: WindowId) {
-    let _ = app
-        .window_mut(window)
-        .map(|state| state.tree_mut().take_retired_scopes());
-}
-
-pub(crate) fn repair_removed(app: &mut App, window: WindowId) -> bool {
-    let Some((retired, focus_dead, active_dead)) = app.window_mut(window).map(|state| {
-        let retired = state.tree_mut().take_retired_scopes();
-        let tree = state.tree();
-        let record = state.focus_record();
-        let focus_dead = record.node().is_some_and(|node| tree.get(node).is_err());
-        let active_dead = record
-            .active_descendant()
-            .is_some_and(|node| tree.get(node).is_err());
-        (retired, focus_dead, active_dead)
-    }) else {
-        return false;
-    };
-    if !focus_dead {
-        if active_dead {
-            return crate::app::focus::set_active_descendant(app, window, None);
-        }
-        return false;
-    }
-    if retired.is_empty() {
-        return false;
-    }
-    let candidate = app.window(window).and_then(|target| {
-        retired
-            .iter()
-            .rev()
-            .find(|(_, state)| {
-                state
-                    .slot
-                    .previous_focus
-                    .is_some_and(|node| target.tree().get(node).is_ok())
-            })
-            .copied()
-            .or_else(|| retired.last().copied())
-    });
-    let Some((scope, scope_state)) = candidate else {
-        return false;
-    };
-    let trigger = app
-        .window(window)
-        .and_then(|target| restore_target(target, scope, scope_state));
-    apply::apply(
-        app,
-        window,
-        trigger,
-        FocusOrigin::Popup,
-        FocusOptions::default(),
-    )
 }

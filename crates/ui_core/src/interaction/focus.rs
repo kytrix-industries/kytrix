@@ -6,14 +6,27 @@ use crate::{
 
 #[must_use]
 pub(crate) fn structurally_focusable(tree: &NodeTree, node: NodeId) -> bool {
+    base_focusable(tree, node) && !tree.popup_input_blocked(node)
+}
+
+#[must_use]
+pub(crate) fn retains_focus(tree: &NodeTree, node: NodeId) -> bool {
+    base_focusable(tree, node)
+}
+
+fn base_focusable(tree: &NodeTree, node: NodeId) -> bool {
     tree.get(node)
         .is_ok_and(|target| target.focus() != FocusBehavior::Never)
-        && tree.is_effectively_visible(node)
+        && focusable_without_behavior(tree, node)
+}
+
+#[must_use]
+pub(crate) fn focusable_without_behavior(tree: &NodeTree, node: NodeId) -> bool {
+    tree.is_effectively_visible(node)
         && tree.is_effectively_interactive(node)
         && tree
             .editable(node)
             .is_none_or(|editable| !editable.spec().disabled)
-        && !tree.popup_input_blocked(node)
 }
 
 #[must_use]

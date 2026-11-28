@@ -582,7 +582,7 @@ impl NativeWindow {
         if key != self.was_key {
             self.was_key = key;
             self.view.focus_changed(key);
-            events.push(Event::FocusChanged { focused: key });
+            events.push(Event::WindowFocusChanged { active: key });
             if !key {
                 self.focus_lost = true;
             }

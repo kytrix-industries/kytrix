@@ -415,6 +415,8 @@ pub(crate) struct DerivedSlot {
     cache: Option<Rc<dyn Any>>,
     dirty: bool,
     reads_focus: bool,
+    reads_hover: bool,
+    reads_pressed: bool,
     deps: SmallVec<[SignalId; 8]>,
 }
 
@@ -444,6 +446,8 @@ impl DerivedStore {
             cache: None,
             dirty: true,
             reads_focus: false,
+            reads_hover: false,
+            reads_pressed: false,
             deps: SmallVec::new(),
         });
     }
@@ -498,9 +502,41 @@ impl DerivedStore {
         self.slot_mut(id).reads_focus = reads_focus;
     }
 
+    pub(crate) fn reads_hover(&self, id: DerivedId) -> bool {
+        self.slot(id).reads_hover
+    }
+
+    pub(crate) fn set_reads_hover(&mut self, id: DerivedId, reads_hover: bool) {
+        self.slot_mut(id).reads_hover = reads_hover;
+    }
+
+    pub(crate) fn reads_pressed(&self, id: DerivedId) -> bool {
+        self.slot(id).reads_pressed
+    }
+
+    pub(crate) fn set_reads_pressed(&mut self, id: DerivedId, reads_pressed: bool) {
+        self.slot_mut(id).reads_pressed = reads_pressed;
+    }
+
     pub(crate) fn mark_focus_readers_dirty(&mut self) {
         for slot in &mut self.slots {
             if slot.reads_focus {
+                slot.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn mark_hover_readers_dirty(&mut self) {
+        for slot in &mut self.slots {
+            if slot.reads_hover {
+                slot.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn mark_press_readers_dirty(&mut self) {
+        for slot in &mut self.slots {
+            if slot.reads_pressed {
                 slot.dirty = true;
             }
         }
@@ -716,6 +752,14 @@ impl StateStore {
 
     pub(crate) fn mark_focus_readers_dirty(&mut self) {
         self.derived.mark_focus_readers_dirty();
+    }
+
+    pub(crate) fn mark_hover_readers_dirty(&mut self) {
+        self.derived.mark_hover_readers_dirty();
+    }
+
+    pub(crate) fn mark_press_readers_dirty(&mut self) {
+        self.derived.mark_press_readers_dirty();
     }
 
     pub(crate) fn derived_handle(&self, id: DerivedId) -> SignalId {

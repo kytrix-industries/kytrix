@@ -263,7 +263,7 @@ pub(crate) fn dispatch(app: &mut App, window: WindowId, event: Event) {
                 return;
             }
         }
-        Event::FocusChanged { focused } => app.apply_window_focus(window, *focused),
+        Event::WindowFocusChanged { active } => app.apply_window_focus(window, *active),
         _ => {}
     }
     app.events.push(window, event);

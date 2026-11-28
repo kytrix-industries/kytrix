@@ -164,7 +164,12 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
     let nodes = target.a11y_take_bindings();
     let focus_target = target.effective_focus();
     let focus_visible = target.focus_record().visible();
+    let hover_target = target.pointer().hovered;
+    let press_target = target.press_style_target();
     let tree = target.tree_mut();
+    let hover_chain = crate::interaction::style::chain(tree, hover_target);
+    let press_chain = crate::interaction::style::chain(tree, press_target);
+    let mut follow_up = false;
     for node in nodes.iter().copied() {
         if tree.get(node).is_err() {
             continue;
@@ -178,10 +183,16 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         let (values, derived) = store.split();
         let mut tracker = ReadTracker::new();
         let focus = crate::focus::visible::style(tree, node, focus_target, focus_visible);
+        let interaction = crate::interaction::style::InteractionStyle {
+            hover: crate::interaction::style::hover(&hover_chain, node),
+            press: crate::interaction::style::press(&press_chain, node),
+            hover_chain: &hover_chain,
+        };
         let (value, owner) = {
             let mut ctx = ReadCtx::new(
                 values,
                 focus,
+                interaction,
                 derived,
                 graph,
                 &mut tracker,
@@ -193,11 +204,23 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         let old_deps = tree.deps(node).unwrap_or(&[]);
         graph.replace_deps(owner, old_deps, tracker.as_slice());
         tree.set_reads_focus(node, tracker.reads_focus());
+        tree.set_reads_hover(node, tracker.reads_hover());
+        tree.set_reads_pressed(node, tracker.reads_pressed());
+        follow_up |= tracker.wake_requested();
+        for ancestor in tracker.hover_ancestors() {
+            debug_assert!(
+                *ancestor == node || tree.is_ancestor(*ancestor, node),
+                "hover_contains 的查询节点必须是读取节点的自身或祖先"
+            );
+        }
         tree.set_deps(node, tracker.into_inner());
         let _ = crate::a11y::tree::write_a11y_patch(tree, node, value);
         tree.put_bind_a11y(node, bind);
     }
     target.a11y_recycle_bindings(nodes);
+    if follow_up {
+        app.request_frame();
+    }
 }
 
 #[cfg(feature = "test-support")]

@@ -81,6 +81,22 @@ fn mount_ringed_button(
     node
 }
 
+fn mount_bound_button(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    rect: LogicalRect,
+    bind: impl Fn(&mut crate::node::dependency::ReadCtx<'_>) -> StylePatch + 'static,
+) -> NodeId {
+    NodeBuilder::boxed()
+        .layout_override(rect)
+        .on_click(Action::custom("focus.test.bound"))
+        .focus(FocusBehavior::Tab)
+        .bind_style(bind)
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("bound button")
+}
+
 fn mount_editable(app: &mut App, window: WindowId, parent: NodeId, rect: LogicalRect) -> NodeId {
     use crate::{a11y::A11yRole, paint::color::Color, text::TextStyle};
     let node = NodeBuilder::editable_text(crate::text_edit::EditableSpec {
@@ -550,15 +566,41 @@ fn open_empty_popup(
     app: &mut App,
     window: WindowId,
 ) -> (crate::popup::PopupId, Rc<Cell<Option<NodeId>>>) {
+    open_empty_popup_with(
+        app,
+        window,
+        FocusPolicy::Take {
+            restore: RestoreFocus::Previous,
+        },
+    )
+}
+
+fn open_empty_trap_popup(
+    app: &mut App,
+    window: WindowId,
+) -> (crate::popup::PopupId, Rc<Cell<Option<NodeId>>>) {
+    open_empty_popup_with(
+        app,
+        window,
+        FocusPolicy::Trap {
+            restore: RestoreFocus::Previous,
+            initial: InitialFocus::FirstFocusable,
+        },
+    )
+}
+
+fn open_empty_popup_with(
+    app: &mut App,
+    window: WindowId,
+    focus: FocusPolicy,
+) -> (crate::popup::PopupId, Rc<Cell<Option<NodeId>>>) {
     let slot = Rc::new(Cell::new(None));
     let authored = slot.clone();
     let mut spec = PopupSpec::new(
         Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
         PlacementSpec::default(),
     );
-    spec.focus = FocusPolicy::Take {
-        restore: RestoreFocus::Previous,
-    };
+    spec.focus = focus;
     spec.animation = PopupAnimation::None;
     let id = app
         .open_popup(
@@ -822,7 +864,7 @@ fn window_deactivation_hides_paint() {
         .tree_mut()
         .clear_all_dirty_for_test();
 
-    app.dispatch(window, Event::FocusChanged { focused: false });
+    app.dispatch(window, Event::WindowFocusChanged { active: false });
 
     assert!(!app.window(window).expect("window").is_active());
     assert!(
@@ -841,7 +883,7 @@ fn window_deactivation_hides_paint() {
         "失活后不得再画焦点环"
     );
 
-    app.dispatch(window, Event::FocusChanged { focused: true });
+    app.dispatch(window, Event::WindowFocusChanged { active: true });
     frame(&mut app, window);
     assert!(app.window(window).expect("window").is_active());
     assert!(visible(&app, window), "重新激活后 record 状态不变");
@@ -1001,22 +1043,15 @@ fn reapplying_the_same_focus_has_no_side_effects() {
     );
     assert!(app.drain_events().is_empty(), "无变化不得投递事件");
 
-    app.validate_focus(window);
+    crate::focus::repair::repair(&mut app, window);
 
-    assert_eq!(
-        app.frame_requests(),
-        requests,
-        "validate_focus 无变化时不得请求帧"
-    );
+    assert_eq!(app.frame_requests(), requests, "repair 无变化时不得请求帧");
     assert_eq!(
         dirty(&app, window, button),
         DirtyFlags::empty(),
-        "validate_focus 无变化时不得标脏"
+        "repair 无变化时不得标脏"
     );
-    assert!(
-        app.drain_events().is_empty(),
-        "validate_focus 无变化时不得投递事件"
-    );
+    assert!(app.drain_events().is_empty(), "repair 无变化时不得投递事件");
     assert_eq!(
         (
             app.window(window).expect("window").focus_record().node(),
@@ -1046,16 +1081,8 @@ fn stale_focus_is_repaired_through_apply() {
     assert_eq!(app.focus(window).node, None, "死节点不得被读成焦点");
     assert_eq!(
         app.window(window).expect("window").focus_record().node(),
-        Some(button),
-        "前置：记录里仍留着死节点（修复由下一次输入驱动）"
-    );
-
-    press_key(&mut app, window, KeyCode::KeyA, Modifiers::empty());
-
-    assert_eq!(
-        app.window(window).expect("window").focus_record().node(),
         None,
-        "下一次输入事件必须经 apply 清掉死节点"
+        "§5.9：清理被删子树时必须走 repair→apply 修掉死焦点"
     );
     let events = focus_events(&mut app);
     assert!(
@@ -1068,6 +1095,13 @@ fn stale_focus_is_repaired_through_apply() {
             }] if *previous == button
         ),
         "修复必须投递 previous=死节点 / current=None 的事件：{events:?}"
+    );
+
+    press_key(&mut app, window, KeyCode::KeyA, Modifiers::empty());
+
+    assert!(
+        focus_events(&mut app).is_empty(),
+        "修复已在删除调用内完成，后续输入不得再投递焦点事件"
     );
 }
 
@@ -1936,7 +1970,7 @@ fn window_activation_does_not_rebind_focus_readers() {
         .tree_mut()
         .clear_all_dirty_for_test();
 
-    app.dispatch(window, Event::FocusChanged { focused: false });
+    app.dispatch(window, Event::WindowFocusChanged { active: false });
 
     assert!(
         dirty(&app, window, button).contains(DirtyFlags::PAINT),
@@ -1955,7 +1989,7 @@ fn window_activation_does_not_rebind_focus_readers() {
         .tree_mut()
         .clear_all_dirty_for_test();
 
-    app.dispatch(window, Event::FocusChanged { focused: true });
+    app.dispatch(window, Event::WindowFocusChanged { active: true });
 
     assert!(
         dirty(&app, window, button).contains(DirtyFlags::PAINT),
@@ -2700,11 +2734,11 @@ fn removing_a_scope_content_node_never_leaves_focus_on_a_dead_node() {
         None,
         "被删的作用域节点不得被读成焦点"
     );
-    app.validate_focus(window);
+    crate::focus::repair::repair(&mut app, window);
     assert_eq!(
         app.focus(window).node,
         Some(trigger),
-        "修复必须把焦点还给进入作用域前的记录点（完整 repair 属 P4）"
+        "修复必须把焦点还给进入作用域前的记录点"
     );
     assert_eq!(
         app.focus_next(window),
@@ -3130,5 +3164,770 @@ fn the_topmost_modal_popup_is_the_single_focus_scope() {
                 .node
         ),
         "输入阻断的最上层模态与焦点阻断必须同源"
+    );
+}
+
+fn mount_scroll_viewport(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    rect: LogicalRect,
+    content: LogicalSize,
+) -> (NodeId, crate::interaction::ScrollHandle) {
+    use crate::{interaction::ScrollConfig, paint::style::Clip};
+    let mut style = StyleBuilder::new()
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .size(rect.size.width, rect.size.height)
+        .build();
+    style.clip = Clip::Bounds;
+    let viewport = NodeBuilder::boxed()
+        .style(style)
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("viewport");
+    let handle = app
+        .make_scroll(window, viewport, ScrollConfig::default())
+        .expect("scroll");
+    app.set_scroll_content(&handle, content).expect("content");
+    (viewport, handle)
+}
+
+fn scroll_offset(app: &App, window: WindowId, node: NodeId) -> LogicalPoint {
+    app.scroll_state(&crate::interaction::ScrollHandle::new(window, node))
+        .expect("scroll state")
+        .offset
+}
+
+#[test]
+fn focusing_an_offscreen_node_scrolls_it_into_view_in_the_same_frame() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (viewport, _handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(120.0), px(120.0)),
+        LogicalSize::new(px(120.0), px(240.0)),
+    );
+    let row = mount_ringed_button(
+        &mut app,
+        window,
+        viewport,
+        LogicalRect::new(px(0.0), px(6.0 * 24.0), px(120.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    assert_eq!(scroll_offset(&app, window, viewport), LogicalPoint::ZERO);
+
+    assert!(app.set_focus(window, Some(row)));
+
+    assert_eq!(
+        scroll_offset(&app, window, viewport),
+        LogicalPoint::new(px(0.0), px(48.0)),
+        "§5.9：焦点变化后最小滚动使节点完全可见，且必须在 apply 内完成（同帧）"
+    );
+}
+
+#[test]
+fn focusing_a_visible_node_leaves_the_scroll_offset_alone() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (viewport, _handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(120.0), px(120.0)),
+        LogicalSize::new(px(120.0), px(240.0)),
+    );
+    let first = mount_ringed_button(
+        &mut app,
+        window,
+        viewport,
+        LogicalRect::new(px(0.0), px(0.0), px(120.0), px(24.0)),
+    );
+    let second = mount_ringed_button(
+        &mut app,
+        window,
+        viewport,
+        LogicalRect::new(px(0.0), px(24.0), px(120.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(first)));
+    frame(&mut app, window);
+
+    assert!(app.set_focus(window, Some(second)));
+
+    assert_eq!(
+        scroll_offset(&app, window, viewport),
+        LogicalPoint::ZERO,
+        "节点已完全可见时 reveal 不得滚动（零副作用）"
+    );
+}
+
+#[test]
+fn revealing_scrolls_each_nested_container_minimally() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (outer, _outer_handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(120.0), px(160.0)),
+        LogicalSize::new(px(120.0), px(400.0)),
+    );
+    let (inner, _inner_handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        outer,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(60.0)),
+        LogicalSize::new(px(80.0), px(300.0)),
+    );
+    let row = mount_ringed_button(
+        &mut app,
+        window,
+        inner,
+        LogicalRect::new(px(0.0), px(200.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+
+    assert!(app.set_focus(window, Some(row)));
+
+    assert_eq!(
+        scroll_offset(&app, window, inner),
+        LogicalPoint::new(px(0.0), px(164.0)),
+        "内层容器必须最小滚动使行可见"
+    );
+    assert_eq!(
+        scroll_offset(&app, window, outer),
+        LogicalPoint::ZERO,
+        "内层滚动已使行进入外层视口，外层必须用滚动后的几何判定为 0"
+    );
+    let tree = app.window(window).expect("window").tree();
+    let screen = tree.node_screen_rect(row).expect("row screen rect");
+    for container in [inner, outer] {
+        let visible = crate::interaction::scroll::to_screen(
+            tree,
+            container,
+            crate::interaction::scroll::viewport(tree, container),
+        );
+        assert!(
+            screen.origin.y >= visible.origin.y && screen.max().y <= visible.max().y,
+            "reveal 之后焦点环宿主必须完整落在每个滚动视口内：row={screen:?} viewport={visible:?}"
+        );
+    }
+}
+
+#[test]
+fn revealing_keeps_a_prescrolled_inner_container_and_leaves_the_outer_still() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (outer, _outer_handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(120.0), px(160.0)),
+        LogicalSize::new(px(120.0), px(400.0)),
+    );
+    let (inner, inner_handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        outer,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(60.0)),
+        LogicalSize::new(px(80.0), px(300.0)),
+    );
+    let row = mount_ringed_button(
+        &mut app,
+        window,
+        inner,
+        LogicalRect::new(px(0.0), px(200.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    app.scroll_to(&inner_handle, LogicalPoint::new(px(0.0), px(164.0)))
+        .expect("预滚内层");
+    frame(&mut app, window);
+
+    assert!(app.set_focus(window, Some(row)));
+
+    assert_eq!(
+        scroll_offset(&app, window, inner),
+        LogicalPoint::new(px(0.0), px(164.0)),
+        "行在内层已完全可见时 reveal 不得改动内层"
+    );
+    assert_eq!(
+        scroll_offset(&app, window, outer),
+        LogicalPoint::ZERO,
+        "内层已生效的 offset 必须计入外层几何折算：外层不需要滚动，offset 必须保持 0"
+    );
+    let tree = app.window(window).expect("window").tree();
+    let screen = tree.node_screen_rect(row).expect("row screen rect");
+    for container in [inner, outer] {
+        let visible = crate::interaction::scroll::to_screen(
+            tree,
+            container,
+            crate::interaction::scroll::viewport(tree, container),
+        );
+        assert!(
+            screen.origin.y >= visible.origin.y && screen.max().y <= visible.max().y,
+            "reveal 之后焦点环宿主必须完整落在每个滚动视口内：row={screen:?} viewport={visible:?}"
+        );
+    }
+}
+
+#[test]
+fn focusing_before_the_first_layout_is_revealed_by_the_layout_frame() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (viewport, _handle) = mount_scroll_viewport(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(120.0), px(120.0)),
+        LogicalSize::new(px(120.0), px(240.0)),
+    );
+    let row = mount_ringed_button(
+        &mut app,
+        window,
+        viewport,
+        LogicalRect::new(px(0.0), px(6.0 * 24.0), px(120.0), px(24.0)),
+    );
+    assert!(app.set_focus(window, Some(row)));
+    assert_eq!(
+        scroll_offset(&app, window, viewport),
+        LogicalPoint::ZERO,
+        "未布局时 reveal 无法计算，不得凭空滚动"
+    );
+
+    frame(&mut app, window);
+
+    assert_eq!(
+        scroll_offset(&app, window, viewport),
+        LogicalPoint::new(px(0.0), px(48.0)),
+        "布局就绪后必须补做 pending reveal"
+    );
+    assert!(
+        matches!(frame(&mut app, window), FrameOutcome::Idle),
+        "补做 reveal 之后不得多出稳态帧"
+    );
+}
+
+#[test]
+fn a_bind_driven_disable_repairs_focus_in_the_same_frame() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let enabled = app.signal(true);
+    let source = enabled;
+    let button = mount_bound_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+        move |cx| StylePatch {
+            interactive: (!*cx.read(&source)).then_some(false),
+            focus_ring: Some(ring()),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(button)));
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(button));
+    assert!(!ring_quads(&app, window).is_empty(), "前置：焦点环必须画出");
+    let _ = focus_events(&mut app);
+
+    assert!(app.write(&enabled, false));
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "bind 驱动的 interactive:false 必须在同一帧失去焦点"
+    );
+    assert!(
+        ring_quads(&app, window).is_empty(),
+        "同一帧必须擦掉焦点环：{:?}",
+        ring_quads(&app, window)
+    );
+    assert!(
+        matches!(
+            focus_events(&mut app).as_slice(),
+            [Event::NodeFocusChanged {
+                previous: Some(previous),
+                current: None,
+                ..
+            }] if *previous == button
+        ),
+        "修复必须走 apply 投递焦点事件"
+    );
+    assert!(
+        matches!(frame(&mut app, window), FrameOutcome::Idle),
+        "修复完成后下一帧必须 Idle"
+    );
+}
+
+#[test]
+fn a_bind_driven_hide_repairs_focus_in_the_same_frame() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let shown = app.signal(true);
+    let source = shown;
+    let button = mount_bound_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+        move |cx| StylePatch {
+            visible: (!*cx.read(&source)).then_some(false),
+            focus_ring: Some(ring()),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(button)));
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(button));
+    assert!(!ring_quads(&app, window).is_empty(), "前置：焦点环必须画出");
+    let _ = focus_events(&mut app);
+
+    assert!(app.write(&shown, false));
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "bind 驱动的 visible:false 必须在同一帧失去焦点"
+    );
+    assert!(
+        ring_quads(&app, window).is_empty(),
+        "同一帧必须擦掉焦点环：{:?}",
+        ring_quads(&app, window)
+    );
+}
+
+#[test]
+fn hiding_a_focused_scope_node_repairs_focus() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let shown = app.signal(true);
+    let source = shown;
+    let scope = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(20.0))
+                .top(px(20.0))
+                .size(px(120.0), px(80.0))
+                .build(),
+        )
+        .focus(FocusBehavior::Tab)
+        .focus_scope(crate::focus::scope::FocusScopeSpec {
+            roving: Some(crate::layout::Axis::Y),
+            trap: false,
+            initial: InitialFocus::FirstFocusable,
+            restore: RestoreFocus::Previous,
+        })
+        .bind_style(move |cx| StylePatch {
+            visible: (!*cx.read(&source)).then_some(false),
+            focus_ring: Some(ring()),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("scope");
+    mount_button(
+        &mut app,
+        window,
+        scope,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(scope)));
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(scope));
+
+    assert!(app.write(&shown, false));
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "隐藏的作用域节点不得享受可聚焦旁路（§5.9 隐形焦点）"
+    );
+}
+
+#[test]
+fn a_pending_initial_focus_does_not_freeze_repair() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let doomed = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(doomed)));
+    let (_id, slot) = open_empty_popup(&mut app, window);
+    frame(&mut app, window);
+    let content = slot.get().expect("content");
+    assert_eq!(
+        app.focus(window).node,
+        Some(doomed),
+        "前置：R6 焦点留在 fallback"
+    );
+    let _ = focus_events(&mut app);
+
+    app.remove_node(window, doomed).expect("remove fallback");
+
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "存在 pending 作用域时死焦点仍必须立即修复"
+    );
+    assert!(
+        matches!(
+            focus_events(&mut app).as_slice(),
+            [Event::NodeFocusChanged {
+                previous: Some(previous),
+                current: None,
+                ..
+            }] if *previous == doomed
+        ),
+        "死焦点修复必须投递焦点事件"
+    );
+
+    let child = mount_ringed_button(
+        &mut app,
+        window,
+        content,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(child),
+        "fallback 被修复后，pending initial focus 仍必须补做"
+    );
+}
+
+#[test]
+fn a_pending_initial_focus_does_not_freeze_repair_of_a_disabled_fallback() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let enabled = app.signal(true);
+    let source = enabled;
+    let trigger = mount_bound_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+        move |cx| StylePatch {
+            interactive: (!*cx.read(&source)).then_some(false),
+            focus_ring: Some(ring()),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, slot) = open_empty_popup(&mut app, window);
+    frame(&mut app, window);
+    let content = slot.get().expect("content");
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "前置：R6 焦点留在 fallback"
+    );
+    let _ = focus_events(&mut app);
+
+    assert!(app.write(&enabled, false));
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "空 Take 弹层 pending 期间 fallback 变不可聚焦时，repair 不得再让位"
+    );
+    assert!(
+        ring_quads(&app, window).is_empty(),
+        "不得把焦点环留在不可聚焦控件上：{:?}",
+        ring_quads(&app, window)
+    );
+    assert!(
+        matches!(
+            focus_events(&mut app).as_slice(),
+            [Event::NodeFocusChanged {
+                previous: Some(previous),
+                current: None,
+                ..
+            }] if *previous == trigger
+        ),
+        "让位条件修正后修复必须走 apply 投递焦点事件"
+    );
+    assert!(
+        matches!(frame(&mut app, window), FrameOutcome::Idle),
+        "修复完成后下一帧必须 Idle"
+    );
+
+    let child = mount_ringed_button(
+        &mut app,
+        window,
+        content,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(child),
+        "fallback 被修复后，pending initial focus 仍必须补做"
+    );
+}
+
+#[test]
+fn a_pending_initial_focus_does_not_discard_retired_scopes() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, _slot) = open_empty_trap_popup(&mut app, window);
+    frame(&mut app, window);
+    let scope = NodeBuilder::boxed()
+        .focus_scope(crate::focus::scope::FocusScopeSpec {
+            roving: Some(crate::layout::Axis::Y),
+            trap: false,
+            initial: InitialFocus::FirstFocusable,
+            restore: RestoreFocus::Previous,
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("scope");
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_scope_slot(
+            scope,
+            crate::focus::scope::ScopeSlot {
+                previous_focus: Some(trigger),
+                last_focused_child: None,
+                pending_initial: false,
+                enter_epoch: 0,
+            },
+        );
+
+    app.remove_node(window, scope).expect("remove scope");
+
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .retired_scope_count(),
+        1,
+        "让位 pending 时不得丢弃已退休的作用域还原点"
+    );
+}
+
+fn open_two_button_trap_popup(
+    app: &mut App,
+    window: WindowId,
+) -> (crate::popup::PopupId, [NodeId; 2]) {
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::FirstFocusable,
+    };
+    spec.animation = PopupAnimation::None;
+    let first = Rc::new(Cell::new(None));
+    let second = Rc::new(Cell::new(None));
+    let first_slot = Rc::clone(&first);
+    let second_slot = Rc::clone(&second);
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                first_slot.set(Some(mount_ringed_button(
+                    app,
+                    window,
+                    content,
+                    LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+                )));
+                second_slot.set(Some(mount_ringed_button(
+                    app,
+                    window,
+                    content,
+                    LogicalRect::new(px(0.0), px(30.0), px(80.0), px(24.0)),
+                )));
+                Ok(())
+            },
+            None,
+        )
+        .expect("trap popup");
+    (
+        id,
+        [first.get().expect("first"), second.get().expect("second")],
+    )
+}
+
+#[test]
+fn a_focused_node_that_becomes_unfocusable_is_repaired_to_the_trap_target() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, [first, second]) = open_two_button_trap_popup(&mut app, window);
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(first), "进入落首个可聚焦按钮");
+    assert!(app.set_focus(window, Some(second)));
+    let _ = app.drain_events();
+
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style_patch_for_test(
+            second,
+            StylePatch {
+                interactive: Some(false),
+                ..StylePatch::default()
+            },
+        );
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        Some(first),
+        "§5.9：焦点节点变不可聚焦时 repair 必须把它交给作用域内替代目标"
+    );
+    let events = focus_events(&mut app);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::NodeFocusChanged {
+                previous: Some(previous),
+                current: Some(current),
+                origin: Origin::Popup,
+                ..
+            }] if *previous == second && *current == first
+        ),
+        "修复必须走 apply 投递焦点事件：{events:?}"
+    );
+}
+
+#[test]
+fn a_focus_node_outside_the_top_trap_is_repaired_into_the_trap() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, [first, _second]) = open_two_button_trap_popup(&mut app, window);
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(first));
+    let _ = app.drain_events();
+
+    app.window_mut(window)
+        .expect("window")
+        .focus_record_mut()
+        .set_node(Some(root));
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        Some(first),
+        "§5.9：焦点被移出最内层 trap 作用域时 repair 必须拉回作用域内目标"
+    );
+}
+
+#[test]
+fn a_same_frame_focus_round_trip_abandons_the_pending_initial_focus() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let elsewhere = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(140.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, slot) = open_empty_popup(&mut app, window);
+    let content = slot.get().expect("content");
+    frame(&mut app, window);
+
+    assert!(app.set_focus(window, Some(elsewhere)));
+    assert!(app.set_focus(window, Some(trigger)));
+    mount_button(
+        &mut app,
+        window,
+        content,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "P4-1：同帧 A→B→A 往返是用户改动焦点，pending 必须按 epoch 放弃而不是按值相等误抢"
+    );
+}
+
+#[test]
+fn a_pending_initial_focus_resolves_after_its_fallback_node_is_removed() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, slot) = open_empty_popup(&mut app, window);
+    let content = slot.get().expect("content");
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(trigger));
+
+    app.remove_node(window, trigger).expect("remove fallback");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "fallback 被删后焦点为空，pending 不得被永久放弃"
+    );
+
+    let child = mount_ringed_button(
+        &mut app,
+        window,
+        content,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+
+    assert_eq!(
+        app.focus(window).node,
+        Some(child),
+        "P4-1：fallback 死亡按 repair 处理，内容出现后仍必须补做 initial focus"
     );
 }

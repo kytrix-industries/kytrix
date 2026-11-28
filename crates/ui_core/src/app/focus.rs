@@ -180,45 +180,26 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
         }
     }
     invalidate_derived_focus_readers(app);
+    if let Some(node) = next {
+        crate::focus::reveal::apply(app, window, node);
+    }
+    app.push_event(
+        window,
+        crate::event::Event::NodeFocusChanged {
+            window,
+            previous: focus_node,
+            current: focus_node,
+            active_descendant: next,
+            origin: record.origin(),
+            visible,
+        },
+    );
     app.request_frame();
     true
 }
 
-pub(crate) fn validate_focus(app: &mut App, window: WindowId) {
-    let stale = app.windows.get(&window).is_some_and(|target| {
-        target
-            .focus_record()
-            .node()
-            .is_some_and(|node| target.tree().get(node).is_err())
-    });
-    if stale {
-        if scope::repair_removed(app, window) {
-            return;
-        }
-        apply::apply(
-            app,
-            window,
-            None,
-            FocusOrigin::Programmatic,
-            FocusOptions::default(),
-        );
-        return;
-    }
-    let stale_active = app.windows.get(&window).is_some_and(|target| {
-        target
-            .focus_record()
-            .active_descendant()
-            .is_some_and(|node| target.tree().get(node).is_err())
-    });
-    if stale_active {
-        set_active_descendant(app, window, None);
-        return;
-    }
-    scope::discard_retired(app, window);
-}
-
 pub(crate) fn focus_next(app: &mut App, window: WindowId) -> Option<NodeId> {
-    app.validate_focus(window);
+    crate::focus::repair::repair(app, window);
     let next = {
         let target = app.windows.get_mut(&window)?;
         let containment = scope::topmost_trap(target);
@@ -239,7 +220,7 @@ pub(crate) fn focus_next(app: &mut App, window: WindowId) -> Option<NodeId> {
 }
 
 pub(crate) fn focus_prev(app: &mut App, window: WindowId) -> Option<NodeId> {
-    app.validate_focus(window);
+    crate::focus::repair::repair(app, window);
     let next = {
         let target = app.windows.get_mut(&window)?;
         let containment = scope::topmost_trap(target);

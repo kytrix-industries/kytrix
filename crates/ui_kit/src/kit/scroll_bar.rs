@@ -119,7 +119,7 @@ struct ScrollBarInner {
     axis: ScrollbarAxis,
     options: ScrollbarOptions,
     scope: SignalScope,
-    hovered: Signal<bool>,
+    observed_hover: Cell<bool>,
     scrollable: Signal<bool>,
     fade: Transient<f32>,
     fade_target: Cell<Option<f32>>,
@@ -161,7 +161,7 @@ impl ScrollBar {
         Self {
             inner: Rc::new(ScrollBarInner {
                 scope,
-                hovered: app.signal_scoped(scope, false),
+                observed_hover: Cell::new(false),
                 scrollable: app.signal_scoped(scope, false),
                 fade: app.transient_scoped(scope, initial_fade),
                 fade_target: Cell::new(None),
@@ -215,7 +215,7 @@ impl ScrollBar {
             ),
         };
         let theme = inner.theme.clone();
-        let hovered = inner.hovered;
+        let observed = Rc::clone(inner);
         let scrollable = inner.scrollable;
         let fade = inner.fade;
         let thumb = NodeBuilder::boxed()
@@ -229,7 +229,10 @@ impl ScrollBar {
             .on_click(inner.thumb_action.clone())
             .on_drag(inner.drag_action.clone())
             .bind_style(move |cx| {
-                let active = *cx.read(&hovered);
+                let active = cx.hover_contains(track);
+                if observed.observed_hover.replace(active) != active {
+                    cx.request_frame();
+                }
                 let visible = *cx.read(&scrollable);
                 let opacity = *cx.read_transient(&fade);
                 let color = {
@@ -384,10 +387,7 @@ impl ScrollBar {
         if app.write(&self.inner.scrollable, scrollable) {
             changed = true;
         }
-        let hovered = node_in_subtree(app, window, track, app.hovered(window));
-        if app.write(&self.inner.hovered, hovered) {
-            changed = true;
-        }
+        let hovered = self.inner.observed_hover.get();
         let dragging = (*app.read_transient(&self.inner.drag)).is_some();
         let target_opacity = match self.inner.options.mode {
             ScrollbarMode::Always => f32::from(scrollable),
@@ -598,21 +598,6 @@ fn drag_offset(start: LogicalPx, delta: LogicalPx, usable: LogicalPx, max: Logic
         return start.clamp(LogicalPx::ZERO, max);
     }
     (start + max * (delta / usable)).clamp(LogicalPx::ZERO, max)
-}
-
-fn node_in_subtree(app: &App, window: WindowId, root: NodeId, candidate: Option<NodeId>) -> bool {
-    let Some(target) = app.window(window) else {
-        return false;
-    };
-    let tree = target.tree();
-    let mut cursor = candidate;
-    while let Some(node) = cursor {
-        if node == root {
-            return true;
-        }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
-    }
-    false
 }
 
 #[cfg(test)]
@@ -1008,6 +993,42 @@ mod ui_tests {
     }
 
     #[test]
+    fn a_hover_that_is_the_last_message_starts_the_fade_without_new_input() {
+        let mut harness = harness(ScrollbarMode::Hover);
+        assert_eq!(harness.bar.opacity(harness.app.app()), 0.0);
+        let (track, _) = harness.bar.nodes();
+        let track = track.expect("track");
+        let bounds = harness.app.probe().bounds(track).expect("track bounds");
+        let inside = ui_core::math::LogicalPoint::new(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        );
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
+        let requests = harness.app.app().frame_requests();
+        let _ = harness.app.drain().expect("观测帧");
+        assert_eq!(
+            harness.bar.opacity(harness.app.app()),
+            0.0,
+            "观测帧的 sync 早于样式求值，淡入不得在这一帧开始"
+        );
+        assert!(
+            harness.app.app().frame_requests() > requests,
+            "观测帧必须安排后续帧，否则悬停作为最后一条消息时淡入永不启动"
+        );
+        let changed = harness.bar.sync(harness.app.app_mut()).expect("sync");
+        assert!(changed, "后续帧钩子必须启动淡入动画");
+        harness.app.advance(Duration::from_millis(200));
+        let _ = harness.app.drain().expect("动画帧");
+        assert_eq!(
+            harness.bar.opacity(harness.app.app()),
+            1.0,
+            "无新输入也必须淡入到 1"
+        );
+    }
+
+    #[test]
     fn the_fade_reaches_its_target_within_the_spec_without_restarting() {
         let mut harness = harness(ScrollbarMode::Hover);
         let (track, _) = harness.bar.nodes();
@@ -1091,8 +1112,8 @@ mod ui_tests {
         assert!(!removed.is_empty());
         let released = harness.bar.release(harness.app.app_mut());
         assert!(
-            released >= 4,
-            "悬停 / 可滚动 / 淡出不透明度 / 拖拽快照必须被回收（实际 {released}）"
+            released >= 3,
+            "可滚动 / 淡出不透明度 / 拖拽快照必须被回收（实际 {released}）"
         );
         assert_eq!(
             harness.bar.release(harness.app.app_mut()),

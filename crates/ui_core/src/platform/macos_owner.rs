@@ -404,7 +404,7 @@ mod tests {
             .expect("owner 窗口");
         assert!(
             !owner_state.is_key,
-            "预扫描之后 owner 在快照阶段必须看到 is_key=false（否则会投递假 FocusChanged{{true}} 并触发多余 IME 清场）"
+            "预扫描之后 owner 在快照阶段必须看到 is_key=false（否则会投递假 WindowFocusChanged{{true}} 并触发多余 IME 清场）"
         );
         assert!(
             windows

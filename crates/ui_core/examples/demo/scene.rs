@@ -463,7 +463,7 @@ impl Scene {
             Event::CloseRequested => {
                 app.close_window(self.window);
             }
-            Event::FocusChanged { focused: false } => {
+            Event::WindowFocusChanged { active: false } => {
                 self.update_ime(app, ImeField::cancel_composition);
             }
             Event::Ime(ime_event) => {

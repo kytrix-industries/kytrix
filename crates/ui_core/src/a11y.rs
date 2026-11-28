@@ -254,7 +254,7 @@ pub struct A11yPatch {
     pub controls: Option<SmallVec<[NodeId; 2]>>,
     pub described_by: Option<NodeId>,
     pub a11y_parent: Option<NodeId>,
-    pub active_descendant: Option<NodeId>,
+    pub focused: Option<bool>,
     pub live: Option<A11yLive>,
     pub pos_in_set: Option<usize>,
     pub size_of_set: Option<usize>,

@@ -740,8 +740,8 @@ pub enum Event {
     AppearanceChanged {
         dark: bool,
     },
-    FocusChanged {
-        focused: bool,
+    WindowFocusChanged {
+        active: bool,
     },
     NodeFocusChanged {
         window: WindowId,

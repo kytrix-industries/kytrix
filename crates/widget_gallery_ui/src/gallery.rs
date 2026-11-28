@@ -1415,6 +1415,7 @@ mod tests {
     use ui_core::{
         error::EngineError,
         event::{Event, InputEvent, KeyCode, Modifiers, PointerButton},
+        focus::diagnostics::{FocusDiagnostic, FocusDiagnosticKind},
         math::{LogicalPoint, LogicalRect, px},
         node::{
             builder::NodeBuilder,
@@ -2524,5 +2525,87 @@ mod tests {
             "the page still on screen keeps its own handlers"
         );
         second.release(app.app_mut());
+    }
+
+    #[test]
+    fn the_real_gallery_page_only_reports_the_row_ring_debt() {
+        let mut harness = Harness::mount(Some("kytrix.test.candlestick"));
+        let window = harness.app.window();
+        let assert_empty = |app: &WidgetTestApp, what: &str| {
+            let diagnostics = app.app().focus_diagnostics(window);
+            assert!(
+                diagnostics.is_empty(),
+                "{what}：真实 gallery 的焦点诊断必须为空：{diagnostics:?}"
+            );
+        };
+        assert_empty(&harness.app, "静置");
+
+        let categories = {
+            let core = harness.gallery.core.borrow();
+            core.chrome.as_ref().expect("chrome").categories.len()
+        };
+        let mut stops = Vec::with_capacity(categories + 4);
+        stops.push(harness.input_root());
+        for index in 0..categories {
+            stops.push(harness.category_button(index));
+        }
+        stops.push(harness.confirm_button());
+        stops.push(harness.cancel_button());
+        for node in stops {
+            if harness.app.app().focus(window).node != Some(node) {
+                assert!(
+                    harness.app.app_mut().set_focus(window, Some(node)),
+                    "真实 gallery 的停靠点必须可聚焦：{node:?}"
+                );
+            }
+            harness.app.drain();
+            harness.app.drain();
+            assert_empty(&harness.app, "聚焦真实停靠点后");
+        }
+
+        let rows = {
+            let core = harness.gallery.core.borrow();
+            core.rows
+                .iter()
+                .map(|row| (row.node, row.widget.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert!(!rows.is_empty(), "前置：真实 gallery 必须有行停靠点");
+        for (node, widget) in rows {
+            if harness.app.app().focus(window).node != Some(node) {
+                assert!(
+                    harness.app.app_mut().set_focus(window, Some(node)),
+                    "真实 gallery 的行必须是可聚焦停靠点：{widget}"
+                );
+            }
+            harness.app.drain();
+            harness.app.drain();
+            assert_eq!(
+                harness.app.app().focus_diagnostics(window),
+                vec![FocusDiagnostic {
+                    node,
+                    kind: FocusDiagnosticKind::MissingRing,
+                }],
+                "P4E-06 债务：真实 gallery 行 {widget} 无焦点环，诊断必须恰好只报 MissingRing（P5 补齐行环后本断言翻转为空）"
+            );
+        }
+
+        let editable = harness.input_root();
+        let tree = harness.app.tree();
+        let mut cursor = tree.get(editable).expect("the search input").parent();
+        let mut ring_host = None;
+        while let Some(node) = cursor {
+            let target = tree.get(node).expect("the input ancestor");
+            if target.style_patch().focus_ring.is_some() {
+                ring_host = Some(node);
+                break;
+            }
+            cursor = target.parent();
+        }
+        assert!(
+            ring_host.is_some(),
+            "输入框的焦点环必须由其 delegate 宿主（祖先）承载"
+        );
+        assert_ne!(ring_host, Some(editable), "编辑节点自身不得承载焦点环");
     }
 }

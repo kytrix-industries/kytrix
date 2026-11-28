@@ -9,7 +9,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::{App, TimerId},
     error::EngineError,
-    event::{Action, ActionSource, KeyBinding, KeyCode, Modifiers},
+    event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::behavior::FocusBehavior,
     interaction::ItemAlign,
     math::{LogicalPoint, LogicalPx, px},
@@ -414,7 +414,7 @@ impl ItemPanel {
     }
 
     pub(crate) fn hovered(&self, app: &App) -> Option<usize> {
-        app.read_with(&self.inner.list.hovered_signal(), |hovered| *hovered)
+        self.inner.list.hovered_row(app)
     }
 
     pub(crate) fn set_content(
@@ -892,10 +892,13 @@ impl ItemPanel {
         }
         let this = self.clone();
         app.on_action(self.inner.actions.activate.clone(), move |ctx| {
-            if matches!(ctx.source(), ActionSource::Click { .. }) && ctx.hit().is_some() {
+            let source = ctx.source();
+            if source.is_pointer() && ctx.hit().is_some() {
                 return;
             }
-            if let Some(index) = this.highlighted(ctx.app_mut()) {
+            if (source.is_keyboard() || ctx.hit().is_none())
+                && let Some(index) = this.highlighted(ctx.app_mut())
+            {
                 this.activate(ctx.app_mut(), index);
             }
         });

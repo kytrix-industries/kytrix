@@ -808,7 +808,10 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
     let root = root(&app, window);
     let keep = NodeBuilder::boxed()
         .style(boxed_style(120.0, 120.0))
-        .bind_style(|_| StylePatch::default())
+        .bind_style(|cx| StylePatch {
+            background: cx.hover().within.then_some(Color::WHITE),
+            ..StylePatch::default()
+        })
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount keep");
     let outer = mount_box(&mut app, window, keep);

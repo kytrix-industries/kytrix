@@ -764,7 +764,11 @@ mod showcase_tests {
                 replace: None,
             }),
         );
-        dispatch_event(&mut scene, app, &Event::FocusChanged { focused: false });
+        dispatch_event(
+            &mut scene,
+            app,
+            &Event::WindowFocusChanged { active: false },
+        );
         dispatch_event(&mut scene, app, &Event::Input(press(KeyCode::Escape)));
 
         assert!(

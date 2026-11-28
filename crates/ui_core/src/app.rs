@@ -78,6 +78,7 @@ pub struct StylePassReport {
     pub layout_dirty: bool,
     pub paint_dirty: bool,
     pub wake_requested: bool,
+    pub follow_up: bool,
     pub text_evaluated: usize,
     pub text_changed: usize,
 }
@@ -1039,10 +1040,6 @@ impl App {
         focus::focus_state(self, window)
     }
 
-    fn validate_focus(&mut self, window: WindowId) {
-        focus::validate_focus(self, window)
-    }
-
     #[must_use]
     pub fn modal_scope(&self, window: WindowId) -> Option<NodeId> {
         focus::focus_scope(self, window)
@@ -1364,9 +1361,12 @@ impl App {
         input::dispatch_input_tracked(self, window, event)
     }
 
-    #[cfg(feature = "test-support")]
     pub fn window_focus_lost(&mut self, window: WindowId) {
         self.apply_window_focus(window, false);
+    }
+
+    pub fn window_focus_gained(&mut self, window: WindowId) {
+        self.apply_window_focus(window, true);
     }
 
     pub fn remove_node(
@@ -1677,6 +1677,9 @@ impl App {
         let report = style_pass::refresh_styles(self, window);
         if report.is_some() {
             self.refresh_a11y_bindings(window);
+        }
+        if report.is_some_and(|report| report.follow_up) {
+            self.request_frame();
         }
         report
     }

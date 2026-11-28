@@ -18,7 +18,7 @@ use crate::{
         scroll::{ScrollSession, SessionKind},
     },
     math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
-    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
+    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::Derived},
     paint::{
         color::{Color, ColorResolver},
         primitive::Primitive,
@@ -376,8 +376,11 @@ fn enter_activates_the_focused_node() {
     let (_rt, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = calls.clone();
-    app.on_action(Action::custom("activate"), move |_ctx| {
-        seen.set(seen.get() + 1)
+    let source = Rc::new(Cell::new(None::<ActionSource>));
+    let seen_source = source.clone();
+    app.on_action(Action::custom("activate"), move |ctx| {
+        seen.set(seen.get() + 1);
+        seen_source.set(Some(ctx.source()));
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
@@ -397,6 +400,24 @@ fn enter_activates_the_focused_node() {
     assert_eq!(calls.get(), 1);
     assert_eq!(outcome.action, Some(Action::custom("activate")));
     assert_eq!(outcome.target, Some(node));
+    assert_eq!(
+        source.get(),
+        Some(ActionSource::Activate),
+        "§5.9 键盘激活：Enter 上报 ActionSource::Activate，不再是 Click"
+    );
+
+    let outcome = app.dispatch_input(
+        window,
+        InputEvent::key_down(KeyCode::Space, Modifiers::empty()),
+    );
+
+    assert_eq!(calls.get(), 2);
+    assert_eq!(outcome.action, Some(Action::custom("activate")));
+    assert_eq!(
+        source.get(),
+        Some(ActionSource::Activate),
+        "§5.9 Space 同样上报 Activate"
+    );
 }
 
 #[test]
@@ -2731,12 +2752,18 @@ fn hover_transitions_are_observable_and_mark_paint() {
     let outer_style = StyleBuilder::new().size(px(100.0), px(100.0)).build();
     let outer = NodeBuilder::boxed()
         .style(outer_style)
-        .bind_style(|_| StylePatch::default())
+        .bind_style(|cx| StylePatch {
+            background: cx.hover().within.then_some(Color::WHITE),
+            ..StylePatch::default()
+        })
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
     let inner = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(40.0), px(40.0)))
-        .bind_style(|_| StylePatch::default())
+        .bind_style(|cx| StylePatch {
+            background: cx.hover().within.then_some(Color::WHITE),
+            ..StylePatch::default()
+        })
         .build(app.window_mut(window).expect("window").tree_mut(), outer)
         .expect("mount");
     frame(&mut app, window);
@@ -3287,7 +3314,7 @@ fn keyboard_arrow_down_falls_through_horizontal_inner_to_vertical_page() {
 }
 
 #[test]
-fn keyboard_skips_hidden_and_disabled_scroll_candidates() {
+fn hiding_the_focused_scroll_candidate_repairs_focus_before_keyboard_scrolling() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
     let (page, _page_handle) = mount_scrollable(
@@ -3331,40 +3358,36 @@ fn keyboard_skips_hidden_and_disabled_scroll_candidates() {
         InputEvent::key_down(KeyCode::ArrowDown, Modifiers::empty()),
     );
     assert_eq!(
+        app.focus(window).node,
+        None,
+        "§5.3/§5.9：祖先隐藏使焦点失效，repair 必须清掉不可见的焦点"
+    );
+    assert_eq!(
         slot_offset(&app, window, inner).y,
         px(0.0),
         "隐藏候选不得滚"
     );
     assert_eq!(
         slot_offset(&app, window, page).y,
-        px(48.0),
-        "隐藏候选被跳过，动作落到外层页面"
+        px(0.0),
+        "修复帧不得把不可见的焦点子树当成滚动目标"
     );
 
     app.window_mut(window)
         .expect("window")
         .tree_mut()
-        .set_style_patch_for_test(
-            inner,
-            StylePatch {
-                interactive: Some(false),
-                ..StylePatch::default()
-            },
-        );
+        .set_style_patch_for_test(inner, StylePatch::default());
+    assert!(app.set_focus(window, Some(row)));
     app.dispatch_input(
         window,
         InputEvent::key_down(KeyCode::ArrowDown, Modifiers::empty()),
     );
     assert_eq!(
         slot_offset(&app, window, inner).y,
-        px(0.0),
-        "禁用候选不得滚"
+        px(48.0),
+        "恢复可见并重新聚焦后，键盘滚动仍落到最近的滚动容器"
     );
-    assert_eq!(
-        slot_offset(&app, window, page).y,
-        px(96.0),
-        "禁用候选被跳过，动作落到外层页面"
-    );
+    assert_eq!(slot_offset(&app, window, page).y, px(0.0));
 }
 
 #[test]
@@ -6509,4 +6532,899 @@ fn clear_scroll_accepts_a_missing_slot_and_reports_stale_or_closed_targets() {
     let closed_handle = ScrollHandle::new(window, root);
     app.clear_scroll(&closed_handle)
         .expect("窗口关闭后清理必须 Ok（与既有 handle API 一致）");
+}
+
+fn drag_interaction_reader(cx: &mut crate::node::dependency::ReadCtx<'_>) -> StylePatch {
+    StylePatch {
+        background: cx.hover().within.then_some(Color::WHITE),
+        ..StylePatch::default()
+    }
+}
+
+fn press_reader(cx: &mut crate::node::dependency::ReadCtx<'_>) -> StylePatch {
+    StylePatch {
+        background: cx.pressed().within.then_some(Color::WHITE),
+        ..StylePatch::default()
+    }
+}
+
+fn mount_style_probe(
+    app: &mut App,
+    window: WindowId,
+    root: NodeId,
+    rect: LogicalRect,
+    bind: impl Fn(&mut crate::node::dependency::ReadCtx<'_>) -> StylePatch + 'static,
+) -> NodeId {
+    NodeBuilder::boxed()
+        .layout_override(rect)
+        .bind_style(bind)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("probe")
+}
+
+fn hover_point() -> LogicalPoint {
+    LogicalPoint::new(px(20.0), px(20.0))
+}
+
+fn away_point() -> LogicalPoint {
+    LogicalPoint::new(px(380.0), px(280.0))
+}
+
+fn dirty_of(app: &App, window: WindowId, node: NodeId) -> DirtyFlags {
+    app.window(window)
+        .expect("window")
+        .tree()
+        .get(node)
+        .expect("node")
+        .dirty()
+}
+
+fn style_patch_of(app: &App, window: WindowId, node: NodeId) -> StylePatch {
+    app.window(window)
+        .expect("window")
+        .tree()
+        .get(node)
+        .expect("node")
+        .style_patch()
+        .clone()
+}
+
+fn clear_dirty(app: &mut App, window: WindowId) {
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+}
+
+#[test]
+fn hover_rebinds_only_the_nodes_that_read_hover() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        drag_interaction_reader,
+    );
+    let plain = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(80.0), px(0.0), px(40.0), px(40.0)),
+        |_| StylePatch {
+            background: Some(Color::BLACK),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND),
+        "读者必须重算 bind：{dirty:?}"
+    );
+    assert!(dirty.contains(DirtyFlags::PAINT), "读者必须重绘：{dirty:?}");
+    let plain_dirty = dirty_of(&app, window, plain);
+    assert!(
+        !plain_dirty.intersects(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "未读 hover 的节点必须零脏位：{plain_dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+
+    frame(&mut app, window);
+    clear_dirty(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(away_point(), Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "离开链上的读者必须重算并重绘：{dirty:?}"
+    );
+    assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+fn a_steady_hover_produces_no_frames() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let _reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        drag_interaction_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        frame(&mut app, window),
+        FrameOutcome::Idle,
+        "稳态悬停不得继续出帧（I3）"
+    );
+}
+
+#[test]
+fn press_rebinds_only_the_nodes_that_read_press() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        press_reader,
+    );
+    let plain = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(80.0), px(0.0), px(40.0), px(40.0)),
+        |_| StylePatch {
+            background: Some(Color::BLACK),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "按下必须重算读 press 的节点：{dirty:?}"
+    );
+    assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+
+    clear_dirty(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_up(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "抬起必须重算读 press 的节点：{dirty:?}"
+    );
+    assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+fn pointer_leave_clears_the_press_readers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        press_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+    clear_dirty(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::PointerLeave {
+            position: hover_point(),
+            modifiers: Modifiers::empty(),
+            timestamp: Instant::now(),
+        },
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "指针离开窗口必须重算 press 读者：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+fn hover_contains_reports_the_composite_control_chain() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let control = NodeBuilder::boxed()
+        .style(StyleBuilder::new().size(px(200.0), px(40.0)).build())
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("control");
+    let part = mount_style_probe(
+        &mut app,
+        window,
+        control,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        move |cx| StylePatch {
+            background: cx.hover_contains(control).then_some(Color::WHITE),
+            ..StylePatch::default()
+        },
+    );
+    let cell = mount_style_probe(
+        &mut app,
+        window,
+        control,
+        LogicalRect::new(px(80.0), px(0.0), px(40.0), px(40.0)),
+        |_| StylePatch {
+            background: Some(Color::BLACK),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(LogicalPoint::new(px(100.0), px(20.0)), Modifiers::empty()),
+    );
+    assert_eq!(app.hovered(window), Some(cell), "前置：命中格是 hover 目标");
+    let dirty = dirty_of(&app, window, part);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "复合控件的部件必须按祖先链成员重算：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, part).background,
+        Some(Color::WHITE),
+        "格悬停时部件读到 control 在 hover 链上"
+    );
+}
+
+#[test]
+fn hover_and_press_do_not_emit_focus_events() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let node = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+        .focus(FocusBehavior::Tab)
+        .on_click(Action::custom("hover.events"))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    let _ = app.drain_events();
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    let hover_focus_events = app
+        .drain_events()
+        .into_iter()
+        .filter(|(_, event)| {
+            matches!(
+                event,
+                Event::NodeFocusChanged { .. } | Event::WindowFocusChanged { .. }
+            )
+        })
+        .count();
+    assert_eq!(hover_focus_events, 0, "hover 不得产生焦点事件");
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_up(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    let press_events: Vec<Event> = app
+        .drain_events()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| matches!(event, Event::NodeFocusChanged { .. }))
+        .collect();
+    assert_eq!(press_events.len(), 1, "按下只投递正常的焦点转移事件");
+    assert_eq!(
+        app.focus(window).node,
+        Some(node),
+        "指针按下把焦点交给可聚焦节点"
+    );
+}
+
+#[test]
+fn an_active_descendant_change_is_reported_with_its_value() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let focus = NodeBuilder::boxed()
+        .style(StyleBuilder::new().size(px(80.0), px(40.0)).build())
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("focus node");
+    let child = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+        .build(app.window_mut(window).expect("window").tree_mut(), focus)
+        .expect("child");
+    assert!(app.set_focus(window, Some(focus)));
+    let _ = app.drain_events();
+
+    assert!(app.set_active_descendant(window, Some(child)));
+    let events: Vec<Event> = app
+        .drain_events()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| matches!(event, Event::NodeFocusChanged { .. }))
+        .collect();
+    assert_eq!(events.len(), 1, "active descendant 变化必须投递一条事件");
+    match &events[0] {
+        Event::NodeFocusChanged {
+            previous,
+            current,
+            active_descendant,
+            ..
+        } => {
+            assert_eq!(previous, &Some(focus));
+            assert_eq!(current, &Some(focus));
+            assert_eq!(
+                active_descendant,
+                &Some(child),
+                "事件必须携带当前 record 的 active descendant"
+            );
+        }
+        other => panic!("不是节点焦点事件：{other:?}"),
+    }
+
+    assert!(app.set_active_descendant(window, None));
+    let cleared: Vec<Event> = app
+        .drain_events()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| matches!(event, Event::NodeFocusChanged { .. }))
+        .collect();
+    assert!(
+        cleared.iter().any(|event| matches!(
+            event,
+            Event::NodeFocusChanged {
+                active_descendant: None,
+                ..
+            }
+        )),
+        "清空 active descendant 必须投递携带 None 的事件"
+    );
+}
+
+#[test]
+fn a_bind_observation_requests_the_frame_that_consumes_it() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let observed = Rc::new(Cell::new(false));
+    let writer = Rc::clone(&observed);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        move |cx| {
+            let hovered = cx.hover().within;
+            if writer.replace(hovered) != hovered {
+                cx.request_frame();
+            }
+            StylePatch {
+                background: hovered.then_some(Color::WHITE),
+                ..StylePatch::default()
+            }
+        },
+    );
+    let consumed = Rc::new(Cell::new(false));
+    let sink = Rc::clone(&consumed);
+    let source = Rc::clone(&observed);
+    app.on_frame(move |_app| sink.set(source.get()));
+    frame(&mut app, window);
+    let _ = app.take_wake_request();
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    app.run_frame_hook();
+    frame(&mut app, window);
+    assert!(observed.get(), "观测帧的样式求值必须写入观测");
+    assert!(!consumed.get(), "帧钩子早于样式求值，只能看到旧观测");
+    assert!(
+        app.take_wake_request(),
+        "消费观测的帧必须安排一次后续帧，否则真实泵在 GetMessageW 阻塞"
+    );
+
+    app.run_frame_hook();
+    assert!(consumed.get(), "无新输入也必须有下一次帧钩子消费观测");
+    frame(&mut app, window);
+    assert!(!app.take_wake_request(), "观测从未变化时不得继续请求帧");
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+}
+
+#[test]
+fn the_old_target_loses_hovered_when_the_pointer_moves_onto_its_child() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let parent = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .relative()
+                .size(px(100.0), px(40.0))
+                .build(),
+        )
+        .bind_style(|cx| StylePatch {
+            background: cx.hover().hovered.then_some(Color::WHITE),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("parent");
+    let child = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(50.0), px(0.0), px(40.0), px(40.0)))
+        .bind_style(|cx| StylePatch {
+            background: cx.hover().hovered.then_some(Color::BLACK),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("child");
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(LogicalPoint::new(px(10.0), px(20.0)), Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, parent).background,
+        Some(Color::WHITE),
+        "前置：父节点是悬停目标"
+    );
+    assert_eq!(style_patch_of(&app, window, child).background, None);
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(LogicalPoint::new(px(70.0), px(20.0)), Modifiers::empty()),
+    );
+    let parent_dirty = dirty_of(&app, window, parent);
+    assert!(
+        parent_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "链上保持成员的旧目标必须被标脏：{parent_dirty:?}"
+    );
+    let child_dirty = dirty_of(&app, window, child);
+    assert!(
+        child_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "新目标必须被标脏：{child_dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, parent).background,
+        None,
+        "指针移到子节点后父节点不再是悬停目标"
+    );
+    assert_eq!(
+        style_patch_of(&app, window, child).background,
+        Some(Color::BLACK)
+    );
+}
+
+#[test]
+fn hover_moving_between_siblings_invalidates_both_sides() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let first = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        drag_interaction_reader,
+    );
+    let second = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(80.0), px(0.0), px(40.0), px(40.0)),
+        drag_interaction_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, first).background,
+        Some(Color::WHITE)
+    );
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(LogicalPoint::new(px(100.0), px(20.0)), Modifiers::empty()),
+    );
+    for (node, label) in [(first, "离开"), (second, "进入")] {
+        let dirty = dirty_of(&app, window, node);
+        assert!(
+            dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            "{label}侧的悬停读者必须重算：{dirty:?}"
+        );
+    }
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, first).background, None);
+    assert_eq!(
+        style_patch_of(&app, window, second).background,
+        Some(Color::WHITE)
+    );
+}
+
+#[test]
+fn a_derived_hover_reader_is_invalidated_and_rebound() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let hovered: Derived<bool> = app.derived(|cx| cx.hover().within);
+    let node = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        move |cx| StylePatch {
+            background: (*cx.read_derived(&hovered).expect("无环")).then_some(Color::WHITE),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    assert!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("node")
+            .reads_hover(),
+        "derived 里读 hover 必须传播到读它的节点"
+    );
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, node);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "derived 读 hover 的节点必须随 hover 变化重算：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, node).background,
+        Some(Color::WHITE)
+    );
+
+    clear_dirty(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(away_point(), Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, node);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "离开悬停同样必须让 derived 读者重算：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, node).background, None);
+}
+
+#[test]
+fn a_derived_press_reader_is_invalidated_and_rebound() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let pressed: Derived<bool> = app.derived(|cx| cx.pressed().within);
+    let node = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        move |cx| StylePatch {
+            background: (*cx.read_derived(&pressed).expect("无环")).then_some(Color::WHITE),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
+    assert!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("node")
+            .reads_pressed(),
+        "derived 里读 press 必须传播到读它的节点"
+    );
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, node);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "derived 读 press 的节点必须随按下重算：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, node).background,
+        Some(Color::WHITE)
+    );
+
+    clear_dirty(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_up(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, node);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "抬起同样必须让 derived 读者重算：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, node).background, None);
+}
+
+#[test]
+fn removing_a_pressed_subtree_recomputes_the_surviving_press_readers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let parent = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .relative()
+                .size(px(100.0), px(40.0))
+                .build(),
+        )
+        .bind_style(press_reader)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("parent");
+    let child = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("child");
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, parent).background,
+        Some(Color::WHITE),
+        "前置：按链祖先读到 within"
+    );
+    clear_dirty(&mut app, window);
+
+    app.remove_node(window, child).expect("删除按下的子树");
+    let dirty = dirty_of(&app, window, parent);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "删除按下子树后存活祖先必须重算 press：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, parent).background, None);
+}
+
+#[test]
+fn a_pointer_cancel_clears_the_press_readers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        press_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::PointerCancel {
+            timestamp: Instant::now(),
+        },
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "取消指针会话必须重算 press 读者：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+fn losing_window_focus_clears_the_press_readers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        press_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+    clear_dirty(&mut app, window);
+
+    app.window_focus_lost(window);
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "窗口失活必须重算 press 读者：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+fn a_press_consumed_by_a_modal_popup_clears_the_press_readers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        press_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+    let mut spec = at_point(200.0, 100.0);
+    spec.tier = PopupTier::Modal;
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::Container,
+    };
+    let _modal = open_box(&mut app, window, spec, (60.0, 24.0));
+    frame(&mut app, window);
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "弹层吞掉按下后必须清除 press 读者：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ending_a_local_drag_session_clears_the_press_readers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        press_reader,
+    );
+    frame(&mut app, window);
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(hover_point(), PointerButton::Primary, Modifiers::empty()),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        style_patch_of(&app, window, reader).background,
+        Some(Color::WHITE)
+    );
+    clear_dirty(&mut app, window);
+
+    app.request_window_control(window, crate::window::WindowControl::BeginMove)
+        .expect("本地拖拽窗口控制");
+    let dirty = dirty_of(&app, window, reader);
+    assert!(
+        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "Linux 本地拖拽开始必须清除 press 读者：{dirty:?}"
+    );
+    frame(&mut app, window);
+    assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+#[should_panic(expected = "hover_contains 的查询节点必须是读取节点的自身或祖先")]
+fn a_hover_contains_query_must_name_a_self_or_ancestor() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let queried = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        |_| StylePatch::default(),
+    );
+    let _sibling = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(80.0), px(0.0), px(40.0), px(40.0)),
+        move |cx| StylePatch {
+            background: cx.hover_contains(queried).then_some(Color::WHITE),
+            ..StylePatch::default()
+        },
+    );
+    frame(&mut app, window);
 }

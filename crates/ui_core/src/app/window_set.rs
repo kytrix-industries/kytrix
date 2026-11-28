@@ -95,7 +95,13 @@ fn remove(
         let hovered = target.pointer().hovered?;
         removed_set
             .contains(&hovered)
-            .then(|| input::hover_chain(target.tree(), Some(hovered)))
+            .then(|| crate::interaction::style::chain(target.tree(), Some(hovered)))
+    });
+    let removed_press_chain = app.windows.get(&window).and_then(|target| {
+        let pressed = target.press_style_target()?;
+        removed_set
+            .contains(&pressed)
+            .then(|| crate::interaction::style::chain(target.tree(), Some(pressed)))
     });
     crate::focus::scope::exit_removed_subtree(app, window, &removed_set);
     let detached = {
@@ -115,7 +121,13 @@ fn remove(
             );
         }
     }
-    input::cleanup_removed_pointer_state(app, window, &removed_set, removed_hover_chain);
+    input::cleanup_removed_pointer_state(
+        app,
+        window,
+        &removed_set,
+        removed_hover_chain,
+        removed_press_chain,
+    );
     let (scoped_key_bindings, timers, animations) =
         cleanup_removed_subtree(app, window, &removed_set);
     outcome.scoped_key_bindings = scoped_key_bindings;
@@ -156,6 +168,7 @@ pub(crate) fn cleanup_removed_subtree(
         crate::text_edit::resume_after_owner_release(app);
     }
     let animations = super::animation::cancel_node_animations(app, window, removed);
+    crate::focus::repair::repair(app, window);
     (scoped_key_bindings, timers, animations)
 }
 
@@ -362,8 +375,8 @@ fn end_local_drag_session(app: &mut App, window: WindowId) {
         return;
     };
     target.pointer_mut().end_drag();
-    target.pointer_mut().press = None;
     app.capture_requests.insert(window, false);
+    input::clear_press(app, window);
 }
 
 pub(crate) fn take_window_control(

@@ -22,6 +22,9 @@ pub(crate) fn apply(
         return false;
     };
     write_state(app, window, &change);
+    if let Some(node) = change.next {
+        crate::focus::reveal::apply(app, window, node);
+    }
     if change.node_changed || change.visible_changed {
         crate::app::focus::invalidate_derived_focus_readers(app);
     }
@@ -127,6 +130,7 @@ fn write_state(app: &mut App, window: WindowId, change: &StateChange) {
         if change.node_changed {
             record.set_node(change.next);
             record.set_active_descendant(None);
+            record.bump_epoch();
         }
         record.set_visible(change.visible);
         record.set_forced(change.forced);

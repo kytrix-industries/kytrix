@@ -2,6 +2,7 @@ pub mod animation;
 pub mod drag;
 pub mod focus;
 pub mod scroll;
+pub mod style;
 pub mod virtual_list;
 
 use std::time::{Duration, Instant};
