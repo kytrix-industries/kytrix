@@ -97,6 +97,7 @@ fn remove(
             .contains(&hovered)
             .then(|| input::hover_chain(target.tree(), Some(hovered)))
     });
+    crate::focus::scope::exit_removed_subtree(app, window, &removed_set);
     let detached = {
         let Some(target) = app.windows.get_mut(&window) else {
             return Err(EngineError::UnknownWindow { window });

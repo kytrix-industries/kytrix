@@ -17,10 +17,17 @@ pub(crate) fn focus_record_mut(window: &mut Window) -> &mut FocusRecord {
 
 #[must_use]
 pub(crate) fn effective_focus(window: &Window) -> Option<NodeId> {
-    if let Some((_, node)) = window.popups.focus_owner() {
-        return node.filter(|node| window.tree.get(*node).is_ok());
-    }
-    window.focus.node()
+    let node = window.focus.node()?;
+    window.tree.get(node).is_ok().then_some(node)
+}
+
+#[must_use]
+pub(crate) fn paint_target(window: &Window) -> Option<NodeId> {
+    let record = &window.focus;
+    record
+        .active_descendant()
+        .or_else(|| record.node())
+        .filter(|node| window.tree.get(*node).is_ok())
 }
 
 pub(crate) fn text_caret_rect(

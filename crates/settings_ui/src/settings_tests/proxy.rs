@@ -976,7 +976,8 @@ fn tab_should_move_the_focus_inside_the_form() {
     harness.settle(1);
     let first = harness
         .app()
-        .focused(harness.window())
+        .focus(harness.window())
+        .node
         .expect("tab focuses a control");
     assert!(
         is_inside(&harness, first, panel),
@@ -987,7 +988,8 @@ fn tab_should_move_the_focus_inside_the_form() {
     harness.settle(1);
     let second = harness
         .app()
-        .focused(harness.window())
+        .focus(harness.window())
+        .node
         .expect("tab focuses a control");
     assert_ne!(second, first, "tab should move the focus on");
 }

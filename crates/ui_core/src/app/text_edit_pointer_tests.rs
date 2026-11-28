@@ -219,8 +219,8 @@ fn triple_click(app: &mut TestApp, point: LogicalPoint) {
     click_sequence(app, point, 3);
 }
 
-fn focused(app: &TestApp) -> Option<NodeId> {
-    app.app().focused(app.window_id())
+fn focus_node(app: &TestApp) -> Option<NodeId> {
+    app.app().focus(app.window_id()).node
 }
 
 fn press_active(app: &TestApp) -> bool {
@@ -266,7 +266,7 @@ fn click_sets_the_caret_and_idle_pointer_motion_keeps_the_selection() {
         vec![(id, false)],
         "抬起时释放指针捕获"
     );
-    assert_eq!(focused(&app), Some(node));
+    assert_eq!(focus_node(&app), Some(node));
     let selection = selection_of(&app, node);
     assert!(selection.is_collapsed());
     assert_eq!(selection.focus().byte, 6);
@@ -726,7 +726,7 @@ fn disabled_editable_ignores_pointer_while_readonly_still_selects() {
     let (down_consumed, up_consumed) = click(&mut app, point);
     assert!(down_consumed, "disabled 可编辑节点也必须截断宿主事件");
     assert!(up_consumed);
-    assert_eq!(focused(&app), None, "disabled 节点不可聚焦");
+    assert_eq!(focus_node(&app), None, "disabled 节点不可聚焦");
     let selection = selection_of(&app, node);
     assert_eq!(selection.focus().byte, text_of(&app, node).len());
 
@@ -739,7 +739,7 @@ fn disabled_editable_ignores_pointer_while_readonly_still_selects() {
     let readonly_point = point_at(&app, node, 2);
     let (down_consumed, _) = click(&mut app, readonly_point);
     assert!(down_consumed);
-    assert_eq!(focused(&app), Some(node));
+    assert_eq!(focus_node(&app), Some(node));
     assert_eq!(selection_of(&app, node).focus().byte, 2);
 
     let at = Instant::now() + Duration::from_secs(2);
@@ -801,7 +801,7 @@ fn editable_pointer_events_are_consumed_and_skip_host_actions() {
     assert!(up_consumed);
     assert!(outcome.action.is_none(), "不得派发宿主 click action");
     assert_eq!(clicks.get(), 0);
-    assert_eq!(focused(&app), Some(node));
+    assert_eq!(focus_node(&app), Some(node));
     let queued = app.app_mut().drain_events();
     assert!(
         !queued
@@ -971,7 +971,7 @@ fn focus_change_cancels_the_drag_without_consuming_pointer_up() {
         2..6,
         "取消后 up 不得继续扩展旧节点选区"
     );
-    assert_eq!(focused(&app), Some(other));
+    assert_eq!(focus_node(&app), Some(other));
 }
 
 #[test]
@@ -1092,7 +1092,7 @@ fn pointer_leave_keeps_the_captured_drag_and_node_removal_cancels_it() {
     let _ = app.app_mut().remove_node(id, node);
     assert!(!press_active(&app), "节点删除必须清理编辑拖拽态");
     assert_eq!(app.app().pointer_captured(id), None);
-    assert_eq!(focused(&app), None);
+    assert_eq!(focus_node(&app), None);
 }
 
 #[test]
@@ -1195,7 +1195,7 @@ fn a_press_on_the_host_chrome_places_the_caret_at_the_nearest_text_position() {
     let left = chrome_point(&app, host, 217.0);
     let _ = down(&mut app, left, Modifiers::empty(), at);
     assert_eq!(
-        focused(&app),
+        focus_node(&app),
         Some(editable),
         "按压控件外壳的 padding 必须直接聚焦 editable，不得停留在中间宿主"
     );
@@ -1247,7 +1247,7 @@ fn a_press_host_places_the_caret_only_in_the_explicitly_targeted_editable() {
     let left = chrome_point(&app, host, 217.0);
     let _ = down(&mut app, left, Modifiers::empty(), at);
     assert_eq!(
-        focused(&app),
+        focus_node(&app),
         Some(target),
         "宿主必须把焦点交给显式目标，而不是 DFS 里的第一个 editable"
     );

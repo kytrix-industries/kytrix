@@ -1132,7 +1132,7 @@ mod p10_tests {
         let (_app_unused, _node_unused) = app_with_button();
         let (mut app, node) = app_with_button();
         app.inject(InputEvent::key_down(KeyCode::Tab, Modifiers::empty()));
-        assert_eq!(app.app().focused(app.window_id()), Some(node));
+        assert_eq!(app.app().focus(app.window_id()).node, Some(node));
         assert!(
             !app.app()
                 .window(app.window_id())

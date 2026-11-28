@@ -5,7 +5,10 @@ use super::{HitFocusSkip, LayoutBox, Node, NodeKind, NodeSpec, NodeTree, layout:
 use crate::{
     error::EngineError,
     event::Action,
-    focus::behavior::{FocusBehavior, FocusDelegate},
+    focus::{
+        behavior::{FocusBehavior, FocusDelegate},
+        scope::{FocusScopeSpec, ScopeSlot, ScopeState},
+    },
     interaction::NodeInteraction,
     layout::{LayoutOverride, MeasureFn},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize},
@@ -116,6 +119,8 @@ pub(crate) fn new() -> NodeTree {
         dirty_scratch: Vec::new(),
         paint_tail: SmallVec::new(),
         order_dirty: false,
+        order_epoch: 0,
+        retired_scopes: SmallVec::new(),
         popup_root: None,
         #[cfg(feature = "test-support")]
         scanned: std::cell::RefCell::new(ahash::HashSet::default()),
@@ -211,14 +216,22 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         a11y,
         bind_a11y,
         focus,
+        focus_scope,
         hit_focus_skip,
     } = spec;
     let bound = bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some();
-    let interaction = (action.is_some() || drag.is_some() || hit_focus_skip != HitFocusSkip::None)
+    let interaction = (action.is_some()
+        || drag.is_some()
+        || focus_scope.is_some()
+        || hit_focus_skip != HitFocusSkip::None)
         .then(|| {
             let mut slot = NodeInteraction::new();
             slot.action = action;
             slot.drag = drag;
+            slot.scope = focus_scope.map(|spec| ScopeState {
+                spec,
+                slot: ScopeSlot::default(),
+            });
             slot.hit_focus_skip = hit_focus_skip;
             Box::new(slot)
         });
@@ -644,6 +657,16 @@ pub(crate) fn remove(
         if had_bind {
             tree.bound_nodes = tree.bound_nodes.saturating_sub(1);
         }
+        let retired_scope = tree
+            .arena
+            .get(*id)
+            .and_then(Node::focus_scope)
+            .filter(|state| {
+                state.slot.previous_focus.is_some() || state.slot.last_focused_child.is_some()
+            });
+        if let Some(scope) = retired_scope {
+            tree.retired_scopes.push((*id, scope));
+        }
         if let Some(target) = tree.arena.remove(*id)
             && let Some(deps) = target.deps
             && !deps.is_empty()
@@ -699,6 +722,23 @@ pub(crate) fn set_focus_delegate(
     Ok(())
 }
 
+pub(crate) fn set_scope_slot(tree: &mut NodeTree, node: NodeId, slot: ScopeSlot) -> bool {
+    let Some(state) = tree.get(node).ok().and_then(Node::focus_scope) else {
+        return false;
+    };
+    if state.slot == slot {
+        return false;
+    }
+    let Some(target) = tree.ensure_interaction(node) else {
+        return false;
+    };
+    target.scope = Some(ScopeState {
+        spec: state.spec,
+        slot,
+    });
+    true
+}
+
 pub(crate) fn debug_id(tree: &NodeTree, node: NodeId) -> Option<&str> {
     tree.debug_ids
         .get(node.index() as usize)
@@ -728,8 +768,14 @@ impl NodeSpec {
             a11y: None,
             bind_a11y: None,
             focus: FocusBehavior::Never,
+            focus_scope: None,
             hit_focus_skip: HitFocusSkip::None,
         }
+    }
+
+    pub(crate) fn with_focus_scope(mut self, spec: FocusScopeSpec) -> Self {
+        self.focus_scope = Some(spec);
+        self
     }
 
     pub(crate) fn with_a11y(mut self, over: crate::a11y::A11yOverride) -> Self {

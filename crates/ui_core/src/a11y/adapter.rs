@@ -226,6 +226,7 @@ impl A11yBridge {
         &mut self,
         tree: &mut NodeTree,
         focus: Option<NodeId>,
+        active_descendant: Option<NodeId>,
         scale: DevicePixelRatio,
         title: &str,
         caret: Option<(NodeId, usize)>,
@@ -296,7 +297,12 @@ impl A11yBridge {
                     batch.push(node);
                 }
             };
-        let build = A11yBuildContext::new(&self.popup, Some(focus_id), &self.patch_parents);
+        let build = A11yBuildContext::new(
+            &self.popup,
+            Some(focus_id),
+            active_descendant,
+            &self.patch_parents,
+        );
         let mut deferred: SmallVec<[NodeId; 8]> = SmallVec::new();
         for node in std::mem::take(&mut self.refresh) {
             if batch.len() >= A11Y_BATCH_BUDGET {
@@ -845,6 +851,7 @@ mod tests {
         bridge.take(
             tree,
             focus,
+            None,
             scale(),
             "Kytrix",
             None,
@@ -1726,6 +1733,7 @@ mod tests {
             .take(
                 &mut tree,
                 Some(text),
+                None,
                 scale(),
                 "Kytrix",
                 Some((text, 3)),
@@ -2422,6 +2430,7 @@ mod tests {
             .take(
                 &mut tree,
                 Some(input),
+                None,
                 scale(),
                 "Kytrix",
                 Some((input, 2)),

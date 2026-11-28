@@ -585,7 +585,7 @@ mod showcase_tests {
 
         let app = test.app_mut();
         let focused = app.focus_prev(window).expect("输入框");
-        assert_eq!(app.focused(window), Some(focused));
+        assert_eq!(app.focus(window).node, Some(focused));
 
         dispatch_event(&mut scene, app, &Event::Ime(ImeEvent::Start));
         dispatch_event(
@@ -725,7 +725,7 @@ mod showcase_tests {
         frame(&mut test);
         let app = test.app_mut();
         let input = app.focus_prev(window).expect("输入框");
-        assert_eq!(app.focused(window), Some(input));
+        assert_eq!(app.focus(window).node, Some(input));
 
         dispatch_event(
             &mut scene,

@@ -341,7 +341,7 @@ impl Tooltip {
             return false;
         };
         let hovered = app.hovered(window);
-        let focused = app.focused(window);
+        let focused = app.focus(window).node;
         if [hovered, focused]
             .into_iter()
             .flatten()
@@ -1050,7 +1050,7 @@ mod tests {
         harness.settle();
         assert!(harness.tip.is_visible(harness.app.app()));
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(other),
             "提示打开不得夺走焦点（FocusPolicy::None）"
         );

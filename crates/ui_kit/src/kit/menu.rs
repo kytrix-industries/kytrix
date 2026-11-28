@@ -31,7 +31,7 @@ use ui_core::{
 use crate::{
     kit::{
         icon::{ICON_INTRINSIC_SIZE, IconKind, svg},
-        list::{List, ListOptions, RowHeight, Selection, SelectionMode},
+        list::{List, ListOptions, RowHeight, SelectionMode},
         menu_chain::{HoverTimings, LevelId, LevelState, MenuChain, OpenSource},
         popup_panel::{
             AnchorChange, AnchorWatch, PanelMeasure as PopupMeasure, PanelWidth as PopupWidth,
@@ -215,6 +215,7 @@ struct PanelInner {
     on_activate: RefCell<Option<Rc<dyn Fn(&mut App, usize)>>>,
     on_close: RefCell<Option<Rc<dyn Fn(&mut App, DismissReason)>>>,
     state: RefCell<PanelState>,
+    active: Cell<Option<usize>>,
     typeahead_actions: Vec<(char, Action)>,
     typeahead_buffer: RefCell<SmolStr>,
     typeahead_timer: Cell<Option<TimerId>>,
@@ -292,6 +293,7 @@ impl ItemPanel {
             )
         };
         list.set_row_action(row_action.clone());
+        list.set_viewport_focus(FocusBehavior::Never);
         list.set_rows_focus(FocusBehavior::Never);
         let typeahead_actions = if options.typeahead {
             TYPEAHEAD_KEYS
@@ -336,6 +338,7 @@ impl ItemPanel {
                 opener: None,
                 height: LogicalPx::ZERO,
             }),
+            active: Cell::new(None),
             typeahead_actions,
             typeahead_buffer: RefCell::new(SmolStr::default()),
             typeahead_timer: Cell::new(None),
@@ -408,10 +411,6 @@ impl ItemPanel {
             .as_ref()
             .and_then(|content| content.rows.get(index))
             .is_none_or(|row| row.disabled)
-    }
-
-    pub(crate) fn highlighted(&self, app: &App) -> Option<usize> {
-        self.inner.list.selection(app).first()
     }
 
     pub(crate) fn hovered(&self, app: &App) -> Option<usize> {
@@ -723,7 +722,7 @@ impl ItemPanel {
             state.height = LogicalPx::ZERO;
         }
         self.clear_typeahead(app);
-        let _ = self.inner.list.clear_selection(app);
+        self.inner.active.set(None);
     }
 
     pub(crate) fn close(&self, app: &mut App) -> bool {
@@ -753,29 +752,42 @@ impl ItemPanel {
         self.inner.panel.on_dismiss(callback);
     }
 
-    pub(crate) fn set_a11y(&self, app: &mut App, a11y: PopupA11y) -> bool {
-        self.inner.panel.set_a11y(app, a11y)
+    pub(crate) fn highlighted(&self, _app: &App) -> Option<usize> {
+        self.inner.active.get()
     }
 
     pub(crate) fn active_row_node(&self, app: &App) -> Option<NodeId> {
-        self.highlighted(app)
+        self.inner
+            .active
+            .get()
             .and_then(|index| self.inner.list.row_node(app, index))
     }
 
     pub(crate) fn set_highlighted(&self, app: &mut App, index: Option<usize>) -> bool {
         let index = index.filter(|index| !self.row_disabled(*index));
-        let mut selection = Selection::new();
-        if let Some(index) = index {
-            selection.select(index);
-        }
-        let changed = app.write(&self.inner.list.selection_signal(), selection);
+        let changed = self.inner.active.replace(index) != index;
         if changed && let Some(index) = index {
             let _ = self
                 .inner
                 .list
                 .scroll_to_item(app, index, ItemAlign::Nearest);
         }
+        self.sync_active_descendant(app);
         changed
+    }
+
+    fn sync_active_descendant(&self, app: &mut App) -> bool {
+        let (Some(window), Some(surface)) = (
+            self.inner.state.borrow().window,
+            self.inner.state.borrow().surface,
+        ) else {
+            return false;
+        };
+        if app.focus(window).node != Some(surface) {
+            return false;
+        }
+        let active = self.active_row_node(app);
+        app.set_active_descendant(window, active)
     }
 
     pub(crate) fn activate(&self, app: &mut App, index: usize) {
@@ -821,6 +833,7 @@ impl ItemPanel {
         }
         changed |= self.sync_height(app);
         changed |= self.inner.list.sync(app)?;
+        changed |= self.sync_active_descendant(app);
         Ok(changed)
     }
 
@@ -894,7 +907,6 @@ impl ItemPanel {
             let Some(index) = this.row_at_node(app, window, node) else {
                 return;
             };
-            this.focus(app);
             this.activate(app, index);
         });
         let this = self.clone();
@@ -1312,7 +1324,6 @@ struct MenuInner {
     sink: Rc<MenuSink>,
     submenus: RefCell<Vec<OpenSubmenu>>,
     level: Cell<Option<LevelId>>,
-    active_descendant: Cell<Option<NodeId>>,
     pending_open: Cell<Option<LevelId>>,
     pending_timer: Cell<Option<TimerId>>,
     grace_timer: Cell<Option<TimerId>>,
@@ -1414,7 +1425,6 @@ impl Menu {
             sink,
             submenus: RefCell::new(Vec::new()),
             level: Cell::new(level),
-            active_descendant: Cell::new(None),
             pending_open: Cell::new(None),
             pending_timer: Cell::new(None),
             grace_timer: Cell::new(None),
@@ -1601,7 +1611,6 @@ impl Menu {
                 } else if let Some(level) = self.level() {
                     self.chain().cancel_open(level);
                 }
-                self.inner.active_descendant.set(None);
                 return Err(error);
             }
         };
@@ -1651,24 +1660,7 @@ impl Menu {
         };
         let changed = self.inner.panel.set_highlighted(app, row);
         self.chain().set_active(level, row);
-        let _ = self.sync_active_descendant(app);
         changed
-    }
-
-    fn sync_active_descendant(&self, app: &mut App) -> bool {
-        let active = self.inner.panel.active_row_node(app);
-        if self.inner.active_descendant.get() == active {
-            return false;
-        }
-        self.inner.active_descendant.set(active);
-        let a11y = PopupA11y {
-            role: MENU_ROLES.panel,
-            label: self.inner.options.label.clone(),
-            a11y_parent: self.inner.a11y_parent,
-            active_descendant: active,
-            ..PopupA11y::default()
-        };
-        self.inner.panel.set_a11y(app, a11y)
     }
 
     pub fn close(&self, app: &mut App) -> bool {
@@ -1797,23 +1789,19 @@ impl Menu {
                 }
                 self.inner.last_hovered.set(None);
                 self.inner.trigger_over.set(false);
-                self.inner.active_descendant.set(None);
                 self.chain().reopen(level)
             }
             Some(LevelState::Closed) => {
                 let rect = self.popup_rect(app);
                 self.inner.last_hovered.set(None);
                 self.inner.trigger_over.set(false);
-                self.inner.active_descendant.set(None);
                 if self.inner.kind == MenuKind::Root {
                     let level = self.chain().open_root(rect, OpenSource::Click);
                     self.inner.level.set(Some(level));
                     self.register_level(level);
-                    self.inner.active_descendant.set(None);
                     return true;
                 }
                 if self.chain().revive(level, rect) {
-                    self.inner.active_descendant.set(None);
                     return true;
                 }
                 false
@@ -1831,7 +1819,6 @@ impl Menu {
         }
         self.inner.last_hovered.set(None);
         self.inner.trigger_over.set(false);
-        self.inner.active_descendant.set(None);
 
         if self.inner.kind == MenuKind::Root {
             self.chain().reset();
@@ -2666,9 +2653,7 @@ impl Menu {
             return false;
         };
         let row = self.highlighted(app);
-        let changed = self.chain().set_active(level, row);
-        let a11y_changed = self.sync_active_descendant(app);
-        changed || a11y_changed
+        self.chain().set_active(level, row)
     }
 
     fn install_content(&self, app: &mut App) {
@@ -3667,7 +3652,7 @@ mod tests {
         }
 
         fn focused_debug_id(&self) -> Option<String> {
-            let focused = self.app.app().focused(self.window)?;
+            let focused = self.app.app().focus(self.window).node?;
             let tree = self.app.app().window(self.window).expect("窗口").tree();
             tree.debug_id(focused).map(str::to_owned)
         }
@@ -3704,7 +3689,7 @@ mod tests {
         fn focus(&mut self, menu: &Menu, node: NodeId) {
             let _ = menu.inner.panel.focus(self.app.app_mut());
             assert_eq!(
-                self.app.app().focused(self.window),
+                self.app.app().focus(self.window).node,
                 Some(node),
                 "焦点必须在 {node:?}"
             );
@@ -4009,16 +3994,11 @@ mod tests {
         let menu = harness.menu(entries(), options());
         harness.open(&menu);
         harness.key(&menu, KeyCode::End);
-        let viewport = menu
-            .inner
-            .panel
-            .list()
-            .viewport_node()
-            .expect("列表 viewport");
-        let action = Action::Custom(SmolStr::new_static("menu:panel:list.select"));
+        let row = harness.row(4);
+        let action = Action::Custom(SmolStr::new_static("menu:panel.row"));
         let handled = harness.app.app_mut().dispatch_action(
             harness.window,
-            viewport,
+            row,
             action,
             ActionSource::Programmatic,
         );
@@ -4983,7 +4963,7 @@ mod tests {
         harness.key_with(&menu, KeyCode::Tab, Modifiers::empty());
         assert!(!menu.is_open(harness.app.app()), "Tab 关闭整链");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(after),
             "焦点移到 opener 之后的下一个 tab stop"
         );
@@ -5195,32 +5175,28 @@ mod tests {
         harness.app.enable_a11y_capture();
         let menu = harness.menu(entries(), options());
         harness.open(&menu);
-        harness.focus(&menu, menu.inner.panel.surface_node().expect("surface"));
+        let surface = menu.inner.panel.surface_node().expect("surface");
         let content = menu.popup_node().expect("popup content");
         let row1 = harness.row(1);
         let snapshot = full_a11y(&mut harness.app);
-        let record = snapshot.node_for(content).expect("content a11y");
-        assert_eq!(record.role, A11yRole::Menu);
+        let record = snapshot.node_for(surface).expect("surface a11y");
+        assert_eq!(
+            snapshot.node_for(content).expect("content a11y").role,
+            A11yRole::Menu
+        );
         assert_eq!(
             record.active_descendant,
             snapshot.id_for_engine(row1),
-            "role=Menu 的 popup content 根 active_descendant 指向 active_item"
+            "引擎 FocusRecord 的 active descendant 落到聚焦表面并指向 active_item"
         );
 
         harness.key(&menu, KeyCode::End);
         let snapshot = full_a11y(&mut harness.app);
-        let record = snapshot.node_for(content).expect("content a11y");
+        let record = snapshot.node_for(surface).expect("surface a11y");
         assert_eq!(
             record.active_descendant,
             snapshot.id_for_engine(harness.row(4)),
             "键盘移动后 active_descendant 跟随"
-        );
-        assert_eq!(
-            snapshot
-                .node_for(menu.inner.panel.surface_node().expect("surface"))
-                .expect("surface")
-                .role,
-            A11yRole::GenericContainer
         );
     }
 
@@ -5236,12 +5212,12 @@ mod tests {
             },
         );
         harness.open(&menu);
-        let content = menu.popup_node().expect("popup content");
+        let surface = menu.inner.panel.surface_node().expect("surface");
         let snapshot = full_a11y(&mut harness.app);
         assert!(
             snapshot
-                .node_for(content)
-                .expect("content a11y")
+                .node_for(surface)
+                .expect("surface a11y")
                 .active_descendant
                 .is_some(),
             "初始 active_descendant 存在"
@@ -5255,8 +5231,8 @@ mod tests {
         let snapshot = full_a11y(&mut harness.app);
         assert_eq!(
             snapshot
-                .node_for(content)
-                .expect("content a11y")
+                .node_for(surface)
+                .expect("surface a11y")
                 .active_descendant,
             None,
             "active_item 行卸载后 active_descendant 清空"
@@ -5963,11 +5939,11 @@ mod tests {
         harness.settle(&menu);
         assert!(!menu.is_open(harness.app.app()), "Shift+Tab 关闭整链");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(before),
             "焦点移到 opener 之前的节点"
         );
-        assert_ne!(harness.app.app().focused(harness.window), Some(opener));
+        assert_ne!(harness.app.app().focus(harness.window).node, Some(opener));
     }
 
     #[test]
@@ -6492,13 +6468,14 @@ mod tests {
     }
 
     #[test]
-    fn menu_rows_never_take_focus_and_the_surface_stays_a_sequential_focus_stop() {
+    fn the_menu_panel_contributes_exactly_one_engine_tab_stop() {
         let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
         let menu = harness.menu(entries(), options());
         assert!(harness.open(&menu));
         let surface = harness.find("menu:panel:surface").expect("surface");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(surface),
             "菜单打开后焦点落在面板表面"
         );
@@ -6510,12 +6487,24 @@ mod tests {
         let viewport = harness
             .find("menu:panel:list:viewport")
             .expect("面板列表 viewport");
-        let next = harness.app.app_mut().focus_next(harness.window);
-        assert_eq!(
-            next,
-            Some(viewport),
-            "面板表面之后的下一个 Tab 停靠点是内层列表 viewport"
+        assert!(
+            !harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(viewport)),
+            "面板列表 viewport 不是引擎停靠点（面板表面是唯一停靠点）"
         );
-        assert_ne!(next, Some(row), "菜单行不占 Tab 停靠点");
+        let snapshot = full_a11y(&mut harness.app);
+        let focusable: Vec<NodeId> = snapshot
+            .nodes()
+            .iter()
+            .filter(|node| node.actions.contains(&A11yAction::Focus))
+            .map(|node| node.engine)
+            .collect();
+        assert_eq!(
+            focusable,
+            vec![surface],
+            "菜单面板的 a11y 可聚焦集合恰好只有面板表面：{focusable:?}"
+        );
     }
 }

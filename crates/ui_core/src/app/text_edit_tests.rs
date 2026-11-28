@@ -2191,7 +2191,7 @@ fn disabled_editable_text_is_not_focusable_and_leaves_events_to_the_host() {
         .expect("程序化写入");
     frame(&mut app, window);
     assert!(!app.set_focus(window, Some(node)), "disabled 不可聚焦");
-    assert_eq!(app.focused(window), None);
+    assert_eq!(app.focus(window).node, None);
     assert!(!type_text(&mut app, window, "x"), "disabled 不消费 Text");
     assert!(!press(
         &mut app,
@@ -2261,7 +2261,7 @@ fn a_consumed_key_up_stays_out_of_the_event_queue() {
         Event::Input(InputEvent::key_down(KeyCode::ArrowLeft, Modifiers::empty())),
     );
     assert!(app.drain_events().is_empty(), "被消费的 KeyDown 不入队");
-    assert_eq!(app.focused(window), Some(node));
+    assert_eq!(app.focus(window).node, Some(node));
     app.dispatch(
         window,
         Event::Input(InputEvent::key_up(KeyCode::ArrowLeft, Modifiers::empty())),
@@ -2840,13 +2840,13 @@ fn mapped_edit_keys_are_consumed_without_losing_focus() {
         (KeyCode::Space, Modifiers::empty()),
         (KeyCode::KeyA, Modifiers::SHIFT),
     ] {
-        assert_eq!(app.focused(window), Some(node), "断言前焦点必须在输入框");
+        assert_eq!(app.focus(window).node, Some(node), "断言前焦点必须在输入框");
         assert!(
             press(&mut app, window, code, modifiers),
             "{code:?} + {modifiers:?} 必须被编辑内核消费"
         );
         assert_eq!(
-            app.focused(window),
+            app.focus(window).node,
             Some(node),
             "{code:?} + {modifiers:?} 不得改变焦点"
         );
@@ -2869,13 +2869,13 @@ fn unmapped_keys_are_left_to_the_host_with_focus_intact() {
         (KeyCode::F1, Modifiers::empty()),
         (KeyCode::Escape, Modifiers::SHIFT),
     ] {
-        assert_eq!(app.focused(window), Some(node), "断言前焦点必须在输入框");
+        assert_eq!(app.focus(window).node, Some(node), "断言前焦点必须在输入框");
         assert!(
             !press(&mut app, window, code, modifiers),
             "{code:?} + {modifiers:?} 必须留给宿主"
         );
         assert_eq!(
-            app.focused(window),
+            app.focus(window).node,
             Some(node),
             "{code:?} + {modifiers:?} 不得改变焦点"
         );
@@ -2919,16 +2919,16 @@ fn tab_is_left_to_engine_focus_navigation_and_editables_take_part() {
         spec(TextStyle::new(px(16.0)), false),
         None,
     );
-    assert_eq!(app.focused(window), Some(first));
+    assert_eq!(app.focus(window).node, Some(first));
     assert!(!press(&mut app, window, KeyCode::Tab, Modifiers::empty()));
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(second),
         "editable 已进入 Tab 序，Tab 交给引擎焦点导航"
     );
     assert!(!press(&mut app, window, KeyCode::Tab, Modifiers::SHIFT));
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(first),
         "Shift+Tab 必须反向回到上一个 editable"
     );
@@ -2952,12 +2952,12 @@ fn alt_gr_never_triggers_edit_commands_and_still_lets_text_arrive() {
         (KeyCode::Backspace, "AltGr+Backspace 不得按词删除"),
         (KeyCode::Delete, "AltGr+Delete 不得按词删除"),
     ] {
-        assert_eq!(app.focused(window), Some(node));
+        assert_eq!(app.focus(window).node, Some(node));
         assert!(
             !press(&mut app, window, code, alt_gr),
             "{label}，应交给宿主"
         );
-        assert_eq!(app.focused(window), Some(node));
+        assert_eq!(app.focus(window).node, Some(node));
         assert_eq!(text_of(&app, window, node), before, "{label}");
     }
     assert!(
@@ -3562,7 +3562,11 @@ fn disabled_editable_is_not_focusable_and_leaves_ime_to_the_host() {
         .expect("程序化写入");
     frame(&mut app, window);
     assert!(!app.set_focus(window, Some(node)), "disabled 不可聚焦");
-    assert_eq!(app.focused(window), None, "disabled 节点无法进入编辑路径");
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "disabled 节点无法进入编辑路径"
+    );
     assert!(!dispatch_ime(
         &mut app,
         window,
@@ -3933,7 +3937,7 @@ fn empty_editable_mounts_with_engine_a11y_patch_before_focus() {
     let mut editable = spec(TextStyle::new(px(16.0)), false);
     editable.label = smol_str::SmolStr::new_static("搜索");
     let node = mount(&mut app, window, editable, None);
-    assert_eq!(app.focused(window), None, "前置：未聚焦");
+    assert_eq!(app.focus(window).node, None, "前置：未聚焦");
     let record = a11y_node(&mut app, window, node);
     assert_eq!(
         record.role,
@@ -3963,7 +3967,7 @@ fn disabled_empty_editable_keeps_its_a11y_patch() {
     editable.placeholder = smol_str::SmolStr::new_static("不可编辑");
     let node = mount(&mut app, window, editable, None);
     assert!(!app.set_focus(window, Some(node)), "disabled 不可聚焦");
-    assert_eq!(app.focused(window), None);
+    assert_eq!(app.focus(window).node, None);
     let record = a11y_node(&mut app, window, node);
     assert_eq!(record.role, A11yRole::TextInput);
     assert_eq!(record.label_text(), Some("锁定输入"));
@@ -6559,7 +6563,7 @@ fn a11y_set_text_selection_cancels_the_composition_first() {
         "abcd",
     );
     let (input, run) = a11y_ids(&mut app, window, node);
-    assert_eq!(app.focused(window), Some(node), "mount_editable 已聚焦");
+    assert_eq!(app.focus(window).node, Some(node), "mount_editable 已聚焦");
     crate::text_edit::set_selection(&mut app, window, node, 2, 2).expect("caret");
     assert!(preedit(
         &mut app,
@@ -7068,7 +7072,7 @@ fn ime_cursor_area_is_cleared_when_the_editable_is_fully_clipped() {
         "被 scroll/clip 完全裁掉的聚焦 editable 必须清空 IME cursor area"
     );
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(hidden),
         "只清 IME request：焦点仍留在节点上"
     );
@@ -7261,7 +7265,7 @@ fn keyboard_edits_keep_the_caret_visible_through_the_app_pipeline() {
         Some(true),
         "键盘编辑事件必须把 caret 重置为可见"
     );
-    assert_eq!(app.focused(window), Some(node));
+    assert_eq!(app.focus(window).node, Some(node));
 }
 
 #[test]

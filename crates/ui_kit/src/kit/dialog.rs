@@ -1260,8 +1260,8 @@ mod tests {
             (node, clicks)
         }
 
-        fn focused(&self) -> Option<NodeId> {
-            self.app.app().focused(self.window)
+        fn focus(&self) -> ui_core::focus::FocusState {
+            self.app.app().focus(self.window)
         }
 
         fn stack(&self) -> ui_core::popup::PopupStackSnapshot {
@@ -1632,7 +1632,7 @@ mod tests {
             "触发器必须是可聚焦的 Tab 停靠点"
         );
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(trigger),
             "对话框打开前焦点必须落在触发器上"
         );
@@ -1652,7 +1652,7 @@ mod tests {
             "引擎遮罩覆盖整个视口"
         );
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             dialog.confirm_button().and_then(|button| button.node()),
             "初始焦点 = 默认按钮"
         );
@@ -1859,7 +1859,7 @@ mod tests {
             "focus",
         );
         let ok = dialog.confirm_button().expect("确认").node().expect("节点");
-        assert_eq!(harness.focused(), Some(ok), "初始焦点必须是默认按钮");
+        assert_eq!(harness.focus().node, Some(ok), "初始焦点必须是默认按钮");
     }
 
     #[test]
@@ -1874,7 +1874,7 @@ mod tests {
         );
         let expected = harness.find("focusable-box").expect("可聚焦盒");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(expected),
             "没有按钮时初始焦点 = 第一个可聚焦节点"
         );
@@ -1892,7 +1892,7 @@ mod tests {
             "focus-container",
         );
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             dialog.popup_node(),
             "无任何可聚焦节点时焦点落在浮层内容容器"
         );
@@ -1911,13 +1911,13 @@ mod tests {
         let ok = dialog.confirm_button().expect("确认").node().expect("节点");
         let cancel = dialog.cancel_button().expect("取消").node().expect("节点");
         let close = dialog.close_button().expect("关闭").node().expect("节点");
-        assert_eq!(harness.focused(), Some(ok), "起点 = 默认按钮");
+        assert_eq!(harness.focus().node, Some(ok), "起点 = 默认按钮");
         harness.tab();
-        assert_eq!(harness.focused(), Some(cancel), "Tab 进入取消");
+        assert_eq!(harness.focus().node, Some(cancel), "Tab 进入取消");
         harness.tab();
-        assert_eq!(harness.focused(), Some(close), "Tab 进入关闭");
+        assert_eq!(harness.focus().node, Some(close), "Tab 进入关闭");
         harness.tab();
-        assert_eq!(harness.focused(), Some(ok), "Tab 闭环回默认按钮");
+        assert_eq!(harness.focus().node, Some(ok), "Tab 闭环回默认按钮");
     }
 
     #[test]
@@ -1951,17 +1951,17 @@ mod tests {
                 .confirm("OK", |_| {}),
             "restore",
         );
-        assert_ne!(harness.focused(), Some(trigger), "打开时焦点被取走");
+        assert_ne!(harness.focus().node, Some(trigger), "打开时焦点被取走");
         assert!(dialog.close_now(harness.app.app_mut()));
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(trigger),
             "关闭后焦点必须还给之前的焦点"
         );
         let _ = dialog.sync(harness.app.app_mut()).expect("同步");
         let _ = harness.app.drain().expect("帧");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(trigger),
             "恢复只发生一次，后续帧不抢焦点"
         );
@@ -2022,7 +2022,7 @@ mod tests {
             .node()
             .expect("确认按钮节点");
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(confirm),
             "默认焦点必须是 Dialog 的确认按钮，内容里的第一个可聚焦控件不得抢占"
         );
@@ -3230,13 +3230,13 @@ mod tests {
         let input_root = harness.find("dialog-input.root").expect("输入框根");
         let input_text = harness.find("dialog-input.text").expect("输入框文本节点");
         assert_ne!(
-            harness.focused(),
+            harness.focus().node,
             Some(input_text),
             "初始焦点是默认按钮，不是输入框"
         );
         harness.click_node(input_root);
         assert_eq!(
-            harness.focused(),
+            harness.focus().node,
             Some(input_text),
             "点击模态对话框内的输入框必须取焦并保持模态作用域"
         );

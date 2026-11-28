@@ -1312,8 +1312,8 @@ mod tests {
             self.drain();
         }
 
-        fn focused(&self) -> Option<NodeId> {
-            self.app.app().focused(self.window())
+        fn focus_state(&self) -> ui_core::focus::FocusState {
+            self.app.app().focus(self.window())
         }
 
         fn frame_index(&self) -> ui_core::window::FrameIndex {
@@ -1488,7 +1488,7 @@ mod tests {
         );
         harness.focus();
         assert_eq!(
-            harness.app.app().focused(harness.window()),
+            harness.app.app().focus(harness.window()).node,
             Some(harness.node.editable)
         );
         harness.type_text("x");
@@ -1559,7 +1559,7 @@ mod tests {
             root.max().y + px(20.0),
         ));
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击不可聚焦区域不清焦点（C8）"
         );
@@ -1588,7 +1588,7 @@ mod tests {
             .on_action(submit, move |_ctx| counter.set(counter.get() + 1));
         assert!(harness.node.set_submit_on_blur(true));
         harness.drain();
-        assert_eq!(harness.focused(), None, "前置：控件未聚焦");
+        assert_eq!(harness.focus_state().node, None, "前置：控件未聚焦");
 
         let root = harness.root_bounds();
         let center_y = root.origin.y + root.size.height * 0.5;
@@ -1597,7 +1597,7 @@ mod tests {
 
         harness.click_point(padding);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击内边距必须让 editable 获得焦点"
         );
@@ -1611,7 +1611,7 @@ mod tests {
 
         harness.click_point(border);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击边框必须保持 editable 焦点"
         );
@@ -1648,7 +1648,7 @@ mod tests {
             editable.origin.y + editable.size.height * 0.5,
         ));
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击文本区仍聚焦 editable"
         );
@@ -1659,7 +1659,7 @@ mod tests {
             root.max().y + px(20.0),
         ));
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击不可聚焦区域不清焦点（C8）"
         );
@@ -1679,7 +1679,7 @@ mod tests {
         );
         harness.click_point(point);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击内边距必须让 editable 获得焦点"
         );
@@ -1706,7 +1706,7 @@ mod tests {
         );
         harness.click_point(gutter);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击滚动条 gutter 必须聚焦 editable"
         );
@@ -1716,7 +1716,7 @@ mod tests {
         );
         harness.click_point(top_padding);
         assert_eq!(
-            harness.focused(),
+            harness.focus_state().node,
             Some(harness.node.editable),
             "点击多行顶部内边距必须保持 editable 焦点"
         );
@@ -1758,7 +1758,7 @@ mod tests {
             )
             .expect("后置按钮");
         harness.drain();
-        assert_eq!(harness.focused(), None, "前置：没有焦点");
+        assert_eq!(harness.focus_state().node, None, "前置：没有焦点");
         let sequence: Vec<NodeId> = (0..4)
             .map(|_| {
                 harness
@@ -3025,7 +3025,11 @@ mod tests {
             "非可编辑但可聚焦的节点可以拿走焦点"
         );
         harness.drain();
-        assert_eq!(harness.focused(), Some(button), "焦点落在非可编辑节点上");
+        assert_eq!(
+            harness.focus_state().node,
+            Some(button),
+            "焦点落在非可编辑节点上"
+        );
         assert!(
             !harness.app.app().ime_enabled(window),
             "焦点移到可聚焦但非可编辑节点必须关闭窗口 IME"

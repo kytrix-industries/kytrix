@@ -164,7 +164,8 @@ mod showcase_tests {
 
         let focused = test
             .app()
-            .focused(window)
+            .focus(window)
+            .node
             .expect("点击色块后焦点落在它上面");
         let snapshot = test.a11y().expect("选中态变化必须产生 a11y 交付");
         let record = snapshot

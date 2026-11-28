@@ -978,7 +978,8 @@ mod tests {
         );
         let focused = harness
             .app()
-            .focused(harness.window())
+            .focus(harness.window())
+            .node
             .expect("the modal panel keeps a focused node");
         let tree = harness
             .app()

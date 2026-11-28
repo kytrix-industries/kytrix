@@ -670,6 +670,8 @@ mod tests {
 
 pub(crate) mod action;
 pub(crate) mod adapter;
+#[cfg(all(test, feature = "test-support"))]
+mod consistency_tests;
 #[cfg(test)]
 mod contract_tests;
 pub(crate) mod identity;

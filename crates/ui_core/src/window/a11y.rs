@@ -62,6 +62,10 @@ pub(crate) fn a11y_take(
     diagnostics: &mut Vec<crate::a11y::A11yDiagnostic>,
 ) -> Option<crate::a11y::A11yTreeSnapshot> {
     let focus = effective_focus(window);
+    let active_descendant = window
+        .focus_record()
+        .active_descendant()
+        .filter(|node| window.tree.get(*node).is_ok());
     let popup = crate::a11y::popup::project(&window.tree, window.popups(), diagnostics);
     let Window {
         tree,
@@ -75,6 +79,7 @@ pub(crate) fn a11y_take(
     a11y.take(
         tree,
         focus,
+        active_descendant,
         *scale,
         options.title.as_str(),
         caret,

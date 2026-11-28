@@ -10,10 +10,7 @@ use crate::{
     app::App,
     event::ActionSource,
     focus::record::{FocusOptions, FocusOrigin},
-    interaction::{
-        ScrollAxes,
-        focus::{action_target, focusable},
-    },
+    interaction::{ScrollAxes, focus::action_target},
     math::{LogicalPoint, LogicalPx, px},
     node::{
         id::NodeId,
@@ -60,7 +57,7 @@ pub(crate) fn dispatch(app: &mut App, window: WindowId, request: ActionRequest) 
 
     let data = request.data;
     if request.action == Action::Blur {
-        if app.focused(window) == Some(engine) {
+        if app.focus(window).node == Some(engine) {
             app.set_focus(window, None);
         }
         return;
@@ -459,7 +456,7 @@ fn on_click(app: &mut App, window: WindowId, node: crate::node::id::NodeId) -> b
 fn on_focus(app: &mut App, window: WindowId, node: crate::node::id::NodeId) -> bool {
     let focusable_node = app
         .window(window)
-        .is_some_and(|window_state| focusable(window_state.tree(), node));
+        .is_some_and(|window_state| crate::focus::traversal::focusable(window_state, node));
     focusable_node
         && crate::app::focus::set_focus_with_options(
             app,
@@ -474,10 +471,8 @@ fn a11y_action_in_scope(app: &App, window: WindowId, node: NodeId) -> bool {
     let Some(target) = app.window(window) else {
         return false;
     };
-    let tree = target.tree();
-    let popups = target.popups();
-    match popups.topmost_modal() {
-        Some(modal) => popups.node_in_popup_scope(tree, node, modal),
+    match crate::focus::scope::topmost_trap(target) {
+        Some(trap) => crate::focus::scope::contains(target, trap, node),
         None => true,
     }
 }
@@ -852,7 +847,7 @@ mod tests {
             .expect("mount");
 
         dispatch_request(&mut app, window, AkAction::Focus, node, None);
-        assert_eq!(app.focused(window), Some(node));
+        assert_eq!(app.focus(window).node, Some(node));
         assert_eq!(
             app.window(window)
                 .expect("window")
@@ -867,7 +862,7 @@ mod tests {
         );
 
         dispatch_request(&mut app, window, AkAction::Blur, node, None);
-        assert_eq!(app.focused(window), None);
+        assert_eq!(app.focus(window).node, None);
         assert_eq!(
             app.window(window).expect("window").focus_record().node(),
             None,
@@ -884,17 +879,14 @@ mod tests {
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("mount");
         assert!(
-            !crate::interaction::focus::tab_reachable(
-                app.window(window).expect("window").tree(),
-                node
-            ),
+            !crate::focus::traversal::tab_reachable(app.window(window).expect("window"), node),
             "前置：Programmatic 不进 Tab 序"
         );
 
         dispatch_request(&mut app, window, AkAction::Focus, node, None);
 
         assert_eq!(
-            app.focused(window),
+            app.focus(window).node,
             Some(node),
             "AT Focus 必须接受 Programmatic"
         );
@@ -913,7 +905,7 @@ mod tests {
 
         dispatch_request(&mut app, window, AkAction::Focus, node, None);
 
-        assert_eq!(app.focused(window), Some(node));
+        assert_eq!(app.focus(window).node, Some(node));
         assert!(
             app.dispatcher().take_frame_wake(),
             "a11y Focus 必须唤醒事件循环（回投任务里改状态）"
@@ -2072,9 +2064,9 @@ mod tests {
         );
 
         dispatch_request(&mut app, window, AkAction::Focus, node, None);
-        assert_eq!(app.focused(window), Some(node));
+        assert_eq!(app.focus(window).node, Some(node));
         dispatch_request(&mut app, window, AkAction::Blur, node, None);
-        assert_eq!(app.focused(window), None, "read_only 不阻断 Blur");
+        assert_eq!(app.focus(window).node, None, "read_only 不阻断 Blur");
     }
 
     #[test]

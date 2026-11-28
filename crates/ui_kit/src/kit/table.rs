@@ -391,6 +391,8 @@ impl Table {
                 Ok(())
             },
         );
+        list.set_viewport_focus(FocusBehavior::Tab);
+        list.set_rows_focus(FocusBehavior::Programmatic);
         list.set_row_a11y(|_cx, _| A11yPatch {
             role: Some(A11yRole::Row),
             ..A11yPatch::default()
@@ -3082,11 +3084,15 @@ mod tests {
             Some(second),
             "第二个可排序列头同样是停靠点"
         );
-        let viewport = harness.table.list().viewport_node().expect("viewport");
+        let first_row = harness
+            .table
+            .list()
+            .row_node(harness.app.app(), 0)
+            .expect("首行已挂载");
         assert_eq!(
             harness.app.app_mut().focus_next(window),
-            Some(viewport),
-            "不可排序列头与表体行都不占停靠点"
+            Some(first_row),
+            "不可排序列头不占停靠点：Tab 从末个可排序列头进入表体落首个可聚焦行"
         );
         assert!(
             !harness.app.app_mut().set_focus(window, Some(plain)),

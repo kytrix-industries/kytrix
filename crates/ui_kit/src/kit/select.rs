@@ -1849,7 +1849,7 @@ mod tests {
         harness.key(&select, KeyCode::Escape);
         assert!(!select.is_open(harness.app.app()), "Esc 关闭");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(trigger),
             "关闭后焦点回到触发器"
         );
@@ -1944,6 +1944,52 @@ mod tests {
         assert!(
             options.contains(&"Alpha".to_owned()),
             "选项角色：{options:?}"
+        );
+    }
+
+    #[test]
+    fn the_open_panel_contributes_exactly_one_engine_tab_stop() {
+        let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
+        let select = harness.select(SelectOptions::default());
+        harness.mount(&select, items());
+        let trigger = select.trigger_node().expect("触发器");
+        harness.click(&select, harness.center(trigger));
+        let surface = harness.find("select:panel:surface").expect("面板表面");
+        assert_eq!(
+            harness.app.app().focus(harness.window).node,
+            Some(surface),
+            "打开后面板表面持有焦点"
+        );
+        let viewport = harness
+            .find("select:panel:list:viewport")
+            .expect("面板列表 viewport");
+        assert!(
+            !harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(viewport)),
+            "面板列表 viewport 不是引擎停靠点：面板表面是唯一停靠点"
+        );
+        let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
+        let focusable: Vec<NodeId> = snapshot
+            .nodes()
+            .iter()
+            .filter(|node| node.actions.contains(&A11yAction::Focus))
+            .map(|node| node.engine)
+            .collect();
+        assert!(
+            focusable.contains(&surface) && focusable.contains(&trigger),
+            "可聚焦集合必须包含触发器与面板表面：{focusable:?}"
+        );
+        assert!(
+            !focusable.contains(&viewport),
+            "面板列表 viewport 不得出现在可聚焦集合里：{focusable:?}"
+        );
+        assert_eq!(
+            focusable.len(),
+            2,
+            "打开态的可聚焦集合只剩触发器 + 面板表面：{focusable:?}"
         );
     }
 
@@ -2159,7 +2205,7 @@ mod tests {
         );
         let surface = harness.find("select:panel:surface").expect("面板 surface");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(surface),
             "点击行后焦点回到面板键盘作用域"
         );
@@ -2196,7 +2242,7 @@ mod tests {
             "Tab 必须离开并关闭非模态面板"
         );
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(after),
             "焦点移到触发器之后的下一个 tab stop"
         );
@@ -2221,7 +2267,7 @@ mod tests {
             "Shift+Tab 必须离开并关闭面板"
         );
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(before),
             "焦点移到触发器之前的上一个 tab stop"
         );

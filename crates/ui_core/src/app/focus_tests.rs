@@ -202,7 +202,7 @@ fn pointer_on_button_hides_ring() {
     );
     frame(&mut app, window);
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(visible(&app, window), "Tab 夺焦必须可见");
     app.window_mut(window)
         .expect("window")
@@ -212,7 +212,7 @@ fn pointer_on_button_hides_ring() {
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(button),
         "命中可聚焦节点不改焦点值"
     );
@@ -259,7 +259,7 @@ fn pointer_on_press_host_focuses_its_delegate_target() {
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(editable),
         "命中 press 宿主必须把焦点交给它显式指定的目标"
     );
@@ -282,12 +282,12 @@ fn pointer_on_empty_area_keeps_the_focus() {
     );
     frame(&mut app, window);
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
 
     click(&mut app, window, LogicalPoint::new(px(320.0), px(240.0)));
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(button),
         "C8：命中不可聚焦区域不得改变焦点"
     );
@@ -317,7 +317,7 @@ fn tab_shows_ring() {
 
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(visible(&app, window), "Tab 夺焦必须可见");
     assert_eq!(
         modality(&app, window),
@@ -372,12 +372,12 @@ fn tab_from_a_programmatic_focus_continues_after_it() {
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(last),
         "Tab 必须从 Programmatic 当前焦点之后续走（不得回到窗口首个 Tab stop）"
     );
     assert_ne!(
-        app.focused(window),
+        app.focus(window).node,
         Some(first),
         "Tab 不得回到窗口首个 Tab stop"
     );
@@ -410,12 +410,12 @@ fn shift_tab_from_a_programmatic_focus_continues_before_it() {
     press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(first),
         "Shift+Tab 必须从 Programmatic 当前焦点之前续走（不得回到窗口末个 Tab stop）"
     );
     assert_ne!(
-        app.focused(window),
+        app.focus(window).node,
         Some(last),
         "Shift+Tab 不得回到窗口末个 Tab stop"
     );
@@ -463,12 +463,12 @@ fn programmatic_inherits_last_origin() {
     );
     frame(&mut app, window);
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(first));
+    assert_eq!(app.focus(window).node, Some(first));
     assert!(!visible(&app, window));
 
     assert!(app.set_focus(window, Some(second)));
 
-    assert_eq!(app.focused(window), Some(second));
+    assert_eq!(app.focus(window).node, Some(second));
     assert_eq!(
         modality(&app, window),
         (Some(Origin::Pointer), false),
@@ -492,7 +492,7 @@ fn focus_with_options_overrides_visibility() {
     );
     frame(&mut app, window);
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(!visible(&app, window));
 
     assert!(app.focus_with(
@@ -546,6 +546,34 @@ fn open_popup_with_button(app: &mut App, window: WindowId) -> (crate::popup::Pop
     (id, slot.get().expect("popup button"))
 }
 
+fn open_empty_popup(
+    app: &mut App,
+    window: WindowId,
+) -> (crate::popup::PopupId, Rc<Cell<Option<NodeId>>>) {
+    let slot = Rc::new(Cell::new(None));
+    let authored = slot.clone();
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |_, _, content| {
+                authored.set(Some(content));
+                Ok(())
+            },
+            None,
+        )
+        .expect("empty popup");
+    (id, slot)
+}
+
 #[test]
 fn popup_open_from_mouse_keeps_hidden() {
     let (_rt, mut app, window) = setup();
@@ -558,12 +586,12 @@ fn popup_open_from_mouse_keeps_hidden() {
     );
     frame(&mut app, window);
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(trigger));
+    assert_eq!(app.focus(window).node, Some(trigger));
     let _ = focus_events(&mut app);
     let (_id, popup_button) = open_popup_with_button(&mut app, window);
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(popup_button),
         "Take 弹出层必须接管焦点"
     );
@@ -604,7 +632,7 @@ fn popup_open_from_keyboard_keeps_visible() {
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
     let (_id, popup_button) = open_popup_with_button(&mut app, window);
 
-    assert_eq!(app.focused(window), Some(popup_button));
+    assert_eq!(app.focus(window).node, Some(popup_button));
     assert_eq!(modality(&app, window), (Some(Origin::Sequential), true));
     assert!(
         visible(&app, window),
@@ -624,7 +652,7 @@ fn popup_close_from_mouse_keeps_hidden() {
     );
     frame(&mut app, window);
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(trigger));
+    assert_eq!(app.focus(window).node, Some(trigger));
     let (id, _popup_button) = open_popup_with_button(&mut app, window);
     frame(&mut app, window);
     let _ = focus_events(&mut app);
@@ -632,7 +660,7 @@ fn popup_close_from_mouse_keeps_hidden() {
     app.close_popup(id).expect("close popup");
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(trigger),
         "关闭后焦点必须还原到 opener"
     );
@@ -652,7 +680,7 @@ fn popup_close_from_mouse_keeps_hidden() {
 }
 
 #[test]
-fn modal_scope_rejects_outside_focus_although_the_background_stays_focusable() {
+fn modal_scope_blocks_outside_focus_and_the_background_is_not_focusable() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
     let background = mount_button(
@@ -702,28 +730,33 @@ fn modal_scope_rejects_outside_focus_although_the_background_stays_focusable() {
     frame(&mut app, window);
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(first),
         "模态打开必须把焦点移进作用域"
     );
     assert!(
-        crate::interaction::focus::focusable(
-            app.window(window).expect("window").tree(),
-            background
-        ),
-        "可聚焦谓词不含模态作用域：背景节点仍然可聚焦"
+        !crate::focus::traversal::focusable(app.window(window).expect("window"), background),
+        "§5.3 可聚焦谓词含最高 trap 作用域：模态外的背景节点被阻断"
     );
     assert!(
         !app.set_focus(window, Some(background)),
         "模态作用域必须拒绝作用域外的程序聚焦"
     );
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.focused(window), Some(second), "Tab 必须在作用域内前进");
+    assert_eq!(
+        app.focus(window).node,
+        Some(second),
+        "Tab 必须在作用域内前进"
+    );
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.focused(window), Some(first), "Tab 必须在作用域内回绕");
+    assert_eq!(
+        app.focus(window).node,
+        Some(first),
+        "Tab 必须在作用域内回绕"
+    );
     press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(second),
         "Shift+Tab 必须在作用域内反向回绕"
     );
@@ -747,7 +780,7 @@ fn window_activation_inherits_the_latch() {
     );
     frame(&mut app, window);
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(first));
+    assert_eq!(app.focus(window).node, Some(first));
 
     assert!(apply::apply(
         &mut app,
@@ -856,7 +889,7 @@ fn keydown_makes_the_ring_visible_without_moving_focus() {
     );
     frame(&mut app, window);
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(!visible(&app, window));
     app.window_mut(window)
         .expect("window")
@@ -866,7 +899,7 @@ fn keydown_makes_the_ring_visible_without_moving_focus() {
 
     press_key(&mut app, window, KeyCode::KeyA, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(button), "键盘事件不得移动焦点");
+    assert_eq!(app.focus(window).node, Some(button), "键盘事件不得移动焦点");
     assert!(visible(&app, window), "普通 keydown 必须把环翻成可见");
     assert_eq!(modality(&app, window), (Some(Origin::Pointer), true));
     assert!(
@@ -1010,7 +1043,7 @@ fn stale_focus_is_repaired_through_apply() {
 
     app.remove_node(window, button)
         .expect("remove focused node");
-    assert_eq!(app.focused(window), None, "死节点不得被读成焦点");
+    assert_eq!(app.focus(window).node, None, "死节点不得被读成焦点");
     assert_eq!(
         app.window(window).expect("window").focus_record().node(),
         Some(button),
@@ -1437,7 +1470,7 @@ fn conditional_ring_appears_when_focus_becomes_visible() {
 
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(
         dirty(&app, window, button).contains(DirtyFlags::PAINT),
         "读焦点的焦点目标必须同时标 PAINT（只标 BIND 不会出像素）"
@@ -1503,7 +1536,7 @@ fn conditional_ring_follows_focus_between_sibling_readers() {
 
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(first));
+    assert_eq!(app.focus(window).node, Some(first));
     frame(&mut app, window);
     let rings = ring_quads(&app, window);
     assert!(
@@ -1522,7 +1555,7 @@ fn conditional_ring_follows_focus_between_sibling_readers() {
 
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(second));
+    assert_eq!(app.focus(window).node, Some(second));
     assert!(
         visible(&app, window),
         "兄弟间 Tab 不翻转 visible，本场景只走 node_changed 路径"
@@ -1590,7 +1623,7 @@ fn visible_flip_recomputes_sibling_focus_readers() {
     );
 
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(!visible(&app, window), "指针夺焦 ⇒ 焦点隐藏");
     frame(&mut app, window);
     assert!(
@@ -1739,7 +1772,7 @@ fn a11y_bind_focus_reads_are_rebound_on_focus_change() {
 
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(
         dirty(&app, window, shell).contains(DirtyFlags::BIND),
         "焦点变化必须让读焦点的 a11y bind 重算"
@@ -1787,7 +1820,7 @@ fn focus_with_visible_true_is_cleared_by_the_next_pointer_focus() {
     click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
 
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(button),
         "点击已聚焦节点不改变焦点"
     );
@@ -1817,7 +1850,7 @@ fn focus_with_visible_false_is_cleared_by_the_next_sequential_focus() {
     );
     frame(&mut app, window);
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
-    assert_eq!(app.focused(window), Some(button));
+    assert_eq!(app.focus(window).node, Some(button));
     assert!(visible(&app, window));
     assert!(app.focus_with(
         window,
@@ -1830,7 +1863,7 @@ fn focus_with_visible_false_is_cleared_by_the_next_sequential_focus() {
 
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
-    assert_eq!(app.focused(window), Some(button), "单焦点节点 Tab 回绕");
+    assert_eq!(app.focus(window).node, Some(button), "单焦点节点 Tab 回绕");
     assert!(
         visible(&app, window),
         "下一次 Sequential apply 必须清掉 forced 并按来源重新派生"
@@ -1931,5 +1964,1171 @@ fn window_activation_does_not_rebind_focus_readers() {
     assert!(
         !dirty(&app, window, reader).contains(DirtyFlags::BIND),
         "重新激活同样不得重算读焦点的样式"
+    );
+}
+
+fn mount_roving_list(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    rows: usize,
+) -> (NodeId, Vec<NodeId>) {
+    let scope = NodeBuilder::boxed()
+        .focus_scope(crate::focus::scope::FocusScopeSpec {
+            roving: Some(crate::layout::Axis::Y),
+            trap: false,
+            initial: InitialFocus::FirstFocusable,
+            restore: RestoreFocus::Previous,
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("roving list");
+    let mut buttons = Vec::with_capacity(rows);
+    for index in 0..rows {
+        buttons.push(mount_button(
+            app,
+            window,
+            scope,
+            LogicalRect::new(px(0.0), px(index as f32 * 40.0), px(120.0), px(36.0)),
+        ));
+    }
+    (scope, buttons)
+}
+
+#[test]
+fn tab_enters_a_roving_scope_once_and_exits_as_a_unit() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let before = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let (_, rows) = mount_roving_list(&mut app, window, root, 2);
+    let after = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(280.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(before)));
+
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.focus(window).node,
+        Some(rows[0]),
+        "Tab 必须整体进入 roving 作用域，落到记忆/首个子项"
+    );
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.focus(window).node,
+        Some(after),
+        "第二次 Tab 必须整体离开 roving 作用域"
+    );
+}
+
+#[test]
+fn tab_returns_to_the_last_focused_roving_row() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (_, rows) = mount_roving_list(&mut app, window, root, 2);
+    let after = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(280.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(rows[1])));
+
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(app.focus(window).node, Some(after));
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
+    assert_eq!(
+        app.focus(window).node,
+        Some(rows[1]),
+        "Shift+Tab 回到 roving 必须落回记忆的子项"
+    );
+}
+
+#[test]
+fn list_rows_are_not_tab_stops() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let (list, rows) = mount_roving_list(&mut app, window, root, 3);
+    let after = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(280.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(rows[0])));
+
+    assert_eq!(
+        app.focus_next(window),
+        Some(after),
+        "行不是 Tab 停靠点：从行内 Tab 直接离开整个列表"
+    );
+    assert_eq!(
+        app.focus_prev(window),
+        Some(rows[0]),
+        "反向回到列表仍落回记忆的行"
+    );
+    app.window_mut(window).expect("window").ensure_focus_order();
+    let order = app.window(window).expect("window").focus_order().to_vec();
+    assert!(order.contains(&list), "roving 作用域本身是停靠点");
+    for row in &rows {
+        assert!(!order.contains(row), "行不得出现在 Tab 序里");
+    }
+}
+
+#[test]
+fn traversal_order_cache_follows_insertion_and_removal() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let first = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let second = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(120.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(first)));
+    assert_eq!(app.focus_next(window), Some(second), "前置：first → second");
+
+    let inserted = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(220.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(second),
+        "前置：焦点仍在 second"
+    );
+    assert_eq!(
+        app.focus_next(window),
+        Some(inserted),
+        "插入节点后缓存必须重建"
+    );
+
+    app.remove_node(window, second).expect("remove");
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(first)));
+    assert_eq!(
+        app.focus_next(window),
+        Some(inserted),
+        "删除节点后缓存必须重建"
+    );
+}
+
+#[test]
+fn container_initial_focus_lands_on_the_focusable_content_root() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let captured = Rc::new(Cell::new(None));
+    let authored = Rc::clone(&captured);
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.tier = PopupTier::Modal;
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::Container,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                let first = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.container.first"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                let second = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(30.0), px(80.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.container.second"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                authored.set(Some((content, first, second)));
+                Ok(())
+            },
+            None,
+        )
+        .expect("modal");
+    frame(&mut app, window);
+    let (content, first, second) = captured.get().expect("content");
+    assert_eq!(
+        app.focus(window).node,
+        Some(content),
+        "显式 InitialFocus::Container 必须聚焦 content 根"
+    );
+    let target = app.window(window).expect("window");
+    assert_eq!(
+        target.tree().get(content).expect("content").focus(),
+        FocusBehavior::Programmatic,
+        "content 根必须是程序聚焦目标"
+    );
+    assert!(
+        crate::focus::traversal::focusable(target, content),
+        "content 根必须通过统一可聚焦谓词"
+    );
+    assert!(
+        !crate::focus::traversal::tab_reachable(target, content),
+        "Programmatic 不得新增 Tab 停靠点"
+    );
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.focus(window).node,
+        Some(first),
+        "从 content 根 Tab 进首个子项"
+    );
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
+    assert_eq!(
+        app.focus(window).node,
+        Some(second),
+        "反向环绕仍在作用域内（首项 Shift+Tab 回绕到末项）"
+    );
+    app.close_popup(id).expect("close");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "关闭还原作用域外焦点"
+    );
+}
+
+#[test]
+fn empty_popup_keeps_the_trigger_focus_and_sets_an_active_descendant() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let slot = Rc::new(Cell::new(None));
+    let authored = Rc::clone(&slot);
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)))
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                authored.set(Some(content));
+                Ok(())
+            },
+            None,
+        )
+        .expect("empty popup");
+    frame(&mut app, window);
+    let content = slot.get().expect("content");
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "R6：无可聚焦子项的 popup 必须把焦点留在触发点"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        Some(content),
+        "R6：只置 active descendant"
+    );
+    assert_eq!(
+        app.window(window).expect("window").paint_target(),
+        Some(content),
+        "绘制目标必须是 active descendant"
+    );
+    assert_ne!(
+        app.window(window).expect("window").focus_record().node(),
+        Some(content),
+        "R6：不得把焦点放到 content 根"
+    );
+    app.close_popup(id).expect("close");
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(trigger));
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        None,
+        "关闭作用域必须清除 active descendant，不得悬空"
+    );
+}
+
+#[test]
+fn a_popup_that_builds_its_content_later_takes_the_initial_focus_on_the_next_frame() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (id, slot) = open_empty_popup(&mut app, window);
+    let content = slot.get().expect("content");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "内容为空时 R6：焦点留在触发点"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        Some(content),
+        "内容为空时 R6：只置 active descendant"
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "空帧之后仍保持 R6，待解析标记不得丢失"
+    );
+
+    let child = mount_ringed_button(
+        &mut app,
+        window,
+        content,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    let resolved = frame(&mut app, window);
+    assert!(
+        matches!(resolved, FrameOutcome::Committed(_)),
+        "延迟解析必须提交一帧（实际 {resolved:?}）"
+    );
+    assert_eq!(
+        app.focus(window).node,
+        Some(child),
+        "内容出现后必须补做 initial focus"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        None,
+        "移焦必须清掉 R6 的 active descendant"
+    );
+    let rings = ring_quads(&app, window);
+    assert!(
+        rings.iter().any(|(node, _)| *node == child),
+        "解析必须发生在 style/paint 之前，同一帧画出新焦点的环：{rings:?}"
+    );
+    let idle = frame(&mut app, window);
+    assert!(
+        matches!(idle, FrameOutcome::Idle),
+        "解析帧之后必须回到 Idle（I3，实际 {idle:?}）"
+    );
+    assert_eq!(app.focus(window).node, Some(child));
+
+    app.close_popup(id).expect("close");
+    frame(&mut app, window);
+    assert_eq!(app.focus(window).node, Some(trigger), "关闭还原触发点");
+}
+
+#[test]
+fn a_pending_initial_focus_does_not_override_a_user_focus_change() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let elsewhere = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(140.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, slot) = open_empty_popup(&mut app, window);
+    let content = slot.get().expect("content");
+    frame(&mut app, window);
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        Some(content),
+        "前置：空内容 popup 走 R6"
+    );
+
+    assert!(app.set_focus(window, Some(elsewhere)), "用户先移走焦点");
+    mount_button(
+        &mut app,
+        window,
+        content,
+        LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(elsewhere),
+        "焦点已被用户移走，延迟解析不得抢焦"
+    );
+
+    assert!(app.set_focus(window, Some(trigger)));
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "待解析标记已放弃，焦点回到 fallback 也不得再抢"
+    );
+}
+
+#[test]
+fn an_empty_popup_keeps_the_pending_initial_focus_across_frames() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let (_id, slot) = open_empty_popup(&mut app, window);
+    let content = slot.get().expect("content");
+    for round in 0..3 {
+        frame(&mut app, window);
+        let state = app.window(window).expect("window");
+        assert_eq!(
+            app.focus(window).node,
+            Some(trigger),
+            "第 {round} 帧 R6：焦点留在触发点"
+        );
+        assert_eq!(
+            state.focus_record().active_descendant(),
+            Some(content),
+            "第 {round} 帧 R6：active descendant 是 content 根"
+        );
+        assert_eq!(
+            state.paint_target(),
+            Some(content),
+            "第 {round} 帧 R6：绘制目标是 active descendant"
+        );
+        assert_ne!(
+            state.focus_record().node(),
+            Some(content),
+            "第 {round} 帧 R6：焦点不得搬到 content 根"
+        );
+    }
+}
+
+#[test]
+fn active_descendant_drives_the_ring_and_the_focus_style() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let container = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(20.0))
+                .top(px(20.0))
+                .size(px(120.0), px(80.0))
+                .build(),
+        )
+        .on_click(Action::custom("focus.test.active.container"))
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("container");
+    let _ = app
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style_patch_for_test(container, ringed());
+    let row1 = mount_ringed_button(
+        &mut app,
+        window,
+        container,
+        LogicalRect::new(px(0.0), px(0.0), px(120.0), px(36.0)),
+    );
+    let observed = Rc::new(Cell::new(false));
+    let focus_read = Rc::clone(&observed);
+    let bind = move |cx: &mut crate::node::dependency::ReadCtx<'_>| {
+        let focus = cx.focus();
+        let focused = focus.focused;
+        focus_read.set(focused);
+        StylePatch {
+            background: focused.then_some(Color::WHITE),
+            focus_ring: Some(ring()),
+            ..StylePatch::default()
+        }
+    };
+    let row2 = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(40.0), px(120.0), px(36.0)))
+        .on_click(Action::custom("focus.test.active.row"))
+        .focus(FocusBehavior::Tab)
+        .bind_style(bind)
+        .build(
+            app.window_mut(window).expect("window").tree_mut(),
+            container,
+        )
+        .expect("bound row");
+    let _ = row1;
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(container)));
+    frame(&mut app, window);
+    assert_eq!(
+        ring_quads(&app, window).first().map(|(node, _)| *node),
+        Some(container),
+        "无 active descendant 时环画在焦点节点上"
+    );
+    assert!(app.set_active_descendant(window, Some(row2)));
+    frame(&mut app, window);
+    let quads = ring_quads(&app, window);
+    assert_eq!(
+        quads.iter().map(|(node, _)| *node).collect::<Vec<_>>(),
+        vec![row2],
+        "active descendant 必须成为环宿主，且唯一"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .get(row2)
+            .expect("row2")
+            .style_patch()
+            .background,
+        Some(Color::WHITE),
+        "ReadCtx::focus().focused 必须按 paint target 求值"
+    );
+    assert!(
+        observed.get(),
+        "绑定时读到的 focused 必须是 active descendant"
+    );
+    assert!(app.set_active_descendant(window, None));
+    frame(&mut app, window);
+    assert_eq!(
+        ring_quads(&app, window).first().map(|(node, _)| *node),
+        Some(container),
+        "清空 active descendant 后环回到焦点节点"
+    );
+}
+
+#[test]
+fn nested_scopes_restore_focus_in_reverse_enter_order() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let inner = Rc::new(Cell::new(None));
+    let inner_slot = Rc::clone(&inner);
+    let mut outer_spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    outer_spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Opener,
+    };
+    outer_spec.opener = Some(trigger);
+    outer_spec.animation = PopupAnimation::None;
+    let outer = app
+        .open_popup(
+            window,
+            outer_spec,
+            move |app, window, content| {
+                let button = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.nested.outer"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                inner_slot.set(Some(button));
+                Ok(())
+            },
+            None,
+        )
+        .expect("outer");
+    frame(&mut app, window);
+    let outer_button = inner.get().expect("outer button");
+    assert_eq!(app.focus(window).node, Some(outer_button));
+    let mut inner_spec = PopupSpec::new(
+        Anchor::NodeRect {
+            node: outer_button,
+            rect: LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)),
+        },
+        PlacementSpec::default(),
+    );
+    inner_spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    inner_spec.parent = Some(outer);
+    inner_spec.animation = PopupAnimation::None;
+    let inner_id = app
+        .open_popup(
+            window,
+            inner_spec,
+            |app, window, content| {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.nested.inner"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("inner");
+    frame(&mut app, window);
+    let inner_button = app.focus(window).node.expect("inner focus");
+    assert_ne!(inner_button, outer_button);
+    app.close_popup(inner_id).expect("close inner");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(outer_button),
+        "关闭内层作用域必须回到外层作用域的记录点"
+    );
+    app.close_popup(outer).expect("close outer");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "关闭外层作用域必须回到 opener"
+    );
+}
+
+#[test]
+fn removing_a_scope_content_node_never_leaves_focus_on_a_dead_node() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let other = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(120.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            |app, window, content| {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)))
+                    .on_click(Action::custom("focus.test.removed"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("popup");
+    frame(&mut app, window);
+    let content = app
+        .window(window)
+        .expect("window")
+        .popups()
+        .entry(id)
+        .expect("entry")
+        .node;
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .remove(content)
+        .expect("remove content node directly");
+    assert_eq!(
+        app.focus(window).node,
+        None,
+        "被删的作用域节点不得被读成焦点"
+    );
+    app.validate_focus(window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "修复必须把焦点还给进入作用域前的记录点（完整 repair 属 P4）"
+    );
+    assert_eq!(
+        app.focus_next(window),
+        Some(other),
+        "修复后的下一次 Tab 必须从还原点继续走正常顺序"
+    );
+}
+
+#[test]
+fn an_empty_trap_popup_keeps_focus_and_consumes_tab_without_targets() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let other = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(120.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let slot = Rc::new(Cell::new(None));
+    let authored = Rc::clone(&slot);
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.tier = PopupTier::Modal;
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::FirstFocusable,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(24.0)))
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                authored.set(Some(content));
+                Ok(())
+            },
+            None,
+        )
+        .expect("empty modal");
+    frame(&mut app, window);
+    let content = slot.get().expect("content");
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "R6（FirstFocusable fallback）：空模态不得把焦点放到 content 根"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        Some(content)
+    );
+    assert_eq!(
+        app.focus_next(window),
+        None,
+        "空 trap 作用域没有停靠点时 Tab 不得跳到作用域外"
+    );
+    assert_eq!(app.focus(window).node, Some(trigger), "Tab 之后焦点保持");
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "空 trap 作用域必须消费 Tab，不得把焦点送到背景按钮"
+    );
+    assert_ne!(app.focus(window).node, Some(other));
+    app.close_popup(id).expect("close");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "关闭空模态后焦点仍在触发点"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        None,
+        "关闭必须清掉 active descendant"
+    );
+}
+
+#[test]
+fn removing_an_unrelated_roving_scope_keeps_the_live_focus() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let button = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let (list, rows) = mount_roving_list(&mut app, window, root, 2);
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(rows[1])));
+    assert!(app.set_focus(window, Some(button)));
+
+    app.remove_node(window, list).expect("remove roving scope");
+    assert_eq!(
+        app.focus(window).node,
+        Some(button),
+        "删除与当前焦点无关的 roving 作用域不得清掉存活焦点"
+    );
+}
+
+#[test]
+fn closing_a_popup_with_a_roving_list_restores_the_trigger_focus() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            |app, window, content| {
+                mount_roving_list(app, window, content, 2);
+                Ok(())
+            },
+            None,
+        )
+        .expect("popup");
+    frame(&mut app, window);
+    let content = app
+        .window(window)
+        .expect("window")
+        .popups()
+        .entry(id)
+        .expect("entry")
+        .node;
+    let list = app
+        .window(window)
+        .expect("window")
+        .tree()
+        .get(content)
+        .expect("content")
+        .children()[0];
+    let rows = app
+        .window(window)
+        .expect("window")
+        .tree()
+        .get(list)
+        .expect("roving list")
+        .children()
+        .to_vec();
+    assert_eq!(
+        app.focus(window).node,
+        Some(rows[0]),
+        "进入含 roving 列表的弹层必须落首个可聚焦行"
+    );
+
+    app.close_popup(id).expect("close");
+    frame(&mut app, window);
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "关闭含 roving 作用域的弹层必须还原触发点焦点"
+    );
+}
+
+#[test]
+fn set_active_descendant_rejects_nodes_outside_the_focused_subtree() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let container = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(20.0))
+                .top(px(20.0))
+                .size(px(120.0), px(80.0))
+                .build(),
+        )
+        .on_click(Action::custom("focus.test.validation.container"))
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("container");
+    let row = mount_button(
+        &mut app,
+        window,
+        container,
+        LogicalRect::new(px(0.0), px(0.0), px(120.0), px(36.0)),
+    );
+    let sibling = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(200.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let doomed = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(300.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(container)));
+    frame(&mut app, window);
+
+    assert!(
+        !app.set_active_descendant(window, Some(sibling)),
+        "焦点子树之外的节点不得成为 active descendant"
+    );
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        None,
+        "非法 active descendant 不得改变状态"
+    );
+    assert_eq!(
+        app.window(window).expect("window").paint_target(),
+        Some(container),
+        "非法 active descendant 不得移动绘制目标"
+    );
+    assert!(
+        app.set_active_descendant(window, Some(row)),
+        "焦点节点的后代必须被接受"
+    );
+    assert_eq!(
+        app.window(window).expect("window").paint_target(),
+        Some(row)
+    );
+
+    app.remove_node(window, doomed).expect("remove doomed");
+    assert!(!app.set_active_descendant(window, Some(doomed)));
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .focus_record()
+            .active_descendant(),
+        Some(row),
+        "死节点不得成为 active descendant，也不得清掉现有值"
+    );
+}
+
+#[test]
+fn a_plain_trap_scope_wraps_tab_and_blocks_outside_focus() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let before = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    let trap = NodeBuilder::boxed()
+        .focus_scope(crate::focus::scope::FocusScopeSpec {
+            roving: None,
+            trap: true,
+            initial: InitialFocus::FirstFocusable,
+            restore: RestoreFocus::Previous,
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("plain trap");
+    let first = mount_button(
+        &mut app,
+        window,
+        trap,
+        LogicalRect::new(px(20.0), px(80.0), px(80.0), px(40.0)),
+    );
+    let second = mount_button(
+        &mut app,
+        window,
+        trap,
+        LogicalRect::new(px(120.0), px(80.0), px(80.0), px(40.0)),
+    );
+    let after = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(200.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(before)));
+    assert!(app.set_focus(window, Some(first)));
+    frame(&mut app, window);
+    assert_eq!(
+        app.modal_scope(window),
+        Some(trap),
+        "普通节点上的 trap 作用域必须成为焦点模态"
+    );
+    let target = app.window(window).expect("window");
+    assert!(
+        !crate::focus::traversal::focusable(target, before),
+        "trap 外的节点必须不可聚焦"
+    );
+    assert!(!crate::focus::traversal::focusable(target, after));
+    assert!(
+        !app.set_focus(window, Some(after)),
+        "trap 外的节点不得被程序聚焦"
+    );
+
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(app.focus(window).node, Some(second));
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
+    assert_eq!(
+        app.focus(window).node,
+        Some(first),
+        "普通 trap 作用域内 Tab 必须闭环"
+    );
+    press_key(&mut app, window, KeyCode::Tab, Modifiers::SHIFT);
+    assert_eq!(
+        app.focus(window).node,
+        Some(second),
+        "普通 trap 作用域内 Shift+Tab 必须反向闭环"
+    );
+}
+
+#[test]
+fn the_topmost_modal_popup_is_the_single_focus_scope() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(trigger)));
+
+    let mut take_spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    take_spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Previous,
+    };
+    take_spec.animation = PopupAnimation::None;
+    let take = app
+        .open_popup(
+            window,
+            take_spec,
+            |app, window, content| {
+                NodeBuilder::boxed()
+                    .on_click(Action::custom("focus.test.take.item"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("take popup");
+    frame(&mut app, window);
+    assert_eq!(app.modal_scope(window), None, "非模态弹层不得成为焦点模态");
+    app.close_popup(take).expect("close take");
+    frame(&mut app, window);
+
+    let mut modal_spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(100.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    modal_spec.tier = PopupTier::Modal;
+    modal_spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Previous,
+        initial: InitialFocus::FirstFocusable,
+    };
+    modal_spec.animation = PopupAnimation::None;
+    let modal = app
+        .open_popup(
+            window,
+            modal_spec,
+            |app, window, content| {
+                NodeBuilder::boxed()
+                    .on_click(Action::custom("focus.test.modal.item"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("modal popup");
+    frame(&mut app, window);
+    let stack = app.popup_stack(window).expect("popup stack");
+    let topmost_modal = stack
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| entry.focus.is_modal())
+        .map(|entry| entry.node);
+    assert_eq!(
+        topmost_modal,
+        Some(app.modal_scope(window).expect("modal scope"))
+    );
+    assert_eq!(
+        app.modal_scope(window),
+        Some(
+            app.window(window)
+                .expect("window")
+                .popups()
+                .entry(modal)
+                .expect("entry")
+                .node
+        ),
+        "输入阻断的最上层模态与焦点阻断必须同源"
     );
 }

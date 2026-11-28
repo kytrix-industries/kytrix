@@ -9,7 +9,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    event::{Action, ActionSource, KeyBinding, KeyCode, Modifiers},
+    event::{Action, ActionSource},
     focus::behavior::FocusBehavior,
     interaction::{ActionCtx, DragPhase},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
@@ -27,9 +27,8 @@ use ui_core::{
         style_builder::{PaintBuilder, StyleBuilder},
     },
     popup::{
-        Anchor, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy, OutsidePress,
-        PlacementSpec, PopupA11y, PopupAnimation, PopupError, PopupSpec, PopupState, PopupTier,
-        RestoreFocus,
+        Anchor, DismissPolicy, DismissReason, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y,
+        PopupAnimation, PopupError, PopupSpec, PopupState, PopupTier, RestoreFocus,
     },
     text::{TextAlign, TextStyle},
     window::WindowId,
@@ -87,11 +86,9 @@ const RING_WIDTH: f32 = 2.0;
 const RING_INSET: f32 = 1.0;
 const CHECKER_CELL: f32 = 4.0;
 
-const PICKER_DISMISS: DismissPolicy = DismissPolicy::Chain {
-    outside: OutsidePress::Replay,
-    escape: EscapePolicy::CloseTopmost,
-    anchor_lost: true,
-    focus_lost: true,
+const PICKER_DISMISS: DismissPolicy = DismissPolicy::Explicit {
+    outside: true,
+    escape: true,
 };
 
 fn picker_surface() -> PopupSurface {
@@ -519,21 +516,6 @@ pub struct ColorPicker {
     inner: Rc<Inner>,
 }
 
-fn descends_from(app: &App, window: WindowId, root: NodeId, node: NodeId) -> bool {
-    let Some(target) = app.window(window) else {
-        return false;
-    };
-    let tree = target.tree();
-    let mut cursor = Some(node);
-    while let Some(current) = cursor {
-        if current == root {
-            return true;
-        }
-        cursor = tree.get(current).ok().and_then(|current| current.parent());
-    }
-    false
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TriggerView {
     node: NodeId,
@@ -543,7 +525,6 @@ struct TriggerView {
 struct Panel {
     window: WindowId,
     body: NodeId,
-    content: NodeId,
     body_view: BodyView,
     tab_active: ColorPickerTab,
     appearance: Appearance,
@@ -588,8 +569,6 @@ struct Actions {
     tab: [Action; 2],
     track: [Action; 4],
     drag: [Action; 4],
-    tab_next: Action,
-    tab_prev: Action,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,8 +702,6 @@ impl ColorPicker {
                     HslaChannel::ALL[index].id()
                 ))
             }),
-            tab_next: Action::Custom(format_smolstr!("{key}.tab.next")),
-            tab_prev: Action::Custom(format_smolstr!("{key}.tab.prev")),
         };
         let labels = ColorPickerLabels::default();
         let popup = PopupPanel::new(
@@ -1059,8 +1036,6 @@ impl ColorPicker {
         list.extend(actions.tab.iter().cloned());
         list.extend(actions.track.iter().cloned());
         list.extend(actions.drag.iter().cloned());
-        list.push(actions.tab_next.clone());
-        list.push(actions.tab_prev.clone());
 
         list
     }
@@ -1102,72 +1077,6 @@ impl ColorPicker {
                 picker.on_track_drag(ctx, HslaChannel::ALL[index]);
             });
         }
-        let next = self.clone();
-        app.on_action(self.inner.actions.tab_next.clone(), move |ctx| {
-            next.tab_out(ctx.app_mut(), true);
-        });
-        let prev = self.clone();
-        app.on_action(self.inner.actions.tab_prev.clone(), move |ctx| {
-            prev.tab_out(ctx.app_mut(), false);
-        });
-    }
-
-    fn tab_out(&self, app: &mut App, forward: bool) {
-        let trigger = self.inner.trigger.borrow().as_ref().map(|view| view.node);
-        let Some(window) = trigger.and_then(|node| node.window()) else {
-            return;
-        };
-        let Some(content) = self
-            .inner
-            .panel
-            .borrow()
-            .as_ref()
-            .map(|panel| panel.content)
-        else {
-            return;
-        };
-        let next = if forward {
-            app.focus_next(window)
-        } else {
-            app.focus_prev(window)
-        };
-        if next.is_some_and(|node| descends_from(app, window, content, node)) {
-            return;
-        }
-        if !self.inner.popup.close_now(app) {
-            return;
-        }
-        if let Some(trigger) = trigger {
-            let _ = app.set_focus(window, Some(trigger));
-        }
-        if forward {
-            app.focus_next(window);
-        } else {
-            app.focus_prev(window);
-        }
-    }
-
-    fn bind_tab_keys(
-        &self,
-        app: &mut App,
-        window: WindowId,
-        scope: NodeId,
-    ) -> Result<(), EngineError> {
-        for (modifiers, action) in [
-            (Modifiers::empty(), self.inner.actions.tab_next.clone()),
-            (Modifiers::SHIFT, self.inner.actions.tab_prev.clone()),
-        ] {
-            app.bind_key_scoped(
-                window,
-                scope,
-                KeyBinding {
-                    key: KeyCode::Tab,
-                    modifiers,
-                    action,
-                },
-            )?;
-        }
-        Ok(())
     }
 
     fn on_confirm(&self, app: &mut App) {
@@ -1428,8 +1337,9 @@ impl ColorPicker {
         let panel_label = app.read(&inner.labels).panel.clone();
         let mut spec = PopupSpec::new(Anchor::Node { node: trigger }, PlacementSpec::default());
         spec.tier = PopupTier::Auto;
-        spec.focus = FocusPolicy::Take {
+        spec.focus = FocusPolicy::Trap {
             restore: RestoreFocus::Previous,
+            initial: InitialFocus::FirstFocusable,
         };
         spec.dismiss = PICKER_DISMISS;
         spec.opener = Some(trigger);
@@ -1733,7 +1643,6 @@ impl ColorPicker {
         let panel = Panel {
             window,
             body,
-            content,
             body_view,
             tab_active: active,
             appearance,
@@ -1755,8 +1664,6 @@ impl ColorPicker {
         }
         *inner.last_hex_text.borrow_mut() = hex;
         inner.last_hex_focus.set(false);
-
-        self.bind_tab_keys(app, window, content)?;
 
         Ok(())
     }
@@ -3013,7 +2920,7 @@ mod ui_tests {
 
     use super::{
         BodyView, Color, ColorPicker, ColorPickerTab, Hsla, UnifiedSize, hex_string, hsla,
-        hsla_to_color, palette_index_at, rgba8,
+        hsla_to_color, node_in_subtree, palette_index_at, rgba8,
     };
     use crate::{
         kit::test_support::full_a11y,
@@ -3128,7 +3035,7 @@ mod ui_tests {
         }
 
         fn focused_debug_id(&self) -> Option<String> {
-            let focused = self.app.app().focused(self.window)?;
+            let focused = self.app.app().focus(self.window).node?;
             self.app
                 .app()
                 .window(self.window)
@@ -3542,7 +3449,7 @@ mod ui_tests {
     }
 
     #[test]
-    fn the_panel_fades_and_scales_in_without_moving_the_settled_rect() {
+    fn the_panel_fades_in_without_moving_the_settled_rect() {
         let mut harness = Harness::new();
         assert!(
             harness
@@ -3564,10 +3471,9 @@ mod ui_tests {
             second_frame.damage
         );
         let opening = harness.popup_entry();
-        assert!(
-            opening.paint_scale >= 0.98 && opening.paint_scale < 1.0,
-            "非模态取色器首帧必须带 0.98→1 的 lane scale：{}",
-            opening.paint_scale
+        assert_eq!(
+            opening.paint_scale, 1.0,
+            "trap 模态取色器只淡入：引擎对 modal 强制 fade-only"
         );
         let first = opening.hit_rect;
         let panel = harness.picker.panel_node().expect("面板节点已挂载");
@@ -3590,9 +3496,22 @@ mod ui_tests {
 
         let old = settled.hit_rect;
         assert!(harness.picker.close(harness.app.app_mut()), "关闭动画开始");
-        harness.app.advance(Duration::from_millis(16));
-        let record = harness.app.drain().expect("关闭帧").clone();
-        assert!(!record.damage_full, "非模态取色器关闭帧不得整帧重绘");
+        let mut closing = Vec::new();
+        for _ in 0..20 {
+            harness.app.advance(Duration::from_millis(16));
+            closing.push(harness.app.drain().expect("关闭帧").clone());
+            if !harness.panel_open() {
+                break;
+            }
+        }
+        assert!(
+            closing.iter().any(|record| record.damage_full),
+            "trap 模态关闭按引擎策略整帧重绘（modal close 强制全量）"
+        );
+        let record = closing
+            .iter()
+            .find(|record| !record.damage_full)
+            .or(closing.first());
         let expected = harness
             .app
             .app()
@@ -3600,21 +3519,24 @@ mod ui_tests {
             .expect("窗口")
             .device_pixel_ratio()
             .to_covering_device_rect(old);
-        let covered = record.damage.iter().any(|damage| {
-            damage.x0.value() <= expected.x0.value()
-                && damage.y0.value() <= expected.y0.value()
-                && damage.x1.value() >= expected.x1.value()
-                && damage.y1.value() >= expected.y1.value()
+        let covered = closing.iter().any(|record| {
+            record.damage_full
+                || record.damage.iter().any(|damage| {
+                    damage.x0.value() <= expected.x0.value()
+                        && damage.y0.value() <= expected.y0.value()
+                        && damage.x1.value() >= expected.x1.value()
+                        && damage.y1.value() >= expected.y1.value()
+                })
         });
         assert!(
             covered,
             "关闭帧 damage 必须覆盖旧浮层 rect（无残影）：damage={:?} rect={expected:?}",
-            record.damage
+            record.map(|record| record.damage.as_slice())
         );
     }
 
     #[test]
-    fn tab_walks_the_panel_controls_and_closes_only_at_the_last_one() {
+    fn tab_cycles_the_trap_scope_instead_of_closing_the_panel() {
         let mut harness = Harness::new();
         let after = harness.mount_focusable(
             "picker-after",
@@ -3632,7 +3554,7 @@ mod ui_tests {
         assert_eq!(
             harness.focused_debug_id().as_deref(),
             Some("picker:panel.tab.1"),
-            "Tab 在面板内部前进到第二个页签"
+            "Tab 在 trap 作用域内前进到第二个页签"
         );
         assert!(harness.panel_open(), "内部导航不得关闭面板");
 
@@ -3650,11 +3572,16 @@ mod ui_tests {
         assert!(harness.panel_open(), "内部导航不得关闭面板");
 
         harness.key_with(KeyCode::Tab, Modifiers::empty());
-        assert!(!harness.panel_open(), "最后一个控件 Tab 后关闭面板");
+        assert!(harness.panel_open(), "trap 作用域内 Tab 环回，不关闭面板");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.focused_debug_id().as_deref(),
+            Some("picker:panel.tab.0"),
+            "Tab 在 trap 作用域内环回第一个页签"
+        );
+        assert_ne!(
+            harness.app.app().focus(harness.window).node,
             Some(after),
-            "焦点落到触发器之后的下一个 tab stop"
+            "trap 作用域不得让焦点逃到面板外的停靠点"
         );
     }
 
@@ -3759,7 +3686,7 @@ mod ui_tests {
     }
 
     #[test]
-    fn shift_tab_walks_back_inside_the_panel_and_closes_at_the_first_control() {
+    fn shift_tab_cycles_backwards_inside_the_trap_scope() {
         let mut harness = Harness::new();
         let before = harness.mount_focusable_before(
             "picker-before",
@@ -3783,12 +3710,73 @@ mod ui_tests {
         assert!(harness.panel_open(), "内部导航不得关闭面板");
 
         harness.key_with(KeyCode::Tab, Modifiers::SHIFT);
-        assert!(!harness.panel_open(), "第一个控件 Shift+Tab 后关闭面板");
-        assert_eq!(
-            harness.app.app().focused(harness.window),
-            Some(before),
-            "焦点落到触发器之前的上一个 tab stop"
+        assert!(
+            harness.panel_open(),
+            "trap 作用域内 Shift+Tab 环回，不关闭面板"
         );
+        assert_eq!(
+            harness.focused_debug_id().as_deref(),
+            Some("picker:panel.confirm"),
+            "Shift+Tab 从第一个页签环回确认按钮"
+        );
+        assert_ne!(
+            harness.app.app().focus(harness.window).node,
+            Some(before),
+            "trap 作用域不得让焦点逃到面板外的停靠点"
+        );
+    }
+
+    #[test]
+    fn the_trap_traversal_hits_exactly_the_a11y_focusable_controls() {
+        let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
+        harness.open();
+        assert!(harness.panel_open(), "面板打开");
+        let content = harness.picker.popup_node().expect("浮层内容");
+        let first = harness
+            .app
+            .app_mut()
+            .focus_next(harness.window)
+            .expect("trap 作用域内存在可聚焦控件");
+        let mut visited = vec![first];
+        for _ in 0..16 {
+            let next = harness
+                .app
+                .app_mut()
+                .focus_next(harness.window)
+                .expect("trap 作用域必须环回");
+            if next == first {
+                break;
+            }
+            assert!(!visited.contains(&next), "trap 遍历不得重复命中：{next:?}");
+            visited.push(next);
+        }
+        let snapshot = full_a11y(&mut harness.app);
+        let app = harness.app.app();
+        let a11y: Vec<NodeId> = snapshot
+            .nodes()
+            .iter()
+            .filter(|node| node.actions.contains(&ui_core::a11y::A11yAction::Focus))
+            .map(|node| node.engine)
+            .filter(|node| node_in_subtree(app, harness.window, content, Some(*node)))
+            .collect();
+        assert_eq!(
+            visited.len(),
+            a11y.len(),
+            "trap 作用域的引擎遍历与 a11y 可聚焦集合数量不一致：visited={visited:?} a11y={a11y:?}"
+        );
+        for node in &visited {
+            assert!(
+                a11y.contains(node),
+                "引擎遍历命中 {node:?}，但 a11y 未把它标为可聚焦：a11y={a11y:?}"
+            );
+        }
+        for node in &a11y {
+            assert!(
+                visited.contains(node),
+                "a11y 把 {node:?} 标为可聚焦，但引擎遍历漏掉它：visited={visited:?}"
+            );
+        }
     }
 
     #[test]
@@ -3954,26 +3942,31 @@ mod ui_tests {
     }
 
     #[test]
-    fn opening_and_closing_the_panel_never_forces_a_full_repaint() {
+    fn opening_keeps_the_repaint_local_and_modal_close_follows_the_engine_policy() {
         let mut harness = Harness::new();
         harness.pump_times(2);
         harness.open();
         for _ in 0..6 {
             let record = harness.app.drain().expect("帧").clone();
-            assert!(!record.damage_full, "非模态取色器打开不得整帧重绘");
+            assert!(!record.damage_full, "取色器打开不得整帧重绘");
             let _ = harness.picker.sync(harness.app.app_mut()).expect("sync");
         }
         harness.settle();
         assert!(harness.picker.close(harness.app.app_mut()));
+        let mut full_on_close = false;
         for _ in 0..20 {
             harness.app.advance(Duration::from_millis(16));
             let _ = harness.picker.sync(harness.app.app_mut()).expect("sync");
             let record = harness.app.drain().expect("帧").clone();
-            assert!(!record.damage_full, "非模态取色器关闭不得整帧重绘");
+            full_on_close |= record.damage_full;
             if !harness.panel_open() {
                 break;
             }
         }
+        assert!(
+            full_on_close,
+            "trap 模态关闭按引擎策略整帧重绘（modal close 强制全量）"
+        );
         assert!(!harness.panel_open());
     }
 

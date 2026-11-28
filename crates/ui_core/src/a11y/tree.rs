@@ -26,6 +26,7 @@ use crate::{
 pub(crate) struct A11yBuildContext<'a> {
     pub popup: &'a A11yPopupContext,
     pub focus: Option<NodeId>,
+    pub active_descendant: Option<NodeId>,
     pub patch_parents: &'a PatchParentIndex,
     parents: std::cell::RefCell<ahash::HashMap<NodeId, Option<NodeId>>>,
     depths: std::cell::RefCell<ahash::HashMap<NodeId, usize>>,
@@ -35,11 +36,13 @@ impl<'a> A11yBuildContext<'a> {
     pub(crate) fn new(
         popup: &'a A11yPopupContext,
         focus: Option<NodeId>,
+        active_descendant: Option<NodeId>,
         patch_parents: &'a PatchParentIndex,
     ) -> Self {
         Self {
             popup,
             focus,
+            active_descendant,
             patch_parents,
             parents: std::cell::RefCell::new(ahash::HashMap::default()),
             depths: std::cell::RefCell::new(ahash::HashMap::default()),
@@ -210,7 +213,7 @@ pub(crate) fn node_a11y(
         title,
         ids,
         &mut tables,
-        &A11yBuildContext::new(&context, None, &PatchParentIndex::default()),
+        &A11yBuildContext::new(&context, None, None, &PatchParentIndex::default()),
         diagnostics,
     )
     .map(|record| record.node)
@@ -234,7 +237,7 @@ pub(crate) fn node_a11y_with_cache(
         title,
         ids,
         tables,
-        &A11yBuildContext::new(&context, None, &PatchParentIndex::default()),
+        &A11yBuildContext::new(&context, None, None, &PatchParentIndex::default()),
         diagnostics,
     )
     .map(|record| record.node)
@@ -434,9 +437,15 @@ pub(crate) fn node_a11y_records_with_cache(
     let declared_described_by = patch
         .and_then(|patch| patch.described_by)
         .or_else(|| overlay.and_then(|overlay| overlay.described_by));
+    let record_active = if context.focus == Some(node) {
+        context.active_descendant
+    } else {
+        None
+    };
     let declared_active = patch
         .and_then(|patch| patch.active_descendant)
         .or_else(|| overlay.and_then(|overlay| overlay.active_descendant))
+        .or(record_active)
         .or_else(|| context.popup.active_descendant(tree, context.focus, node));
     let busy = patch
         .and_then(|patch| patch.busy)

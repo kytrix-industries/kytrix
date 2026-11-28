@@ -18,7 +18,10 @@ use self::{content::TextSlot, layout::LayoutStats};
 use crate::{
     error::EngineError,
     event::Action,
-    focus::behavior::{FocusBehavior, FocusDelegate},
+    focus::{
+        behavior::{FocusBehavior, FocusDelegate},
+        scope::{FocusScopeSpec, ScopeSlot, ScopeState},
+    },
     interaction::{NodeInteraction, ScrollSlot, VirtualSlot},
     layout::{
         Axis, LayoutOverride, LayoutReport, MeasureFn,
@@ -155,6 +158,7 @@ pub(crate) struct NodeSpec {
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     focus: FocusBehavior,
+    focus_scope: Option<FocusScopeSpec>,
     hit_focus_skip: HitFocusSkip,
 }
 
@@ -269,6 +273,11 @@ impl Node {
         self.interaction
             .as_deref()
             .and_then(|slot| slot.focus_delegate)
+    }
+
+    #[must_use]
+    pub(crate) fn focus_scope(&self) -> Option<ScopeState> {
+        self.interaction.as_deref().and_then(|slot| slot.scope)
     }
 
     #[must_use]
@@ -461,6 +470,8 @@ pub struct NodeTree {
     dirty_scratch: Vec<NodeId>,
     paint_tail: SmallVec<[NodeId; 2]>,
     order_dirty: bool,
+    order_epoch: u32,
+    retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
     popup_root: Option<NodeId>,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,
@@ -517,6 +528,16 @@ impl NodeTree {
         delegate: FocusDelegate,
     ) -> Result<(), EngineError> {
         arena::set_focus_delegate(self, host, delegate)
+    }
+    pub(crate) fn set_scope_slot(&mut self, node: NodeId, slot: ScopeSlot) -> bool {
+        arena::set_scope_slot(self, node, slot)
+    }
+    pub(crate) fn take_retired_scopes(&mut self) -> SmallVec<[(NodeId, ScopeState); 4]> {
+        std::mem::take(&mut self.retired_scopes)
+    }
+    #[must_use]
+    pub(crate) fn order_epoch(&self) -> u32 {
+        self.order_epoch
     }
     pub fn remove(
         &mut self,
@@ -639,6 +660,11 @@ impl NodeTree {
 
     pub(crate) fn mark_order_dirty(&mut self) {
         self.order_dirty = true;
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn note_order_epoch(&mut self) {
+        self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn take_order_dirty(&mut self) -> bool {

@@ -121,7 +121,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         ..
     } = app;
     let window_state = windows.get_mut(&window)?;
-    let focus_target = window_state.effective_focus();
+    let focus_target = window_state.paint_target();
     let focus_visible = window_state.focus_record().visible();
     let tree = window_state.tree_mut();
     debug_assert!(eval_stack.is_empty(), "上一帧的派生求值栈泄漏");

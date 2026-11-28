@@ -2,6 +2,7 @@ use smallvec::SmallVec;
 
 use crate::{
     app::{App, popup as app_popup},
+    focus::record::FocusOrigin,
     math::LogicalPoint,
     popup::{
         DismissOutcome, DismissPolicy, DismissReason, EscapePolicy, OutsidePress, PopupDismiss,
@@ -195,7 +196,12 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
         }
         block_entry(app, window, current);
         mark_closing(app, window, current);
-        crate::popup::focus::release_focus_on_close(app, window, current);
+        if let Some(target) = app.window(window)
+            && let Ok(entry) = target.popups().entry(current)
+        {
+            let node = entry.node;
+            crate::focus::scope::exit(app, window, node, FocusOrigin::Popup);
+        }
         if animation == crate::popup::PopupAnimation::None {
             app_popup::close_popup_now(app, current);
             continue;
@@ -319,7 +325,13 @@ pub(crate) fn on_pointer_down(
             .is_ok_and(|entry| entry.tier == PopupTier::Scrim)
     });
     let inside_modal = modal.is_some_and(|modal| {
-        !hit_is_scrim && hit.is_some_and(|node| stack.node_in_popup_scope(tree, node, modal))
+        !hit_is_scrim
+            && hit.is_some_and(|node| {
+                target
+                    .popups()
+                    .entry(modal)
+                    .is_ok_and(|entry| crate::focus::scope::contains(target, entry.node, node))
+            })
     });
     if let Some(modal) = modal
         && !inside_modal
@@ -495,7 +507,7 @@ pub(crate) fn cancel_close(app: &mut App, window: WindowId, id: PopupId) -> bool
     target.tree_mut().set_popup_transform(node, None);
     target.popups_mut().mark_dirty();
     crate::popup::animation::start_open(app, window, id);
-    crate::popup::focus::take_focus_on_open(app, window, id, node);
+    crate::focus::scope::enter(app, window, node, FocusOrigin::Popup);
     app.request_frame();
     true
 }

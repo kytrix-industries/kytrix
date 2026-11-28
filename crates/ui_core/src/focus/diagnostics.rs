@@ -26,7 +26,7 @@ pub(crate) fn collect(window: &Window) -> Vec<FocusDiagnostic> {
             });
         }
     }
-    let Some(node) = window.effective_focus() else {
+    let Some(node) = window.paint_target() else {
         return diagnostics;
     };
     let Ok(target) = tree.get(node) else {

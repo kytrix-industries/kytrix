@@ -625,7 +625,7 @@ mod tests {
         let report = script.report();
         report.assert_rendered(0);
         assert!(
-            script.app().app().focused(window).is_some(),
+            script.app().app().focus(window).node.is_some(),
             "Tab 必须把焦点落到可聚焦节点上"
         );
     }

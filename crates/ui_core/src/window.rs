@@ -289,6 +289,8 @@ pub struct Window {
     record: Option<FrameRecord>,
     inline_box_image_diagnostics: Vec<crate::text::TextDiagnostic>,
     focus: FocusRecord,
+    focus_order: crate::focus::traversal::OrderCache,
+    pending_initial: bool,
     modality: Modality,
     active: bool,
     pointer: PointerState,
@@ -377,6 +379,8 @@ impl Window {
             record: None,
             inline_box_image_diagnostics: Vec::new(),
             focus: FocusRecord::default(),
+            focus_order: crate::focus::traversal::OrderCache::default(),
+            pending_initial: false,
             modality: Modality::default(),
             active: true,
             pointer: PointerState::new(),
@@ -980,6 +984,15 @@ impl Window {
     }
 
     #[must_use]
+    pub(crate) fn pending_initial(&self) -> bool {
+        self.pending_initial
+    }
+
+    pub(crate) fn set_pending_initial(&mut self, pending: bool) {
+        self.pending_initial = pending;
+    }
+
+    #[must_use]
     pub(crate) fn modality(&self) -> &Modality {
         &self.modality
     }
@@ -1000,6 +1013,20 @@ impl Window {
     #[must_use]
     pub(crate) fn effective_focus(&self) -> Option<NodeId> {
         focus::effective_focus(self)
+    }
+    #[must_use]
+    pub(crate) fn paint_target(&self) -> Option<NodeId> {
+        focus::paint_target(self)
+    }
+    pub(crate) fn ensure_focus_order(&mut self) {
+        let Self {
+            tree, focus_order, ..
+        } = self;
+        focus_order.ensure(tree);
+    }
+    #[must_use]
+    pub(crate) fn focus_order(&self) -> &[NodeId] {
+        self.focus_order.ids()
     }
     pub(crate) fn focus_record_mut(&mut self) -> &mut FocusRecord {
         focus::focus_record_mut(self)

@@ -964,7 +964,7 @@ mod tests {
         harness.key(&menu, KeyCode::Escape);
         harness.settle(&menu);
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(trigger),
             "关闭后焦点回到触发节点"
         );
@@ -1120,7 +1120,7 @@ mod tests {
             "触发节点必须是可聚焦的 Tab 停靠点"
         );
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(trigger),
             "重复绑定前焦点必须落在触发节点上"
         );

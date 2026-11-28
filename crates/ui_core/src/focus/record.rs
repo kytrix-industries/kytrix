@@ -38,6 +38,11 @@ impl FocusRecord {
     }
 
     #[must_use]
+    pub(crate) fn origin(&self) -> FocusOrigin {
+        self.origin
+    }
+
+    #[must_use]
     pub(crate) fn visible(&self) -> bool {
         self.visible
     }
@@ -49,6 +54,10 @@ impl FocusRecord {
 
     pub(crate) fn set_node(&mut self, node: Option<NodeId>) {
         self.node = node;
+    }
+
+    pub(crate) fn set_active_descendant(&mut self, active_descendant: Option<NodeId>) {
+        self.active_descendant = active_descendant;
     }
 
     pub(crate) fn set_origin(&mut self, origin: FocusOrigin) {

@@ -276,7 +276,7 @@ impl ProfileMenu {
                 return;
             };
             let tree = target.tree();
-            app.focused(window).filter(|node| {
+            app.focus(window).node.filter(|node| {
                 let mut cursor = Some(*node);
                 while let Some(current) = cursor {
                     if current == popup {
@@ -1904,7 +1904,8 @@ mod tests {
         show_menu(&mut harness);
         let focused = harness
             .app()
-            .focused(harness.window())
+            .focus(harness.window())
+            .node
             .expect("the open menu takes focus");
         assert!(
             focus_is_in_popup(&harness, focused),
@@ -1921,7 +1922,8 @@ mod tests {
                 &harness,
                 harness
                     .app()
-                    .focused(harness.window())
+                    .focus(harness.window())
+                    .node
                     .expect("the menu keeps a focused entry")
             ),
             "the menu's own entries stay reachable by Tab"
@@ -1939,7 +1941,7 @@ mod tests {
         );
         assert!(tabs > 1, "the menu offered more than one Tab stop");
         assert_eq!(
-            harness.app().focused(harness.window()),
+            harness.app().focus(harness.window()).node,
             Some(after_one),
             "leaving by Tab lands on the stop after the trigger"
         );
@@ -1947,7 +1949,8 @@ mod tests {
         show_menu(&mut harness);
         let focused = harness
             .app()
-            .focused(harness.window())
+            .focus(harness.window())
+            .node
             .expect("the menu takes focus again");
         assert!(
             focus_is_in_popup(&harness, focused),
@@ -1961,7 +1964,7 @@ mod tests {
             "Shift+Tab closes the menu too"
         );
         assert_eq!(
-            harness.app().focused(harness.window()),
+            harness.app().focus(harness.window()).node,
             Some(after_two),
             "Shift+Tab moves by the previous stop of the focus ring"
         );

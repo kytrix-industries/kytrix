@@ -1032,7 +1032,7 @@ mod tests {
         );
         settle(&mut harness);
         assert_eq!(
-            harness.app.app().focused(window),
+            harness.app.app().focus(window).node,
             Some(harness.node),
             "前置：焦点落在控件上"
         );
@@ -1086,7 +1086,7 @@ mod tests {
         );
         settle(&mut harness);
         assert_eq!(
-            harness.app.app().focused(window),
+            harness.app.app().focus(window).node,
             Some(harness.node),
             "点击控件自身仍持有焦点"
         );

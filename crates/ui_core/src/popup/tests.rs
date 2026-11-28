@@ -646,10 +646,12 @@ fn tab_focus_skips_the_popup_root_container() {
 
     let tree = app.app().window(window).expect("window").tree();
     assert!(
-        !crate::interaction::focus::focusable(tree, container),
+        !crate::interaction::focus::structurally_focusable(tree, container),
         "容器自身不得可聚焦"
     );
-    assert!(crate::interaction::focus::focusable(tree, main));
+    assert!(crate::interaction::focus::structurally_focusable(
+        tree, main
+    ));
     app.app_mut().set_focus(window, Some(main));
     let next = app.app_mut().focus_next(window).expect("next focus");
     assert_eq!(next, item, "Tab 必须跳过 popup root 容器");
@@ -711,7 +713,7 @@ fn modal_tab_continues_from_a_programmatic_origin() {
     let programmatic = children[1];
     let last = children[2];
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(first),
         "模态首焦点必须落在第一个 Tab 停靠点"
     );
@@ -719,20 +721,20 @@ fn modal_tab_continues_from_a_programmatic_origin() {
         app.app_mut().set_focus(window, Some(programmatic)),
         "Programmatic 行必须可被程序聚焦"
     );
-    assert_eq!(app.app().focused(window), Some(programmatic));
+    assert_eq!(app.app().focus(window).node, Some(programmatic));
     assert_eq!(
         app.app_mut().focus_next(window),
         Some(last),
         "Tab 必须从 Programmatic 起点的下一站续走"
     );
-    assert_eq!(app.app().focused(window), Some(last));
+    assert_eq!(app.app().focus(window).node, Some(last));
     assert!(app.app_mut().set_focus(window, Some(programmatic)));
     assert_eq!(
         app.app_mut().focus_prev(window),
         Some(first),
         "Shift+Tab 必须从 Programmatic 起点的上一站续走"
     );
-    assert_eq!(app.app().focused(window), Some(first));
+    assert_eq!(app.app().focus(window).node, Some(first));
 }
 
 #[cfg(feature = "test-support")]

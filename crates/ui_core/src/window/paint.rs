@@ -139,7 +139,7 @@ pub(crate) fn paint_frame(
             }
             window.tree.recycle(dirty);
             let focus = FocusPaint {
-                target: window.effective_focus(),
+                target: window.paint_target(),
                 visible: window.is_active() && window.focus_record().visible(),
             };
             let canvas_text = &window.canvas_text;

@@ -59,6 +59,7 @@ pub(crate) fn frame(
     #[cfg(feature = "hud")]
     app.prepare_debug_hud(window);
     app.normalize_scroll_offsets(window);
+    crate::focus::scope::resolve_pending(app, window);
     let wake = app.take_wake_request();
     app.tick_animations(window);
     let popup_tick = crate::popup::animation::tick(app, window);

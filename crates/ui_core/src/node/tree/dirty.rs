@@ -29,6 +29,7 @@ pub(crate) fn mark_a11y(tree: &mut NodeTree, node: NodeId) -> bool {
 }
 
 pub(crate) fn mark_structure(tree: &mut NodeTree, node: NodeId) -> bool {
+    tree.note_order_epoch();
     if !touch_without_damage(
         tree,
         node,

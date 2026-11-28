@@ -38,6 +38,7 @@ pub struct NodeBuilder {
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     focus: FocusBehavior,
+    focus_scope: Option<crate::focus::scope::FocusScopeSpec>,
     hit_focus_skip: crate::node::tree::HitFocusSkip,
 }
 
@@ -66,6 +67,7 @@ impl NodeBuilder {
             a11y: None,
             bind_a11y: None,
             focus: FocusBehavior::Never,
+            focus_scope: None,
             hit_focus_skip: crate::node::tree::HitFocusSkip::None,
         }
     }
@@ -90,6 +92,12 @@ impl NodeBuilder {
     #[must_use]
     pub fn focus(mut self, focus: FocusBehavior) -> Self {
         self.focus = focus;
+        self
+    }
+
+    #[must_use]
+    pub fn focus_scope(mut self, spec: crate::focus::scope::FocusScopeSpec) -> Self {
+        self.focus_scope = Some(spec);
         self
     }
 
@@ -315,6 +323,9 @@ impl NodeBuilder {
         }
         if self.focus != FocusBehavior::Never {
             spec = spec.with_focus(self.focus);
+        }
+        if let Some(focus_scope) = self.focus_scope {
+            spec = spec.with_focus_scope(focus_scope);
         }
         if self.hit_focus_skip != crate::node::tree::HitFocusSkip::None {
             spec = spec.with_hit_focus_skip(self.hit_focus_skip);

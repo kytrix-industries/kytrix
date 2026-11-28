@@ -8,7 +8,10 @@ use crate::{
         Action, ActionSource, Event, InputEvent, InputOutcome, Key, KeyCode, KeyState, Modifiers,
         PointerButton, ScrollPhase, ScrollUnit,
     },
-    focus::record::{FocusOptions, FocusOrigin},
+    focus::{
+        record::{FocusOptions, FocusOrigin},
+        traversal,
+    },
     interaction::{
         ActionCtx, DragInfo, DragPhase, DragSession, DragState, InputThresholds, PendingDrag,
         PressRecord, ScrollHandle, drag as drag_util, focus, scroll,
@@ -47,7 +50,7 @@ pub(crate) fn dispatch_action_focused(
     action: Action,
     source: ActionSource,
 ) -> bool {
-    let Some(node) = app.focused(window) else {
+    let Some(node) = app.focus(window).node else {
         return false;
     };
     app.dispatch_action(window, node, action, source)
@@ -258,7 +261,7 @@ pub(crate) fn on_pointer_down(
         if app
             .windows
             .get(&window)
-            .is_some_and(|target| focus::focusable(target.tree(), result.node))
+            .is_some_and(|target| traversal::focusable(target, result.node))
         {
             let count = if modifiers.is_empty() {
                 app.click_count(window, result.node, position, button, timestamp)
@@ -291,7 +294,7 @@ pub(crate) fn on_pointer_down(
         let press_target = app.windows.get(&window).and_then(|target| {
             let result = hit?;
             let tree = target.tree();
-            let focus_target = focus::nearest_focusable(tree, result.node)?;
+            let focus_target = traversal::nearest_focusable(target, result.node)?;
             let text_target = (tree.editable(focus_target).is_some()
                 && tree.is_ancestor(result.node, focus_target))
             .then_some(focus_target);
@@ -677,7 +680,7 @@ pub(crate) fn on_key(
     }
     if !repeat {
         if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
-            let focused = app.focused(window);
+            let focused = app.focus(window).node;
             let activation = app.windows.get(&window).and_then(|target| {
                 focused
                     .filter(|node| crate::app::focus::in_input_scope(app, window, *node))
@@ -702,7 +705,7 @@ pub(crate) fn on_key(
                 return false;
             }
         }
-        let focused = app.focused(window);
+        let focused = app.focus(window).node;
         let mut scoped_actions: SmallVec<[Action; 4]> = SmallVec::new();
         if let Some(focused) = focused
             && let Some(tree) = app.windows.get(&window).map(Window::tree)
@@ -781,7 +784,7 @@ fn default_key_scroll(app: &mut App, window: WindowId, code: KeyCode) -> bool {
     let Some(key) = Key::from_code(code) else {
         return false;
     };
-    let Some(focused) = app.focused(window) else {
+    let Some(focused) = app.focus(window).node else {
         return false;
     };
     let Some(target) = app.windows.get(&window) else {

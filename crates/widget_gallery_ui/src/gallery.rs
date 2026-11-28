@@ -606,7 +606,7 @@ impl GalleryCore {
         app: &mut App,
         weak: &Weak<RefCell<GalleryCore>>,
     ) -> Result<(), EngineError> {
-        let focused = app.focused(self.window);
+        let focused = app.focus(self.window).node;
         let had_search_focus = self
             .chrome
             .as_ref()
@@ -2088,7 +2088,7 @@ mod tests {
         harness.click_row("kytrix.test.news");
         assert_eq!(harness.selection().as_deref(), Some("kytrix.test.news"));
         assert_eq!(
-            harness.app.app().focused(harness.app.window()),
+            harness.app.app().focus(harness.app.window()).node,
             Some(harness.input_root()),
             "choosing a row leaves the keyboard in the search field"
         );
@@ -2260,7 +2260,7 @@ mod tests {
         for modifiers in [Modifiers::empty(), Modifiers::SHIFT] {
             harness.press(KeyCode::Tab, modifiers);
             assert_eq!(
-                harness.app.app().focused(harness.app.window()),
+                harness.app.app().focus(harness.app.window()).node,
                 Some(input),
                 "Tab should leave the keyboard on the page's field"
             );
@@ -2316,7 +2316,7 @@ mod tests {
         };
         assert_eq!(text, "candle", "the typed text survives the rebuild");
         assert_eq!(
-            harness.app.app().focused(harness.app.window()),
+            harness.app.app().focus(harness.app.window()).node,
             Some(input),
             "the field keeps the caret"
         );

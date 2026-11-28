@@ -3,6 +3,7 @@ use crate::{
     event::Event,
     focus::{
         record::{FocusOptions, FocusOrigin},
+        scope,
         visible::{self, ring_host},
     },
     math::LogicalRect,
@@ -17,22 +18,7 @@ pub(crate) fn apply(
     origin: FocusOrigin,
     opts: FocusOptions,
 ) -> bool {
-    let previous = crate::app::focus::focused(app, window).or_else(|| {
-        app.window(window)
-            .and_then(|state| state.focus_record().node())
-    });
-    apply_transition(app, window, previous, next, origin, opts)
-}
-
-pub(crate) fn apply_transition(
-    app: &mut App,
-    window: WindowId,
-    previous: Option<NodeId>,
-    next: Option<NodeId>,
-    origin: FocusOrigin,
-    opts: FocusOptions,
-) -> bool {
-    let Some(change) = resolve_transition(app, window, previous, next, origin, opts) else {
+    let Some(change) = resolve_change(app, window, next, origin, opts) else {
         return false;
     };
     write_state(app, window, &change);
@@ -59,7 +45,7 @@ pub(crate) fn note_window_active(app: &mut App, window: WindowId) {
     let Some(state) = app.window_mut(window) else {
         return;
     };
-    let target = state.effective_focus();
+    let target = state.paint_target();
     let damage = damage_ring(state.tree_mut(), target);
     if damage.is_empty() {
         return;
@@ -71,21 +57,23 @@ pub(crate) fn note_window_active(app: &mut App, window: WindowId) {
 struct StateChange {
     previous: Option<NodeId>,
     next: Option<NodeId>,
+    previous_painted: Option<NodeId>,
     node_changed: bool,
     visible_changed: bool,
     visible: bool,
     forced: Option<bool>,
 }
 
-fn resolve_transition(
+fn resolve_change(
     app: &mut App,
     window: WindowId,
-    previous: Option<NodeId>,
     next: Option<NodeId>,
     origin: FocusOrigin,
     opts: FocusOptions,
 ) -> Option<StateChange> {
     let state = app.window_mut(window)?;
+    let previous = state.focus_record().node();
+    let previous_painted = state.paint_target();
     let next = next.filter(|node| state.tree().get(*node).is_ok());
     let record = *state.focus_record();
     let mut modality = *state.modality();
@@ -103,6 +91,7 @@ fn resolve_transition(
     Some(StateChange {
         previous,
         next,
+        previous_painted,
         node_changed,
         visible_changed,
         visible,
@@ -112,7 +101,7 @@ fn resolve_transition(
 
 fn resolve_refresh(app: &mut App, window: WindowId) -> Option<StateChange> {
     let state = app.window_mut(window)?;
-    let target = state.effective_focus();
+    let target = state.paint_target();
     let record = *state.focus_record();
     let visible = visible::derive(state.tree(), target, record.forced(), state.modality());
     if visible == record.visible() {
@@ -121,6 +110,7 @@ fn resolve_refresh(app: &mut App, window: WindowId) -> Option<StateChange> {
     Some(StateChange {
         previous: target,
         next: target,
+        previous_painted: target,
         node_changed: false,
         visible_changed: true,
         visible,
@@ -132,27 +122,31 @@ fn write_state(app: &mut App, window: WindowId, change: &StateChange) {
     let Some(state) = app.window_mut(window) else {
         return;
     };
-    let owner = state.popups().focus_owner().is_some();
-    let record = state.focus_record_mut();
-    if change.node_changed && !owner {
-        record.set_node(change.next);
+    {
+        let record = state.focus_record_mut();
+        if change.node_changed {
+            record.set_node(change.next);
+            record.set_active_descendant(None);
+        }
+        record.set_visible(change.visible);
+        record.set_forced(change.forced);
     }
-    record.set_visible(change.visible);
-    record.set_forced(change.forced);
+    let next_painted = state.paint_target();
     let tree = state.tree_mut();
     if change.node_changed {
         for changed in [change.previous, change.next].into_iter().flatten() {
             crate::text_edit::apply_focus(tree, changed, Some(changed) == change.next);
             tree.mark_a11y(changed);
         }
-        mark_reads_focus_chain(tree, change.previous);
-        mark_reads_focus_chain(tree, change.next);
+        mark_reads_focus_chain(tree, change.previous_painted);
+        mark_reads_focus_chain(tree, next_painted);
+        scope::note_focused_child(tree, change.next);
     }
     if change.visible_changed {
         tree.mark_reads_focus();
     }
     let mut damage = LogicalRect::default();
-    for target in [change.previous, change.next] {
+    for target in [change.previous_painted, next_painted] {
         damage = damage.union(damage_ring(tree, target));
     }
     if !damage.is_empty() {
@@ -189,7 +183,7 @@ fn emit_focus_changed(app: &mut App, window: WindowId, change: &StateChange, ori
     );
 }
 
-fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) {
+pub(crate) fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) {
     let mut cursor = node;
     while let Some(current) = cursor {
         let Ok(slot) = tree.get(current) else {
@@ -205,7 +199,7 @@ fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) {
     }
 }
 
-fn damage_ring(tree: &mut NodeTree, target: Option<NodeId>) -> LogicalRect {
+pub(crate) fn damage_ring(tree: &mut NodeTree, target: Option<NodeId>) -> LogicalRect {
     let Some(host) = target.and_then(|node| ring_host(tree, node)) else {
         return LogicalRect::default();
     };

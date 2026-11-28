@@ -37,6 +37,7 @@ use crate::{
         Action, ActionHandler, ActionSource, CloseHandler, Event, InputEvent, InputOutcome,
         KeyBinding, KeyCode, KeyState, Modifiers, PointerButton,
     },
+    focus::FocusState,
     interaction::{
         ActionCtx, AnimatedValue, AnimationId, AnimationSpec, DragInfo, DragState, Easing,
         InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
@@ -1034,8 +1035,8 @@ impl App {
     }
 
     #[must_use]
-    pub fn focused(&self, window: WindowId) -> Option<NodeId> {
-        focus::focused(self, window)
+    pub fn focus(&self, window: WindowId) -> FocusState {
+        focus::focus_state(self, window)
     }
 
     fn validate_focus(&mut self, window: WindowId) {
@@ -1079,6 +1080,10 @@ impl App {
 
     pub fn set_focus(&mut self, window: WindowId, node: Option<NodeId>) -> bool {
         focus::set_focus(self, window, node)
+    }
+
+    pub fn set_active_descendant(&mut self, window: WindowId, node: Option<NodeId>) -> bool {
+        focus::set_active_descendant(self, window, node)
     }
 
     pub fn focus_with(

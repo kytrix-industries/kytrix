@@ -521,6 +521,7 @@ pub(crate) struct NodeInteraction {
     pub action: Option<Action>,
     pub drag: Option<Action>,
     pub focus_delegate: Option<crate::focus::behavior::FocusDelegate>,
+    pub scope: Option<crate::focus::scope::ScopeState>,
     pub scroll: Option<ScrollSlot>,
     pub scroll_proxy: Option<NodeId>,
     pub virtual_list: Option<VirtualSlot>,
@@ -533,6 +534,7 @@ impl NodeInteraction {
             action: None,
             drag: None,
             focus_delegate: None,
+            scope: None,
             scroll: None,
             scroll_proxy: None,
             virtual_list: None,
@@ -547,6 +549,7 @@ impl std::fmt::Debug for NodeInteraction {
             .field("action", &self.action)
             .field("drag", &self.drag)
             .field("focus_delegate", &self.focus_delegate)
+            .field("scope", &self.scope)
             .field("scroll", &self.scroll)
             .field("scroll_proxy", &self.scroll_proxy)
             .field("virtual_list", &self.virtual_list)

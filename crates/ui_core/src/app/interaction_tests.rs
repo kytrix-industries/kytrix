@@ -463,7 +463,7 @@ fn tab_moves_focus_and_marks_a11y_only() {
         window,
         InputEvent::key_down(KeyCode::Tab, Modifiers::empty()),
     );
-    assert_eq!(app.focused(window), Some(first));
+    assert_eq!(app.focus(window).node, Some(first));
     {
         let tree = app.window(window).expect("window").tree();
         assert!(
@@ -486,9 +486,9 @@ fn tab_moves_focus_and_marks_a11y_only() {
         window,
         InputEvent::key_down(KeyCode::Tab, Modifiers::empty()),
     );
-    assert_eq!(app.focused(window), Some(second));
+    assert_eq!(app.focus(window).node, Some(second));
     app.dispatch_input(window, InputEvent::key_down(KeyCode::Tab, Modifiers::SHIFT));
-    assert_eq!(app.focused(window), Some(first), "Shift+Tab 回绕");
+    assert_eq!(app.focus(window).node, Some(first), "Shift+Tab 回绕");
 }
 
 #[test]
@@ -2147,12 +2147,12 @@ fn stale_focus_is_cleared_and_tab_recovers() {
         .remove(first)
         .expect("remove");
 
-    assert_eq!(app.focused(window), None, "陈旧焦点必须视为无焦点");
+    assert_eq!(app.focus(window).node, None, "陈旧焦点必须视为无焦点");
     app.dispatch_input(
         window,
         InputEvent::key_down(KeyCode::Tab, Modifiers::empty()),
     );
-    assert_eq!(app.focused(window), Some(second));
+    assert_eq!(app.focus(window).node, Some(second));
 }
 
 #[test]
@@ -2700,7 +2700,7 @@ fn secondary_button_neither_clicks_nor_takes_focus() {
     );
     assert_eq!(clicks.get(), 0, "右键不得触发 on_click");
     assert_eq!(up.click_count, 0);
-    assert_eq!(app.focused(window), Some(other), "次键不得抢焦点");
+    assert_eq!(app.focus(window).node, Some(other), "次键不得抢焦点");
     let _ = target;
 
     app.dispatch_input(
@@ -3572,7 +3572,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
             Modifiers::empty(),
         ),
     );
-    assert_eq!(app.focused(window), None, "前置：图表区不抢焦点");
+    assert_eq!(app.focus(window).node, None, "前置：图表区不抢焦点");
     let _ = chart;
 
     let slot = Rc::new(Cell::new(None));
@@ -3606,7 +3606,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
     let ok = slot.get().expect("ok button");
     frame(&mut app, window);
     assert_eq!(
-        app.focused(window),
+        app.focus(window).node,
         Some(ok),
         "打开瞬间就必须把焦点交给模态内第一个可聚焦节点"
     );
@@ -3615,7 +3615,11 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
         window,
         InputEvent::key_down(KeyCode::Enter, Modifiers::empty()),
     );
-    assert_eq!(app.focused(window), Some(ok), "Enter 前焦点必须已移入模态");
+    assert_eq!(
+        app.focus(window).node,
+        Some(ok),
+        "Enter 前焦点必须已移入模态"
+    );
     assert_eq!(outcome.target, Some(ok), "Enter 必须有落点");
     assert_eq!(activations.get(), 1);
 }

@@ -2,7 +2,7 @@ use smol_str::SmolStr;
 
 use crate::{
     a11y::{A11yAction, A11yLabelSource, A11yOverride, A11yPatch, A11yRole},
-    interaction::{ScrollAxes, focus::focusable},
+    interaction::{ScrollAxes, focus::structurally_focusable},
     layout::hit_test::HitShape,
     math::{DevicePixelRatio, DeviceRect, LogicalPx},
     node::{
@@ -342,7 +342,7 @@ pub(crate) fn effective_actions(
     {
         actions.push(A11yAction::Click);
     }
-    let wants_focus = focusable(tree, node);
+    let wants_focus = structurally_focusable(tree, node);
     if wants_focus && !actions.contains(&A11yAction::Focus) {
         actions.push(A11yAction::Focus);
     }
@@ -1252,7 +1252,7 @@ mod tests {
             "祖先禁用必须继承到 a11y disabled"
         );
         assert!(
-            !crate::interaction::focus::focusable(&tree, child),
+            !crate::interaction::focus::structurally_focusable(&tree, child),
             "与焦点系统同源"
         );
         let actions = effective_actions(

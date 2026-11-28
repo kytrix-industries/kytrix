@@ -394,6 +394,7 @@ impl Tree {
                 Ok(())
             },
         );
+        list.set_viewport_focus(FocusBehavior::Tab);
         list.set_rows_focus(FocusBehavior::Never);
         let count = flat.borrow().len();
         list.set_initial_count(app, count);
@@ -667,7 +668,7 @@ impl Tree {
         let Some(viewport) = self.inner.list.viewport_node() else {
             return;
         };
-        let Some(focused) = ctx.app_mut().focused(window) else {
+        let Some(focused) = ctx.app_mut().focus(window).node else {
             return;
         };
         let in_scope = ctx

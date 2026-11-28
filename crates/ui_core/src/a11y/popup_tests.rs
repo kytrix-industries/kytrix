@@ -1029,7 +1029,7 @@ fn a_modal_dialog_and_its_inner_popup_accept_at_actions() {
         },
     );
     assert_eq!(
-        app.app().focused(window),
+        app.app().focus(window).node,
         Some(inner),
         "Dialog 内 AT Focus 必须生效"
     );
@@ -1861,5 +1861,61 @@ fn a_declared_active_descendant_is_projected_updated_and_cleared() {
             .active_descendant,
         None,
         "清除后同一帧必须消失"
+    );
+}
+
+#[test]
+fn the_active_descendant_of_the_focus_record_is_projected() {
+    let mut app = TestApp::new();
+    app.enable_a11y_capture();
+    let window = window(&app);
+    let root = app.app().window(window).expect("window").tree().root();
+    let container = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::ListBox),
+                ..A11yOverride::default()
+            })
+            .focus(FocusBehavior::Programmatic)
+            .build(tree, root)
+            .expect("list container")
+    };
+    let _first = mount(
+        app.app_mut(),
+        window,
+        container,
+        A11yRole::ListBoxOption,
+        "一",
+    );
+    let second = mount(
+        app.app_mut(),
+        window,
+        container,
+        A11yRole::ListBoxOption,
+        "二",
+    );
+    assert!(app.app_mut().set_focus(window, Some(container)));
+    assert!(app.app_mut().set_active_descendant(window, Some(second)));
+    let _ = app.drain().expect("frame");
+    app.assert_a11y_contract();
+    let snapshot = full_a11y(&mut app);
+    let record = snapshot.node_for(container).expect("container record");
+    assert_eq!(
+        record.active_descendant,
+        Some(a11y_id(&snapshot, second)),
+        "§5.9：a11y 的 active descendant 必须从 FocusRecord 派生"
+    );
+
+    assert!(app.app_mut().set_active_descendant(window, None));
+    let _ = app.drain().expect("frame");
+    let snapshot = full_a11y(&mut app);
+    assert_eq!(
+        snapshot
+            .node_for(container)
+            .expect("container record")
+            .active_descendant,
+        None,
+        "清除 active descendant 后 a11y 不得残留"
     );
 }

@@ -453,7 +453,7 @@ mod showcase_tests {
             let app = test.app_mut();
             let _ = app.focus_prev(window).expect("输入框");
             let focused = app.focus_prev(window).expect("滑块");
-            assert_eq!(app.focused(window), Some(focused));
+            assert_eq!(app.focus(window).node, Some(focused));
             dispatch_event(&mut scene, app, &Event::Input(press(KeyCode::ArrowRight)));
         }
         frame(&mut test);

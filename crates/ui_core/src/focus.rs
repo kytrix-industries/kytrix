@@ -1,3 +1,6 @@
+use self::record::FocusOrigin;
+use crate::node::id::NodeId;
+
 pub(crate) mod apply;
 pub mod behavior;
 #[cfg(feature = "test-support")]
@@ -6,5 +9,12 @@ pub(crate) mod modality;
 pub mod record;
 mod reveal;
 pub mod scope;
-mod traversal;
+pub(crate) mod traversal;
 pub mod visible;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusState {
+    pub node: Option<NodeId>,
+    pub origin: FocusOrigin,
+    pub visible: bool,
+}

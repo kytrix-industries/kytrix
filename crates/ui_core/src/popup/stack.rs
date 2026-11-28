@@ -5,9 +5,8 @@ use crate::{
     math::LogicalPoint,
     node::{id::NodeId, tree::NodeTree},
     popup::{
-        FocusSnapshot, MAX_POPUP_DEPTH, MAX_POPUP_ENTRIES, PopupAnimationState, PopupDiagnostic,
-        PopupDirty, PopupDismissHandler, PopupEntry, PopupError, PopupFocusState, PopupId,
-        PopupStack, PopupState, PopupTier,
+        MAX_POPUP_DEPTH, MAX_POPUP_ENTRIES, PopupAnimationState, PopupDiagnostic, PopupDirty,
+        PopupDismissHandler, PopupEntry, PopupError, PopupId, PopupStack, PopupState, PopupTier,
     },
     window::WindowId,
 };
@@ -26,7 +25,6 @@ impl PopupStack {
             dirty: PopupDirty::default(),
             viewport: crate::math::LogicalSize::ZERO,
             animations: Vec::new(),
-            focus: PopupFocusState::default(),
             diagnostics: SmallVec::new(),
             max_sizes: SmallVec::new(),
         }
@@ -92,15 +90,6 @@ impl PopupStack {
     #[must_use]
     pub(crate) fn animating(&self) -> bool {
         !self.animations.is_empty()
-    }
-
-    #[must_use]
-    pub(crate) fn focus(&self) -> &PopupFocusState {
-        &self.focus
-    }
-
-    pub(crate) fn focus_mut(&mut self) -> &mut PopupFocusState {
-        &mut self.focus
     }
 
     #[must_use]
@@ -295,10 +284,6 @@ impl PopupStack {
         self.free_slots.push(id.slot());
         self.order.retain(|existing| *existing != id);
         self.animations.retain(|animation| animation.id != id);
-        self.focus.records.retain(|(existing, _)| *existing != id);
-        if self.focus.owner.is_some_and(|(owner, _)| owner == id) {
-            self.focus.owner = None;
-        }
         self.max_sizes.retain(|(existing, _)| *existing != id);
         for slot in self.entries.iter_mut().flatten() {
             if slot.parent == Some(id) {
@@ -505,107 +490,11 @@ impl PopupStack {
     }
 
     #[must_use]
-    pub(crate) fn focus_owner(&self) -> Option<(PopupId, Option<NodeId>)> {
-        self.focus().owner
-    }
-
-    pub(crate) fn set_focus_owner(&mut self, owner: Option<(PopupId, Option<NodeId>)>) {
-        self.focus_mut().owner = owner;
-    }
-
-    pub(crate) fn set_owner_node(&mut self, id: PopupId, node: Option<NodeId>) {
-        let focus = self.focus_mut();
-        if let Some((owner, current)) = focus.owner.as_mut()
-            && *owner == id
-        {
-            *current = node;
-        }
-    }
-
-    pub(crate) fn push_focus_record(&mut self, id: PopupId, snapshot: FocusSnapshot) {
-        let focus = self.focus_mut();
-        focus.records.retain(|(existing, _)| *existing != id);
-        focus.records.push((id, snapshot));
-    }
-
-    pub(crate) fn take_focus_record(&mut self, id: PopupId) -> Option<FocusSnapshot> {
-        let focus = self.focus_mut();
-        let index = focus
-            .records
-            .iter()
-            .position(|(existing, _)| *existing == id)?;
-        Some(focus.records.remove(index).1)
-    }
-
-    #[must_use]
-    pub(crate) fn focus_record(&self, id: PopupId) -> Option<&FocusSnapshot> {
-        self.focus()
-            .records
-            .iter()
-            .find(|(existing, _)| *existing == id)
-            .map(|(_, snapshot)| snapshot)
-    }
-
-    #[must_use]
-    pub(crate) fn focus_record_count(&self) -> usize {
-        self.focus().records.len()
-    }
-
-    #[must_use]
     pub(crate) fn topmost_modal(&self) -> Option<PopupId> {
         self.order().iter().rev().copied().find(|id| {
             self.entry(*id)
                 .is_ok_and(|entry| entry.is_modal() && entry.state.is_visible())
         })
-    }
-
-    #[must_use]
-    pub(crate) fn node_in_popup_scope(
-        &self,
-        tree: &NodeTree,
-        node: NodeId,
-        modal: PopupId,
-    ) -> bool {
-        let Some(enclosing) = self.enclosing(tree, node) else {
-            return false;
-        };
-        let mut cursor = Some(enclosing);
-        while let Some(id) = cursor {
-            let Ok(entry) = self.entry(id) else {
-                return false;
-            };
-            if id == modal || entry.owner_modal == Some(modal) {
-                return true;
-            }
-            cursor = entry.parent;
-        }
-        false
-    }
-
-    #[must_use]
-    pub(crate) fn node_in_focus_scope(
-        &self,
-        tree: &NodeTree,
-        node: NodeId,
-        owner: PopupId,
-    ) -> bool {
-        if self.entry(owner).is_err() {
-            return false;
-        }
-        let Some(enclosing) = self.enclosing(tree, node) else {
-            return false;
-        };
-        let mut cursor = Some(enclosing);
-        while let Some(id) = cursor {
-            if id == owner {
-                return true;
-            }
-            let Ok(entry) = self.entry(id) else {
-                return false;
-            };
-            cursor = entry.parent;
-        }
-        false
     }
 
     #[must_use]

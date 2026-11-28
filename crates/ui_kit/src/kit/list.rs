@@ -10,10 +10,11 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, Modifiers},
-    focus::behavior::FocusBehavior,
+    focus::{behavior::FocusBehavior, scope::FocusScopeSpec},
     interaction::{
         ActionCtx, ItemAlign, ScrollHandle, VirtualList, VirtualListConfig, VirtualListState,
     },
+    layout::Axis,
     math::{LogicalPoint, LogicalPx, px},
     node::{
         builder::NodeBuilder,
@@ -23,6 +24,7 @@ use ui_core::{
         tree::{NodeKind, NodeTree},
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
+    popup::{InitialFocus, RestoreFocus},
     window::{FrameIndex, WindowId},
 };
 
@@ -497,6 +499,7 @@ struct ListInner {
     geometry: RefCell<Geometry>,
     select_action: Action,
     row_action: RefCell<Option<Action>>,
+    viewport_focus: Cell<FocusBehavior>,
     rows_focus: Cell<FocusBehavior>,
     activate: RefCell<Option<Rc<dyn Fn(&mut App, usize)>>>,
     scrollbar: ScrollBar,
@@ -542,6 +545,7 @@ impl List {
                 content: Rc::new(content),
                 select_action: Action::Custom(format_smolstr!("{key}.select")),
                 row_action: RefCell::new(None),
+                viewport_focus: Cell::new(FocusBehavior::Tab),
                 rows_focus: Cell::new(FocusBehavior::Programmatic),
                 activate: RefCell::new(None),
                 scrollbar,
@@ -564,6 +568,10 @@ impl List {
 
     pub(crate) fn set_disabled_rows(&self, rows: impl IntoIterator<Item = usize>) {
         *self.inner.disabled.borrow_mut() = rows.into_iter().collect();
+    }
+
+    pub(crate) fn set_viewport_focus(&self, focus: FocusBehavior) {
+        self.inner.viewport_focus.set(focus);
     }
 
     pub(crate) fn set_rows_focus(&self, focus: FocusBehavior) {
@@ -608,7 +616,13 @@ impl List {
         let viewport = NodeBuilder::boxed()
             .id(format_smolstr!("{key}:viewport"))
             .style(viewport_style)
-            .focus(FocusBehavior::Tab)
+            .focus(self.inner.viewport_focus.get())
+            .focus_scope(FocusScopeSpec {
+                roving: Some(Axis::Y),
+                trap: false,
+                initial: InitialFocus::FirstFocusable,
+                restore: RestoreFocus::Previous,
+            })
             .on_click(self.inner.select_action.clone())
             .bind_a11y(move |cx| A11yPatch {
                 size_of_set: Some(*cx.read(&count)),
@@ -1137,7 +1151,8 @@ impl List {
                 .bind_style(move |cx| {
                     let selected = cx.read(&selection).contains(index);
                     let hovered = *cx.read(&hovered) == Some(index);
-                    let background = if selected {
+                    let focused = cx.focus().focused;
+                    let background = if selected || focused {
                         Some(row_theme.role(cx, Role::Selection))
                     } else if hovered {
                         Some(row_theme.role(cx, Role::VeilHover))
@@ -1465,8 +1480,9 @@ mod ui_tests {
         a11y::{A11yPatch, A11yRole},
         error::EngineError,
         event::{InputEvent, Modifiers, PointerButton},
+        focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
-        math::{LogicalPoint, LogicalPx, LogicalSize, px},
+        math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, dependency::ReadCtx, id::NodeId, tree::NodeTree},
         paint::style_builder::StyleBuilder,
         test_support::app::TestApp,
@@ -1529,6 +1545,66 @@ mod ui_tests {
 
     fn harness(rows: usize) -> Harness {
         harness_with(ListOptions::fixed(px(ROW_EXTENT)), rows, text_row)
+    }
+
+    fn mount_probe(harness: &mut Harness, id: &'static str, rect: LogicalRect) -> NodeId {
+        let window = harness.app.window_id();
+        let root = harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .root();
+        NodeBuilder::boxed()
+            .id(id)
+            .focus(FocusBehavior::Tab)
+            .layout_override(rect)
+            .build(
+                harness
+                    .app
+                    .app_mut()
+                    .window_mut(window)
+                    .expect("window")
+                    .tree_mut(),
+                root,
+            )
+            .expect("probe")
+    }
+
+    fn roving_page(harness: &mut Harness) -> (NodeId, NodeId) {
+        let window = harness.app.window_id();
+        let before = mount_probe(
+            harness,
+            "list-before",
+            LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
+        );
+        let after = mount_probe(
+            harness,
+            "list-after",
+            LogicalRect::new(px(0.0), px(600.0), px(20.0), px(20.0)),
+        );
+        let root = harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .root();
+        {
+            let tree = harness
+                .app
+                .app_mut()
+                .window_mut(window)
+                .expect("window")
+                .tree_mut();
+            let mut order = tree.get(root).expect("root").children().to_vec();
+            order.retain(|child| *child != before);
+            order.insert(0, before);
+            tree.reorder_children(root, &order).expect("reorder root");
+        }
+        let _ = harness.app.drain().expect("probe frame");
+        (before, after)
     }
 
     fn settle(harness: &mut Harness) {
@@ -2971,28 +3047,67 @@ mod ui_tests {
     }
 
     #[test]
-    fn the_viewport_is_the_sequential_focus_stop_and_rows_are_programmatic() {
+    fn tab_enters_the_roving_scope_once_and_lands_on_a_row() {
         let mut harness = harness(3);
+        let (before, after) = roving_page(&mut harness);
         let window = harness.app.window_id();
-        let viewport = harness.list.viewport_node().expect("viewport");
+        assert!(harness.app.app_mut().set_focus(window, Some(before)));
+        let first = harness
+            .list
+            .row_node(harness.app.app(), 0)
+            .expect("首行已挂载");
         assert_eq!(
             harness.app.app_mut().focus_next(window),
-            Some(viewport),
-            "列表整体只贡献 viewport 一个 Tab 停靠点"
+            Some(first),
+            "Tab 进入 roving 作用域必须整体只算一个停靠点并落到首行"
         );
+        assert_eq!(
+            harness.app.app_mut().focus_next(window),
+            Some(after),
+            "行不是独立停靠点：从行内 Tab 直接离开整个列表"
+        );
+    }
+
+    #[test]
+    fn tab_returns_to_the_last_focused_roving_row() {
+        let mut harness = harness(3);
+        let (_, after) = roving_page(&mut harness);
+        let window = harness.app.window_id();
         let row = harness
             .list
             .row_node(harness.app.app(), 1)
             .expect("第二行已挂载");
-        assert!(
-            harness.app.app_mut().set_focus(window, Some(row)),
-            "行可被指针/程序聚焦（Programmatic）"
-        );
+        assert!(harness.app.app_mut().set_focus(window, Some(row)));
         assert_eq!(
             harness.app.app_mut().focus_next(window),
-            Some(viewport),
-            "行不占 Tab 停靠点，Tab 从行上继续走回 viewport"
+            Some(after),
+            "前置：Tab 离开列表"
         );
+        assert_eq!(
+            harness.app.app_mut().focus_prev(window),
+            Some(row),
+            "Shift+Tab 回到 roving 作用域必须落回记忆的行"
+        );
+    }
+
+    #[test]
+    fn list_rows_are_not_tab_stops() {
+        let mut harness = harness(3);
+        let (before, after) = roving_page(&mut harness);
+        let window = harness.app.window_id();
+        assert!(harness.app.app_mut().set_focus(window, Some(before)));
+        let rows: Vec<NodeId> = (0..3)
+            .filter_map(|index| harness.list.row_node(harness.app.app(), index))
+            .collect();
+        assert_eq!(rows.len(), 3, "前置：三行都已挂载");
+        let entered = harness.app.app_mut().focus_next(window).expect("进入列表");
+        assert!(
+            rows.contains(&entered),
+            "Tab 进入列表必须落在行上：{entered:?}"
+        );
+        let left = harness.app.app_mut().focus_next(window).expect("离开列表");
+        assert_eq!(left, after, "行不是停靠点：第二次 Tab 必须离开整个列表");
+        assert!(!rows.contains(&left));
     }
 }
 

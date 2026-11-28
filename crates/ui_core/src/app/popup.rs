@@ -1,7 +1,10 @@
 use super::App;
 use crate::{
     error::EngineError,
-    focus::record::{FocusOptions, FocusOrigin},
+    focus::{
+        record::FocusOrigin,
+        scope::{self, FocusScopeSpec},
+    },
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
@@ -127,16 +130,33 @@ fn check_limit(app: &App, window: WindowId, additional: usize) -> Result<(), Pop
     Ok(())
 }
 
-fn create_content_node(app: &mut App, window: WindowId) -> Result<NodeId, PopupError> {
+fn create_content_node(
+    app: &mut App,
+    window: WindowId,
+    policy: FocusPolicy,
+) -> Result<NodeId, PopupError> {
     let target = app
         .windows
         .get_mut(&window)
         .ok_or(PopupError::UnknownWindow { window })?;
     let (popups, tree) = target.popups_and_tree();
     let root = popups.root();
-    NodeBuilder::boxed()
+    let mut builder = NodeBuilder::boxed()
         .style(popup_content_style())
-        .id("popup-content")
+        .id("popup-content");
+    if let Some(spec) = FocusScopeSpec::from_policy(policy) {
+        builder = builder.focus_scope(spec);
+    }
+    if matches!(
+        policy,
+        FocusPolicy::Trap {
+            initial: crate::popup::InitialFocus::Container,
+            ..
+        }
+    ) {
+        builder = builder.focus(crate::focus::behavior::FocusBehavior::Programmatic);
+    }
+    builder
         .build(tree, root)
         .map_err(|source| PopupError::ContentBuild { node: root, source })
 }
@@ -200,7 +220,7 @@ fn finalize_open(
         popups.mark_dirty();
     }
     crate::popup::animation::start_open(app, window, id);
-    crate::popup::focus::take_focus_on_open(app, window, id, content);
+    scope::enter(app, window, content, FocusOrigin::Popup);
     app.request_frame();
     Ok(())
 }
@@ -292,7 +312,7 @@ pub(crate) fn open_popup(
         scrim,
         ..
     } = spec;
-    let content_node = create_content_node(app, window)?;
+    let content_node = create_content_node(app, window, focus)?;
     if let Err(source) = content(app, window, content_node) {
         let _ = app.remove_node(window, content_node);
         return Err(PopupError::ContentBuild {
@@ -596,7 +616,7 @@ fn close_entry(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     if is_modal {
         crate::interaction::scroll::clear_scroll_session(app, window);
     }
-    crate::popup::focus::release_focus_on_close(app, window, id);
+    scope::exit(app, window, node, FocusOrigin::Popup);
     if is_modal || is_scrim {
         force_full_paint(app, window);
     }
@@ -780,11 +800,6 @@ pub(crate) fn popup_pointer(app: &App, window: WindowId) -> Option<LogicalPoint>
 }
 
 pub(crate) fn reap_orphan_scrims(app: &mut App, window: WindowId) {
-    let previous_effective = crate::app::focus::focused(app, window);
-    let owner_before = app
-        .windows
-        .get(&window)
-        .and_then(|target| target.popups().focus_owner());
     let orphans: Vec<PopupId> = {
         let Some(target) = app.windows.get_mut(&window) else {
             return;
@@ -809,13 +824,7 @@ pub(crate) fn reap_orphan_scrims(app: &mut App, window: WindowId) {
     for id in orphans {
         close_popup_now(app, id);
     }
-    let owner_after = app
-        .windows
-        .get(&window)
-        .and_then(|target| target.popups().focus_owner());
-    if owner_before.is_some() && owner_after.is_none() {
-        crate::popup::focus::resync_after_reap(app, window, previous_effective);
-    }
+    scope::repair_removed(app, window);
 }
 
 pub(crate) fn begin_close_popup(
@@ -833,27 +842,31 @@ pub(crate) fn set_popup_initial_focus(
     node: NodeId,
 ) -> Result<bool, PopupError> {
     let window = id.window();
-    {
+    let content = {
         let target = app
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
-        let (popups, tree) = target.popups_and_tree();
+        let (popups, _tree) = target.popups_and_tree();
         let entry = popups.entry(id)?;
         if !matches!(entry.focus, FocusPolicy::Trap { .. }) || !entry.state.is_dismissable() {
             return Ok(false);
         }
-        if tree.get(node).is_err() || !popups.node_in_popup_scope(tree, node, id) {
+        entry.node
+    };
+    {
+        let target = app
+            .window(window)
+            .ok_or(PopupError::UnknownWindow { window })?;
+        if target.tree().get(node).is_err()
+            || !crate::focus::scope::contains(target, content, node)
+            || !crate::interaction::focus::structurally_focusable(target.tree(), node)
+        {
             return Ok(false);
         }
     }
-    Ok(crate::popup::focus::set_owner_focus(
-        app,
-        window,
-        Some(node),
-        FocusOrigin::Programmatic,
-        FocusOptions::default(),
-    ))
+    crate::app::focus::set_focus(app, window, Some(node));
+    Ok(true)
 }
 
 pub(crate) fn popup_state(app: &App, id: PopupId) -> Option<PopupState> {

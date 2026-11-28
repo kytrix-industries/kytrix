@@ -3219,7 +3219,7 @@ pub(crate) fn sync_ime_cursor_area(app: &mut App, window: WindowId) {
         clear_managed_ime_cursor_area(app, window);
         return;
     }
-    let focused = app.focused(window);
+    let focused = app.focus(window).node;
     let editable_focused = focused.and_then(|node| {
         let tree = app.window(window)?.tree();
         (tree.editable(node).is_some() && ime_cursor_area_visible(tree, node)).then_some(node)
@@ -3324,7 +3324,7 @@ fn ime_cursor_request(app: &App, window: WindowId, node: NodeId) -> Option<(Node
 }
 
 pub(crate) fn cancel_composition_on_focus_loss(app: &mut App, window: WindowId) {
-    let Some(node) = app.focused(window) else {
+    let Some(node) = app.focus(window).node else {
         return;
     };
     let _ = cancel_composition(app, window, node);
@@ -3422,7 +3422,7 @@ pub(crate) fn pointer_move(
         return false;
     };
     let node = press.node;
-    if app.focused(window) != Some(node) || !editable_accepts_pointer(app, window, node) {
+    if app.focus(window).node != Some(node) || !editable_accepts_pointer(app, window, node) {
         cancel_pointer_press(app, window);
         return false;
     }
@@ -3447,7 +3447,7 @@ pub(crate) fn pointer_release(app: &mut App, window: WindowId, position: Logical
     let Some(press) = text_pointer_press(app, window) else {
         return false;
     };
-    if app.focused(window) != Some(press.node) {
+    if app.focus(window).node != Some(press.node) {
         cancel_pointer_press(app, window);
         return false;
     }
@@ -3820,7 +3820,7 @@ struct KeyContext {
 }
 
 pub(crate) fn focused_node(app: &App, window: WindowId) -> Option<NodeId> {
-    let node = app.focused(window)?;
+    let node = app.focus(window).node?;
     let tree = app.window(window)?.tree();
     let editable = tree.editable(node)?;
     (!editable.spec().disabled).then_some(node)
@@ -3871,7 +3871,7 @@ pub(crate) fn resume_after_owner_release(app: &mut App) {
     let windows: Vec<WindowId> = app.windows().map(|(window, _)| window).collect();
     let mut marked = false;
     for window in windows {
-        let Some(focused) = app.focused(window) else {
+        let Some(focused) = app.focus(window).node else {
             continue;
         };
         if let Some(target) = app.window_mut(window) {
@@ -4275,7 +4275,7 @@ fn reveal_keeps_focus_visible(
 }
 
 fn focused_editable(app: &App, window: WindowId) -> Option<KeyContext> {
-    let node = app.focused(window)?;
+    let node = app.focus(window).node?;
     let tree = app.window(window)?.tree();
     let editable = tree.editable(node)?;
     if editable.spec().disabled {

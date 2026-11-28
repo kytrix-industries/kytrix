@@ -1222,6 +1222,52 @@ mod tests {
     }
 
     #[test]
+    fn the_open_panel_contributes_exactly_one_engine_tab_stop() {
+        let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
+        let dropdown = harness.dropdown(DropdownOptions::default());
+        harness.mount(&dropdown, items());
+        let trigger = dropdown.trigger_node().expect("触发器");
+        harness.click(&dropdown, harness.center(trigger));
+        let surface = harness.find("dropdown:panel:surface").expect("面板表面");
+        assert_eq!(
+            harness.app.app().focus(harness.window).node,
+            Some(surface),
+            "打开后面板表面持有焦点"
+        );
+        let viewport = harness
+            .find("dropdown:panel:list:viewport")
+            .expect("面板列表 viewport");
+        assert!(
+            !harness
+                .app
+                .app_mut()
+                .set_focus(harness.window, Some(viewport)),
+            "面板列表 viewport 不是引擎停靠点：面板表面是唯一停靠点"
+        );
+        let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
+        let focusable: Vec<NodeId> = snapshot
+            .nodes()
+            .iter()
+            .filter(|node| node.actions.contains(&A11yAction::Focus))
+            .map(|node| node.engine)
+            .collect();
+        assert!(
+            focusable.contains(&surface) && focusable.contains(&trigger),
+            "可聚焦集合必须包含触发器与面板表面：{focusable:?}"
+        );
+        assert!(
+            !focusable.contains(&viewport),
+            "面板列表 viewport 不得出现在可聚焦集合里：{focusable:?}"
+        );
+        assert_eq!(
+            focusable.len(),
+            2,
+            "打开态的可聚焦集合只剩触发器 + 面板表面：{focusable:?}"
+        );
+    }
+
+    #[test]
     fn choosing_an_item_updates_the_selection_the_trigger_and_the_callback() {
         let mut harness = Harness::new();
         let dropdown = harness.dropdown(DropdownOptions::default());
@@ -1480,7 +1526,7 @@ mod tests {
             "Tab 必须离开并关闭非模态面板"
         );
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(after),
             "焦点移到触发器之后的下一个 tab stop"
         );
@@ -1505,7 +1551,7 @@ mod tests {
             "Shift+Tab 必须离开并关闭面板"
         );
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(before),
             "焦点移到触发器之前的上一个 tab stop"
         );
@@ -1813,7 +1859,7 @@ mod tests {
         harness.key(&dropdown, KeyCode::Escape);
         assert!(!dropdown.is_open(harness.app.app()), "Esc 关闭面板");
         assert_eq!(
-            harness.app.app().focused(harness.window),
+            harness.app.app().focus(harness.window).node,
             Some(trigger),
             "关闭后焦点回到 opener"
         );

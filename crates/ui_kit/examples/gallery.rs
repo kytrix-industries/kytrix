@@ -6837,11 +6837,11 @@ impl RealPixelAcceptance {
             }
             (RealPixelStage::InteractKeyboard, 0) => {
                 let mut tabs = 0u8;
-                let mut focused = app.focused(self.window);
+                let mut focused = app.focus(self.window).node;
                 while focused != Some(self.interact_trigger) && tabs < 8 {
                     self.dispatch_key(app, KeyCode::Tab);
                     tabs = tabs.saturating_add(1);
-                    focused = app.focused(self.window);
+                    focused = app.focus(self.window).node;
                 }
                 report.record(
                     focused == Some(self.interact_trigger),
