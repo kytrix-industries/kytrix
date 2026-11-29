@@ -14,6 +14,8 @@ use objc2_quartz_core::CAMetalDrawable;
 use crate::paint::instance::InstanceBuffer;
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::macos::readback::{Readback, ReadbackImage};
+#[cfg(feature = "perf-probe")]
+use crate::render::timer::GpuTimings;
 use crate::{
     error::EngineError,
     math::{DevicePoint, DeviceRect, dp},
@@ -33,6 +35,7 @@ use crate::{
             swapchain::MAXIMUM_DRAWABLE_COUNT,
         },
         retire::GpuResourceHandle,
+        stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
@@ -62,6 +65,10 @@ pub(crate) struct GpuRenderer {
     fresh: bool,
     last_sequence: u64,
     window_target: bool,
+    #[cfg(feature = "perf-probe")]
+    observed_stats: crate::render::RenderStats,
+    #[cfg(feature = "perf-probe")]
+    observed_timings: Option<GpuTimings>,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
 }
@@ -126,6 +133,10 @@ impl GpuRenderer {
             fresh: true,
             last_sequence: 0,
             window_target,
+            #[cfg(feature = "perf-probe")]
+            observed_stats: crate::render::RenderStats::default(),
+            #[cfg(feature = "perf-probe")]
+            observed_timings: None,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
         })
@@ -223,8 +234,8 @@ impl GpuRenderer {
             &mut timings,
         )?;
         let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = drawable.as_ref();
-        present::present(&command, mtl_drawable);
         let present_started = Instant::now();
+        present::present(&command, mtl_drawable);
         self.queue
             .submit(request.index, slot, &command, completed)?;
         self.fresh = false;
@@ -269,7 +280,31 @@ impl GpuRenderer {
             cpu_ns: elapsed_ns(present_started),
             gpu_ns: 0,
         });
+        #[cfg(feature = "perf-probe")]
+        {
+            let mut observed = stats;
+            observed.frame = Some(index);
+            self.note_observation(observed, timings);
+            Ok(observed)
+        }
+        #[cfg(not(feature = "perf-probe"))]
         Ok(stats)
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn observed_stats(&self) -> crate::render::RenderStats {
+        self.observed_stats
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn observed_timings(&self) -> Option<GpuTimings> {
+        self.observed_timings
+    }
+
+    #[cfg(feature = "perf-probe")]
+    fn note_observation(&mut self, stats: crate::render::RenderStats, timings: &FrameTimings) {
+        self.observed_stats = stats;
+        self.observed_timings = timings.gpu_timings();
     }
 
     pub(crate) fn on_frame_completed(
@@ -367,7 +402,7 @@ impl GpuRenderer {
             })?,
         };
         let command = self.queue.begin()?;
-        let (instance_count, _clip_count) = self.upload.write(
+        let upload = self.upload.write(
             &mut self.device,
             &mut self.queue,
             &mut self.mirror,
@@ -375,6 +410,7 @@ impl GpuRenderer {
             slot.index,
             payload,
         )?;
+        let instance_count = upload.instances;
         timings.push(GpuTimerSample {
             section: Section::Upload,
             cpu_ns: elapsed_ns(frame_started),
@@ -523,7 +559,13 @@ impl GpuRenderer {
             crate::render::RenderStats {
                 draw_calls,
                 instances: payload.drawn_instances(),
+                #[cfg(feature = "perf-probe")]
+                instance_bytes_uploaded: upload.instance_bytes,
                 geometry_uploaded_bytes,
+                #[cfg(feature = "perf-probe")]
+                clip_ops: upload.clips,
+                #[cfg(feature = "perf-probe")]
+                frame: None,
             },
         ))
     }
@@ -809,7 +851,7 @@ impl UploadArena {
         sequence: u64,
         slot: usize,
         payload: &FramePayload,
-    ) -> Result<(u32, u32), EngineError> {
+    ) -> Result<InstanceUpload, EngineError> {
         let instance_count = payload.instance_count();
         let clips = payload.clips();
         let clip_count = clips.len() as u32;
@@ -836,6 +878,8 @@ impl UploadArena {
         }
         let buffer = &self.slots[slot].instances;
         let full = mirror.prepare(slot, payload);
+        #[cfg(feature = "perf-probe")]
+        let uploaded = InstanceUpload::uploaded_bytes(full, instance_count, mirror.writes());
         if full {
             write_upload(buffer, &mirror.bytes()[..instance_count as usize * 128]);
         } else {
@@ -847,7 +891,10 @@ impl UploadArena {
         }
         mirror.finish(slot);
         write_upload(&self.slots[slot].clips, bytemuck::cast_slice(clips));
-        Ok((instance_count, clip_count))
+        let upload = InstanceUpload::new(instance_count, clip_count);
+        #[cfg(feature = "perf-probe")]
+        let upload = upload.with_uploaded_bytes(uploaded);
+        Ok(upload)
     }
 }
 

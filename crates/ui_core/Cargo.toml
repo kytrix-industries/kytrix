@@ -5,6 +5,9 @@ publish.workspace = true
 edition.workspace = true
 build = "build.rs"
 
+[lib]
+bench = false
+
 [features]
 # 测试基建（`TestApp`/`Probe`/`FrameRecord`/oracle/诊断）。**不进发布物**（I7 / §6.6）；
 # 集成测试 `tests/frame_record.rs` 与 `tests/snapshot.rs` 通过 `required-features` 依赖它。
@@ -14,6 +17,8 @@ test-support = []
 automation = []
 # P17：内置 Debug HUD（`App::set_debug_hud`）。默认关闭；example `demo` 显式 `--features hud` 打开。
 hud = []
+perf-probe = ["dep:serde"]
+fake-second-window = []
 
 # P18：原 `ui_core_demo` crate 并入为 example。`demo` 是可运行窗口；`snapshot_demo`
 # 与它共用 `examples/demo/scene*`，离屏截图需要引擎的测试基建。
@@ -59,6 +64,11 @@ name = "frame_record"
 path = "tests/frame_record.rs"
 required-features = ["test-support"]
 
+[[test]]
+name = "damage_oracle"
+path = "tests/damage_oracle.rs"
+required-features = ["test-support"]
+
 # P13：像素 golden（Windows WARP / Linux lavapipe / macOS Metal，按设备分目录）。
 [[test]]
 name = "snapshot"
@@ -91,6 +101,39 @@ name = "layout_postpass"
 path = "benches/layout_postpass.rs"
 harness = false
 
+[[bench]]
+name = "scenes"
+path = "benches/scenes.rs"
+harness = false
+required-features = ["perf-probe"]
+
+[[bench]]
+name = "first_frame"
+path = "benches/first_frame.rs"
+harness = false
+required-features = ["perf-probe"]
+
+[[bench]]
+name = "memory"
+path = "benches/memory.rs"
+harness = false
+required-features = ["perf-probe"]
+
+[[bench]]
+name = "window_bench"
+path = "benches/window_bench.rs"
+harness = false
+required-features = ["perf-probe"]
+
+[[example]]
+name = "gpu_gate"
+path = "examples/gpu_gate/main.rs"
+
+[[example]]
+name = "startup_probe"
+path = "examples/startup_probe.rs"
+required-features = ["perf-probe"]
+
 [dev-dependencies]
 # P13：只测 CPU 侧 pass。workspace 已关掉 criterion 的默认 features（无 plotters/rayon，S-130）。
 criterion = { workspace = true }
@@ -98,8 +141,10 @@ criterion = { workspace = true }
 accesskit_consumer = { workspace = true }
 # P14：`tests/layout.rs` 构造 taffy 样式（`Style.inner` 的公开类型；已在依赖图内，不加包）。
 taffy = { workspace = true }
+serde_json = { workspace = true }
 
 [dependencies]
+serde = { workspace = true, optional = true }
 # P01 实际使用
 smol_str = { workspace = true }
 thiserror = { workspace = true }

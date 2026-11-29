@@ -1,3 +1,6 @@
+#[cfg(feature = "test-support")]
+compile_error!("bench 不得带 test-support");
+
 use std::{hint::black_box, time::Duration};
 
 use criterion::{Criterion, criterion_group, criterion_main};

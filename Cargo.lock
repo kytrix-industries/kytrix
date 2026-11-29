@@ -6844,6 +6844,8 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "parley",
  "resvg",
+ "serde",
+ "serde_json",
  "skrifa",
  "smallvec",
  "smol_str",
@@ -7845,6 +7847,8 @@ name = "xtask"
 version = "0.0.3"
 dependencies = [
  "semver",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]

@@ -26,6 +26,8 @@ use windows::Win32::{
 
 #[cfg(feature = "test-support")]
 use crate::paint::instance::InstanceBuffer;
+#[cfg(feature = "perf-probe")]
+use crate::render::timer::GpuTimings;
 #[cfg(feature = "hud")]
 use crate::render::timer::Section;
 #[cfg(feature = "test-support")]
@@ -79,7 +81,7 @@ impl Renderer {
         })
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn new_warp_offscreen(size: (u32, u32)) -> Result<Self, EngineError> {
         Ok(Self {
             target: RenderTarget::Offscreen(GpuRenderer::new_warp_offscreen(size)?),
@@ -261,6 +263,30 @@ impl Renderer {
         }
     }
 
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn render_stats(&self) -> RenderStats {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.observed_stats(),
+            RenderTarget::Window(window) => window.stats,
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn gpu_timings(&self) -> Option<GpuTimings> {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.observed_timings(),
+            RenderTarget::Window(window) => window.observed_timings,
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn offscreen_adapter_name(&self) -> Option<SmolStr> {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => Some(gpu.adapter_name()),
+            RenderTarget::Window(_) => None,
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn render_snapshot(
         &mut self,
@@ -350,6 +376,8 @@ struct WindowRenderer {
     stats: RenderStats,
     #[cfg(feature = "hud")]
     samples: Vec<GpuTimerSample>,
+    #[cfg(feature = "perf-probe")]
+    observed_timings: Option<GpuTimings>,
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -394,6 +422,8 @@ impl WindowRenderer {
             stats: RenderStats::default(),
             #[cfg(feature = "hud")]
             samples: Vec::with_capacity(3),
+            #[cfg(feature = "perf-probe")]
+            observed_timings: None,
             last_published: None,
         })
     }
@@ -447,7 +477,18 @@ impl WindowRenderer {
             feedback.presentation_is_consistent(),
             "presented_at must be a trustworthy on-screen instant or None"
         );
-        self.stats = feedback.stats;
+        let stats = feedback.stats;
+        #[cfg(feature = "perf-probe")]
+        let stats = {
+            let mut stats = stats;
+            stats.frame = Some(feedback.index);
+            stats
+        };
+        self.stats = stats;
+        #[cfg(feature = "perf-probe")]
+        {
+            self.observed_timings = GpuTimings::from_samples(feedback.index, &feedback.samples);
+        }
         debug_assert!(
             feedback.index.get() >= 1,
             "feedback must name a committed frame"

@@ -1,0 +1,1413 @@
+{
+  "meta": {
+    "schema_version": 3,
+    "commit": "9e74dc0c43ebbad5707e7aa6a50e21a27a792fc5+dirty",
+    "device": "windows x86_64, 16 logical cores, AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
+    "timestamp": "2026-11-29T13:49:58Z",
+    "notes": [
+      "startup: 非 OS-cold、n=1，仅记录（page cache 已热，真实 OS-cold 样本需要重启）",
+      "startup: P0 仅记录，P6a 起设 TTID/TTFD 阈值",
+      "startup: present_basis is decided per sample and this run recorded `mixed` (cold 1/0 and warm 18/12 present/submit). `present` samples carry the real presented timestamp, `submit` samples only the first-submit lower bound",
+      "startup: submit_ns is t1, the first frame submit time, and backs TTID; presented_ns is the first real present time and backs TTFP, so the two are recorded in separate columns",
+      "startup: 31 of 31 samples succeeded and 0 failed after 3 attempts; the gate needs at least 30 valid warm samples",
+      "startup: presented p50/p95 only aggregate `present` samples; submit p50/p95 aggregate every sample",
+      "startup: recorded from a checkout with 54 uncommitted paths, so the commit carries +dirty",
+      "bench: criterion p50 is criterion's point estimate (middle of the 95% CI), p95 is the upper bound of the 95% CI; criterion reports no p99, sample count, frame class or allocation count, so those stay null in the criterion sections",
+      "bench: criterion is the no-feature anchor (--no-default-features) and is the main gate; criterion_probe is the same benchmark in the perf-probe build and only validates probe overhead",
+      "bench: the frame_full_10k probe overhead is sampled separately from the full perf rounds: 15 alternating anchor/probe pairs run `cargo bench -p ui_core --no-default-features --bench perf -- frame_full_10k --save-baseline <pair tag>` and the same with `--features perf-probe --baseline <pair tag>`; each pair contributes criterion's paired change point estimate (or the p50 ratio when that row cannot be parsed) and the gate judges the paired median against +/-5%. A compare run samples 9 pairs. The full perf rounds only supply the criterion/criterion_probe values and never contribute overhead samples, so one noisy round never decides the gate; the +/-5% budget is the design noise budget (single full-round pairs were previously observed with 13.8% noise)",
+      "bench: every section is the per-name median of 5 independent bench rounds; the scene `samples` field is the harness sample count summed over the rounds. Scene rows below 40 harness samples (the bench harness marks them as observation-only) and rows below 8 samples in any other section can only be explained, never hard-failed",
+      "bench: scenes/first_frame/window_bench p50/p95/p99 are nearest-rank percentiles over the harness samples; p99 is compared on its own +/-25% budget, while p50/p95 keep the +/-10% fail / +3% explain budget; frame_class must match the recorded class exactly",
+      "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating",
+      "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only",
+      "bench: a11y_only_update_10k is the a11y placeholder row: P0 has no a11y producer, so the a11y part of the frame profile is not measured and the row covers the engine CPU path only",
+      "bench: the scenes/first_frame/window_bench harness runs without a renderer, so renderer-dependent fields (GPU timings, uploads, present) are null by construction rather than measured as zero",
+      "bench: the startup cold tier is n=1 and not OS-cold (the page cache is already warm), so it is recorded as a reference point only",
+      "bench: measured 25 criterion, 25 criterion_probe, 65 scenes, 4 memory and 16 gpu entries",
+      "bench: the gpu fill sweep ran on `Microsoft Basic Render Driver`; gpu_ns_p50/p95 are D3D12 timestamp query percentiles, bytes_px/coverage_px are static values compared for exact equality, and uploaded_bytes 0 is the steady-state upload count rather than an upload gate",
+      "note: 环境负载: 录制开始实测 CPU 总占用 18-43%（8 次采样，中位 29.5%），录制区间采样均值/峰值与结束值见当次报告；电源方案=平衡；绝对数字相对 baseline.md §2.1 的 +10-25% 系统性偏差经 A/B 证实为环境漂移，不是 P0 代码回归。",
+      "note: A/B 归因: base 9e74dc0c clean worktree vs 当前树各 3 轮交替，cur/base 中位约 -0.1%（18/21 项 ±5% 内）；两树相对 baseline.md §2.1 的系统性偏慢属环境漂移，非 P0 代码回归。",
+      "note: 构建形态: criterion=no-feature 主锚；criterion_probe/scenes/memory=perf-probe；gpu=warp 30 帧；startup=ui_core example proxy（kytrix 链接 llama_sys，本阶段不构建）。"
+    ]
+  },
+  "criterion": {
+    "build": "no-feature",
+    "features": [],
+    "benchmarks": [
+      {
+        "name": "idle_frame",
+        "p50_ns": 844.32,
+        "p95_ns": 900.51,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "a11y_only_update_10k",
+        "p50_ns": 7806.7,
+        "p95_ns": 8530.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "signal_write_64",
+        "p50_ns": 15433.0,
+        "p95_ns": 16627.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_incremental_512",
+        "p50_ns": 23924.0,
+        "p95_ns": 24419.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_incremental_1k",
+        "p50_ns": 36021.0,
+        "p95_ns": 37959.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_incremental_10k",
+        "p50_ns": 429560.0,
+        "p95_ns": 451320.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_full_512",
+        "p50_ns": 56732.0,
+        "p95_ns": 57917.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_full_10k",
+        "p50_ns": 1991800.0,
+        "p95_ns": 2210300.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "scroll_1px_10k",
+        "p50_ns": 78552.0,
+        "p95_ns": 82815.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "layout_512",
+        "p50_ns": 203960.0,
+        "p95_ns": 223550.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_pass_320_parley",
+        "p50_ns": 255390.0,
+        "p95_ns": 272130.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_pass_320_digit",
+        "p50_ns": 162420.0,
+        "p95_ns": 169280.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_update_320",
+        "p50_ns": 2183200.0,
+        "p95_ns": 2269900.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_shape_32",
+        "p50_ns": 2351400.0,
+        "p95_ns": 2439600.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_layout_32",
+        "p50_ns": 167490.0,
+        "p95_ns": 172450.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "digit_fast_path_320",
+        "p50_ns": 318680.0,
+        "p95_ns": 328460.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "digit_fast_path_off_320",
+        "p50_ns": 465030.0,
+        "p95_ns": 474340.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "tree_build_512",
+        "p50_ns": 203520.0,
+        "p95_ns": 207300.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "tree_build_1k",
+        "p50_ns": 356900.0,
+        "p95_ns": 370390.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "tree_build_10k",
+        "p50_ns": 4982900.0,
+        "p95_ns": 5181100.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "color_resolve_256",
+        "p50_ns": 56108.0,
+        "p95_ns": 56258.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      }
+    ]
+  },
+  "criterion_probe": {
+    "build": "perf-probe",
+    "features": [
+      "perf-probe"
+    ],
+    "benchmarks": [
+      {
+        "name": "idle_frame",
+        "p50_ns": 969.66,
+        "p95_ns": 1012.1,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "a11y_only_update_10k",
+        "p50_ns": 10905.0,
+        "p95_ns": 12047.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "signal_write_64",
+        "p50_ns": 15261.0,
+        "p95_ns": 16417.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_incremental_512",
+        "p50_ns": 24643.0,
+        "p95_ns": 25150.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_incremental_1k",
+        "p50_ns": 35553.0,
+        "p95_ns": 36345.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_incremental_10k",
+        "p50_ns": 401220.0,
+        "p95_ns": 422480.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_full_512",
+        "p50_ns": 54025.0,
+        "p95_ns": 54919.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "frame_full_10k",
+        "p50_ns": 1949300.0,
+        "p95_ns": 2116100.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "scroll_1px_10k",
+        "p50_ns": 84487.0,
+        "p95_ns": 88811.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "layout_512",
+        "p50_ns": 204400.0,
+        "p95_ns": 221280.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_pass_320_parley",
+        "p50_ns": 259680.0,
+        "p95_ns": 277310.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_pass_320_digit",
+        "p50_ns": 168250.0,
+        "p95_ns": 185780.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_update_320",
+        "p50_ns": 2138600.0,
+        "p95_ns": 2209100.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_shape_32",
+        "p50_ns": 2246500.0,
+        "p95_ns": 2274200.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "text_layout_32",
+        "p50_ns": 167240.0,
+        "p95_ns": 171690.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "digit_fast_path_320",
+        "p50_ns": 344810.0,
+        "p95_ns": 362800.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "digit_fast_path_off_320",
+        "p50_ns": 457860.0,
+        "p95_ns": 472990.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "tree_build_512",
+        "p50_ns": 196460.0,
+        "p95_ns": 202360.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "tree_build_1k",
+        "p50_ns": 348340.0,
+        "p95_ns": 356660.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "tree_build_10k",
+        "p50_ns": 5148300.0,
+        "p95_ns": 5406300.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "color_resolve_256",
+        "p50_ns": 56531.0,
+        "p95_ns": 57291.0,
+        "p99_ns": null,
+        "samples": null,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      }
+    ]
+  },
+  "scenes": {
+    "build": "perf-probe",
+    "features": [
+      "perf-probe"
+    ],
+    "benchmarks": [
+      {
+        "name": "E1_single_color_1k",
+        "p50_ns": 27782.0,
+        "p95_ns": 43922.0,
+        "p99_ns": 55365.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 6
+      },
+      {
+        "name": "E1_single_color_10k",
+        "p50_ns": 111130.0,
+        "p95_ns": 146970.0,
+        "p99_ns": 165610.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 6
+      },
+      {
+        "name": "E1_single_color_50k",
+        "p50_ns": 707225.0,
+        "p95_ns": 831975.0,
+        "p99_ns": 877775.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 6
+      },
+      {
+        "name": "E2b_bulk_style_fanout_10k",
+        "p50_ns": 9083500.0,
+        "p95_ns": 13192100.0,
+        "p99_ns": 14430900.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 20017
+      },
+      {
+        "name": "E2_criterion_style_10k",
+        "p50_ns": 2056400.0,
+        "p95_ns": 2780300.0,
+        "p99_ns": 2906100.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 62
+      },
+      {
+        "name": "E3_resize_2k",
+        "p50_ns": 328975.0,
+        "p95_ns": 416550.0,
+        "p99_ns": 457112.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 50
+      },
+      {
+        "name": "E3_resize_10k",
+        "p50_ns": 2022100.0,
+        "p95_ns": 3028500.0,
+        "p99_ns": 3548000.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 62
+      },
+      {
+        "name": "E4a_dpr_1.0_1.5_2k",
+        "p50_ns": 518300.0,
+        "p95_ns": 611750.0,
+        "p99_ns": 685562.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 6018
+      },
+      {
+        "name": "E5_scroll_1px_10k",
+        "p50_ns": 19007.0,
+        "p95_ns": 27866.0,
+        "p99_ns": 33081.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 4
+      },
+      {
+        "name": "E6_virtual_variable_10k",
+        "p50_ns": 2128.0,
+        "p95_ns": 2926.0,
+        "p99_ns": 3982.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 5
+      },
+      {
+        "name": "E7_text_320",
+        "p50_ns": 1110400.0,
+        "p95_ns": 1603200.0,
+        "p99_ns": 2170800.0,
+        "samples": 200,
+        "frame_class": "text",
+        "uploaded_bytes": null,
+        "allocations": 3852
+      },
+      {
+        "name": "E8a_text_1k_unique",
+        "p50_ns": 19786200.0,
+        "p95_ns": 22102800.0,
+        "p99_ns": 22692100.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 66013
+      },
+      {
+        "name": "E8b_text_1k_repeat",
+        "p50_ns": 5170500.0,
+        "p95_ns": 6237000.0,
+        "p99_ns": 6735300.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 13013
+      },
+      {
+        "name": "E9_text_5k_stress",
+        "p50_ns": 115481600.0,
+        "p95_ns": 122170200.0,
+        "p99_ns": 146114300.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 330016
+      },
+      {
+        "name": "E10_table_200x8",
+        "p50_ns": 5295600.0,
+        "p95_ns": 6258100.0,
+        "p99_ns": 6998300.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 19214
+      },
+      {
+        "name": "E11_popup_fade_scale_first",
+        "p50_ns": 6141100.0,
+        "p95_ns": 8595600.0,
+        "p99_ns": 9867000.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 16187
+      },
+      {
+        "name": "E11_popup_fade_scale_mid",
+        "p50_ns": 236629.0,
+        "p95_ns": 250437.0,
+        "p99_ns": 267036.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 1330
+      },
+      {
+        "name": "E11_popup_fade_scale_settled",
+        "p50_ns": 220650.0,
+        "p95_ns": 304287.0,
+        "p99_ns": 324000.0,
+        "samples": 200,
+        "frame_class": "full",
+        "uploaded_bytes": null,
+        "allocations": 1373
+      },
+      {
+        "name": "E12_dialog_scrim_animation",
+        "p50_ns": 231909.0,
+        "p95_ns": 244654.0,
+        "p99_ns": 268527.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 1353
+      },
+      {
+        "name": "E12_dialog_scrim_static",
+        "p50_ns": 211412.0,
+        "p95_ns": 297300.0,
+        "p99_ns": 318675.0,
+        "samples": 200,
+        "frame_class": "full",
+        "uploaded_bytes": null,
+        "allocations": 1393
+      },
+      {
+        "name": "E13_group_alpha_first",
+        "p50_ns": 9393900.0,
+        "p95_ns": 11191300.0,
+        "p99_ns": 15031200.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 156
+      },
+      {
+        "name": "E13_group_alpha_mid",
+        "p50_ns": 2665300.0,
+        "p95_ns": 5521300.0,
+        "p99_ns": 5776200.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 20021
+      },
+      {
+        "name": "E13_group_alpha_settled",
+        "p50_ns": 216537.0,
+        "p95_ns": 275312.0,
+        "p99_ns": 302837.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "E14_container_foreground_10000",
+        "p50_ns": 282212.0,
+        "p95_ns": 365812.0,
+        "p99_ns": 422437.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 11
+      },
+      {
+        "name": "E14_container_foreground_800",
+        "p50_ns": 33973.0,
+        "p95_ns": 52664.0,
+        "p99_ns": 61436.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 7
+      },
+      {
+        "name": "E16_build_10k",
+        "p50_ns": 4455800.0,
+        "p95_ns": 7046500.0,
+        "p99_ns": 8743800.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "E16_append_10k",
+        "p50_ns": 96088.0,
+        "p95_ns": 129733.0,
+        "p99_ns": 154366.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": 9
+      },
+      {
+        "name": "E16_insert_middle_10k",
+        "p50_ns": 24083675.0,
+        "p95_ns": 25424062.0,
+        "p99_ns": 28182500.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "E16_remove_10k",
+        "p50_ns": 90225.0,
+        "p95_ns": 127287.0,
+        "p99_ns": 146062.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "E16_dfs_frame_10k",
+        "p50_ns": 208600.0,
+        "p95_ns": 289850.0,
+        "p99_ns": 311925.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "E17_atlas_fanout",
+        "p50_ns": 19219700.0,
+        "p95_ns": 22475100.0,
+        "p99_ns": 23893600.0,
+        "samples": 200,
+        "frame_class": "text",
+        "uploaded_bytes": null,
+        "allocations": 40244
+      },
+      {
+        "name": "E18_popup_list_scroll",
+        "p50_ns": 21207.0,
+        "p95_ns": 31754.0,
+        "p99_ns": 36740.0,
+        "samples": 200,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": 102
+      },
+      {
+        "name": "G1_multi_pane_point_update",
+        "p50_ns": 20680.0,
+        "p95_ns": 29186.0,
+        "p99_ns": 32923.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 7
+      },
+      {
+        "name": "G1_multi_pane_switch",
+        "p50_ns": 12183200.0,
+        "p95_ns": 22387300.0,
+        "p99_ns": 26595300.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "G2_orderbook_tick",
+        "p50_ns": 1184900.0,
+        "p95_ns": 1619400.0,
+        "p99_ns": 1853200.0,
+        "samples": 200,
+        "frame_class": "text",
+        "uploaded_bytes": null,
+        "allocations": 4314
+      },
+      {
+        "name": "G3_feed_scroll",
+        "p50_ns": 2649.0,
+        "p95_ns": 3797.0,
+        "p99_ns": 4810.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 4
+      },
+      {
+        "name": "G3_feed_media_arrival",
+        "p50_ns": 536966.0,
+        "p95_ns": 921411.0,
+        "p99_ns": 1054920.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 463
+      },
+      {
+        "name": "G4_table_build_8401",
+        "p50_ns": 4162400.0,
+        "p95_ns": 5339500.0,
+        "p99_ns": 8115700.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "G4_table_steady_frame",
+        "p50_ns": 47546.0,
+        "p95_ns": 68330.0,
+        "p99_ns": 74330.0,
+        "samples": 200,
+        "frame_class": "text",
+        "uploaded_bytes": null,
+        "allocations": 13
+      },
+      {
+        "name": "G4_table_appearance_switch",
+        "p50_ns": 172012.0,
+        "p95_ns": 241962.0,
+        "p99_ns": 270762.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "G4_table_font_switch",
+        "p50_ns": 11530100.0,
+        "p95_ns": 13389400.0,
+        "p99_ns": 14852100.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 44965
+      },
+      {
+        "name": "G5_gallery_open",
+        "p50_ns": 3312900.0,
+        "p95_ns": 5349100.0,
+        "p99_ns": 6364400.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 4031
+      },
+      {
+        "name": "G5_gallery_key_rebuild",
+        "p50_ns": 201800.0,
+        "p95_ns": 323700.0,
+        "p99_ns": 360500.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "G6_notes_first_frame",
+        "p50_ns": 110049100.0,
+        "p95_ns": 121843700.0,
+        "p99_ns": 128152300.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 411616
+      },
+      {
+        "name": "G6_notes_form_switch",
+        "p50_ns": 211800.0,
+        "p95_ns": 391800.0,
+        "p99_ns": 467800.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "G7_selector_scroll",
+        "p50_ns": 1997.0,
+        "p95_ns": 2696.0,
+        "p99_ns": 3091.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 5
+      },
+      {
+        "name": "G7_selector_set_items_10k",
+        "p50_ns": 49.0,
+        "p95_ns": 67.0,
+        "p99_ns": 72.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "G8_settings_pump_round",
+        "p50_ns": 11.0,
+        "p95_ns": 14.0,
+        "p99_ns": 16.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "G8_settings_page_switch",
+        "p50_ns": 230800.0,
+        "p95_ns": 409500.0,
+        "p99_ns": 565400.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "absorb_10k_lane",
+        "p50_ns": 212412.0,
+        "p95_ns": 306812.0,
+        "p99_ns": 324912.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "frame_hook_idle_1k",
+        "p50_ns": 12.0,
+        "p95_ns": 16.0,
+        "p99_ns": 18.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "frame_hook_work_1k",
+        "p50_ns": 14.0,
+        "p95_ns": 22.0,
+        "p99_ns": 24.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "frame_idle_round_1k",
+        "p50_ns": 191.0,
+        "p95_ns": 260.0,
+        "p99_ns": 283.0,
+        "samples": 200,
+        "frame_class": "idle",
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "S1_mount_to_commit_2k",
+        "p50_ns": 8224200.0,
+        "p95_ns": 9406600.0,
+        "p99_ns": 10308800.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 24727
+      },
+      {
+        "name": "S1_instrumented_first_frame",
+        "p50_ns": 8811900.0,
+        "p95_ns": 8811900.0,
+        "p99_ns": 8811900.0,
+        "samples": 5,
+        "frame_class": "structural",
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "S1_steady_idle_round_2k",
+        "p50_ns": 203.0,
+        "p95_ns": 271.0,
+        "p99_ns": 308.0,
+        "samples": 200,
+        "frame_class": "idle",
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "S1_segments_mount_then_commit",
+        "p50_ns": 1345400.0,
+        "p95_ns": 7384300.0,
+        "p99_ns": 7384300.0,
+        "samples": 10,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "first_frame_window_create",
+        "p50_ns": 3000.0,
+        "p95_ns": 7200.0,
+        "p99_ns": 8100.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "first_frame_window_resources",
+        "p50_ns": 142802900.0,
+        "p95_ns": 151841300.0,
+        "p99_ns": 151841300.0,
+        "samples": 60,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": null
+      },
+      {
+        "name": "W0_window_a_full_frame",
+        "p50_ns": 192000.0,
+        "p95_ns": 257562.0,
+        "p99_ns": 296450.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "W0_window_a_incremental_frame",
+        "p50_ns": 109300.0,
+        "p95_ns": 151850.0,
+        "p99_ns": 186030.0,
+        "samples": 200,
+        "frame_class": "incremental",
+        "uploaded_bytes": null,
+        "allocations": 6
+      },
+      {
+        "name": "W0_window_a_idle_round",
+        "p50_ns": 189.0,
+        "p95_ns": 246.0,
+        "p99_ns": 276.0,
+        "samples": 200,
+        "frame_class": "idle",
+        "uploaded_bytes": null,
+        "allocations": 0
+      },
+      {
+        "name": "W0_window_a_frame_with_second",
+        "p50_ns": 197875.0,
+        "p95_ns": 275887.0,
+        "p99_ns": 309512.0,
+        "samples": 200,
+        "frame_class": "bulk",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "W0_window_b_full_frame",
+        "p50_ns": 18173.0,
+        "p95_ns": 28107.0,
+        "p99_ns": 30689.0,
+        "samples": 200,
+        "frame_class": "full",
+        "uploaded_bytes": null,
+        "allocations": 2
+      },
+      {
+        "name": "W0_both_windows_round",
+        "p50_ns": 232650.0,
+        "p95_ns": 324462.0,
+        "p99_ns": 347637.0,
+        "samples": 200,
+        "frame_class": null,
+        "uploaded_bytes": null,
+        "allocations": 4
+      }
+    ]
+  },
+  "memory": {
+    "build": "perf-probe",
+    "features": [
+      "perf-probe"
+    ],
+    "text_slot_bytes": 72,
+    "benchmarks": [
+      {
+        "name": "containers_10k",
+        "nodes": 10002,
+        "live_bytes": 25382761,
+        "peak_bytes": 31597265,
+        "build_alloc_calls": 10252,
+        "bytes_per_node": 2537.768546290742,
+        "model_ratio": 3.862661409879363,
+        "allocation_factor": null,
+        "retained_bytes": 1344
+      },
+      {
+        "name": "boxes_10k",
+        "nodes": 10002,
+        "live_bytes": 38733149,
+        "peak_bytes": 39518189,
+        "build_alloc_calls": 20252,
+        "bytes_per_node": 3872.540391921615,
+        "model_ratio": 3.3155311574671367,
+        "allocation_factor": null,
+        "retained_bytes": 1287020
+      },
+      {
+        "name": "mixed_10k",
+        "nodes": 10002,
+        "live_bytes": 62980171,
+        "peak_bytes": 63765211,
+        "build_alloc_calls": 20274,
+        "bytes_per_node": 6296.75774845031,
+        "model_ratio": 4.220347016387607,
+        "allocation_factor": null,
+        "retained_bytes": 6819840
+      },
+      {
+        "name": "mixed_50k",
+        "nodes": 50002,
+        "live_bytes": 314447659,
+        "peak_bytes": 317591995,
+        "build_alloc_calls": 100321,
+        "bytes_per_node": 6288.701631934722,
+        "model_ratio": 4.214947474487079,
+        "allocation_factor": null,
+        "retained_bytes": 31765472
+      }
+    ]
+  },
+  "gpu": {
+    "build": "warp",
+    "features": [
+      "perf-probe"
+    ],
+    "adapter": "warp",
+    "adapter_name": "Microsoft Basic Render Driver",
+    "measured_frames": 30,
+    "fill_sweep": [
+      {
+        "name": "quad_overdraw_1",
+        "overdraw": 1,
+        "instances": 1,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 29181800,
+        "gpu_ns_p95": 36017300,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "quad_overdraw_2",
+        "overdraw": 2,
+        "instances": 2,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 55470300,
+        "gpu_ns_p95": 59638200,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "quad_overdraw_4",
+        "overdraw": 4,
+        "instances": 4,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 111554400,
+        "gpu_ns_p95": 117530200,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "quad_overdraw_8",
+        "overdraw": 8,
+        "instances": 8,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 226648900,
+        "gpu_ns_p95": 240073800,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "rounded_overdraw_1",
+        "overdraw": 1,
+        "instances": 1,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 29057800,
+        "gpu_ns_p95": 31694700,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "rounded_overdraw_2",
+        "overdraw": 2,
+        "instances": 2,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 56447200,
+        "gpu_ns_p95": 59894400,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "rounded_overdraw_4",
+        "overdraw": 4,
+        "instances": 4,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 111957000,
+        "gpu_ns_p95": 121690700,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "rounded_overdraw_8",
+        "overdraw": 8,
+        "instances": 8,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 222783000,
+        "gpu_ns_p95": 249842000,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "shadow_overdraw_1",
+        "overdraw": 1,
+        "instances": 1,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 37565500,
+        "gpu_ns_p95": 41012900,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "shadow_overdraw_2",
+        "overdraw": 2,
+        "instances": 2,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 72857300,
+        "gpu_ns_p95": 79195200,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "shadow_overdraw_4",
+        "overdraw": 4,
+        "instances": 4,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 145150100,
+        "gpu_ns_p95": 158227500,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "shadow_overdraw_8",
+        "overdraw": 8,
+        "instances": 8,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 287190100,
+        "gpu_ns_p95": 308859700,
+        "bytes_px": 128.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "clip_overdraw_1",
+        "overdraw": 1,
+        "instances": 1,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 149672900,
+        "gpu_ns_p95": 161682000,
+        "bytes_px": 560.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "clip_overdraw_2",
+        "overdraw": 2,
+        "instances": 2,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 303902500,
+        "gpu_ns_p95": 314052700,
+        "bytes_px": 560.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "clip_overdraw_4",
+        "overdraw": 4,
+        "instances": 4,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 613690800,
+        "gpu_ns_p95": 643716800,
+        "bytes_px": 560.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      },
+      {
+        "name": "clip_overdraw_8",
+        "overdraw": 8,
+        "instances": 8,
+        "draw_calls": 1,
+        "coverage_px": 8294400,
+        "gpu_ns_p50": 1242465300,
+        "gpu_ns_p95": 1270966200,
+        "bytes_px": 560.0,
+        "uploaded_bytes": 0,
+        "samples": 30
+      }
+    ]
+  },
+  "startup": {
+    "build": "perf-probe",
+    "features": [
+      "perf-probe"
+    ],
+    "subject": "ui_core_example_proxy",
+    "reason": "measured through crates/ui_core/examples/startup_probe because kytrix links llama_sys, which the perf gate does not build",
+    "samples_ok": 31,
+    "samples_failed": 0,
+    "present_basis": "mixed",
+    "first_frame_missing_glyphs": 0,
+    "first_frame_total_glyphs": 2000,
+    "first_frame_rasterized": 64,
+    "presented_ns": 322729600,
+    "cold": {
+      "samples": 1,
+      "submit_p50_ns": 314027200,
+      "submit_p95_ns": 314027200,
+      "presented_p50_ns": 322729600,
+      "presented_p95_ns": 322729600,
+      "present_samples": 1,
+      "submit_samples": 0
+    },
+    "warm": {
+      "samples": 30,
+      "submit_p50_ns": 285141600,
+      "submit_p95_ns": 353908800,
+      "presented_p50_ns": 296876000,
+      "presented_p95_ns": 376248600,
+      "present_samples": 18,
+      "submit_samples": 12
+    }
+  }
+}

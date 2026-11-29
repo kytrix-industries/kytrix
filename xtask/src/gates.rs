@@ -9,7 +9,11 @@
 //! exit code and elapsed time, and any failure makes the process exit non-zero
 //! with the failed commands named at the end.
 
+mod baseline;
+mod bench;
+mod docs;
 mod remote;
+mod startup;
 
 use std::{
     collections::VecDeque,
@@ -42,8 +46,18 @@ const UI_CORE_TEST_FEATURES: &str = "hud,test-support";
 /// historical `.review/p1-*` logs.
 const UI_CORE_TEST_SUPPORT: &str = "test-support";
 
+const UI_CORE_PROBE_FEATURE: &str = "perf-probe";
+
+const ALL_TARGETS: &[&str] = &["--all-targets"];
+
+const UI_CORE_LINT_TARGETS: &[&str] = &["--lib", "--tests", "--examples"];
+
+const UI_CORE_BENCH_TARGETS: &[&str] = &["--benches"];
+
 /// How long a remote run waits for the shared host lock by default.
 const DEFAULT_LOCK_TIMEOUT_SECS: u64 = 1800;
+
+const DEFAULT_BENCH_RUNS: u32 = 3;
 
 /// Output lines kept per stream for failure diagnostics; the log keeps it all.
 const HEAD_LINES: usize = 40;
@@ -67,6 +81,14 @@ impl Platform {
             "mac" => Some(Self::Mac),
             "linux" => Some(Self::Linux),
             _ => None,
+        }
+    }
+
+    fn local() -> Self {
+        match std::env::consts::OS {
+            "macos" => Self::Mac,
+            "linux" => Self::Linux,
+            _ => Self::Win,
         }
     }
 
@@ -105,8 +127,9 @@ enum Step {
     Layer,
     /// Release builds of the scope (plan §2.4, `.review/p1-gates.ps1`'s `release`).
     Release,
-    /// The `ui_core` perf bench, built but not run (`.review/p1-remote.ps1`'s `no-run-bench`).
     Bench,
+    Docs,
+    Startup,
     /// The `ui_core` acceptance harness in its headless CPU mode
     /// (`.review/p1-remote.ps1`'s `acceptance-cpu`).
     Accept,
@@ -122,6 +145,8 @@ impl Step {
             "layer" => Some(Self::Layer),
             "release" => Some(Self::Release),
             "bench" => Some(Self::Bench),
+            "docs" => Some(Self::Docs),
+            "startup" => Some(Self::Startup),
             "accept" => Some(Self::Accept),
             "all" => Some(Self::All),
             _ => None,
@@ -135,6 +160,8 @@ impl Step {
             Self::Layer => "layer",
             Self::Release => "release",
             Self::Bench => "bench",
+            Self::Docs => "docs",
+            Self::Startup => "startup",
             Self::Accept => "accept",
             Self::All => "all",
         }
@@ -243,11 +270,21 @@ struct CargoCommand {
     label: String,
     /// Arguments after `cargo`; `+nightly` comes first for fmt and clippy.
     args: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 impl CargoCommand {
     fn render(&self) -> String {
-        format!("cargo {}", self.args.join(" "))
+        let mut rendered = String::new();
+        for (name, value) in &self.env {
+            rendered.push_str(name);
+            rendered.push_str("='");
+            rendered.push_str(value);
+            rendered.push_str("' ");
+        }
+        rendered.push_str("cargo ");
+        rendered.push_str(&self.args.join(" "));
+        rendered
     }
 }
 
@@ -273,6 +310,10 @@ pub struct GatesConfig {
     log: Option<PathBuf>,
     remote_dir: Option<String>,
     lock_timeout_secs: u64,
+    record: bool,
+    dry_run: bool,
+    runs: u32,
+    notes: Vec<String>,
 }
 
 /// Parses the arguments of `cargo xtask gates`.
@@ -283,7 +324,11 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<GatesConfig,
     let mut log: Option<PathBuf> = None;
     let mut remote_dir: Option<String> = None;
     let mut lock_timeout_secs = DEFAULT_LOCK_TIMEOUT_SECS;
-    let mut seen = [false; 6];
+    let mut record = false;
+    let mut dry_run = false;
+    let mut runs: Option<u32> = None;
+    let mut notes: Vec<String> = Vec::new();
+    let mut seen = [false; 9];
 
     while let Some(argument) = args.next() {
         let (name, inline) = match argument.split_once('=') {
@@ -297,6 +342,9 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<GatesConfig,
             "--log" => Some(3),
             "--remote-dir" => Some(4),
             "--lock-timeout-secs" => Some(5),
+            "--record" => Some(6),
+            "--dry-run" => Some(7),
+            "--runs" => Some(8),
             _ => None,
         };
         // Last-wins would silently drop half of a mistyped invocation, so a
@@ -355,17 +403,73 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<GatesConfig,
                     .filter(|seconds| *seconds > 0)
                     .ok_or_else(|| GateError::InvalidLockTimeout(value.clone()))?;
             }
+            "--record" => {
+                if inline.is_some() {
+                    return Err(GateError::FlagValue("--record"));
+                }
+                record = true;
+            }
+            "--dry-run" => {
+                if inline.is_some() {
+                    return Err(GateError::FlagValue("--dry-run"));
+                }
+                dry_run = true;
+            }
+            "--runs" => {
+                let value = inline
+                    .or_else(|| args.next())
+                    .ok_or(GateError::MissingValue("--runs"))?;
+                runs = Some(
+                    value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .ok_or(GateError::InvalidRuns(value.clone()))?,
+                );
+            }
+            "--note" => {
+                let value = inline
+                    .or_else(|| args.next())
+                    .ok_or(GateError::MissingValue("--note"))?;
+                let text = value.trim();
+                if text.is_empty() {
+                    return Err(GateError::NoteEmpty);
+                }
+                notes.push(text.to_owned());
+            }
             other => return Err(GateError::UnknownOption(other.to_owned())),
         }
+    }
+
+    let step = step.ok_or(GateError::MissingOption("--step"))?;
+    let runs = runs.unwrap_or(DEFAULT_BENCH_RUNS);
+    if record && !matches!(step, Step::Bench | Step::Startup) {
+        return Err(GateError::FlagNeedsBenchOrStartup("--record"));
+    }
+    if dry_run && step != Step::Bench {
+        return Err(GateError::FlagNeedsBench("--dry-run"));
+    }
+    if record && dry_run {
+        return Err(GateError::RecordDryRun);
+    }
+    if seen[8] && step != Step::Bench {
+        return Err(GateError::FlagNeedsBench("--runs"));
+    }
+    if !notes.is_empty() && (!record || step != Step::Bench) {
+        return Err(GateError::NoteNeedsBenchRecord);
     }
 
     Ok(GatesConfig {
         platforms: platforms.ok_or(GateError::MissingOption("--platform"))?,
         scope: scope.ok_or(GateError::MissingOption("--scope"))?,
-        step: step.ok_or(GateError::MissingOption("--step"))?,
+        step,
         log,
         remote_dir,
         lock_timeout_secs,
+        record,
+        dry_run,
+        runs,
+        notes,
     })
 }
 
@@ -424,7 +528,11 @@ pub fn run(root: &Path, config: &GatesConfig) -> Result<bool, GateError> {
         &format!("   log:      {}", log_path.display()),
     );
 
-    let remote_names = if plans.iter().any(|plan| plan.platform.ssh_host().is_some()) {
+    let local_platform = Platform::local();
+    let remote_names = if plans
+        .iter()
+        .any(|plan| plan.platform != local_platform && plan.platform.ssh_host().is_some())
+    {
         Some(remote_names(config, root)?)
     } else {
         None
@@ -432,8 +540,8 @@ pub fn run(root: &Path, config: &GatesConfig) -> Result<bool, GateError> {
 
     for plan in &plans {
         let host = match plan.platform.ssh_host() {
-            Some(host) => format!(" (ssh {host})"),
-            None => String::new(),
+            Some(host) if plan.platform != local_platform => format!(" (ssh {host})"),
+            _ => String::new(),
         };
         output.line(
             StreamKind::Stdout,
@@ -447,21 +555,51 @@ pub fn run(root: &Path, config: &GatesConfig) -> Result<bool, GateError> {
         }
     }
 
-    let mut results: Vec<GateResult> = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        let platform_results = match plan.platform {
-            Platform::Win => run_local_plan(root, plan, &output)?,
-            Platform::Mac | Platform::Linux => {
+    if config.step == Step::Docs {
+        let report = docs::check_section_references(root)?;
+        report.render(&output);
+        let matrix = docs::check_semantics_matrix(root)?;
+        matrix.render(&output);
+        let research = docs::check_cited_documents(root)?;
+        research.render(&output);
+        let missing = report.missing_gate_sections().to_vec();
+        if !missing.is_empty() {
+            return Err(GateError::DesignAnchors {
+                path: docs::design_doc_path(root),
+                missing,
+            });
+        }
+        if matrix.entries != docs::SEMANTICS_MATRIX_ENTRIES {
+            return Err(GateError::SemanticsMatrixEntries {
+                path: docs::semantics_matrix_path(root),
+                found: matrix.entries,
+                expected: docs::SEMANTICS_MATRIX_ENTRIES,
+            });
+        }
+    }
+
+    let mut results: Vec<GateResult> = Vec::with_capacity(plans.len() + 1);
+    if config.step == Step::Startup {
+        results.extend(startup::run(root, &output, config)?);
+    } else if config.step == Step::Bench {
+        results.extend(bench::run(root, &output, config)?);
+    } else {
+        for plan in &plans {
+            let platform_results = if plan.platform == local_platform {
+                run_local_plan(root, plan, &output)?
+            } else if plan.platform.ssh_host().is_some() {
                 let names = remote_names
                     .as_ref()
                     .ok_or(GateError::NotRemote(plan.platform.name()))?;
                 remote::run(root, plan, config, names, &output)?
+            } else {
+                return Err(GateError::NotRemote(plan.platform.name()));
+            };
+            for result in &platform_results {
+                print_result(&output, result);
             }
-        };
-        for result in &platform_results {
-            print_result(&output, result);
+            results.extend(platform_results);
         }
-        results.extend(platform_results);
     }
 
     print_summary(&output, &results, started.elapsed(), &log_path);
@@ -483,7 +621,6 @@ fn all_passed(results: &[GateResult]) -> bool {
     !results.is_empty() && results.iter().all(|result| result.exit_code == Some(0))
 }
 
-/// Executes the local Windows plan.
 fn run_local_plan(
     root: &Path,
     plan: &PlatformPlan,
@@ -501,7 +638,14 @@ fn run_local_plan(
                 command.render()
             ),
         );
-        let process = stream_command("cargo", &command.args, root, Stdio::null(), output)?;
+        let process = stream_command(
+            "cargo",
+            &command.args,
+            &command.env,
+            root,
+            Stdio::null(),
+            output,
+        )?;
         results.push(GateResult {
             platform: plan.platform,
             label: command.label.clone(),
@@ -526,9 +670,9 @@ struct GateResult {
 /// Whether a step has anything to run on `platform`.
 fn step_runs_on(step: Step, platform: Platform) -> bool {
     match step {
-        Step::Fast => platform == Platform::Win,
+        Step::Fast | Step::Bench | Step::Startup => platform == Platform::Win,
         Step::Quick => platform != Platform::Win,
-        Step::Layer | Step::Release | Step::Bench | Step::Accept | Step::All => true,
+        Step::Layer | Step::Release | Step::Docs | Step::Accept | Step::All => true,
     }
 }
 
@@ -547,14 +691,17 @@ fn build_plan(config: &GatesConfig) -> Result<Vec<PlatformPlan>, GateError> {
         .filter(|platform| step_runs_on(config.step, *platform))
         .collect::<Vec<_>>();
     match config.step {
-        Step::Fast if platforms.is_empty() => return Err(GateError::FastNeedsLocalWindows),
+        Step::Fast | Step::Bench | Step::Startup if platforms.is_empty() => {
+            return Err(GateError::LocalOnlyStep(config.step.name()));
+        }
         Step::Quick if platforms.is_empty() => return Err(GateError::QuickNeedsRemote),
         _ => {}
     }
-    // `bench` and `accept` drive `ui_core`'s perf bench and acceptance harness;
-    // there is nothing for them to run on another crate, so a scope without
-    // `ui_core` is rejected instead of producing an empty plan.
-    if matches!(config.step, Step::Bench | Step::Accept) && !config.scope.includes(UI_CORE) {
+    if matches!(
+        config.step,
+        Step::Bench | Step::Docs | Step::Startup | Step::Accept
+    ) && !config.scope.includes(UI_CORE)
+    {
         return Err(GateError::StepNeedsUiCore(config.step.name()));
     }
 
@@ -592,11 +739,14 @@ fn commands_for(step: Step, platform: Platform, scope: &Scope) -> Vec<CargoComma
                 commands.push(CargoCommand {
                     label: format!("release({KYTRIX})"),
                     args: release_args(&packages, false),
+                    env: Vec::new(),
                 });
             }
         }
         Step::Release => commands.extend(release_commands(scope)),
-        Step::Bench => commands.extend(bench_commands()),
+        Step::Bench => commands.extend(bench::cargo_commands()),
+        Step::Docs => commands.extend(docs::commands()),
+        Step::Startup => {}
         Step::Accept => commands.extend(accept_commands()),
     }
 
@@ -604,22 +754,29 @@ fn commands_for(step: Step, platform: Platform, scope: &Scope) -> Vec<CargoComma
 }
 
 fn check_commands(scope: &Scope) -> Vec<CargoCommand> {
-    let mut commands = Vec::with_capacity(2);
+    let mut commands = Vec::with_capacity(3);
     if let Some(packages) = scope.default_feature_packages() {
         commands.push(CargoCommand {
             label: "check".to_owned(),
-            args: check_args(&packages, false),
+            args: check_args(&packages, ALL_TARGETS, FeatureSelection::Default),
+            env: Vec::new(),
         });
     }
     if scope.includes(UI_CORE) {
-        // `--all-features` is not optional here: `ui_core`'s unit tests use
-        // `test-support` APIs (`Window::instance_buffer`, the fixture seams), so
-        // a default-feature `--all-targets` check cannot compile on any platform.
-        // `.review/p1-remote.ps1`'s check step passed the same flag.
         let ui_core = PackageSelection::Crates(vec![UI_CORE.to_owned()]);
         commands.push(CargoCommand {
             label: "check(ui_core,all-features)".to_owned(),
-            args: check_args(&ui_core, true),
+            args: check_args(&ui_core, UI_CORE_LINT_TARGETS, FeatureSelection::All),
+            env: Vec::new(),
+        });
+        commands.push(CargoCommand {
+            label: "check(ui_core,benches,perf-probe)".to_owned(),
+            args: check_args(
+                &ui_core,
+                UI_CORE_BENCH_TARGETS,
+                FeatureSelection::NoDefaultProbe,
+            ),
+            env: Vec::new(),
         });
     }
     commands
@@ -630,16 +787,19 @@ fn gate_commands(scope: &Scope, gui_smoke: bool) -> Vec<CargoCommand> {
     let mut commands = vec![CargoCommand {
         label: "fmt".to_owned(),
         args: fmt_args(scope),
+        env: Vec::new(),
     }];
 
     if let Some(packages) = scope.default_feature_packages() {
         commands.push(CargoCommand {
             label: "clippy".to_owned(),
-            args: clippy_args(&packages, false),
+            args: clippy_args(&packages, ALL_TARGETS, FeatureSelection::Default),
+            env: Vec::new(),
         });
         commands.push(CargoCommand {
             label: "test".to_owned(),
             args: test_args(&packages, None),
+            env: Vec::new(),
         });
     }
 
@@ -647,11 +807,22 @@ fn gate_commands(scope: &Scope, gui_smoke: bool) -> Vec<CargoCommand> {
         let ui_core = PackageSelection::Crates(vec![UI_CORE.to_owned()]);
         commands.push(CargoCommand {
             label: "clippy(ui_core,all-features)".to_owned(),
-            args: clippy_args(&ui_core, true),
+            args: clippy_args(&ui_core, UI_CORE_LINT_TARGETS, FeatureSelection::All),
+            env: Vec::new(),
+        });
+        commands.push(CargoCommand {
+            label: "clippy(ui_core,benches,perf-probe)".to_owned(),
+            args: clippy_args(
+                &ui_core,
+                UI_CORE_BENCH_TARGETS,
+                FeatureSelection::NoDefaultProbe,
+            ),
+            env: Vec::new(),
         });
         commands.push(CargoCommand {
             label: format!("test(ui_core,{UI_CORE_TEST_FEATURES})"),
             args: test_args(&ui_core, Some(UI_CORE_TEST_FEATURES)),
+            env: Vec::new(),
         });
         let mut snapshot = test_args(&ui_core, Some(UI_CORE_TEST_SUPPORT));
         snapshot.push("--test".to_owned());
@@ -659,6 +830,7 @@ fn gate_commands(scope: &Scope, gui_smoke: bool) -> Vec<CargoCommand> {
         commands.push(CargoCommand {
             label: "snapshot".to_owned(),
             args: snapshot,
+            env: Vec::new(),
         });
 
         if gui_smoke {
@@ -669,6 +841,7 @@ fn gate_commands(scope: &Scope, gui_smoke: bool) -> Vec<CargoCommand> {
             commands.push(CargoCommand {
                 label: "gui-smoke".to_owned(),
                 args: gui_smoke,
+                env: Vec::new(),
             });
         }
     }
@@ -683,6 +856,7 @@ fn release_commands(scope: &Scope) -> Vec<CargoCommand> {
         commands.push(CargoCommand {
             label: "release".to_owned(),
             args: release_args(&packages, false),
+            env: Vec::new(),
         });
     }
     if scope.includes(UI_CORE) {
@@ -692,17 +866,10 @@ fn release_commands(scope: &Scope) -> Vec<CargoCommand> {
         commands.push(CargoCommand {
             label: "release(ui_core,all-features)".to_owned(),
             args: release_args(&ui_core, true),
+            env: Vec::new(),
         });
     }
     commands
-}
-
-/// The `--step bench` set: the perf bench the P1/P2 scripts built but did not run.
-fn bench_commands() -> Vec<CargoCommand> {
-    vec![CargoCommand {
-        label: "bench(ui_core,perf)".to_owned(),
-        args: bench_args(),
-    }]
 }
 
 /// The `--step accept` set: the headless CPU acceptance harness.
@@ -719,6 +886,7 @@ fn accept_commands() -> Vec<CargoCommand> {
             "--".to_owned(),
             "cpu".to_owned(),
         ],
+        env: Vec::new(),
     }]
 }
 
@@ -732,29 +900,56 @@ fn fmt_args(scope: &Scope) -> Vec<String> {
     args
 }
 
-fn check_args(packages: &PackageSelection, all_features: bool) -> Vec<String> {
+fn check_args(
+    packages: &PackageSelection,
+    targets: &[&str],
+    features: FeatureSelection,
+) -> Vec<String> {
     let mut args = vec!["check".to_owned()];
     packages.push_args(&mut args);
-    args.push("--all-targets".to_owned());
-    if all_features {
-        args.push("--all-features".to_owned());
+    for target in targets {
+        args.push((*target).to_owned());
     }
+    features.push_args(&mut args);
     args
 }
 
-fn clippy_args(packages: &PackageSelection, all_features: bool) -> Vec<String> {
+fn clippy_args(
+    packages: &PackageSelection,
+    targets: &[&str],
+    features: FeatureSelection,
+) -> Vec<String> {
     let mut args = vec![NIGHTLY.to_owned(), "clippy".to_owned()];
     packages.push_args(&mut args);
-    args.push("--all-targets".to_owned());
-    // `--all-features` is a superset of `hud,test-support`; it is what the P1/P2
-    // baselines ran for `ui_core`, so `ui_core` keeps that coverage here.
-    if all_features {
-        args.push("--all-features".to_owned());
+    for target in targets {
+        args.push((*target).to_owned());
     }
+    features.push_args(&mut args);
     for argument in ["--", "-D", "warnings"] {
         args.push(argument.to_owned());
     }
     args
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FeatureSelection {
+    Default,
+    All,
+    NoDefaultProbe,
+}
+
+impl FeatureSelection {
+    fn push_args(self, args: &mut Vec<String>) {
+        match self {
+            Self::Default => {}
+            Self::All => args.push("--all-features".to_owned()),
+            Self::NoDefaultProbe => {
+                args.push("--no-default-features".to_owned());
+                args.push("--features".to_owned());
+                args.push(UI_CORE_PROBE_FEATURE.to_owned());
+            }
+        }
+    }
 }
 
 fn release_args(packages: &PackageSelection, all_features: bool) -> Vec<String> {
@@ -763,18 +958,6 @@ fn release_args(packages: &PackageSelection, all_features: bool) -> Vec<String> 
     args.push("--release".to_owned());
     if all_features {
         args.push("--all-features".to_owned());
-    }
-    args
-}
-
-fn bench_args() -> Vec<String> {
-    let mut args = vec!["bench".to_owned()];
-    let ui_core = PackageSelection::Crates(vec![UI_CORE.to_owned()]);
-    ui_core.push_args(&mut args);
-    args.push("--features".to_owned());
-    args.push(UI_CORE_TEST_SUPPORT.to_owned());
-    for argument in ["--bench", "perf", "--no-run"] {
-        args.push(argument.to_owned());
     }
     args
 }
@@ -885,11 +1068,6 @@ fn sanitize_branch(branch: &str) -> Option<String> {
     (!name.is_empty() && name.len() <= 64).then(|| name.to_owned())
 }
 
-/// The main checkout's `.review` directory, which is where gate evidence lives.
-///
-/// Agent worktrees sit at `<main>/.agents/worktrees/<name>` and are real checkouts
-/// of this repository, but the evidence directory belongs to the repository as a
-/// whole and is shared by every worktree, so the run has to look through them.
 fn review_directory(root: &Path) -> PathBuf {
     let worktrees = root.parent();
     let agents = worktrees.and_then(Path::parent);
@@ -996,6 +1174,7 @@ struct ProcessOutput {
 fn stream_command(
     program: &str,
     args: &[String],
+    env: &[(String, String)],
     cwd: &Path,
     stdin: Stdio,
     output: &Output,
@@ -1008,6 +1187,9 @@ fn stream_command(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
     let mut child = command.spawn().map_err(|source| GateError::Spawn {
         program: program.to_owned(),
         source,
@@ -1108,6 +1290,7 @@ struct OutputState {
     log_error: Option<io::Error>,
     heads: Heads,
     markers: Vec<RemoteMarker>,
+    capture: Option<String>,
 }
 
 impl Output {
@@ -1118,6 +1301,7 @@ impl Output {
                 log_error: None,
                 heads: Heads::default(),
                 markers: Vec::new(),
+                capture: None,
             }),
         }
     }
@@ -1144,6 +1328,12 @@ impl Output {
         }
 
         let mut state = self.state();
+        if let Some(capture) = &mut state.capture
+            && kind == StreamKind::Stdout
+        {
+            capture.push_str(text);
+            capture.push('\n');
+        }
         if kind == StreamKind::Stdout
             && let Some(marker) = remote::parse_marker(text)
         {
@@ -1187,6 +1377,14 @@ impl Output {
     fn take_log_error(&self) -> Option<io::Error> {
         self.state().log_error.take()
     }
+
+    fn start_capture(&self) {
+        self.state().capture = Some(String::new());
+    }
+
+    fn take_capture(&self) -> Option<String> {
+        self.state().capture.take()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1197,11 +1395,29 @@ pub enum GateError {
     MissingValue(&'static str),
     #[error("option `{0}` was given more than once; pass it once")]
     DuplicateOption(String),
+    #[error("flag `{0}` takes no value")]
+    FlagValue(&'static str),
+    #[error("`{0}` only applies to `--step bench`")]
+    FlagNeedsBench(&'static str),
+    #[error("`{0}` applies only to `--step bench` or `--step startup`")]
+    FlagNeedsBenchOrStartup(&'static str),
+    #[error(
+        "`--record` cannot be combined with `--dry-run`: a dry run plans the record but writes nothing"
+    )]
+    RecordDryRun,
+    #[error("invalid `--runs` `{0}`: expected a positive whole number of bench rounds")]
+    InvalidRuns(String),
+    #[error("`--note` needs a non-empty text; it becomes a baseline meta note")]
+    NoteEmpty,
+    #[error("`--note` applies only to `--step bench --record`; no other step writes meta notes")]
+    NoteNeedsBenchRecord,
     #[error("unknown option `{0}`")]
     UnknownOption(String),
     #[error("unknown platform `{0}`; expected win, mac, linux, or all")]
     InvalidPlatform(String),
-    #[error("unknown step `{0}`; expected fast, quick, layer, release, bench, accept, or all")]
+    #[error(
+        "unknown step `{0}`; expected fast, quick, layer, release, bench, docs, startup, accept, or all"
+    )]
     InvalidStep(String),
     #[error("`--scope` names no crate; pass a comma separated crate list or `all`")]
     EmptyScope,
@@ -1214,17 +1430,198 @@ pub enum GateError {
     #[error("invalid `--lock-timeout-secs` `{0}`: expected a positive whole number of seconds")]
     InvalidLockTimeout(String),
     #[error(
-        "step `fast` runs only on the local Windows host; use `--platform win`, or a remote-capable step (`quick`, `layer`, `all`, `release`, `bench`, `accept`) for the other hosts"
+        "step `{0}` runs only on the local Windows host; use `--platform win`, or a remote-capable step (`quick`, `layer`, `all`, `release`, `docs`) for the other hosts"
     )]
-    FastNeedsLocalWindows,
+    LocalOnlyStep(&'static str),
     #[error(
-        "step `quick` covers only the remote hosts; the local Windows host has no quick step, so use `fast`, `layer`, `all`, `release`, `bench`, or `accept`"
+        "step `quick` covers only the remote hosts; the local Windows host has no quick step, so use `fast`, `layer`, `all`, `release`, `docs`, `bench`, or `startup`"
     )]
     QuickNeedsRemote,
-    #[error("step `{0}` runs the `ui_core` harness; include `ui_core` in `--scope`")]
+    #[error("step `{0}` runs against `ui_core`; include `ui_core` in `--scope`")]
     StepNeedsUiCore(&'static str),
     #[error(transparent)]
     Git(io::Error),
+    #[error("`git rev-parse HEAD` failed in `{root}` ({exit})")]
+    GitRevision { root: PathBuf, exit: String },
+    #[error("`git status --porcelain` failed in `{root}` ({exit})")]
+    GitStatus { root: PathBuf, exit: String },
+    #[error("could not read the perf baseline `{path}`: {source}")]
+    BaselineRead { path: PathBuf, source: io::Error },
+    #[error("could not parse the perf baseline `{path}`: {source}")]
+    BaselineParse {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("the perf baseline `{path}` has schema version {found}; expected {expected}")]
+    BaselineSchema {
+        path: PathBuf,
+        found: u32,
+        expected: u32,
+    },
+    #[error(
+        "the perf baseline `{path}` labels section `{section}` as build `{found}`; expected `{expected}`"
+    )]
+    BaselineBuildLabel {
+        path: PathBuf,
+        section: &'static str,
+        found: &'static str,
+        expected: &'static str,
+    },
+    #[error("could not serialize the perf baseline `{path}`: {source}")]
+    BaselineSerialize {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("could not write the perf baseline `{path}`: {source}")]
+    BaselineWrite { path: PathBuf, source: io::Error },
+    #[error(
+        "the perf baseline `{path}` section `{section}` must list the criterion benchmarks {expected:?}; found {found:?}"
+    )]
+    BaselineCriterionSet {
+        path: PathBuf,
+        section: &'static str,
+        found: Vec<String>,
+        expected: Vec<String>,
+    },
+    #[error(
+        "the perf baseline `{path}` section `{section}` lists features {found:?}; that section is recorded with {expected:?}"
+    )]
+    BaselineFeatures {
+        path: PathBuf,
+        section: &'static str,
+        found: Vec<String>,
+        expected: Vec<String>,
+    },
+    #[error("the {target} bench disagrees with itself across runs on `{name}` field `{field}`")]
+    BenchInconsistent {
+        target: &'static str,
+        name: String,
+        field: &'static str,
+    },
+    #[error("an overhead sampling command failed: `{command}` ({exit})")]
+    OverheadCommand { command: String, exit: String },
+    #[error("the {target} bench printed no machine-readable output; expected {expected}")]
+    BenchNoOutput {
+        target: &'static str,
+        expected: &'static str,
+    },
+    #[error("the {target} bench printed no records at all; the baseline would be empty")]
+    BenchEmpty { target: &'static str },
+    #[error("the {target} bench printed a line the gate cannot parse: {line}")]
+    BenchLine { target: &'static str, line: String },
+    #[error("the {target} bench output is missing the field `{field}`")]
+    BenchField {
+        target: &'static str,
+        field: &'static str,
+    },
+    #[error("the {target} bench output has an invalid value for `{field}`: `{value}`")]
+    BenchValue {
+        target: &'static str,
+        field: &'static str,
+        value: String,
+    },
+    #[error("the {target} bench printed JSON the gate cannot parse: {source}")]
+    BenchJson {
+        target: &'static str,
+        source: serde_json::Error,
+    },
+    #[error("the {target} bench reports schema `{found}`; expected `{expected}`")]
+    BenchSchema {
+        target: &'static str,
+        found: String,
+        expected: &'static str,
+    },
+    #[error("the {target} bench repeats the name `{name}`; every measured name must be unique")]
+    BenchDuplicate { target: &'static str, name: String },
+    #[error(
+        "the perf recording is missing {count} {build} criterion benchmark(s): {names:?}",
+        count = names.len()
+    )]
+    RecordCriterionMissing {
+        build: &'static str,
+        names: Vec<String>,
+    },
+    #[error(
+        "the perf recording has no {section} measurements; nothing was measured for that section"
+    )]
+    RecordSectionEmpty { section: &'static str },
+    #[error("the perf recording is missing the {section} field `{field}`")]
+    RecordMissing {
+        section: &'static str,
+        field: &'static str,
+    },
+    #[error(
+        "the {target} recording is missing {count} expected scene(s): {names:?}; the bench ran only part of the scenario set",
+        count = names.len()
+    )]
+    RecordSceneMissing {
+        target: &'static str,
+        names: Vec<String>,
+    },
+    #[error(
+        "the recorded startup section is missing the first_frame field(s) {fields:?}; run `cargo run -p xtask -- gates --platform win --scope ui_core --step startup --record` again"
+    )]
+    RecordStartupMissing { fields: Vec<&'static str> },
+    #[error("the gpu gate measured {found} frames; the gate needs at least {minimum}")]
+    RecordGpuFrames { found: u32, minimum: u32 },
+    #[error("the gpu gate printed no adapter name; a real DXGI adapter description is required")]
+    RecordGpuAdapterName,
+    #[error("the gpu record `{name}` violates `{rule}`")]
+    RecordGpuRule { name: String, rule: &'static str },
+    #[error(
+        "could not read the design document `{path}`: {source}; `.docs/perf-redesign/` must be committed (the `.gitignore` unignores the gate documents)"
+    )]
+    DesignDocRead { path: PathBuf, source: io::Error },
+    #[error(
+        "could not read the semantics matrix `{path}`: {source}; the P0 deliverable `.docs/perf-redesign/semantics-matrix.md` must be committed"
+    )]
+    SemanticsMatrixRead { path: PathBuf, source: io::Error },
+    #[error(
+        "could not read the cited document `{path}`: {source}; the design document cites `.docs/perf-redesign/baseline.md` and the five `research-*.md` reports, so they must be committed (the `.gitignore` unignores them)"
+    )]
+    CitedDocRead { path: PathBuf, source: io::Error },
+    #[error(
+        "the semantics matrix `{path}` registers {found} entries; the design `§4.7` registers {expected}"
+    )]
+    SemanticsMatrixEntries {
+        path: PathBuf,
+        found: usize,
+        expected: usize,
+    },
+    #[error(
+        "the design document `{path}` is missing the section(s) {missing:?}; the gate steps implement those sections, so a renumbering must update `xtask/src/gates/docs.rs`"
+    )]
+    DesignAnchors {
+        path: PathBuf,
+        missing: Vec<&'static str>,
+    },
+    #[error(
+        "the `ui_core` example `{example}` could not be built ({exit}); it is added by the startup work package (examples/startup_probe.rs)"
+    )]
+    StartupProbeBuild { example: &'static str, exit: String },
+    #[error(
+        "cargo reported a successful build but `{0}` does not exist; the `startup_probe` example must produce that binary"
+    )]
+    StartupProbeMissing(PathBuf),
+    #[error("could not start `{program}`: {source}")]
+    StartupSpawn { program: String, source: io::Error },
+    #[error("could not wait for `{program}`: {source}")]
+    StartupWait { program: String, source: io::Error },
+    #[error("startup sample {sample} did not exit within {timeout_secs}s")]
+    StartupTimeout { sample: usize, timeout_secs: u64 },
+    #[error("startup sample {sample} exited with {exit}; stderr:\n{stderr}")]
+    StartupExit {
+        sample: usize,
+        exit: String,
+        stderr: String,
+    },
+    #[error("the startup sample {sample} is not valid JSON: {source}")]
+    StartupJson {
+        sample: usize,
+        source: serde_json::Error,
+    },
+    #[error("the startup_probe protocol was violated: {0}")]
+    StartupProtocol(String),
     #[error(
         "the checkout is on a detached HEAD; pass `--remote-dir <name>` to name the remote scratch branch"
     )]
@@ -1252,7 +1649,9 @@ pub enum GateError {
     ScriptWrite { path: PathBuf, source: io::Error },
     #[error("could not read the remote script `{path}`: {source}")]
     ScriptOpen { path: PathBuf, source: io::Error },
-    #[error("platform `{0}` runs on the local host and has no ssh gate runner")]
+    #[error(
+        "platform `{0}` does not run on this host: it has no ssh gate runner here and this checkout does not identify as that platform"
+    )]
     NotRemote(&'static str),
     #[error("git push to `{remote}` failed for branch `{branch}` ({exit})")]
     PushFailed {
@@ -1327,7 +1726,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_core_adds_the_feature_sets_and_the_snapshot_suite() {
+    fn ui_core_adds_the_feature_sets_the_bench_lint_and_the_snapshot_suite() {
         let config = fast_scope("ui_core");
         assert_eq!(
             rendered_plan(&config),
@@ -1335,13 +1734,40 @@ mod tests {
                 Platform::Win,
                 vec![
                     "cargo +nightly fmt --check -p ui_core".to_owned(),
-                    "cargo +nightly clippy -p ui_core --all-targets --all-features -- -D warnings"
+                    "cargo +nightly clippy -p ui_core --lib --tests --examples --all-features -- -D warnings"
+                        .to_owned(),
+                    "cargo +nightly clippy -p ui_core --benches --no-default-features --features perf-probe -- -D warnings"
                         .to_owned(),
                     "cargo test -p ui_core --features hud,test-support".to_owned(),
                     "cargo test -p ui_core --features test-support --test snapshot".to_owned(),
                 ]
             )]
         );
+    }
+
+    #[test]
+    fn the_ui_core_gates_never_build_the_benches_with_all_features() {
+        for (step, platform) in [("fast", "win"), ("quick", "linux")] {
+            let config = parse(&["--platform", platform, "--scope", "ui_core", "--step", step])
+                .expect("parse the gate run");
+            let commands = rendered_plan(&config);
+            let rendered = commands
+                .iter()
+                .flat_map(|(_, commands)| commands.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                rendered.iter().any(|command| command
+                    .contains("--benches --no-default-features --features perf-probe")),
+                "step `{step}` must check the ui_core benches in the probe build: {rendered:?}"
+            );
+            assert!(
+                !rendered
+                    .iter()
+                    .any(|command| command.contains("--all-targets --all-features")),
+                "step `{step}` must not combine --all-targets with --all-features: {rendered:?}"
+            );
+        }
     }
 
     #[test]
@@ -1355,7 +1781,9 @@ mod tests {
                     "cargo +nightly fmt --check -p ui_core -p xtask".to_owned(),
                     "cargo +nightly clippy -p xtask --all-targets -- -D warnings".to_owned(),
                     "cargo test -p xtask".to_owned(),
-                    "cargo +nightly clippy -p ui_core --all-targets --all-features -- -D warnings"
+                    "cargo +nightly clippy -p ui_core --lib --tests --examples --all-features -- -D warnings"
+                        .to_owned(),
+                    "cargo +nightly clippy -p ui_core --benches --no-default-features --features perf-probe -- -D warnings"
                         .to_owned(),
                     "cargo test -p ui_core --features hud,test-support".to_owned(),
                     "cargo test -p ui_core --features test-support --test snapshot".to_owned(),
@@ -1375,7 +1803,8 @@ mod tests {
                     "cargo +nightly fmt --check --all".to_owned(),
                     "cargo +nightly clippy --workspace --exclude ui_core --all-targets -- -D warnings".to_owned(),
                     "cargo test --workspace --exclude ui_core".to_owned(),
-                    "cargo +nightly clippy -p ui_core --all-targets --all-features -- -D warnings".to_owned(),
+                    "cargo +nightly clippy -p ui_core --lib --tests --examples --all-features -- -D warnings".to_owned(),
+                    "cargo +nightly clippy -p ui_core --benches --no-default-features --features perf-probe -- -D warnings".to_owned(),
                     "cargo test -p ui_core --features hud,test-support".to_owned(),
                     "cargo test -p ui_core --features test-support --test snapshot".to_owned(),
                 ]
@@ -1418,6 +1847,7 @@ mod tests {
                 [
                     "fmt",
                     "clippy(ui_core,all-features)",
+                    "clippy(ui_core,benches,perf-probe)",
                     "test(ui_core,hud,test-support)",
                     "snapshot",
                     "gui-smoke"
@@ -1478,25 +1908,88 @@ mod tests {
     }
 
     #[test]
-    fn the_bench_step_builds_the_ui_core_perf_bench() {
-        let config = parse(&[
-            "--platform",
-            "linux",
-            "--scope",
-            "ui_core",
-            "--step",
-            "bench",
-        ])
-        .expect("parse the bench run");
+    fn the_bench_step_runs_both_perf_builds_then_the_probe_benches_and_the_gpu_gate() {
+        let config = parse(&["--platform", "win", "--scope", "ui_core", "--step", "bench"])
+            .expect("parse the bench run");
         assert_eq!(
             rendered_plan(&config),
             [(
-                Platform::Linux,
+                Platform::Win,
                 vec![
-                    "cargo bench -p ui_core --features test-support --bench perf --no-run"
-                        .to_owned()
+                    "cargo bench -p ui_core --no-default-features --bench perf -- --save-baseline p0-anchor".to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe --bench perf -- --baseline p0-anchor"
+                        .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe --bench scenes"
+                        .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame"
+                        .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory"
+                        .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench"
+                        .to_owned(),
+                    "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp"
+                        .to_owned(),
                 ]
             )]
+        );
+    }
+
+    #[test]
+    fn the_bench_and_startup_steps_run_only_on_the_local_windows_host() {
+        for step in ["bench", "startup"] {
+            let all = parse(&["--platform", "all", "--scope", "ui_core", "--step", step])
+                .expect("parse the run");
+            assert_eq!(
+                build_plan(&all)
+                    .expect("build the gate plan")
+                    .iter()
+                    .map(|plan| plan.platform)
+                    .collect::<Vec<_>>(),
+                [Platform::Win],
+                "step `{step}` must not schedule a remote host"
+            );
+            let remote = parse(&["--platform", "linux", "--scope", "ui_core", "--step", step])
+                .expect("parse the run");
+            assert!(
+                matches!(
+                    build_plan(&remote),
+                    Err(GateError::LocalOnlyStep(needed)) if needed == step
+                ),
+                "step `{step}` on a remote host must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn the_startup_step_has_no_cargo_commands() {
+        let config = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "startup",
+        ])
+        .expect("parse the startup run");
+        assert_eq!(rendered_plan(&config), [(Platform::Win, Vec::new())]);
+    }
+
+    #[test]
+    fn the_docs_step_documents_ui_core_and_xtask_on_every_platform() {
+        let config = parse(&["--platform", "all", "--scope", "ui_core", "--step", "docs"])
+            .expect("parse the docs run");
+        let commands = vec![
+            "RUSTDOCFLAGS='-D warnings' cargo doc -p ui_core --no-deps --features perf-probe"
+                .to_owned(),
+            "cargo doc -p xtask --no-deps".to_owned(),
+        ];
+        assert_eq!(
+            rendered_plan(&config),
+            [
+                (Platform::Win, commands.clone()),
+                (Platform::Mac, commands.clone()),
+                (Platform::Linux, commands),
+            ]
         );
     }
 
@@ -1524,7 +2017,7 @@ mod tests {
 
     #[test]
     fn the_ui_core_harness_steps_need_ui_core_in_scope() {
-        for step in ["bench", "accept"] {
+        for step in ["bench", "docs", "startup", "accept"] {
             let config = parse(&["--platform", "win", "--scope", "xtask", "--step", step])
                 .expect("parse the run");
             assert!(
@@ -1546,11 +2039,19 @@ mod tests {
             [
                 (
                     Platform::Mac,
-                    vec!["cargo check -p ui_core --all-targets --all-features".to_owned()]
+                    vec![
+                        "cargo check -p ui_core --lib --tests --examples --all-features".to_owned(),
+                        "cargo check -p ui_core --benches --no-default-features --features perf-probe"
+                            .to_owned(),
+                    ]
                 ),
                 (
                     Platform::Linux,
-                    vec!["cargo check -p ui_core --all-targets --all-features".to_owned()]
+                    vec![
+                        "cargo check -p ui_core --lib --tests --examples --all-features".to_owned(),
+                        "cargo check -p ui_core --benches --no-default-features --features perf-probe"
+                            .to_owned(),
+                    ]
                 ),
             ]
         );
@@ -1579,7 +2080,9 @@ mod tests {
                 Platform::Mac,
                 vec![
                     "cargo check --workspace --exclude ui_core --all-targets".to_owned(),
-                    "cargo check -p ui_core --all-targets --all-features".to_owned(),
+                    "cargo check -p ui_core --lib --tests --examples --all-features".to_owned(),
+                    "cargo check -p ui_core --benches --no-default-features --features perf-probe"
+                        .to_owned(),
                 ]
             )]
         );
@@ -1607,9 +2110,12 @@ mod tests {
             [Platform::Win, Platform::Mac, Platform::Linux]
         );
         let remote = [
-            "cargo check -p ui_core --all-targets --all-features".to_owned(),
+            "cargo check -p ui_core --lib --tests --examples --all-features".to_owned(),
+            "cargo check -p ui_core --benches --no-default-features --features perf-probe".to_owned(),
             "cargo +nightly fmt --check -p ui_core".to_owned(),
-            "cargo +nightly clippy -p ui_core --all-targets --all-features -- -D warnings"
+            "cargo +nightly clippy -p ui_core --lib --tests --examples --all-features -- -D warnings"
+                .to_owned(),
+            "cargo +nightly clippy -p ui_core --benches --no-default-features --features perf-probe -- -D warnings"
                 .to_owned(),
             "cargo test -p ui_core --features hud,test-support".to_owned(),
             "cargo test -p ui_core --features test-support --test snapshot".to_owned(),
@@ -1649,6 +2155,25 @@ mod tests {
     }
 
     #[test]
+    fn every_step_parses_and_round_trips_its_name() {
+        for (argument, expected) in [
+            ("fast", Step::Fast),
+            ("quick", Step::Quick),
+            ("layer", Step::Layer),
+            ("release", Step::Release),
+            ("bench", Step::Bench),
+            ("docs", Step::Docs),
+            ("startup", Step::Startup),
+            ("accept", Step::Accept),
+            ("all", Step::All),
+        ] {
+            let step = Step::from_arg(argument).expect("parse the step");
+            assert_eq!(step, expected);
+            assert_eq!(step.name(), argument);
+        }
+    }
+
+    #[test]
     fn a_fast_run_selected_for_every_host_only_runs_on_windows() {
         let config = parse(&["--platform", "all", "--scope", "xtask", "--step", "fast"])
             .expect("parse the run");
@@ -1665,7 +2190,7 @@ mod tests {
             .expect("parse the run");
         assert!(matches!(
             build_plan(&config),
-            Err(GateError::FastNeedsLocalWindows)
+            Err(GateError::LocalOnlyStep("fast"))
         ));
     }
 
@@ -1808,6 +2333,384 @@ mod tests {
                 "`--remote-dir {invalid}` must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn record_parses_for_bench_and_startup_and_dry_run_only_for_bench() {
+        let config = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--record",
+        ])
+        .expect("parse the record run");
+        assert!(config.record);
+        assert!(!config.dry_run);
+        assert_eq!(config.runs, DEFAULT_BENCH_RUNS);
+        let compare = parse(&["--platform", "win", "--scope", "ui_core", "--step", "bench"])
+            .expect("parse the compare run");
+        assert!(!compare.record);
+        assert_eq!(compare.runs, DEFAULT_BENCH_RUNS);
+        let startup = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "startup",
+            "--record",
+        ])
+        .expect("parse the startup record run");
+        assert!(startup.record);
+        let dry_run = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--dry-run",
+        ])
+        .expect("parse the dry run");
+        assert!(dry_run.dry_run);
+        assert!(!dry_run.record);
+        assert!(!fast_scope("xtask").record);
+        assert!(!fast_scope("xtask").dry_run);
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "fast",
+                "--record"
+            ]),
+            Err(GateError::FlagNeedsBenchOrStartup("--record"))
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "startup",
+                "--dry-run"
+            ]),
+            Err(GateError::FlagNeedsBench("--dry-run"))
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "docs",
+                "--dry-run"
+            ]),
+            Err(GateError::FlagNeedsBench("--dry-run"))
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record",
+                "--dry-run"
+            ]),
+            Err(GateError::RecordDryRun)
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record=true"
+            ]),
+            Err(GateError::FlagValue("--record"))
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record",
+                "--record"
+            ]),
+            Err(GateError::DuplicateOption(name)) if name == "--record"
+        ));
+    }
+
+    #[test]
+    fn runs_parses_for_bench_record_and_compare_as_a_positive_round_count() {
+        let record = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--record",
+            "--runs",
+            "5",
+        ])
+        .expect("parse the five-round record run");
+        assert!(record.record);
+        assert_eq!(record.runs, 5);
+        let inline = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--record",
+            "--runs=7",
+        ])
+        .expect("parse the inline record round count");
+        assert_eq!(inline.runs, 7);
+        let compare = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--runs",
+            "5",
+        ])
+        .expect("parse the five-round compare run");
+        assert!(!compare.record);
+        assert_eq!(compare.runs, 5);
+        let compare_inline = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--runs=2",
+        ])
+        .expect("parse the inline compare round count");
+        assert_eq!(compare_inline.runs, 2);
+        let compare_default =
+            parse(&["--platform", "win", "--scope", "ui_core", "--step", "bench"])
+                .expect("parse the default compare run");
+        assert_eq!(compare_default.runs, DEFAULT_BENCH_RUNS);
+        assert_eq!(DEFAULT_BENCH_RUNS, 3);
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--runs",
+                "0"
+            ]),
+            Err(GateError::InvalidRuns(value)) if value == "0"
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--runs",
+                "many"
+            ]),
+            Err(GateError::InvalidRuns(value)) if value == "many"
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "fast",
+                "--runs",
+                "3"
+            ]),
+            Err(GateError::FlagNeedsBench("--runs"))
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "startup",
+                "--record",
+                "--runs",
+                "3"
+            ]),
+            Err(GateError::FlagNeedsBench("--runs"))
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record",
+                "--runs",
+                "3",
+                "--runs",
+                "4"
+            ]),
+            Err(GateError::DuplicateOption(name)) if name == "--runs"
+        ));
+    }
+
+    #[test]
+    fn note_parses_only_for_a_bench_record_and_keeps_every_repeated_text_in_order() {
+        let config = parse(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--record",
+            "--note",
+            "env load: 12% background CPU during the run",
+            "--note=A/B: probe overhead 2.1% on 3 of 5 rounds",
+            "--note",
+            "  padded text  ",
+        ])
+        .expect("parse the noted record run");
+        assert_eq!(
+            config.notes,
+            [
+                "env load: 12% background CPU during the run",
+                "A/B: probe overhead 2.1% on 3 of 5 rounds",
+                "padded text",
+            ]
+        );
+        let compare = parse(&["--platform", "win", "--scope", "ui_core", "--step", "bench"])
+            .expect("parse the compare run");
+        assert!(compare.notes.is_empty());
+        for arguments in [
+            vec![
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--note",
+                "a",
+            ],
+            vec![
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--dry-run",
+                "--note",
+                "a",
+            ],
+            vec![
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "startup",
+                "--record",
+                "--note",
+                "a",
+            ],
+            vec![
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "fast",
+                "--note",
+                "a",
+            ],
+        ] {
+            assert!(
+                matches!(parse(&arguments), Err(GateError::NoteNeedsBenchRecord)),
+                "`{arguments:?}` must be rejected"
+            );
+        }
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record",
+                "--note",
+                "   "
+            ]),
+            Err(GateError::NoteEmpty)
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record",
+                "--note="
+            ]),
+            Err(GateError::NoteEmpty)
+        ));
+        assert!(matches!(
+            parse(&[
+                "--platform",
+                "win",
+                "--scope",
+                "ui_core",
+                "--step",
+                "bench",
+                "--record",
+                "--note"
+            ]),
+            Err(GateError::MissingValue("--note"))
+        ));
+    }
+
+    #[test]
+    fn the_local_platform_matches_the_running_host() {
+        let expected = match std::env::consts::OS {
+            "macos" => Platform::Mac,
+            "linux" => Platform::Linux,
+            _ => Platform::Win,
+        };
+        assert_eq!(Platform::local(), expected);
+        assert_eq!(Platform::local().name(), expected.name());
     }
 
     #[test]
@@ -1976,10 +2879,53 @@ mod tests {
         let plan = build_plan(&config).expect("build the gate plan").remove(0);
         let script = remote::build_script(&plan, 5, &names);
         assert!(
-            script.contains("gate 1 '+nightly' 'clippy' '-p' 'ui_core' '--all-targets' '--all-features' '--' '-D' 'warnings'"),
+            script.contains("gate 1 '+nightly' 'clippy' '-p' 'ui_core' '--lib' '--tests' '--examples' '--all-features' '--' '-D' 'warnings'"),
             "{script}"
         );
         assert!(script.contains("if [ \"$tries\" -gt 5 ]; then"), "{script}");
+    }
+
+    #[test]
+    fn a_remote_docs_script_sets_rustdocflags_for_the_ui_core_doc() {
+        let config = parse(&[
+            "--platform",
+            "linux",
+            "--scope",
+            "ui_core",
+            "--step",
+            "docs",
+        ])
+        .expect("parse the run");
+        let names = RemoteNames {
+            branch: "mig-p0-5".to_owned(),
+            directory: "p0-5".to_owned(),
+        };
+        let plan = build_plan(&config).expect("build the gate plan").remove(0);
+        let script = remote::build_script(&plan, 5, &names);
+        assert!(
+            script.contains(
+                "RUSTDOCFLAGS='-D warnings' gate 0 'doc' '-p' 'ui_core' '--no-deps' '--features' 'perf-probe'"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("gate 1 'doc' '-p' 'xtask' '--no-deps'"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn the_output_captures_stdout_for_bench_parsing() {
+        let file = tempfile::tempfile().expect("temp log file");
+        let output = Output::new(file);
+        output.start_capture();
+        output.line(StreamKind::Stdout, "test idle_frame ... bench: 500 ns/iter");
+        output.line(StreamKind::Stderr, "Benchmarking idle_frame: Warming up");
+        assert_eq!(
+            output.take_capture().as_deref(),
+            Some("test idle_frame ... bench: 500 ns/iter\n")
+        );
+        assert!(output.take_capture().is_none());
     }
 
     #[test]

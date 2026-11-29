@@ -1,3 +1,6 @@
+#[macro_use]
+mod perf_macros;
+
 pub mod a11y;
 pub mod app;
 pub mod error;
@@ -13,6 +16,9 @@ pub mod resources;
 pub mod text;
 pub mod text_edit;
 pub mod window;
+
+#[cfg(feature = "perf-probe")]
+pub mod perf;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;

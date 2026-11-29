@@ -14,6 +14,38 @@ pub(crate) struct GpuTimerSample {
     pub gpu_ns: u64,
 }
 
+#[cfg(feature = "perf-probe")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuTimings {
+    pub frame: FrameIndex,
+    pub upload_cpu_ns: Option<u64>,
+    pub gpu_ns: Option<u64>,
+    pub present_cpu_ns: Option<u64>,
+}
+
+#[cfg(feature = "perf-probe")]
+impl GpuTimings {
+    pub(crate) fn from_samples(frame: FrameIndex, samples: &[GpuTimerSample]) -> Option<Self> {
+        let mut timings = Self {
+            frame,
+            ..Self::default()
+        };
+        for sample in samples {
+            match sample.section {
+                Section::Upload => timings.upload_cpu_ns = Some(sample.cpu_ns),
+                Section::Gpu => timings.gpu_ns = Some(sample.gpu_ns),
+                Section::Present => timings.present_cpu_ns = Some(sample.cpu_ns),
+            }
+        }
+        timings.any_section()
+    }
+
+    fn any_section(&self) -> Option<Self> {
+        (self.upload_cpu_ns.is_some() || self.gpu_ns.is_some() || self.present_cpu_ns.is_some())
+            .then_some(*self)
+    }
+}
+
 pub(crate) struct FrameTimings {
     frame: FrameIndex,
     samples: Vec<GpuTimerSample>,
@@ -42,6 +74,11 @@ impl FrameTimings {
 
     pub(crate) fn frame(&self) -> FrameIndex {
         self.frame
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn gpu_timings(&self) -> Option<GpuTimings> {
+        GpuTimings::from_samples(self.frame, &self.samples)
     }
 
     #[cfg(feature = "hud")]
@@ -101,5 +138,63 @@ mod tests {
         assert_eq!(timings.sample(Section::Upload).map(|s| s.cpu_ns), Some(10));
         assert_eq!(timings.sample(Section::Gpu).map(|s| s.gpu_ns), Some(20));
         assert_eq!(timings.sample(Section::Present), None);
+    }
+
+    #[cfg(feature = "perf-probe")]
+    fn probe_sample(section: Section, cpu_ns: u64, gpu_ns: u64) -> GpuTimerSample {
+        GpuTimerSample {
+            section,
+            cpu_ns,
+            gpu_ns,
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn an_empty_frame_has_no_gpu_snapshot() {
+        let mut timings = FrameTimings::new();
+        timings.reset(FrameIndex::from_raw(3));
+        assert_eq!(timings.gpu_timings(), None);
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn gpu_snapshot_follows_the_recorded_section_order() {
+        let mut timings = FrameTimings::new();
+        timings.reset(FrameIndex::from_raw(7));
+        timings.push(probe_sample(Section::Upload, 120, 0));
+        timings.push(probe_sample(Section::Gpu, 0, 20_600));
+        timings.push(probe_sample(Section::Present, 900, 0));
+
+        let snapshot = timings.gpu_timings().expect("三段齐全");
+        assert_eq!(snapshot.frame, FrameIndex::from_raw(7));
+        assert_eq!(snapshot.upload_cpu_ns, Some(120));
+        assert_eq!(snapshot.gpu_ns, Some(20_600));
+        assert_eq!(snapshot.present_cpu_ns, Some(900));
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn a_frame_without_a_gpu_timer_still_reports_the_cpu_sections() {
+        let mut timings = FrameTimings::new();
+        timings.reset(FrameIndex::from_raw(4));
+        timings.push(probe_sample(Section::Upload, 5, 0));
+        timings.push(probe_sample(Section::Present, 6, 0));
+
+        let snapshot = timings.gpu_timings().expect("CPU 两段仍然可读");
+        assert_eq!(snapshot.upload_cpu_ns, Some(5));
+        assert_eq!(snapshot.gpu_ns, None);
+        assert_eq!(snapshot.present_cpu_ns, Some(6));
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn a_section_that_appears_twice_keeps_the_latest_sample() {
+        let mut timings = FrameTimings::new();
+        timings.reset(FrameIndex::from_raw(8));
+        timings.push(probe_sample(Section::Gpu, 0, 10));
+        timings.push(probe_sample(Section::Gpu, 0, 30));
+        let snapshot = timings.gpu_timings().expect("有样本");
+        assert_eq!(snapshot.gpu_ns, Some(30));
     }
 }

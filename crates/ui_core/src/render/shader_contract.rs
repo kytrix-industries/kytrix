@@ -503,10 +503,816 @@ pub fn check_forbidden(
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelLoadVariant {
+    Quad,
+    Rounded,
+    Shadow,
+    Clip,
+}
+
+#[cfg(test)]
+impl PixelLoadVariant {
+    const ALL: [Self; 4] = [Self::Quad, Self::Rounded, Self::Shadow, Self::Clip];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Quad => "quad",
+            Self::Rounded => "rounded",
+            Self::Shadow => "shadow",
+            Self::Clip => "clip",
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelLoadBaseline {
+    variant: PixelLoadVariant,
+    bytes_px: u32,
+    bytes_px_one_clip: u32,
+    uniform_bytes_px: u32,
+    interpolant_bytes_px: u32,
+}
+
+#[cfg(test)]
+const UNIFORM_READ_BYTES: u32 = 16;
+
+#[cfg(test)]
+const PIXEL_LOAD_BASELINE: [PixelLoadBaseline; 4] = [
+    PixelLoadBaseline {
+        variant: PixelLoadVariant::Quad,
+        bytes_px: 128,
+        bytes_px_one_clip: 128,
+        uniform_bytes_px: 0,
+        interpolant_bytes_px: 16,
+    },
+    PixelLoadBaseline {
+        variant: PixelLoadVariant::Rounded,
+        bytes_px: 128,
+        bytes_px_one_clip: 128,
+        uniform_bytes_px: 0,
+        interpolant_bytes_px: 16,
+    },
+    PixelLoadBaseline {
+        variant: PixelLoadVariant::Shadow,
+        bytes_px: 128,
+        bytes_px_one_clip: 128,
+        uniform_bytes_px: 0,
+        interpolant_bytes_px: 16,
+    },
+    PixelLoadBaseline {
+        variant: PixelLoadVariant::Clip,
+        bytes_px: 560,
+        bytes_px_one_clip: 176,
+        uniform_bytes_px: 0,
+        interpolant_bytes_px: 16,
+    },
+];
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShaderPixelLoads {
+    gpu_primitive_bytes: u32,
+    clip_entry_bytes: u32,
+    uniform_bytes: u32,
+    interpolant_bytes: u32,
+    max_clip_items: u32,
+    glyph_texel_bytes: u32,
+    color_texel_bytes: u32,
+    instance_reads_per_px: u32,
+    clip_reads_per_px: u32,
+    uniform_reads_per_px: u32,
+    texture_samples_per_px: u32,
+}
+
+#[cfg(test)]
+impl ShaderPixelLoads {
+    fn bytes_px(&self, variant: PixelLoadVariant) -> u32 {
+        let instance = self
+            .instance_reads_per_px
+            .saturating_mul(self.gpu_primitive_bytes);
+        let clip = match variant {
+            PixelLoadVariant::Clip => self
+                .max_clip_items
+                .saturating_mul(self.clip_entry_bytes)
+                .saturating_mul(self.clip_reads_per_px),
+            PixelLoadVariant::Quad | PixelLoadVariant::Rounded | PixelLoadVariant::Shadow => 0,
+        };
+        instance.saturating_add(clip)
+    }
+
+    fn bytes_px_one_clip(&self, variant: PixelLoadVariant) -> u32 {
+        let instance = self
+            .instance_reads_per_px
+            .saturating_mul(self.gpu_primitive_bytes);
+        match variant {
+            PixelLoadVariant::Clip => instance
+                .saturating_add(self.clip_entry_bytes.saturating_mul(self.clip_reads_per_px)),
+            PixelLoadVariant::Quad | PixelLoadVariant::Rounded | PixelLoadVariant::Shadow => {
+                instance
+            }
+        }
+    }
+
+    fn baseline(&self, variant: PixelLoadVariant) -> PixelLoadBaseline {
+        PixelLoadBaseline {
+            variant,
+            bytes_px: self.bytes_px(variant),
+            bytes_px_one_clip: self.bytes_px_one_clip(variant),
+            uniform_bytes_px: self.uniform_reads_per_px.saturating_mul(UNIFORM_READ_BYTES),
+            interpolant_bytes_px: self.interpolant_bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+fn field_bytes(word: &str) -> Option<u32> {
+    match alias(word) {
+        "v4" | "u4" => Some(16),
+        "v2" => Some(8),
+        "f" | "u" | "i" => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn block_bytes(tokens: &[Located], structs: &[(String, u32)]) -> u32 {
+    let mut total = 0u32;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let Token::Ident(word) = &tokens[index].token else {
+            index += 1;
+            continue;
+        };
+        let nested = structs
+            .iter()
+            .find(|(name, _)| name == word)
+            .map(|(_, bytes)| *bytes);
+        if let Some(bytes) = nested.or_else(|| field_bytes(word)) {
+            total = total.saturating_add(bytes);
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+fn struct_bodies(tokens: &[Located]) -> Vec<(&str, &[Located])> {
+    let mut bodies = Vec::new();
+    let mut index = 0usize;
+    while index + 1 < tokens.len() {
+        let is_struct = matches!(&tokens[index].token, Token::Ident(word) if word == "struct");
+        let Token::Ident(name) = &tokens[index + 1].token else {
+            index += 1;
+            continue;
+        };
+        if !is_struct {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 2;
+        while cursor < tokens.len() && !matches!(tokens[cursor].token, Token::Punct('{')) {
+            cursor += 1;
+        }
+        if cursor >= tokens.len() {
+            break;
+        }
+        let mut depth = 0i32;
+        let mut end = None;
+        for (offset, located) in tokens[cursor..].iter().enumerate() {
+            match located.token {
+                Token::Punct('{') => depth += 1,
+                Token::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(cursor + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        bodies.push((name.as_str(), &tokens[cursor + 1..end]));
+        index = end + 1;
+    }
+    bodies
+}
+
+#[cfg(test)]
+fn field_slices(tokens: &[Located]) -> Vec<&[Located]> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    for (index, located) in tokens.iter().enumerate() {
+        if matches!(located.token, Token::Punct(';')) {
+            if index > start {
+                fields.push(&tokens[start..index]);
+            }
+            start = index + 1;
+        }
+    }
+    fields
+}
+
+#[cfg(test)]
+fn has_ident(tokens: &[Located], expected: &str) -> bool {
+    tokens
+        .iter()
+        .any(|located| matches!(&located.token, Token::Ident(word) if word == expected))
+}
+
+#[cfg(test)]
+fn function_text(source: &ShaderSource, name: &str) -> Result<String, String> {
+    let statements = normalized_body(source, name)?;
+    let mut text = String::new();
+    for (index, statement) in statements.into_iter().enumerate() {
+        if index > 0 {
+            text.push_str("; ");
+        }
+        text.push_str(&statement.text);
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+fn define_u32(source: &ShaderSource, name: &str) -> Result<u32, String> {
+    for (file, contents) in &source.files {
+        for line in contents.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("#define") else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            if parts.next() != Some(name) {
+                continue;
+            }
+            let Some(value) = parts.next() else {
+                return Err(format!(
+                    "{}: {file} 的 {name} 没有值",
+                    source.language.name()
+                ));
+            };
+            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+            return digits.parse::<u32>().map_err(|error| {
+                format!(
+                    "{}: {file} 的 {name} 不是整数（{error}）",
+                    source.language.name()
+                )
+            });
+        }
+    }
+    Err(format!("{}: 找不到 #define {name}", source.language.name()))
+}
+
+#[cfg(test)]
+fn strip_tokens(contents: &str) -> Vec<Located> {
+    tokenize(&strip_line_comments(contents))
+}
+
+#[cfg(test)]
+fn texture_texel_bytes(source: &ShaderSource, name: &str) -> Result<u32, String> {
+    let contract = if name == "glyph_atlas" { 1 } else { 4 };
+    for (_, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        for index in 0..tokens.len() {
+            let matches_name = matches!(&tokens[index].token, Token::Ident(word) if word == name);
+            if !matches_name || index == 0 {
+                continue;
+            }
+            match source.language {
+                Language::Glsl => {
+                    let declared = matches!(&tokens[index - 1].token, Token::Ident(word) if word == "sampler2darray");
+                    if declared {
+                        return Ok(contract);
+                    }
+                }
+                Language::Metal => {
+                    if matches!(tokens[index - 1].token, Token::Punct('>')) {
+                        return Ok(contract);
+                    }
+                }
+                Language::Hlsl => {
+                    let declared = matches!(tokens[index - 1].token, Token::Punct('>'));
+                    if !declared {
+                        continue;
+                    }
+                    let Some(Token::Ident(component)) =
+                        index.checked_sub(2).map(|position| &tokens[position].token)
+                    else {
+                        return Err(format!(
+                            "{}: {name} 的纹素类型无法解析",
+                            source.language.name()
+                        ));
+                    };
+                    let bytes = match alias(component) {
+                        "f" => 1,
+                        "v4" => 4,
+                        other => {
+                            return Err(format!(
+                                "{}: {name} 的纹素类型 `{other}` 不在字节契约里",
+                                source.language.name()
+                            ));
+                        }
+                    };
+                    if bytes != contract {
+                        return Err(format!(
+                            "{}: {name} 的纹素字节数 {bytes} 与绑定格式契约 {contract} 不一致",
+                            source.language.name()
+                        ));
+                    }
+                    return Ok(bytes);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "{}: 找不到纹理 {name} 的声明",
+        source.language.name()
+    ))
+}
+
+#[cfg(test)]
+fn struct_interpolants(
+    source: &ShaderSource,
+    position_attribute: &str,
+    flat_attribute: &str,
+) -> Result<u32, String> {
+    for (_, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        for (_, body) in struct_bodies(&tokens) {
+            if !has_ident(body, position_attribute) {
+                continue;
+            }
+            let mut total = 0u32;
+            for field in field_slices(body) {
+                if has_ident(field, position_attribute) || has_ident(field, flat_attribute) {
+                    continue;
+                }
+                let Some(Token::Ident(word)) = field.first().map(|located| &located.token) else {
+                    continue;
+                };
+                total = total.saturating_add(field_bytes(word).unwrap_or(0));
+            }
+            return Ok(total);
+        }
+    }
+    Err(format!(
+        "{}: 找不到带 `{position_attribute}` 的顶点输出结构体",
+        source.language.name()
+    ))
+}
+
+#[cfg(test)]
+fn glsl_interpolants(source: &ShaderSource) -> Result<u32, String> {
+    let mut total = 0u32;
+    let mut found = false;
+    for (_, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        for index in 0..tokens.len() {
+            let is_input = matches!(&tokens[index].token, Token::Ident(word) if word == "in");
+            if !is_input || index == 0 {
+                continue;
+            }
+            let declared = matches!(
+                &tokens[index - 1].token,
+                Token::Punct(')') | Token::Ident(_)
+            );
+            if !declared {
+                continue;
+            }
+            found = true;
+            if matches!(&tokens[index - 1].token, Token::Ident(word) if word == "flat") {
+                continue;
+            }
+            let Some(Token::Ident(word)) = tokens.get(index + 1).map(|located| &located.token)
+            else {
+                continue;
+            };
+            total = total.saturating_add(field_bytes(word).unwrap_or(0));
+        }
+    }
+    if found {
+        Ok(total)
+    } else {
+        Err(format!(
+            "{}: 找不到片元着色器的插值输入",
+            source.language.name()
+        ))
+    }
+}
+
+#[cfg(test)]
+fn interpolant_bytes(source: &ShaderSource) -> Result<u32, String> {
+    match source.language {
+        Language::Hlsl => struct_interpolants(source, "sv_position", "nointerpolation"),
+        Language::Metal => struct_interpolants(source, "position", "flat"),
+        Language::Glsl => glsl_interpolants(source),
+    }
+}
+
+#[cfg(test)]
+fn block_after(
+    source: &ShaderSource,
+    keyword: &str,
+    structs: &[(String, u32)],
+) -> Result<u32, String> {
+    for (_, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        let Some(start) = tokens
+            .iter()
+            .position(|located| matches!(&located.token, Token::Ident(word) if word == keyword))
+        else {
+            continue;
+        };
+        let mut cursor = start;
+        while cursor < tokens.len() && !matches!(tokens[cursor].token, Token::Punct('{')) {
+            cursor += 1;
+        }
+        if cursor >= tokens.len() {
+            continue;
+        }
+        let mut depth = 0i32;
+        for (offset, located) in tokens[cursor..].iter().enumerate() {
+            match located.token {
+                Token::Punct('{') => depth += 1,
+                Token::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(block_bytes(&tokens[cursor + 1..cursor + offset], structs));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(format!(
+        "{}: 找不到 `{keyword}` 常量块",
+        source.language.name()
+    ))
+}
+
+#[cfg(test)]
+fn uniform_bytes(source: &ShaderSource, structs: &[(String, u32)]) -> Result<u32, String> {
+    match source.language {
+        Language::Hlsl => block_after(source, "cbuffer", structs),
+        Language::Glsl => block_after(source, "push_constant", structs),
+        Language::Metal => structs
+            .iter()
+            .find(|(name, _)| name == "rootuniform")
+            .map(|(_, bytes)| *bytes)
+            .ok_or_else(|| format!("{}: 找不到 RootUniform 结构体", source.language.name())),
+    }
+}
+
+#[cfg(test)]
+const REGISTERED_STORAGE_BUFFERS: [&str; 2] = ["instances", "clips"];
+
+#[cfg(test)]
+fn hlsl_storage_buffers(
+    source: &ShaderSource,
+    file: &str,
+    tokens: &[Located],
+    names: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let is_declaration = matches!(&tokens[index].token, Token::Ident(word)
+        if matches!(
+            word.as_str(),
+            "structuredbuffer" | "rwstructuredbuffer" | "byteaddressbuffer" | "rwbyteaddressbuffer"
+        ));
+        if !is_declaration {
+            index += 1;
+            continue;
+        }
+        let Some(close) = tokens[index..]
+            .iter()
+            .position(|located| matches!(located.token, Token::Punct('>')))
+            .map(|offset| index + offset)
+        else {
+            return Err(format!(
+                "{}: {file} 的 storage buffer 声明缺少 `>`",
+                source.language.name()
+            ));
+        };
+        let Some(Token::Ident(name)) = tokens.get(close + 1).map(|located| &located.token) else {
+            return Err(format!(
+                "{}: {file} 的 storage buffer 声明没有变量名",
+                source.language.name()
+            ));
+        };
+        names.push(name.clone());
+        index = close + 2;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn metal_storage_buffers(tokens: &[Located], names: &mut Vec<String>) {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let is_device = matches!(&tokens[index].token, Token::Ident(word) if word == "device");
+        if !is_device {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        if matches!(tokens.get(cursor).map(|located| &located.token), Some(Token::Ident(word)) if word == "const" || word == "constexpr")
+        {
+            cursor += 1;
+        }
+        if !matches!(
+            tokens.get(cursor).map(|located| &located.token),
+            Some(Token::Ident(_))
+        ) {
+            index += 1;
+            continue;
+        }
+        cursor += 1;
+        let Some(star) = tokens[cursor..]
+            .iter()
+            .position(|located| matches!(located.token, Token::Punct('*')))
+            .map(|offset| cursor + offset)
+        else {
+            index += 1;
+            continue;
+        };
+        let Some(Token::Ident(name)) = tokens.get(star + 1).map(|located| &located.token) else {
+            index = star + 1;
+            continue;
+        };
+        names.push(name.clone());
+        index = star + 2;
+    }
+}
+
+#[cfg(test)]
+fn glsl_storage_buffers(
+    source: &ShaderSource,
+    file: &str,
+    tokens: &[Located],
+    names: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let is_buffer = matches!(&tokens[index].token, Token::Ident(word) if word == "buffer");
+        if !is_buffer {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        while cursor < tokens.len() && !matches!(tokens[cursor].token, Token::Punct('{')) {
+            cursor += 1;
+        }
+        if cursor >= tokens.len() {
+            return Err(format!(
+                "{}: {file} 的 storage buffer 声明没有 `{{`",
+                source.language.name()
+            ));
+        }
+        let mut depth = 0i32;
+        let mut position = cursor;
+        while position < tokens.len() {
+            match tokens[position].token {
+                Token::Punct('{') => depth += 1,
+                Token::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::Ident(ref name)
+                    if matches!(
+                        tokens.get(position + 1).map(|located| &located.token),
+                        Some(Token::Punct('['))
+                    ) =>
+                {
+                    names.push(name.clone());
+                }
+                _ => {}
+            }
+            position += 1;
+        }
+        if position >= tokens.len() {
+            return Err(format!(
+                "{}: {file} 的 storage buffer 声明没有 `}}`",
+                source.language.name()
+            ));
+        }
+        index = cursor + 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn storage_buffers(source: &ShaderSource) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for (file, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        match source.language {
+            Language::Hlsl => hlsl_storage_buffers(source, file, &tokens, &mut names)?,
+            Language::Metal => metal_storage_buffers(&tokens, &mut names),
+            Language::Glsl => glsl_storage_buffers(source, file, &tokens, &mut names)?,
+        }
+    }
+    if names.is_empty() {
+        return Err(format!(
+            "{}: 没有找到任何 storage buffer 声明",
+            source.language.name()
+        ));
+    }
+    for required in REGISTERED_STORAGE_BUFFERS {
+        if !names.iter().any(|name| name == required) {
+            return Err(format!(
+                "{}: 取数模型要求 storage buffer `{required}` 存在（实际 {names:?}）",
+                source.language.name()
+            ));
+        }
+    }
+    for name in &names {
+        if !REGISTERED_STORAGE_BUFFERS.contains(&name.as_str()) {
+            return Err(format!(
+                "{}: storage buffer `{name}` 未登记在 bytes/px 取数模型里（P3c palette 前必须先登记，否则每像素取数会被少算）",
+                source.language.name()
+            ));
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+fn shader_pixel_loads(source: &ShaderSource) -> Result<ShaderPixelLoads, String> {
+    let mut structs: Vec<(String, u32)> = Vec::new();
+    for (_, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        for (name, body) in struct_bodies(&tokens) {
+            let bytes = block_bytes(body, &structs);
+            structs.retain(|(struct_name, _)| struct_name != name);
+            structs.push((name.to_owned(), bytes));
+        }
+    }
+    let find = |name: &str| {
+        structs
+            .iter()
+            .find(|(struct_name, _)| struct_name == name)
+            .map(|(_, bytes)| *bytes)
+    };
+    let gpu_primitive_bytes = find("gpuprimitive")
+        .ok_or_else(|| format!("{}: 找不到 GpuPrimitive 结构体", source.language.name()))?;
+    let clip_entry_bytes = find("clipentry")
+        .ok_or_else(|| format!("{}: 找不到 ClipEntry 结构体", source.language.name()))?;
+    storage_buffers(source)?;
+    let uniform_bytes = uniform_bytes(source, &structs)?;
+    let interpolant_bytes = interpolant_bytes(source)?;
+    let max_clip_items = define_u32(source, "KYTRIX_MAX_CLIP_ITEMS")?;
+    let glyph_texel_bytes = texture_texel_bytes(source, "glyph_atlas")?;
+    let color_texel_bytes = texture_texel_bytes(source, "color_glyph_atlas")?;
+    let entry = match source.language {
+        Language::Hlsl | Language::Metal => "ps_main",
+        Language::Glsl => "main",
+    };
+    let entry_text = function_text(source, entry)?;
+    let clip_text = function_text(source, "clip_mask")?;
+    if !clip_text.contains("min(clip_depth, kytrix_max_clip_items)") {
+        return Err(format!(
+            "{}: clip_mask 必须以 min(clip_depth, KYTRIX_MAX_CLIP_ITEMS) 为上界",
+            source.language.name()
+        ));
+    }
+    let texture_samples_per_px = match source.language {
+        Language::Glsl => entry_text.matches("texture(").count(),
+        Language::Hlsl | Language::Metal => entry_text.matches("sample(").count(),
+    };
+    let uniform_reads = entry_text.matches("frame.").count() + entry_text.matches("draw.").count();
+    Ok(ShaderPixelLoads {
+        gpu_primitive_bytes,
+        clip_entry_bytes,
+        uniform_bytes,
+        interpolant_bytes,
+        max_clip_items,
+        glyph_texel_bytes,
+        color_texel_bytes,
+        instance_reads_per_px: entry_text.matches("instances[").count() as u32,
+        clip_reads_per_px: clip_text.matches("clips[").count() as u32,
+        uniform_reads_per_px: uniform_reads as u32,
+        texture_samples_per_px: texture_samples_per_px as u32,
+    })
+}
+
+#[cfg(test)]
+fn registered_baseline(variant: PixelLoadVariant) -> Option<PixelLoadBaseline> {
+    PIXEL_LOAD_BASELINE
+        .iter()
+        .copied()
+        .find(|baseline| baseline.variant == variant)
+}
+
+#[cfg(test)]
+fn validate_baseline(loads: &ShaderPixelLoads, table: &[PixelLoadBaseline]) -> Result<(), String> {
+    for variant in PixelLoadVariant::ALL {
+        let Some(registered) = table
+            .iter()
+            .copied()
+            .find(|baseline| baseline.variant == variant)
+        else {
+            return Err(format!("变体 `{}` 未登记 bytes/px 基线", variant.name()));
+        };
+        let derived = loads.baseline(variant);
+        if registered != derived {
+            return Err(format!(
+                "变体 `{}` 的 bytes/px 漂移：注册 {registered:?}，静态模型 {derived:?}",
+                variant.name()
+            ));
+        }
+    }
+    for baseline in table {
+        if !PixelLoadVariant::ALL.contains(&baseline.variant) {
+            return Err(format!(
+                "基线表包含未定义的变体 `{}`",
+                baseline.variant.name()
+            ));
+        }
+        let duplicates = table
+            .iter()
+            .filter(|entry| entry.variant == baseline.variant)
+            .count();
+        if duplicates != 1 {
+            return Err(format!(
+                "变体 `{}` 重复登记 {duplicates} 次",
+                baseline.variant.name()
+            ));
+        }
+    }
+    if table.len() != PixelLoadVariant::ALL.len() {
+        return Err(format!(
+            "基线表有 {} 项，变体清单有 {} 项",
+            table.len(),
+            PixelLoadVariant::ALL.len()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn current_shader_sources() -> Vec<ShaderSource> {
+    vec![
+        ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                (
+                    "common.hlsl".to_owned(),
+                    include_str!("shaders/common.hlsl").to_owned(),
+                ),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").to_owned(),
+                ),
+            ],
+        ),
+        ShaderSource::new(
+            Language::Metal,
+            vec![
+                (
+                    "common.metal".to_owned(),
+                    include_str!("shaders/common.metal").to_owned(),
+                ),
+                (
+                    "quad.metal".to_owned(),
+                    include_str!("shaders/quad.metal").to_owned(),
+                ),
+            ],
+        ),
+        ShaderSource::new(
+            Language::Glsl,
+            vec![
+                (
+                    "common.glsl".to_owned(),
+                    include_str!("shaders/common.glsl").to_owned(),
+                ),
+                (
+                    "common.frag.glsl".to_owned(),
+                    include_str!("shaders/common.frag.glsl").to_owned(),
+                ),
+                (
+                    "quad.frag.glsl".to_owned(),
+                    include_str!("shaders/quad.frag.glsl").to_owned(),
+                ),
+            ],
+        ),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
-        Language, ShaderSource, check_anchors, check_forbidden, compare_function,
-        compare_math_functions, normalized_body, strip_line_comments,
+        Language, PIXEL_LOAD_BASELINE, PixelLoadVariant, ShaderPixelLoads, ShaderSource,
+        check_anchors, check_forbidden, compare_function, compare_math_functions,
+        current_shader_sources, normalized_body, registered_baseline, shader_pixel_loads,
+        strip_line_comments, validate_baseline,
     };
 
     fn hlsl(body: &str) -> ShaderSource {
@@ -714,5 +1520,267 @@ mod tests {
         assert!(
             check_forbidden("macos/pipeline.rs", "setBlendingEnabled(true);", &forbidden).is_ok()
         );
+    }
+
+    fn pixel_loads(language: Language) -> ShaderPixelLoads {
+        current_shader_sources()
+            .into_iter()
+            .find(|source| source.language == language)
+            .map(|source| shader_pixel_loads(&source).expect("静态取数模型必须可解析"))
+            .expect("三端源码必须齐全")
+    }
+
+    #[test]
+    fn the_three_shader_languages_agree_on_the_pixel_load_layout() {
+        let hlsl = pixel_loads(Language::Hlsl);
+        let metal = pixel_loads(Language::Metal);
+        let glsl = pixel_loads(Language::Glsl);
+        assert_eq!(hlsl, metal, "HLSL 与 MSL 的取数布局必须一致");
+        assert_eq!(hlsl, glsl, "HLSL 与 GLSL 的取数布局必须一致");
+    }
+
+    #[test]
+    fn the_current_pixel_load_layout_is_the_p0_contract() {
+        let loads = pixel_loads(Language::Hlsl);
+        assert_eq!(loads.gpu_primitive_bytes, 128, "GpuPrimitive = 8 × float4");
+        assert_eq!(
+            loads.clip_entry_bytes, 48,
+            "ClipEntry = float4 + float4 + uint4"
+        );
+        assert_eq!(loads.uniform_bytes, 112, "Root = FrameUniform 32 + Draw 80");
+        assert_eq!(loads.interpolant_bytes, 16, "插值 = local_px 8 + uv 8");
+        assert_eq!(loads.max_clip_items, 9, "KYTRIX_MAX_CLIP_ITEMS = 9");
+        assert_eq!(loads.glyph_texel_bytes, 1, "字形图集是 R8");
+        assert_eq!(loads.color_texel_bytes, 4, "彩色字形图集是 RGBA8");
+        assert_eq!(loads.instance_reads_per_px, 1, "片元每像素读一次实例");
+        assert_eq!(
+            loads.clip_reads_per_px, 1,
+            "每层 clip 每像素读一条 ClipEntry"
+        );
+        assert_eq!(
+            loads.uniform_reads_per_px, 0,
+            "当前片元不读 cbuffer/push constant"
+        );
+        assert_eq!(
+            loads.texture_samples_per_px, 3,
+            "glyph/image/color-glyph 三个采样点"
+        );
+    }
+
+    #[test]
+    fn the_registered_baseline_matches_the_static_model() {
+        let sources = current_shader_sources();
+        assert_eq!(sources.len(), 3, "三端源码必须都在清单里");
+        for source in &sources {
+            let loads = shader_pixel_loads(source).expect("静态取数模型必须可解析");
+            validate_baseline(&loads, &PIXEL_LOAD_BASELINE)
+                .expect("P0 bytes/px 基线必须与模型一致");
+        }
+        assert_eq!(PIXEL_LOAD_BASELINE.len(), PixelLoadVariant::ALL.len());
+        for variant in PixelLoadVariant::ALL {
+            assert!(
+                registered_baseline(variant).is_some(),
+                "变体 `{}` 必须登记",
+                variant.name()
+            );
+        }
+        let clip = registered_baseline(PixelLoadVariant::Clip).expect("clip 必须登记");
+        assert_eq!(clip.bytes_px, 560, "clip 变体取最坏 9 层");
+        assert_eq!(clip.bytes_px_one_clip, 176, "clip 变体 1 层 = 128 + 48");
+        let quad = registered_baseline(PixelLoadVariant::Quad).expect("quad 必须登记");
+        assert_eq!(quad.bytes_px, 128);
+        assert_eq!(quad.interpolant_bytes_px, 16);
+        assert_eq!(quad.uniform_bytes_px, 0);
+    }
+
+    #[test]
+    fn an_unregistered_variant_fails_the_baseline_check() {
+        let loads = pixel_loads(Language::Hlsl);
+        let partial = [
+            PIXEL_LOAD_BASELINE[0],
+            PIXEL_LOAD_BASELINE[1],
+            PIXEL_LOAD_BASELINE[2],
+        ];
+        let error = validate_baseline(&loads, &partial).expect_err("缺少 clip 变体必须失败");
+        assert!(error.contains("clip"), "{error}");
+        let duplicated = [
+            PIXEL_LOAD_BASELINE[0],
+            PIXEL_LOAD_BASELINE[1],
+            PIXEL_LOAD_BASELINE[2],
+            PIXEL_LOAD_BASELINE[3],
+            PIXEL_LOAD_BASELINE[3],
+        ];
+        let error = validate_baseline(&loads, &duplicated).expect_err("重复登记必须失败");
+        assert!(error.contains("重复") || error.contains("项"), "{error}");
+    }
+
+    #[test]
+    fn a_grown_instance_struct_changes_the_primitive_variants() {
+        let common = include_str!("shaders/common.hlsl")
+            .replace("\r\n", "\n")
+            .replace(
+                "    float4 uv;\n    float4 clip_rect;\n};",
+                "    float4 uv;\n    float4 clip_rect;\n    float4 extra;\n};",
+            );
+        let source = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                ("common.hlsl".to_owned(), common),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").to_owned(),
+                ),
+            ],
+        );
+        let loads = shader_pixel_loads(&source).expect("变异后的源码必须仍可解析");
+        assert_eq!(loads.gpu_primitive_bytes, 144);
+        assert_eq!(loads.bytes_px(PixelLoadVariant::Quad), 144);
+        assert_eq!(loads.bytes_px(PixelLoadVariant::Clip), 576);
+        let error = validate_baseline(&loads, &PIXEL_LOAD_BASELINE)
+            .expect_err("结构体长大必须让基线断言失败");
+        assert!(error.contains("quad"), "{error}");
+    }
+
+    #[test]
+    fn a_longer_clip_loop_raises_the_clip_variant() {
+        let common = include_str!("shaders/common.hlsl").replace(
+            "#define KYTRIX_MAX_CLIP_ITEMS 9u",
+            "#define KYTRIX_MAX_CLIP_ITEMS 10u",
+        );
+        let source = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                ("common.hlsl".to_owned(), common),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").to_owned(),
+                ),
+            ],
+        );
+        let loads = shader_pixel_loads(&source).expect("变异后的源码必须仍可解析");
+        assert_eq!(loads.max_clip_items, 10);
+        assert_eq!(loads.bytes_px(PixelLoadVariant::Clip), 608);
+        assert_eq!(loads.bytes_px_one_clip(PixelLoadVariant::Clip), 176);
+        let error = validate_baseline(&loads, &PIXEL_LOAD_BASELINE)
+            .expect_err("clip 上界变大必须让基线断言失败");
+        assert!(error.contains("clip"), "{error}");
+    }
+
+    #[test]
+    fn a_shader_without_the_clip_loop_bound_is_rejected() {
+        let common = include_str!("shaders/common.hlsl")
+            .replace("\r\n", "\n")
+            .replace(
+                "    uint limit = min(clip_depth, KYTRIX_MAX_CLIP_ITEMS);\n",
+                "",
+            );
+        let source = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                ("common.hlsl".to_owned(), common),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").to_owned(),
+                ),
+            ],
+        );
+        let error = shader_pixel_loads(&source).expect_err("缺循环上界必须报错");
+        assert!(error.contains("clip_mask"), "{error}");
+    }
+
+    fn gpu_gate_constant(source: &str, name: &str) -> u32 {
+        let needle = format!("const {name}: u32 = ");
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix(&needle) else {
+                continue;
+            };
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            return digits
+                .parse()
+                .unwrap_or_else(|_| panic!("gpu_gate 常量 {name} 必须是十进制整数"));
+        }
+        panic!("examples/gpu_gate.rs 里找不到常量 {name}");
+    }
+
+    #[test]
+    fn the_gpu_gate_constants_match_the_shader_model() {
+        let gate = include_str!("../../examples/gpu_gate/gate.rs");
+        let loads = pixel_loads(Language::Hlsl);
+        assert_eq!(
+            gpu_gate_constant(gate, "INSTANCE_BYTES"),
+            loads.gpu_primitive_bytes,
+            "gpu_gate 的实例字节必须等于 GpuPrimitive 的静态尺寸"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "CLIP_ENTRY_BYTES"),
+            loads.clip_entry_bytes,
+            "gpu_gate 的 clip 条目字节必须等于 ClipEntry 的静态尺寸"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "MAX_CLIP_ITEMS"),
+            loads.max_clip_items,
+            "gpu_gate 的最坏 clip 层数必须等于 KYTRIX_MAX_CLIP_ITEMS"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "CLIP_SENTINEL_ENTRIES"),
+            1,
+            "clip 上传表的第一项是 sentinel（engine 口径：sentinel + 真实链）"
+        );
+        let instance_bytes = gpu_gate_constant(gate, "INSTANCE_BYTES");
+        let clip_entry_bytes = gpu_gate_constant(gate, "CLIP_ENTRY_BYTES");
+        let max_clip_items = gpu_gate_constant(gate, "MAX_CLIP_ITEMS");
+        for variant in PixelLoadVariant::ALL {
+            let clip_items = match variant {
+                PixelLoadVariant::Clip => max_clip_items,
+                PixelLoadVariant::Quad | PixelLoadVariant::Rounded | PixelLoadVariant::Shadow => 0,
+            };
+            let gate_bytes_px = instance_bytes + clip_items * clip_entry_bytes;
+            let baseline = registered_baseline(variant).expect("变体必须登记 bytes/px");
+            assert_eq!(
+                gate_bytes_px,
+                baseline.bytes_px,
+                "gpu_gate 的 bytes_px 算式（variant={}）必须与 shader_contract 基线一致",
+                variant.name()
+            );
+        }
+    }
+
+    #[test]
+    fn an_unregistered_storage_buffer_fails_the_model() {
+        let common = include_str!("shaders/common.hlsl").replace(
+            "StructuredBuffer<ClipEntry> clips : register(t1);",
+            "StructuredBuffer<ClipEntry> clips : register(t1);\nStructuredBuffer<float4> palette : register(t5);",
+        );
+        let source = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                ("common.hlsl".to_owned(), common),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").to_owned(),
+                ),
+            ],
+        );
+        let error = shader_pixel_loads(&source).expect_err("未登记的 storage buffer 必须报错");
+        assert!(error.contains("palette"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_storage_buffer_declaration_fails_the_model() {
+        let common = include_str!("shaders/common.hlsl")
+            .replace("StructuredBuffer<ClipEntry> clips : register(t1);", "");
+        let source = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                ("common.hlsl".to_owned(), common),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").to_owned(),
+                ),
+            ],
+        );
+        let error = shader_pixel_loads(&source).expect_err("缺 clips 声明必须报错");
+        assert!(error.contains("clips"), "{error}");
     }
 }

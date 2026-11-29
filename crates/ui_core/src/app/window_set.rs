@@ -318,6 +318,8 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     if app.windows.contains_key(&id) {
         app.cancel_pointer_session(id);
     }
+    #[cfg(feature = "perf-probe")]
+    crate::perf::forget_window(id);
     app.capture_requests.remove(&id);
     #[cfg(feature = "hud")]
     app.debug_hud.remove(&id);

@@ -160,10 +160,13 @@ pub(crate) fn paint_frame(
                 #[cfg(feature = "test-support")]
                 log: PaintLog::default(),
             };
-            let paint_report = if full {
-                pass.run()?
-            } else {
-                pass.run_incremental()?
+            let paint_report = {
+                perf_guard!(Paint);
+                if full {
+                    pass.run()?
+                } else {
+                    pass.run_incremental()?
+                }
             };
             full_paint = full;
             paint_report
@@ -174,6 +177,7 @@ pub(crate) fn paint_frame(
         && !report.order_rebuilt
         && (structure_changed || order_dirty || !removed.is_empty())
     {
+        perf_guard!(Order);
         let Window {
             tree,
             scene,
@@ -184,34 +188,46 @@ pub(crate) fn paint_frame(
         scene.set_order(paint_order);
         tree.note_order_rebuild();
     }
-    let surface = window.surface;
-    let mut delta = SceneDelta::empty(FrameHeader {
-        window: window.id(),
-        index: crate::window::FrameIndex::default(),
-        plan: crate::render::compositor::Plan::Idle,
-        surface,
-        scale,
-        #[cfg(target_os = "linux")]
-        surface_local: window.size(),
-        #[cfg(target_os = "linux")]
-        buffer_scale: window.buffer_scale,
-        published_at: std::time::Instant::now(),
-    });
-    let full = window.delta_builder.full_for(scale);
+    if full_paint {
+        perf_class!(Full);
+    } else if report.order_rebuilt || structure_changed || order_dirty || !removed.is_empty() {
+        perf_class!(Structural);
+    }
+    let mut delta = {
+        perf_guard!(Delta);
+        let surface = window.surface;
+        let mut delta = SceneDelta::empty(FrameHeader {
+            window: window.id(),
+            index: crate::window::FrameIndex::default(),
+            plan: crate::render::compositor::Plan::Idle,
+            surface,
+            scale,
+            #[cfg(target_os = "linux")]
+            surface_local: window.size(),
+            #[cfg(target_os = "linux")]
+            buffer_scale: window.buffer_scale,
+            published_at: std::time::Instant::now(),
+        });
+        let full = window.delta_builder.full_for(scale);
+        {
+            let Window {
+                scene,
+                delta_builder,
+                scroll_slots,
+                ..
+            } = window;
+            delta_builder.collect(scene, geometry, scroll_slots, full, &mut delta);
+        }
+        for lane in removed {
+            window.delta_builder.note_removed(lane, &mut delta);
+        }
+        delta
+    };
     {
-        let Window {
-            scene,
-            delta_builder,
-            scroll_slots,
-            ..
-        } = window;
-        delta_builder.collect(scene, geometry, scroll_slots, full, &mut delta);
-    }
-    for lane in removed {
-        window.delta_builder.note_removed(lane, &mut delta);
-    }
-    if let Some(previous) = window.pending_delta.take() {
-        crate::render::delta::absorb(previous, &mut delta);
+        perf_guard!(Absorb);
+        if let Some(previous) = window.pending_delta.take() {
+            crate::render::delta::absorb(previous, &mut delta);
+        }
     }
     delta.image_layers = window.image_drawable_layers;
     let scroll_pending = !delta.scroll.is_empty();
@@ -225,10 +241,15 @@ pub(crate) fn paint_frame(
             scroll: delta.scroll.len(),
         };
     }
-    if let super::frame::PublishDecision::Publish(_) =
+    let publish = perf_stage!(
+        Encode,
         super::frame::publish_decision(window, &report, scroll_pending)
-        && let Some(composed) = compose_inline(window, &delta)?
+    );
+    if let super::frame::PublishDecision::Publish(_) = publish
+        && let Some(composed) = perf_stage!(Encode, compose_inline(window, &delta))?
     {
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_instance_reencoded(composed.stats.written_bytes);
         report = annotate_report(report, composed.stats);
         window.pending_payload = Some(composed);
     }

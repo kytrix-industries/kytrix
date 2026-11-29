@@ -278,13 +278,15 @@ pub(crate) fn submit_gpu(
             window.pending_payload = None;
         }
         if let Some(mut delta) = window.pending_delta.take() {
-            fill_header(&mut delta, window, index, plan, surface);
-            if crate::render::compositor_thread::compositor()
-                .publish(delta)
-                .is_err()
-            {
-                window.request_repaint();
-            }
+            perf_stage!(Compose, {
+                fill_header(&mut delta, window, index, plan, surface);
+                if crate::render::compositor_thread::compositor()
+                    .publish(delta)
+                    .is_err()
+                {
+                    window.request_repaint();
+                }
+            });
         }
         renderer.note_published_surface(surface);
         window.pending_payload = None;
@@ -315,18 +317,21 @@ pub(crate) fn submit_gpu(
     {
         window.stats.uploaded_bytes = payload.uploaded_bytes();
     }
-    Some(renderer.publish(FrameRequest {
-        index,
-        payload,
-        plan: composed.plan,
-        surface,
-        scale: window.scale.factor(),
-        #[cfg(target_os = "linux")]
-        surface_local: window.size(),
-        #[cfg(target_os = "linux")]
-        buffer_scale: window.buffer_scale,
-        published_at: Instant::now(),
-    }))
+    Some(perf_stage!(
+        Submit,
+        renderer.publish(FrameRequest {
+            index,
+            payload,
+            plan: composed.plan,
+            surface,
+            scale: window.scale.factor(),
+            #[cfg(target_os = "linux")]
+            surface_local: window.size(),
+            #[cfg(target_os = "linux")]
+            buffer_scale: window.buffer_scale,
+            published_at: Instant::now(),
+        })
+    ))
 }
 
 #[cfg(feature = "hud")]
@@ -367,6 +372,16 @@ pub(crate) fn abort_frame(window: &mut Window, ticket: FrameTicket) {
 }
 
 pub(crate) fn frame(window: &mut Window) -> Result<FrameOutcome, EngineError> {
+    perf_frame_begin!(window.id());
+    let outcome = frame_impl(window);
+    perf_frame_finish!(
+        matches!(outcome.as_ref(), Ok(FrameOutcome::Committed(_))),
+        Some(&mut *window)
+    );
+    outcome
+}
+
+fn frame_impl(window: &mut Window) -> Result<FrameOutcome, EngineError> {
     if !window.needs_frame(false) {
         #[cfg(feature = "test-support")]
         window.record_idle();
@@ -591,7 +606,7 @@ mod tests {
             Some(RenderStats {
                 draw_calls: 7,
                 instances: 9,
-                geometry_uploaded_bytes: 0,
+                ..Default::default()
             }),
         );
         super::record_render_stats(view, None);
@@ -603,7 +618,7 @@ mod tests {
             Some(RenderStats {
                 draw_calls: 3,
                 instances: 4,
-                geometry_uploaded_bytes: 0,
+                ..Default::default()
             }),
         );
         let metrics = view.debug_hud_metrics();

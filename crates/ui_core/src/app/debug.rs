@@ -75,15 +75,3 @@ pub(crate) fn apply_debug_hud(app: &mut App, window: WindowId) {
     };
     debug_hud::apply_frame(state, target);
 }
-
-#[cfg(feature = "hud")]
-pub(crate) fn raise_debug_hud(app: &mut App, window: WindowId) {
-    let Some(state) = app.debug_hud.get(&window) else {
-        return;
-    };
-    let hud = state.root();
-    let Some(target) = app.windows.get_mut(&window) else {
-        return;
-    };
-    target.tree_mut().pin_tail_child(hud);
-}

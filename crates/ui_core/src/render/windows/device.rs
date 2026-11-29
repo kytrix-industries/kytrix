@@ -188,7 +188,7 @@ impl Device {
         Self::from_adapter(&adapter, false)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn new_warp() -> Result<Self, EngineError> {
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
             .map_err(|error| init_error_from("CreateDXGIFactory2", error))?;
@@ -406,7 +406,7 @@ impl SharedGpu {
         Ok(gpu)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn process_warp() -> Result<Arc<Self>, EngineError> {
         static GPU: OnceLock<Arc<SharedGpu>> = OnceLock::new();
         static INIT: Mutex<()> = Mutex::new(());
@@ -833,6 +833,11 @@ impl SharedGpu {
     fn device_lock(&self) -> MutexGuard<'_, Device> {
         self.device.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn adapter_name(&self) -> SmolStr {
+        self.device_lock().caps().adapter.clone()
+    }
 }
 
 impl Drop for SharedGpu {
@@ -886,7 +891,7 @@ fn gpu_cell() -> MutexGuard<'static, GpuCell> {
     .unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn shared_instance(
     cell: &'static OnceLock<Arc<SharedGpu>>,
     init: &'static Mutex<()>,

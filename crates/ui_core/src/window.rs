@@ -4,7 +4,7 @@ mod focus;
 mod frame;
 mod frame_budget;
 mod paint;
-mod record;
+pub(crate) mod record;
 mod scale;
 mod surface;
 #[cfg(test)]
@@ -309,6 +309,8 @@ pub struct Window {
     traffic_light_position: Option<LogicalPoint>,
     #[cfg(feature = "hud")]
     render_stats: crate::render::RenderStats,
+    #[cfg(feature = "perf-probe")]
+    frame_profiles: crate::perf::FrameProfiles,
     #[cfg(feature = "hud")]
     last_frame_latency: Option<std::time::Duration>,
     #[cfg(feature = "hud")]
@@ -400,6 +402,8 @@ impl Window {
             traffic_light_position: None,
             #[cfg(feature = "hud")]
             render_stats: crate::render::RenderStats::default(),
+            #[cfg(feature = "perf-probe")]
+            frame_profiles: crate::perf::FrameProfiles::default(),
             #[cfg(feature = "hud")]
             last_frame_latency: None,
             #[cfg(feature = "hud")]
@@ -705,6 +709,42 @@ impl Window {
     pub fn frame_index(&self) -> FrameIndex {
         frame::frame_index(self)
     }
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn frame_profile(&self) -> Option<&crate::perf::FrameProfile> {
+        self.frame_profiles.latest()
+    }
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn frame_profile_at(&self, index: FrameIndex) -> Option<&crate::perf::FrameProfile> {
+        self.frame_profiles.at(index)
+    }
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn install_frame_profile(
+        &mut self,
+        profile: crate::perf::FrameProfile,
+        committed: bool,
+    ) {
+        let index = self.frame_index();
+        self.frame_profiles.install(index, profile, committed);
+    }
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn apply_frame_feedback(
+        &mut self,
+        index: FrameIndex,
+        stats: crate::render::RenderStats,
+        timings: Option<crate::render::timer::GpuTimings>,
+    ) {
+        let Some(profile) = self.frame_profiles.committed_mut(index) else {
+            return;
+        };
+        crate::perf::apply_observation(profile, stats, index);
+        crate::perf::apply_timings(profile, timings, index);
+    }
+    #[cfg(feature = "perf-probe")]
+    pub fn tag_next_frame_class(&mut self, class: crate::perf::FrameClass) {
+        crate::perf::probe::tag_next_frame_class(self.id(), class);
+    }
     pub fn compute_layout(&mut self) -> Result<LayoutReport, EngineError> {
         frame::compute_layout(self)
     }
@@ -950,6 +990,15 @@ impl Window {
     pub fn enable_offscreen_renderer(&mut self) -> Result<(), EngineError> {
         surface::enable_offscreen_renderer(self)
     }
+    #[cfg(all(windows, feature = "perf-probe"))]
+    pub fn enable_warp_offscreen_renderer(&mut self) -> Result<(), EngineError> {
+        surface::enable_warp_offscreen_renderer(self)
+    }
+    #[cfg(all(windows, feature = "perf-probe"))]
+    #[must_use]
+    pub fn offscreen_gpu_adapter_name(&self) -> Option<SmolStr> {
+        self.renderer.as_ref()?.offscreen_adapter_name()
+    }
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn physical_surface(&self) -> (u32, u32) {
@@ -967,12 +1016,12 @@ impl Window {
         surface::frame_rect(self)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     #[must_use]
     pub fn device_pixel_ratio(&self) -> DevicePixelRatio {
         self.scale
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub fn set_device_pixel_ratio(&mut self, dpr: DevicePixelRatio) {
         scale::set_scale(self, dpr)
     }

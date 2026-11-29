@@ -1,6 +1,7 @@
 pub mod a11y;
 pub mod acceptance;
 pub mod app;
+pub mod damage_oracle;
 pub mod diagnostics;
 pub mod gallery;
 pub mod gui_smoke;

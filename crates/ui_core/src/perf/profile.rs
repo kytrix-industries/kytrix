@@ -1,0 +1,405 @@
+use std::collections::VecDeque;
+
+use serde::Serialize;
+
+use crate::window::FrameIndex;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum FrameClass {
+    #[default]
+    #[serde(rename = "idle")]
+    Idle,
+    #[serde(rename = "deferred")]
+    Deferred,
+    #[serde(rename = "a11y")]
+    A11y,
+    #[serde(rename = "input")]
+    Input,
+    #[serde(rename = "incremental")]
+    Incremental,
+    #[serde(rename = "text")]
+    Text,
+    #[serde(rename = "structural")]
+    Structural,
+    #[serde(rename = "full")]
+    Full,
+    #[serde(rename = "bulk")]
+    Bulk,
+}
+
+impl FrameClass {
+    pub(crate) fn rank(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Deferred => 1,
+            Self::A11y => 2,
+            Self::Input => 3,
+            Self::Incremental => 4,
+            Self::Text => 5,
+            Self::Structural => 6,
+            Self::Full => 7,
+            Self::Bulk => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AtlasPageProfile {
+    pub width: u32,
+    pub height: u32,
+    pub capacity_bytes: usize,
+    pub used_bytes: usize,
+    pub tiles: usize,
+    pub generation: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AtlasProfile {
+    pub glyph: AtlasPageProfile,
+    pub color: AtlasPageProfile,
+    pub eviction_epoch: u32,
+    pub total_rasters: usize,
+    pub total_evictions: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FrameProfile {
+    pub window: u32,
+    pub frame_class: FrameClass,
+    pub total_ns: u64,
+    pub styles_ns: u64,
+    pub text_ns: u64,
+    pub layout_ns: u64,
+    pub paint_ns: u64,
+    pub order_ns: u64,
+    pub delta_ns: u64,
+    pub absorb_ns: u64,
+    pub encode_ns: u64,
+    pub compose_ns: u64,
+    pub submit_ns: u64,
+    pub a11y_ns: u64,
+    pub color_patch_bytes: Option<u64>,
+    pub instance_bytes_patched: Option<u64>,
+    pub instance_reencoded: Option<u64>,
+    pub instance_bytes_uploaded: Option<u64>,
+    pub channel_redecided: Option<u32>,
+    pub fast_path_hits: Option<u32>,
+    pub fast_path_candidates: Option<u32>,
+    pub draw_calls: Option<u32>,
+    pub instances: Option<u32>,
+    pub geometry_uploaded_bytes: Option<u64>,
+    pub clip_ops: Option<u32>,
+    pub gpu_ns: Option<u64>,
+    pub upload_cpu_ns: Option<u64>,
+    pub present_cpu_ns: Option<u64>,
+    pub atlas: Option<AtlasProfile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Segment {
+    Styles,
+    Text,
+    Layout,
+    Paint,
+    Order,
+    Delta,
+    Absorb,
+    Encode,
+    Compose,
+    Submit,
+    A11y,
+}
+
+pub const DEFERRED_FIELDS: &[&str] = &[
+    "color_patch_bytes",
+    "channel_redecided",
+    "fast_path_hits",
+    "fast_path_candidates",
+];
+
+pub const ENCODE_SEGMENT_SCOPE: &str =
+    "encode_ns sums App::refresh_styles publish_decision and Window::paint_frame compose_inline";
+
+pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame predicate in App::frame; a11y_take runs in the platform adapter outside the frame path";
+
+pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); perf::probe::request_atlas_snapshot forces the next frame to sample";
+
+pub(crate) const FRAME_PROFILE_HISTORY: usize = 8;
+
+#[derive(Debug, Default)]
+pub(crate) struct FrameProfiles {
+    committed: VecDeque<(FrameIndex, FrameProfile)>,
+    idle: Option<(FrameIndex, FrameProfile)>,
+}
+
+impl FrameProfiles {
+    pub(crate) fn install(&mut self, index: FrameIndex, profile: FrameProfile, committed: bool) {
+        if committed {
+            if self.committed.len() >= FRAME_PROFILE_HISTORY {
+                let _ = self.committed.pop_front();
+            }
+            self.committed.push_back((index, profile));
+            self.idle = None;
+        } else {
+            self.idle = Some((index, profile));
+        }
+    }
+
+    pub(crate) fn latest(&self) -> Option<&FrameProfile> {
+        match self.idle.as_ref() {
+            Some((_, profile)) => Some(profile),
+            None => self.committed.back().map(|(_, profile)| profile),
+        }
+    }
+
+    pub(crate) fn at(&self, index: FrameIndex) -> Option<&FrameProfile> {
+        self.committed
+            .iter()
+            .rev()
+            .find(|(frame, _)| *frame == index)
+            .map(|(_, profile)| profile)
+            .or_else(|| {
+                self.idle
+                    .as_ref()
+                    .filter(|(frame, _)| *frame == index)
+                    .map(|(_, profile)| profile)
+            })
+    }
+
+    pub(crate) fn committed_mut(&mut self, index: FrameIndex) -> Option<&mut FrameProfile> {
+        self.committed
+            .iter_mut()
+            .rev()
+            .find(|(frame, _)| *frame == index)
+            .map(|(_, profile)| profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AtlasPageProfile, AtlasProfile, FRAME_PROFILE_HISTORY, FrameClass, FrameProfile,
+        FrameProfiles,
+    };
+    use crate::window::FrameIndex;
+
+    fn index(value: u32) -> FrameIndex {
+        FrameIndex::from_raw(value)
+    }
+
+    #[test]
+    fn a_default_profile_is_a_zeroed_idle_window() {
+        let profile = FrameProfile::default();
+        assert_eq!(profile.window, 0);
+        assert_eq!(profile.frame_class, FrameClass::Idle);
+        assert_eq!(profile.total_ns, 0);
+        assert!(profile.gpu_ns.is_none());
+    }
+
+    #[test]
+    fn a_profile_serializes_as_typed_fields() {
+        let profile = FrameProfile {
+            window: 7,
+            frame_class: FrameClass::Text,
+            total_ns: 1_000,
+            text_ns: 400,
+            paint_ns: 200,
+            instance_reencoded: Some(3),
+            instance_bytes_patched: Some(384),
+            fast_path_candidates: Some(7),
+            draw_calls: Some(2),
+            instances: Some(9),
+            gpu_ns: Some(500),
+            ..FrameProfile::default()
+        };
+        let json = serde_json::to_value(profile).expect("profile serializes");
+        assert_eq!(json["window"], 7);
+        assert_eq!(json["frame_class"], "text");
+        assert_eq!(json["total_ns"], 1_000);
+        assert_eq!(json["text_ns"], 400);
+        assert_eq!(json["paint_ns"], 200);
+        assert_eq!(json["instance_reencoded"], 3);
+        assert_eq!(json["instance_bytes_patched"], 384);
+        assert_eq!(json["fast_path_candidates"], 7);
+        assert_eq!(json["fast_path_hits"], serde_json::Value::Null);
+        assert_eq!(json["draw_calls"], 2);
+        assert_eq!(json["instances"], 9);
+        assert_eq!(json["gpu_ns"], 500);
+        assert_eq!(json["clip_ops"], serde_json::Value::Null);
+        assert_eq!(json["color_patch_bytes"], serde_json::Value::Null);
+        assert_eq!(json["channel_redecided"], serde_json::Value::Null);
+        assert_eq!(json["instance_bytes_uploaded"], serde_json::Value::Null);
+        assert_eq!(json["geometry_uploaded_bytes"], serde_json::Value::Null);
+        assert!(json["atlas"].is_null());
+    }
+
+    #[test]
+    fn an_unproduced_profile_serializes_every_observation_as_null() {
+        let json =
+            serde_json::to_value(FrameProfile::default()).expect("default profile serializes");
+        for field in [
+            "color_patch_bytes",
+            "instance_bytes_patched",
+            "instance_reencoded",
+            "instance_bytes_uploaded",
+            "channel_redecided",
+            "fast_path_hits",
+            "fast_path_candidates",
+            "draw_calls",
+            "instances",
+            "geometry_uploaded_bytes",
+            "clip_ops",
+            "atlas",
+        ] {
+            assert_eq!(
+                json[field],
+                serde_json::Value::Null,
+                "{field} 无生产者时必须为 null"
+            );
+        }
+        assert_eq!(json["total_ns"], 0);
+    }
+
+    #[test]
+    fn the_promoted_frame_classes_serialize_explicitly() {
+        for (class, name) in [
+            (FrameClass::Idle, "idle"),
+            (FrameClass::Deferred, "deferred"),
+            (FrameClass::A11y, "a11y"),
+            (FrameClass::Input, "input"),
+            (FrameClass::Incremental, "incremental"),
+            (FrameClass::Text, "text"),
+            (FrameClass::Structural, "structural"),
+            (FrameClass::Full, "full"),
+            (FrameClass::Bulk, "bulk"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(class).expect("frame class serializes"),
+                serde_json::Value::String(name.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn an_atlas_snapshot_serializes_as_named_page_fields() {
+        let profile = FrameProfile {
+            atlas: Some(AtlasProfile {
+                glyph: AtlasPageProfile {
+                    width: 256,
+                    height: 256,
+                    capacity_bytes: 65_536,
+                    used_bytes: 1_024,
+                    tiles: 4,
+                    generation: 2,
+                },
+                color: AtlasPageProfile::default(),
+                eviction_epoch: 3,
+                total_rasters: 10,
+                total_evictions: 1,
+            }),
+            ..FrameProfile::default()
+        };
+        let json = serde_json::to_value(profile).expect("profile serializes");
+        assert_eq!(json["atlas"]["glyph"]["width"], 256);
+        assert_eq!(json["atlas"]["glyph"]["used_bytes"], 1_024);
+        assert_eq!(json["atlas"]["glyph"]["generation"], 2);
+        assert_eq!(json["atlas"]["color"]["tiles"], 0);
+        assert_eq!(json["atlas"]["eviction_epoch"], 3);
+        assert_eq!(json["atlas"]["total_rasters"], 10);
+    }
+
+    #[test]
+    fn frame_class_ranks_by_promotion_order() {
+        assert!(FrameClass::Idle.rank() < FrameClass::Deferred.rank());
+        assert!(FrameClass::Deferred.rank() < FrameClass::A11y.rank());
+        assert!(FrameClass::A11y.rank() < FrameClass::Input.rank());
+        assert!(FrameClass::Input.rank() < FrameClass::Incremental.rank());
+        assert!(FrameClass::Incremental.rank() < FrameClass::Text.rank());
+        assert!(FrameClass::Text.rank() < FrameClass::Structural.rank());
+        assert!(FrameClass::Structural.rank() < FrameClass::Full.rank());
+        assert!(FrameClass::Full.rank() < FrameClass::Bulk.rank());
+    }
+
+    #[test]
+    fn a_committed_profile_is_the_latest_and_its_index_resolves_it() {
+        let mut profiles = FrameProfiles::default();
+        assert!(profiles.latest().is_none());
+        assert!(profiles.at(index(1)).is_none());
+
+        profiles.install(
+            index(1),
+            FrameProfile {
+                window: 3,
+                total_ns: 10,
+                ..FrameProfile::default()
+            },
+            true,
+        );
+        assert_eq!(profiles.latest().map(|profile| profile.total_ns), Some(10));
+        assert_eq!(profiles.at(index(1)).map(|profile| profile.window), Some(3));
+        assert!(profiles.at(index(2)).is_none());
+    }
+
+    #[test]
+    fn an_idle_attempt_never_overwrites_a_committed_profile() {
+        let mut profiles = FrameProfiles::default();
+        profiles.install(
+            index(4),
+            FrameProfile {
+                frame_class: FrameClass::Full,
+                gpu_ns: None,
+                ..FrameProfile::default()
+            },
+            true,
+        );
+        profiles.install(
+            index(4),
+            FrameProfile {
+                frame_class: FrameClass::Idle,
+                ..FrameProfile::default()
+            },
+            false,
+        );
+
+        assert_eq!(
+            profiles.latest().map(|profile| profile.frame_class),
+            Some(FrameClass::Idle)
+        );
+        let committed = profiles.at(index(4)).expect("committed profile");
+        assert_eq!(committed.frame_class, FrameClass::Full);
+        assert!(committed.gpu_ns.is_none());
+        assert_eq!(
+            profiles
+                .committed_mut(index(4))
+                .map(|profile| profile.frame_class),
+            Some(FrameClass::Full)
+        );
+    }
+
+    #[test]
+    fn the_committed_ring_keeps_the_latest_history_only() {
+        let mut profiles = FrameProfiles::default();
+        for value in 1..=FRAME_PROFILE_HISTORY + 1 {
+            let value = u32::try_from(value).expect("history fits u32");
+            profiles.install(
+                index(value),
+                FrameProfile {
+                    total_ns: u64::from(value),
+                    ..FrameProfile::default()
+                },
+                true,
+            );
+        }
+        assert!(
+            profiles.at(index(1)).is_none(),
+            "最旧的一帧必须被环形缓冲淘汰"
+        );
+        for value in 2..=FRAME_PROFILE_HISTORY + 1 {
+            let value = u32::try_from(value).expect("history fits u32");
+            assert_eq!(
+                profiles.at(index(value)).map(|profile| profile.total_ns),
+                Some(u64::from(value))
+            );
+        }
+    }
+}

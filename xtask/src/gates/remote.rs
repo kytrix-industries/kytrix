@@ -77,7 +77,7 @@ pub(super) fn run(
     let arguments = ssh_arguments(host);
     output.clear_heads();
     let session = match script_file {
-        Ok(file) => stream_command("ssh", &arguments, root, Stdio::from(file), output),
+        Ok(file) => stream_command("ssh", &arguments, &[], root, Stdio::from(file), output),
         Err(source) => Err(GateError::ScriptOpen {
             path: script_path.clone(),
             source,
@@ -222,7 +222,7 @@ fn push(root: &Path, remote: &str, names: &RemoteNames, output: &Output) -> Resu
         remote.to_owned(),
         refspec,
     ];
-    let pushed = stream_command("git", &arguments, root, Stdio::null(), output)?;
+    let pushed = stream_command("git", &arguments, &[], root, Stdio::null(), output)?;
     if pushed.exit_code == Some(0) {
         return Ok(());
     }
@@ -331,7 +331,12 @@ pub(super) fn build_script(
     lines.push("  fi".to_owned());
     lines.push("}".to_owned());
     for (index, command) in plan.commands.iter().enumerate() {
-        let mut words = vec![format!("gate {index}")];
+        let mut words: Vec<String> = command
+            .env
+            .iter()
+            .map(|(name, value)| format!("{name}='{value}'"))
+            .collect();
+        words.push(format!("gate {index}"));
         for argument in &command.args {
             words.push(format!("'{argument}'"));
         }

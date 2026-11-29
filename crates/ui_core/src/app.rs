@@ -425,6 +425,11 @@ impl App {
         resources::run_frame_hook(self)
     }
 
+    #[cfg(feature = "perf-probe")]
+    pub fn run_frame_hook_for_probe(&mut self) {
+        self.run_frame_hook();
+    }
+
     pub(crate) fn poll_resources(&mut self) {
         resources::poll_resources(self)
     }
@@ -1666,11 +1671,6 @@ impl App {
     #[cfg(feature = "hud")]
     fn apply_debug_hud(&mut self, window: WindowId) {
         debug::apply_debug_hud(self, window)
-    }
-
-    #[cfg(feature = "hud")]
-    fn raise_debug_hud(&mut self, window: WindowId) {
-        debug::raise_debug_hud(self, window)
     }
 
     pub fn refresh_styles(&mut self, window: WindowId) -> Option<StylePassReport> {

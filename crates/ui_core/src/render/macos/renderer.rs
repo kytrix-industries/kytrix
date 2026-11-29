@@ -28,6 +28,8 @@ use smol_str::{SmolStr, format_smolstr};
 use crate::render::macos::readback::ReadbackImage;
 #[cfg(feature = "hud")]
 use crate::render::timer::GpuTimerSample;
+#[cfg(feature = "perf-probe")]
+use crate::render::timer::GpuTimings;
 #[cfg(feature = "hud")]
 use crate::render::timer::Section;
 use crate::{
@@ -320,6 +322,22 @@ impl Renderer {
         }
     }
 
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn render_stats(&self) -> RenderStats {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.observed_stats(),
+            RenderTarget::Window(window) => window.stats,
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn gpu_timings(&self) -> Option<GpuTimings> {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.observed_timings(),
+            RenderTarget::Window(window) => window.observed_timings,
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn render_snapshot(
         &mut self,
@@ -472,6 +490,8 @@ struct WindowRenderer {
     stats: RenderStats,
     #[cfg(feature = "hud")]
     samples: Vec<GpuTimerSample>,
+    #[cfg(feature = "perf-probe")]
+    observed_timings: Option<GpuTimings>,
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -526,6 +546,8 @@ impl WindowRenderer {
             stats: RenderStats::default(),
             #[cfg(feature = "hud")]
             samples: Vec::with_capacity(3),
+            #[cfg(feature = "perf-probe")]
+            observed_timings: None,
             last_published: None,
         })
     }
@@ -623,7 +645,18 @@ impl WindowRenderer {
             "presented_at must be a lower bound of the on-screen instant (never before the GPU \
              completed) or None"
         );
-        self.stats = feedback.stats;
+        let stats = feedback.stats;
+        #[cfg(feature = "perf-probe")]
+        let stats = {
+            let mut stats = stats;
+            stats.frame = Some(feedback.index);
+            stats
+        };
+        self.stats = stats;
+        #[cfg(feature = "perf-probe")]
+        {
+            self.observed_timings = GpuTimings::from_samples(feedback.index, &feedback.samples);
+        }
         debug_assert!(
             feedback.index.get() >= 1,
             "feedback must name a committed frame"

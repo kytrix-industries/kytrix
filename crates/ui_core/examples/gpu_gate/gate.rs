@@ -1,0 +1,575 @@
+use std::process::ExitCode;
+
+use serde::Serialize;
+use smol_str::{SmolStr, format_smolstr};
+use thiserror::Error;
+use ui_core::{
+    app::App,
+    error::EngineError,
+    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    node::{builder::NodeBuilder, id::NodeId},
+    paint::{
+        canvas::Canvas,
+        color::Color,
+        primitive::{ClipRect, Quad, QuadPaint},
+        style::{Clip, PaintSpec, ShadowSpec, Shadows},
+        style_builder::StyleBuilder,
+    },
+    window::{FrameOutcome, Window, WindowId, WindowOptions},
+};
+
+const SCHEMA: &str = "gpu_gate.v1";
+const WIDTH: u32 = 3840;
+const HEIGHT: u32 = 2160;
+const VIEWPORT: LogicalSize = LogicalSize::new(px(3840.0), px(2160.0));
+const OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
+const WARMUP_FRAMES: u32 = 2;
+const DEFAULT_MEASURED_FRAMES: u32 = 30;
+const MAX_MEASURED_FRAMES: u32 = 600;
+const INSTANCE_BYTES: u32 = 128;
+const CLIP_ENTRY_BYTES: u32 = 48;
+const MAX_CLIP_ITEMS: u32 = 9;
+const CLIP_SENTINEL_ENTRIES: u32 = 1;
+const ROUND_RADIUS: f32 = 24.0;
+const SHADOW_BLUR: f32 = 24.0;
+
+pub(super) fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("gpu_gate: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), GateError> {
+    let config = parse_args()?;
+    let report = execute(config)?;
+    let line = serde_json::to_string(&report).map_err(GateError::Serialize)?;
+    println!("{line}");
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Adapter {
+    Hardware,
+    Warp,
+}
+
+impl Adapter {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Warp => "warp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Config {
+    adapter: Adapter,
+    measured_frames: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateVariant {
+    Quad,
+    Rounded,
+    Shadow,
+    Clip,
+}
+
+impl GateVariant {
+    const ALL: [Self; 4] = [Self::Quad, Self::Rounded, Self::Shadow, Self::Clip];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Quad => "quad",
+            Self::Rounded => "rounded",
+            Self::Shadow => "shadow",
+            Self::Clip => "clip",
+        }
+    }
+
+    const fn clip_items(self) -> u32 {
+        match self {
+            Self::Clip => MAX_CLIP_ITEMS,
+            Self::Quad | Self::Rounded | Self::Shadow => 0,
+        }
+    }
+
+    const fn bytes_px(self) -> u32 {
+        INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Observation {
+    gpu_ns: Option<u64>,
+    draw_calls: Option<u32>,
+    instances: Option<u32>,
+    uploaded_bytes: Option<u64>,
+    clip_entries: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct GateRecord {
+    name: String,
+    variant: &'static str,
+    overdraw: u32,
+    clip_items: u32,
+    coverage_px: u64,
+    fragment_px: u64,
+    gpu_ns_p50: u64,
+    gpu_ns_p95: u64,
+    draw_calls: Option<u32>,
+    instances: Option<u32>,
+    uploaded_bytes: Option<u64>,
+    bytes_px: u32,
+    samples: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct GateReport {
+    schema: &'static str,
+    adapter: &'static str,
+    adapter_name: Option<String>,
+    width: u32,
+    height: u32,
+    coverage_px: u64,
+    warmup_frames: u32,
+    measured_frames: u32,
+    records: Vec<GateRecord>,
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Error)]
+enum GateError {
+    #[error("窗口在测量过程中消失")]
+    WindowMissing,
+    #[error("帧失败：{0}")]
+    Engine(#[from] EngineError),
+    #[error("tokio 运行时初始化失败：{0}")]
+    Runtime(#[from] std::io::Error),
+    #[error("JSON 序列化失败：{0}")]
+    Serialize(serde_json::Error),
+    #[error("离屏窗口的 DPR 必须是 1.0（当前 {factor}）：4K sweep 不接受缩放")]
+    UnexpectedScale { factor: f32 },
+    #[error(
+        "离屏 surface 必须是 {WIDTH}x{HEIGHT}（实际 {width}x{height}）：coverage_px 不得来自常量"
+    )]
+    UnexpectedSurface { width: u32, height: u32 },
+    #[error("请求重绘后帧仍返回 Idle，无法测量")]
+    IdleFrame,
+    #[error(
+        "场景 `{scenario}` 没有 GPU timestamp（{samples} 个测量帧）：perf-probe 必须拿到 GPU 时间才叫门禁"
+    )]
+    MissingGpuTiming { scenario: SmolStr, samples: usize },
+    #[error(
+        "场景 `{scenario}` 的 samples={samples} 必须等于 measured_frames={expected}（缺 GPU timestamp 的帧不许算样本）"
+    )]
+    SampleCountMismatch {
+        scenario: SmolStr,
+        samples: usize,
+        expected: u32,
+    },
+    #[error(
+        "场景 `{scenario}` 的 instances={observed:?} 必须等于 overdraw={expected}（instances 是真实实例数）"
+    )]
+    InstancesMismatch {
+        scenario: SmolStr,
+        observed: Option<u32>,
+        expected: u32,
+    },
+    #[error("场景 `{scenario}` 的 draw_calls={observed:?} 必须 >= 1（render 统计未回填不算门禁）")]
+    MissingDrawCalls {
+        scenario: SmolStr,
+        observed: Option<u32>,
+    },
+    #[error(
+        "clip 变体的上传 clip 条目是 {observed}，真实链需要 {expected} 项 + sentinel {sentinel} = {total} 项"
+    )]
+    ClipChainMismatch {
+        observed: u32,
+        expected: u32,
+        sentinel: u32,
+        total: u32,
+    },
+    #[error("clip 变体拿不到 clip 条目观测（render 统计为 null）：无法断言真实链 {expected} 项")]
+    ClipObservationUnavailable { expected: u32 },
+    #[error("Canvas 拒绝了第 {depth} 层圆角 clip")]
+    ClipPushRejected { depth: u32 },
+    #[error("未知参数 `{argument}`（只支持 --warp 与 --frames <n>）")]
+    UnknownArgument { argument: String },
+    #[error("--frames 需要 1..={MAX_MEASURED_FRAMES} 的整数，收到 `{value}`")]
+    InvalidFrames { value: String },
+}
+
+fn parse_args() -> Result<Config, GateError> {
+    let mut adapter = Adapter::Hardware;
+    let mut measured_frames = DEFAULT_MEASURED_FRAMES;
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--warp" => adapter = Adapter::Warp,
+            "--frames" => {
+                let value = arguments.next().ok_or_else(|| GateError::InvalidFrames {
+                    value: "<缺失>".to_owned(),
+                })?;
+                measured_frames = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|frames| (1..=MAX_MEASURED_FRAMES).contains(frames))
+                    .ok_or(GateError::InvalidFrames { value })?;
+            }
+            other => {
+                return Err(GateError::UnknownArgument {
+                    argument: other.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(Config {
+        adapter,
+        measured_frames,
+    })
+}
+
+fn execute(config: Config) -> Result<GateReport, GateError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(GateError::Runtime)?;
+    let mut app = App::new(runtime.handle().clone());
+    let window = app.create_window(WindowOptions {
+        title: SmolStr::new_static("kytrix gpu gate"),
+        size: VIEWPORT,
+        ..WindowOptions::default()
+    });
+    let (width, height, adapter_name) = {
+        let view = app.window_mut(window).ok_or(GateError::WindowMissing)?;
+        check_scale(view)?;
+        attach_renderer(view, config.adapter)?;
+        let (width, height) = surface_extent(view);
+        if (width, height) != (WIDTH, HEIGHT) {
+            return Err(GateError::UnexpectedSurface { width, height });
+        }
+        let adapter_name = view
+            .offscreen_gpu_adapter_name()
+            .map(|name| name.to_string());
+        (width, height, adapter_name)
+    };
+    let coverage_px = u64::from(width) * u64::from(height);
+    let mut records = Vec::with_capacity(GateVariant::ALL.len() * OVERDRAWS.len());
+    for variant in GateVariant::ALL {
+        for overdraw in OVERDRAWS {
+            records.push(measure(
+                &mut app,
+                window,
+                variant,
+                overdraw,
+                coverage_px,
+                config.measured_frames,
+            )?);
+        }
+    }
+    Ok(GateReport {
+        schema: SCHEMA,
+        adapter: config.adapter.name(),
+        adapter_name,
+        width,
+        height,
+        coverage_px,
+        warmup_frames: WARMUP_FRAMES,
+        measured_frames: config.measured_frames,
+        records,
+        notes: notes(),
+    })
+}
+
+fn notes() -> Vec<String> {
+    vec![
+        "uploaded_bytes 是稳态帧的增量上传：warmup 之后通常为 0；0 只表示稳态没有新上传，不冒充上传门禁（P0 未建持久实例镜像口径）"
+            .to_owned(),
+        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量并逐变体比对基线，两处漂移会红"
+            .to_owned(),
+        "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
+            .to_owned(),
+        "clip 变体断言上传 clip 条目 = sentinel 1 + 真实链 9（container clip 1 + canvas clip 8）；真实 clip 深度精确 9，不用 >=9 的宽松阈值"
+            .to_owned(),
+        "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
+            .to_owned(),
+        "instances 断言 == overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：三者都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
+            .to_owned(),
+        "--frames 默认 30；WARP 上 16 组 4K sweep 会比硬件慢一个量级，P0-9 录制时才跑满 30 帧"
+            .to_owned(),
+        "adapter=warp 的 gpu_ns 只作同一 WARP 适配器/同一机器上的相对自比：跨机器、跨驱动不可比，P0 不对 WARP 绝对值设 ±10% 门禁（绝对值只对 hardware 适配器有意义）"
+            .to_owned(),
+    ]
+}
+
+fn surface_extent(window: &Window) -> (u32, u32) {
+    let size = window.size();
+    let rect = window
+        .device_pixel_ratio()
+        .to_covering_device_rect(LogicalRect::new(px(0.0), px(0.0), size.width, size.height));
+    (
+        rect.width().value().max(1) as u32,
+        rect.height().value().max(1) as u32,
+    )
+}
+
+fn attach_renderer(view: &mut Window, adapter: Adapter) -> Result<(), GateError> {
+    match adapter {
+        Adapter::Hardware => view.enable_offscreen_renderer().map_err(GateError::Engine),
+        Adapter::Warp => view
+            .enable_warp_offscreen_renderer()
+            .map_err(GateError::Engine),
+    }
+}
+
+fn check_scale(view: &Window) -> Result<(), GateError> {
+    let factor = view.device_pixel_ratio().factor();
+    if (factor - 1.0).abs() > f32::EPSILON {
+        return Err(GateError::UnexpectedScale { factor });
+    }
+    Ok(())
+}
+
+fn measure(
+    app: &mut App,
+    window: WindowId,
+    variant: GateVariant,
+    overdraw: u32,
+    coverage_px: u64,
+    measured_frames: u32,
+) -> Result<GateRecord, GateError> {
+    build_scene(app, window, variant, overdraw)?;
+    for _ in 0..WARMUP_FRAMES {
+        commit_frame(app, window)?;
+    }
+    let name = format_smolstr!("{}_overdraw_{}", variant.name(), overdraw);
+    let mut timings = Vec::with_capacity(measured_frames as usize);
+    let mut last = Observation::default();
+    for _ in 0..measured_frames {
+        commit_frame(app, window)?;
+        last = observe(app, window);
+        if let Some(ns) = last.gpu_ns {
+            timings.push(ns);
+        }
+    }
+    if timings.len() != measured_frames as usize {
+        return Err(GateError::SampleCountMismatch {
+            scenario: name,
+            samples: timings.len(),
+            expected: measured_frames,
+        });
+    }
+    let samples = u32::try_from(timings.len()).unwrap_or(u32::MAX);
+    let gpu_ns_p50 = percentile(&timings, 0.50).ok_or_else(|| GateError::MissingGpuTiming {
+        scenario: name.clone(),
+        samples: timings.len(),
+    })?;
+    let gpu_ns_p95 = percentile(&timings, 0.95).ok_or_else(|| GateError::MissingGpuTiming {
+        scenario: name.clone(),
+        samples: timings.len(),
+    })?;
+    if last.instances != Some(overdraw) {
+        return Err(GateError::InstancesMismatch {
+            scenario: name,
+            observed: last.instances,
+            expected: overdraw,
+        });
+    }
+    if last.draw_calls.is_none_or(|calls| calls == 0) {
+        return Err(GateError::MissingDrawCalls {
+            scenario: name,
+            observed: last.draw_calls,
+        });
+    }
+    if variant == GateVariant::Clip {
+        let expected = variant.clip_items();
+        let total = expected + CLIP_SENTINEL_ENTRIES;
+        let observed = last
+            .clip_entries
+            .ok_or(GateError::ClipObservationUnavailable { expected })?;
+        if observed != total {
+            return Err(GateError::ClipChainMismatch {
+                observed,
+                expected,
+                sentinel: CLIP_SENTINEL_ENTRIES,
+                total,
+            });
+        }
+    }
+    Ok(GateRecord {
+        name: name.to_string(),
+        variant: variant.name(),
+        overdraw,
+        clip_items: variant.clip_items(),
+        coverage_px,
+        fragment_px: coverage_px.saturating_mul(u64::from(overdraw)),
+        gpu_ns_p50,
+        gpu_ns_p95,
+        draw_calls: last.draw_calls,
+        instances: last.instances,
+        uploaded_bytes: last.uploaded_bytes,
+        bytes_px: variant.bytes_px(),
+        samples,
+    })
+}
+
+fn percentile(values: &[u64], fraction: f64) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let last = sorted.len() - 1;
+    let rank = (fraction * sorted.len() as f64).ceil() as usize;
+    Some(sorted[rank.clamp(1, last + 1) - 1])
+}
+
+fn commit_frame(app: &mut App, window: WindowId) -> Result<(), GateError> {
+    app.request_repaint(window).map_err(GateError::Engine)?;
+    let outcome = app
+        .frame(window)
+        .ok_or(GateError::WindowMissing)?
+        .map_err(GateError::Engine)?;
+    match outcome {
+        FrameOutcome::Committed(_) => Ok(()),
+        FrameOutcome::Idle => Err(GateError::IdleFrame),
+    }
+}
+
+fn observe(app: &App, window: WindowId) -> Observation {
+    let Some(profile) = app.window(window).and_then(Window::frame_profile) else {
+        return Observation::default();
+    };
+    Observation {
+        gpu_ns: profile.gpu_ns,
+        draw_calls: profile.draw_calls,
+        instances: profile.instances,
+        uploaded_bytes: profile
+            .instance_bytes_uploaded
+            .zip(profile.geometry_uploaded_bytes)
+            .map(|(instances, geometry)| instances.saturating_add(geometry)),
+        clip_entries: profile.clip_ops,
+    }
+}
+
+fn build_scene(
+    app: &mut App,
+    window: WindowId,
+    variant: GateVariant,
+    overdraw: u32,
+) -> Result<(), GateError> {
+    let root = app
+        .window(window)
+        .ok_or(GateError::WindowMissing)?
+        .tree()
+        .root();
+    clear_children(app, window, root)?;
+    let full = LogicalRect::new(px(0.0), px(0.0), VIEWPORT.width, VIEWPORT.height);
+    let tree = app
+        .window_mut(window)
+        .ok_or(GateError::WindowMissing)?
+        .tree_mut();
+    match variant {
+        GateVariant::Quad => {
+            for _ in 0..overdraw {
+                NodeBuilder::boxed()
+                    .layout_override(full)
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, root)
+                    .map_err(GateError::Engine)?;
+            }
+        }
+        GateVariant::Rounded => {
+            for _ in 0..overdraw {
+                NodeBuilder::boxed()
+                    .layout_override(full)
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        corner_radius: [px(ROUND_RADIUS); 4],
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, root)
+                    .map_err(GateError::Engine)?;
+            }
+        }
+        GateVariant::Shadow => {
+            for _ in 0..overdraw {
+                NodeBuilder::boxed()
+                    .layout_override(full)
+                    .paint(PaintSpec {
+                        shadows: Shadows::from(ShadowSpec {
+                            offset: LogicalPoint::ZERO,
+                            blur: px(SHADOW_BLUR),
+                            spread: px(0.0),
+                            color: Color::BLACK,
+                        }),
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, root)
+                    .map_err(GateError::Engine)?;
+            }
+        }
+        GateVariant::Clip => {
+            let mut style = StyleBuilder::new()
+                .size(VIEWPORT.width, VIEWPORT.height)
+                .build();
+            style.clip = Clip::Bounds;
+            let container = NodeBuilder::boxed()
+                .style(style)
+                .build(tree, root)
+                .map_err(GateError::Engine)?;
+            let inner = MAX_CLIP_ITEMS - 1;
+            for _ in 0..overdraw {
+                let mut canvas = Canvas::new(full);
+                for depth in 0..inner {
+                    let pushed = canvas.push_clip(ClipRect {
+                        rect: full,
+                        corner_radius: [px(ROUND_RADIUS + depth as f32); 4],
+                    });
+                    if !pushed {
+                        return Err(GateError::ClipPushRejected { depth });
+                    }
+                }
+                canvas.push_quad(Quad {
+                    bounds: full,
+                    corner_radius: [px(ROUND_RADIUS); 4],
+                    paint: QuadPaint::Solid {
+                        fill: Color::WHITE,
+                        border: None,
+                    },
+                });
+                for _ in 0..inner {
+                    let _ = canvas.pop_clip();
+                }
+                NodeBuilder::canvas(canvas)
+                    .layout_override(full)
+                    .build(tree, container)
+                    .map_err(GateError::Engine)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clear_children(app: &mut App, window: WindowId, root: NodeId) -> Result<(), GateError> {
+    loop {
+        let child = app
+            .window(window)
+            .and_then(|view| view.tree().get(root).ok())
+            .and_then(|node| node.children().first().copied());
+        let Some(child) = child else {
+            return Ok(());
+        };
+        app.remove_node(window, child).map_err(GateError::Engine)?;
+    }
+}

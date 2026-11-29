@@ -1,0 +1,948 @@
+use std::{cell::RefCell, time::Instant};
+
+use super::profile::{AtlasPageProfile, AtlasProfile, FrameClass, FrameProfile, Segment};
+use crate::{
+    render::timer::GpuTimings,
+    text::atlas::GlyphAtlasSnapshot,
+    window::{FrameIndex, WindowId},
+};
+
+const INSTANCE_BYTES: u64 = size_of::<crate::paint::instance::GpuPrimitive>() as u64;
+const ATLAS_SAMPLE_FRAMES: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleReason {
+    A11y,
+    Deferred,
+}
+
+impl IdleReason {
+    const fn class(self) -> FrameClass {
+        match self {
+            Self::A11y => FrameClass::A11y,
+            Self::Deferred => FrameClass::Deferred,
+        }
+    }
+}
+
+struct ProbeState {
+    open: bool,
+    tagged: bool,
+    started: Option<Instant>,
+    profile: FrameProfile,
+    pending_classes: ahash::HashMap<u32, FrameClass>,
+    idle_reason: Option<IdleReason>,
+    atlas: Option<AtlasProfile>,
+    atlas_frames: u32,
+    atlas_generation: Option<(u32, u32)>,
+    atlas_forced: bool,
+}
+
+thread_local! {
+    static PROBE: RefCell<ProbeState> = RefCell::new(ProbeState {
+        open: false,
+        tagged: false,
+        started: None,
+        profile: FrameProfile::default(),
+        pending_classes: ahash::HashMap::default(),
+        idle_reason: None,
+        atlas: None,
+        atlas_frames: 0,
+        atlas_generation: None,
+        atlas_forced: false,
+    });
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn tag_next_frame_class(window: WindowId, class: FrameClass) {
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        probe.pending_classes.insert(window.to_bits(), class);
+    });
+}
+
+pub(crate) fn forget_window(window: WindowId) {
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        let _ = probe.pending_classes.remove(&window.to_bits());
+    });
+}
+
+pub(crate) fn note_idle_reason(reason: IdleReason) {
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        probe.idle_reason = Some(reason);
+    });
+}
+
+pub fn request_atlas_snapshot() {
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        probe.atlas_forced = true;
+    });
+}
+
+pub(crate) fn atlas_sample_due(glyph_generation: u32, color_generation: u32) -> bool {
+    let generation = (glyph_generation, color_generation);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return false;
+        };
+        probe.atlas_frames = probe.atlas_frames.saturating_add(1);
+        let due = probe.atlas_forced
+            || probe.atlas_generation != Some(generation)
+            || probe.atlas_frames >= ATLAS_SAMPLE_FRAMES;
+        if due {
+            probe.atlas_forced = false;
+            probe.atlas_frames = 0;
+            probe.atlas_generation = Some(generation);
+        }
+        due
+    })
+}
+
+pub(crate) fn begin_frame(window: WindowId) {
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        let tagged = probe.pending_classes.remove(&window.to_bits());
+        probe.profile = FrameProfile {
+            window: window.to_bits(),
+            frame_class: tagged.unwrap_or(FrameClass::Incremental),
+            ..FrameProfile::default()
+        };
+        probe.tagged = tagged.is_some();
+        probe.idle_reason = None;
+        probe.started = Some(Instant::now());
+        probe.open = true;
+    });
+}
+
+pub(crate) fn note_stage(segment: Segment, started: Instant) {
+    let elapsed = elapsed_ns(started);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        let slot = match segment {
+            Segment::Styles => &mut profile.styles_ns,
+            Segment::Text => &mut profile.text_ns,
+            Segment::Layout => &mut profile.layout_ns,
+            Segment::Paint => &mut profile.paint_ns,
+            Segment::Order => &mut profile.order_ns,
+            Segment::Delta => &mut profile.delta_ns,
+            Segment::Absorb => &mut profile.absorb_ns,
+            Segment::Encode => &mut profile.encode_ns,
+            Segment::Compose => &mut profile.compose_ns,
+            Segment::Submit => &mut profile.submit_ns,
+            Segment::A11y => &mut profile.a11y_ns,
+        };
+        *slot = slot.saturating_add(elapsed);
+    });
+}
+
+pub(crate) fn note_instance_reencoded(written_bytes: usize) {
+    let bytes = u64::try_from(written_bytes).unwrap_or(u64::MAX);
+    let count = bytes / INSTANCE_BYTES;
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.instance_reencoded = Some(
+            profile
+                .instance_reencoded
+                .unwrap_or(0)
+                .saturating_add(count),
+        );
+        profile.instance_bytes_patched = Some(
+            profile
+                .instance_bytes_patched
+                .unwrap_or(0)
+                .saturating_add(bytes),
+        );
+    });
+}
+
+pub(crate) fn promote_class(class: FrameClass) {
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        if class.rank() > probe.profile.frame_class.rank() {
+            probe.profile.frame_class = class;
+        }
+    });
+}
+
+pub(crate) fn finish(
+    committed: bool,
+    window: Option<&crate::window::Window>,
+) -> Option<FrameProfile> {
+    let mut profile = PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return None;
+        };
+        if !probe.open {
+            return None;
+        }
+        probe.open = false;
+        let started = probe.started.take()?;
+        let mut profile = probe.profile;
+        profile.total_ns = elapsed_ns(started);
+        let idle_reason = probe.idle_reason.take();
+        if !committed {
+            profile.frame_class = idle_reason.map_or_else(
+                || {
+                    if probe.tagged {
+                        profile.frame_class
+                    } else {
+                        FrameClass::Idle
+                    }
+                },
+                IdleReason::class,
+            );
+        }
+        Some(profile)
+    })?;
+    if committed && let Some(window) = window {
+        let frame = window.frame_index();
+        apply_observation(
+            &mut profile,
+            crate::window::record::render_stats(window),
+            frame,
+        );
+        apply_timings(
+            &mut profile,
+            crate::window::record::gpu_timings(window),
+            frame,
+        );
+    }
+    Some(profile)
+}
+
+pub(crate) fn attach_atlas(profile: &mut FrameProfile, sample: Option<&GlyphAtlasSnapshot>) {
+    let sampled = sample.map(atlas_profile);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if let Some(atlas) = sampled {
+            probe.atlas = Some(atlas);
+        }
+        profile.atlas = probe.atlas;
+    });
+}
+
+fn atlas_profile(atlas: &GlyphAtlasSnapshot) -> AtlasProfile {
+    AtlasProfile {
+        glyph: AtlasPageProfile {
+            width: atlas.glyph_page.0,
+            height: atlas.glyph_page.1,
+            capacity_bytes: atlas.glyph_capacity_bytes,
+            used_bytes: atlas.glyph_used_bytes,
+            tiles: atlas.glyph_tiles,
+            generation: atlas.glyph_generation,
+        },
+        color: AtlasPageProfile {
+            width: atlas.color_page.0,
+            height: atlas.color_page.1,
+            capacity_bytes: atlas.color_capacity_bytes,
+            used_bytes: atlas.color_used_bytes,
+            tiles: atlas.color_tiles,
+            generation: atlas.color_generation,
+        },
+        eviction_epoch: atlas.eviction_epoch,
+        total_rasters: atlas.total_rasters,
+        total_evictions: atlas.total_evictions,
+    }
+}
+
+pub(crate) fn apply_observation(
+    profile: &mut FrameProfile,
+    stats: crate::render::RenderStats,
+    frame: FrameIndex,
+) {
+    if stats.frame != Some(frame) {
+        return;
+    }
+    profile.draw_calls = Some(stats.draw_calls);
+    profile.instances = Some(stats.instances);
+    profile.instance_bytes_uploaded =
+        Some(u64::try_from(stats.instance_bytes_uploaded).unwrap_or(u64::MAX));
+    profile.geometry_uploaded_bytes =
+        Some(u64::try_from(stats.geometry_uploaded_bytes).unwrap_or(u64::MAX));
+    profile.clip_ops = Some(stats.clip_ops);
+}
+
+pub(crate) fn apply_timings(
+    profile: &mut FrameProfile,
+    timings: Option<GpuTimings>,
+    frame: FrameIndex,
+) {
+    let Some(timings) = timings else {
+        return;
+    };
+    if timings.frame != frame {
+        return;
+    }
+    profile.gpu_ns = timings.gpu_ns;
+    profile.upload_cpu_ns = timings.upload_cpu_ns;
+    profile.present_cpu_ns = timings.present_cpu_ns;
+}
+
+#[must_use]
+pub(crate) struct StageGuard {
+    segment: Segment,
+    started: Instant,
+}
+
+impl StageGuard {
+    pub(crate) fn new(segment: Segment) -> Self {
+        Self {
+            segment,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        note_stage(self.segment, self.started);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{
+        ATLAS_SAMPLE_FRAMES, IdleReason, StageGuard, apply_observation, apply_timings,
+        atlas_sample_due, attach_atlas, begin_frame, finish, forget_window, note_idle_reason,
+        note_instance_reencoded, note_stage, promote_class, request_atlas_snapshot,
+        tag_next_frame_class,
+    };
+    use crate::{
+        app::App,
+        math::{LogicalRect, LogicalSize, px},
+        node::{builder::NodeBuilder, id::NodeId},
+        paint::{color::Color, style::PaintSpec},
+        perf::profile::{FrameClass, FrameProfile, Segment},
+        render::{RenderStats, timer::GpuTimings},
+        text::atlas::GlyphAtlasSnapshot,
+        window::{FrameIndex, FrameOutcome, WindowId, WindowOptions},
+    };
+
+    fn window(bits: u32) -> WindowId {
+        WindowId::from_raw(bits)
+    }
+
+    fn app_with_painted_node() -> (App, WindowId, NodeId) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("tagged frame"),
+            size: LogicalSize::new(px(160.0), px(120.0)),
+            ..WindowOptions::default()
+        });
+        let root = app.window(window).expect("窗口存在").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(16.0), px(16.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
+            .expect("节点");
+        (app, window, node)
+    }
+
+    fn atlas_snapshot() -> GlyphAtlasSnapshot {
+        GlyphAtlasSnapshot {
+            glyph_page: (256, 256),
+            glyph_capacity_bytes: 65_536,
+            glyph_used_bytes: 1_024,
+            glyph_tiles: 4,
+            glyph_generation: 2,
+            eviction_epoch: 3,
+            total_rasters: 10,
+            total_evictions: 1,
+            color_page: (0, 0),
+            color_capacity_bytes: 0,
+            color_used_bytes: 0,
+            color_tiles: 0,
+            color_generation: 0,
+        }
+    }
+
+    #[test]
+    fn a_frame_accumulates_stages_counters_and_its_window() {
+        begin_frame(window(1));
+        note_instance_reencoded(384);
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(2))
+            .expect("instant subtraction");
+        note_stage(Segment::Text, started);
+        let profile = finish(true, None).expect("open frame");
+        assert_eq!(profile.window, 1);
+        assert_eq!(profile.frame_class, FrameClass::Incremental);
+        assert_eq!(profile.instance_reencoded, Some(3));
+        assert_eq!(profile.instance_bytes_patched, Some(384));
+        assert!(profile.text_ns >= 2_000_000);
+        assert!(profile.total_ns > 0);
+    }
+
+    #[test]
+    fn an_unmeasured_reencoded_count_and_byte_count_stay_absent() {
+        begin_frame(window(1));
+        let profile = finish(true, None).expect("open frame");
+        assert_eq!(profile.instance_reencoded, None);
+        assert_eq!(profile.instance_bytes_patched, None);
+    }
+
+    #[test]
+    fn a_second_frame_resets_every_counter_and_segment() {
+        begin_frame(window(1));
+        note_instance_reencoded(640);
+        promote_class(FrameClass::Full);
+        let first = finish(true, None).expect("first frame");
+        assert_eq!(first.frame_class, FrameClass::Full);
+
+        begin_frame(window(2));
+        let second = finish(true, None).expect("second frame");
+        assert_eq!(second.window, 2);
+        assert_eq!(second.instance_reencoded, None);
+        assert_eq!(second.instance_bytes_patched, None);
+        assert_eq!(second.text_ns, 0);
+        assert_eq!(second.frame_class, FrameClass::Incremental);
+        assert!(second.gpu_ns.is_none());
+    }
+
+    #[test]
+    fn a_tagged_class_applies_to_exactly_one_frame() {
+        tag_next_frame_class(window(1), FrameClass::Bulk);
+        begin_frame(window(1));
+        let tagged = finish(true, None).expect("tagged frame");
+        assert_eq!(tagged.frame_class, FrameClass::Bulk);
+
+        begin_frame(window(1));
+        let untagged = finish(true, None).expect("next frame");
+        assert_eq!(untagged.frame_class, FrameClass::Incremental);
+    }
+
+    #[test]
+    fn a_tag_waits_for_its_own_window() {
+        tag_next_frame_class(window(2), FrameClass::Bulk);
+        begin_frame(window(1));
+        let other = finish(true, None).expect("other window frame");
+        assert_eq!(other.frame_class, FrameClass::Incremental);
+
+        begin_frame(window(2));
+        let tagged = finish(true, None).expect("tagged window frame");
+        assert_eq!(tagged.frame_class, FrameClass::Bulk);
+    }
+
+    #[test]
+    fn an_idle_outcome_does_not_override_a_tagged_class() {
+        tag_next_frame_class(window(1), FrameClass::Bulk);
+        begin_frame(window(1));
+        let tagged_idle = finish(false, None).expect("tagged idle frame");
+        assert_eq!(tagged_idle.frame_class, FrameClass::Bulk);
+
+        begin_frame(window(1));
+        let idle = finish(false, None).expect("untagged idle frame");
+        assert_eq!(idle.frame_class, FrameClass::Idle);
+    }
+
+    #[test]
+    fn an_input_tag_applies_to_the_next_begun_frame_only() {
+        tag_next_frame_class(window(1), FrameClass::Input);
+        begin_frame(window(1));
+        let idle = finish(false, None).expect("tagged idle frame");
+        assert_eq!(idle.frame_class, FrameClass::Input);
+
+        begin_frame(window(1));
+        let committed = finish(true, None).expect("next committed frame");
+        assert_eq!(committed.frame_class, FrameClass::Incremental);
+    }
+
+    #[test]
+    fn an_a11y_only_attempt_is_classified_as_a11y() {
+        begin_frame(window(1));
+        promote_class(FrameClass::Incremental);
+        note_idle_reason(IdleReason::A11y);
+        let profile = finish(false, None).expect("a11y-only frame");
+        assert_eq!(profile.frame_class, FrameClass::A11y);
+    }
+
+    #[test]
+    fn a_budget_deferred_attempt_is_classified_as_deferred() {
+        begin_frame(window(1));
+        note_idle_reason(IdleReason::Deferred);
+        let profile = finish(false, None).expect("deferred frame");
+        assert_eq!(profile.frame_class, FrameClass::Deferred);
+    }
+
+    #[test]
+    fn an_idle_reason_does_not_leak_into_the_next_committed_frame() {
+        begin_frame(window(1));
+        note_idle_reason(IdleReason::Deferred);
+        let _ = finish(false, None).expect("deferred frame");
+
+        begin_frame(window(1));
+        let committed = finish(true, None).expect("committed frame");
+        assert_eq!(committed.frame_class, FrameClass::Incremental);
+    }
+
+    #[test]
+    fn a_forgotten_window_drops_its_pending_tag() {
+        tag_next_frame_class(window(7), FrameClass::Bulk);
+        forget_window(window(7));
+        begin_frame(window(7));
+        let profile = finish(true, None).expect("untagged frame");
+        assert_eq!(profile.frame_class, FrameClass::Incremental);
+    }
+
+    #[test]
+    fn a_window_tag_reaches_the_next_begun_frame_only() {
+        let (mut app, window, node) = app_with_painted_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+
+        app.window_mut(window)
+            .expect("窗口存在")
+            .tag_next_frame_class(FrameClass::Bulk);
+        assert!(app.request_node_repaint(window, node).expect("节点存在"));
+        let outcome = app.frame(window).expect("窗口存在").expect("标记帧");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("标记帧 profile")
+                .frame_class,
+            FrameClass::Bulk
+        );
+
+        assert!(app.request_node_repaint(window, node).expect("节点存在"));
+        let _ = app.frame(window).expect("窗口存在").expect("未标记帧");
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("未标记帧 profile")
+                .frame_class,
+            FrameClass::Incremental
+        );
+    }
+
+    #[test]
+    fn a_window_tag_survives_an_idle_frame() {
+        let (mut app, window, _) = app_with_painted_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+
+        app.window_mut(window)
+            .expect("窗口存在")
+            .tag_next_frame_class(FrameClass::Bulk);
+        let outcome = app.frame(window).expect("窗口存在").expect("标记空闲帧");
+        assert!(matches!(outcome, FrameOutcome::Idle));
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("标记空闲帧 profile")
+                .frame_class,
+            FrameClass::Bulk
+        );
+
+        let outcome = app.frame(window).expect("窗口存在").expect("下一个空闲帧");
+        assert!(matches!(outcome, FrameOutcome::Idle));
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("下一个空闲帧 profile")
+                .frame_class,
+            FrameClass::Idle
+        );
+    }
+
+    #[test]
+    fn an_a11y_only_window_frame_is_classified_in_its_profile() {
+        let (mut app, window, _) = app_with_painted_node();
+        let outcome = app.frame(window).expect("窗口存在").expect("首帧");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        app.window_mut(window).expect("窗口存在").a11y_force_full();
+        app.request_frame();
+        let outcome = app.frame(window).expect("窗口存在").expect("a11y 帧");
+        assert!(matches!(outcome, FrameOutcome::Idle));
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("a11y 帧 profile")
+                .frame_class,
+            FrameClass::A11y
+        );
+    }
+
+    #[test]
+    fn a_budget_deferred_window_frame_is_classified_in_its_profile() {
+        let (mut app, window, node) = app_with_painted_node();
+        app.window_mut(window)
+            .expect("窗口存在")
+            .set_frame_refresh_hz(60.0);
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+
+        assert!(app.request_node_repaint(window, node).expect("节点存在"));
+        let outcome = app.frame(window).expect("窗口存在").expect("推迟帧");
+        assert!(matches!(outcome, FrameOutcome::Idle));
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("推迟帧 profile")
+                .frame_class,
+            FrameClass::Deferred
+        );
+    }
+
+    #[test]
+    fn promotion_never_downgrades_and_an_idle_outcome_overrides_it() {
+        begin_frame(window(1));
+        promote_class(FrameClass::Text);
+        promote_class(FrameClass::Incremental);
+        promote_class(FrameClass::Structural);
+        let profile = finish(true, None).expect("committed frame");
+        assert_eq!(profile.frame_class, FrameClass::Structural);
+
+        begin_frame(window(1));
+        promote_class(FrameClass::Full);
+        let idle = finish(false, None).expect("idle frame");
+        assert_eq!(idle.frame_class, FrameClass::Idle);
+    }
+
+    #[test]
+    fn a_stage_guard_marks_its_segment_on_drop() {
+        begin_frame(window(1));
+        {
+            let _guard = StageGuard::new(Segment::Paint);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let profile = finish(true, None).expect("open frame");
+        assert!(profile.paint_ns >= 1_000_000);
+        assert_eq!(profile.order_ns, 0);
+    }
+
+    #[test]
+    fn marks_outside_a_frame_are_ignored() {
+        let profile = finish(true, None);
+        assert!(profile.is_none());
+        note_instance_reencoded(9);
+        begin_frame(window(3));
+        note_stage(
+            Segment::Layout,
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .expect("instant subtraction"),
+        );
+        let profile = finish(true, None).expect("open frame");
+        assert_eq!(profile.window, 3);
+        assert_eq!(profile.instance_reencoded, None);
+        assert!(profile.layout_ns >= 1_000_000);
+    }
+
+    #[test]
+    fn attaching_an_atlas_snapshot_never_extends_the_measured_segments() {
+        begin_frame(window(1));
+        let profile = finish(false, None).expect("open frame");
+        assert!(profile.atlas.is_none());
+        let mut decorated = profile;
+        let snapshot = atlas_snapshot();
+        attach_atlas(&mut decorated, Some(&snapshot));
+        assert_eq!(decorated.total_ns, profile.total_ns);
+        assert_eq!(decorated.frame_class, profile.frame_class);
+        let atlas = decorated.atlas.expect("snapshot attached");
+        assert_eq!(atlas.glyph.used_bytes, 1_024);
+        assert_eq!(atlas.glyph.generation, 2);
+        assert_eq!(atlas.total_rasters, 10);
+    }
+
+    #[test]
+    fn a_frame_reuses_the_last_sampled_atlas_snapshot() {
+        let mut sampled = FrameProfile::default();
+        attach_atlas(&mut sampled, Some(&atlas_snapshot()));
+        let expected = sampled.atlas.expect("sampled atlas");
+
+        let mut unsampled = FrameProfile::default();
+        attach_atlas(&mut unsampled, None);
+        assert_eq!(unsampled.atlas, Some(expected), "未采样帧沿用最近一次采样");
+    }
+
+    #[test]
+    fn an_atlas_snapshot_is_sampled_every_sixteen_frames_or_on_a_generation_change() {
+        assert!(atlas_sample_due(1, 1), "第一帧必须采样");
+        for _ in 0..ATLAS_SAMPLE_FRAMES - 1 {
+            assert!(!atlas_sample_due(1, 1), "16 帧窗口内不得重复采样");
+        }
+        assert!(atlas_sample_due(1, 1), "满 16 帧必须重新采样");
+        assert!(atlas_sample_due(2, 1), "generation 变化必须重新采样");
+        assert!(!atlas_sample_due(2, 1));
+    }
+
+    #[test]
+    fn a_forced_atlas_snapshot_is_sampled_on_the_next_frame() {
+        let _ = atlas_sample_due(7, 7);
+        assert!(!atlas_sample_due(7, 7));
+        request_atlas_snapshot();
+        assert!(atlas_sample_due(7, 7), "强制请求必须让下一帧采样");
+        assert!(!atlas_sample_due(7, 7), "强制只生效一次");
+    }
+
+    #[test]
+    fn an_observation_from_another_frame_is_not_attributed() {
+        let mut profile = FrameProfile::default();
+        let current = FrameIndex::from_raw(5);
+        apply_observation(
+            &mut profile,
+            RenderStats {
+                draw_calls: 7,
+                instances: 9,
+                ..RenderStats::default()
+            },
+            current,
+        );
+        assert_eq!(profile.draw_calls, None);
+        assert_eq!(profile.instances, None);
+        assert_eq!(profile.instance_bytes_uploaded, None);
+
+        apply_observation(
+            &mut profile,
+            RenderStats {
+                draw_calls: 7,
+                instances: 9,
+                instance_bytes_uploaded: 1_280,
+                geometry_uploaded_bytes: 256,
+                clip_ops: 2,
+                frame: Some(current),
+            },
+            current,
+        );
+        assert_eq!(profile.draw_calls, Some(7));
+        assert_eq!(profile.instances, Some(9));
+        assert_eq!(profile.instance_bytes_uploaded, Some(1_280));
+        assert_eq!(profile.geometry_uploaded_bytes, Some(256));
+        assert_eq!(profile.clip_ops, Some(2));
+    }
+
+    #[test]
+    fn gpu_timings_from_another_frame_are_not_attributed() {
+        let mut profile = FrameProfile::default();
+        let current = FrameIndex::from_raw(5);
+        apply_timings(
+            &mut profile,
+            Some(GpuTimings {
+                frame: FrameIndex::from_raw(4),
+                upload_cpu_ns: Some(1),
+                gpu_ns: Some(2),
+                present_cpu_ns: Some(3),
+            }),
+            current,
+        );
+        assert_eq!(profile.gpu_ns, None);
+        assert_eq!(profile.upload_cpu_ns, None);
+        assert_eq!(profile.present_cpu_ns, None);
+
+        apply_timings(
+            &mut profile,
+            Some(GpuTimings {
+                frame: current,
+                upload_cpu_ns: Some(10),
+                gpu_ns: Some(20),
+                present_cpu_ns: Some(30),
+            }),
+            current,
+        );
+        assert_eq!(profile.gpu_ns, Some(20));
+        assert_eq!(profile.upload_cpu_ns, Some(10));
+        assert_eq!(profile.present_cpu_ns, Some(30));
+    }
+
+    #[test]
+    fn a_window_without_a_renderer_reports_no_render_observation() {
+        let (mut app, window, _) = app_with_painted_node();
+        let outcome = app.frame(window).expect("窗口存在").expect("帧");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        let profile = *app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile()
+            .expect("profile");
+        assert_eq!(profile.draw_calls, None);
+        assert_eq!(profile.instances, None);
+        assert_eq!(profile.instance_bytes_uploaded, None);
+        assert_eq!(profile.geometry_uploaded_bytes, None);
+        assert_eq!(profile.clip_ops, None);
+        assert_eq!(profile.gpu_ns, None);
+    }
+
+    #[test]
+    fn a_synchronous_renderer_observation_names_the_committed_frame() {
+        let (mut app, window, _) = app_with_painted_node();
+        app.window_mut(window)
+            .expect("窗口存在")
+            .enable_offscreen_renderer()
+            .expect("离屏渲染器");
+        let outcome = app.frame(window).expect("窗口存在").expect("帧");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        let profile = *app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile()
+            .expect("profile");
+        assert!(profile.draw_calls.is_some_and(|calls| calls > 0));
+        assert!(profile.instances.is_some_and(|instances| instances > 0));
+        assert!(profile.instance_bytes_uploaded.is_some());
+        assert!(profile.geometry_uploaded_bytes.is_some());
+        assert!(profile.clip_ops.is_some());
+    }
+
+    #[test]
+    fn a_render_feedback_backfills_the_profile_of_its_own_frame() {
+        let (mut app, window, _) = app_with_painted_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+        let index = app.window(window).expect("窗口存在").frame_index();
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile_at(index)
+                .expect("committed profile")
+                .draw_calls,
+            None
+        );
+
+        let stats = RenderStats {
+            draw_calls: 7,
+            instances: 9,
+            instance_bytes_uploaded: 1_280,
+            geometry_uploaded_bytes: 256,
+            clip_ops: 2,
+            frame: Some(index),
+        };
+        let timings = GpuTimings {
+            frame: index,
+            upload_cpu_ns: Some(10),
+            gpu_ns: Some(20_000),
+            present_cpu_ns: Some(30),
+        };
+        app.window_mut(window)
+            .expect("窗口存在")
+            .apply_frame_feedback(index, stats, Some(timings));
+
+        let profile = app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile_at(index)
+            .expect("backfilled profile");
+        assert_eq!(profile.draw_calls, Some(7));
+        assert_eq!(profile.instances, Some(9));
+        assert_eq!(profile.instance_bytes_uploaded, Some(1_280));
+        assert_eq!(profile.geometry_uploaded_bytes, Some(256));
+        assert_eq!(profile.clip_ops, Some(2));
+        assert_eq!(profile.gpu_ns, Some(20_000));
+        assert_eq!(profile.upload_cpu_ns, Some(10));
+        assert_eq!(profile.present_cpu_ns, Some(30));
+    }
+
+    #[test]
+    fn a_raw_render_feedback_is_tagged_with_its_frame_before_backfilling() {
+        let (mut app, window, _) = app_with_painted_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+        let index = app.window(window).expect("窗口存在").frame_index();
+        let feedback = crate::render::frame::FrameFeedback {
+            index,
+            stats: RenderStats {
+                draw_calls: 7,
+                instances: 9,
+                ..RenderStats::default()
+            },
+            samples: Vec::new(),
+            completed_at: Instant::now(),
+            presented_at: None,
+            latency: Duration::ZERO,
+        };
+        let target = app.window_mut(window).expect("窗口存在");
+        crate::window::record::note_frame_feedback(target, &feedback);
+        let profile = app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile_at(index)
+            .expect("backfilled profile");
+        assert_eq!(
+            profile.draw_calls,
+            Some(7),
+            "renderer 交出的 feedback.stats 不带帧号，回填前必须按 feedback.index 标记"
+        );
+        assert_eq!(profile.instances, Some(9));
+    }
+
+    #[test]
+    fn an_idle_frame_keeps_the_backfill_target_of_the_last_committed_frame() {
+        let (mut app, window, _) = app_with_painted_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+        let index = app.window(window).expect("窗口存在").frame_index();
+        let outcome = app.frame(window).expect("窗口存在").expect("空闲帧");
+        assert!(matches!(outcome, FrameOutcome::Idle));
+        assert_eq!(
+            app.window(window)
+                .expect("窗口存在")
+                .frame_profile()
+                .expect("idle profile")
+                .frame_class,
+            FrameClass::Idle
+        );
+
+        let stats = RenderStats {
+            draw_calls: 5,
+            frame: Some(index),
+            ..RenderStats::default()
+        };
+        app.window_mut(window)
+            .expect("窗口存在")
+            .apply_frame_feedback(index, stats, None);
+        let committed = app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile_at(index)
+            .expect("committed profile");
+        assert_eq!(
+            committed.draw_calls,
+            Some(5),
+            "空闲帧不得覆盖已提交帧的回填目标"
+        );
+    }
+}

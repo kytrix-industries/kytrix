@@ -22,6 +22,8 @@ use super::{
     swapchain::{Acquire, CreateFailure, Present, Surface, Swapchain},
     timer::GpuTimer,
 };
+#[cfg(feature = "perf-probe")]
+use crate::render::timer::GpuTimings;
 use crate::{
     error::EngineError,
     math::{DevicePoint, DeviceRect, LogicalSize, dp},
@@ -32,6 +34,7 @@ use crate::{
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan},
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         retire::GpuResourceHandle,
+        stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
@@ -222,6 +225,10 @@ pub(crate) struct GpuRenderer {
     suboptimal_rebuilds: u32,
     last_rebuild_sequence: u64,
     rebuild_abandoned: bool,
+    #[cfg(feature = "perf-probe")]
+    observed_stats: RenderStats,
+    #[cfg(feature = "perf-probe")]
+    observed_timings: Option<GpuTimings>,
     #[cfg(any(test, feature = "test-support"))]
     snapshot_index: u32,
     #[cfg(any(test, feature = "test-support"))]
@@ -317,6 +324,10 @@ impl GpuRenderer {
             suboptimal_rebuilds: 0,
             last_rebuild_sequence: 0,
             rebuild_abandoned: false,
+            #[cfg(feature = "perf-probe")]
+            observed_stats: RenderStats::default(),
+            #[cfg(feature = "perf-probe")]
+            observed_timings: None,
             #[cfg(any(test, feature = "test-support"))]
             snapshot_index: 0,
             #[cfg(any(test, feature = "test-support"))]
@@ -535,9 +546,37 @@ impl GpuRenderer {
         let (stats, sequence) =
             self.record_and_submit(index, slot, payload, frame, None, timings)?;
         self.finish_sync(slot, sequence, timings)?;
-        self.fresh = false;
-        frame.presented();
-        Ok(stats)
+        #[cfg(feature = "perf-probe")]
+        {
+            let mut observed = stats;
+            observed.frame = Some(index);
+            self.note_observation(observed, timings);
+            self.fresh = false;
+            frame.presented();
+            Ok(observed)
+        }
+        #[cfg(not(feature = "perf-probe"))]
+        {
+            self.fresh = false;
+            frame.presented();
+            Ok(stats)
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn observed_stats(&self) -> RenderStats {
+        self.observed_stats
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn observed_timings(&self) -> Option<GpuTimings> {
+        self.observed_timings
+    }
+
+    #[cfg(feature = "perf-probe")]
+    fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
+        self.observed_stats = stats;
+        self.observed_timings = timings.gpu_timings();
     }
 
     pub(crate) fn drain_completed(&mut self) -> Result<u64, EngineError> {
@@ -676,10 +715,10 @@ impl GpuRenderer {
         let shared = Arc::clone(&self.shared);
         let upload_started = Instant::now();
         let mut retired: Vec<GpuResourceHandle> = Vec::new();
-        let upload = self
+        let written = self
             .upload
             .write(&mut self.mirror, slot.index, payload, &mut retired);
-        let (_instance_bytes, clip_offset, _clip_bytes) = match upload {
+        let (upload, clip_offset) = match written {
             Ok(values) => values,
             Err(error) => {
                 for handle in retired {
@@ -709,11 +748,19 @@ impl GpuRenderer {
         }
         let (draw_calls, geometry_uploaded_bytes) =
             recorded.map_err(|error| self.classify(error))?;
+        #[cfg(not(feature = "perf-probe"))]
+        let _ = upload;
         Ok((
             RenderStats {
                 draw_calls,
                 instances: payload.drawn_instances(),
+                #[cfg(feature = "perf-probe")]
+                instance_bytes_uploaded: upload.instance_bytes,
                 geometry_uploaded_bytes,
+                #[cfg(feature = "perf-probe")]
+                clip_ops: upload.clips,
+                #[cfg(feature = "perf-probe")]
+                frame: None,
             },
             slot.signal_value,
         ))
@@ -1657,7 +1704,7 @@ impl UploadArena {
         slot: usize,
         payload: &FramePayload,
         retired: &mut Vec<GpuResourceHandle>,
-    ) -> Result<(u32, u64, u64), EngineError> {
+    ) -> Result<(InstanceUpload, u64), EngineError> {
         let instance_count = payload.instance_count();
         let clips = payload.clips();
         let clip_count = clips.len() as u32;
@@ -1679,6 +1726,8 @@ impl UploadArena {
             ));
         };
         let full = mirror.prepare(slot, payload);
+        #[cfg(feature = "perf-probe")]
+        let uploaded = InstanceUpload::uploaded_bytes(full, instance_count, mirror.writes());
         let instance_bytes = instance_count as usize * 128;
         let clip_offset = slot_ref.clip_offset;
         unsafe {
@@ -1706,7 +1755,10 @@ impl UploadArena {
             }
         }
         mirror.finish(slot);
-        Ok((instance_count, clip_offset, clips.len() as u64))
+        let upload = InstanceUpload::new(instance_count, clip_count);
+        #[cfg(feature = "perf-probe")]
+        let upload = upload.with_uploaded_bytes(uploaded);
+        Ok((upload, clip_offset))
     }
 
     fn release(&self, shared: &SharedGpu) {

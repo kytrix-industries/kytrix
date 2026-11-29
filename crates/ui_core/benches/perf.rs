@@ -1,3 +1,6 @@
+#[cfg(feature = "test-support")]
+compile_error!("bench 不得带 test-support");
+
 use std::{
     hint::black_box,
     time::{Duration, Instant},
@@ -124,33 +127,6 @@ fn mount_fanout(fixture: &mut Fixture, count: usize) -> Signal<u8> {
             .expect("fanout box");
     }
     signal
-}
-
-#[cfg(feature = "test-support")]
-fn assert_incremental_frame(fixture: &Fixture, lanes: usize, label: &str) {
-    let Some(stats) = fixture
-        .app
-        .window(fixture.window)
-        .and_then(ui_core::window::Window::frame_stats)
-        .copied()
-    else {
-        return;
-    };
-    assert_eq!(
-        stats.encoded_lanes, 1,
-        "{label}: 增量帧只允许重编码 1 条 lane（实际 {}）—— 增量编码退化成全量？",
-        stats.encoded_lanes
-    );
-    assert_eq!(
-        stats.reused_segments, lanes,
-        "{label}: 其余 {lanes} 条 lane 必须整段复用（实际 {}）",
-        stats.reused_segments
-    );
-    assert_eq!(
-        stats.uploaded_bytes, 128,
-        "{label}: 增量帧只允许上传 1 个实例 = 128 B（实际 {}）",
-        stats.uploaded_bytes
-    );
 }
 
 fn palette() -> Vec<Color> {
@@ -345,8 +321,6 @@ fn bench_frame_incremental(c: &mut Criterion) {
                 toggle.set(1 + toggle.get() % 254);
                 fixture.app.write(&signal, toggle.get());
                 let outcome = black_box(fixture.app.frame(fixture.window));
-                #[cfg(feature = "test-support")]
-                assert_incremental_frame(&fixture, 512, "frame_incremental_512");
                 (fixture, outcome)
             },
             BatchSize::LargeInput,
@@ -361,8 +335,6 @@ fn bench_a11y_only_update(c: &mut Criterion) {
         .expect("bench runtime");
     let handle = runtime.handle().clone();
     assert_a11y_only_is_much_cheaper_than_a_paint_frame(&handle);
-    #[cfg(feature = "test-support")]
-    let printed = std::sync::Once::new();
     c.bench_function("a11y_only_update_10k", |b| {
         b.iter_batched(
             || {
@@ -370,40 +342,16 @@ fn bench_a11y_only_update(c: &mut Criterion) {
                 let _ = mount_boxes(&mut fixture, 10_000);
                 let label = mount_a11y_label(&mut fixture);
                 let _ = fixture.app.frame(fixture.window);
-                fixture.app.write(&label, SmolStr::new_static("a11y label 1"));
+                fixture
+                    .app
+                    .write(&label, SmolStr::new_static("a11y label 1"));
                 (fixture, label)
             },
             |(mut fixture, label)| {
-                fixture.app.write(&label, SmolStr::new_static("a11y label 2"));
-                let outcome = black_box(fixture.app.frame(fixture.window));
-                #[cfg(feature = "test-support")]
-                if let Some(stats) = fixture
+                fixture
                     .app
-                    .window(fixture.window)
-                    .and_then(ui_core::window::Window::frame_stats)
-                    .copied()
-                {
-                    assert_eq!(
-                        stats.encoded_lanes, 0,
-                        "a11y-only 帧不得重编码任何 lane（实际 {}）",
-                        stats.encoded_lanes
-                    );
-                    assert_eq!(
-                        stats.painted_lanes, 0,
-                        "a11y-only 帧不得重建任何 lane（实际 {}）",
-                        stats.painted_lanes
-                    );
-                    assert!(
-                        stats.a11y_only_frames >= 1,
-                        "a11y_only_frames 必须增长 —— a11y-only 快速路径没跑？"
-                    );
-                    printed.call_once(|| {
-                        eprintln!(
-                            "a11y_only_update_10k: encoded_lanes={} painted_lanes={} a11y_only_frames={}",
-                            stats.encoded_lanes, stats.painted_lanes, stats.a11y_only_frames
-                        );
-                    });
-                }
+                    .write(&label, SmolStr::new_static("a11y label 2"));
+                let outcome = black_box(fixture.app.frame(fixture.window));
                 (fixture, outcome)
             },
             BatchSize::LargeInput,
@@ -534,8 +482,6 @@ fn bench_frame_incremental_scale(c: &mut Criterion) {
         ("frame_incremental_10k", 10_000usize),
     ] {
         let toggle = std::cell::Cell::new(1u8);
-        #[cfg(feature = "test-support")]
-        let stats_printed = std::sync::Once::new();
         c.bench_function(name, |b| {
             b.iter_batched(
                 || {
@@ -550,26 +496,6 @@ fn bench_frame_incremental_scale(c: &mut Criterion) {
                     toggle.set(1 + toggle.get() % 254);
                     fixture.app.write(&signal, toggle.get());
                     let outcome = black_box(fixture.app.frame(fixture.window));
-                    #[cfg(feature = "test-support")]
-                    {
-                        assert_incremental_frame(&fixture, count, name);
-                        if let Some(stats) = fixture
-                            .app
-                            .window(fixture.window)
-                            .and_then(ui_core::window::Window::frame_stats)
-                            .copied()
-                        {
-                            stats_printed.call_once(|| {
-                                eprintln!(
-                                    "{name}: encoded_lanes={} reused_segments={} uploaded_bytes={} instances={}",
-                                    stats.encoded_lanes,
-                                    stats.reused_segments,
-                                    stats.uploaded_bytes,
-                                    stats.instances
-                                );
-                            });
-                        }
-                    }
                     (fixture, outcome)
                 },
                 BatchSize::LargeInput,
@@ -672,47 +598,11 @@ fn bench_scroll_1px(c: &mut Criterion) {
                     .scroll_to(&scroll, ui_core::math::LogicalPoint::new(px(0.0), px(y)))
                     .expect("scroll 1px");
                 let outcome = black_box(fixture.app.frame(fixture.window));
-
-                #[cfg(feature = "test-support")]
-                assert_scroll_frame(&fixture, ROWS, "scroll_1px_10k");
                 (fixture, outcome)
             },
             BatchSize::SmallInput,
         );
     });
-}
-
-#[cfg(feature = "test-support")]
-fn assert_scroll_frame(fixture: &Fixture, lanes: usize, label: &str) {
-    let Some(stats) = fixture
-        .app
-        .window(fixture.window)
-        .and_then(ui_core::window::Window::frame_stats)
-        .copied()
-    else {
-        return;
-    };
-
-    assert_eq!(
-        stats.encoded_lanes, 0,
-        "{label}: 滚动帧不得重编码任何 lane（实际 {}）—— 槽位接线断了？",
-        stats.encoded_lanes
-    );
-    assert_eq!(
-        stats.reused_segments, lanes,
-        "{label}: 全部 {lanes} 条 lane 必须整段复用（实际 {}）",
-        stats.reused_segments
-    );
-    assert_eq!(
-        stats.uploaded_bytes, 0,
-        "{label}: 滚动帧不得上传任何实例字节（实际 {}）",
-        stats.uploaded_bytes
-    );
-    assert_eq!(
-        stats.scroll_offset_frames, 1,
-        "{label}: 偏移变化必须进 delta（实际 {} 个槽）—— 滚动会停在旧偏移上",
-        stats.scroll_offset_frames
-    );
 }
 
 fn bench_text_update_320(c: &mut Criterion) {
@@ -849,45 +739,6 @@ fn bench_digit_fast_path_320(c: &mut Criterion) {
                     (fixture, outcome)
                 },
                 BatchSize::SmallInput,
-            );
-        });
-    }
-}
-
-fn bench_frame_incremental_10k_ui_thread(c: &mut Criterion) {
-    #[cfg(not(feature = "test-support"))]
-    {
-        let _ = c;
-    }
-    #[cfg(feature = "test-support")]
-    {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("bench runtime");
-        let handle = runtime.handle().clone();
-        let count = 10_000usize;
-        let toggle = std::cell::Cell::new(1u8);
-        c.bench_function("frame_incremental_10k_ui_thread", |b| {
-            b.iter_batched(
-                || {
-                    let mut fixture = new_app(&handle);
-                    let _ = mount_boxes(&mut fixture, count);
-                    let signal = mount_fanout(&mut fixture, 1);
-                    let _ = fixture.app.frame(fixture.window);
-                    fixture.app.write(&signal, toggle.get());
-                    if let Some(window) = fixture.app.window_mut(fixture.window) {
-                        window.detach_composer();
-                    }
-                    (fixture, signal)
-                },
-                |(mut fixture, signal)| {
-                    toggle.set(1 + toggle.get() % 254);
-                    fixture.app.write(&signal, toggle.get());
-                    let outcome = black_box(fixture.app.frame(fixture.window));
-                    (fixture, outcome)
-                },
-                BatchSize::LargeInput,
             );
         });
     }
@@ -1063,7 +914,6 @@ criterion_group! {
         bench_text_update_320,
         bench_text_pass_320,
         bench_digit_fast_path_320,
-        bench_frame_incremental_10k_ui_thread,
         bench_idle_frame
 }
 criterion_main!(benches, rw11_benches);

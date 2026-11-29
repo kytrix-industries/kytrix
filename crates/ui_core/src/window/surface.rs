@@ -306,6 +306,8 @@ pub(crate) fn poll_renderer(window: &mut Window) -> Result<(), EngineError> {
 
     #[cfg(feature = "hud")]
     super::record::note_completed_frame(window, &feedback);
+    #[cfg(feature = "perf-probe")]
+    super::record::note_frame_feedback(window, &feedback);
     Ok(())
 }
 
@@ -322,6 +324,17 @@ pub(crate) fn enable_offscreen_renderer(window: &mut Window) -> Result<(), Engin
     }
     let surface = window.surface;
     window.renderer = Some(Renderer::new_offscreen(surface)?);
+    reset_atlas_accounting(window);
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "perf-probe"))]
+pub(crate) fn enable_warp_offscreen_renderer(window: &mut Window) -> Result<(), EngineError> {
+    if window.renderer.is_some() {
+        return Ok(());
+    }
+    let surface = window.surface;
+    window.renderer = Some(Renderer::new_warp_offscreen(surface)?);
     reset_atlas_accounting(window);
     Ok(())
 }

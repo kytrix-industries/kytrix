@@ -89,6 +89,70 @@ fn dropping_a_renderer_releases_its_shared_device_resources() {
     );
 }
 
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_offscreen_submit_leaves_the_render_stats_and_gpu_stage_timings() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    renderer.queue_atlas_upload(
+        AtlasKind::Glyph,
+        0,
+        spec(super::TEST_ATLAS_PAGE, 1),
+        vec![0u8; (super::TEST_ATLAS_PAGE * super::TEST_ATLAS_PAGE) as usize],
+        crate::render::DirtyRects::full(),
+    );
+    let scene = one_lane_scene(quad(
+        LogicalRect::new(px(2.0), px(2.0), px(16.0), px(16.0)),
+        Color::srgb(1.0, 0.0, 0.0, 1.0),
+    ));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+
+    let observed = renderer.observed_stats();
+    assert_eq!(observed, stats, "离屏同步提交必须留下同一帧的 RenderStats");
+    assert_eq!(
+        observed.frame,
+        Some(FrameIndex::from_raw(1)),
+        "离屏观测必须带提交帧号"
+    );
+    assert_eq!(observed.draw_calls, 1, "一个 lane 一条 draw");
+    assert_eq!(observed.instances, 1);
+    assert_eq!(
+        observed.instance_bytes_uploaded,
+        observed.instances as usize * 128,
+        "首帧整份上传按 128 B/实例计"
+    );
+    assert_eq!(
+        observed.clip_ops, 1,
+        "clip 表恒含 0 号 sentinel：无裁剪帧也上传 1 条"
+    );
+
+    let snapshot = renderer
+        .observed_timings()
+        .expect("离屏同步路径的 timestamp 必须接回");
+    assert_eq!(snapshot.frame, FrameIndex::from_raw(1));
+    assert!(snapshot.upload_cpu_ns.is_some(), "Upload 段必须可读");
+    assert!(snapshot.present_cpu_ns.is_some(), "Present 段必须可读");
+    assert!(
+        snapshot.gpu_ns.is_some_and(|ns| ns > 0),
+        "GPU timestamp 必须解析出正数"
+    );
+}
+
 #[test]
 fn offscreen_renderers_share_the_process_gpu() {
     let _guard = lock();

@@ -1,4 +1,6 @@
 use super::raster::{FontKey, GlyphRasterizer};
+#[cfg(feature = "perf-probe")]
+use crate::render::atlas::texel_bytes;
 use crate::{
     error::EngineError,
     math::DevicePx,
@@ -57,6 +59,24 @@ pub(crate) struct GlyphAtlasStats {
 
 pub(crate) const ATLAS_FULL_ESCALATION_FRAMES: u32 = 3;
 
+#[cfg(feature = "perf-probe")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GlyphAtlasSnapshot {
+    pub glyph_page: (u32, u32),
+    pub glyph_capacity_bytes: usize,
+    pub glyph_used_bytes: usize,
+    pub glyph_tiles: usize,
+    pub glyph_generation: u32,
+    pub eviction_epoch: u32,
+    pub total_rasters: usize,
+    pub total_evictions: usize,
+    pub color_page: (u32, u32),
+    pub color_capacity_bytes: usize,
+    pub color_used_bytes: usize,
+    pub color_tiles: usize,
+    pub color_generation: u32,
+}
+
 pub(crate) struct GlyphAtlas {
     records: ahash::HashMap<GlyphKey, GlyphRecord>,
     missing: ahash::HashSet<GlyphKey>,
@@ -70,6 +90,10 @@ pub(crate) struct GlyphAtlas {
     eviction_epoch: u32,
     consecutive_soft_fail_passes: u32,
     consecutive_color_soft_fail_passes: u32,
+    #[cfg(feature = "perf-probe")]
+    total_rasters: usize,
+    #[cfg(feature = "perf-probe")]
+    total_evictions: usize,
 }
 
 impl GlyphAtlas {
@@ -90,6 +114,10 @@ impl GlyphAtlas {
             eviction_epoch: 0,
             consecutive_soft_fail_passes: 0,
             consecutive_color_soft_fail_passes: 0,
+            #[cfg(feature = "perf-probe")]
+            total_rasters: 0,
+            #[cfg(feature = "perf-probe")]
+            total_evictions: 0,
         }
     }
 
@@ -268,6 +296,10 @@ impl GlyphAtlas {
             return Ok(None);
         }
         self.stats.rasters += 1;
+        #[cfg(feature = "perf-probe")]
+        {
+            self.total_rasters = self.total_rasters.saturating_add(1);
+        }
         let kind = if image.color {
             AtlasKind::ColorGlyph
         } else {
@@ -389,6 +421,10 @@ impl GlyphAtlas {
                     self.evicted = self.evicted.wrapping_add(1);
                     self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
                     self.stats.evictions += 1;
+                    #[cfg(feature = "perf-probe")]
+                    {
+                        self.total_evictions = self.total_evictions.saturating_add(1);
+                    }
                 }
             }
             let allocation = if color {
@@ -447,6 +483,28 @@ impl GlyphAtlas {
 
     pub(crate) fn take_stats(&mut self) -> GlyphAtlasStats {
         core::mem::take(&mut self.stats)
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn snapshot(&self, atlas: &AtlasAllocator) -> GlyphAtlasSnapshot {
+        let (glyph_used_bytes, glyph_tiles) = resident_footprint(&self.records, AtlasKind::Glyph);
+        let (color_used_bytes, color_tiles) =
+            resident_footprint(&self.records, AtlasKind::ColorGlyph);
+        GlyphAtlasSnapshot {
+            glyph_page: atlas.page(),
+            glyph_capacity_bytes: page_bytes(atlas.page(), AtlasKind::Glyph),
+            glyph_used_bytes,
+            glyph_tiles,
+            glyph_generation: atlas.generation(),
+            eviction_epoch: self.eviction_epoch,
+            total_rasters: self.total_rasters,
+            total_evictions: self.total_evictions,
+            color_page: self.color.page(),
+            color_capacity_bytes: page_bytes(self.color.page(), AtlasKind::ColorGlyph),
+            color_used_bytes,
+            color_tiles,
+            color_generation: self.color.generation(),
+        }
     }
 
     #[cfg(test)]
@@ -509,6 +567,29 @@ fn deallocate_target(
 
 fn clear_records(records: &mut ahash::HashMap<GlyphKey, GlyphRecord>, kind: AtlasKind) {
     records.retain(|_, record| record.tile.atlas != kind);
+}
+
+#[cfg(feature = "perf-probe")]
+fn resident_footprint(
+    records: &ahash::HashMap<GlyphKey, GlyphRecord>,
+    kind: AtlasKind,
+) -> (usize, usize) {
+    let texel = texel_bytes(kind) as usize;
+    let mut bytes = 0usize;
+    let mut tiles = 0usize;
+    for record in records.values() {
+        if record.tile.atlas != kind {
+            continue;
+        }
+        bytes += (record.width as usize + 2) * (record.height as usize + 2) * texel;
+        tiles += 1;
+    }
+    (bytes, tiles)
+}
+
+#[cfg(feature = "perf-probe")]
+fn page_bytes(page: (u32, u32), kind: AtlasKind) -> usize {
+    page.0 as usize * page.1 as usize * texel_bytes(kind) as usize
 }
 
 fn mark_cleared(cleared: &mut bool, color_cleared: &mut bool, kind: AtlasKind) {
@@ -621,6 +702,8 @@ mod tests {
         ATLAS_FULL_ESCALATION_FRAMES, GlyphAtlas, GlyphAtlasStats, GlyphKey, GlyphRecord, ppem_key,
         write_color_record_rows, write_record_rows,
     };
+    #[cfg(feature = "perf-probe")]
+    use crate::render::atlas::MIN_ATLAS_PAGE;
     use crate::{
         paint::atlas::AtlasKind,
         render::{AtlasAllocator, DirtyRects},
@@ -866,6 +949,56 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.rasters, 1);
         assert_eq!(glyphs.len(), 1);
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn snapshot_reports_page_capacity_used_bytes_and_lifetime_counters() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let mut raster = GlyphRasterizer::new();
+        let mut atlas = tiny_glyph_atlas();
+        let mut glyphs = GlyphAtlas::new();
+
+        let empty = glyphs.snapshot(&atlas);
+        assert_eq!(empty.glyph_page, (256, 256));
+        assert_eq!(empty.glyph_capacity_bytes, 256 * 256);
+        assert_eq!(empty.glyph_used_bytes, 0);
+        assert_eq!(empty.glyph_tiles, 0);
+        assert_eq!(empty.glyph_generation, atlas.generation());
+        assert_eq!(empty.eviction_epoch, 0);
+        assert_eq!(empty.total_rasters, 0);
+        assert_eq!(empty.total_evictions, 0);
+        assert_eq!(empty.color_tiles, 0);
+        assert_eq!(
+            empty.color_capacity_bytes,
+            MIN_ATLAS_PAGE as usize * MIN_ATLAS_PAGE as usize * 4,
+            "彩色图集按 RGBA 计容量"
+        );
+
+        let tile = glyphs
+            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
+            .expect("ok")
+            .expect("glyph coverage");
+        let snapshot = glyphs.snapshot(&atlas);
+        assert_eq!(snapshot.glyph_tiles, 1);
+        assert_eq!(
+            snapshot.glyph_used_bytes,
+            (tile.width as usize + 2) * (tile.height as usize + 2),
+            "已用字节 = 含 1px padding 的 R8 占用"
+        );
+        assert_eq!(snapshot.total_rasters, 1);
+        assert_eq!(snapshot.total_evictions, 0);
+
+        let _cached = glyphs
+            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
+            .expect("ok")
+            .expect("cached");
+        let cached = glyphs.snapshot(&atlas);
+        assert_eq!(cached.total_rasters, 1, "缓存命中不新增光栅");
+        assert_eq!(cached.glyph_tiles, 1);
     }
 
     #[test]

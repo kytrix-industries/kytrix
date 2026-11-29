@@ -27,6 +27,32 @@ pub(crate) fn frame(
     window: WindowId,
     forced: bool,
 ) -> Option<Result<FrameOutcome, EngineError>> {
+    perf_frame_begin!(window);
+    let outcome = frame_impl(app, window, forced);
+    #[cfg(feature = "perf-probe")]
+    {
+        let committed = matches!(outcome.as_ref(), Some(Ok(FrameOutcome::Committed(_))));
+        let profile = crate::perf::finish(committed, app.window(window));
+        if let Some(mut profile) = profile {
+            let sample = crate::perf::atlas_sample_due(
+                app.atlas.generation(),
+                app.glyph_atlas.color_generation(),
+            )
+            .then(|| app.glyph_atlas.snapshot(&app.atlas));
+            crate::perf::attach_atlas(&mut profile, sample.as_ref());
+            if let Some(target) = app.window_mut(window) {
+                target.install_frame_profile(profile, committed);
+            }
+        }
+    }
+    outcome
+}
+
+fn frame_impl(
+    app: &mut App,
+    window: WindowId,
+    forced: bool,
+) -> Option<Result<FrameOutcome, EngineError>> {
     let frame_started = Instant::now();
     super::timer::run_due(app);
     super::animation::dispatch_completions(app);
@@ -79,6 +105,8 @@ pub(crate) fn frame(
         .get(&window)
         .is_none_or(|candidate| candidate.frame_budget_admits(now, forced));
     if !admits {
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_idle_reason(crate::perf::IdleReason::Deferred);
         if let Some(target) = app.windows.get_mut(&window) {
             target.note_frame_budget_deferred();
         }
@@ -92,12 +120,12 @@ pub(crate) fn frame(
     let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
         return Some(Ok(FrameOutcome::Idle));
     };
-    let Some(mut styles) = app.refresh_styles(window) else {
+    let Some(mut styles) = perf_stage!(Styles, app.refresh_styles(window)) else {
         app.abort_frame(window, ticket);
         return None;
     };
     if crate::focus::repair::pass_focus(app, window) {
-        let Some(extra) = app.refresh_styles(window) else {
+        let Some(extra) = perf_stage!(Styles, app.refresh_styles(window)) else {
             app.abort_frame(window, ticket);
             return None;
         };
@@ -105,12 +133,15 @@ pub(crate) fn frame(
     }
     #[cfg(feature = "hud")]
     app.apply_debug_hud(window);
-    if app
-        .windows
-        .get(&window)
-        .is_some_and(Window::a11y_only_frame)
-        && !crate::text_edit::reveal_pending(app, window)
+    if perf_stage!(
+        A11y,
+        app.windows
+            .get(&window)
+            .is_some_and(Window::a11y_only_frame)
+    ) && !crate::text_edit::reveal_pending(app, window)
     {
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_idle_reason(crate::perf::IdleReason::A11y);
         crate::text_edit::sync_ime_cursor_area(app, window);
         app.abort_frame(window, ticket);
         #[cfg(feature = "test-support")]
@@ -126,7 +157,7 @@ pub(crate) fn frame(
         }
         return Some(Ok(FrameOutcome::Idle));
     }
-    let text = match app.refresh_text(window) {
+    let text = match perf_stage!(Text, app.refresh_text(window)) {
         Some(Ok(report)) => report,
         Some(Err(error)) => {
             app.abort_frame(window, ticket);
@@ -137,9 +168,12 @@ pub(crate) fn frame(
             return None;
         }
     };
-    app.repaint_text_if_atlas_changed();
+    perf_stage!(Text, app.repaint_text_if_atlas_changed());
     app.refresh_images(window);
-    let mut layout = match app.windows.get_mut(&window).map(Window::layout_if_dirty) {
+    let mut layout = match perf_stage!(
+        Layout,
+        app.windows.get_mut(&window).map(Window::layout_if_dirty)
+    ) {
         Some(Ok(report)) => report,
         Some(Err(error)) => {
             app.abort_frame(window, ticket);
@@ -151,7 +185,7 @@ pub(crate) fn frame(
         }
     };
     app.prepare_image_variants(window);
-    let mut text_layout = match app.layout_text(window) {
+    let mut text_layout = match perf_stage!(Text, app.layout_text(window)) {
         Some(Ok(report)) => report,
         Some(Err(error)) => {
             app.abort_frame(window, ticket);
@@ -162,12 +196,12 @@ pub(crate) fn frame(
             return None;
         }
     };
-    app.rewindow_virtuals(window);
-    let clamped = app.clamp_scroll_offsets(window);
+    perf_stage!(Layout, app.rewindow_virtuals(window));
+    let clamped = perf_stage!(Layout, app.clamp_scroll_offsets(window));
     if clamped {
         app.request_frame();
     }
-    let mut resolution = match app.resolve_canvas_text(window) {
+    let mut resolution = match perf_stage!(Text, app.resolve_canvas_text(window)) {
         Some(Ok(report)) => report,
         Some(Err(error)) => {
             app.abort_frame(window, ticket);
@@ -180,7 +214,7 @@ pub(crate) fn frame(
     };
     let mut resolve_rounds = 0usize;
     while resolution.evicted && resolve_rounds < super::text_pass::MAX_LAYOUT_TEXT_PASSES {
-        text_layout = match app.layout_text(window) {
+        text_layout = match perf_stage!(Text, app.layout_text(window)) {
             Some(Ok(report)) => report,
             Some(Err(error)) => {
                 app.abort_frame(window, ticket);
@@ -191,7 +225,7 @@ pub(crate) fn frame(
                 return None;
             }
         };
-        resolution = match app.resolve_canvas_text(window) {
+        resolution = match perf_stage!(Text, app.resolve_canvas_text(window)) {
             Some(Ok(report)) => report,
             Some(Err(error)) => {
                 app.abort_frame(window, ticket);
@@ -207,7 +241,10 @@ pub(crate) fn frame(
     if resolution.evicted || resolution.pending {
         app.request_frame();
     }
-    let settle = match crate::popup::settle::settle(app, window, layout.is_some()) {
+    let settle = match perf_stage!(
+        Layout,
+        crate::popup::settle::settle(app, window, layout.is_some())
+    ) {
         Ok(outcome) => outcome,
         Err(error) => {
             app.abort_frame(window, ticket);
@@ -225,11 +262,20 @@ pub(crate) fn frame(
     };
     merge_layout_report(&mut layout, settlement.layout);
     merge_text_layout_report(&mut text_layout, settlement.text_layout);
-    crate::focus::reveal::flush_pending(app, window);
-    crate::text_edit::ensure_visible(app, window);
-    crate::text_edit::sync_blink(app, window);
-    crate::text_edit::sync_ime_cursor_area(app, window);
-    app.upload_atlas_pages();
+    if styles.text_changed > 0
+        || text.shaped > 0
+        || text_layout.reruns > 0
+        || text_layout.rasterized > 0
+    {
+        perf_class!(Text);
+    }
+    perf_stage!(Layout, crate::focus::reveal::flush_pending(app, window));
+    perf_stage!(Layout, {
+        crate::text_edit::ensure_visible(app, window);
+        crate::text_edit::sync_blink(app, window);
+        crate::text_edit::sync_ime_cursor_area(app, window);
+    });
+    perf_stage!(Text, app.upload_atlas_pages());
     let painted = {
         let App {
             windows,
@@ -622,5 +668,91 @@ mod tests {
             "刷新率未知时不得卡帧（退回唤醒即出帧）"
         );
         assert_eq!(app.frame_budget_deferrals(window), 0);
+    }
+}
+
+#[cfg(all(test, feature = "perf-probe"))]
+mod perf_tests {
+    use crate::{
+        app::App,
+        math::{LogicalRect, LogicalSize, px},
+        node::{builder::NodeBuilder, id::NodeId},
+        paint::{color::Color, style::PaintSpec},
+        perf::FrameClass,
+        window::{FrameOutcome, WindowId, WindowOptions},
+    };
+
+    fn app_with_node() -> (App, WindowId, NodeId) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("frame profile"),
+            size: LogicalSize::new(px(320.0), px(240.0)),
+            ..WindowOptions::default()
+        });
+        let root = app.window(window).expect("窗口存在").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
+            .expect("节点");
+        (app, window, node)
+    }
+
+    #[test]
+    fn a_committed_frame_stores_a_profile_for_its_window() {
+        let (mut app, window, _) = app_with_node();
+        let outcome = app.frame(window).expect("窗口存在").expect("帧成功");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        let profile = *app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile()
+            .expect("profile");
+        assert_eq!(profile.window, window.to_bits());
+        assert_eq!(profile.frame_class, FrameClass::Full);
+        assert!(profile.total_ns > 0);
+        assert!(profile.paint_ns > 0);
+        assert!(profile.atlas.is_some());
+    }
+
+    #[test]
+    fn an_idle_frame_stores_an_idle_profile() {
+        let (mut app, window, _) = app_with_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+        let outcome = app.frame(window).expect("窗口存在").expect("空闲帧");
+        assert!(matches!(outcome, FrameOutcome::Idle));
+        let profile = *app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile()
+            .expect("profile");
+        assert_eq!(profile.frame_class, FrameClass::Idle);
+        assert!(profile.gpu_ns.is_none());
+    }
+
+    #[test]
+    fn a_paint_only_frame_is_classified_incremental() {
+        let (mut app, window, node) = app_with_node();
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+        assert!(
+            app.request_node_repaint(window, node).expect("节点存在"),
+            "可见节点必须接受重绘请求"
+        );
+        let outcome = app.frame(window).expect("窗口存在").expect("增量帧");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        let profile = *app
+            .window(window)
+            .expect("窗口存在")
+            .frame_profile()
+            .expect("profile");
+        assert_eq!(profile.frame_class, FrameClass::Incremental);
+        assert!(profile.paint_ns > 0);
     }
 }

@@ -1,0 +1,4234 @@
+use std::{
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use serde::Deserialize;
+
+use super::{
+    CargoCommand, GateError, GateResult, GatesConfig, Output, Platform, StreamKind,
+    baseline::{
+        self, BENCH_NOTE_PREFIX, BaselineBuild, BaselineMeta, BenchmarkRecord, BenchmarkSection,
+        CRITERION_NAMES, CriterionSection, GpuRecord, GpuSection, MemoryRecord, MemorySection,
+        PerfBaseline, SCHEMA_VERSION, probe_features,
+    },
+    describe_exit, format_elapsed, print_result, stream_command,
+};
+
+const REGRESSION_FAILURE_PERCENT: f64 = 10.0;
+const REGRESSION_EXPLANATION_PERCENT: f64 = 3.0;
+const P99_FAILURE_PERCENT: f64 = 25.0;
+const ALLOCATION_EXPLANATION_PERCENT: f64 = 20.0;
+const PROBE_OVERHEAD_PERCENT: f64 = 5.0;
+const CRITERION_MINUS_SIGN: char = '\u{2212}';
+const OVERHEAD_BENCHMARK: &str = "frame_full_10k";
+const OVERHEAD_ANCHOR: &str = "p0-anchor";
+const OVERHEAD_PAIR_ANCHOR: &str = "p0-overhead-anchor";
+const OVERHEAD_RECORD_PAIRS: u32 = 15;
+const OVERHEAD_COMPARE_PAIRS: u32 = 9;
+const MIN_STABLE_SAMPLES: u32 = 8;
+const SCENE_OBSERVATION_SAMPLES: u32 = 40;
+const USER_NOTE_PREFIX: &str = "note: ";
+const GPU_GATE_SCHEMA: &str = "gpu_gate.v1";
+const GPU_MIN_MEASURED_FRAMES: u32 = 30;
+const GPU_VARIANTS: [&str; 4] = ["quad", "rounded", "shadow", "clip"];
+const GPU_OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
+const SCENE_PREFIXES: [&str; 25] = [
+    "E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12", "E13", "E14", "E16",
+    "E17", "E18", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8",
+];
+const SCENE_NAMES: [&str; 4] = [
+    "absorb_10k_lane",
+    "frame_hook_idle_1k",
+    "frame_hook_work_1k",
+    "frame_idle_round_1k",
+];
+const FIRST_FRAME_PREFIXES: [&str; 1] = ["S1"];
+const FIRST_FRAME_NAMES: [&str; 2] = ["first_frame_window_create", "first_frame_window_resources"];
+const WINDOW_BENCH_PREFIXES: [&str; 1] = ["W0"];
+const WINDOW_BENCH_NAMES: [&str; 0] = [];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BenchTarget {
+    Criterion,
+    CriterionProbe,
+    Scenes,
+    FirstFrame,
+    Memory,
+    WindowBench,
+    Gpu,
+}
+
+impl BenchTarget {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Criterion => "criterion",
+            Self::CriterionProbe => "criterion_probe",
+            Self::Scenes => "scenes",
+            Self::FirstFrame => "first_frame",
+            Self::Memory => "memory",
+            Self::WindowBench => "window_bench",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+fn scene_matches_prefix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_ascii_digit()))
+}
+
+fn expected_scenes() -> Vec<String> {
+    let mut expected = SCENE_PREFIXES
+        .iter()
+        .chain(FIRST_FRAME_PREFIXES.iter())
+        .chain(WINDOW_BENCH_PREFIXES.iter())
+        .map(|prefix| format!("{prefix}_*"))
+        .collect::<Vec<_>>();
+    expected.extend(SCENE_NAMES.iter().map(|name| (*name).to_owned()));
+    expected.extend(FIRST_FRAME_NAMES.iter().map(|name| (*name).to_owned()));
+    expected.extend(WINDOW_BENCH_NAMES.iter().map(|name| (*name).to_owned()));
+    expected
+}
+
+struct BenchCommand {
+    label: String,
+    args: Vec<String>,
+    target: BenchTarget,
+}
+
+fn bench_args(features: &[&str], target: &str) -> Vec<String> {
+    let mut args = [
+        "bench",
+        "-p",
+        "ui_core",
+        "--no-default-features",
+        "--bench",
+        target,
+    ]
+    .iter()
+    .map(|argument| (*argument).to_owned())
+    .collect::<Vec<_>>();
+    if !features.is_empty() {
+        let position = args.len() - 2;
+        args.insert(position, "--features".to_owned());
+        args.insert(position + 1, features.join(","));
+    }
+    args
+}
+
+fn criterion_args(features: &[&str], criterion: &[&str]) -> Vec<String> {
+    let mut args = bench_args(features, "perf");
+    args.push("--".to_owned());
+    args.extend(criterion.iter().map(|argument| (*argument).to_owned()));
+    args
+}
+
+fn overhead_args(features: &[&str], anchor: &str, compare: bool) -> Vec<String> {
+    let mut args = bench_args(features, "perf");
+    args.push("--".to_owned());
+    args.push(OVERHEAD_BENCHMARK.to_owned());
+    if compare {
+        args.push("--baseline".to_owned());
+        args.push(anchor.to_owned());
+    } else {
+        args.push("--save-baseline".to_owned());
+        args.push(anchor.to_owned());
+    }
+    args
+}
+
+fn commands() -> Vec<BenchCommand> {
+    vec![
+        BenchCommand {
+            label: "bench(ui_core,perf,no-feature)".to_owned(),
+            args: criterion_args(&[], &["--save-baseline", OVERHEAD_ANCHOR]),
+            target: BenchTarget::Criterion,
+        },
+        BenchCommand {
+            label: "bench(ui_core,perf,perf-probe)".to_owned(),
+            args: criterion_args(&["perf-probe"], &["--baseline", OVERHEAD_ANCHOR]),
+            target: BenchTarget::CriterionProbe,
+        },
+        BenchCommand {
+            label: "bench(ui_core,scenes)".to_owned(),
+            args: bench_args(&["perf-probe"], "scenes"),
+            target: BenchTarget::Scenes,
+        },
+        BenchCommand {
+            label: "bench(ui_core,first_frame)".to_owned(),
+            args: bench_args(&["perf-probe"], "first_frame"),
+            target: BenchTarget::FirstFrame,
+        },
+        BenchCommand {
+            label: "bench(ui_core,memory)".to_owned(),
+            args: bench_args(&["perf-probe"], "memory"),
+            target: BenchTarget::Memory,
+        },
+        BenchCommand {
+            label: "bench(ui_core,window_bench)".to_owned(),
+            args: bench_args(&["perf-probe", "fake-second-window"], "window_bench"),
+            target: BenchTarget::WindowBench,
+        },
+        BenchCommand {
+            label: "gpu_gate(ui_core,warp)".to_owned(),
+            args: [
+                "run",
+                "--release",
+                "-p",
+                "ui_core",
+                "--no-default-features",
+                "--features",
+                "perf-probe",
+                "--example",
+                "gpu_gate",
+                "--",
+                "--warp",
+            ]
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect(),
+            target: BenchTarget::Gpu,
+        },
+    ]
+}
+
+pub(super) fn cargo_commands() -> Vec<CargoCommand> {
+    commands()
+        .into_iter()
+        .map(|command| CargoCommand {
+            label: command.label,
+            args: command.args,
+            env: Vec::new(),
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MeasuredData {
+    criterion: Vec<BenchmarkRecord>,
+    criterion_probe: Vec<BenchmarkRecord>,
+    scenes: Vec<BenchmarkRecord>,
+    memory: MemorySection,
+    gpu: GpuSection,
+}
+
+impl MeasuredData {
+    fn empty() -> Self {
+        Self {
+            criterion: Vec::new(),
+            criterion_probe: Vec::new(),
+            scenes: Vec::new(),
+            memory: MemorySection {
+                build: BaselineBuild::PerfProbe,
+                features: probe_features(),
+                text_slot_bytes: None,
+                benchmarks: Vec::new(),
+            },
+            gpu: GpuSection {
+                build: BaselineBuild::Warp,
+                features: probe_features(),
+                adapter: None,
+                adapter_name: None,
+                measured_frames: None,
+                fill_sweep: Vec::new(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OverheadSample {
+    anchor_ns: f64,
+    probe_ns: f64,
+    change_percent: f64,
+    from_criterion_change: bool,
+}
+
+struct CriterionEntry {
+    name: String,
+    values: [f64; 3],
+    change: Option<[f64; 3]>,
+}
+
+fn criterion_entries(output: &str) -> Vec<CriterionEntry> {
+    let mut entries: Vec<CriterionEntry> = Vec::new();
+    let mut previous_line: Option<String> = None;
+    for line in output.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(values) = time_values(line) {
+            let inline_name = line
+                .split_once("time:")
+                .map(|(prefix, _)| prefix.trim())
+                .filter(|prefix| !prefix.is_empty())
+                .map(str::to_owned);
+            let name = inline_name.or_else(|| previous_line.take());
+            if let Some(name) = name
+                && !name.contains("time:")
+                && !name.contains("thrpt:")
+            {
+                entries.push(CriterionEntry {
+                    name,
+                    values,
+                    change: None,
+                });
+            }
+            previous_line = None;
+            continue;
+        }
+        if let Some(change) = change_values(line) {
+            if let Some(last) = entries.last_mut() {
+                last.change = Some(change);
+            }
+            previous_line = None;
+            continue;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            previous_line = Some(trimmed.to_owned());
+        }
+    }
+    entries
+}
+
+fn parse_criterion_output(output: &str) -> Vec<BenchmarkRecord> {
+    criterion_entries(output)
+        .into_iter()
+        .map(|entry| {
+            let mut record = BenchmarkRecord::empty(&entry.name);
+            record.p50_ns = Some(entry.values[1]);
+            record.p95_ns = Some(entry.values[2]);
+            record
+        })
+        .collect()
+}
+
+fn parse_change(output: &str, benchmark: &str) -> Option<f64> {
+    criterion_entries(output)
+        .into_iter()
+        .find(|entry| entry.name == benchmark)
+        .and_then(|entry| entry.change)
+        .map(|change| change[1])
+}
+
+fn change_values(line: &str) -> Option<[f64; 3]> {
+    let (_, rest) = line.split_once("change:")?;
+    let start = rest.find('[')?;
+    let end = rest[start..].find(']')? + start;
+    let mut tokens = rest[start + 1..end].split_whitespace();
+    let mut values = [0.0_f64; 3];
+    for value in &mut values {
+        let token = tokens.next()?;
+        let number = token.strip_suffix('%').unwrap_or(token);
+        let parsed: f64 = number
+            .replace(',', "")
+            .replace(CRITERION_MINUS_SIGN, "-")
+            .parse()
+            .ok()?;
+        if !parsed.is_finite() {
+            return None;
+        }
+        *value = parsed;
+    }
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some(values)
+}
+
+fn time_values(line: &str) -> Option<[f64; 3]> {
+    let (_, rest) = line.split_once("time:")?;
+    let start = rest.find('[')?;
+    let end = rest[start..].find(']')? + start;
+    let mut tokens = rest[start + 1..end].split_whitespace();
+    let mut values = [0.0_f64; 3];
+    for value in &mut values {
+        let number: f64 = tokens.next()?.replace(',', "").parse().ok()?;
+        let unit = tokens.next()?;
+        *value = number * unit_scale(unit)?;
+    }
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some(values)
+}
+
+fn unit_scale(unit: &str) -> Option<f64> {
+    match unit {
+        "ps" => Some(1e-3),
+        "ns" => Some(1.0),
+        "µs" | "μs" | "us" => Some(1e3),
+        "ms" => Some(1e6),
+        "s" => Some(1e9),
+        _ => None,
+    }
+}
+
+fn scene_duration(
+    value: &str,
+    target: &'static str,
+    field: &'static str,
+) -> Result<f64, GateError> {
+    let parsed = value.parse::<f64>().map_err(|_| GateError::BenchValue {
+        target,
+        field,
+        value: value.to_owned(),
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(GateError::BenchValue {
+            target,
+            field,
+            value: value.to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn scene_optional_u64(
+    value: &str,
+    target: &'static str,
+    field: &'static str,
+) -> Result<Option<u64>, GateError> {
+    if value == "null" {
+        return Ok(None);
+    }
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| GateError::BenchValue {
+            target,
+            field,
+            value: value.to_owned(),
+        })
+}
+
+fn scene_u32(value: &str, target: &'static str, field: &'static str) -> Result<u32, GateError> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|parsed| *parsed > 0)
+        .ok_or_else(|| GateError::BenchValue {
+            target,
+            field,
+            value: value.to_owned(),
+        })
+}
+
+fn parse_scene_line(rest: &str, target: &'static str) -> Result<BenchmarkRecord, GateError> {
+    let mut tokens = rest.split_whitespace();
+    let name = tokens
+        .next()
+        .ok_or_else(|| GateError::BenchLine {
+            target,
+            line: rest.to_owned(),
+        })?
+        .to_owned();
+    let mut p50_ns = None;
+    let mut p95_ns = None;
+    let mut p99_ns = None;
+    let mut frame_class = None;
+    let mut uploaded_bytes = None;
+    let mut allocations = None;
+    let mut samples = None;
+    for token in tokens {
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(GateError::BenchLine {
+                target,
+                line: rest.to_owned(),
+            });
+        };
+        match key {
+            "p50_ns" => p50_ns = Some(scene_duration(value, target, "p50_ns")?),
+            "p95_ns" => p95_ns = Some(scene_duration(value, target, "p95_ns")?),
+            "p99_ns" => p99_ns = Some(scene_duration(value, target, "p99_ns")?),
+            "frame_class" => {
+                frame_class = Some(if value == "null" {
+                    None
+                } else {
+                    Some(value.to_owned())
+                });
+            }
+            "uploaded_bytes" => {
+                uploaded_bytes = scene_optional_u64(value, target, "uploaded_bytes")?;
+            }
+            "allocs" => allocations = scene_optional_u64(value, target, "allocs")?,
+            "samples" => samples = Some(scene_u32(value, target, "samples")?),
+            _ => {
+                return Err(GateError::BenchLine {
+                    target,
+                    line: rest.to_owned(),
+                });
+            }
+        }
+    }
+    let required = |value: Option<f64>, field: &'static str| -> Result<f64, GateError> {
+        value.ok_or(GateError::BenchField { target, field })
+    };
+    let frame_class = frame_class.ok_or(GateError::BenchField {
+        target,
+        field: "frame_class",
+    })?;
+    let samples = samples.ok_or(GateError::BenchField {
+        target,
+        field: "samples",
+    })?;
+    Ok(BenchmarkRecord {
+        name,
+        p50_ns: Some(required(p50_ns, "p50_ns")?),
+        p95_ns: Some(required(p95_ns, "p95_ns")?),
+        p99_ns: Some(required(p99_ns, "p99_ns")?),
+        samples: Some(samples),
+        frame_class,
+        uploaded_bytes,
+        allocations,
+    })
+}
+
+fn parse_scene_output(
+    output: &str,
+    target: BenchTarget,
+) -> Result<Vec<BenchmarkRecord>, GateError> {
+    let name = target.name();
+    let mut records: Vec<BenchmarkRecord> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim_end_matches('\r').trim_start();
+        let Some(rest) = line.strip_prefix("SCENE ") else {
+            continue;
+        };
+        let record = parse_scene_line(rest, name)?;
+        if records.iter().any(|existing| existing.name == record.name) {
+            return Err(GateError::BenchDuplicate {
+                target: name,
+                name: record.name,
+            });
+        }
+        records.push(record);
+    }
+    Ok(records)
+}
+
+#[derive(Deserialize)]
+struct MemoryOutput {
+    scenarios: Vec<MemoryScenarioOutput>,
+    size_of: Vec<TypeSizeOutput>,
+    text_slot_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct MemoryScenarioOutput {
+    scenario: String,
+    nodes: u64,
+    live_bytes: u64,
+    peak_bytes: u64,
+    build_alloc_calls: u64,
+    bytes_per_node: f64,
+    model_ratio: f64,
+    allocation_factor: Option<f64>,
+    retained_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct TypeSizeOutput {
+    name: String,
+    bytes: u64,
+}
+
+fn parse_memory_output(output: &str) -> Result<MemorySection, GateError> {
+    const TARGET: &str = "memory";
+    let json = output
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .find_map(|line| line.trim_start().strip_prefix("MEMORY "))
+        .ok_or(GateError::BenchNoOutput {
+            target: TARGET,
+            expected: "MEMORY <json>",
+        })?;
+    let parsed: MemoryOutput =
+        serde_json::from_str(json.trim()).map_err(|source| GateError::BenchJson {
+            target: TARGET,
+            source,
+        })?;
+    if parsed.scenarios.is_empty() {
+        return Err(GateError::BenchEmpty { target: TARGET });
+    }
+    let text_slot_bytes = parsed.text_slot_bytes.or_else(|| {
+        parsed
+            .size_of
+            .iter()
+            .find(|entry| entry.name == "TextSlot")
+            .map(|entry| entry.bytes)
+    });
+    let mut benchmarks: Vec<MemoryRecord> = Vec::with_capacity(parsed.scenarios.len());
+    for scenario in parsed.scenarios {
+        if benchmarks
+            .iter()
+            .any(|existing| existing.name == scenario.scenario)
+        {
+            return Err(GateError::BenchDuplicate {
+                target: TARGET,
+                name: scenario.scenario,
+            });
+        }
+        benchmarks.push(MemoryRecord {
+            name: scenario.scenario,
+            nodes: Some(scenario.nodes),
+            live_bytes: Some(scenario.live_bytes),
+            peak_bytes: Some(scenario.peak_bytes),
+            build_alloc_calls: Some(scenario.build_alloc_calls),
+            bytes_per_node: Some(scenario.bytes_per_node),
+            model_ratio: Some(scenario.model_ratio),
+            allocation_factor: scenario.allocation_factor,
+            retained_bytes: Some(scenario.retained_bytes),
+        });
+    }
+    Ok(MemorySection {
+        build: BaselineBuild::PerfProbe,
+        features: probe_features(),
+        text_slot_bytes,
+        benchmarks,
+    })
+}
+
+#[derive(Deserialize)]
+struct GpuGateOutput {
+    schema: String,
+    adapter: String,
+    adapter_name: Option<String>,
+    measured_frames: u32,
+    records: Vec<GpuGateRecordOutput>,
+}
+
+#[derive(Deserialize)]
+struct GpuGateRecordOutput {
+    name: String,
+    variant: String,
+    overdraw: u32,
+    instances: Option<u32>,
+    draw_calls: Option<u32>,
+    coverage_px: u64,
+    gpu_ns_p50: Option<u64>,
+    gpu_ns_p95: Option<u64>,
+    bytes_px: Option<f64>,
+    uploaded_bytes: Option<u64>,
+    samples: u32,
+}
+
+fn parse_gpu_output(output: &str) -> Result<GpuSection, GateError> {
+    const TARGET: &str = "gpu";
+    let missing = || GateError::BenchNoOutput {
+        target: TARGET,
+        expected: "one gpu_gate JSON object",
+    };
+    let start = output.find('{').ok_or_else(missing)?;
+    let end = output.rfind('}').ok_or_else(missing)?;
+    if end <= start {
+        return Err(missing());
+    }
+    let parsed: GpuGateOutput =
+        serde_json::from_str(&output[start..=end]).map_err(|source| GateError::BenchJson {
+            target: TARGET,
+            source,
+        })?;
+    if parsed.schema != GPU_GATE_SCHEMA {
+        return Err(GateError::BenchSchema {
+            target: TARGET,
+            found: parsed.schema,
+            expected: GPU_GATE_SCHEMA,
+        });
+    }
+    if parsed.adapter != "hardware" && parsed.adapter != "warp" {
+        return Err(GateError::BenchValue {
+            target: TARGET,
+            field: "adapter",
+            value: parsed.adapter,
+        });
+    }
+    let Some(adapter_name) = parsed.adapter_name.filter(|name| !name.trim().is_empty()) else {
+        return Err(GateError::RecordGpuAdapterName);
+    };
+    if parsed.records.is_empty() {
+        return Err(GateError::BenchEmpty { target: TARGET });
+    }
+    let mut fill_sweep: Vec<GpuRecord> = Vec::with_capacity(parsed.records.len());
+    for record in &parsed.records {
+        if fill_sweep
+            .iter()
+            .any(|existing| existing.name == record.name)
+        {
+            return Err(GateError::BenchDuplicate {
+                target: TARGET,
+                name: record.name.clone(),
+            });
+        }
+        if record.instances != Some(record.overdraw) {
+            return Err(GateError::RecordGpuRule {
+                name: record.name.clone(),
+                rule: "instances == overdraw",
+            });
+        }
+        if record.draw_calls.is_none_or(|draw_calls| draw_calls < 1) {
+            return Err(GateError::RecordGpuRule {
+                name: record.name.clone(),
+                rule: "draw_calls >= 1",
+            });
+        }
+        if record.samples != parsed.measured_frames {
+            return Err(GateError::RecordGpuRule {
+                name: record.name.clone(),
+                rule: "samples == measured_frames",
+            });
+        }
+        fill_sweep.push(GpuRecord {
+            name: record.name.clone(),
+            overdraw: Some(record.overdraw),
+            instances: Some(record.overdraw),
+            draw_calls: record.draw_calls,
+            coverage_px: Some(record.coverage_px),
+            gpu_ns_p50: record.gpu_ns_p50,
+            gpu_ns_p95: record.gpu_ns_p95,
+            bytes_px: record.bytes_px,
+            uploaded_bytes: record.uploaded_bytes,
+            samples: Some(record.samples),
+        });
+    }
+    for variant in GPU_VARIANTS {
+        if !parsed
+            .records
+            .iter()
+            .any(|record| record.variant == variant)
+        {
+            return Err(GateError::BenchValue {
+                target: TARGET,
+                field: "variant",
+                value: variant.to_owned(),
+            });
+        }
+    }
+    for overdraw in GPU_OVERDRAWS {
+        if !parsed
+            .records
+            .iter()
+            .any(|record| record.overdraw == overdraw)
+        {
+            return Err(GateError::BenchValue {
+                target: TARGET,
+                field: "overdraw",
+                value: overdraw.to_string(),
+            });
+        }
+    }
+    Ok(GpuSection {
+        build: BaselineBuild::Warp,
+        features: probe_features(),
+        adapter: Some(parsed.adapter),
+        adapter_name: Some(adapter_name),
+        measured_frames: Some(parsed.measured_frames),
+        fill_sweep,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Metric {
+    P50Ns,
+    P95Ns,
+    P99Ns,
+    GpuNsP50,
+    GpuNsP95,
+    LiveBytes,
+    ModelRatio,
+    Allocations,
+}
+
+impl Metric {
+    fn label(self) -> &'static str {
+        match self {
+            Self::P50Ns => "p50",
+            Self::P95Ns => "p95",
+            Self::P99Ns => "p99",
+            Self::GpuNsP50 => "gpu p50",
+            Self::GpuNsP95 => "gpu p95",
+            Self::LiveBytes => "live bytes",
+            Self::ModelRatio => "model ratio",
+            Self::Allocations => "allocs",
+        }
+    }
+
+    fn accepts(self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        if matches!(self, Self::Allocations) {
+            value >= 0.0
+        } else {
+            value > 0.0
+        }
+    }
+
+    fn format(self, value: f64) -> String {
+        match self {
+            Self::P50Ns | Self::P95Ns | Self::P99Ns | Self::GpuNsP50 | Self::GpuNsP95 => {
+                format_duration_ns(value)
+            }
+            Self::LiveBytes => format_bytes(value),
+            Self::ModelRatio | Self::Allocations => format!("{value:.3}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ComparisonVerdict {
+    Pass,
+    Improved,
+    Explain,
+    Fail,
+}
+
+impl ComparisonVerdict {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Improved => "IMPROVED",
+            Self::Explain => "EXPLAIN",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
+struct ComparisonRow {
+    section: &'static str,
+    name: String,
+    metric: Metric,
+    samples: Option<u32>,
+    sample_floor: u32,
+    baseline: f64,
+    measured: f64,
+    change_percent: Option<f64>,
+    verdict: ComparisonVerdict,
+    downgraded: bool,
+}
+
+struct PendingRow {
+    section: &'static str,
+    name: String,
+    metric: Metric,
+    measured: Option<f64>,
+}
+
+struct StaticMismatch {
+    section: &'static str,
+    name: String,
+    field: &'static str,
+    recorded: String,
+    measured: String,
+}
+
+struct FrameClassMismatch {
+    section: &'static str,
+    name: String,
+    recorded: Option<String>,
+    measured: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OverheadRow {
+    anchor_ns: f64,
+    probe_ns: f64,
+    change_percent: f64,
+    pairs: u32,
+    minimum_percent: f64,
+    maximum_percent: f64,
+    standard_error_percent: f64,
+    elapsed: Duration,
+}
+
+impl OverheadRow {
+    fn failed(self) -> bool {
+        self.change_percent.abs() > PROBE_OVERHEAD_PERCENT
+    }
+
+    fn verdict(self) -> ComparisonVerdict {
+        if self.failed() {
+            ComparisonVerdict::Fail
+        } else {
+            ComparisonVerdict::Pass
+        }
+    }
+
+    fn render(self) -> String {
+        format!(
+            "  {:<8} probe overhead [{} {} pairs] {} -> {} ({:+.2}%), range {:+.2}%..{:+.2}%, standard error {:.2}%, sampled in {}, limit +/-{PROBE_OVERHEAD_PERCENT:.0}%",
+            self.verdict().label(),
+            OVERHEAD_BENCHMARK,
+            self.pairs,
+            format_duration_ns(self.anchor_ns),
+            format_duration_ns(self.probe_ns),
+            self.change_percent,
+            self.minimum_percent,
+            self.maximum_percent,
+            self.standard_error_percent,
+            format_elapsed(self.elapsed)
+        )
+    }
+}
+
+#[derive(Default)]
+struct ComparisonReport {
+    rows: Vec<ComparisonRow>,
+    unrecorded: Vec<PendingRow>,
+    missing: Vec<PendingRow>,
+    invalid: Vec<PendingRow>,
+    unbaselined: Vec<(&'static str, String)>,
+    empty_sections: Vec<&'static str>,
+    adapter_mismatch: Option<(String, String)>,
+    static_mismatches: Vec<StaticMismatch>,
+    frame_class_mismatches: Vec<FrameClassMismatch>,
+    missing_startup: Vec<&'static str>,
+    missing_overhead: bool,
+    overhead: Option<OverheadRow>,
+}
+
+impl ComparisonReport {
+    fn failures(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.verdict == ComparisonVerdict::Fail)
+            .count()
+            + self.unrecorded.len()
+            + self.missing.len()
+            + self.invalid.len()
+            + self.empty_sections.len()
+            + usize::from(self.adapter_mismatch.is_some())
+            + self.static_mismatches.len()
+            + self.frame_class_mismatches.len()
+            + self.missing_startup.len()
+            + usize::from(self.missing_overhead)
+            + self.overhead.iter().filter(|row| row.failed()).count()
+    }
+
+    fn explanations(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|row| row.verdict == ComparisonVerdict::Explain)
+            .count()
+    }
+
+    fn low_sample_rows(&self) -> usize {
+        self.rows.iter().filter(|row| row.downgraded).count()
+    }
+
+    fn render(&self, output: &Output, path: &Path, meta: &BaselineMeta) {
+        output.line(
+            StreamKind::Stdout,
+            &format!("== perf baseline: {} ==", path.display()),
+        );
+        let device = meta.device.as_deref().unwrap_or("not recorded");
+        let commit = meta.commit.as_deref().unwrap_or("not recorded");
+        let timestamp = meta.timestamp.as_deref().unwrap_or("not recorded");
+        output.line(
+            StreamKind::Stdout,
+            &format!("   recorded: commit {commit}, device {device}, timestamp {timestamp}"),
+        );
+        output.line(
+            StreamKind::Stdout,
+            "   sections: criterion (no-feature anchor) + criterion_probe (perf-probe) + scenes + memory (live bytes, model ratio) + gpu (adapter name, gpu_ns_p50/p95) + startup",
+        );
+        for row in &self.rows {
+            let samples = row
+                .samples
+                .map_or_else(String::new, |samples| format!(", n={samples}"));
+            let downgraded = if row.downgraded {
+                format!(" (n<{}: explain only)", row.sample_floor)
+            } else {
+                String::new()
+            };
+            let change = row.change_percent.map_or_else(
+                || "baseline 0".to_owned(),
+                |change_percent| format!("{change_percent:+.2}%"),
+            );
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  {:<8} [{:<9}] {:<34} {:<10} {} -> {} ({change}{samples}){downgraded}",
+                    row.verdict.label(),
+                    row.section,
+                    row.name,
+                    row.metric.label(),
+                    row.metric.format(row.baseline),
+                    row.metric.format(row.measured)
+                ),
+            );
+        }
+        for row in &self.unrecorded {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     [{:<9}] {:<34} {:<10} the baseline has no recorded value; measured {}",
+                    row.section,
+                    row.name,
+                    row.metric.label(),
+                    row.measured
+                        .map_or_else(|| "not measured".to_owned(), |value| row.metric.format(value))
+                ),
+            );
+        }
+        for row in &self.missing {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     [{:<9}] {:<34} {:<10} recorded in the baseline but missing from this run",
+                    row.section,
+                    row.name,
+                    row.metric.label()
+                ),
+            );
+        }
+        for row in &self.invalid {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     [{:<9}] {:<34} {:<10} a baseline or measured value is not positive: {}",
+                    row.section,
+                    row.name,
+                    row.metric.label(),
+                    row.measured
+                        .map_or_else(|| "not measured".to_owned(), |value| row.metric.format(value))
+                ),
+            );
+        }
+        for mismatch in &self.static_mismatches {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     [{:<9}] {:<34} {:<10} static value changed: recorded {}, measured {}",
+                    mismatch.section, mismatch.name, mismatch.field, mismatch.recorded, mismatch.measured
+                ),
+            );
+        }
+        for mismatch in &self.frame_class_mismatches {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     [{:<9}] {:<34} {:<10} frame class changed: recorded {:?}, measured {:?}",
+                    mismatch.section,
+                    mismatch.name,
+                    "frame_class",
+                    mismatch.recorded,
+                    mismatch.measured
+                ),
+            );
+        }
+        for (section, name) in &self.unbaselined {
+            output.line(
+                StreamKind::Stdout,
+                &format!("  NOTE     [{section:<9}] {name}: measured but not in the baseline"),
+            );
+        }
+        for section in &self.empty_sections {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     section `{section}` is empty in the baseline; nothing was recorded for it"
+                ),
+            );
+        }
+        if let Some((recorded, measured)) = &self.adapter_mismatch {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     gpu adapter: baseline `{recorded}` but this run measured `{measured}`; the runs are not comparable"
+                ),
+            );
+        }
+        if !self.missing_startup.is_empty() {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     startup: the baseline is missing {:?}; record it with `cargo run -p xtask -- gates --platform win --scope ui_core --step startup --record`",
+                    self.missing_startup
+                ),
+            );
+        }
+        if self.missing_overhead {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     probe overhead: the dedicated sampling produced no anchor/probe pair for {OVERHEAD_BENCHMARK}"
+                ),
+            );
+        }
+        if let Some(overhead) = &self.overhead {
+            output.line(StreamKind::Stdout, &overhead.render());
+        }
+        if !self.empty_sections.is_empty() || !self.missing_startup.is_empty() {
+            output.line(
+                StreamKind::Stdout,
+                "   record with `cargo run -p xtask -- gates --platform win --scope ui_core --step bench --record` and `--step startup --record`",
+            );
+        }
+        output.line(
+            StreamKind::Stdout,
+            &format!(
+                "   compared {} metrics; {} over the explanation budget, {} gate failures, {} rows below their sample floor (explain only), {} measured names without a baseline entry",
+                self.rows.len(),
+                self.explanations(),
+                self.failures(),
+                self.low_sample_rows(),
+                self.unbaselined.len()
+            ),
+        );
+    }
+
+    fn gate_result(
+        &self,
+        platform: Platform,
+        path: &Path,
+        elapsed: std::time::Duration,
+    ) -> GateResult {
+        GateResult {
+            platform,
+            label: "baseline(perf)".to_owned(),
+            command: format!("compare {}", path.display()),
+            exit_code: Some(if self.failures() == 0 { 0 } else { 1 }),
+            elapsed,
+        }
+    }
+}
+
+fn compare(
+    baseline: &PerfBaseline,
+    measured: &MeasuredData,
+    overhead: Option<OverheadRow>,
+) -> ComparisonReport {
+    let mut report = ComparisonReport {
+        overhead,
+        missing_overhead: overhead.is_none(),
+        ..ComparisonReport::default()
+    };
+    for record in &baseline.criterion.benchmarks {
+        compare_benchmark(&mut report, "criterion", record, &measured.criterion);
+    }
+    for record in &baseline.criterion_probe.benchmarks {
+        compare_benchmark(
+            &mut report,
+            "criterion_probe",
+            record,
+            &measured.criterion_probe,
+        );
+    }
+    for record in &baseline.scenes.benchmarks {
+        compare_benchmark(&mut report, "scenes", record, &measured.scenes);
+    }
+    for record in &baseline.memory.benchmarks {
+        let found = measured
+            .memory
+            .benchmarks
+            .iter()
+            .find(|entry| entry.name == record.name);
+        push_metric(
+            &mut report,
+            MetricInput {
+                section: "memory",
+                name: &record.name,
+                metric: Metric::LiveBytes,
+                samples: None,
+                sample_floor: MIN_STABLE_SAMPLES,
+                baseline: record.live_bytes.map(|value| value as f64),
+                measured: found.and_then(|entry| entry.live_bytes.map(|value| value as f64)),
+                measured_present: found.is_some(),
+            },
+        );
+        push_metric(
+            &mut report,
+            MetricInput {
+                section: "memory",
+                name: &record.name,
+                metric: Metric::ModelRatio,
+                samples: None,
+                sample_floor: MIN_STABLE_SAMPLES,
+                baseline: record.model_ratio,
+                measured: found.and_then(|entry| entry.model_ratio),
+                measured_present: found.is_some(),
+            },
+        );
+    }
+    for record in &baseline.gpu.fill_sweep {
+        let found = measured
+            .gpu
+            .fill_sweep
+            .iter()
+            .find(|entry| entry.name == record.name);
+        push_metric(
+            &mut report,
+            MetricInput {
+                section: "gpu",
+                name: &record.name,
+                metric: Metric::GpuNsP50,
+                samples: record.samples,
+                sample_floor: MIN_STABLE_SAMPLES,
+                baseline: record.gpu_ns_p50.map(|value| value as f64),
+                measured: found.and_then(|entry| entry.gpu_ns_p50.map(|value| value as f64)),
+                measured_present: found.is_some(),
+            },
+        );
+        push_metric(
+            &mut report,
+            MetricInput {
+                section: "gpu",
+                name: &record.name,
+                metric: Metric::GpuNsP95,
+                samples: record.samples,
+                sample_floor: MIN_STABLE_SAMPLES,
+                baseline: record.gpu_ns_p95.map(|value| value as f64),
+                measured: found.and_then(|entry| entry.gpu_ns_p95.map(|value| value as f64)),
+                measured_present: found.is_some(),
+            },
+        );
+        if let Some(found) = found {
+            for (field, recorded, measured_value) in [
+                (
+                    "coverage_px",
+                    record.coverage_px.map(|value| value.to_string()),
+                    found.coverage_px.map(|value| value.to_string()),
+                ),
+                (
+                    "bytes_px",
+                    record.bytes_px.map(|value| format!("{value:.3}")),
+                    found.bytes_px.map(|value| format!("{value:.3}")),
+                ),
+            ] {
+                if let Some(recorded) = recorded {
+                    let measured_value =
+                        measured_value.unwrap_or_else(|| "not recorded".to_owned());
+                    if recorded != measured_value {
+                        report.static_mismatches.push(StaticMismatch {
+                            section: "gpu",
+                            name: record.name.clone(),
+                            field,
+                            recorded,
+                            measured: measured_value,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if baseline.scenes.benchmarks.is_empty() {
+        report.empty_sections.push("scenes");
+    }
+    if baseline.memory.benchmarks.is_empty() {
+        report.empty_sections.push("memory");
+    }
+    if baseline.gpu.fill_sweep.is_empty() {
+        report.empty_sections.push("gpu");
+    }
+    if let (Some(recorded), Some(measured_name)) =
+        (&baseline.gpu.adapter_name, &measured.gpu.adapter_name)
+        && recorded != measured_name
+    {
+        report.adapter_mismatch = Some((recorded.clone(), measured_name.clone()));
+    }
+    if baseline.gpu.adapter_name.is_some() && measured.gpu.adapter_name.is_none() {
+        report.adapter_mismatch = Some((
+            baseline.gpu.adapter_name.clone().unwrap_or_default(),
+            "not recorded".to_owned(),
+        ));
+    }
+    if let (Some(recorded), Some(measured_mode)) = (&baseline.gpu.adapter, &measured.gpu.adapter)
+        && recorded != measured_mode
+    {
+        report.static_mismatches.push(StaticMismatch {
+            section: "gpu",
+            name: "adapter".to_owned(),
+            field: "mode",
+            recorded: recorded.clone(),
+            measured: measured_mode.clone(),
+        });
+    }
+    report.missing_startup = startup_missing_fields(&baseline.startup);
+    add_unbaselined(
+        &mut report,
+        "criterion",
+        &baseline.criterion.benchmarks,
+        &measured.criterion,
+        |record| record.name.as_str(),
+    );
+    add_unbaselined(
+        &mut report,
+        "criterion_probe",
+        &baseline.criterion_probe.benchmarks,
+        &measured.criterion_probe,
+        |record| record.name.as_str(),
+    );
+    add_unbaselined(
+        &mut report,
+        "scenes",
+        &baseline.scenes.benchmarks,
+        &measured.scenes,
+        |record| record.name.as_str(),
+    );
+    add_unbaselined(
+        &mut report,
+        "memory",
+        &baseline.memory.benchmarks,
+        &measured.memory.benchmarks,
+        |record| record.name.as_str(),
+    );
+    add_unbaselined(
+        &mut report,
+        "gpu",
+        &baseline.gpu.fill_sweep,
+        &measured.gpu.fill_sweep,
+        |record| record.name.as_str(),
+    );
+    report
+}
+
+fn compare_benchmark(
+    report: &mut ComparisonReport,
+    section: &'static str,
+    record: &BenchmarkRecord,
+    measured: &[BenchmarkRecord],
+) {
+    let found = measured.iter().find(|entry| entry.name == record.name);
+    if let Some(found) = found
+        && record.frame_class != found.frame_class
+    {
+        report.frame_class_mismatches.push(FrameClassMismatch {
+            section,
+            name: record.name.clone(),
+            recorded: record.frame_class.clone(),
+            measured: found.frame_class.clone(),
+        });
+    }
+    let samples = match (record.samples, found.and_then(|entry| entry.samples)) {
+        (Some(recorded), Some(measured)) => Some(recorded.min(measured)),
+        (recorded, measured) => recorded.or(measured),
+    };
+    let sample_floor = if section == "scenes" {
+        SCENE_OBSERVATION_SAMPLES
+    } else {
+        MIN_STABLE_SAMPLES
+    };
+    push_metric(
+        report,
+        MetricInput {
+            section,
+            name: &record.name,
+            metric: Metric::P50Ns,
+            samples,
+            sample_floor,
+            baseline: record.p50_ns,
+            measured: found.and_then(|entry| entry.p50_ns),
+            measured_present: found.is_some(),
+        },
+    );
+    push_metric(
+        report,
+        MetricInput {
+            section,
+            name: &record.name,
+            metric: Metric::P95Ns,
+            samples,
+            sample_floor,
+            baseline: record.p95_ns,
+            measured: found.and_then(|entry| entry.p95_ns),
+            measured_present: found.is_some(),
+        },
+    );
+    if record.p99_ns.is_some() {
+        push_metric(
+            report,
+            MetricInput {
+                section,
+                name: &record.name,
+                metric: Metric::P99Ns,
+                samples,
+                sample_floor,
+                baseline: record.p99_ns,
+                measured: found.and_then(|entry| entry.p99_ns),
+                measured_present: found.is_some(),
+            },
+        );
+    }
+    if record.allocations.is_some() {
+        push_metric(
+            report,
+            MetricInput {
+                section,
+                name: &record.name,
+                metric: Metric::Allocations,
+                samples,
+                sample_floor,
+                baseline: record.allocations.map(|value| value as f64),
+                measured: found.and_then(|entry| entry.allocations.map(|value| value as f64)),
+                measured_present: found.is_some(),
+            },
+        );
+    }
+}
+
+struct MetricInput<'a> {
+    section: &'static str,
+    name: &'a str,
+    metric: Metric,
+    samples: Option<u32>,
+    sample_floor: u32,
+    baseline: Option<f64>,
+    measured: Option<f64>,
+    measured_present: bool,
+}
+
+fn push_metric(report: &mut ComparisonReport, input: MetricInput<'_>) {
+    let MetricInput {
+        section,
+        name,
+        metric,
+        samples,
+        sample_floor,
+        baseline,
+        measured,
+        measured_present,
+    } = input;
+    let Some(baseline_value) = baseline else {
+        report.unrecorded.push(PendingRow {
+            section,
+            name: name.to_owned(),
+            metric,
+            measured,
+        });
+        return;
+    };
+    let Some(measured_value) = measured else {
+        let row = PendingRow {
+            section,
+            name: name.to_owned(),
+            metric,
+            measured: None,
+        };
+        if measured_present {
+            report.invalid.push(row);
+        } else {
+            report.missing.push(row);
+        }
+        return;
+    };
+    if !metric.accepts(baseline_value) || !metric.accepts(measured_value) {
+        report.invalid.push(PendingRow {
+            section,
+            name: name.to_owned(),
+            metric,
+            measured: Some(measured_value),
+        });
+        return;
+    }
+    let change_percent = if baseline_value == 0.0 {
+        (measured_value == 0.0).then_some(0.0)
+    } else {
+        Some(change_percent(baseline_value, measured_value))
+    };
+    let mut verdict = change_percent.map_or(ComparisonVerdict::Explain, |change_percent| {
+        verdict(metric, change_percent)
+    });
+    let downgraded =
+        verdict == ComparisonVerdict::Fail && samples.is_some_and(|samples| samples < sample_floor);
+    if downgraded {
+        verdict = ComparisonVerdict::Explain;
+    }
+    report.rows.push(ComparisonRow {
+        section,
+        name: name.to_owned(),
+        metric,
+        samples,
+        sample_floor,
+        baseline: baseline_value,
+        measured: measured_value,
+        change_percent,
+        verdict,
+        downgraded,
+    });
+}
+
+fn add_unbaselined<T>(
+    report: &mut ComparisonReport,
+    section: &'static str,
+    baseline: &[T],
+    measured: &[T],
+    name: impl Fn(&T) -> &str,
+) {
+    for record in measured {
+        let measured_name = name(record);
+        if !baseline.iter().any(|entry| name(entry) == measured_name) {
+            report.unbaselined.push((section, measured_name.to_owned()));
+        }
+    }
+}
+
+fn change_percent(baseline_value: f64, measured_value: f64) -> f64 {
+    (measured_value - baseline_value) / baseline_value * 100.0
+}
+
+fn verdict(metric: Metric, change_percent: f64) -> ComparisonVerdict {
+    match metric {
+        Metric::P99Ns => {
+            if change_percent > P99_FAILURE_PERCENT {
+                ComparisonVerdict::Fail
+            } else if change_percent < -REGRESSION_EXPLANATION_PERCENT {
+                ComparisonVerdict::Improved
+            } else {
+                ComparisonVerdict::Pass
+            }
+        }
+        Metric::Allocations => {
+            if change_percent > ALLOCATION_EXPLANATION_PERCENT {
+                ComparisonVerdict::Explain
+            } else if change_percent < -REGRESSION_EXPLANATION_PERCENT {
+                ComparisonVerdict::Improved
+            } else {
+                ComparisonVerdict::Pass
+            }
+        }
+        Metric::P50Ns
+        | Metric::P95Ns
+        | Metric::GpuNsP50
+        | Metric::GpuNsP95
+        | Metric::LiveBytes
+        | Metric::ModelRatio => {
+            if change_percent > REGRESSION_FAILURE_PERCENT {
+                ComparisonVerdict::Fail
+            } else if change_percent > REGRESSION_EXPLANATION_PERCENT {
+                ComparisonVerdict::Explain
+            } else if change_percent < -REGRESSION_EXPLANATION_PERCENT {
+                ComparisonVerdict::Improved
+            } else {
+                ComparisonVerdict::Pass
+            }
+        }
+    }
+}
+
+fn format_duration_ns(nanoseconds: f64) -> String {
+    if nanoseconds < 1e3 {
+        format!("{nanoseconds:.2} ns")
+    } else if nanoseconds < 1e6 {
+        format!("{:.3} µs", nanoseconds / 1e3)
+    } else if nanoseconds < 1e9 {
+        format!("{:.4} ms", nanoseconds / 1e6)
+    } else {
+        format!("{:.4} s", nanoseconds / 1e9)
+    }
+}
+
+fn format_bytes(bytes: f64) -> String {
+    if bytes < 1e3 {
+        format!("{bytes:.0} B")
+    } else if bytes < 1e6 {
+        format!("{:.2} kB", bytes / 1e3)
+    } else if bytes < 1e9 {
+        format!("{:.2} MB", bytes / 1e6)
+    } else {
+        format!("{:.2} GB", bytes / 1e9)
+    }
+}
+
+fn required<T>(
+    value: Option<T>,
+    section: &'static str,
+    field: &'static str,
+) -> Result<T, GateError> {
+    value.ok_or(GateError::RecordMissing { section, field })
+}
+
+fn positive(value: f64, section: &'static str, field: &'static str) -> Result<f64, GateError> {
+    if value > 0.0 {
+        Ok(value)
+    } else {
+        Err(GateError::RecordMissing { section, field })
+    }
+}
+
+fn median_f64(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some((sorted[middle - 1] + sorted[middle]) / 2.0)
+    } else {
+        Some(sorted[middle])
+    }
+}
+
+fn median_u64(values: &[u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some(sorted[middle - 1].midpoint(sorted[middle]))
+    } else {
+        Some(sorted[middle])
+    }
+}
+
+fn median_u32(values: &[u32]) -> Option<u32> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        Some(sorted[middle - 1].midpoint(sorted[middle]))
+    } else {
+        Some(sorted[middle])
+    }
+}
+
+fn consistent_median_f64(
+    target: &'static str,
+    name: &str,
+    field: &'static str,
+    values: impl Iterator<Item = Option<f64>>,
+) -> Result<Option<f64>, GateError> {
+    let values = values.collect::<Vec<_>>();
+    let present = values.iter().flatten().copied().collect::<Vec<_>>();
+    if present.is_empty() {
+        return Ok(None);
+    }
+    if present.len() != values.len() {
+        return Err(GateError::BenchInconsistent {
+            target,
+            name: name.to_owned(),
+            field,
+        });
+    }
+    Ok(median_f64(&present))
+}
+
+fn median_present_f64(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    median_f64(&values.flatten().collect::<Vec<_>>())
+}
+
+fn median_present_u64(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    median_u64(&values.flatten().collect::<Vec<_>>())
+}
+
+fn merge_benchmarks(
+    target: &'static str,
+    runs: &[&[BenchmarkRecord]],
+) -> Result<Vec<BenchmarkRecord>, GateError> {
+    let mut names: Vec<String> = Vec::new();
+    for run in runs {
+        for record in *run {
+            if !names.contains(&record.name) {
+                names.push(record.name.clone());
+            }
+        }
+    }
+    let mut merged = Vec::with_capacity(names.len());
+    for name in names {
+        let matched = runs
+            .iter()
+            .map(|run| run.iter().find(|record| record.name == name))
+            .collect::<Vec<_>>();
+        let Some(first) = matched.first().copied().flatten() else {
+            continue;
+        };
+        if matched.iter().any(Option::is_none) {
+            return Err(GateError::BenchInconsistent {
+                target,
+                name,
+                field: "presence",
+            });
+        }
+        let records = matched
+            .iter()
+            .filter_map(|record| *record)
+            .collect::<Vec<_>>();
+        let frame_classes = records
+            .iter()
+            .map(|record| record.frame_class.clone())
+            .collect::<Vec<_>>();
+        if frame_classes.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err(GateError::BenchInconsistent {
+                target,
+                name,
+                field: "frame_class",
+            });
+        }
+        let samples = records
+            .iter()
+            .try_fold(0_u32, |total, record| total.checked_add(record.samples?));
+        merged.push(BenchmarkRecord {
+            name: first.name.clone(),
+            p50_ns: consistent_median_f64(
+                target,
+                &first.name,
+                "p50_ns",
+                records.iter().map(|record| record.p50_ns),
+            )?,
+            p95_ns: consistent_median_f64(
+                target,
+                &first.name,
+                "p95_ns",
+                records.iter().map(|record| record.p95_ns),
+            )?,
+            p99_ns: consistent_median_f64(
+                target,
+                &first.name,
+                "p99_ns",
+                records.iter().map(|record| record.p99_ns),
+            )?,
+            samples,
+            frame_class: first.frame_class.clone(),
+            uploaded_bytes: median_present_u64(records.iter().map(|record| record.uploaded_bytes)),
+            allocations: median_present_u64(records.iter().map(|record| record.allocations)),
+        });
+    }
+    Ok(merged)
+}
+
+fn merge_memory(runs: &[MemorySection]) -> Result<MemorySection, GateError> {
+    let target = "memory";
+    let mut names: Vec<String> = Vec::new();
+    for run in runs {
+        for record in &run.benchmarks {
+            if !names.contains(&record.name) {
+                names.push(record.name.clone());
+            }
+        }
+    }
+    let mut benchmarks = Vec::with_capacity(names.len());
+    for name in names {
+        let records = runs
+            .iter()
+            .map(|run| {
+                run.benchmarks
+                    .iter()
+                    .find(|record| record.name == name)
+                    .ok_or_else(|| GateError::BenchInconsistent {
+                        target,
+                        name: name.clone(),
+                        field: "presence",
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let nodes = records
+            .iter()
+            .map(|record| record.nodes)
+            .collect::<Vec<_>>();
+        if nodes.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err(GateError::BenchInconsistent {
+                target,
+                name,
+                field: "nodes",
+            });
+        }
+        benchmarks.push(MemoryRecord {
+            name: name.clone(),
+            nodes: records.first().and_then(|record| record.nodes),
+            live_bytes: median_present_u64(records.iter().map(|record| record.live_bytes)),
+            peak_bytes: median_present_u64(records.iter().map(|record| record.peak_bytes)),
+            build_alloc_calls: median_present_u64(
+                records.iter().map(|record| record.build_alloc_calls),
+            ),
+            bytes_per_node: median_present_f64(records.iter().map(|record| record.bytes_per_node)),
+            model_ratio: median_present_f64(records.iter().map(|record| record.model_ratio)),
+            allocation_factor: median_present_f64(
+                records.iter().map(|record| record.allocation_factor),
+            ),
+            retained_bytes: median_present_u64(records.iter().map(|record| record.retained_bytes)),
+        });
+    }
+    Ok(MemorySection {
+        build: BaselineBuild::PerfProbe,
+        features: probe_features(),
+        text_slot_bytes: median_present_u64(runs.iter().map(|run| run.text_slot_bytes)),
+        benchmarks,
+    })
+}
+
+fn merge_gpu(runs: &[GpuSection]) -> Result<GpuSection, GateError> {
+    let target = "gpu";
+    let Some(first) = runs.first() else {
+        return Ok(MeasuredData::empty().gpu);
+    };
+    if runs.iter().any(|run| run.adapter != first.adapter) {
+        return Err(GateError::BenchInconsistent {
+            target,
+            name: "adapter".to_owned(),
+            field: "mode",
+        });
+    }
+    if runs
+        .iter()
+        .any(|run| run.adapter_name != first.adapter_name)
+    {
+        return Err(GateError::BenchInconsistent {
+            target,
+            name: "adapter".to_owned(),
+            field: "name",
+        });
+    }
+    if runs
+        .iter()
+        .any(|run| run.measured_frames != first.measured_frames)
+    {
+        return Err(GateError::BenchInconsistent {
+            target,
+            name: "frames".to_owned(),
+            field: "measured_frames",
+        });
+    }
+    let mut names: Vec<String> = Vec::new();
+    for run in runs {
+        for record in &run.fill_sweep {
+            if !names.contains(&record.name) {
+                names.push(record.name.clone());
+            }
+        }
+    }
+    let mut fill_sweep = Vec::with_capacity(names.len());
+    for name in names {
+        let records = runs
+            .iter()
+            .map(|run| {
+                run.fill_sweep
+                    .iter()
+                    .find(|record| record.name == name)
+                    .ok_or_else(|| GateError::BenchInconsistent {
+                        target,
+                        name: name.clone(),
+                        field: "presence",
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (field, equal) in [
+            (
+                "overdraw",
+                records
+                    .windows(2)
+                    .all(|pair| pair[0].overdraw == pair[1].overdraw),
+            ),
+            (
+                "instances",
+                records
+                    .windows(2)
+                    .all(|pair| pair[0].instances == pair[1].instances),
+            ),
+            (
+                "draw_calls",
+                records
+                    .windows(2)
+                    .all(|pair| pair[0].draw_calls == pair[1].draw_calls),
+            ),
+            (
+                "coverage_px",
+                records
+                    .windows(2)
+                    .all(|pair| pair[0].coverage_px == pair[1].coverage_px),
+            ),
+            (
+                "bytes_px",
+                records
+                    .windows(2)
+                    .all(|pair| pair[0].bytes_px == pair[1].bytes_px),
+            ),
+        ] {
+            if !equal {
+                return Err(GateError::BenchInconsistent {
+                    target,
+                    name,
+                    field,
+                });
+            }
+        }
+        fill_sweep.push(GpuRecord {
+            name,
+            overdraw: records.first().and_then(|record| record.overdraw),
+            instances: records.first().and_then(|record| record.instances),
+            draw_calls: records.first().and_then(|record| record.draw_calls),
+            coverage_px: records.first().and_then(|record| record.coverage_px),
+            gpu_ns_p50: median_present_f64(
+                records
+                    .iter()
+                    .map(|record| record.gpu_ns_p50.map(|value| value as f64)),
+            )
+            .map(|value| value.round() as u64),
+            gpu_ns_p95: median_present_f64(
+                records
+                    .iter()
+                    .map(|record| record.gpu_ns_p95.map(|value| value as f64)),
+            )
+            .map(|value| value.round() as u64),
+            bytes_px: median_present_f64(records.iter().map(|record| record.bytes_px)),
+            uploaded_bytes: median_present_u64(records.iter().map(|record| record.uploaded_bytes)),
+            samples: median_u32(
+                &records
+                    .iter()
+                    .filter_map(|record| record.samples)
+                    .collect::<Vec<_>>(),
+            ),
+        });
+    }
+    Ok(GpuSection {
+        build: BaselineBuild::Warp,
+        features: probe_features(),
+        adapter: first.adapter.clone(),
+        adapter_name: first.adapter_name.clone(),
+        measured_frames: first.measured_frames,
+        fill_sweep,
+    })
+}
+
+fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
+    let criterion = merge_benchmarks(
+        "criterion",
+        &runs
+            .iter()
+            .map(|run| run.criterion.as_slice())
+            .collect::<Vec<_>>(),
+    )?;
+    let criterion_probe = merge_benchmarks(
+        "criterion_probe",
+        &runs
+            .iter()
+            .map(|run| run.criterion_probe.as_slice())
+            .collect::<Vec<_>>(),
+    )?;
+    let scenes = merge_benchmarks(
+        "scenes",
+        &runs
+            .iter()
+            .map(|run| run.scenes.as_slice())
+            .collect::<Vec<_>>(),
+    )?;
+    let memory = merge_memory(
+        &runs
+            .iter()
+            .map(|run| run.memory.clone())
+            .collect::<Vec<_>>(),
+    )?;
+    let gpu = merge_gpu(&runs.iter().map(|run| run.gpu.clone()).collect::<Vec<_>>())?;
+    Ok(MeasuredData {
+        criterion,
+        criterion_probe,
+        scenes,
+        memory,
+        gpu,
+    })
+}
+
+fn overhead_pairs(config: &GatesConfig) -> u32 {
+    if config.record {
+        OVERHEAD_RECORD_PAIRS
+    } else {
+        OVERHEAD_COMPARE_PAIRS
+    }
+}
+
+fn standard_error(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let count = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / count;
+    let variance = values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / (count - 1.0);
+    variance.sqrt() / count.sqrt()
+}
+
+fn overhead_row(samples: &[OverheadSample], elapsed: Duration) -> Option<OverheadRow> {
+    let changes = samples
+        .iter()
+        .map(|sample| sample.change_percent)
+        .collect::<Vec<_>>();
+    Some(OverheadRow {
+        anchor_ns: median_f64(
+            &samples
+                .iter()
+                .map(|sample| sample.anchor_ns)
+                .collect::<Vec<_>>(),
+        )?,
+        probe_ns: median_f64(
+            &samples
+                .iter()
+                .map(|sample| sample.probe_ns)
+                .collect::<Vec<_>>(),
+        )?,
+        change_percent: median_f64(&changes)?,
+        pairs: samples.len() as u32,
+        minimum_percent: changes.iter().copied().fold(f64::INFINITY, f64::min),
+        maximum_percent: changes.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        standard_error_percent: standard_error(&changes),
+        elapsed,
+    })
+}
+
+fn overhead_pair_line(pair: u32, pairs: u32, sample: OverheadSample) -> String {
+    format!(
+        "   overhead pair {pair}/{pairs}: {} -> {} ({:+.2}%, {})",
+        format_duration_ns(sample.anchor_ns),
+        format_duration_ns(sample.probe_ns),
+        sample.change_percent,
+        if sample.from_criterion_change {
+            "criterion change"
+        } else {
+            "p50 ratio"
+        }
+    )
+}
+
+fn sample_overhead(root: &Path, output: &Output, pairs: u32) -> Result<OverheadRow, GateError> {
+    let started = Instant::now();
+    output.line(
+        StreamKind::Stdout,
+        &format!("== overhead: {pairs} alternating anchor/probe pairs of {OVERHEAD_BENCHMARK} =="),
+    );
+    let mut samples = Vec::with_capacity(pairs as usize);
+    for pair in 0..pairs {
+        let anchor = format!("{OVERHEAD_PAIR_ANCHOR}-{pair}");
+        let anchor_text = run_bench_capture(root, output, &overhead_args(&[], &anchor, false))?;
+        let probe_text =
+            run_bench_capture(root, output, &overhead_args(&["perf-probe"], &anchor, true))?;
+        let sample = overhead_sample(&anchor_text, &probe_text)?;
+        output.line(
+            StreamKind::Stdout,
+            &overhead_pair_line(pair + 1, pairs, sample),
+        );
+        samples.push(sample);
+    }
+    let elapsed = started.elapsed();
+    let row = overhead_row(&samples, elapsed).ok_or(GateError::BenchNoOutput {
+        target: "criterion",
+        expected: "at least one anchor/probe overhead pair",
+    })?;
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   overhead sampled: {pairs} pairs in {}; median {:+.2}%, range {:+.2}%..{:+.2}%, standard error {:.2}%, limit +/-{PROBE_OVERHEAD_PERCENT:.0}%",
+            format_elapsed(elapsed),
+            row.change_percent,
+            row.minimum_percent,
+            row.maximum_percent,
+            row.standard_error_percent
+        ),
+    );
+    Ok(row)
+}
+
+fn run_bench_capture(root: &Path, output: &Output, args: &[String]) -> Result<String, GateError> {
+    output.line(
+        StreamKind::Stdout,
+        &format!("---- [win] cargo {}", args.join(" ")),
+    );
+    output.start_capture();
+    let process = stream_command("cargo", args, &[], root, Stdio::null(), output)?;
+    let text = output.take_capture().unwrap_or_default();
+    if process.exit_code != Some(0) {
+        return Err(GateError::OverheadCommand {
+            command: format!("cargo {}", args.join(" ")),
+            exit: describe_exit(process.exit_code),
+        });
+    }
+    Ok(text)
+}
+
+fn overhead_p50(text: &str, target: &'static str) -> Result<f64, GateError> {
+    criterion_entries(text)
+        .into_iter()
+        .find(|entry| entry.name == OVERHEAD_BENCHMARK)
+        .map(|entry| entry.values[1])
+        .ok_or(GateError::BenchNoOutput {
+            target,
+            expected: "a frame_full_10k time row in the overhead run",
+        })
+}
+
+fn overhead_sample(anchor_text: &str, probe_text: &str) -> Result<OverheadSample, GateError> {
+    let anchor_ns = overhead_p50(anchor_text, "criterion")?;
+    let probe_ns = overhead_p50(probe_text, "criterion_probe")?;
+    let criterion_change = parse_change(probe_text, OVERHEAD_BENCHMARK);
+    Ok(OverheadSample {
+        anchor_ns,
+        probe_ns,
+        change_percent: criterion_change.unwrap_or_else(|| change_percent(anchor_ns, probe_ns)),
+        from_criterion_change: criterion_change.is_some(),
+    })
+}
+
+fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, GateError> {
+    let mut measured = MeasuredData::empty();
+    for (target, text) in captured {
+        match target {
+            BenchTarget::Criterion | BenchTarget::CriterionProbe => {
+                let records = parse_criterion_output(text);
+                if records.is_empty() {
+                    return Err(GateError::BenchNoOutput {
+                        target: target.name(),
+                        expected: "criterion `time: [lower point upper]` lines",
+                    });
+                }
+                if *target == BenchTarget::Criterion {
+                    measured.criterion = records;
+                } else {
+                    measured.criterion_probe = records;
+                }
+            }
+            BenchTarget::Memory => measured.memory = parse_memory_output(text)?,
+            BenchTarget::Gpu => measured.gpu = parse_gpu_output(text)?,
+            BenchTarget::Scenes | BenchTarget::FirstFrame | BenchTarget::WindowBench => {
+                let records = parse_scene_output(text, *target)?;
+                if records.is_empty() {
+                    return Err(GateError::BenchNoOutput {
+                        target: target.name(),
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> samples=<n>",
+                    });
+                }
+                for record in records {
+                    if measured
+                        .scenes
+                        .iter()
+                        .any(|existing| existing.name == record.name)
+                    {
+                        return Err(GateError::BenchDuplicate {
+                            target: target.name(),
+                            name: record.name,
+                        });
+                    }
+                    measured.scenes.push(record);
+                }
+            }
+        }
+    }
+    Ok(measured)
+}
+
+fn criterion_section(
+    build: BaselineBuild,
+    measured: &[BenchmarkRecord],
+) -> Result<CriterionSection, GateError> {
+    let mut benchmarks = Vec::with_capacity(CRITERION_NAMES.len());
+    let mut missing = Vec::new();
+    for name in CRITERION_NAMES {
+        let Some(record) = measured.iter().find(|entry| entry.name == name) else {
+            missing.push(name.to_owned());
+            continue;
+        };
+        let mut recorded = record.clone();
+        recorded.p50_ns = Some(positive(
+            required(record.p50_ns, "criterion", "p50_ns")?,
+            "criterion",
+            "p50_ns",
+        )?);
+        recorded.p95_ns = Some(positive(
+            required(record.p95_ns, "criterion", "p95_ns")?,
+            "criterion",
+            "p95_ns",
+        )?);
+        recorded.p99_ns = None;
+        recorded.samples = None;
+        recorded.frame_class = None;
+        recorded.uploaded_bytes = None;
+        recorded.allocations = None;
+        benchmarks.push(recorded);
+    }
+    if !missing.is_empty() {
+        return Err(GateError::RecordCriterionMissing {
+            build: build.label(),
+            names: missing,
+        });
+    }
+    let features = match build {
+        BaselineBuild::NoFeature => Vec::new(),
+        BaselineBuild::PerfProbe | BaselineBuild::Warp => probe_features(),
+    };
+    Ok(CriterionSection {
+        build,
+        features,
+        benchmarks,
+    })
+}
+
+fn record_scenes(measured: &[BenchmarkRecord]) -> Result<Vec<BenchmarkRecord>, GateError> {
+    let missing = expected_scenes()
+        .into_iter()
+        .filter(|expected| {
+            if let Some(prefix) = expected.strip_suffix("_*") {
+                !measured
+                    .iter()
+                    .any(|record| scene_matches_prefix(&record.name, prefix))
+            } else {
+                !measured.iter().any(|record| record.name == *expected)
+            }
+        })
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(GateError::RecordSceneMissing {
+            target: "scenes",
+            names: missing,
+        });
+    }
+    let mut recorded = Vec::with_capacity(measured.len());
+    for record in measured {
+        let mut entry = record.clone();
+        entry.p50_ns = Some(positive(
+            required(record.p50_ns, "scenes", "p50_ns")?,
+            "scenes",
+            "p50_ns",
+        )?);
+        entry.p95_ns = Some(positive(
+            required(record.p95_ns, "scenes", "p95_ns")?,
+            "scenes",
+            "p95_ns",
+        )?);
+        entry.p99_ns = Some(positive(
+            required(record.p99_ns, "scenes", "p99_ns")?,
+            "scenes",
+            "p99_ns",
+        )?);
+        entry.samples = Some(required(record.samples, "scenes", "samples")?);
+        recorded.push(entry);
+    }
+    Ok(recorded)
+}
+
+fn record_memory(measured: &MemorySection) -> Result<MemorySection, GateError> {
+    if measured.benchmarks.is_empty() {
+        return Err(GateError::RecordSectionEmpty { section: "memory" });
+    }
+    let text_slot_bytes = required(measured.text_slot_bytes, "memory", "text_slot_bytes")?;
+    let mut benchmarks = Vec::with_capacity(measured.benchmarks.len());
+    for record in &measured.benchmarks {
+        let mut entry = record.clone();
+        entry.nodes = Some(required(record.nodes, "memory", "nodes")?);
+        entry.live_bytes = Some(required(record.live_bytes, "memory", "live_bytes")?);
+        entry.peak_bytes = Some(required(record.peak_bytes, "memory", "peak_bytes")?);
+        entry.build_alloc_calls = Some(required(
+            record.build_alloc_calls,
+            "memory",
+            "build_alloc_calls",
+        )?);
+        entry.bytes_per_node = Some(positive(
+            required(record.bytes_per_node, "memory", "bytes_per_node")?,
+            "memory",
+            "bytes_per_node",
+        )?);
+        entry.model_ratio = Some(positive(
+            required(record.model_ratio, "memory", "model_ratio")?,
+            "memory",
+            "model_ratio",
+        )?);
+        entry.retained_bytes = Some(required(record.retained_bytes, "memory", "retained_bytes")?);
+        benchmarks.push(entry);
+    }
+    Ok(MemorySection {
+        build: BaselineBuild::PerfProbe,
+        features: probe_features(),
+        text_slot_bytes: Some(text_slot_bytes),
+        benchmarks,
+    })
+}
+
+fn record_gpu(measured: &GpuSection) -> Result<GpuSection, GateError> {
+    if measured.fill_sweep.is_empty() {
+        return Err(GateError::RecordSectionEmpty { section: "gpu" });
+    }
+    let measured_frames = required(measured.measured_frames, "gpu", "measured_frames")?;
+    if measured_frames < GPU_MIN_MEASURED_FRAMES {
+        return Err(GateError::RecordGpuFrames {
+            found: measured_frames,
+            minimum: GPU_MIN_MEASURED_FRAMES,
+        });
+    }
+    let adapter = required(measured.adapter.clone(), "gpu", "adapter")?;
+    let adapter_name = required(measured.adapter_name.clone(), "gpu", "adapter_name")?;
+    let mut fill_sweep = Vec::with_capacity(measured.fill_sweep.len());
+    for record in &measured.fill_sweep {
+        let mut entry = record.clone();
+        entry.overdraw = Some(required(record.overdraw, "gpu", "overdraw")?);
+        entry.instances = Some(required(record.instances, "gpu", "instances")?);
+        entry.draw_calls = Some(required(record.draw_calls, "gpu", "draw_calls")?);
+        entry.coverage_px = Some(required(record.coverage_px, "gpu", "coverage_px")?);
+        entry.gpu_ns_p50 = Some(required(record.gpu_ns_p50, "gpu", "gpu_ns_p50")?);
+        entry.gpu_ns_p95 = Some(required(record.gpu_ns_p95, "gpu", "gpu_ns_p95")?);
+        entry.bytes_px = Some(positive(
+            required(record.bytes_px, "gpu", "bytes_px")?,
+            "gpu",
+            "bytes_px",
+        )?);
+        entry.samples = Some(required(record.samples, "gpu", "samples")?);
+        if entry.instances != entry.overdraw {
+            return Err(GateError::RecordGpuRule {
+                name: entry.name,
+                rule: "instances == overdraw",
+            });
+        }
+        if entry.draw_calls.is_some_and(|draw_calls| draw_calls < 1) {
+            return Err(GateError::RecordGpuRule {
+                name: entry.name,
+                rule: "draw_calls >= 1",
+            });
+        }
+        if entry.samples != Some(measured_frames) {
+            return Err(GateError::RecordGpuRule {
+                name: entry.name,
+                rule: "samples == measured_frames",
+            });
+        }
+        fill_sweep.push(entry);
+    }
+    Ok(GpuSection {
+        build: BaselineBuild::Warp,
+        features: probe_features(),
+        adapter: Some(adapter),
+        adapter_name: Some(adapter_name),
+        measured_frames: Some(measured_frames),
+        fill_sweep,
+    })
+}
+
+fn startup_missing_fields(startup: &baseline::StartupSection) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    for (field, recorded) in [
+        ("present_basis", startup.present_basis.is_some()),
+        ("cold", startup.cold.is_some()),
+        ("warm", startup.warm.is_some()),
+        (
+            "first_frame_missing_glyphs",
+            startup.first_frame_missing_glyphs.is_some(),
+        ),
+        (
+            "first_frame_total_glyphs",
+            startup.first_frame_total_glyphs.is_some(),
+        ),
+        (
+            "first_frame_rasterized",
+            startup.first_frame_rasterized.is_some(),
+        ),
+    ] {
+        if !recorded {
+            missing.push(field);
+        }
+    }
+    missing
+}
+
+fn build_baseline(
+    previous: &PerfBaseline,
+    measured: &MeasuredData,
+    runs: u32,
+    meta: BaselineMeta,
+    user_notes: &[String],
+) -> Result<PerfBaseline, GateError> {
+    let criterion = criterion_section(BaselineBuild::NoFeature, &measured.criterion)?;
+    let criterion_probe = criterion_section(BaselineBuild::PerfProbe, &measured.criterion_probe)?;
+    let scenes = record_scenes(&measured.scenes)?;
+    let memory = record_memory(&measured.memory)?;
+    let gpu = record_gpu(&measured.gpu)?;
+    let missing_startup = startup_missing_fields(&previous.startup);
+    if !missing_startup.is_empty() {
+        return Err(GateError::RecordStartupMissing {
+            fields: missing_startup,
+        });
+    }
+    let meta = BaselineMeta {
+        notes: merge_notes(&meta.notes, record_notes(measured, runs), user_notes),
+        ..meta
+    };
+    Ok(PerfBaseline {
+        meta,
+        criterion,
+        criterion_probe,
+        scenes: BenchmarkSection {
+            build: BaselineBuild::PerfProbe,
+            features: probe_features(),
+            benchmarks: scenes,
+        },
+        memory,
+        gpu,
+        startup: previous.startup.clone(),
+    })
+}
+
+fn merge_notes(existing: &[String], generated: Vec<String>, user_notes: &[String]) -> Vec<String> {
+    let generated = baseline::replace_notes(existing, BENCH_NOTE_PREFIX, generated);
+    let user = user_notes
+        .iter()
+        .map(|note| format!("{USER_NOTE_PREFIX}{note}"))
+        .collect::<Vec<_>>();
+    baseline::replace_notes(&generated, USER_NOTE_PREFIX, user)
+}
+
+fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
+    let mut notes = vec![
+        "bench: criterion p50 is criterion's point estimate (middle of the 95% CI), p95 is the upper bound of the 95% CI; criterion reports no p99, sample count, frame class or allocation count, so those stay null in the criterion sections".to_owned(),
+        "bench: criterion is the no-feature anchor (--no-default-features) and is the main gate; criterion_probe is the same benchmark in the perf-probe build and only validates probe overhead".to_owned(),
+        format!("bench: the {OVERHEAD_BENCHMARK} probe overhead is sampled separately from the full perf rounds: {OVERHEAD_RECORD_PAIRS} alternating anchor/probe pairs run `cargo bench -p ui_core --no-default-features --bench perf -- {OVERHEAD_BENCHMARK} --save-baseline <pair tag>` and the same with `--features perf-probe --baseline <pair tag>`; each pair contributes criterion's paired change point estimate (or the p50 ratio when that row cannot be parsed) and the gate judges the paired median against +/-{PROBE_OVERHEAD_PERCENT:.0}%. A compare run samples {OVERHEAD_COMPARE_PAIRS} pairs. The full perf rounds only supply the section values and never contribute overhead samples, so one noisy round never decides the gate; the +/-{PROBE_OVERHEAD_PERCENT:.0}% budget is the design noise budget (single full-round pairs were previously observed with 13.8% noise)"),
+        format!("bench: every section is the per-name median of {runs} independent bench rounds; the scene `samples` field is the harness sample count summed over the rounds. Scene rows below {SCENE_OBSERVATION_SAMPLES} harness samples (the bench harness marks them as observation-only) and rows below {MIN_STABLE_SAMPLES} samples in any other section can only be explained, never hard-failed"),
+        "bench: scenes/first_frame/window_bench p50/p95/p99 are nearest-rank percentiles over the harness samples; p99 is compared on its own +/-25% budget, while p50/p95 keep the +/-10% fail / +3% explain budget; frame_class must match the recorded class exactly".to_owned(),
+        "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating".to_owned(),
+        "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only".to_owned(),
+        "bench: a11y_only_update_10k is the a11y placeholder row: P0 has no a11y producer, so the a11y part of the frame profile is not measured and the row covers the engine CPU path only".to_owned(),
+        "bench: the scenes/first_frame/window_bench harness runs without a renderer, so renderer-dependent fields (GPU timings, uploads, present) are null by construction rather than measured as zero".to_owned(),
+        "bench: the startup cold tier is n=1 and not OS-cold (the page cache is already warm), so it is recorded as a reference point only".to_owned(),
+        format!(
+            "bench: measured {} criterion, {} criterion_probe, {} scenes, {} memory and {} gpu entries",
+            measured.criterion.len(),
+            measured.criterion_probe.len(),
+            measured.scenes.len(),
+            measured.memory.benchmarks.len(),
+            measured.gpu.fill_sweep.len()
+        ),
+    ];
+    if let Some(adapter_name) = &measured.gpu.adapter_name {
+        notes.push(format!(
+            "bench: the gpu fill sweep ran on `{adapter_name}`; gpu_ns_p50/p95 are D3D12 timestamp query percentiles, bytes_px/coverage_px are static values compared for exact equality, and uploaded_bytes 0 is the steady-state upload count rather than an upload gate"
+        ));
+    }
+    notes
+}
+
+fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
+    for (index, command) in commands().iter().enumerate() {
+        output.line(
+            StreamKind::Stdout,
+            &format!("  {}. cargo {}", index + 1, command.args.join(" ")),
+        );
+    }
+    let next = commands().len() + 1;
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "  {next}a. cargo bench -p ui_core --no-default-features --bench perf -- {OVERHEAD_BENCHMARK} --save-baseline {OVERHEAD_PAIR_ANCHOR}-<pair>"
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "  {next}b. cargo bench -p ui_core --no-default-features --features perf-probe --bench perf -- {OVERHEAD_BENCHMARK} --baseline {OVERHEAD_PAIR_ANCHOR}-<pair>"
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!("  {next}a and {next}b run {pairs} times, alternating anchor then probe"),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   rounds:   the plan above runs {runs} times; every section keeps the per-name median and the scene `samples` field is summed, then the {pairs} overhead pairs run"
+        ),
+    );
+}
+
+pub(super) fn run(
+    root: &Path,
+    output: &Output,
+    config: &GatesConfig,
+) -> Result<Vec<GateResult>, GateError> {
+    let started = Instant::now();
+    let path = baseline::baseline_path(root);
+    let recorded_commit = baseline::recorded_commit(root)?;
+    let mode = if config.dry_run {
+        "dry run"
+    } else if config.record {
+        "record"
+    } else {
+        "compare"
+    };
+    output.line(StreamKind::Stdout, "== bench ==");
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   anchor build: cargo bench -p ui_core --no-default-features --bench perf -- --save-baseline {OVERHEAD_ANCHOR}"
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   probe build:  cargo bench -p ui_core --no-default-features --features perf-probe --bench perf -- --baseline {OVERHEAD_ANCHOR}"
+        ),
+    );
+    let commit = recorded_commit.commit.clone();
+    let device = baseline::device_description();
+    output.line(StreamKind::Stdout, &format!("   commit:   {commit}"));
+    output.line(StreamKind::Stdout, &format!("   device:   {device}"));
+    output.line(
+        StreamKind::Stdout,
+        &format!("   mode:     {mode} (baseline: {})", path.display()),
+    );
+    output.line(StreamKind::Stdout, &format!("   runs:     {}", config.runs));
+    if !config.notes.is_empty() {
+        output.line(
+            StreamKind::Stdout,
+            &format!(
+                "   notes:    {} appended to meta.notes after the generated bench notes",
+                config.notes.len()
+            ),
+        );
+        for note in &config.notes {
+            output.line(StreamKind::Stdout, &format!("   note:     {note}"));
+        }
+    }
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   overhead: {} dedicated anchor/probe pairs of {OVERHEAD_BENCHMARK}, alternating `--save-baseline`/`--baseline <pair tag>`; the paired median change must stay within +/-{PROBE_OVERHEAD_PERCENT:.0}%",
+            overhead_pairs(config)
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   serially:  every bench target runs alone; the {} full perf rounds only supply the section values, and the overhead pairs run after them",
+            config.runs
+        ),
+    );
+
+    if config.dry_run {
+        dry_run_lines(output, overhead_pairs(config), config.runs);
+        output.line(
+            StreamKind::Stdout,
+            "   dry run: no command ran, nothing was compared or recorded",
+        );
+        return Ok(vec![GateResult {
+            platform: Platform::Win,
+            label: "bench(dry-run)".to_owned(),
+            command: format!("{} planned commands", commands().len()),
+            exit_code: Some(0),
+            elapsed: started.elapsed(),
+        }]);
+    }
+
+    let rounds = config.runs;
+    let planned = commands();
+    let total = planned.len();
+    let mut results: Vec<GateResult> = Vec::with_capacity(total * rounds as usize + 1);
+    let mut measured_runs: Vec<MeasuredData> = Vec::with_capacity(rounds as usize);
+    for round in 0..rounds {
+        let round_started = Instant::now();
+        let mut captured: Vec<(BenchTarget, String)> = Vec::with_capacity(total);
+        for (index, command) in planned.iter().enumerate() {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "---- [win] {}/{} round {}/{} cargo {}",
+                    index + 1,
+                    total,
+                    round + 1,
+                    rounds,
+                    command.args.join(" ")
+                ),
+            );
+            output.start_capture();
+            let process = stream_command("cargo", &command.args, &[], root, Stdio::null(), output)?;
+            let text = output.take_capture().unwrap_or_default();
+            let result = GateResult {
+                platform: Platform::Win,
+                label: command.label.clone(),
+                command: format!("cargo {}", command.args.join(" ")),
+                exit_code: process.exit_code,
+                elapsed: process.elapsed,
+            };
+            print_result(output, &result);
+            if process.exit_code == Some(0) {
+                captured.push((command.target, text));
+            }
+            results.push(result);
+        }
+        if captured.len() != total {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "   round {}/{}: a bench command failed, so this round is not used; {}",
+                    round + 1,
+                    rounds,
+                    if config.record {
+                        "the baseline is unchanged"
+                    } else {
+                        "the gate fails on the command failures"
+                    }
+                ),
+            );
+            return Ok(results);
+        }
+        measured_runs.push(parse_captured(&captured)?);
+        output.line(
+            StreamKind::Stdout,
+            &format!(
+                "   round {}/{}: {} for {total} bench commands",
+                round + 1,
+                rounds,
+                format_elapsed(round_started.elapsed())
+            ),
+        );
+    }
+
+    let comparison_started = Instant::now();
+    let measured = merge_runs(&measured_runs)?;
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   merged:   per-name median of {rounds} rounds for criterion/criterion_probe/scenes/memory/gpu; the scene `samples` field is summed over the rounds"
+        ),
+    );
+    let overhead = sample_overhead(root, output, overhead_pairs(config))?;
+    if config.record {
+        output.line(StreamKind::Stdout, &overhead.render());
+        if overhead.failed() {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "   record: skipped because the paired probe overhead moves {OVERHEAD_BENCHMARK} by {:+.2}%, outside the +/-{PROBE_OVERHEAD_PERCENT:.0}% budget",
+                    overhead.change_percent
+                ),
+            );
+            results.push(GateResult {
+                platform: Platform::Win,
+                label: "baseline(record)".to_owned(),
+                command: format!("write {}", path.display()),
+                exit_code: Some(1),
+                elapsed: comparison_started.elapsed(),
+            });
+            return Ok(results);
+        }
+        let previous = PerfBaseline::load_or_skeleton(&path)?;
+        let meta = BaselineMeta {
+            schema_version: SCHEMA_VERSION,
+            commit: Some(recorded_commit.commit),
+            device: Some(baseline::device_description()),
+            timestamp: Some(baseline::utc_timestamp_now()),
+            notes: previous.meta.notes.clone(),
+        };
+        let baseline = build_baseline(&previous, &measured, config.runs, meta, &config.notes)?;
+        let verification = compare(&baseline, &measured, Some(overhead));
+        if verification.failures() > 0 {
+            verification.render(output, &path, &baseline.meta);
+            output.line(
+                StreamKind::Stdout,
+                "   record: skipped because the recorded baseline does not compare clean against its own measurements",
+            );
+            results.push(GateResult {
+                platform: Platform::Win,
+                label: "baseline(record)".to_owned(),
+                command: format!("write {}", path.display()),
+                exit_code: Some(1),
+                elapsed: comparison_started.elapsed(),
+            });
+            return Ok(results);
+        }
+        baseline.save(&path)?;
+        output.line(
+            StreamKind::Stdout,
+            &format!(
+                "   recorded: criterion {}, criterion_probe {}, scenes {}, memory {}, gpu {} after {rounds} rounds",
+                baseline.criterion.benchmarks.len(),
+                baseline.criterion_probe.benchmarks.len(),
+                baseline.scenes.benchmarks.len(),
+                baseline.memory.benchmarks.len(),
+                baseline.gpu.fill_sweep.len()
+            ),
+        );
+        output.line(
+            StreamKind::Stdout,
+            &format!("   baseline: {}", path.display()),
+        );
+        output.line(
+            StreamKind::Stdout,
+            &format!(
+                "   notes:    {} in meta.notes ({} from --note)",
+                baseline.meta.notes.len(),
+                config.notes.len()
+            ),
+        );
+        results.push(GateResult {
+            platform: Platform::Win,
+            label: "baseline(record)".to_owned(),
+            command: format!("write {}", path.display()),
+            exit_code: Some(0),
+            elapsed: comparison_started.elapsed(),
+        });
+    } else {
+        let baseline = PerfBaseline::load(&path)?;
+        let report = compare(&baseline, &measured, Some(overhead));
+        report.render(output, &path, &baseline.meta);
+        results.push(report.gate_result(Platform::Win, &path, comparison_started.elapsed()));
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::gates::baseline::{StartupSection, StartupTier};
+
+    fn record(name: &str, p50_ns: Option<f64>, p95_ns: Option<f64>) -> BenchmarkRecord {
+        let mut record = BenchmarkRecord::empty(name);
+        record.p50_ns = p50_ns;
+        record.p95_ns = p95_ns;
+        record
+    }
+
+    fn scene(name: &str, p50_ns: f64, p95_ns: f64, p99_ns: f64, samples: u32) -> BenchmarkRecord {
+        let mut record = BenchmarkRecord::empty(name);
+        record.p50_ns = Some(p50_ns);
+        record.p95_ns = Some(p95_ns);
+        record.p99_ns = Some(p99_ns);
+        record.samples = Some(samples);
+        record.frame_class = Some("bulk".to_owned());
+        record.allocations = Some(10);
+        record
+    }
+
+    fn memory_record(name: &str, live_bytes: u64, model_ratio: f64) -> MemoryRecord {
+        MemoryRecord {
+            name: name.to_owned(),
+            nodes: Some(10_001),
+            live_bytes: Some(live_bytes),
+            peak_bytes: Some(live_bytes + 1_000),
+            build_alloc_calls: Some(20_000),
+            bytes_per_node: Some(100.0),
+            model_ratio: Some(model_ratio),
+            allocation_factor: None,
+            retained_bytes: Some(0),
+        }
+    }
+
+    fn gpu_record(name: &str, p50: u64, p95: u64) -> GpuRecord {
+        GpuRecord {
+            name: name.to_owned(),
+            overdraw: Some(1),
+            instances: Some(1),
+            draw_calls: Some(1),
+            coverage_px: Some(8_294_400),
+            gpu_ns_p50: Some(p50),
+            gpu_ns_p95: Some(p95),
+            bytes_px: Some(128.0),
+            uploaded_bytes: Some(0),
+            samples: Some(GPU_MIN_MEASURED_FRAMES),
+        }
+    }
+
+    fn startup_tier(samples: u32) -> StartupTier {
+        StartupTier {
+            samples,
+            submit_p50_ns: 6_000_000,
+            submit_p95_ns: 7_000_000,
+            presented_p50_ns: Some(6_100_000),
+            presented_p95_ns: Some(7_100_000),
+            present_samples: samples,
+            submit_samples: 0,
+        }
+    }
+
+    fn startup_section() -> StartupSection {
+        StartupSection {
+            build: BaselineBuild::PerfProbe,
+            features: probe_features(),
+            subject: Some("ui_core_example_proxy".to_owned()),
+            reason: Some("proxy".to_owned()),
+            samples_ok: Some(31),
+            samples_failed: Some(0),
+            present_basis: Some("present".to_owned()),
+            first_frame_missing_glyphs: Some(0),
+            first_frame_total_glyphs: Some(2_000),
+            first_frame_rasterized: Some(1_900),
+            presented_ns: Some(9_000_000),
+            cold: Some(startup_tier(1)),
+            warm: Some(startup_tier(30)),
+        }
+    }
+
+    fn previous_baseline() -> PerfBaseline {
+        let mut baseline = PerfBaseline::skeleton();
+        baseline.startup = startup_section();
+        baseline
+    }
+
+    fn scene_names() -> Vec<String> {
+        let mut names = Vec::new();
+        for prefix in SCENE_PREFIXES {
+            names.push(format!("{prefix}_fixture"));
+        }
+        names.extend(SCENE_NAMES.iter().map(|name| (*name).to_owned()));
+        names.push("S1_mount_to_commit_2k".to_owned());
+        names.extend(FIRST_FRAME_NAMES.iter().map(|name| (*name).to_owned()));
+        names.push("W0_window_a_full_frame".to_owned());
+        names
+    }
+
+    fn measured_full() -> MeasuredData {
+        let mut measured = MeasuredData::empty();
+        measured.criterion = CRITERION_NAMES
+            .iter()
+            .map(|name| record(name, Some(1_000.0), Some(1_100.0)))
+            .collect();
+        measured.criterion_probe = CRITERION_NAMES
+            .iter()
+            .map(|name| record(name, Some(1_020.0), Some(1_120.0)))
+            .collect();
+        measured.scenes = scene_names()
+            .iter()
+            .map(|name| scene(name, 3_500.0, 4_000.0, 4_200.0, 40))
+            .collect();
+        measured.memory.text_slot_bytes = Some(72);
+        measured.memory.benchmarks = vec![memory_record("containers_10k", 1_000_000, 1.25)];
+        measured.gpu.adapter = Some("warp".to_owned());
+        measured.gpu.adapter_name = Some("Microsoft Basic Render Driver".to_owned());
+        measured.gpu.measured_frames = Some(GPU_MIN_MEASURED_FRAMES);
+        measured.gpu.fill_sweep = vec![gpu_record("quad_overdraw_1", 500_000, 600_000)];
+        measured
+    }
+
+    fn meta() -> BaselineMeta {
+        BaselineMeta {
+            schema_version: SCHEMA_VERSION,
+            commit: Some("abc".to_owned()),
+            device: Some("test device".to_owned()),
+            timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
+            notes: Vec::new(),
+        }
+    }
+
+    fn overhead(change_percent: f64) -> OverheadRow {
+        OverheadRow {
+            anchor_ns: 1_000_000.0,
+            probe_ns: 1_010_000.0,
+            change_percent,
+            pairs: OVERHEAD_COMPARE_PAIRS,
+            minimum_percent: change_percent,
+            maximum_percent: change_percent,
+            standard_error_percent: 0.0,
+            elapsed: Duration::from_secs(90),
+        }
+    }
+
+    fn recorded_baseline() -> PerfBaseline {
+        build_baseline(&previous_baseline(), &measured_full(), 3, meta(), &[])
+            .expect("build the recorded baseline")
+    }
+
+    #[test]
+    fn the_bench_step_runs_the_paired_criterion_builds_then_the_probe_benches_and_the_gpu_gate() {
+        let commands = commands();
+        assert_eq!(
+            commands
+                .iter()
+                .map(|command| format!("cargo {}", command.args.join(" ")))
+                .collect::<Vec<_>>(),
+            [
+                "cargo bench -p ui_core --no-default-features --bench perf -- --save-baseline p0-anchor",
+                "cargo bench -p ui_core --no-default-features --features perf-probe --bench perf -- --baseline p0-anchor",
+                "cargo bench -p ui_core --no-default-features --features perf-probe --bench scenes",
+                "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame",
+                "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory",
+                "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench",
+                "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_criterion_anchor_is_the_no_feature_build_and_the_probe_compares_against_it() {
+        let commands = commands();
+        assert!(
+            !commands[0]
+                .args
+                .iter()
+                .any(|argument| argument == "--features"),
+            "the anchor must run without features"
+        );
+        assert!(
+            commands[1]
+                .args
+                .iter()
+                .any(|argument| argument == "perf-probe")
+        );
+        assert!(
+            commands[0]
+                .args
+                .iter()
+                .any(|argument| argument == OVERHEAD_ANCHOR)
+        );
+        assert!(
+            commands[1]
+                .args
+                .iter()
+                .any(|argument| argument == "--baseline")
+        );
+        assert_eq!(commands[0].target, BenchTarget::Criterion);
+        assert_eq!(commands[1].target, BenchTarget::CriterionProbe);
+    }
+
+    #[test]
+    fn criterion_output_yields_the_median_and_the_upper_bound() {
+        let output = "\
+Benchmarking idle_frame
+Benchmarking idle_frame: Warming up for 1.0000 s
+Benchmarking idle_frame: Collecting 50 samples in estimated 5.0000 s (10M iterations)
+idle_frame              time:   [498.32 ns 500.12 ns 502.01 ns]
+                        thrpt:  [1.9985 Gelem/s 2.0000 Gelem/s 2.0070 Gelem/s]
+
+Benchmarking frame_full_10k: Collecting 50 samples in estimated 5.0000 s (3.3k iterations)
+frame_full_10k          time:   [1.5010 ms 1.5100 ms 1.6020 ms]
+";
+        let parsed = parse_criterion_output(output);
+        assert_eq!(
+            parsed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["idle_frame", "frame_full_10k"]
+        );
+        assert_eq!(parsed[0].p50_ns, Some(500.12));
+        assert_eq!(parsed[0].p95_ns, Some(502.01));
+        assert_eq!(parsed[1].p50_ns, Some(1_510_000.0));
+        assert_eq!(parsed[1].p95_ns, Some(1_602_000.0));
+        assert_eq!(parsed[0].p99_ns, None);
+        assert_eq!(parsed[0].samples, None);
+    }
+
+    #[test]
+    fn the_paired_criterion_change_row_is_parsed_for_the_overhead_benchmark() {
+        let output = "\
+frame_incremental_10k   time:   [1.0000 ms 1.1000 ms 1.2000 ms]
+                        change: [−3.0000% −2.0000% −1.0000%] (p = 0.00 < 0.05)
+                        Performance has improved.
+frame_full_10k          time:   [1.5010 ms 1.5100 ms 1.6020 ms]
+                        change: [−2.5000% +1.2345% +3.0000%] (p = 0.03 < 0.05)
+                        No change in performance detected.
+";
+        assert_eq!(parse_change(output, OVERHEAD_BENCHMARK), Some(1.2345));
+        assert_eq!(parse_change(output, "frame_incremental_10k"), Some(-2.0));
+        assert_eq!(parse_change(output, "missing_benchmark"), None);
+        assert_eq!(
+            parse_change("no change row here\n", OVERHEAD_BENCHMARK),
+            None
+        );
+    }
+
+    #[test]
+    fn criterion_negative_changes_are_parsed_through_its_unicode_minus() {
+        assert_eq!(
+            change_values(
+                "                        change: [−18.470% −4.1019% +12.463%] (p = 0.63 > 0.05)"
+            ),
+            Some([-18.47, -4.1019, 12.463])
+        );
+        assert_eq!(
+            change_values("                        change: [−21.747% −8.3324% +7.5327%]"),
+            Some([-21.747, -8.3324, 7.5327])
+        );
+        assert_eq!(
+            change_values("                        change: [+4.1068% +6.8232% +9.6557%]"),
+            Some([4.1068, 6.8232, 9.6557])
+        );
+    }
+
+    #[test]
+    fn the_overhead_budget_comes_from_the_paired_median_not_from_a_single_point_estimate() {
+        let within = overhead(4.5);
+        assert!(!within.failed());
+        assert_eq!(within.verdict(), ComparisonVerdict::Pass);
+        let over = overhead(-5.5);
+        assert!(over.failed());
+        assert_eq!(over.verdict(), ComparisonVerdict::Fail);
+        let rendered = over.render();
+        assert!(rendered.contains("pairs"), "{rendered}");
+        assert!(rendered.contains("standard error"), "{rendered}");
+    }
+
+    fn config(args: &[&str]) -> GatesConfig {
+        crate::gates::parse_args(args.iter().map(|argument| (*argument).to_owned()))
+            .expect("a parsed gate config")
+    }
+
+    fn overhead_samples(changes: &[f64]) -> Vec<OverheadSample> {
+        changes
+            .iter()
+            .map(|change| OverheadSample {
+                anchor_ns: 1_000_000.0,
+                probe_ns: 1_000_000.0 * (1.0 + change / 100.0),
+                change_percent: *change,
+                from_criterion_change: true,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fifteen_noisy_pairs_with_a_negative_median_pass_the_overhead_gate() {
+        let changes = [
+            -16.0, -12.0, -8.0, -5.5, -3.0, -2.0, -1.0, -0.1, 0.5, 1.0, 2.0, 4.0, 6.0, 9.0, 12.0,
+        ];
+        let samples = overhead_samples(&changes);
+        let row = overhead_row(&samples, Duration::from_secs(200)).expect("a sampled overhead");
+        assert_eq!(row.pairs, OVERHEAD_RECORD_PAIRS);
+        assert_eq!(row.change_percent, -0.1);
+        assert_eq!(row.minimum_percent, -16.0);
+        assert_eq!(row.maximum_percent, 12.0);
+        assert!(row.standard_error_percent > 0.0);
+        assert!(!row.failed());
+        assert_eq!(row.verdict(), ComparisonVerdict::Pass);
+        assert_eq!(
+            compare(&recorded_baseline(), &measured_full(), Some(row)).failures(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_median_over_the_budget_fails_even_when_noise_dips_below_the_budget() {
+        let changes = [
+            -16.0, -12.0, -8.0, -6.0, -2.0, -1.0, 0.0, 8.3, 9.0, 9.5, 10.0, 11.0, 12.0, 13.0, 14.0,
+        ];
+        let samples = overhead_samples(&changes);
+        let row = overhead_row(&samples, Duration::from_secs(200)).expect("a sampled overhead");
+        assert_eq!(row.pairs, OVERHEAD_RECORD_PAIRS);
+        assert_eq!(row.change_percent, 8.3);
+        assert!(row.failed());
+        assert_eq!(row.verdict(), ComparisonVerdict::Fail);
+        assert_eq!(
+            compare(&recorded_baseline(), &measured_full(), Some(row)).failures(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_compare_run_samples_nine_dedicated_pairs_and_a_record_fifteen() {
+        let compare = config(&["--platform", "win", "--scope", "ui_core", "--step", "bench"]);
+        assert_eq!(overhead_pairs(&compare), OVERHEAD_COMPARE_PAIRS);
+        assert_eq!(OVERHEAD_COMPARE_PAIRS, 9);
+        let record = config(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--record",
+        ]);
+        assert_eq!(overhead_pairs(&record), OVERHEAD_RECORD_PAIRS);
+        let five = config(&[
+            "--platform",
+            "win",
+            "--scope",
+            "ui_core",
+            "--step",
+            "bench",
+            "--record",
+            "--runs",
+            "5",
+        ]);
+        assert_eq!(overhead_pairs(&five), OVERHEAD_RECORD_PAIRS);
+    }
+
+    #[test]
+    fn the_median_at_the_budget_edge_still_passes() {
+        let row = overhead_row(
+            &overhead_samples(&[-2.1, 5.0, 6.8]),
+            Duration::from_secs(45),
+        )
+        .expect("a median overhead");
+        assert_eq!(row.change_percent, 5.0);
+        assert!(!row.failed());
+        assert_eq!(row.verdict(), ComparisonVerdict::Pass);
+    }
+
+    #[test]
+    fn a_median_past_the_budget_fails_the_gate() {
+        let row = overhead_row(&overhead_samples(&[4.0, 5.5, 6.0]), Duration::from_secs(45))
+            .expect("a median overhead");
+        assert_eq!(row.change_percent, 5.5);
+        assert!(row.failed());
+        assert_eq!(row.verdict(), ComparisonVerdict::Fail);
+        assert_eq!(
+            compare(&recorded_baseline(), &measured_full(), Some(row)).failures(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_pair_without_a_change_row_falls_back_to_the_p50_ratio() {
+        let anchor = "frame_full_10k          time:   [1.5000 ms 1.5000 ms 1.6000 ms]\n";
+        let probe = "frame_full_10k          time:   [1.5300 ms 1.5300 ms 1.6300 ms]\n";
+        let sample = overhead_sample(anchor, probe).expect("a fallback ratio pair");
+        assert!(!sample.from_criterion_change);
+        assert_eq!(sample.anchor_ns, 1_500_000.0);
+        assert_eq!(sample.probe_ns, 1_530_000.0);
+        assert!((sample.change_percent - 2.0).abs() < 1e-9);
+        assert!(
+            overhead_pair_line(1, OVERHEAD_COMPARE_PAIRS, sample).contains("(+2.00%, p50 ratio)")
+        );
+    }
+
+    #[test]
+    fn a_pair_with_a_change_row_uses_criterions_point_estimate() {
+        let anchor = "frame_full_10k          time:   [1.5000 ms 1.5000 ms 1.6000 ms]\n";
+        let probe = "\
+frame_full_10k          time:   [1.5300 ms 1.5300 ms 1.6300 ms]
+                        change: [−1.0000% +2.0000% +4.0000%] (p = 0.03 < 0.05)
+";
+        let sample = overhead_sample(anchor, probe).expect("a criterion change pair");
+        assert!(sample.from_criterion_change);
+        assert_eq!(sample.change_percent, 2.0);
+        assert_eq!(sample.anchor_ns, 1_500_000.0);
+        assert_eq!(sample.probe_ns, 1_530_000.0);
+    }
+
+    #[test]
+    fn a_pair_without_a_time_row_is_a_protocol_error() {
+        assert!(matches!(
+            overhead_sample(
+                "no time row here\n",
+                "frame_full_10k          time:   [1.0000 ms 1.0000 ms 1.0000 ms]\n"
+            ),
+            Err(GateError::BenchNoOutput {
+                target: "criterion",
+                ..
+            })
+        ));
+        assert!(matches!(
+            overhead_sample(
+                "frame_full_10k          time:   [1.0000 ms 1.0000 ms 1.0000 ms]\n",
+                "no time row here\n"
+            ),
+            Err(GateError::BenchNoOutput {
+                target: "criterion_probe",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_standard_error_of_the_pair_changes_uses_the_sample_deviation() {
+        assert_eq!(standard_error(&[1.0]), 0.0);
+        assert_eq!(standard_error(&[2.0, 2.0, 2.0]), 0.0);
+        assert!((standard_error(&[1.0, 3.0]) - 1.0).abs() < 1e-12);
+        assert!(standard_error(&[6.84, 4.98, -2.06]) > 2.7);
+    }
+
+    #[test]
+    fn the_overhead_row_reports_every_pair_the_median_the_range_the_error_and_the_time() {
+        let samples = overhead_samples(&[6.84, 4.98, -2.06]);
+        assert_eq!(
+            overhead_pair_line(1, 3, samples[0]),
+            "   overhead pair 1/3: 1.0000 ms -> 1.0684 ms (+6.84%, criterion change)"
+        );
+        assert_eq!(
+            overhead_pair_line(3, 3, samples[2]),
+            "   overhead pair 3/3: 1.0000 ms -> 979.400 µs (-2.06%, criterion change)"
+        );
+        let row = overhead_row(&samples, Duration::from_secs(45)).expect("a median overhead");
+        assert_eq!(row.change_percent, 4.98);
+        assert_eq!(row.minimum_percent, -2.06);
+        assert_eq!(row.maximum_percent, 6.84);
+        assert_eq!(row.pairs, 3);
+        assert_eq!(row.anchor_ns, 1_000_000.0);
+        let rendered = row.render();
+        assert!(rendered.contains("3 pairs"), "{rendered}");
+        assert!(rendered.contains("range -2.06%..+6.84%"), "{rendered}");
+        assert!(rendered.contains("standard error 2.71%"), "{rendered}");
+        assert!(rendered.contains("sampled in 45.0s"), "{rendered}");
+    }
+
+    #[test]
+    fn multiple_bench_runs_keep_the_per_name_median_and_sum_the_samples() {
+        let first = vec![scene("E5_fixture", 100.0, 200.0, 300.0, 40)];
+        let second = vec![scene("E5_fixture", 300.0, 400.0, 500.0, 40)];
+        let third = vec![scene("E5_fixture", 200.0, 300.0, 400.0, 40)];
+        let merged = merge_benchmarks("scenes", &[&first, &second, &third]).expect("merge");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].p50_ns, Some(200.0));
+        assert_eq!(merged[0].p95_ns, Some(300.0));
+        assert_eq!(merged[0].p99_ns, Some(400.0));
+        assert_eq!(merged[0].samples, Some(120));
+        assert_eq!(merged[0].frame_class.as_deref(), Some("bulk"));
+    }
+
+    #[test]
+    fn three_bench_rounds_merge_every_section_by_per_name_median() {
+        fn shifted(
+            criterion_p50: f64,
+            scene_p50: f64,
+            live_bytes: u64,
+            gpu_p50: u64,
+        ) -> MeasuredData {
+            let mut measured = measured_full();
+            for record in &mut measured.criterion {
+                record.p50_ns = Some(criterion_p50);
+            }
+            for record in &mut measured.criterion_probe {
+                record.p50_ns = Some(criterion_p50 + 20.0);
+            }
+            for record in &mut measured.scenes {
+                record.p50_ns = Some(scene_p50);
+            }
+            measured.memory.benchmarks[0].live_bytes = Some(live_bytes);
+            measured.gpu.fill_sweep[0].gpu_ns_p50 = Some(gpu_p50);
+            measured
+        }
+        let merged = merge_runs(&[
+            shifted(100.0, 3_000.0, 900, 400),
+            shifted(900.0, 7_000.0, 1_100, 600),
+            shifted(200.0, 4_000.0, 1_000, 500),
+        ])
+        .expect("merge three rounds");
+        assert_eq!(merged.criterion[0].p50_ns, Some(200.0));
+        assert_eq!(merged.criterion_probe[0].p50_ns, Some(220.0));
+        assert_eq!(merged.scenes[0].p50_ns, Some(4_000.0));
+        assert_eq!(merged.scenes[0].samples, Some(120));
+        assert_eq!(merged.memory.benchmarks[0].live_bytes, Some(1_000));
+        assert_eq!(merged.gpu.fill_sweep[0].gpu_ns_p50, Some(500));
+    }
+
+    #[test]
+    fn a_single_noisy_round_is_eliminated_by_the_compare_median() {
+        let baseline = recorded_baseline();
+        let mut noisy = measured_full();
+        for record in &mut noisy.scenes {
+            record.p50_ns = record.p50_ns.map(|p50| p50 * 3.0);
+        }
+        let noisy_only = compare(&baseline, &noisy, Some(overhead(0.0)));
+        assert!(noisy_only.failures() > 0);
+        let merged =
+            merge_runs(&[measured_full(), noisy, measured_full()]).expect("merge three rounds");
+        let report = compare(&baseline, &merged, Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert_eq!(report.explanations(), 0);
+    }
+
+    #[test]
+    fn runs_that_disagree_on_a_measured_field_or_frame_class_are_rejected() {
+        let first = vec![record("idle_frame", Some(100.0), Some(200.0))];
+        let missing = Vec::new();
+        assert!(matches!(
+            merge_benchmarks("criterion", &[&first, &missing]),
+            Err(GateError::BenchInconsistent {
+                field: "presence",
+                ..
+            })
+        ));
+        let mut changed = record("idle_frame", Some(100.0), Some(200.0));
+        changed.p50_ns = None;
+        assert!(matches!(
+            merge_benchmarks("criterion", &[&first, &[changed]]),
+            Err(GateError::BenchInconsistent {
+                field: "p50_ns",
+                ..
+            })
+        ));
+        let mut different_class = scene("E5_fixture", 100.0, 200.0, 300.0, 40);
+        different_class.frame_class = Some("none".to_owned());
+        let base = vec![scene("E5_fixture", 100.0, 200.0, 300.0, 40)];
+        assert!(matches!(
+            merge_benchmarks("scenes", &[&base, &[different_class]]),
+            Err(GateError::BenchInconsistent {
+                field: "frame_class",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn scene_lines_parse_every_field_including_samples_and_a_null_frame_class() {
+        let output = "\
+# build: perf-probe=true
+SCENE E1_single_color_1k p50_ns=3500 p95_ns=4000 p99_ns=4200 frame_class=bulk uploaded_bytes=1024 allocs=10 samples=40
+SCENE E8b_text_1k_repeat p50_ns=1500000 p95_ns=1600000 p99_ns=1700000 frame_class=null uploaded_bytes=null allocs=null samples=12
+";
+        let parsed = parse_scene_output(output, BenchTarget::Scenes).expect("parse the scenes");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].p50_ns, Some(3500.0));
+        assert_eq!(parsed[0].samples, Some(40));
+        assert_eq!(parsed[0].frame_class.as_deref(), Some("bulk"));
+        assert_eq!(parsed[0].uploaded_bytes, Some(1024));
+        assert_eq!(parsed[0].allocations, Some(10));
+        assert_eq!(parsed[1].frame_class, None);
+        assert_eq!(parsed[1].samples, Some(12));
+        assert_eq!(parsed[1].uploaded_bytes, None);
+    }
+
+    #[test]
+    fn a_scene_line_missing_a_field_is_a_protocol_error() {
+        assert!(matches!(
+            parse_scene_output(
+                "SCENE broken p50_ns=3500 p95_ns=4000 p99_ns=4200 frame_class=bulk\n",
+                BenchTarget::Scenes
+            ),
+            Err(GateError::BenchField {
+                target: "scenes",
+                field: "samples"
+            })
+        ));
+        assert!(matches!(
+            parse_scene_output(
+                "SCENE broken p50_ns=3500 p95_ns=4000 p99_ns=4200 uploaded_bytes=null allocs=null samples=4\n",
+                BenchTarget::Scenes
+            ),
+            Err(GateError::BenchField {
+                target: "scenes",
+                field: "frame_class"
+            })
+        ));
+        assert!(matches!(
+            parse_scene_output(
+                "SCENE broken p50_ns=3500 p95_ns=4000 p99_ns=4200 frame_class=bulk samples=0\n",
+                BenchTarget::Scenes
+            ),
+            Err(GateError::BenchValue {
+                target: "scenes",
+                field: "samples",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_scene_output(
+                "SCENE broken p50_ns=3500 p95_ns=4000 p99_ns=4200 frame_class=bulk samples=4 extra=1\n",
+                BenchTarget::Scenes
+            ),
+            Err(GateError::BenchLine {
+                target: "scenes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_duplicate_scene_name_is_rejected() {
+        let output = "\
+SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null allocs=null samples=4
+SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null allocs=null samples=4
+";
+        assert!(matches!(
+            parse_scene_output(output, BenchTarget::Scenes),
+            Err(GateError::BenchDuplicate { target: "scenes", name }) if name == "scene_a"
+        ));
+    }
+
+    fn memory_fixture() -> String {
+        json!({
+            "profile": "release",
+            "text_slot_bytes": 72,
+            "size_of": [{"name": "TextSlot", "bytes": 72}],
+            "size_of_unavailable": [],
+            "notes": [],
+            "scenarios": [{
+                "scenario": "containers_10k",
+                "nodes": 10002,
+                "nodes_basis": "NodeTree::len() 含 root：10k 夹具实测 nodes=10002（root + 窗口固定节点 + 夹具 10k）",
+                "model_bytes_per_node": 657,
+                "model_live_bytes": 6571314,
+                "live_bytes": 25382761,
+                "peak_bytes": 31597265,
+                "alloc_calls": 11130,
+                "free_calls": 407,
+                "bytes_per_node": 2537.768546290742,
+                "model_ratio": 3.8626614098793635,
+                "allocation_factor": null,
+                "build_alloc_calls": 10252,
+                "build_alloc_basis": "reset 后紧接 mount 的分配调用数（不含 App/runtime/window 创建），与 build 计时同窗口",
+                "retained_bytes": 1344,
+                "retained_basis": "全局分配器在 App/runtime drop 后的存活分配"
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn memory_output_parses_model_ratio_and_a_null_allocation_factor() {
+        let section =
+            parse_memory_output(&format!("MEMORY {}\n", memory_fixture())).expect("parse memory");
+        assert_eq!(section.text_slot_bytes, Some(72));
+        assert_eq!(section.benchmarks.len(), 1);
+        let record = &section.benchmarks[0];
+        assert_eq!(record.name, "containers_10k");
+        assert_eq!(record.nodes, Some(10_002));
+        assert_eq!(record.live_bytes, Some(25_382_761));
+        assert_eq!(record.peak_bytes, Some(31_597_265));
+        assert_eq!(record.build_alloc_calls, Some(10_252));
+        assert!((record.bytes_per_node.expect("bytes_per_node") - 2537.768546290742).abs() < 1e-9);
+        assert!((record.model_ratio.expect("model_ratio") - 3.8626614098793635).abs() < 1e-12);
+        assert_eq!(record.allocation_factor, None);
+        assert_eq!(record.retained_bytes, Some(1_344));
+    }
+
+    #[test]
+    fn a_missing_memory_line_is_a_protocol_error() {
+        assert!(matches!(
+            parse_memory_output("no machine readable line\n"),
+            Err(GateError::BenchNoOutput {
+                target: "memory",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_memory_output("MEMORY {\n"),
+            Err(GateError::BenchJson {
+                target: "memory",
+                ..
+            })
+        ));
+    }
+
+    fn gpu_fixture() -> String {
+        let records = GPU_VARIANTS
+            .iter()
+            .flat_map(|variant| {
+                GPU_OVERDRAWS.iter().map(move |overdraw| {
+                    json!({
+                        "name": format!("{variant}_overdraw_{overdraw}"),
+                        "variant": variant,
+                        "overdraw": overdraw,
+                        "clip_items": 0,
+                        "coverage_px": 8_294_400,
+                        "fragment_px": 8_294_400,
+                        "gpu_ns_p50": 500_000,
+                        "gpu_ns_p95": 600_000,
+                        "draw_calls": 1,
+                        "instances": overdraw,
+                        "uploaded_bytes": 0,
+                        "bytes_px": 128,
+                        "samples": GPU_MIN_MEASURED_FRAMES
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "schema": GPU_GATE_SCHEMA,
+            "adapter": "warp",
+            "adapter_name": "Microsoft Basic Render Driver",
+            "width": 3840,
+            "height": 2160,
+            "coverage_px": 8_294_400,
+            "warmup_frames": 2,
+            "measured_frames": GPU_MIN_MEASURED_FRAMES,
+            "records": records,
+            "notes": ["uploaded_bytes 0 是稳态上传，不是上传门禁"]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn gpu_gate_json_parses_the_adapter_name_frame_count_and_per_record_samples() {
+        let section = parse_gpu_output(&gpu_fixture()).expect("parse the gpu output");
+        assert_eq!(section.adapter.as_deref(), Some("warp"));
+        assert_eq!(
+            section.adapter_name.as_deref(),
+            Some("Microsoft Basic Render Driver")
+        );
+        assert_eq!(section.measured_frames, Some(GPU_MIN_MEASURED_FRAMES));
+        assert_eq!(
+            section.fill_sweep.len(),
+            GPU_VARIANTS.len() * GPU_OVERDRAWS.len()
+        );
+        let record = &section.fill_sweep[0];
+        assert_eq!(record.overdraw, Some(1));
+        assert_eq!(record.instances, Some(1));
+        assert_eq!(record.draw_calls, Some(1));
+        assert_eq!(record.samples, Some(GPU_MIN_MEASURED_FRAMES));
+        assert_eq!(record.gpu_ns_p50, Some(500_000));
+        assert_eq!(record.bytes_px, Some(128.0));
+    }
+
+    #[test]
+    fn gpu_gate_json_is_validated_against_its_static_contract() {
+        let fixture: serde_json::Value = serde_json::from_str(&gpu_fixture()).expect("fixture");
+        let mut wrong_instances = fixture.clone();
+        wrong_instances["records"][0]["instances"] = json!(2);
+        assert!(matches!(
+            parse_gpu_output(&wrong_instances.to_string()),
+            Err(GateError::RecordGpuRule {
+                rule: "instances == overdraw",
+                ..
+            })
+        ));
+        let mut wrong_samples = fixture.clone();
+        wrong_samples["records"][0]["samples"] = json!(29);
+        assert!(matches!(
+            parse_gpu_output(&wrong_samples.to_string()),
+            Err(GateError::RecordGpuRule {
+                rule: "samples == measured_frames",
+                ..
+            })
+        ));
+        let mut wrong_draw_calls = fixture.clone();
+        wrong_draw_calls["records"][0]["draw_calls"] = json!(0);
+        assert!(matches!(
+            parse_gpu_output(&wrong_draw_calls.to_string()),
+            Err(GateError::RecordGpuRule {
+                rule: "draw_calls >= 1",
+                ..
+            })
+        ));
+        let mut empty_adapter_name = fixture.clone();
+        empty_adapter_name["adapter_name"] = json!(" ");
+        assert!(matches!(
+            parse_gpu_output(&empty_adapter_name.to_string()),
+            Err(GateError::RecordGpuAdapterName)
+        ));
+        let mut missing_variant = fixture;
+        missing_variant["records"] = json!(
+            missing_variant["records"]
+                .as_array()
+                .expect("records")
+                .iter()
+                .filter(|record| record["variant"] != "clip")
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            parse_gpu_output(&missing_variant.to_string()),
+            Err(GateError::BenchValue {
+                target: "gpu",
+                field: "variant",
+                ..
+            })
+        ));
+        let wrong_schema = gpu_fixture().replace("gpu_gate.v1", "gpu_gate.v0");
+        assert!(matches!(
+            parse_gpu_output(&wrong_schema),
+            Err(GateError::BenchSchema { target: "gpu", found, expected })
+                if found == "gpu_gate.v0" && expected == "gpu_gate.v1"
+        ));
+    }
+
+    #[test]
+    fn recording_refuses_a_gpu_run_with_too_few_measured_frames() {
+        let mut measured = measured_full();
+        measured.gpu.measured_frames = Some(GPU_MIN_MEASURED_FRAMES - 1);
+        assert!(matches!(
+            record_gpu(&measured.gpu),
+            Err(GateError::RecordGpuFrames {
+                found: 29,
+                minimum: GPU_MIN_MEASURED_FRAMES
+            })
+        ));
+        let mut measured = measured_full();
+        measured.gpu.fill_sweep[0].samples = Some(29);
+        measured.gpu.fill_sweep[0].instances = Some(2);
+        assert!(matches!(
+            record_gpu(&measured.gpu),
+            Err(GateError::RecordGpuRule { .. })
+        ));
+    }
+
+    #[test]
+    fn the_expected_scene_prefixes_cover_every_group_but_the_gpu_only_e15() {
+        let expected = expected_scenes();
+        assert!(expected.contains(&"E1_*".to_owned()));
+        assert!(expected.contains(&"E14_*".to_owned()));
+        assert!(expected.contains(&"E18_*".to_owned()));
+        assert!(!expected.iter().any(|name| name == "E15_*"), "{expected:?}");
+        assert!(expected.contains(&"G8_*".to_owned()));
+        assert!(expected.contains(&"S1_*".to_owned()));
+        assert!(expected.contains(&"W0_*".to_owned()));
+        assert!(expected.contains(&"first_frame_window_create".to_owned()));
+        assert!(expected.contains(&"absorb_10k_lane".to_owned()));
+    }
+
+    #[test]
+    fn the_scene_prefix_match_stops_at_a_digit_and_accepts_the_split_e2_names() {
+        assert!(scene_matches_prefix("E1_single_color_1k", "E1"));
+        assert!(scene_matches_prefix("E4a_dpr_1.0_1.5_2k", "E4"));
+        assert!(scene_matches_prefix("E8b_text_1k_repeat", "E8"));
+        assert!(!scene_matches_prefix("E18_popup_list_scroll", "E1"));
+        assert!(scene_matches_prefix("E18_popup_list_scroll", "E18"));
+        assert!(scene_matches_prefix("E2b_bulk_style_fanout_10k", "E2"));
+        assert!(scene_matches_prefix("E2_criterion_style_10k", "E2"));
+        assert!(!scene_matches_prefix("G1_multi_pane_switch", "G"));
+    }
+
+    #[test]
+    fn recording_refuses_a_partial_scene_set() {
+        let complete = measured_full();
+        record_scenes(&complete.scenes).expect("the full scene set records");
+        let mut partial = complete.scenes;
+        partial.retain(|record| !record.name.starts_with("W0"));
+        assert!(matches!(
+            record_scenes(&partial),
+            Err(GateError::RecordSceneMissing { target: "scenes", names })
+                if names == ["W0_*"]
+        ));
+    }
+
+    #[test]
+    fn recording_writes_every_section_and_round_trips() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join(baseline::BASELINE_FILE);
+        let previous = previous_baseline();
+        let measured = measured_full();
+        let baseline = build_baseline(&previous, &measured, 3, meta(), &[]).expect("build");
+        baseline.save(&path).expect("save the recorded baseline");
+        let loaded = PerfBaseline::load(&path).expect("load the recorded baseline");
+        assert_eq!(loaded, baseline);
+        assert_eq!(loaded.criterion.benchmarks.len(), CRITERION_NAMES.len());
+        assert_eq!(loaded.criterion.benchmarks[0].p50_ns, Some(1_000.0));
+        assert_eq!(loaded.criterion_probe.benchmarks[0].p50_ns, Some(1_020.0));
+        assert_eq!(loaded.criterion.benchmarks[0].samples, None);
+        assert_eq!(loaded.scenes.benchmarks[0].p99_ns, Some(4_200.0));
+        assert_eq!(loaded.scenes.benchmarks[0].samples, Some(40));
+        assert_eq!(loaded.memory.text_slot_bytes, Some(72));
+        assert_eq!(loaded.memory.benchmarks[0].model_ratio, Some(1.25));
+        assert_eq!(loaded.memory.benchmarks[0].allocation_factor, None);
+        assert_eq!(loaded.gpu.adapter.as_deref(), Some("warp"));
+        assert_eq!(
+            loaded.gpu.adapter_name.as_deref(),
+            Some("Microsoft Basic Render Driver")
+        );
+        assert_eq!(loaded.gpu.measured_frames, Some(GPU_MIN_MEASURED_FRAMES));
+        assert_eq!(
+            loaded.gpu.fill_sweep[0].samples,
+            Some(GPU_MIN_MEASURED_FRAMES)
+        );
+        assert_eq!(loaded.meta.commit.as_deref(), Some("abc"));
+        assert!(
+            loaded
+                .meta
+                .notes
+                .iter()
+                .all(|note| note.starts_with(BENCH_NOTE_PREFIX))
+        );
+        assert!(
+            loaded
+                .meta
+                .notes
+                .iter()
+                .any(|note| note.contains("model_ratio"))
+        );
+        assert!(
+            loaded
+                .meta
+                .notes
+                .iter()
+                .any(|note| note.contains("a11y_only_update_10k"))
+        );
+        assert!(
+            loaded
+                .meta
+                .notes
+                .iter()
+                .any(|note| note.contains("without a renderer"))
+        );
+        assert!(
+            loaded
+                .meta
+                .notes
+                .iter()
+                .any(|note| note.contains("cold tier is n=1"))
+        );
+        assert!(
+            loaded
+                .meta
+                .notes
+                .iter()
+                .any(|note| note.contains("paired change"))
+        );
+    }
+
+    #[test]
+    fn a_recorded_baseline_compares_clean_against_its_own_measurements() {
+        let measured = measured_full();
+        let baseline = recorded_baseline();
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert!(report.missing_startup.is_empty());
+        assert!(report.static_mismatches.is_empty());
+        assert!(!report.missing_overhead);
+    }
+
+    #[test]
+    fn recording_keeps_the_startup_section_of_the_previous_baseline() {
+        let previous = previous_baseline();
+        let baseline = build_baseline(&previous, &measured_full(), 3, meta(), &[]).expect("record");
+        assert_eq!(baseline.startup, previous.startup);
+    }
+
+    #[test]
+    fn recording_refuses_an_empty_startup_section() {
+        assert!(matches!(
+            build_baseline(&PerfBaseline::skeleton(), &measured_full(), 3, meta(), &[]),
+            Err(GateError::RecordStartupMissing { fields })
+                if fields == [
+                    "present_basis",
+                    "cold",
+                    "warm",
+                    "first_frame_missing_glyphs",
+                    "first_frame_total_glyphs",
+                    "first_frame_rasterized"
+                ]
+        ));
+    }
+
+    #[test]
+    fn recording_refuses_an_incomplete_criterion_set() {
+        let mut measured = measured_full();
+        measured.criterion.pop();
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordCriterionMissing { build: "no-feature", names }) if names == ["color_resolve_256"]
+        ));
+        let mut measured = measured_full();
+        measured
+            .criterion_probe
+            .retain(|record| record.name != "idle_frame");
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordCriterionMissing { build: "perf-probe", names }) if names == ["idle_frame"]
+        ));
+    }
+
+    #[test]
+    fn recording_refuses_an_empty_section_or_a_missing_slow_field() {
+        let mut measured = measured_full();
+        measured.scenes.clear();
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordSceneMissing { .. })
+        ));
+        let mut measured = measured_full();
+        measured.memory.benchmarks.clear();
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordSectionEmpty { section: "memory" })
+        ));
+        let mut measured = measured_full();
+        measured.gpu.fill_sweep.clear();
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordSectionEmpty { section: "gpu" })
+        ));
+        let mut measured = measured_full();
+        measured.memory.text_slot_bytes = None;
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordMissing {
+                section: "memory",
+                field: "text_slot_bytes"
+            })
+        ));
+        let mut measured = measured_full();
+        measured.gpu.fill_sweep[0].gpu_ns_p95 = None;
+        assert!(matches!(
+            build_baseline(&previous_baseline(), &measured, 3, meta(), &[]),
+            Err(GateError::RecordMissing {
+                section: "gpu",
+                field: "gpu_ns_p95"
+            })
+        ));
+    }
+
+    #[test]
+    fn a_regression_over_ten_percent_fails_and_a_p99_over_twenty_five_percent_fails() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E5_fixture" {
+                record.p50_ns = Some(4_000.0);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(report.rows.iter().any(|row| {
+            row.name == "E5_fixture"
+                && row.metric == Metric::P50Ns
+                && row.verdict == ComparisonVerdict::Fail
+        }));
+
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E5_fixture" {
+                record.p99_ns = Some(5_500.0);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(report.rows.iter().any(|row| {
+            row.name == "E5_fixture"
+                && row.metric == Metric::P99Ns
+                && row.verdict == ComparisonVerdict::Fail
+        }));
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E5_fixture" {
+                record.p99_ns = Some(5_000.0);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(report.rows.iter().any(|row| {
+            row.name == "E5_fixture"
+                && row.metric == Metric::P99Ns
+                && row.verdict == ComparisonVerdict::Pass
+        }));
+    }
+
+    #[test]
+    fn a_row_below_eight_samples_is_explained_instead_of_failed() {
+        let mut baseline = recorded_baseline();
+        for record in &mut baseline.scenes.benchmarks {
+            if record.name == "E13_fixture" {
+                record.samples = Some(4);
+            }
+        }
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E13_fixture" {
+                record.p50_ns = Some(5_250.0);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E13_fixture" && row.metric == Metric::P50Ns)
+            .expect("the low-sample row");
+        assert_eq!(row.verdict, ComparisonVerdict::Explain);
+        assert!(row.downgraded);
+        assert_eq!(report.low_sample_rows(), 1);
+    }
+
+    #[test]
+    fn the_observation_only_scene_rows_are_explained_instead_of_failed() {
+        let mut baseline = recorded_baseline();
+        for record in &mut baseline.scenes.benchmarks {
+            if record.name == "first_frame_window_resources" {
+                record.samples = Some(12);
+            }
+        }
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "first_frame_window_resources" {
+                record.p50_ns = Some(198_000_000.0);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "first_frame_window_resources" && row.metric == Metric::P50Ns)
+            .expect("the observation-only row");
+        assert_eq!(row.verdict, ComparisonVerdict::Explain);
+        assert!(row.downgraded);
+        assert_eq!(row.sample_floor, SCENE_OBSERVATION_SAMPLES);
+
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E5_fixture" {
+                record.p50_ns = Some(5_250.0);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        let full_sample_row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E5_fixture" && row.metric == Metric::P50Ns)
+            .expect("the full-sample row");
+        assert_eq!(full_sample_row.verdict, ComparisonVerdict::Fail);
+        assert!(!full_sample_row.downgraded);
+    }
+
+    #[test]
+    fn a_scene_allocation_growth_over_twenty_percent_is_only_explained() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E5_fixture" {
+                record.allocations = Some(13);
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E5_fixture" && row.metric == Metric::Allocations)
+            .expect("the allocation row");
+        assert_eq!(row.verdict, ComparisonVerdict::Explain);
+        assert!(!report.rows.iter().any(|row| {
+            row.metric == Metric::Allocations && row.verdict == ComparisonVerdict::Fail
+        }));
+    }
+
+    #[test]
+    fn only_the_allocation_metric_accepts_a_zero_measurement() {
+        for metric in [
+            Metric::P50Ns,
+            Metric::P95Ns,
+            Metric::P99Ns,
+            Metric::GpuNsP50,
+            Metric::GpuNsP95,
+            Metric::LiveBytes,
+            Metric::ModelRatio,
+        ] {
+            assert!(metric.accepts(1.0));
+            assert!(!metric.accepts(0.0), "{metric:?} must stay positive");
+            assert!(!metric.accepts(-1.0));
+            assert!(!metric.accepts(f64::NAN));
+        }
+        assert!(Metric::Allocations.accepts(0.0));
+        assert!(Metric::Allocations.accepts(3.0));
+        assert!(!Metric::Allocations.accepts(-1.0));
+        assert!(!Metric::Allocations.accepts(f64::NAN));
+    }
+
+    #[test]
+    fn zero_allocation_rows_pass_explain_and_improve_without_dividing_by_zero() {
+        let mut zero_baseline = recorded_baseline();
+        for record in &mut zero_baseline.scenes.benchmarks {
+            if record.name == "E5_fixture" {
+                record.allocations = Some(0);
+            }
+        }
+        let mut zero_measured = measured_full();
+        for record in &mut zero_measured.scenes {
+            if record.name == "E5_fixture" {
+                record.allocations = Some(0);
+            }
+        }
+        let report = compare(&zero_baseline, &zero_measured, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E5_fixture" && row.metric == Metric::Allocations)
+            .expect("the zero to zero allocation row");
+        assert_eq!(row.verdict, ComparisonVerdict::Pass);
+        assert_eq!(row.change_percent, Some(0.0));
+        assert_eq!(report.failures(), 0);
+
+        let mut grown = zero_measured.clone();
+        for record in &mut grown.scenes {
+            if record.name == "E5_fixture" {
+                record.allocations = Some(3);
+            }
+        }
+        let report = compare(&zero_baseline, &grown, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E5_fixture" && row.metric == Metric::Allocations)
+            .expect("the zero to three allocation row");
+        assert_eq!(row.verdict, ComparisonVerdict::Explain);
+        assert_eq!(row.change_percent, None);
+        assert_eq!(report.failures(), 0);
+        assert_eq!(report.explanations(), 1);
+
+        let mut dropped = measured_full();
+        for record in &mut dropped.scenes {
+            if record.name == "E5_fixture" {
+                record.allocations = Some(0);
+            }
+        }
+        let report = compare(&recorded_baseline(), &dropped, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E5_fixture" && row.metric == Metric::Allocations)
+            .expect("the ten to zero allocation row");
+        assert_eq!(row.verdict, ComparisonVerdict::Improved);
+        assert_eq!(row.change_percent, Some(-100.0));
+        assert_eq!(report.failures(), 0);
+    }
+
+    #[test]
+    fn a_zero_allocation_baseline_records_clean_and_renders_without_nan() {
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if matches!(record.name.as_str(), "E13_fixture" | "E14_fixture") {
+                record.allocations = Some(0);
+            }
+        }
+        let baseline = build_baseline(&previous_baseline(), &measured, 3, meta(), &[])
+            .expect("record a zero allocation scene");
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert_eq!(report.explanations(), 0);
+        assert!(report.invalid.is_empty());
+
+        let output = Output::new(tempfile::tempfile().expect("temp log file"));
+        output.start_capture();
+        report.render(&output, Path::new("perf-baseline.json"), &baseline.meta);
+        let text = output.take_capture().expect("the captured report");
+        assert!(text.contains("0.000 -> 0.000 (+0.00%"), "{text}");
+        assert!(!text.contains("NaN"), "{text}");
+        assert!(!text.contains("inf"), "{text}");
+
+        let mut grown = measured.clone();
+        for record in &mut grown.scenes {
+            if record.name == "E13_fixture" {
+                record.allocations = Some(2);
+            }
+        }
+        let report = compare(&baseline, &grown, Some(overhead(0.0)));
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.name == "E13_fixture" && row.metric == Metric::Allocations)
+            .expect("the zero to two allocation row");
+        assert_eq!(row.verdict, ComparisonVerdict::Explain);
+        assert_eq!(row.change_percent, None);
+        let output = Output::new(tempfile::tempfile().expect("temp log file"));
+        output.start_capture();
+        report.render(&output, Path::new("perf-baseline.json"), &baseline.meta);
+        let text = output.take_capture().expect("the captured report");
+        assert!(text.contains("(baseline 0"), "{text}");
+        assert!(!text.contains("NaN"), "{text}");
+        assert!(!text.contains("inf"), "{text}");
+    }
+
+    #[test]
+    fn a_non_positive_or_non_finite_timing_value_is_still_invalid() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.scenes[0].p50_ns = Some(0.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.invalid.len(), 1);
+        assert!(report.failures() >= 1);
+
+        let mut negative = recorded_baseline();
+        negative.scenes.benchmarks[0].p50_ns = Some(-1.0);
+        let report = compare(&negative, &measured_full(), Some(overhead(0.0)));
+        assert!(report.invalid.iter().any(|row| row.metric == Metric::P50Ns));
+        assert!(report.failures() >= 1);
+
+        let mut nan = measured_full();
+        nan.memory.benchmarks[0].model_ratio = Some(f64::NAN);
+        let report = compare(&recorded_baseline(), &nan, Some(overhead(0.0)));
+        assert!(
+            report
+                .invalid
+                .iter()
+                .any(|row| row.metric == Metric::ModelRatio)
+        );
+        assert!(report.failures() >= 1);
+    }
+
+    #[test]
+    fn user_notes_follow_the_generated_bench_notes_in_the_recorded_meta() {
+        let measured = measured_full();
+        let user_notes = vec![
+            "env load: 12% background CPU during the run".to_owned(),
+            "A/B: probe overhead 2.1% on 3 of 5 rounds".to_owned(),
+        ];
+        let baseline = build_baseline(&previous_baseline(), &measured, 3, meta(), &user_notes)
+            .expect("record with user notes");
+        let generated = record_notes(&measured, 3);
+        assert_eq!(
+            baseline.meta.notes.len(),
+            generated.len() + user_notes.len()
+        );
+        assert_eq!(baseline.meta.notes[..generated.len()], generated[..]);
+        assert_eq!(
+            baseline.meta.notes[generated.len()..],
+            [
+                "note: env load: 12% background CPU during the run",
+                "note: A/B: probe overhead 2.1% on 3 of 5 rounds",
+            ]
+        );
+    }
+
+    #[test]
+    fn recording_replaces_previous_user_notes_and_keeps_the_startup_notes() {
+        let mut previous = previous_baseline();
+        previous.meta.notes = vec![
+            "startup: keep".to_owned(),
+            "note: stale".to_owned(),
+            "bench: stale".to_owned(),
+        ];
+        let mut pinned = meta();
+        pinned.notes = previous.meta.notes.clone();
+        let measured = measured_full();
+        let baseline = build_baseline(&previous, &measured, 3, pinned, &["fresh".to_owned()])
+            .expect("record with a fresh note");
+        assert_eq!(
+            baseline.meta.notes.first().map(String::as_str),
+            Some("startup: keep")
+        );
+        assert!(
+            baseline
+                .meta
+                .notes
+                .iter()
+                .all(|note| !note.contains("stale"))
+        );
+        assert_eq!(
+            baseline.meta.notes.last().map(String::as_str),
+            Some("note: fresh")
+        );
+        assert_eq!(
+            baseline.meta.notes.len(),
+            record_notes(&measured, 3).len() + 2
+        );
+
+        let mut pinned = meta();
+        pinned.notes = previous.meta.notes.clone();
+        let baseline = build_baseline(&previous, &measured, 3, pinned, &[])
+            .expect("record without user notes");
+        assert!(
+            baseline
+                .meta
+                .notes
+                .iter()
+                .all(|note| !note.starts_with(USER_NOTE_PREFIX))
+        );
+    }
+
+    #[test]
+    fn the_comparison_ignores_the_recorded_meta_notes() {
+        let mut baseline = recorded_baseline();
+        baseline.meta.notes = vec![
+            "note: a load annotation".to_owned(),
+            "bench: a generated note".to_owned(),
+        ];
+        let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert_eq!(report.explanations(), 0);
+    }
+
+    #[test]
+    fn a_frame_class_change_or_a_missing_startup_section_fails_the_comparison() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            if record.name == "E5_fixture" {
+                record.frame_class = Some("none".to_owned());
+            }
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.frame_class_mismatches.len(), 1);
+        assert!(report.failures() >= 1);
+
+        let mut empty_startup = baseline;
+        empty_startup.startup = PerfBaseline::skeleton().startup;
+        let report = compare(&empty_startup, &measured_full(), Some(overhead(0.0)));
+        assert_eq!(
+            report.missing_startup,
+            [
+                "present_basis",
+                "cold",
+                "warm",
+                "first_frame_missing_glyphs",
+                "first_frame_total_glyphs",
+                "first_frame_rasterized"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_gpu_section_compares_the_adapter_name_the_static_values_and_the_timings() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.gpu.adapter_name = Some("NVIDIA GeForce RTX 5080".to_owned());
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            report.adapter_mismatch,
+            Some((
+                "Microsoft Basic Render Driver".to_owned(),
+                "NVIDIA GeForce RTX 5080".to_owned()
+            ))
+        );
+        measured.gpu.adapter_name = Some("Microsoft Basic Render Driver".to_owned());
+        measured.gpu.fill_sweep[0].bytes_px = Some(560.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.static_mismatches.len(), 1);
+        assert_eq!(report.static_mismatches[0].field, "bytes_px");
+        measured.gpu.fill_sweep[0].bytes_px = Some(128.0);
+        measured.gpu.fill_sweep[0].gpu_ns_p50 = Some(580_000);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(report
+            .rows
+            .iter()
+            .any(|row| row.metric == Metric::GpuNsP50 && row.verdict == ComparisonVerdict::Fail));
+    }
+
+    #[test]
+    fn an_empty_baseline_section_or_a_missing_overhead_sample_fails_the_comparison() {
+        let mut baseline = recorded_baseline();
+        baseline.scenes.benchmarks.clear();
+        baseline.memory.benchmarks.clear();
+        baseline.gpu.fill_sweep.clear();
+        let report = compare(&baseline, &measured_full(), None);
+        assert_eq!(report.empty_sections, ["scenes", "memory", "gpu"]);
+        assert!(report.missing_overhead);
+        assert_eq!(report.failures(), 4);
+    }
+
+    #[test]
+    fn an_unrecorded_or_invalid_metric_fails_and_a_measured_name_outside_the_baseline_is_a_note() {
+        let mut measured = measured_full();
+        measured
+            .criterion
+            .push(record("extra_benchmark", Some(10.0), Some(11.0)));
+        measured.scenes[0].p50_ns = None;
+        let report = compare(&recorded_baseline(), &measured, Some(overhead(0.0)));
+        assert_eq!(report.unbaselined.len(), 1);
+        assert_eq!(report.invalid.len(), 1);
+        let mut unrecorded = recorded_baseline();
+        unrecorded.criterion.benchmarks[0].p50_ns = None;
+        let report = compare(&unrecorded, &measured_full(), Some(overhead(0.0)));
+        assert_eq!(report.unrecorded.len(), 1);
+    }
+
+    #[test]
+    fn the_duration_and_byte_formatters_pick_a_readable_unit() {
+        assert_eq!(format_duration_ns(500.12), "500.12 ns");
+        assert_eq!(format_duration_ns(11_260.0), "11.260 µs");
+        assert_eq!(format_duration_ns(1_510_000.0), "1.5100 ms");
+        assert_eq!(format_duration_ns(1_500_000_000.0), "1.5000 s");
+        assert_eq!(format_bytes(512.0), "512 B");
+        assert_eq!(format_bytes(1_500_000.0), "1.50 MB");
+    }
+
+    #[test]
+    fn the_overhead_args_filter_the_benchmark_and_pair_the_two_builds() {
+        assert_eq!(
+            overhead_args(&[], "p0-overhead-anchor-0", false),
+            [
+                "bench",
+                "-p",
+                "ui_core",
+                "--no-default-features",
+                "--bench",
+                "perf",
+                "--",
+                "frame_full_10k",
+                "--save-baseline",
+                "p0-overhead-anchor-0"
+            ]
+        );
+        assert_eq!(
+            overhead_args(&["perf-probe"], "p0-overhead-anchor-0", true),
+            [
+                "bench",
+                "-p",
+                "ui_core",
+                "--no-default-features",
+                "--features",
+                "perf-probe",
+                "--bench",
+                "perf",
+                "--",
+                "frame_full_10k",
+                "--baseline",
+                "p0-overhead-anchor-0"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_sample_set_yields_no_overhead_row() {
+        assert_eq!(overhead_row(&[], Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn the_medians_handle_even_and_odd_counts() {
+        assert_eq!(median_f64(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median_f64(&[4.0, 1.0, 2.0, 3.0]), Some(2.5));
+        assert_eq!(median_f64(&[]), None);
+        assert_eq!(median_u64(&[4, 1, 2, 3]), Some(2));
+        assert_eq!(median_u64(&[5, 1, 3]), Some(3));
+        assert_eq!(median_u32(&[10, 20, 30]), Some(20));
+        assert_eq!(median_u32(&[]), None);
+    }
+}

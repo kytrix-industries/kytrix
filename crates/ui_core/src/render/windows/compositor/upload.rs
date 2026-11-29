@@ -15,6 +15,7 @@ use crate::{
     render::{
         frame::{FramePayload, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         retire::GpuResourceHandle,
+        stats::InstanceUpload,
         windows::{
             device::{SharedGpu, init_error_from},
             queue::CommandStream,
@@ -160,7 +161,7 @@ pub(super) fn write_uploads(
     sequence: u64,
     slot: usize,
     payload: &FramePayload,
-) -> Result<(u32, u32), EngineError> {
+) -> Result<InstanceUpload, EngineError> {
     let instance_count = payload.instance_count();
     let clips = payload.clips();
     let clip_count = clips.len() as u32;
@@ -193,6 +194,8 @@ pub(super) fn write_uploads(
     }
 
     let full = mirror.prepare(slot, payload);
+    #[cfg(feature = "perf-probe")]
+    let uploaded = InstanceUpload::uploaded_bytes(full, instance_count, mirror.writes());
     let instance_ptr = arena.slots[slot].instance_ptr;
     unsafe {
         if full {
@@ -216,7 +219,10 @@ pub(super) fn write_uploads(
         );
     }
     mirror.finish(slot);
-    Ok((instance_count, clip_count))
+    let upload = InstanceUpload::new(instance_count, clip_count);
+    #[cfg(feature = "perf-probe")]
+    let upload = upload.with_uploaded_bytes(uploaded);
+    Ok(upload)
 }
 
 pub(super) fn map_upload(resource: &ID3D12Resource) -> Result<*mut u8, EngineError> {

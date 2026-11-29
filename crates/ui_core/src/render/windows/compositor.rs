@@ -14,6 +14,8 @@ use windows::Win32::{
 use crate::paint::instance::InstanceBuffer;
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::compositor::Plan;
+#[cfg(feature = "perf-probe")]
+use crate::render::timer::GpuTimings;
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::windows::readback::{Readback, ReadbackImage};
 use crate::{
@@ -25,6 +27,7 @@ use crate::{
         compositor::{DamageRects, FramePlan},
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         retire::GpuResourceHandle,
+        stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample},
         windows::{
             atlas::{AtlasUploads, SharedAtlas},
@@ -94,6 +97,10 @@ pub(crate) struct GpuRenderer {
     op_buckets: OpBuckets,
     last_sequence: u64,
     scale: f32,
+    #[cfg(feature = "perf-probe")]
+    observed_stats: RenderStats,
+    #[cfg(feature = "perf-probe")]
+    observed_timings: Option<GpuTimings>,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
 }
@@ -105,7 +112,7 @@ impl GpuRenderer {
         Self::with_shared(SharedGpu::process()?, size)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn new_warp_offscreen(size: (u32, u32)) -> Result<Self, EngineError> {
         Self::with_shared(SharedGpu::process_warp()?, size)
     }
@@ -242,6 +249,10 @@ impl GpuRenderer {
             op_buckets: OpBuckets::new(),
             last_sequence: 0,
             scale: 1.0,
+            #[cfg(feature = "perf-probe")]
+            observed_stats: RenderStats::default(),
+            #[cfg(feature = "perf-probe")]
+            observed_timings: None,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
         })
@@ -400,7 +411,36 @@ impl GpuRenderer {
         }
         let (recorded, slot) = self.submit_recorded(slot, index, payload, frame, timings)?;
         self.finish_sync(slot, timings)?;
+        #[cfg(feature = "perf-probe")]
+        {
+            let mut stats = recorded.stats;
+            stats.frame = Some(index);
+            self.note_observation(stats, timings);
+            Ok(stats)
+        }
+        #[cfg(not(feature = "perf-probe"))]
         Ok(recorded.stats)
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn observed_stats(&self) -> RenderStats {
+        self.observed_stats
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn observed_timings(&self) -> Option<GpuTimings> {
+        self.observed_timings
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn adapter_name(&self) -> smol_str::SmolStr {
+        self.shared.adapter_name()
+    }
+
+    #[cfg(feature = "perf-probe")]
+    fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
+        self.observed_stats = stats;
+        self.observed_timings = timings.gpu_timings();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -670,7 +710,7 @@ impl UploadArena {
         sequence: u64,
         slot: usize,
         payload: &FramePayload,
-    ) -> Result<(u32, u32), EngineError> {
+    ) -> Result<InstanceUpload, EngineError> {
         upload::write_uploads(self, mirror, shared, stream, sequence, slot, payload)
     }
 }

@@ -1,11 +1,34 @@
 #[cfg(feature = "test-support")]
 use super::FrameIndex;
-#[cfg(any(feature = "test-support", feature = "hud"))]
+#[cfg(any(feature = "test-support", feature = "hud", feature = "perf-probe"))]
 use super::Window;
-#[cfg(feature = "hud")]
+#[cfg(any(feature = "hud", feature = "perf-probe"))]
 use crate::render::frame::FrameFeedback;
+#[cfg(feature = "perf-probe")]
+use crate::render::{RenderStats, timer::GpuTimings};
 #[cfg(feature = "test-support")]
 use crate::test_support::record::{FrameRecord, FrameStats};
+
+#[cfg(feature = "perf-probe")]
+pub(crate) fn render_stats(window: &Window) -> RenderStats {
+    match window.renderer.as_ref() {
+        Some(renderer) => renderer.render_stats(),
+        None => RenderStats::default(),
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+pub(crate) fn gpu_timings(window: &Window) -> Option<GpuTimings> {
+    window.renderer.as_ref()?.gpu_timings()
+}
+
+#[cfg(feature = "perf-probe")]
+pub(crate) fn note_frame_feedback(window: &mut Window, feedback: &FrameFeedback) {
+    let mut stats = feedback.stats;
+    stats.frame = Some(feedback.index);
+    let timings = GpuTimings::from_samples(feedback.index, &feedback.samples);
+    window.apply_frame_feedback(feedback.index, stats, timings);
+}
 
 #[cfg(feature = "test-support")]
 pub(crate) fn record(window: &Window) -> Option<&FrameRecord> {
@@ -169,7 +192,7 @@ mod tests {
             stats: RenderStats {
                 draw_calls,
                 instances,
-                geometry_uploaded_bytes: 0,
+                ..RenderStats::default()
             },
             samples: Vec::new(),
             completed_at: Instant::now(),
@@ -225,5 +248,21 @@ mod tests {
             ),
             (0, 0, 0, None)
         );
+    }
+}
+
+#[cfg(all(test, feature = "perf-probe"))]
+mod probe_tests {
+    use super::{gpu_timings, render_stats};
+    use crate::{
+        render::RenderStats,
+        window::{Window, WindowId, WindowOptions},
+    };
+
+    #[test]
+    fn a_window_without_a_renderer_has_no_observation() {
+        let window = Window::new(WindowId::from_raw(1), WindowOptions::default());
+        assert_eq!(render_stats(&window), RenderStats::default());
+        assert_eq!(gpu_timings(&window), None);
     }
 }

@@ -29,6 +29,7 @@ use crate::{
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         frame::{FramePayload, FrameSlot},
         retire::GpuResourceHandle,
+        stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::{ROOT_UNIFORM_DWORDS, RootUniform},
         windows::{
@@ -274,8 +275,8 @@ pub(super) fn record(
     timings: &mut FrameTimings,
     frame_started: Instant,
 ) -> Result<RecordedFrame, EngineError> {
-    let (_instance_count, _clip_count) = if recorder.prime {
-        (0, 0)
+    let upload = if recorder.prime {
+        InstanceUpload::default()
     } else {
         let written = recorder.upload.write(
             recorder.mirror,
@@ -290,9 +291,9 @@ pub(super) fn record(
             recorder.descriptors.base(),
             slot.index,
             recorder.upload.slot(slot.index).instances(),
-            written.0,
+            written.instances,
             recorder.upload.slot(slot.index).clips(),
-            written.1,
+            written.clips,
         );
         written
     };
@@ -528,11 +529,20 @@ pub(super) fn record(
         }
     }
 
+    #[cfg(not(feature = "perf-probe"))]
+    let _ = upload;
+
     Ok(RecordedFrame {
         stats: RenderStats {
             draw_calls,
             instances: payload.drawn_instances(),
+            #[cfg(feature = "perf-probe")]
+            instance_bytes_uploaded: upload.instance_bytes,
             geometry_uploaded_bytes,
+            #[cfg(feature = "perf-probe")]
+            clip_ops: upload.clips,
+            #[cfg(feature = "perf-probe")]
+            frame: None,
         },
         present,
     })
