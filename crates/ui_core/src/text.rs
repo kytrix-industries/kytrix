@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 
 use crate::{
     math::{DevicePixelRatio, LogicalPx, LogicalRect, LogicalSize, px},
-    paint::{color::Color, primitive::PositionedGlyph},
+    paint::{color::Color, primitive::GlyphQuad},
     resources::ResourceId,
 };
 
@@ -14,6 +14,7 @@ pub(crate) mod cache;
 pub(crate) mod context;
 pub(crate) mod fast_path;
 pub(crate) mod inline_flow;
+pub(crate) mod keys;
 pub(crate) mod raster;
 pub(crate) mod shape;
 
@@ -655,6 +656,118 @@ impl TextContent {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RunHeader {
+    pub color: Option<Color>,
+    pub quads: std::sync::Arc<[GlyphQuad]>,
+    pub flags: u8,
+}
+
+pub(crate) const RUN_FLAG_BLANK: u8 = 1;
+
+impl RunHeader {
+    pub(crate) fn new(color: Option<Color>, quads: std::sync::Arc<[GlyphQuad]>) -> Self {
+        let flags = if quads.iter().any(|quad| quad.is_blank()) {
+            RUN_FLAG_BLANK
+        } else {
+            0
+        };
+        Self {
+            color,
+            quads,
+            flags,
+        }
+    }
+
+    pub(crate) fn has_blank(&self) -> bool {
+        self.flags & RUN_FLAG_BLANK != 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedTextRun {
+    pub range: Range<usize>,
+    pub color: Color,
+    pub decorations: TextDecorations,
+    pub background: Option<TextBackground>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedTextStyle {
+    pub color: Color,
+    pub size: LogicalPx,
+    pub decorations: TextDecorations,
+    pub background: Option<TextBackground>,
+    pub max_lines: Option<u16>,
+    pub overflow: TextOverflow,
+    pub runs: Box<[ResolvedTextRun]>,
+}
+
+impl ResolvedTextStyle {
+    pub(crate) fn new(style: &TextStyle, runs: &[TextRun]) -> Self {
+        Self {
+            color: style.color,
+            size: style.size,
+            decorations: style.decorations(),
+            background: style.background(),
+            max_lines: style.max_lines(),
+            overflow: style.overflow(),
+            runs: runs
+                .iter()
+                .map(|run| ResolvedTextRun {
+                    range: run.range.clone(),
+                    color: run.style.color,
+                    decorations: run.style.decorations(),
+                    background: run.style.background(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn color_at(&self, range: &Range<usize>) -> Color {
+        self.runs
+            .iter()
+            .find(|run| run.range.start <= range.start && range.start < run.range.end)
+            .map_or(self.color, |run| run.color)
+    }
+
+    pub(crate) fn decorations_at(
+        &self,
+        source: crate::text::shape::StyleSource,
+    ) -> TextDecorations {
+        match source {
+            crate::text::shape::StyleSource::Base => self.decorations,
+            crate::text::shape::StyleSource::Run(index) => self
+                .runs
+                .get(usize::from(index))
+                .map_or(self.decorations, |run| run.decorations),
+        }
+    }
+
+    pub(crate) fn color_for(&self, source: crate::text::shape::StyleSource) -> Color {
+        match source {
+            crate::text::shape::StyleSource::Base => self.color,
+            crate::text::shape::StyleSource::Run(index) => self
+                .runs
+                .get(usize::from(index))
+                .map_or(self.color, |run| run.color),
+        }
+    }
+
+    pub(crate) fn background_for(
+        &self,
+        source: crate::text::shape::StyleSource,
+    ) -> Option<TextBackground> {
+        match source {
+            crate::text::shape::StyleSource::Base => self.background,
+            crate::text::shape::StyleSource::Run(index) => self
+                .runs
+                .get(usize::from(index))
+                .and_then(|run| run.background),
+        }
+    }
+}
+
 fn normalize_runs(text: &str, runs: impl IntoIterator<Item = TextRun>) -> (Vec<TextRun>, usize) {
     let mut normalized = Vec::with_capacity(4);
     let mut altered = 0usize;
@@ -807,6 +920,7 @@ pub(crate) struct ShapedLine {
 }
 
 impl ShapedLine {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn empty(
         text: SmolStr,
@@ -834,6 +948,7 @@ impl ShapedLine {
         LogicalSize::new(self.width, self.height)
     }
 
+    #[cfg(test)]
     pub(crate) fn glyph_runs(&self) -> impl Iterator<Item = &ShapedGlyphRun> + '_ {
         self.lines.iter().flat_map(|line| {
             line.items.iter().filter_map(|item| match item {
@@ -890,7 +1005,42 @@ pub(crate) enum ShapedTextItem {
 pub(crate) struct ShapedGlyphRun {
     pub color: Color,
     pub text_range: Range<usize>,
-    pub glyphs: Vec<PositionedGlyph>,
+    pub quads: std::sync::Arc<[GlyphQuad]>,
+}
+
+impl ShapedGlyphRun {
+    pub(crate) fn new(
+        color: Color,
+        text_range: Range<usize>,
+        quads: std::sync::Arc<[GlyphQuad]>,
+    ) -> Self {
+        Self {
+            color,
+            text_range,
+            quads,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.quads.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.quads.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn positioned_glyphs(
+        &self,
+        scale: DevicePixelRatio,
+    ) -> impl Iterator<Item = crate::paint::primitive::PositionedGlyph> + '_ {
+        self.quads
+            .iter()
+            .copied()
+            .map(move |quad| quad.positioned(scale, 0, 0))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -922,6 +1072,7 @@ pub struct TextLayoutReport {
     pub atlas_evictions: usize,
     pub skipped_glyphs: usize,
     pub skipped_color_glyphs: usize,
+    pub deferred_glyphs: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -254,29 +254,12 @@ fn readback(renderer: &mut GpuRenderer) -> Result<SnapshotImage, EngineError> {
 }
 
 fn upload_atlases(app: &App, renderer: &mut GpuRenderer) {
-    let (glyph_page, glyph_pixels) = app.glyph_page_pixels();
-    renderer.queue_atlas_upload(
-        AtlasKind::Glyph,
-        0,
-        crate::render::AtlasArraySpec {
-            page: glyph_page.0,
-            layers: 1,
-        },
-        glyph_pixels,
-        DirtyRects::full(),
+    upload_glyph_layers(renderer, AtlasKind::Glyph, &app.glyph_page_pixels_all());
+    upload_glyph_layers(
+        renderer,
+        AtlasKind::ColorGlyph,
+        &app.color_glyph_page_pixels_all(),
     );
-    if let Some((color_page, color_pixels)) = app.color_glyph_page_pixels() {
-        renderer.queue_atlas_upload(
-            AtlasKind::ColorGlyph,
-            0,
-            crate::render::AtlasArraySpec {
-                page: color_page.0,
-                layers: 1,
-            },
-            color_pixels,
-            DirtyRects::full(),
-        );
-    }
     let image_pages = app.resource_page_pixels_all();
     let image_layers = u32::try_from(image_pages.len()).expect("image page count fits u32");
     for (layer, (image_page, image_pixels)) in image_pages.into_iter().enumerate() {
@@ -288,6 +271,26 @@ fn upload_atlases(app: &App, renderer: &mut GpuRenderer) {
                 layers: image_layers,
             },
             image_pixels.to_vec(),
+            DirtyRects::full(),
+        );
+    }
+}
+
+fn upload_glyph_layers(
+    renderer: &mut GpuRenderer,
+    kind: AtlasKind,
+    pages: &[((u32, u32), Vec<u8>)],
+) {
+    let layers = u32::try_from(pages.len()).expect("glyph page count fits u32");
+    for (layer, (page, pixels)) in pages.iter().enumerate() {
+        renderer.queue_atlas_upload(
+            kind,
+            u16::try_from(layer).expect("glyph layer fits u16"),
+            crate::render::AtlasArraySpec {
+                page: page.0,
+                layers,
+            },
+            pixels.clone(),
             DirtyRects::full(),
         );
     }

@@ -248,7 +248,7 @@ fn non_empty_editable_text_measures_its_content_width() {
         .text_line(node)
         .expect("行快照");
     assert!(
-        line.glyph_runs().any(|run| !run.glyphs.is_empty()),
+        line.glyph_runs().any(|run| !run.is_empty()),
         "可编辑文本必须走通光栅化出字形"
     );
 }
@@ -367,6 +367,7 @@ fn metrics_queries_reuse_the_break_memo_without_reshaping() {
         .tree()
         .text_slot(node)
         .expect("文本槽")
+        .layout()
         .shaped()
         .layout_breaks();
     let first = app.text_edit_metrics(window, node).expect("度量");
@@ -378,6 +379,7 @@ fn metrics_queries_reuse_the_break_memo_without_reshaping() {
         .tree()
         .text_slot(node)
         .expect("文本槽")
+        .layout()
         .shaped()
         .layout_breaks();
     assert_eq!(
@@ -595,8 +597,7 @@ fn metrics_report_the_final_layout_for_an_auto_width_capped_node() {
         .expect("窗口存在")
         .tree()
         .text_line(node)
-        .expect("行快照")
-        .clone();
+        .expect("行快照");
     assert!(metrics.line_count > 1, "max_width 120 必须断行");
     assert_eq!(
         metrics.line_count,
@@ -2708,8 +2709,6 @@ fn digit_only_editable_text_still_edits_through_the_parley_layout() {
 
 #[test]
 fn editable_nodes_never_reuse_a_cached_simple_snapshot_of_equal_text() {
-    use std::rc::Rc;
-
     let (_rt, mut app, window) = new_app();
     let plain = {
         let w = app.window_mut(window).expect("窗口");
@@ -2722,7 +2721,7 @@ fn editable_nodes_never_reuse_a_cached_simple_snapshot_of_equal_text() {
     frame(&mut app, window);
     let plain_shaped = {
         let tree = app.window(window).expect("窗口").tree();
-        Rc::clone(tree.text_slot(plain).expect("普通文本槽").shaped())
+        std::sync::Arc::clone(tree.text_slot(plain).expect("普通文本槽").layout().shaped())
     };
     assert!(
         plain_shaped.is_simple(),
@@ -2749,10 +2748,15 @@ fn editable_nodes_never_reuse_a_cached_simple_snapshot_of_equal_text() {
     assert!(app.set_focus(window, Some(node)));
     let editable_shaped = {
         let tree = app.window(window).expect("窗口").tree();
-        Rc::clone(tree.text_slot(node).expect("可编辑文本槽").shaped())
+        std::sync::Arc::clone(
+            tree.text_slot(node)
+                .expect("可编辑文本槽")
+                .layout()
+                .shaped(),
+        )
     };
     assert!(
-        !Rc::ptr_eq(&plain_shaped, &editable_shaped),
+        !std::sync::Arc::ptr_eq(&plain_shaped, &editable_shaped),
         "editable 必须拿到独立的 parley 快照"
     );
     assert!(
@@ -4616,7 +4620,7 @@ fn composition_underline_rects_sit_below_the_baseline_with_clause_thickness() {
     let metrics = app.text_edit_metrics(window, node).expect("度量");
     let baseline = metrics.first_baseline.expect("首行基线");
     let tree = app.window(window).expect("窗口存在").tree();
-    let shaped = tree.text_slot(node).expect("文本槽位").shaped();
+    let shaped = tree.text_slot(node).expect("文本槽位").layout().shaped();
     let width = tree.text_layout_width(node).expect("布局宽度");
     let ranges = tree
         .editable(node)
@@ -7230,7 +7234,7 @@ fn consumed_keys_are_cleared_by_focus_loss_and_window_close() {
 }
 
 #[test]
-fn stale_text_relayout_is_debounced_per_atlas_generation() {
+fn invalidate_text_line_reports_whether_a_text_slot_was_invalidated() {
     let (_rt, mut app, window) = new_app();
     let node = mount_editable(
         &mut app,
@@ -7240,20 +7244,17 @@ fn stale_text_relayout_is_debounced_per_atlas_generation() {
         "abc",
     );
     frame(&mut app, window);
-    let generations = (app.atlas.generation(), app.glyph_atlas.color_generation());
     let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+    let root = tree.root();
     assert!(
-        tree.request_text_line_relayout(node, generations),
-        "同一图集代际下的首次失效必须请求重排"
+        !tree.invalidate_text_line(root),
+        "非文本节点没有可失效的文本槽"
     );
     assert!(
-        !tree.request_text_line_relayout(node, generations),
-        "同一代际内重复失效（逐 tile LRU 抖动）不得反复请求"
+        tree.invalidate_text_line(node),
+        "文本节点的失效必须生效并返回 true"
     );
-    assert!(
-        tree.request_text_line_relayout(node, (generations.0.wrapping_add(1), generations.1)),
-        "图集代际变化后必须重新允许请求"
-    );
+    assert_eq!(tree.text_layout_dirty_len(), 1, "失效必须进入重排队列");
 }
 
 #[test]
@@ -7357,19 +7358,24 @@ fn shaped_line_advances(app: &App, window: WindowId, node: NodeId) -> Vec<Logica
 }
 
 fn shaped_line_right_edges(app: &App, window: WindowId, node: NodeId) -> Vec<LogicalPx> {
-    app.window(window)
+    let shaped = app
+        .window(window)
         .expect("窗口存在")
         .tree()
         .text_line(node)
-        .expect("行快照")
+        .expect("行快照");
+    let scale = shaped.scale;
+    shaped
         .lines
         .iter()
         .map(|line| {
             line.items
                 .iter()
                 .flat_map(|item| match item {
-                    crate::text::ShapedTextItem::GlyphRun(run) => run.glyphs.iter(),
-                    crate::text::ShapedTextItem::InlineBox(_) => [].iter(),
+                    crate::text::ShapedTextItem::GlyphRun(run) => {
+                        run.positioned_glyphs(scale).collect::<Vec<_>>()
+                    }
+                    crate::text::ShapedTextItem::InlineBox(_) => Vec::new(),
                 })
                 .fold(LogicalPx::ZERO, |right, glyph| {
                     right.max(glyph.position.x + glyph.size.width)
@@ -7501,9 +7507,9 @@ fn break_word_multiline_keeps_latin_words_whole() {
         .expect("窗口存在")
         .tree()
         .text_line(node)
-        .expect("行快照")
-        .clone();
+        .expect("行快照");
     assert_eq!(shaped.lines.len(), metrics.line_count);
+    let scale = shaped.scale;
     for line in &shaped.lines {
         assert!(
             line.text_range.end == text.len() || text.as_bytes()[line.text_range.end - 1] == b' ',
@@ -7514,8 +7520,10 @@ fn break_word_multiline_keeps_latin_words_whole() {
             .items
             .iter()
             .flat_map(|item| match item {
-                crate::text::ShapedTextItem::GlyphRun(run) => run.glyphs.iter(),
-                crate::text::ShapedTextItem::InlineBox(_) => [].iter(),
+                crate::text::ShapedTextItem::GlyphRun(run) => {
+                    run.positioned_glyphs(scale).collect::<Vec<_>>()
+                }
+                crate::text::ShapedTextItem::InlineBox(_) => Vec::new(),
             })
             .map(|glyph| glyph.position.x + glyph.size.width)
             .collect();

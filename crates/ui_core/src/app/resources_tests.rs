@@ -42,11 +42,14 @@ fn png_rgba(rgba: [u8; 4]) -> Vec<u8> {
     out.into_inner()
 }
 
-#[cfg(windows)]
-fn glyph_spec(page: u32) -> AtlasArraySpec {
-    AtlasArraySpec { page, layers: 1 }
+fn mount_glyph_text(app: &mut App, window: WindowId) {
+    let root = app.window(window).expect("window").tree().root();
+    let _ = NodeBuilder::text("Ag", crate::text::TextStyle::new(px(14.0)))
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("text");
+    let _ = app.frame(window).expect("frame").expect("headless frame");
 }
-
 fn native_tile(app: &App, image: crate::resources::ResourceImage) -> AtlasTile {
     image
         .variant_for(app.resources(), crate::math::DeviceSize::new(dp(1), dp(1)))
@@ -132,7 +135,7 @@ fn atlas_upload_without_renderers_keeps_windows_unsynced() {
     app.upload_atlas_pages();
     app.upload_atlas_pages();
     let target = app.window(window).expect("window");
-    assert!(!target.glyph_page_received());
+    assert!(!target.glyph_layer_received(0));
     assert!(!target.image_page_received());
     assert_eq!(app.resources().len(), 1, "上传不影响缓存内容");
 }
@@ -177,11 +180,12 @@ fn atlas_pages_are_broadcast_to_every_window() {
         .expect("offscreen renderer");
 
     let _ = app.resources.insert(&png()).expect("insert");
+    mount_glyph_text(&mut app, first);
     app.upload_atlas_pages();
 
     for window in [first, second] {
         let target = app.window(window).expect("window");
-        assert!(target.glyph_page_received(), "字形页必须广播到每个窗口");
+        assert!(target.glyph_layer_received(0), "字形页必须广播到每个窗口");
         assert!(target.image_page_received(), "图片页必须广播到每个窗口");
     }
 
@@ -194,7 +198,7 @@ fn atlas_pages_are_broadcast_to_every_window() {
 #[cfg(windows)]
 #[test]
 fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
-    use crate::{math::DeviceRect, paint::atlas::AtlasKind, render::DirtyRects};
+    use crate::paint::atlas::AtlasKind;
 
     let _guard = crate::render::windows::device::gpu_test_lock();
     let (_rt, mut app, first) = setup();
@@ -209,34 +213,16 @@ fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
             .enable_offscreen_renderer()
             .expect("offscreen renderer");
     }
-    let page = app.atlas.page().0;
-    app.glyph_page_extent = Some(page);
-    app.glyph_page = vec![0u8; (page * page) as usize];
-    for window in [first, second] {
-        app.window_mut(window)
-            .expect("window")
-            .mark_atlas_page_received(AtlasKind::Glyph, glyph_spec(page));
-    }
-    let full = DirtyRects::full();
-    assert!(
-        app.window_mut(second).expect("second").queue_atlas_upload(
-            AtlasKind::Glyph,
-            0,
-            glyph_spec(page),
-            &vec![0u8; (page * page) as usize],
-            full,
-        ),
-        "offscreen 渲染器必须接受入队"
-    );
+    mount_glyph_text(&mut app, first);
+    assert!(app.glyph_atlas.page_count() > 0, "前置：字形页已建立");
     assert!(
         !app.window(second)
             .expect("second")
             .atlas_idle(AtlasKind::Glyph),
-        "入队之后、录制之前必须是忙的"
+        "广播上传之后，还没提交帧的第二窗口必须是忙的"
     );
 
-    let frame_dirty = DeviceRect::new(dp(0), dp(0), dp(i32::MAX), dp(4));
-    app.pending_dirty.mark(frame_dirty);
+    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
     assert!(
@@ -250,31 +236,33 @@ fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
         .window(second)
         .expect("second")
         .atlas_rects(AtlasKind::Glyph, 0);
-    assert_eq!(second_rects.rects().len(), 1);
-    assert_eq!(
-        second_rects.rects()[0],
-        frame_dirty,
+    assert!(
+        !second_rects.is_empty(),
         "忙窗口必须把这一帧的脏矩形攒在自己的队列里"
-    );
-    assert_eq!(
-        second_rects.byte_count(page, 1),
-        4 * page as usize,
-        "攒住的载荷只覆盖 4 行（页宽 × 4），不是整页"
     );
 }
 
 #[test]
 fn a_page_change_rebuilds_the_glyph_page_buffer_from_zero() {
-    let (_rt, mut app, _window) = setup();
-    app.glyph_page = vec![0xFF; 512 * 512];
-    app.glyph_page_extent = Some(512);
-    assert!(app.atlas.grow());
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, window);
+    app.upload_atlas_pages();
+    assert!(app.glyph_atlas.page_count() > 0, "前置：字形页已建立");
+    let extent = app.glyph_atlas.page_extent();
+    app.glyph_pages[0] = vec![0xFF; (extent * extent) as usize];
 
+    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
-    assert_eq!(app.glyph_page.len(), 1024 * 1024);
+    let next = app.glyph_atlas.page_extent();
+    assert_eq!(next, extent, "强制重建保持同一页尺寸档");
+    assert_eq!(app.glyph_pages[0].len(), (next * next) as usize);
     assert!(
-        app.glyph_page.iter().all(|byte| *byte == 0),
+        !app.glyph_pages[0].iter().all(|byte| *byte == 0xFF),
         "旧页字节不得残留在新页缓冲里"
     );
 }
@@ -282,7 +270,7 @@ fn a_page_change_rebuilds_the_glyph_page_buffer_from_zero() {
 #[cfg(windows)]
 #[test]
 fn a_deferred_atlas_frame_requests_a_follow_up() {
-    use crate::{math::DeviceRect, paint::atlas::AtlasKind, render::DirtyRects};
+    use crate::{paint::atlas::AtlasKind, render::DirtyRects};
 
     let _guard = crate::render::windows::device::gpu_test_lock();
     let (_rt, mut app, window) = setup();
@@ -290,23 +278,22 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
         .expect("window")
         .enable_offscreen_renderer()
         .expect("offscreen renderer");
-    let page = app.atlas.page().0;
-    app.glyph_page_extent = Some(page);
-    app.glyph_page = vec![0u8; (page * page) as usize];
-    app.window_mut(window)
-        .expect("window")
-        .mark_atlas_page_received(AtlasKind::Glyph, glyph_spec(page));
-    let full = DirtyRects::full();
-    assert!(app.window_mut(window).expect("window").queue_atlas_upload(
-        AtlasKind::Glyph,
-        0,
-        glyph_spec(page),
-        &vec![0u8; (page * page) as usize],
-        full,
-    ));
+    mount_glyph_text(&mut app, window);
+    app.upload_atlas_pages();
+    let page = app.glyph_atlas.page_extent();
+    let layers = u32::from(app.glyph_atlas.page_count());
+    assert!(
+        app.window_mut(window).expect("window").queue_atlas_upload(
+            AtlasKind::Glyph,
+            0,
+            AtlasArraySpec { page, layers },
+            &vec![0u8; (page * page) as usize],
+            DirtyRects::full(),
+        ),
+        "offscreen 渲染器必须接受入队"
+    );
+    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.window_mut(window).expect("window").request_repaint();
-    app.pending_dirty
-        .mark(DeviceRect::new(dp(0), dp(0), dp(i32::MAX), dp(4)));
 
     let _ = app.frame(window).expect("frame").expect("ok");
     assert!(
@@ -330,13 +317,7 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
 fn a_late_renderer_receives_the_current_glyph_page() {
     let _guard = crate::render::windows::device::gpu_test_lock();
     let (_rt, mut app, window) = setup();
-    let root = app.window(window).expect("window").tree().root();
-    let _text = NodeBuilder::text("Ag", crate::text::TextStyle::new(px(14.0)))
-        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
-        .build(app.window_mut(window).expect("window").tree_mut(), root)
-        .expect("text");
-    let _ = app.frame(window).expect("frame").expect("headless frame");
-
+    mount_glyph_text(&mut app, window);
     app.window_mut(window)
         .expect("window")
         .enable_offscreen_renderer()
@@ -344,7 +325,11 @@ fn a_late_renderer_receives_the_current_glyph_page() {
     app.upload_atlas_pages();
 
     assert!(
-        app.glyph_page.iter().any(|byte| *byte != 0),
+        app.window(window).expect("window").glyph_layer_received(0),
+        "晚挂上的渲染器必须拿到当前字形页"
+    );
+    assert!(
+        app.glyph_pages.iter().flatten().any(|byte| *byte != 0),
         "晚挂上的渲染器必须拿到当前字形页，而不是空页"
     );
 }

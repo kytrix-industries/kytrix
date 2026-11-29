@@ -2032,9 +2032,11 @@ impl LaneEncoder<'_> {
         glyph: &crate::paint::primitive::PositionedGlyph,
         offset: LogicalPoint,
     ) {
-        debug_assert_eq!(
-            glyph.tile.page, 0,
-            "glyph atlas tile must live in texture array layer 0"
+        debug_assert!(
+            u32::from(glyph.tile.page) < u32::from(crate::paint::atlas::MAX_GLYPH_PAGES),
+            "glyph atlas tile page {} out of range (MAX_GLYPH_PAGES={})",
+            glyph.tile.page,
+            crate::paint::atlas::MAX_GLYPH_PAGES
         );
         debug_assert!(
             glyph.tile.atlas.is_glyph(),
@@ -2059,7 +2061,12 @@ impl LaneEncoder<'_> {
             color0: color0.to_array(),
             color1: [0.0; 4],
             params0: [0.0; 4],
-            params1: [self.clip_index(), 0.0, kind, self.clip_depth()],
+            params1: [
+                self.clip_index(),
+                f32::from(glyph.tile.page),
+                kind,
+                self.clip_depth(),
+            ],
             uv: glyph.tile.uv(),
             clip_rect: self.clip_rect(),
         };

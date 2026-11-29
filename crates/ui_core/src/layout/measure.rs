@@ -46,7 +46,7 @@ pub(crate) fn compute_leaf(tree: &mut NodeTree, node: NodeId, inputs: LayoutInpu
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     use crate::{
         error::EngineError,
@@ -474,7 +474,7 @@ mod tests {
             "Definite(w) 的测量宽不得超过可用宽：{measured:?}（w={width}）"
         );
 
-        let measure_shaped = Rc::clone(&shaped);
+        let measure_shaped = Arc::clone(&shaped);
         let mut tree = NodeTree::new();
         let root = tree.root();
         {

@@ -4,7 +4,8 @@ pub mod profile;
 
 pub(crate) use probe::{
     IdleReason, StageGuard, apply_observation, apply_timings, atlas_sample_due, attach_atlas,
-    begin_frame, finish, forget_window, mark, note_idle_reason, note_instance_reencoded,
-    note_paint_counts, note_stage, promote_class,
+    begin_frame, finish, forget_window, mark, note_compose_counts, note_idle_reason,
+    note_instance_reencoded, note_order_work, note_paint_counts, note_paint_lanes, note_stage,
+    note_text_stale, note_text_work, promote_class,
 };
 pub(crate) use profile::{FrameClass, FrameProfile, FrameProfiles, Segment};

@@ -5,14 +5,10 @@ use smol_str::SmolStr;
 use unicode_linebreak::linebreaks;
 
 use super::{
-    ShapedGlyphRun, ShapedLine, ShapedTextItem, ShapedTextLine, TextAlign, TextDirection,
-    TextStyle,
-    raster::{GlyphVariation, split_subpixel_x},
+    TextAlign, TextDirection, TextStyle,
+    shape::{GlyphLayout, LayoutGlyph, LayoutGlyphRun, LayoutItem, LayoutLine},
 };
-use crate::{
-    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, physical_px, px},
-    paint::{color::Color, primitive::PositionedGlyph},
-};
+use crate::math::{LogicalPx, LogicalRect, LogicalSize, px};
 
 pub(crate) const ALPHABET: [char; 17] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', ',', '+', '-', '%', '/', ':',
@@ -136,72 +132,52 @@ impl SimpleShaped {
         ))
     }
 
-    pub(crate) fn rasterize(
+    pub(crate) fn layout(
         &self,
         text: SmolStr,
         style: &TextStyle,
-        color: Color,
-        ctx: &mut super::shape::RasterCtx<'_>,
         layout_offset: LogicalPx,
-    ) -> Result<ShapedLine, crate::error::EngineError> {
-        let ppem = ctx.scale.to_physical(style.size).value().clamp(1.0, 512.0);
-        let variation = GlyphVariation::of(&self.variation_coords, self.synthesis, ppem);
+        shaped: &std::sync::Arc<crate::text::shape::ShapedText>,
+    ) -> GlyphLayout {
         let baseline = self.metrics.baseline;
-        let mut glyphs = Vec::with_capacity(self.glyphs.len());
-        for glyph in &self.glyphs {
-            let (base_x, subpixel_x) =
-                split_subpixel_x(ctx.scale.to_physical(glyph.x + layout_offset).value());
-            let tile = ctx.glyph_atlas.ensure(
-                ctx.raster,
-                ctx.atlas,
-                &self.font,
-                glyph.glyph,
-                ppem,
-                subpixel_x,
-                Some(&variation),
-            )?;
-            let Some(tile) = tile else {
-                continue;
-            };
-            let origin_x = base_x + tile.left as f32;
-            let origin_y = ctx.scale.to_physical(baseline).value().round() - tile.top as f32;
-            glyphs.push(PositionedGlyph {
-                tile: tile.tile,
-                position: LogicalPoint::new(
-                    ctx.scale.to_logical(physical_px(origin_x)),
-                    ctx.scale.to_logical(physical_px(origin_y)),
-                ),
-                size: LogicalSize::new(
-                    ctx.scale.to_logical(physical_px(tile.width as f32)),
-                    ctx.scale.to_logical(physical_px(tile.height as f32)),
-                ),
-            });
-        }
-        let line = ShapedTextLine {
+        let glyphs = self
+            .glyphs
+            .iter()
+            .map(|glyph| LayoutGlyph {
+                id: glyph.glyph,
+                x: glyph.x + layout_offset,
+                y: baseline,
+            })
+            .collect();
+        let line = LayoutLine {
             text_range: 0..text.len(),
             baseline,
+            offset: LogicalPx::ZERO,
             line_top: LogicalPx::ZERO,
             line_height: self.metrics.line_height,
             advance: self.width,
-            items: vec![ShapedTextItem::GlyphRun(ShapedGlyphRun {
-                color,
+            items: vec![LayoutItem::GlyphRun(LayoutGlyphRun {
                 text_range: 0..text.len(),
+                font: self.font.clone(),
+                font_size: style.size,
+                variation_coords: self.variation_coords.clone(),
+                synthesis: self.synthesis,
                 glyphs,
             })],
             decorations: Vec::new(),
             backgrounds: Vec::new(),
+            clipped: false,
         };
-        Ok(ShapedLine {
+        GlyphLayout {
             text,
             lines: vec![line],
             width: self.width,
             height: self.metrics.line_height,
             first_baseline: Some(baseline),
-            atlas_generation: ctx.generation,
-            color_atlas_generation: ctx.glyph_atlas.color_generation(),
-            font_stack_version: 0,
-            scale: ctx.scale,
-        })
+            font_stack_version: 1,
+            diagnostics: Vec::new(),
+            shaped: std::sync::Arc::clone(shaped),
+        }
     }
 }
 
@@ -746,7 +722,7 @@ mod tests {
     }
 
     fn parley_snapshot_glyphs(shaped: &shape::ShapedText) -> (Vec<(u32, f32, f32)>, f32, f32) {
-        let layout = shaped.layout();
+        let layout = shaped.parley_layout();
         let mut glyphs = Vec::new();
         for line in layout.lines() {
             for item in line.items() {

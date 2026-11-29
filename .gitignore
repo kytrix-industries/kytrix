@@ -19,5 +19,6 @@
 !.docs/perf-redesign/research-new-libs.md
 !.docs/perf-redesign/research-node-tree.md
 !.docs/perf-redesign/research-web.md
+!.docs/perf-redesign/decision-log.md
 **/.DS_Store
 tools/source-id.txt

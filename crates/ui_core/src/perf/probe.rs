@@ -148,6 +148,10 @@ pub(crate) fn note_elapsed(segment: Segment, elapsed: std::time::Duration) {
             Segment::Pre => &mut profile.pre_ns,
             Segment::Styles => &mut profile.styles_ns,
             Segment::Text => &mut profile.text_ns,
+            Segment::TextFanout => &mut profile.text_fanout_ns,
+            Segment::TextShape => &mut profile.text_shape_ns,
+            Segment::TextRegen => &mut profile.text_regen_ns,
+            Segment::TextUpload => &mut profile.text_upload_ns,
             Segment::Layout => &mut profile.layout_ns,
             Segment::Paint => &mut profile.paint_ns,
             Segment::Order => &mut profile.order_ns,
@@ -212,6 +216,106 @@ pub(crate) fn note_paint_counts(scanned: usize, emitted: usize) {
         let profile = &mut probe.profile;
         profile.paint_scanned = Some(profile.paint_scanned.unwrap_or(0).saturating_add(scanned));
         profile.paint_emitted = Some(profile.paint_emitted.unwrap_or(0).saturating_add(emitted));
+    });
+}
+
+pub(crate) fn note_order_work(splice_roots: usize, touched: usize, released: usize, rebuilt: bool) {
+    let splice_roots = u32::try_from(splice_roots).unwrap_or(u32::MAX);
+    let touched = u32::try_from(touched).unwrap_or(u32::MAX);
+    let released = u32::try_from(released).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.paint_order_splice_roots = Some(splice_roots);
+        profile.paint_order_touched = Some(touched);
+        profile.paint_order_released = Some(released);
+        profile.paint_order_rebuild = Some(profile.paint_order_rebuild.unwrap_or(false) || rebuilt);
+    });
+}
+
+pub(crate) fn note_compose_counts(encoded_lanes: usize, reused_segments: usize) {
+    let encoded = u32::try_from(encoded_lanes).unwrap_or(u32::MAX);
+    let reused = u32::try_from(reused_segments).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.encoded_lanes = Some(encoded);
+        profile.reused_segments = Some(reused);
+    });
+}
+
+pub(crate) fn note_paint_lanes(created: usize, cleared: usize) {
+    let created = u32::try_from(created).unwrap_or(u32::MAX);
+    let cleared = u32::try_from(cleared).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.paint_lanes_created = Some(
+            profile
+                .paint_lanes_created
+                .unwrap_or(0)
+                .saturating_add(created),
+        );
+        profile.paint_lanes_cleared = Some(
+            profile
+                .paint_lanes_cleared
+                .unwrap_or(0)
+                .saturating_add(cleared),
+        );
+    });
+}
+
+pub(crate) fn note_text_work(shaped: usize, laid: usize, reused: usize, rasterized: usize) {
+    let shaped = u32::try_from(shaped).unwrap_or(u32::MAX);
+    let laid = u32::try_from(laid).unwrap_or(u32::MAX);
+    let reused = u32::try_from(reused).unwrap_or(u32::MAX);
+    let rasterized = u32::try_from(rasterized).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.text_shaped = Some(profile.text_shaped.unwrap_or(0).saturating_add(shaped));
+        profile.text_laid = Some(profile.text_laid.unwrap_or(0).saturating_add(laid));
+        profile.text_reused = Some(profile.text_reused.unwrap_or(0).saturating_add(reused));
+        profile.text_rasterized = Some(
+            profile
+                .text_rasterized
+                .unwrap_or(0)
+                .saturating_add(rasterized),
+        );
+    });
+}
+
+pub(crate) fn note_text_stale(stale: usize) {
+    let stale = u32::try_from(stale).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.text_stale = Some(profile.text_stale.unwrap_or(0).saturating_add(stale));
     });
 }
 
@@ -310,6 +414,19 @@ fn atlas_profile(atlas: &GlyphAtlasSnapshot) -> AtlasProfile {
         eviction_epoch: atlas.eviction_epoch,
         total_rasters: atlas.total_rasters,
         total_evictions: atlas.total_evictions,
+        pages: atlas.page_count,
+        color_pages: atlas.color_page_count,
+        atlas_epoch: atlas.atlas_epoch,
+        color_atlas_epoch: atlas.color_atlas_epoch,
+        page_epoch: atlas.page_epoch,
+        total_misses: atlas.total_misses,
+        total_page_opens: atlas.total_page_opens,
+        total_epoch_bumps: atlas.total_epoch_bumps,
+        total_fanout: atlas.total_fanout,
+        sample_rasters: atlas.sample.rasters,
+        sample_misses: atlas.sample.misses,
+        sample_evictions: atlas.sample.evictions,
+        sample_fanout: atlas.sample.fanout,
     }
 }
 
@@ -430,6 +547,23 @@ mod tests {
             color_used_bytes: 0,
             color_tiles: 0,
             color_generation: 0,
+            page_count: 1,
+            color_page_count: 1,
+            atlas_epoch: 2,
+            color_atlas_epoch: 0,
+            page_epoch: 2,
+            total_misses: 3,
+            total_page_opens: 0,
+            total_epoch_bumps: 0,
+            total_fanout: 0,
+            sample: crate::text::atlas::GlyphFrameStats {
+                rasters: 6,
+                misses: 2,
+                evictions: 1,
+                page_opens: 0,
+                epoch_bumps: 0,
+                fanout: 0,
+            },
         }
     }
 

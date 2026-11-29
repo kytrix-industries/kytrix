@@ -1,5 +1,7 @@
 pub const MAX_IMAGE_PAGES: u16 = 4;
 
+pub const MAX_GLYPH_PAGES: u16 = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AtlasKind {

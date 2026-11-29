@@ -652,6 +652,57 @@ fn text_band_scenario(
     );
     reporter.add_frame(label, &samples, profile_metrics(&fixture), &note);
 }
+#[cfg(all(windows, feature = "perf-probe"))]
+fn e8b_upload_warp(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut fixture = Fixture::new(handle, VIEWPORT);
+    let root = fixture.root();
+    let value = mount_text_band(&mut fixture, root, 1_000, false, 11.0);
+    fixture.frames(2);
+    if fixture
+        .app
+        .window_mut(fixture.window)
+        .expect("window")
+        .enable_warp_offscreen_renderer()
+        .is_err()
+    {
+        eprintln!("scenes: WARP 离屏 renderer 不可用，E8b_upload_warp 不输出（上传门禁只 NOTE）");
+        return;
+    }
+    let mut samples = Samples::with_capacity(2);
+    let mut metrics = None;
+    for toggle in 0..2usize {
+        let next = if toggle.is_multiple_of(2) {
+            SmolStr::new_static("Kytrix benchmark 0123")
+        } else {
+            SmolStr::new_static("Kytrix benchmark 3210")
+        };
+        fixture.tag_bulk();
+        fixture.app.write(&value, next);
+        let started = Instant::now();
+        fixture.frame();
+        samples.add_ns(nanos(started.elapsed()));
+        metrics = Some(profile_metrics(&fixture));
+    }
+    let metrics = metrics.expect("两帧上传探针");
+    let Some(uploaded) = metrics.uploaded_bytes else {
+        eprintln!("scenes: WARP 离屏帧未回填上传字节，E8b_upload_warp 不输出（上传门禁只 NOTE）");
+        return;
+    };
+    assert!(
+        uploaded <= 4_600_000,
+        "P2a 上传门禁：≤4.6 MB/帧（实际 {uploaded} B）"
+    );
+    reporter.add_frame(
+        "E8b_upload_warp",
+        &samples,
+        metrics,
+        &format!(
+            "1k 重复文本全变 + WARP 离屏同步渲染，只测上传、不计时（samples=2）；上传 {uploaded} B/帧（instance+geometry），门禁 ≤4.6 MB；{}",
+            capture_profile(&fixture)
+        ),
+    );
+}
+
 fn e10_table_200x8(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
@@ -1185,39 +1236,248 @@ fn e16_fanout(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         &format!("10k 兄弟整帧 DFS; {}", capture_profile(&fixture)),
     );
 }
-fn e17_atlas_fanout(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+#[cfg(feature = "perf-probe")]
+fn e4b_dpr_text(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
-    let value = mount_text_band(&mut fixture, root, 1_000, true, 11.0);
-    let _ = mount_boxes(&mut fixture, 9_000);
+    let _ = mount_boxes(&mut fixture, 2_000);
+    let _ = mount_text_band(&mut fixture, root, 500, true, 11.0);
     fixture.frames(2);
-    let value = black_box(value);
-    let mut toggle = 0usize;
-    let samples = Meter::new().measure(|| {
-        toggle += 1;
-        let family = if toggle.is_multiple_of(2) {
-            "Segoe UI"
-        } else {
-            "Tahoma"
-        };
-        fixture.app.set_font_stack(FontStack::new([family]));
+    let one = ui_core::math::DevicePixelRatio::ONE;
+    let one_five = ui_core::math::DevicePixelRatio::new(1.5).expect("dpr");
+    let mut samples = Samples::with_capacity(40);
+    let mut worst_pending = 0usize;
+    let (_initial_pending, total_text) = fixture.app.text_pending_for_probe();
+    let mut worst_switch = 0u64;
+    let mut toggles = 0usize;
+    let mut alloc_calls = 0u64;
+    let mut alloc_bytes = 0u64;
+    let mut metrics;
+    loop {
+        toggles += 1;
         fixture
             .app
-            .write(&value, SmolStr::new_static("Kytrix benchmark 0123"));
+            .window_mut(fixture.window)
+            .expect("window")
+            .set_device_pixel_ratio(if toggles % 2 == 1 { one_five } else { one });
+        fixture.tag_bulk();
+        let before = alloc::snapshot();
+        let started = Instant::now();
         fixture.frame();
-        black_box(toggle);
-    });
-    let note = format!(
-        "1k 文本 + 9k 非文本；set_font_stack 触发 font_epoch bump ⇒ atlas clear + 全文本重光栅（非真 atlas 淘汰换代，真代际留 P2a；dirty_chunks==1000 断言属 P2a/P3b）; {}",
-        capture_profile(&fixture)
+        let switch_ns = nanos(started.elapsed());
+        let after = alloc::snapshot();
+        metrics = Some(profile_metrics(&fixture));
+        samples.add_ns(switch_ns);
+        worst_switch = worst_switch.max(switch_ns);
+        if let (Some(before), Some(after)) = (before, after) {
+            let delta = after.delta(before);
+            alloc_calls = alloc_calls.saturating_add(delta.alloc_calls);
+            alloc_bytes = alloc_bytes.saturating_add(delta.alloc_bytes);
+        }
+        for _ in 1..5 {
+            fixture.frame();
+        }
+        let (pending, _) = fixture.app.text_pending_for_probe();
+        worst_pending = worst_pending.max(pending);
+        if samples.summary().samples >= 40 {
+            break;
+        }
+    }
+    let rounds = u64::try_from(samples.summary().samples).expect("samples");
+    samples.set_allocs(alloc_calls / rounds, alloc_bytes / rounds);
+    let mut metrics = metrics.expect("至少一帧");
+    let complete = if total_text == 0 {
+        100.0
+    } else {
+        100.0 * (total_text.saturating_sub(worst_pending)) as f64 / total_text as f64
+    };
+    assert!(
+        complete >= 90.0,
+        "DPR 切换后 5 帧内文本完整度必须 ≥90%（实际 {complete:.1}%，pending {worst_pending}/{total_text}）"
     );
+    assert!(
+        worst_switch <= 10_000_000,
+        "DPR 切换首帧必须 ≤10ms（最坏 {:.2} ms）",
+        worst_switch as f64 / 1_000_000.0
+    );
+    metrics.text_pending = Some(u32::try_from(worst_pending).unwrap_or(u32::MAX));
+    metrics.text_complete = Some(complete.floor().clamp(0.0, 100.0) as u32);
     reporter.add_frame(
-        "E17_atlas_fanout",
+        "E4b_dpr_500_text_5frames",
         &samples,
-        profile_metrics(&fixture),
-        &note,
+        metrics,
+        &format!(
+            "DPR 1.0<->1.5 + 2k 盒子 + 500 唯一文本；计时帧 = 每次 DPR 切换首帧（最坏 {:.2} ms），随后 4 帧补齐，5 帧终点 pending 文本节点最坏 {worst_pending}/{total_text}（完整度 {complete:.1}%，断言 ≥90% 且首帧 ≤10ms）；{}",
+            worst_switch as f64 / 1_000_000.0,
+            capture_profile(&fixture)
+        ),
     );
 }
+
+fn e17a_atlas_inplace_rebuild(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut fixture = Fixture::new(handle, VIEWPORT);
+    let root = fixture.root();
+    let _ = mount_text_band(&mut fixture, root, 1_000, true, 11.0);
+    let _ = mount_boxes(&mut fixture, 9_000);
+    fixture.frames(2);
+    let (_pending, text_nodes) = fixture.app.text_pending_for_probe();
+    assert_eq!(text_nodes, 1_000, "前置：1k 文本节点 / 9k 非文本");
+    let mut samples = Samples::with_capacity(40);
+    let mut worst_fanout = 0u32;
+    let mut worst_epochs = 0u32;
+    for index in 0..48usize {
+        assert!(
+            fixture
+                .app
+                .force_atlas_rebuild(ui_core::paint::atlas::AtlasKind::Glyph),
+            "同尺寸原位重建必须成功"
+        );
+        fixture.tag_bulk();
+        let started = Instant::now();
+        fixture.frame();
+        let elapsed = nanos(started.elapsed());
+        let profile = window_profile(&fixture).expect("换代帧必须回填 profile");
+        assert_eq!(
+            profile.atlas_fanout,
+            Some(1_000),
+            "换代帧扇出必须恰好 1k 文本节点"
+        );
+        assert_eq!(profile.atlas_epoch_bumps, Some(1), "单帧只允许 1 次换代");
+        assert_eq!(profile.paint_scanned, Some(1_000), "9k 非文本不得被扫描");
+        assert_eq!(profile.paint_emitted, Some(1_000), "必须发射 1k 文本 lane");
+        assert_eq!(profile.text_laid.unwrap_or(0), 0, "tile 原位不得重解析");
+        assert_eq!(
+            profile.text_reused.unwrap_or(0),
+            1_000,
+            "tile 原位必须全部复用（不 resolve/emit/raster）"
+        );
+        if index >= 8 {
+            samples.add_ns(elapsed);
+            worst_fanout = worst_fanout.max(profile.atlas_fanout.unwrap_or(0));
+            worst_epochs = worst_epochs.max(profile.atlas_epoch_bumps.unwrap_or(0));
+        }
+    }
+    let mut metrics = profile_metrics(&fixture);
+    metrics.atlas_fanout = Some(worst_fanout);
+    metrics.atlas_epoch_bumps = Some(worst_epochs);
+    reporter.add_frame(
+        "E17a_atlas_inplace_rebuild",
+        &samples,
+        metrics,
+        &format!(
+            "1k 唯一文本 + 9k 非文本；每轮同 extent 原位重建 1 次（tile 不移动），单帧 fanout 最坏 {worst_fanout}、epoch bump 最坏 {worst_epochs}，scanned=emitted=1000，全部行只 bump generation 复用；目标 p50≤3.66ms；{}",
+            capture_profile(&fixture)
+        ),
+    );
+}
+
+fn mount_size_bands(
+    fixture: &mut Fixture,
+    parent: NodeId,
+    rows_per_band: usize,
+    sizes: &[f32],
+) -> Signal<SmolStr> {
+    let value = fixture
+        .app
+        .signal(SmolStr::new_static("Kytrix benchmark 0123"));
+    let tree = fixture.tree_mut();
+    for (band, size) in sizes.iter().copied().enumerate() {
+        let style = text_style(size);
+        for row in 0..rows_per_band {
+            let index = band * rows_per_band + row;
+            let x = (index % 8) as f32 * 96.0;
+            let y = (index / 8) as f32 * 16.0;
+            let source = value;
+            NodeBuilder::text(format_smolstr!("row {index} item"), style.clone())
+                .layout_override(rect(x, y, 94.0, 14.0))
+                .bind_text(move |cx| format_smolstr!("row {index} {}", *cx.read(&source)))
+                .build(tree, parent)
+                .expect("size band cell");
+        }
+    }
+    value
+}
+
+fn e17b_atlas_page_evict(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    const BANDS: [f32; 8] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0];
+    let mut fixture = Fixture::new(handle, VIEWPORT);
+    let root = fixture.root();
+    let _ = mount_size_bands(&mut fixture, root, 125, &BANDS);
+    let _ = mount_boxes(&mut fixture, 9_000);
+    fixture.frames(3);
+    let pages = fixture.app.atlas_page_count();
+    assert_eq!(
+        pages, 8,
+        "前置：8 个 ppem 必须各占一页（页级淘汰的真实多页图集），实际 {pages}"
+    );
+    let mut samples = Samples::with_capacity(40);
+    let mut worst_fanout = 0u32;
+    let mut worst_epochs = 0u32;
+    let mut worst_laid = 0u32;
+    let mut worst_reused = u32::MAX;
+    let mut page_epoch = fixture
+        .app
+        .glyph_atlas_page_epoch_for_probe(ui_core::paint::atlas::AtlasKind::Glyph, 0)
+        .expect("page 0 epoch");
+    for index in 0..48usize {
+        assert!(
+            fixture
+                .app
+                .evict_glyph_atlas_page_for_probe(ui_core::paint::atlas::AtlasKind::Glyph, 0),
+            "真实页淘汰必须成功"
+        );
+        let next_epoch = fixture
+            .app
+            .glyph_atlas_page_epoch_for_probe(ui_core::paint::atlas::AtlasKind::Glyph, 0)
+            .expect("page 0 epoch");
+        assert_ne!(next_epoch, page_epoch, "页淘汰必须换代");
+        page_epoch = next_epoch;
+        fixture.tag_bulk();
+        let started = Instant::now();
+        fixture.frame();
+        let elapsed = nanos(started.elapsed());
+        let profile = window_profile(&fixture).expect("换代帧必须回填 profile");
+        assert_eq!(
+            profile.atlas_fanout,
+            Some(1_000),
+            "换代帧扇出必须恰好 1k 文本节点"
+        );
+        assert_eq!(profile.atlas_epoch_bumps, Some(1), "单帧只允许 1 次换代");
+        assert_eq!(profile.paint_scanned, Some(1_000), "9k 非文本不得被扫描");
+        assert_eq!(profile.paint_emitted, Some(1_000), "必须发射 1k 文本 lane");
+        let laid = profile.text_laid.unwrap_or(0);
+        let reused = profile.text_reused.unwrap_or(0);
+        assert_eq!(laid + reused, 1_000, "1k 文本行必须全部命中或回落");
+        assert!(
+            laid <= 250,
+            "只有引用被淘汰页的行回落（1/8 页 ⇒ ≤250 行），实际 {laid}"
+        );
+        assert!(
+            reused >= 750,
+            "其余行必须命中缓存复用（不 resolve/emit/raster），实际 {reused}"
+        );
+        if index >= 8 {
+            samples.add_ns(elapsed);
+            worst_fanout = worst_fanout.max(profile.atlas_fanout.unwrap_or(0));
+            worst_epochs = worst_epochs.max(profile.atlas_epoch_bumps.unwrap_or(0));
+            worst_laid = worst_laid.max(laid);
+            worst_reused = worst_reused.min(reused);
+        }
+    }
+    let mut metrics = profile_metrics(&fixture);
+    metrics.atlas_fanout = Some(worst_fanout);
+    metrics.atlas_epoch_bumps = Some(worst_epochs);
+    reporter.add_frame(
+        "E17b_atlas_page_evict",
+        &samples,
+        metrics,
+        &format!(
+            "1k 唯一文本（8 个 ppem 各 1 页，共 {pages} 页）+ 9k 非文本；每轮真实淘汰 page 0（tile 移动+换代），单帧 fanout 最坏 {worst_fanout}、epoch bump 最坏 {worst_epochs}；page 局部性：回落行最坏 {worst_laid}/1000（期望 125），复用行最少 {worst_reused}/1000；目标 p50≤3.66ms；{}",
+            capture_profile(&fixture)
+        ),
+    );
+}
+
 fn e18_popup_list_scroll(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
@@ -2310,16 +2570,20 @@ fn animation_batch(fixture: &mut Fixture) -> (u64, u64, Option<FrameProfile>) {
     }
     (elapsed, frames, last)
 }
-const SCENES: [&str; 28] = [
+const SCENES: [&str; 34] = [
     "e1",
     "e2",
     "e2_criterion",
     "e3",
     "e4a",
+    "e4b",
     "e5",
     "e6",
     "e7",
     "e8",
+    "e8a",
+    "e8b",
+    "e8b_upload_warp",
     "e9",
     "e10",
     "e11",
@@ -2328,6 +2592,8 @@ const SCENES: [&str; 28] = [
     "e14",
     "e16",
     "e17",
+    "e17a",
+    "e17b",
     "e18",
     "g1",
     "g2",
@@ -2386,6 +2652,10 @@ fn main() {
     if selected("e4a") {
         e4a_dpr(&handle, &mut reporter);
     }
+    #[cfg(feature = "perf-probe")]
+    if selected("e4b") {
+        e4b_dpr_text(&handle, &mut reporter);
+    }
     if selected("e5") {
         e5_scroll_1px(&handle, &mut reporter);
     }
@@ -2395,9 +2665,15 @@ fn main() {
     if selected("e7") {
         e7_text_320(&handle, &mut reporter);
     }
-    if selected("e8") {
+    if selected("e8") || selected("e8a") {
         text_band_scenario(&handle, &mut reporter, "E8a_text_1k_unique", 1_000, true);
+    }
+    if selected("e8") || selected("e8b") {
         text_band_scenario(&handle, &mut reporter, "E8b_text_1k_repeat", 1_000, false);
+    }
+    #[cfg(all(windows, feature = "perf-probe"))]
+    if selected("e8b") || selected("e8b_upload_warp") {
+        e8b_upload_warp(&handle, &mut reporter);
     }
     if selected("e9") {
         text_band_scenario(&handle, &mut reporter, "E9_text_5k_stress", 5_000, true);
@@ -2421,8 +2697,11 @@ fn main() {
     if selected("e16") {
         e16_fanout(&handle, &mut reporter);
     }
-    if selected("e17") {
-        e17_atlas_fanout(&handle, &mut reporter);
+    if selected("e17") || selected("e17a") {
+        e17a_atlas_inplace_rebuild(&handle, &mut reporter);
+    }
+    if selected("e17") || selected("e17b") {
+        e17b_atlas_page_evict(&handle, &mut reporter);
     }
     if selected("e18") {
         e18_popup_list_scroll(&handle, &mut reporter);

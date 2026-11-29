@@ -1,126 +1,181 @@
-use std::{
-    collections::VecDeque,
-    hash::{Hash, Hasher},
+use std::{hash::Hash, mem::size_of};
+
+use smallvec::SmallVec;
+
+pub(crate) use crate::text::keys::ShapeKey;
+use crate::text::{
+    keys::{GlyphDataKey, LayoutKey},
+    shape::{GlyphLayout, LayoutItem, ShapedText},
 };
 
-use ahash::AHasher;
+const SHAPE_CACHE_BUDGET: usize = 8 * 1024 * 1024;
+const LAYOUT_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+const GLYPH_CACHE_BUDGET: usize = 8 * 1024 * 1024;
 
-use super::{TextContent, color_bits, shape::ShapedText};
+const NIL: u32 = u32::MAX;
 
-const ENTRY_LIMIT: usize = 1024;
-const BYTE_BUDGET: usize = 16 * 1024 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ShapeKey {
-    text_hash: u64,
-    text_len: u32,
-    style_hash: u64,
-    font_stack_version: u32,
-    parley_only: bool,
-}
-
-impl ShapeKey {
-    pub(crate) fn new(content: &TextContent, font_stack_version: u32) -> Self {
-        Self::with_parley_only(content, font_stack_version, false)
-    }
-
-    pub(crate) fn parley_only(content: &TextContent, font_stack_version: u32) -> Self {
-        Self::with_parley_only(content, font_stack_version, true)
-    }
-
-    fn with_parley_only(content: &TextContent, font_stack_version: u32, parley_only: bool) -> Self {
-        let mut text_hasher = AHasher::default();
-        text_hasher.write(content.text.as_bytes());
-        let mut style_hasher = AHasher::default();
-        content.style.hash_into(&mut style_hasher);
-        content.runs().len().hash(&mut style_hasher);
-        for run in content.runs() {
-            run.range.start.hash(&mut style_hasher);
-            run.range.end.hash(&mut style_hasher);
-            run.style.hash_into(&mut style_hasher);
-            color_bits(run.style.color).hash(&mut style_hasher);
-        }
-        content.normalized_runs().hash(&mut style_hasher);
-        for inline in content.inline_boxes.iter() {
-            inline.id.hash(&mut style_hasher);
-            inline.index.hash(&mut style_hasher);
-            inline.size.width.value().to_bits().hash(&mut style_hasher);
-            inline.size.height.value().to_bits().hash(&mut style_hasher);
-            inline
-                .baseline
-                .map(|baseline| baseline.value().to_bits())
-                .hash(&mut style_hasher);
-            (inline.align as u8).hash(&mut style_hasher);
-        }
-        Self {
-            text_hash: text_hasher.finish(),
-            text_len: content.text.len() as u32,
-            style_hash: style_hasher.finish(),
-            font_stack_version,
-            parley_only,
-        }
-    }
-}
-
-pub(crate) struct ShapeCache {
-    entries: ahash::HashMap<ShapeKey, Entry>,
-    order: VecDeque<ShapeKey>,
+struct Node<K, V> {
+    key: K,
+    value: Option<V>,
     bytes: usize,
-    byte_budget: usize,
+    prev: u32,
+    next: u32,
 }
 
-struct Entry {
-    shaped: std::rc::Rc<ShapedText>,
+pub(crate) struct LruCache<K, V> {
+    entries: ahash::HashMap<K, u32>,
+    nodes: Vec<Option<Node<K, V>>>,
+    free: Vec<u32>,
+    head: u32,
+    tail: u32,
     bytes: usize,
+    budget: usize,
+    #[cfg(test)]
+    steps: u64,
 }
 
-impl ShapeCache {
-    pub(crate) fn new() -> Self {
+impl<K: Hash + Eq + Clone, V> LruCache<K, V> {
+    fn new(budget: usize) -> Self {
         Self {
             entries: ahash::HashMap::default(),
-            order: VecDeque::with_capacity(ENTRY_LIMIT / 4),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NIL,
+            tail: NIL,
             bytes: 0,
-            byte_budget: BYTE_BUDGET,
+            budget,
+            #[cfg(test)]
+            steps: 0,
         }
     }
 
-    pub(crate) fn get(&mut self, key: &ShapeKey) -> Option<std::rc::Rc<ShapedText>> {
-        let shaped = self.entries.get(key)?.shaped.clone();
-        if let Some(offset) = self
-            .order
-            .iter()
-            .rev()
-            .position(|candidate| candidate == key)
-        {
-            let index = self.order.len() - 1 - offset;
-            self.order.remove(index);
-        }
-        self.order.push_back(*key);
-        Some(shaped)
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        let index = *self.entries.get(key)?;
+        self.detach(index);
+        self.attach_front(index);
+        self.nodes[index as usize]
+            .as_ref()
+            .and_then(|node| node.value.as_ref())
     }
 
-    pub(crate) fn insert(&mut self, key: ShapeKey, shaped: std::rc::Rc<ShapedText>) {
-        let bytes = shaped.approx_bytes();
-        if let Some(old) = self.entries.insert(key, Entry { shaped, bytes }) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        } else {
-            self.order.push_back(key);
-        }
-        self.bytes = self.bytes.saturating_add(bytes);
-        while self.entries.len() > ENTRY_LIMIT || self.bytes > self.byte_budget {
-            let Some(evicted) = self.order.pop_front() else {
-                break;
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
+        if let Some(index) = self.entries.get(&key).copied() {
+            self.detach(index);
+            let old = {
+                let node = self.node_mut(index);
+                let old = node.bytes;
+                node.bytes = bytes;
+                node.value = Some(value);
+                old
             };
-            if let Some(entry) = self.entries.remove(&evicted) {
-                self.bytes = self.bytes.saturating_sub(entry.bytes);
-            }
+            self.bytes = self.bytes.saturating_sub(old).saturating_add(bytes);
+            self.attach_front(index);
+        } else {
+            let index = self.allocate(key, value, bytes);
+            self.attach_front(index);
+            self.bytes = self.bytes.saturating_add(bytes);
         }
+        self.trim();
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = NIL;
+        self.tail = NIL;
         self.bytes = 0;
+    }
+
+    fn allocate(&mut self, key: K, value: V, bytes: usize) -> u32 {
+        let index = match self.free.pop() {
+            Some(index) => index,
+            None => {
+                let index = u32::try_from(self.nodes.len()).expect("cache node index fits u32");
+                self.nodes.push(None);
+                index
+            }
+        };
+        self.nodes[index as usize] = Some(Node {
+            key: key.clone(),
+            value: Some(value),
+            bytes,
+            prev: NIL,
+            next: NIL,
+        });
+        self.entries.insert(key, index);
+        index
+    }
+
+    fn trim(&mut self) {
+        while self.bytes > self.budget {
+            let tail = self.tail;
+            if tail == NIL {
+                break;
+            }
+            self.evict(tail);
+        }
+    }
+
+    fn evict(&mut self, index: u32) {
+        let key = self.node(index).key.clone();
+        self.entries.remove(&key);
+        self.detach(index);
+        let bytes = self.node(index).bytes;
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.nodes[index as usize] = None;
+        self.free.push(index);
+    }
+
+    fn detach(&mut self, index: u32) {
+        #[cfg(test)]
+        {
+            self.steps = self.steps.saturating_add(1);
+        }
+        let (prev, next) = {
+            let node = self.node(index);
+            (node.prev, node.next)
+        };
+        if prev == NIL {
+            self.head = next;
+        } else {
+            self.node_mut(prev).next = next;
+        }
+        if next == NIL {
+            self.tail = prev;
+        } else {
+            self.node_mut(next).prev = prev;
+        }
+        let node = self.node_mut(index);
+        node.prev = NIL;
+        node.next = NIL;
+    }
+
+    fn attach_front(&mut self, index: u32) {
+        let head = self.head;
+        {
+            let node = self.node_mut(index);
+            node.prev = NIL;
+            node.next = head;
+        }
+        if head == NIL {
+            self.tail = index;
+        } else {
+            self.node_mut(head).prev = index;
+        }
+        self.head = index;
+    }
+
+    fn node(&self, index: u32) -> &Node<K, V> {
+        self.nodes[index as usize]
+            .as_ref()
+            .expect("cache node index is live")
+    }
+
+    fn node_mut(&mut self, index: u32) -> &mut Node<K, V> {
+        self.nodes[index as usize]
+            .as_mut()
+            .expect("cache node index is live")
     }
 
     #[cfg(test)]
@@ -132,360 +187,285 @@ impl ShapeCache {
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
+
+    #[cfg(test)]
+    pub(crate) fn take_steps(&mut self) -> u64 {
+        core::mem::take(&mut self.steps)
+    }
+}
+
+pub(crate) struct ShapeCache {
+    entries: LruCache<ShapeKey, std::sync::Arc<ShapedText>>,
+}
+
+impl ShapeCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: LruCache::new(SHAPE_CACHE_BUDGET),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &ShapeKey) -> Option<std::sync::Arc<ShapedText>> {
+        self.entries.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, key: ShapeKey, shaped: std::sync::Arc<ShapedText>) {
+        let bytes = shaped.approx_bytes();
+        self.entries.insert(key, shaped, bytes);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.entries.bytes()
+    }
+}
+
+pub(crate) struct GlyphText {
+    pub layout: std::sync::Arc<GlyphLayout>,
+    pub runs: SmallVec<[std::sync::Arc<[crate::paint::primitive::GlyphQuad]>; 1]>,
+    pub pages: SmallVec<[crate::text::atlas::GlyphPageRef; 2]>,
+    pub atlas_epoch: u32,
+    pub color_atlas_epoch: u32,
+}
+
+impl GlyphText {
+    pub(crate) fn glyph_count(&self) -> usize {
+        self.runs.iter().map(|quads| quads.len()).sum()
+    }
+
+    pub(crate) fn live_in(&self, glyph_atlas: &crate::text::atlas::GlyphAtlasPages) -> bool {
+        if self.pages.is_empty() {
+            glyph_atlas.atlas_epoch() == self.atlas_epoch
+                && glyph_atlas.color_atlas_epoch() == self.color_atlas_epoch
+        } else {
+            glyph_atlas.pages_live(&self.pages)
+        }
+    }
+}
+
+pub(crate) struct TextCache {
+    layouts: LruCache<LayoutKey, std::sync::Arc<GlyphLayout>>,
+    glyphs: LruCache<GlyphDataKey, std::sync::Arc<GlyphText>>,
+}
+
+impl TextCache {
+    pub(crate) fn new() -> Self {
+        Self::with_budgets(LAYOUT_CACHE_BUDGET, GLYPH_CACHE_BUDGET)
+    }
+
+    fn with_budgets(layout_budget: usize, glyph_budget: usize) -> Self {
+        Self {
+            layouts: LruCache::new(layout_budget),
+            glyphs: LruCache::new(glyph_budget),
+        }
+    }
+
+    pub(crate) fn get_layout(&mut self, key: &LayoutKey) -> Option<std::sync::Arc<GlyphLayout>> {
+        self.layouts.get(key).cloned()
+    }
+
+    pub(crate) fn insert_layout(&mut self, key: LayoutKey, layout: std::sync::Arc<GlyphLayout>) {
+        let bytes = layout_bytes(&layout);
+        self.layouts.insert(key, layout, bytes);
+    }
+
+    pub(crate) fn get_glyphs(&mut self, key: &GlyphDataKey) -> Option<std::sync::Arc<GlyphText>> {
+        self.glyphs.get(key).cloned()
+    }
+
+    pub(crate) fn insert_glyphs(&mut self, key: GlyphDataKey, text: std::sync::Arc<GlyphText>) {
+        let bytes = glyph_bytes(&text);
+        self.glyphs.insert(key, text, bytes);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.layouts.clear();
+        self.glyphs.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layout_len(&self) -> usize {
+        self.layouts.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glyph_len(&self) -> usize {
+        self.glyphs.len()
+    }
+}
+
+fn layout_bytes(layout: &GlyphLayout) -> usize {
+    let mut glyphs = 0usize;
+    let mut items = 0usize;
+    let mut decorations = 0usize;
+    let mut backgrounds = 0usize;
+    for line in &layout.lines {
+        items += line.items.len();
+        decorations += line.decorations.len();
+        backgrounds += line.backgrounds.len();
+        for item in &line.items {
+            if let LayoutItem::GlyphRun(run) = item {
+                glyphs += run.glyphs.len();
+            }
+        }
+    }
+    size_of::<GlyphLayout>()
+        + layout.text.len()
+        + layout.lines.len() * size_of::<crate::text::shape::LayoutLine>()
+        + items * size_of::<crate::text::shape::LayoutItem>()
+        + glyphs * (size_of::<crate::text::shape::LayoutGlyph>() + 40)
+        + decorations * size_of::<crate::text::shape::LayoutDecoration>()
+        + backgrounds * size_of::<crate::text::shape::LayoutSpan>()
+}
+
+fn glyph_bytes(text: &GlyphText) -> usize {
+    let glyphs: usize = text.runs.iter().map(|quads| quads.len()).sum();
+    text.runs.len() * size_of::<std::sync::Arc<[crate::paint::primitive::GlyphQuad]>>()
+        + glyphs * 24
+        + text.pages.len() * size_of::<crate::text::atlas::GlyphPageRef>()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ShapeKey;
+    use std::mem::size_of;
+
+    use super::{GlyphText, LruCache, TextCache};
     use crate::{
-        math::px,
-        text::{TextContent, TextStyle, TextWrap},
+        math::{DevicePixelRatio, px},
+        text::{
+            TextContent, TextStyle,
+            keys::{GlyphDataKey, LayoutKey, ShapeKey},
+            shape::ShapedText,
+        },
     };
 
-    #[test]
-    fn shape_key_distinguishes_stack_version() {
-        let content = TextContent::new("hello", TextStyle::new(px(16.0)));
-        let base = ShapeKey::new(&content, 1);
+    fn style() -> TextStyle {
+        TextStyle::new(px(16.0))
+    }
 
-        assert_eq!(base, ShapeKey::new(&content, 1));
-        assert_ne!(
-            base,
-            ShapeKey::new(&content, 2),
-            "stack version is part of the key"
-        );
+    fn layout_key(text: &str, width: f32) -> LayoutKey {
+        let content = TextContent::new(text, style());
+        let key = ShapeKey::new(&content, 1);
+        LayoutKey::new(key, px(width), &style())
+    }
+
+    fn shaped(text: &str) -> std::sync::Arc<ShapedText> {
+        std::sync::Arc::new(ShapedText::blank_for_text_test(
+            smol_str::SmolStr::new(text),
+            style(),
+        ))
+    }
+
+    fn cached_layout(text: &str) -> std::sync::Arc<crate::text::shape::GlyphLayout> {
+        std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped(text)))
     }
 
     #[test]
-    fn shape_key_ignores_color_and_alignment() {
-        use crate::{paint::color::Color, text::TextAlign};
+    fn lru_get_moves_hits_to_the_front_in_constant_steps() {
+        let mut cache: LruCache<u32, u32> = LruCache::new(1024);
+        for key in 0..8u32 {
+            cache.insert(key, key, 8);
+        }
+        let _ = cache.take_steps();
+        for key in 0..8u32 {
+            assert_eq!(cache.get(&key), Some(&key));
+        }
+        let steps = cache.take_steps();
+        assert!(steps <= 8 * 2, "命中路径必须是 O(1)（8 次命中 {steps} 步）");
+    }
 
-        let base = TextContent::new("1,234.56", TextStyle::new(px(13.0)));
-        let red = TextContent::new(
-            "1,234.56",
-            TextStyle::new(px(13.0)).with_color(Color::Srgb {
-                r: 1.0,
-                g: 0.0,
-                b: 0.0,
-                alpha: 1.0,
-            }),
-        );
-        let centered = TextContent::new(
-            "1,234.56",
-            TextStyle::new(px(13.0)).with_alignment(TextAlign::Center),
-        );
+    #[test]
+    fn lru_evicts_by_bytes_from_the_tail() {
+        let mut cache: LruCache<u32, u32> = LruCache::new(32);
+        cache.insert(1, 1, 16);
+        cache.insert(2, 2, 16);
+        cache.insert(3, 3, 16);
+        assert!(cache.get(&1).is_none(), "最旧条目必须被字节预算淘汰");
+        assert_eq!(cache.bytes(), 32);
+        assert_eq!(cache.len(), 2);
+    }
 
-        assert_eq!(ShapeKey::new(&base, 1), ShapeKey::new(&red, 1));
-        assert_eq!(ShapeKey::new(&base, 1), ShapeKey::new(&centered, 1));
+    #[test]
+    fn layout_cache_is_shared_per_exact_width() {
+        let mut cache = TextCache::new();
+        let key = layout_key("hello", 120.0);
+        cache.insert_layout(key, cached_layout("hello"));
+        assert!(cache.get_layout(&key).is_some());
+        assert_eq!(cache.layout_len(), 1);
+        let wider = layout_key("hello", 121.0);
         assert!(
-            base.style.same_shaping_inputs(&red.style),
-            "命中判据必须与键的等价关系一致"
+            cache.get_layout(&wider).is_none(),
+            "宽度是布局键的一部分（不做量化）"
         );
-        assert!(base.style.same_shaping_inputs(&centered.style));
     }
 
     #[test]
-    fn shape_key_distinguishes_new_shaping_inputs() {
-        use crate::text::{TextFontVariation, TextLineBreak};
-
-        let base = TextContent::new("1,234.56", TextStyle::new(px(13.0)));
-        let locale = TextContent::new("1,234.56", TextStyle::new(px(13.0)).with_locale("zh-Hans"));
-        let stretched = TextContent::new("1,234.56", TextStyle::new(px(13.0)).with_stretch(80));
-        let spaced = TextContent::new(
-            "1,234.56",
-            TextStyle::new(px(13.0)).with_word_spacing(px(2.0)),
-        );
-        let line_break = TextContent::new(
-            "1,234.56",
-            TextStyle::new(px(13.0)).with_line_break(TextLineBreak::Loose),
-        );
-        let variations = TextContent::new(
-            "1,234.56",
-            TextStyle::new(px(13.0))
-                .with_font_variations([TextFontVariation::new(*b"wght", 700.0)]),
-        );
-
-        let base_key = ShapeKey::new(&base, 1);
-        for (name, content) in [
-            ("locale", &locale),
-            ("stretch", &stretched),
-            ("word_spacing", &spaced),
-            ("line_break", &line_break),
-            ("font_variations", &variations),
-        ] {
-            assert_ne!(
-                base_key,
-                ShapeKey::new(content, 1),
-                "{name} 必须参与形状缓存键"
-            );
-            assert!(
-                !base.style.same_shaping_inputs(&content.style),
-                "{name} 必须让命中判据失配"
-            );
-        }
-    }
-
-    #[test]
-    fn shape_key_distinguishes_inline_boxes() {
-        use crate::{
-            math::{LogicalPx, LogicalSize, px},
-            text::{InlineAlign, InlineBoxSpec},
-        };
-
-        let spec = |id: u64, index: usize, width: LogicalPx| InlineBoxSpec {
-            id,
-            index,
-            size: LogicalSize::new(width, px(8.0)),
-            baseline: None,
-            align: InlineAlign::Baseline,
-            paint: None,
-        };
-        let content = |boxes: &[InlineBoxSpec]| {
-            TextContent::new("ab cd", TextStyle::new(px(16.0)))
-                .with_inline_boxes(boxes.iter().copied())
-        };
-
-        let plain = ShapeKey::new(&TextContent::new("ab cd", TextStyle::new(px(16.0))), 1);
-        let one = ShapeKey::new(&content(&[spec(1, 2, px(8.0))]), 1);
-        let other_id = ShapeKey::new(&content(&[spec(2, 2, px(8.0))]), 1);
-        let other_index = ShapeKey::new(&content(&[spec(1, 4, px(8.0))]), 1);
-        let other_size = ShapeKey::new(&content(&[spec(1, 2, px(12.0))]), 1);
-        let two = ShapeKey::new(&content(&[spec(1, 2, px(8.0)), spec(2, 4, px(8.0))]), 1);
-
-        assert_ne!(plain, one, "有/无 inline_boxes 必须区分（变异 M5 的守卫）");
-        assert_ne!(one, other_id, "id 必须参与键");
-        assert_ne!(one, other_index, "index 必须参与键");
-        assert_ne!(one, other_size, "size 必须参与键");
-        assert_ne!(one, two, "行内盒序列必须参与键");
-        assert_eq!(one, ShapeKey::new(&content(&[spec(1, 2, px(8.0))]), 1));
-    }
-
-    #[test]
-    fn shape_key_distinguishes_runs() {
-        use crate::{paint::color::Color, text::TextRun};
-
-        let plain = TextContent::new("abcdef", TextStyle::new(px(16.0)));
-        let one = plain.clone().with_runs([TextRun::new(
-            0..3,
-            TextStyle::new(px(16.0)).with_weight(700),
-        )]);
-        let other_range = plain.clone().with_runs([TextRun::new(
-            1..4,
-            TextStyle::new(px(16.0)).with_weight(700),
-        )]);
-        let other_style = plain.clone().with_runs([TextRun::new(
-            0..3,
-            TextStyle::new(px(16.0)).with_weight(800),
-        )]);
-        let other_size = plain
-            .clone()
-            .with_runs([TextRun::new(0..3, TextStyle::new(px(18.0)))]);
-        let colored = plain.clone().with_runs([TextRun::new(
-            0..3,
-            TextStyle::new(px(16.0)).with_color(Color::WHITE),
-        )]);
-        let decorated = plain.clone().with_runs([TextRun::new(
-            0..3,
-            TextStyle::new(px(16.0)).with_underline(px(1.0), None),
-        )]);
-        let two = plain.clone().with_runs([
-            TextRun::new(0..3, TextStyle::new(px(16.0)).with_weight(700)),
-            TextRun::new(3..6, TextStyle::new(px(16.0)).with_weight(800)),
-        ]);
-        let same = plain.clone().with_runs([TextRun::new(
-            0..3,
-            TextStyle::new(px(16.0)).with_weight(700),
-        )]);
-
-        let base = ShapeKey::new(&plain, 1);
-        let one_key = ShapeKey::new(&one, 1);
-        assert_ne!(base, one_key, "有/无 runs 必须区分");
-        for (name, content) in [
-            ("range", &other_range),
-            ("weight", &other_style),
-            ("size", &other_size),
-            ("color", &colored),
-            ("decoration", &decorated),
-            ("run count", &two),
-        ] {
-            assert_ne!(
-                one_key,
-                ShapeKey::new(content, 1),
-                "{name} 必须参与形状缓存键"
-            );
-        }
-        assert_eq!(one_key, ShapeKey::new(&same, 1));
-        let shaped = crate::text::shape::ShapedText::blank_for_text_test(
-            plain.text.clone(),
-            plain.style.clone(),
-        );
+    fn glyph_cache_entries_carry_page_identity() {
+        let mut cache = TextCache::new();
+        let layout = layout_key("hello", 120.0);
+        let key = GlyphDataKey::new(layout, DevicePixelRatio::ONE, px(16.0), 0);
+        let pages: smallvec::SmallVec<[crate::text::atlas::GlyphPageRef; 2]> =
+            smallvec::smallvec![crate::text::atlas::GlyphPageRef {
+                atlas: crate::paint::atlas::AtlasKind::Glyph,
+                page: 1,
+                epoch: 7,
+            }];
+        let value = std::sync::Arc::new(GlyphText {
+            layout: cached_layout("hello"),
+            runs: smallvec::smallvec![std::sync::Arc::from(
+                vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
+            )],
+            pages: pages.clone(),
+            atlas_epoch: 0,
+            color_atlas_epoch: 0,
+        });
+        cache.insert_glyphs(key, std::sync::Arc::clone(&value));
+        let hit = cache.get_glyphs(&key).expect("命中");
+        assert_eq!(hit.pages, pages, "缓存条目必须携带页身份（页 epoch 校验）");
+        assert_eq!(value.glyph_count(), 1);
         assert!(
-            shaped.same_shaping_inputs(&plain.style, plain.runs()),
-            "空 runs 的快照必须与空 runs 的内容同源"
+            size_of::<GlyphText>() <= 96,
+            "GlyphText 必须紧凑（实际 {} B）",
+            size_of::<GlyphText>()
         );
-        assert!(!shaped.same_shaping_inputs(&plain.style, one.runs()));
     }
 
     #[test]
-    fn shape_key_distinguishes_decoration_sets_and_backgrounds() {
-        use crate::{
-            paint::color::Color,
-            text::{TextBackground, TextRun},
-        };
-
-        let highlighted = TextBackground {
-            color: Color::WHITE,
-            corner_radius: px(2.0),
-            padding_x: px(2.0),
-        };
-        let run = |style: TextStyle| {
-            TextContent::new("abcdef", TextStyle::new(px(16.0)))
-                .with_runs([TextRun::new(0..3, style)])
-        };
-        let underline = run(TextStyle::new(px(16.0)).with_underline(px(1.0), None));
-        let strike = run(TextStyle::new(px(16.0)).with_strikethrough(px(1.0), None));
-        let both = run(TextStyle::new(px(16.0))
-            .with_underline(px(1.0), None)
-            .with_strikethrough(px(1.0), None));
-        let colored_line =
-            run(TextStyle::new(px(16.0)).with_underline(px(1.0), Some(Color::WHITE)));
-        let thicker_line = run(TextStyle::new(px(16.0)).with_underline(px(2.0), None));
-        let background = run(TextStyle::new(px(16.0)).with_background(highlighted));
-        let other_radius = run(TextStyle::new(px(16.0)).with_background(TextBackground {
-            corner_radius: px(4.0),
-            ..highlighted
-        }));
-        let other_padding = run(TextStyle::new(px(16.0)).with_background(TextBackground {
-            padding_x: px(4.0),
-            ..highlighted
-        }));
-        let other_fill = run(TextStyle::new(px(16.0)).with_background(TextBackground {
-            color: Color::BLACK,
-            ..highlighted
-        }));
-
-        let underline_key = ShapeKey::new(&underline, 1);
-        for (name, content) in [
-            ("strike", &strike),
-            ("both", &both),
-            ("line color", &colored_line),
-            ("line thickness", &thicker_line),
-            ("background", &background),
-        ] {
-            assert_ne!(
-                underline_key,
-                ShapeKey::new(content, 1),
-                "{name} 必须参与形状缓存键"
+    fn text_cache_budget_evicts_both_tiers() {
+        let mut cache = TextCache::with_budgets(64, 64);
+        for index in 0..8u32 {
+            let text = format!("line {index}");
+            let key = layout_key(&text, 120.0);
+            let layout = cached_layout(&text);
+            cache.insert_layout(key, std::sync::Arc::clone(&layout));
+            let glyph = GlyphDataKey::new(key, DevicePixelRatio::ONE, px(16.0), 0);
+            cache.insert_glyphs(
+                glyph,
+                std::sync::Arc::new(GlyphText {
+                    layout,
+                    runs: smallvec::smallvec![std::sync::Arc::from(
+                        vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
+                    )],
+                    pages: smallvec::SmallVec::new(),
+                    atlas_epoch: 0,
+                    color_atlas_epoch: 0,
+                }),
             );
         }
-        let background_key = ShapeKey::new(&background, 1);
-        for (name, content) in [
-            ("corner radius", &other_radius),
-            ("padding", &other_padding),
-            ("background fill", &other_fill),
-        ] {
-            assert_ne!(
-                background_key,
-                ShapeKey::new(content, 1),
-                "只改背景{name}也必须换键（漏哈希该字段即红）"
-            );
-        }
-
-        let plain = TextContent::new("abcdef", TextStyle::new(px(16.0)));
-        let highlighted_base = TextContent::new(
-            "abcdef",
-            TextStyle::new(px(16.0)).with_background(highlighted),
-        );
         assert!(
-            !plain.style.same_shaping_inputs(&highlighted_base.style),
-            "基础样式背景必须让命中判据失配"
+            cache.layout_len() < 8 && cache.glyph_len() < 8,
+            "字节预算对两级都生效（layout {} glyph {}）",
+            cache.layout_len(),
+            cache.glyph_len()
         );
-        assert_ne!(
-            ShapeKey::new(&plain, 1),
-            ShapeKey::new(&highlighted_base, 1)
-        );
-    }
-
-    #[test]
-    fn shape_key_distinguishes_base_style_decorations() {
-        use crate::paint::color::Color;
-
-        let plain = TextContent::new("abcdef", TextStyle::new(px(16.0)));
-        let underline = TextContent::new(
-            "abcdef",
-            TextStyle::new(px(16.0)).with_underline(px(1.0), None),
-        );
-        let strike = TextContent::new(
-            "abcdef",
-            TextStyle::new(px(16.0)).with_strikethrough(px(1.0), None),
-        );
-        let both = TextContent::new(
-            "abcdef",
-            TextStyle::new(px(16.0))
-                .with_underline(px(1.0), None)
-                .with_strikethrough(px(1.0), None),
-        );
-        let colored_line = TextContent::new(
-            "abcdef",
-            TextStyle::new(px(16.0)).with_underline(px(1.0), Some(Color::WHITE)),
-        );
-
-        let plain_key = ShapeKey::new(&plain, 1);
-        for (name, content) in [
-            ("underline", &underline),
-            ("strikethrough", &strike),
-            ("both", &both),
-            ("line color", &colored_line),
-        ] {
-            assert_ne!(
-                plain_key,
-                ShapeKey::new(content, 1),
-                "只有基础样式{name}不同的文本也必须换形状缓存键"
-            );
-            assert!(
-                !plain.style.same_shaping_inputs(&content.style),
-                "基础样式{name}不同必须让命中判据失配"
-            );
-        }
-        assert_ne!(
-            ShapeKey::new(&underline, 1),
-            ShapeKey::new(&both, 1),
-            "基础样式的装饰集合不同也必须换键"
-        );
-    }
-
-    #[test]
-    fn shape_key_distinguishes_text_and_style() {
-        let style = TextStyle::new(px(16.0));
-        let a = ShapeKey::new(&TextContent::new("ab", style.clone()), 1);
-        let b = ShapeKey::new(&TextContent::new("ba", style.clone()), 1);
-        let c = ShapeKey::new(
-            &TextContent::new("ab", style.with_wrap(TextWrap::NoWrap)),
-            1,
-        );
-
-        assert_ne!(a, b);
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn shape_key_distinguishes_font_features() {
-        use crate::text::TextFeature;
-
-        let plain = TextContent::new("12345", TextStyle::new(px(16.0)));
-        let tabular = TextContent::new(
-            "12345",
-            TextStyle::new(px(16.0)).with_font_features([TextFeature::TABULAR_NUMBERS]),
-        );
-
-        assert_ne!(
-            ShapeKey::new(&plain, 1),
-            ShapeKey::new(&tabular, 1),
-            "font_features 必须参与缓存键"
-        );
-        let again = TextContent::new(
-            "12345",
-            TextStyle::new(px(16.0)).with_font_features([TextFeature::TABULAR_NUMBERS]),
-        );
-        assert_eq!(ShapeKey::new(&tabular, 1), ShapeKey::new(&again, 1));
     }
 }

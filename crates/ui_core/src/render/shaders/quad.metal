@@ -58,10 +58,10 @@ fragment float4 ps_main(QuadVsOut in [[stage_in]],
 
     float4 color;
     if (kind == KYTRIX_KIND_GLYPH) {
-        float coverage = glyph_atlas.sample(atlas_sampler, in.uv, 0u).r;
+        float coverage = glyph_atlas.sample(atlas_sampler, in.uv, uint(p.params1.y)).r;
         color = p.color0 * coverage;
     } else if (kind == KYTRIX_KIND_COLOR_GLYPH) {
-        float4 texel = color_glyph_atlas.sample(atlas_sampler, in.uv, 0u);
+        float4 texel = color_glyph_atlas.sample(atlas_sampler, in.uv, uint(p.params1.y));
         color = float4(texel.rgb * texel.a, texel.a);
     } else if (kind == KYTRIX_KIND_IMAGE) {
         color = image_atlas.sample(atlas_sampler, in.uv, uint(p.params1.y)) * p.color0;

@@ -188,6 +188,10 @@ pub struct FrameMetrics {
     pub uploaded_bytes: Option<u64>,
     pub paint_scanned: Option<u32>,
     pub paint_emitted: Option<u32>,
+    pub atlas_fanout: Option<u32>,
+    pub atlas_epoch_bumps: Option<u32>,
+    pub text_pending: Option<u32>,
+    pub text_complete: Option<u32>,
 }
 
 impl FrameMetrics {
@@ -203,6 +207,9 @@ impl FrameMetrics {
                 .map(|(instances, geometry)| instances.saturating_add(geometry)),
             paint_scanned: profile.paint_scanned,
             paint_emitted: profile.paint_emitted,
+            atlas_fanout: profile.atlas_fanout,
+            atlas_epoch_bumps: profile.atlas_epoch_bumps,
+            ..Self::default()
         }
     }
 }
@@ -266,6 +273,9 @@ impl Reporter {
             "# profile: frame_profile() 为 None 时 frame_class/uploaded_bytes 输出 null（无帧/首帧前），reencoded=null 表示 feedback 未回填；atlas 是最近一次采样（默认每 16 帧或 generation 变化），精确当帧需 ui_core::perf::probe::request_atlas_snapshot()"
         );
         println!(
+            "# SCENE 机器字段：fanout/epochs 是场景窗口内的图集换代扇出与 epoch bump（E17 传最坏值），pending/complete 是文本未完成节点数与完整度百分比（E4b 传最坏值），无生产者时为 null；uploaded_bytes 仅在有 renderer 的上传探针行非 null，无 renderer 的计时行恒 null 而不是 0"
+        );
+        println!(
             "# 无生产者字段（P1/P4b 前恒 null，见 perf::profile::DEFERRED_FIELDS）：{}",
             ui_core::perf::profile::DEFERRED_FIELDS.join(",")
         );
@@ -275,7 +285,7 @@ impl Reporter {
         );
         for row in &self.rows {
             println!(
-                "{:<44} p50={} p95={} p99={} n={} class={} upload={} allocs={}/{}B {}{}",
+                "{:<44} p50={} p95={} p99={} n={} class={} upload={} fanout={} epochs={} allocs={}/{}B {}{}",
                 row.label,
                 format_nanos(row.summary.p50_ns),
                 format_nanos(row.summary.p95_ns),
@@ -283,6 +293,8 @@ impl Reporter {
                 row.summary.samples,
                 format_human_class(row.metrics.frame_class),
                 format_optional_count(row.metrics.uploaded_bytes),
+                format_optional_count(row.metrics.atlas_fanout.map(u64::from)),
+                format_optional_count(row.metrics.atlas_epoch_bumps.map(u64::from)),
                 format_optional_count(row.alloc_calls),
                 format_optional_count(row.alloc_bytes),
                 row.note,
@@ -293,7 +305,7 @@ impl Reporter {
                 },
             );
             println!(
-                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} samples={}",
+                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} samples={}",
                 row.label,
                 row.summary.p50_ns,
                 row.summary.p95_ns,
@@ -303,6 +315,10 @@ impl Reporter {
                 format_machine_option(row.alloc_calls),
                 format_machine_option(row.metrics.paint_scanned.map(u64::from)),
                 format_machine_option(row.metrics.paint_emitted.map(u64::from)),
+                format_machine_option(row.metrics.atlas_fanout.map(u64::from)),
+                format_machine_option(row.metrics.atlas_epoch_bumps.map(u64::from)),
+                format_machine_option(row.metrics.text_pending.map(u64::from)),
+                format_machine_option(row.metrics.text_complete.map(u64::from)),
                 row.summary.samples,
             );
         }
@@ -317,7 +333,7 @@ impl Default for Reporter {
 
 pub fn format_profile(profile: &FrameProfile) -> String {
     format!(
-        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{}",
+        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_lanes={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} lanes_new={} lanes_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
         profile.window,
         frame_class_name(profile.frame_class),
         format_segment(profile.total_ns),
@@ -353,6 +369,25 @@ pub fn format_profile(profile: &FrameProfile) -> String {
         format_optional_count(profile.channel_redecided.map(u64::from)),
         format_optional_count(profile.fast_path_hits.map(u64::from)),
         format_optional_count(profile.fast_path_candidates.map(u64::from)),
+        format_optional_count(profile.atlas_fanout.map(u64::from)),
+        format_optional_count(profile.atlas_epoch_bumps.map(u64::from)),
+        format_optional_count(profile.paint_order_splice_roots.map(u64::from)),
+        format_optional_count(profile.paint_order_touched.map(u64::from)),
+        format_optional_count(profile.paint_order_released.map(u64::from)),
+        format_optional_count(profile.paint_order_rebuild.map(u64::from)),
+        format_optional_count(profile.encoded_lanes.map(u64::from)),
+        format_optional_count(profile.reused_segments.map(u64::from)),
+        format_optional_count(profile.text_shaped.map(u64::from)),
+        format_optional_count(profile.text_laid.map(u64::from)),
+        format_optional_count(profile.text_reused.map(u64::from)),
+        format_optional_count(profile.text_rasterized.map(u64::from)),
+        format_optional_count(profile.text_stale.map(u64::from)),
+        format_optional_count(profile.paint_lanes_created.map(u64::from)),
+        format_optional_count(profile.paint_lanes_cleared.map(u64::from)),
+        format_segment(profile.text_fanout_ns),
+        format_segment(profile.text_shape_ns),
+        format_segment(profile.text_regen_ns),
+        format_segment(profile.text_upload_ns),
     )
 }
 

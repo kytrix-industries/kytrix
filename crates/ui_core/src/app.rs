@@ -57,13 +57,12 @@ use crate::{
         Anchor, DismissOutcome, DismissReason, PopupA11y, PopupDismiss, PopupError, PopupId,
         PopupRect, PopupSpec, PopupStackSnapshot, PopupState,
     },
-    render::{AtlasAllocator, MIN_ATLAS_PAGE},
     resources::{
         DecodeState, ImageDiagnostic, PendingResource, ResourceCache, ResourceId, ResourceImage,
     },
     text::{
         FontStack, FontStackStatus, TextContent, TextDiagnostic, TextLayoutReport, TextPassReport,
-        TextStyle, atlas::GlyphAtlas, context::TextContext, raster::GlyphRasterizer,
+        TextStyle, atlas::GlyphAtlasPages, context::TextContext, raster::GlyphRasterizer,
     },
     window::{FrameOutcome, FramePresentation, FrameTicket, Window, WindowId, WindowOptions},
 };
@@ -102,27 +101,27 @@ pub struct App {
     runtime: tokio::runtime::Handle,
     text: TextContext,
     raster: GlyphRasterizer,
-    atlas: AtlasAllocator,
+    text_cache: crate::text::cache::TextCache,
+    text_budget_frames: u8,
     resources: ResourceCache,
     pending_resource_results: Vec<(PendingResource, DecodeState)>,
     geometry: crate::paint::geometry_store::GeometryStore,
-    glyph_atlas: GlyphAtlas,
+    glyph_atlas: GlyphAtlasPages,
+    atlas_fanout: usize,
+    atlas_epoch_seen: u32,
+    color_atlas_epoch_seen: u32,
     text_dirty_scratch: Vec<crate::node::id::NodeId>,
     text_layout_scratch: Vec<crate::node::id::NodeId>,
     dpi_epochs: ahash::HashMap<WindowId, u32>,
     image_dpi_epochs: ahash::HashMap<WindowId, u32>,
     image_diagnostics: Vec<ImageDiagnostic>,
-    atlas_generation_seen: u32,
-    color_atlas_generation_seen: u32,
+    #[cfg(feature = "perf-probe")]
+    atlas_epoch_bumps_seen: u32,
     focused_window: Option<WindowId>,
-    pending_dirty: crate::render::DirtyRects,
-    pending_color_dirty: crate::render::DirtyRects,
-    glyph_page_extent: Option<u32>,
-    color_glyph_page_extent: Option<u32>,
     image_array_established: Option<crate::render::AtlasArraySpec>,
     image_growth_deferrals: u32,
-    glyph_page: Vec<u8>,
-    color_glyph_page: Vec<u8>,
+    glyph_pages: Vec<Vec<u8>>,
+    color_glyph_pages: Vec<Vec<u8>>,
     packed: Vec<u8>,
     dispatcher: Arc<Dispatcher>,
     events: event_queue::EventQueue,
@@ -333,10 +332,6 @@ impl App {
     #[must_use]
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         let dispatcher = Dispatcher::new();
-        let atlas = AtlasAllocator::with_page(
-            crate::paint::atlas::AtlasKind::Glyph,
-            (MIN_ATLAS_PAGE, MIN_ATLAS_PAGE),
-        );
 
         Self {
             store: StateStore::with_capacity(64, 16),
@@ -348,27 +343,27 @@ impl App {
             runtime: runtime.clone(),
             text: TextContext::new(),
             raster: GlyphRasterizer::new(),
-            atlas,
+            text_cache: crate::text::cache::TextCache::new(),
+            text_budget_frames: crate::text::atlas::RasterBudget::DPR_SWITCH_FRAMES as u8,
             resources: ResourceCache::new(runtime, Arc::clone(&dispatcher)),
             pending_resource_results: Vec::new(),
             geometry: crate::paint::geometry_store::GeometryStore::new(),
-            glyph_atlas: GlyphAtlas::new(),
+            glyph_atlas: GlyphAtlasPages::new(),
+            atlas_fanout: 0,
+            atlas_epoch_seen: 0,
+            color_atlas_epoch_seen: 0,
             text_dirty_scratch: Vec::new(),
             text_layout_scratch: Vec::new(),
             dpi_epochs: ahash::HashMap::default(),
             image_dpi_epochs: ahash::HashMap::default(),
             image_diagnostics: Vec::new(),
-            atlas_generation_seen: 0,
-            color_atlas_generation_seen: 0,
+            #[cfg(feature = "perf-probe")]
+            atlas_epoch_bumps_seen: 0,
             focused_window: None,
-            pending_dirty: crate::render::DirtyRects::default(),
-            pending_color_dirty: crate::render::DirtyRects::default(),
-            glyph_page_extent: None,
-            color_glyph_page_extent: None,
             image_array_established: None,
             image_growth_deferrals: 0,
-            glyph_page: Vec::new(),
-            color_glyph_page: Vec::new(),
+            glyph_pages: Vec::new(),
+            color_glyph_pages: Vec::new(),
             packed: Vec::new(),
             dispatcher,
             events: event_queue::EventQueue::new(),
@@ -497,6 +492,98 @@ impl App {
         text_pass::upload_image_page(self)
     }
 
+    #[cfg(feature = "perf-probe")]
+    pub fn force_atlas_rebuild(&mut self, kind: crate::paint::atlas::AtlasKind) -> bool {
+        self.glyph_atlas.force_rebuild(kind)
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub fn evict_glyph_atlas_page_for_probe(
+        &mut self,
+        kind: crate::paint::atlas::AtlasKind,
+        page: u16,
+    ) -> bool {
+        self.glyph_atlas.evict_page(kind, page)
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    #[must_use]
+    pub fn glyph_atlas_page_epoch_for_probe(
+        &self,
+        kind: crate::paint::atlas::AtlasKind,
+        page: u16,
+    ) -> Option<u32> {
+        self.glyph_atlas.page_epoch_of(kind, page)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grow_glyph_atlas_for_test(&mut self) -> bool {
+        self.glyph_atlas
+            .grow_extent(crate::paint::atlas::AtlasKind::Glyph)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_glyph_atlas_extents_for_test(
+        &mut self,
+        mono_extent: u32,
+        color_extent: u32,
+        max_pages: u16,
+    ) {
+        self.glyph_atlas =
+            crate::text::atlas::GlyphAtlasPages::with_extents(mono_extent, color_extent, max_pages);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_glyph_atlas_growth_for_test(&mut self) {
+        self.glyph_atlas.block_growth();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glyph_atlases_for_test(&self) -> crate::window::canvas_text::GlyphAtlases {
+        crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: self.glyph_atlas.atlas_epoch(),
+            color_epoch: self.glyph_atlas.color_atlas_epoch(),
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn atlas_epoch(&self) -> u32 {
+        self.glyph_atlas.atlas_epoch()
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn color_atlas_epoch(&self) -> u32 {
+        self.glyph_atlas.color_atlas_epoch()
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn atlas_page_count(&self) -> u16 {
+        self.glyph_atlas.page_count()
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn text_pending_for_probe(&self) -> (usize, usize) {
+        let mut pending = 0usize;
+        let mut total = 0usize;
+        for window in self.windows.values() {
+            let tree = window.tree();
+            for node in tree.text_nodes() {
+                total += 1;
+                if tree
+                    .text_slot(*node)
+                    .is_some_and(|slot| slot.raster_pending())
+                {
+                    pending += 1;
+                }
+            }
+        }
+        (pending, total)
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn glyph_page_pixels(&self) -> ((u32, u32), Vec<u8>) {
         text_pass::glyph_page_pixels(self)
@@ -505,6 +592,16 @@ impl App {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn color_glyph_page_pixels(&self) -> Option<((u32, u32), Vec<u8>)> {
         text_pass::color_glyph_page_pixels(self)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn glyph_page_pixels_all(&self) -> Vec<((u32, u32), Vec<u8>)> {
+        text_pass::glyph_page_pixels_all(self)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn color_glyph_page_pixels_all(&self) -> Vec<((u32, u32), Vec<u8>)> {
+        text_pass::color_glyph_page_pixels_all(self)
     }
 
     #[cfg(feature = "test-support")]

@@ -1,4 +1,4 @@
-use std::{rc::Rc, sync::Arc};
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -12,7 +12,7 @@ use crate::{
     math::{DeviceRect, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     node::{dependency::ReadCtx, dirty::DirtyFlags, id::NodeId, signal::SignalId},
     paint::{extent::PaintedExtent, geometry::GeometryId, scene::LaneId, style::StylePatch},
-    text::{ShapedLine, TextContent, shape::ShapedText},
+    text::{TextContent, shape::ShapedText},
 };
 
 pub(crate) fn text_content(tree: &NodeTree, node: NodeId) -> Option<&TextContent> {
@@ -108,6 +108,24 @@ pub(crate) fn text_dirty_pending(tree: &NodeTree, node: NodeId) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn text_node_memory_per_node(tree: &NodeTree) -> f64 {
+    let nodes = tree.text_nodes();
+    if nodes.is_empty() {
+        return 0.0;
+    }
+    let mut bytes = 0usize;
+    for node in nodes {
+        let slot = tree.text_slot(*node).expect("text slot");
+        bytes += std::mem::size_of::<TextSlot>()
+            + std::mem::size_of::<crate::text::ResolvedTextStyle>()
+            + std::mem::size_of::<crate::text::keys::LayoutKey>()
+            + 5 * std::mem::size_of::<usize>()
+            + slot.runs_capacity() * std::mem::size_of::<crate::text::RunHeader>();
+    }
+    bytes as f64 / nodes.len() as f64
+}
+
+#[cfg(test)]
 pub(crate) fn text_dirty_len(tree: &NodeTree) -> usize {
     tree.text_dirty.len()
 }
@@ -135,27 +153,45 @@ pub(crate) fn mark_canvas_nodes_paint(tree: &mut NodeTree) -> usize {
 }
 
 pub(crate) fn invalidate_text_lines(tree: &mut NodeTree) -> usize {
-    let mut nodes: Vec<NodeId> = Vec::new();
-    tree.for_each_dfs(|node| {
-        if tree
-            .arena
-            .get(node)
-            .is_some_and(|target| target.kind.text().is_some())
-        {
-            nodes.push(node);
-        }
-    });
+    let nodes: Vec<NodeId> = tree.text_nodes().to_vec();
     let mut invalidated = 0;
     for node in nodes {
         let index = node.index() as usize;
         let Some(slot) = tree.text_slots.get_mut(index).and_then(Option::as_mut) else {
             continue;
         };
-        if slot.line.take().is_some() {
+        if slot.laid() {
             invalidated += 1;
         }
         slot.laid_width_bits = 0;
-        slot.laid_generation = 0;
+        slot.generation = 0;
+        slot.color_generation = 0;
+        slot.flags = 0;
+        if let Some(editable) = tree.editable_slots.get_mut(index).and_then(Option::as_mut) {
+            editable.clear_placeholder_line();
+        }
+        tree.mark_text_dirty(node);
+        tree.mark_text_layout_dirty(node);
+        tree.mark_paint(node);
+    }
+    invalidated
+}
+
+pub(crate) fn invalidate_text_generations(tree: &mut NodeTree) -> usize {
+    let nodes: Vec<NodeId> = tree.text_nodes().to_vec();
+    let mut invalidated = 0;
+    for node in nodes {
+        let index = node.index() as usize;
+        let Some(slot) = tree.text_slots.get_mut(index).and_then(Option::as_mut) else {
+            continue;
+        };
+        if slot.laid() {
+            invalidated += 1;
+        }
+        slot.laid_width_bits = 0;
+        slot.generation = 0;
+        slot.color_generation = 0;
+        slot.flags = 0;
         if let Some(editable) = tree.editable_slots.get_mut(index).and_then(Option::as_mut) {
             editable.clear_placeholder_line();
         }
@@ -168,21 +204,27 @@ pub(crate) fn invalidate_text_lines(tree: &mut NodeTree) -> usize {
 pub(crate) fn set_text_shaped(
     tree: &mut NodeTree,
     node: NodeId,
-    shaped: Rc<crate::text::shape::ShapedText>,
-    key: crate::text::cache::ShapeKey,
+    shaped: std::sync::Arc<crate::text::shape::ShapedText>,
+    layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
+    explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
     dpi_epoch: u32,
     measured: LogicalSize,
-    size_changed: bool,
-    editable: bool,
 ) -> bool {
+    let editable = tree.editable(node).is_some();
     let Some(target) = tree.arena.get_mut(node) else {
         return false;
     };
-    let rc = Rc::clone(&shaped);
+    let fixed_layout = target.layout_override().is_some();
+    let previous = target.text_measured_size;
+    let size_changed = !fixed_layout
+        && (previous.width.value().to_bits() != measured.width.value().to_bits()
+            || previous.height.value().to_bits() != measured.height.value().to_bits());
+    let layout = std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped));
+    let measure_layout = std::sync::Arc::clone(&layout);
     target.measure = Some(if editable {
-        Box::new(move |known, available| rc.measure_editable(known, available))
+        Box::new(move |known, available| measure_layout.shaped().measure_editable(known, available))
     } else {
-        Box::new(move |known, available| rc.measure(known, available))
+        Box::new(move |known, available| measure_layout.shaped().measure(known, available))
     });
     target.text_measured_size = measured;
 
@@ -190,29 +232,20 @@ pub(crate) fn set_text_shaped(
     if tree.text_slots.len() <= index {
         tree.text_slots.resize_with(index + 1, || None);
     }
-    match tree.text_slots.get_mut(index).and_then(Option::as_mut) {
-        Some(slot) => {
-            slot.shaped = shaped;
-            slot.key = key;
-            slot.dpi_epoch = dpi_epoch;
-            slot.line = None;
-            slot.laid_width_bits = 0;
-            slot.laid_generation = 0;
-            slot.stale_request = None;
-        }
-        None => {
-            if let Some(slot) = tree.text_slots.get_mut(index) {
-                *slot = Some(TextSlot {
-                    shaped,
-                    key,
-                    dpi_epoch,
-                    line: None,
-                    laid_width_bits: 0,
-                    laid_generation: 0,
-                    stale_request: None,
-                });
-            }
-        }
+    let fresh = TextSlot {
+        layout,
+        layout_key,
+        runs: SmallVec::new(),
+        explicit_style,
+        laid_width_bits: 0,
+        dpi_epoch,
+        generation: 0,
+        color_generation: 0,
+        flags: 0,
+    };
+    match tree.text_slots.get_mut(index) {
+        Some(slot) => *slot = Some(fresh),
+        None => return false,
     }
     tree.mark_text_layout_dirty(node);
 
@@ -225,38 +258,299 @@ pub(crate) fn set_text_shaped(
 }
 
 #[cfg(test)]
+fn test_shaped_for(content: &TextContent) -> std::sync::Arc<crate::text::shape::ShapedText> {
+    std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
+        content.text.clone(),
+        content.style.clone(),
+    ))
+}
+
+#[cfg(test)]
+fn test_font() -> parley::FontData {
+    parley::FontData::new(
+        parley::fontique::Blob::new(std::sync::Arc::new(Vec::<u8>::new())),
+        0,
+    )
+}
+
+#[cfg(test)]
+fn test_layout(
+    shaped: std::sync::Arc<crate::text::shape::ShapedText>,
+    line: &crate::text::ShapedLine,
+) -> crate::text::shape::GlyphLayout {
+    use crate::text::shape::{
+        GlyphLayout, LayoutDecoration, LayoutGlyph, LayoutGlyphRun, LayoutItem, LayoutLine,
+        LayoutSpan, StyleSource,
+    };
+    let font = test_font();
+    let font_size = shaped.style().size;
+    let line_count = line.lines.len();
+    let mut deco_total = 0usize;
+    for shaped_line in &line.lines {
+        deco_total += shaped_line.decorations.len();
+    }
+    let mut lines = Vec::with_capacity(line_count);
+    let mut deco_index = 0usize;
+    let mut background_index = 0usize;
+    for shaped_line in &line.lines {
+        let mut items = Vec::with_capacity(shaped_line.items.len());
+        for item in &shaped_line.items {
+            match item {
+                crate::text::ShapedTextItem::GlyphRun(run) => {
+                    items.push(LayoutItem::GlyphRun(LayoutGlyphRun {
+                        text_range: run.text_range.clone(),
+                        font: font.clone(),
+                        font_size,
+                        variation_coords: Vec::new(),
+                        synthesis: fontique::Synthesis::default(),
+                        glyphs: run
+                            .quads
+                            .iter()
+                            .map(|quad| LayoutGlyph {
+                                id: 0,
+                                x: quad.position().x,
+                                y: quad.position().y,
+                            })
+                            .collect(),
+                    }));
+                }
+                crate::text::ShapedTextItem::InlineBox(inline) => {
+                    items.push(LayoutItem::InlineBox(*inline));
+                }
+            }
+        }
+        let mut decorations = Vec::with_capacity(shaped_line.decorations.len());
+        for quad in &shaped_line.decorations {
+            decorations.push(LayoutDecoration {
+                rect: quad.rect,
+                kind: crate::text::TextDecorationKind::Underline,
+                source: StyleSource::Run(u16::try_from(deco_index).unwrap_or(u16::MAX)),
+            });
+            deco_index += 1;
+        }
+        let mut backgrounds = Vec::with_capacity(shaped_line.backgrounds.len());
+        for quad in &shaped_line.backgrounds {
+            backgrounds.push(LayoutSpan {
+                left: quad.rect.origin.x,
+                right: quad.rect.origin.x + quad.rect.size.width,
+                source: StyleSource::Run(
+                    u16::try_from(deco_total + background_index).unwrap_or(u16::MAX),
+                ),
+            });
+            background_index += 1;
+        }
+        lines.push(LayoutLine {
+            text_range: shaped_line.text_range.clone(),
+            baseline: shaped_line.baseline,
+            offset: LogicalPx::ZERO,
+            line_top: shaped_line.line_top,
+            line_height: shaped_line.line_height,
+            advance: shaped_line.advance,
+            items,
+            decorations,
+            backgrounds,
+            clipped: false,
+        });
+    }
+    GlyphLayout {
+        text: line.text.clone(),
+        lines,
+        width: line.width,
+        height: line.height,
+        first_baseline: line.first_baseline,
+        font_stack_version: line.font_stack_version,
+        diagnostics: Vec::new(),
+        shaped,
+    }
+}
+
+#[cfg(test)]
+fn test_explicit_style(
+    content: &TextContent,
+    line: &crate::text::ShapedLine,
+) -> std::sync::Arc<crate::text::ResolvedTextStyle> {
+    let mut style = crate::text::ResolvedTextStyle::new(&content.style, content.runs());
+    let mut runs: Vec<crate::text::ResolvedTextRun> = Vec::new();
+    for shaped_line in &line.lines {
+        for quad in &shaped_line.decorations {
+            runs.push(crate::text::ResolvedTextRun {
+                range: 0..0,
+                color: content.style.color,
+                decorations: crate::text::TextDecorations {
+                    underline: Some(crate::text::TextDecoration {
+                        color: Some(quad.color),
+                        thickness: quad.rect.size.height,
+                    }),
+                    strikethrough: None,
+                },
+                background: None,
+            });
+        }
+    }
+    for shaped_line in &line.lines {
+        for quad in &shaped_line.backgrounds {
+            runs.push(crate::text::ResolvedTextRun {
+                range: 0..0,
+                color: content.style.color,
+                decorations: crate::text::TextDecorations::default(),
+                background: Some(crate::text::TextBackground {
+                    color: quad.color,
+                    corner_radius: quad.corner_radius,
+                    padding_x: LogicalPx::ZERO,
+                }),
+            });
+        }
+    }
+    style.runs = runs.into_boxed_slice();
+    std::sync::Arc::new(style)
+}
+
+#[cfg(test)]
+fn test_runs(line: &crate::text::ShapedLine) -> SmallVec<[crate::text::RunHeader; 1]> {
+    let mut runs = SmallVec::new();
+    for shaped_line in &line.lines {
+        for item in &shaped_line.items {
+            if let crate::text::ShapedTextItem::GlyphRun(run) = item {
+                runs.push(crate::text::RunHeader::new(
+                    Some(run.color),
+                    std::sync::Arc::clone(&run.quads),
+                ));
+            }
+        }
+    }
+    runs
+}
+
+#[cfg(test)]
+fn install_test_slot(
+    tree: &mut NodeTree,
+    node: NodeId,
+    content: &TextContent,
+    line: &crate::text::ShapedLine,
+    width: LogicalPx,
+    generation: u32,
+) -> bool {
+    let shaped = test_shaped_for(content);
+    let layout_key = std::sync::Arc::new(crate::text::keys::LayoutKey::new(
+        crate::text::keys::ShapeKey::new(content, 1),
+        width,
+        &content.style,
+    ));
+    let layout = std::sync::Arc::new(test_layout(std::sync::Arc::clone(&shaped), line));
+    let closure = std::sync::Arc::clone(&shaped);
+    let editable = tree.editable(node).is_some();
+    if let Some(target) = tree.arena.get_mut(node) {
+        target.measure = Some(if editable {
+            Box::new(move |known, available| closure.measure_editable(known, available))
+        } else {
+            Box::new(move |known, available| closure.measure(known, available))
+        });
+    }
+    let index = node.index() as usize;
+    if tree.text_slots.len() <= index {
+        tree.text_slots.resize_with(index + 1, || None);
+    }
+    let fresh = TextSlot {
+        layout,
+        layout_key,
+        runs: test_runs(line),
+        explicit_style: test_explicit_style(content, line),
+        laid_width_bits: width.value().to_bits(),
+        dpi_epoch: 1,
+        generation,
+        color_generation: line.color_atlas_generation,
+        flags: 0,
+    };
+    tree.text_slots[index] = Some(fresh);
+    tree.mark_paint(node);
+    true
+}
+
+#[cfg(test)]
 pub(crate) fn install_text_line_for_test(
     tree: &mut NodeTree,
     node: NodeId,
     content: &TextContent,
-    line: Rc<ShapedLine>,
+    line: std::rc::Rc<crate::text::ShapedLine>,
     width: LogicalPx,
 ) -> bool {
-    let shaped = Rc::new(crate::text::shape::ShapedText::blank_for_text_test(
-        content.text.clone(),
-        content.style.clone(),
-    ));
-    let key = crate::text::cache::ShapeKey::new(content, 1);
-    let _ = set_text_shaped(tree, node, shaped, key, 1, LogicalSize::ZERO, false, false);
-    set_text_line(tree, node, line, width, 0)
+    install_test_slot(tree, node, content, &line, width, line.atlas_generation)
 }
 
+#[cfg(test)]
 pub(crate) fn set_text_line(
     tree: &mut NodeTree,
     node: NodeId,
-    line: Rc<ShapedLine>,
+    line: std::rc::Rc<crate::text::ShapedLine>,
     width: LogicalPx,
-    generation: u32,
 ) -> bool {
     let index = node.index() as usize;
     let Some(slot) = tree.text_slots.get_mut(index).and_then(Option::as_mut) else {
         return false;
     };
-    slot.line = Some(line);
+    slot.layout = std::sync::Arc::new(test_layout(
+        std::sync::Arc::clone(slot.layout.shaped()),
+        &line,
+    ));
+    slot.runs = test_runs(&line);
     slot.laid_width_bits = width.value().to_bits();
-    slot.laid_generation = generation;
+    slot.generation = line.atlas_generation;
+    slot.color_generation = line.color_atlas_generation;
+    slot.flags = 0;
     tree.mark_paint(node);
     true
+}
+
+#[cfg(test)]
+pub(crate) fn text_line(tree: &NodeTree, node: NodeId) -> Option<crate::text::ShapedLine> {
+    let slot = tree.text_slot(node)?;
+    if !slot.laid() {
+        return None;
+    }
+    let layout = slot.layout();
+    let mut runs = slot.runs().iter();
+    let mut lines = Vec::with_capacity(layout.lines.len());
+    for line in &layout.lines {
+        let mut items = Vec::with_capacity(line.items.len());
+        for item in &line.items {
+            match item {
+                crate::text::shape::LayoutItem::GlyphRun(run) => {
+                    let header = runs.next()?;
+                    items.push(crate::text::ShapedTextItem::GlyphRun(
+                        crate::text::ShapedGlyphRun::new(
+                            header.color.unwrap_or(slot.explicit_style().color),
+                            run.text_range.clone(),
+                            std::sync::Arc::clone(&header.quads),
+                        ),
+                    ));
+                }
+                crate::text::shape::LayoutItem::InlineBox(inline) => {
+                    items.push(crate::text::ShapedTextItem::InlineBox(*inline));
+                }
+            }
+        }
+        lines.push(crate::text::ShapedTextLine {
+            text_range: line.text_range.clone(),
+            baseline: line.baseline,
+            line_top: line.line_top,
+            line_height: line.line_height,
+            advance: line.advance,
+            items,
+            decorations: line.decoration_quads(slot.explicit_style()),
+            backgrounds: line.background_quads(slot.explicit_style()),
+        });
+    }
+    Some(crate::text::ShapedLine {
+        text: layout.text.clone(),
+        lines,
+        width: layout.width,
+        height: layout.height,
+        first_baseline: layout.first_baseline,
+        atlas_generation: slot.generation(),
+        color_atlas_generation: slot.color_generation(),
+        font_stack_version: layout.font_stack_version,
+        scale: crate::math::DevicePixelRatio::ONE,
+    })
 }
 
 pub(crate) fn text_content_width(tree: &NodeTree, node: NodeId) -> LogicalPx {
@@ -265,13 +559,34 @@ pub(crate) fn text_content_width(tree: &NodeTree, node: NodeId) -> LogicalPx {
         .map_or(LogicalPx::ZERO, |target| target.text_content_width)
 }
 
-pub(crate) fn text_line(tree: &NodeTree, node: NodeId) -> Option<&Rc<ShapedLine>> {
-    tree.text_slots
-        .get(node.index() as usize)
-        .and_then(Option::as_ref)
-        .and_then(TextSlot::line)
+pub(crate) fn refresh_text_style(
+    tree: &mut NodeTree,
+    node: NodeId,
+    explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+) -> bool {
+    let Some(slot) = tree.text_slot(node) else {
+        return false;
+    };
+    let mut colors = Vec::with_capacity(slot.runs.len());
+    for line in &slot.layout.lines {
+        for item in &line.items {
+            if let crate::text::shape::LayoutItem::GlyphRun(run) = item {
+                colors.push(explicit_style.color_at(&run.text_range));
+            }
+        }
+    }
+    let Some(slot) = tree.text_slot_mut(node) else {
+        return false;
+    };
+    slot.explicit_style = explicit_style;
+    for (header, color) in slot.runs.iter_mut().zip(colors) {
+        header.color = Some(color);
+    }
+    tree.mark_paint(node);
+    true
 }
 
+#[cfg(test)]
 pub(crate) fn text_measured_size(tree: &NodeTree, node: NodeId) -> Option<LogicalSize> {
     tree.arena.get(node).map(|target| target.text_measured_size)
 }
@@ -280,6 +595,12 @@ pub(crate) fn text_slot(tree: &NodeTree, node: NodeId) -> Option<&TextSlot> {
     tree.text_slots
         .get(node.index() as usize)
         .and_then(Option::as_ref)
+}
+
+pub(crate) fn text_slot_mut(tree: &mut NodeTree, node: NodeId) -> Option<&mut TextSlot> {
+    tree.text_slots
+        .get_mut(node.index() as usize)
+        .and_then(Option::as_mut)
 }
 
 pub(crate) fn text_selection_rects(
@@ -303,7 +624,7 @@ pub(crate) fn text_selection_rects(
             detail: SmolStr::new_static("text has not been shaped yet"),
         });
     };
-    let shaped = slot.shaped();
+    let shaped = slot.layout().shaped();
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
@@ -331,7 +652,7 @@ pub(crate) fn text_caret_rect(
             detail: SmolStr::new_static("text has not been shaped yet"),
         });
     };
-    let shaped = slot.shaped();
+    let shaped = slot.layout().shaped();
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
@@ -396,7 +717,7 @@ pub(crate) fn expected_layout_width(
 
 pub(crate) fn laid_width(tree: &NodeTree, node: NodeId) -> Option<LogicalPx> {
     let slot = tree.text_slot(node)?;
-    let width = expected_layout_width(tree, slot.shaped(), node);
+    let width = expected_layout_width(tree, slot.layout().shaped(), node);
     (slot.laid_width_bits() == width.value().to_bits()).then_some(width)
 }
 
@@ -417,8 +738,8 @@ pub(crate) fn text_byte_index_at(
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
-    let shaped = slot.shaped();
-    if tree.text_line(node).is_none()
+    let shaped = slot.layout().shaped();
+    if !slot.laid()
         || shaped.text() != content.text.as_str()
         || !shaped.same_shaping_inputs(&content.style, content.runs())
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
@@ -432,34 +753,20 @@ pub(crate) fn text_byte_index_at(
     Ok(shaped.byte_index_at(width, content.style.alignment, local_point))
 }
 
-pub(crate) fn invalidate_text_line(tree: &mut NodeTree, node: NodeId) {
+pub(crate) fn invalidate_text_line(tree: &mut NodeTree, node: NodeId) -> bool {
     let index = node.index() as usize;
     let Some(slot) = tree.text_slots.get_mut(index).and_then(Option::as_mut) else {
-        return;
+        return false;
     };
-    slot.line = None;
+
     slot.laid_width_bits = 0;
-    slot.laid_generation = 0;
+    slot.generation = 0;
+    slot.color_generation = 0;
     if let Some(editable) = tree.editable_slots.get_mut(index).and_then(Option::as_mut) {
         editable.clear_placeholder_line();
     }
     tree.mark_text_layout_dirty(node);
     tree.mark_paint(node);
-}
-
-pub(crate) fn request_text_line_relayout(
-    tree: &mut NodeTree,
-    node: NodeId,
-    atlas_generations: (u32, u32),
-) -> bool {
-    let index = node.index() as usize;
-    let Some(slot) = tree.text_slots.get_mut(index).and_then(Option::as_mut) else {
-        return false;
-    };
-    if slot.stale_request == Some(atlas_generations) {
-        return false;
-    }
-    slot.stale_request = Some(atlas_generations);
     true
 }
 
@@ -471,16 +778,7 @@ pub(crate) fn invalidate_text_layout(tree: &mut NodeTree, node: NodeId) -> bool 
 }
 
 pub(crate) fn mark_all_text_dirty(tree: &mut NodeTree) {
-    let mut nodes: Vec<NodeId> = Vec::new();
-    tree.for_each_dfs(|node| {
-        if tree
-            .arena
-            .get(node)
-            .is_some_and(|target| target.kind.text().is_some())
-        {
-            nodes.push(node);
-        }
-    });
+    let nodes: Vec<NodeId> = tree.text_nodes().to_vec();
     for node in nodes {
         tree.mark_text_dirty(node);
         tree.mark_text_layout_dirty(node);
@@ -1208,46 +1506,121 @@ impl Default for TextDirtyQueue {
 }
 
 pub(crate) struct TextSlot {
-    shaped: Rc<crate::text::shape::ShapedText>,
-    key: crate::text::cache::ShapeKey,
-    dpi_epoch: u32,
-    line: Option<Rc<ShapedLine>>,
-    laid_width_bits: u32,
-    laid_generation: u32,
-    stale_request: Option<(u32, u32)>,
+    pub layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+    pub layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
+    pub runs: SmallVec<[crate::text::RunHeader; 1]>,
+    pub explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+    pub laid_width_bits: u32,
+    pub dpi_epoch: u32,
+    pub generation: u32,
+    pub color_generation: u32,
+    pub flags: u8,
 }
 
 impl TextSlot {
-    pub(crate) fn shaped(&self) -> &Rc<crate::text::shape::ShapedText> {
-        &self.shaped
+    pub(crate) fn laid(&self) -> bool {
+        self.laid_width_bits != 0
     }
 
-    pub(crate) fn key(&self) -> crate::text::cache::ShapeKey {
-        self.key
+    pub(crate) fn layout(&self) -> &crate::text::shape::GlyphLayout {
+        &self.layout
+    }
+
+    pub(crate) fn layout_key(&self) -> &crate::text::keys::LayoutKey {
+        &self.layout_key
+    }
+
+    pub(crate) fn runs(&self) -> &[crate::text::RunHeader] {
+        self.runs.as_slice()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    pub(crate) fn explicit_style(&self) -> &crate::text::ResolvedTextStyle {
+        &self.explicit_style
     }
 
     pub(crate) fn dpi_epoch(&self) -> u32 {
         self.dpi_epoch
     }
 
-    pub(crate) fn line(&self) -> Option<&Rc<ShapedLine>> {
-        self.line.as_ref()
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub(crate) fn color_generation(&self) -> u32 {
+        self.color_generation
     }
 
     pub(crate) fn laid_width_bits(&self) -> u32 {
         self.laid_width_bits
     }
 
-    pub(crate) fn laid_generation(&self) -> u32 {
-        self.laid_generation
+    pub(crate) fn raster_pending(&self) -> bool {
+        self.flags & RASTER_PENDING != 0
+    }
+
+    pub(crate) fn reload_laid_layout(
+        &mut self,
+        layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+        runs: SmallVec<[crate::text::RunHeader; 1]>,
+        explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+        laid_width: LogicalPx,
+        generation: u32,
+        color_generation: u32,
+    ) {
+        self.layout = layout;
+        self.runs = runs;
+        self.explicit_style = explicit_style;
+        self.laid_width_bits = laid_width.value().to_bits();
+        self.generation = generation;
+        self.color_generation = color_generation;
+        self.flags = 0;
+    }
+
+    pub(crate) fn refresh_generation(
+        &mut self,
+        laid_width: LogicalPx,
+        generation: u32,
+        color_generation: u32,
+    ) {
+        self.laid_width_bits = laid_width.value().to_bits();
+        self.generation = generation;
+        self.color_generation = color_generation;
+        self.flags = 0;
+    }
+
+    pub(crate) fn mark_raster_pending(
+        &mut self,
+        layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+        runs: SmallVec<[crate::text::RunHeader; 1]>,
+        explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+        laid_width: LogicalPx,
+        generation: u32,
+        color_generation: u32,
+    ) {
+        self.layout = layout;
+        self.runs = runs;
+        self.explicit_style = explicit_style;
+        self.laid_width_bits = laid_width.value().to_bits();
+        self.generation = generation;
+        self.color_generation = color_generation;
+        self.flags = RASTER_PENDING;
     }
 }
 
+pub(crate) const RASTER_PENDING: u8 = 1;
+
+const _: () = assert!(std::mem::size_of::<TextSlot>() <= 104);
+
 #[cfg(test)]
 mod tests {
-    use super::TextDirtyQueue;
+    use super::{TextDirtyQueue, TextSlot};
     use crate::{
-        math::px,
+        math::{LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         text::{TextContent, TextStyle},
     };
@@ -1306,5 +1679,66 @@ mod tests {
         tree.take_text_layout_dirty(&mut layout);
         assert!(layout.is_empty(), "还没有快照 ⇒ 没有待重排的节点");
         assert_eq!(tree.invalidate_text_lines(), 0, "还没有 line 可失效");
+    }
+
+    #[test]
+    fn text_slot_fits_the_budgeted_layout_and_run_header_stays_compact() {
+        eprintln!(
+            "TextSlot = {} B, RunHeader = {} B, LayoutLine = {} B",
+            std::mem::size_of::<TextSlot>(),
+            std::mem::size_of::<crate::text::RunHeader>(),
+            std::mem::size_of::<crate::text::shape::LayoutLine>(),
+        );
+        assert!(
+            std::mem::size_of::<TextSlot>() <= 104,
+            "TextSlot 必须 ≤104 B（实际 {}）",
+            std::mem::size_of::<TextSlot>()
+        );
+        assert_eq!(std::mem::size_of::<crate::text::RunHeader>(), 40);
+        assert!(
+            std::mem::size_of::<crate::text::RunHeader>() <= 48,
+            "RunHeader 必须紧凑（实际 {}）",
+            std::mem::size_of::<crate::text::RunHeader>()
+        );
+        assert_eq!(
+            std::mem::size_of::<crate::text::shape::LayoutGlyph>(),
+            12,
+            "LayoutGlyph 必须保持 12 B（glyph id + x + y）"
+        );
+    }
+
+    #[test]
+    fn a_text_slot_without_a_laid_layout_is_not_drawable() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let node = crate::node::builder::NodeBuilder::text("slot state", TextStyle::new(px(16.0)))
+            .build(&mut tree, root)
+            .expect("挂载成功");
+        let shaped = std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
+            smol_str::SmolStr::new_static("slot state"),
+            TextStyle::new(px(16.0)),
+        ));
+        let key = crate::text::keys::ShapeKey::new(
+            &TextContent::new("slot state", TextStyle::new(px(16.0))),
+            1,
+        );
+        let layout_key = std::sync::Arc::new(crate::text::keys::LayoutKey::new(
+            key,
+            px(100.0),
+            &TextStyle::new(px(16.0)),
+        ));
+        let style = crate::text::ResolvedTextStyle::new(&TextStyle::new(px(16.0)), &[]);
+        assert!(tree.set_text_shaped(
+            node,
+            shaped,
+            layout_key,
+            std::sync::Arc::new(style),
+            1,
+            LogicalSize::ZERO,
+        ));
+        let slot = tree.text_slot(node).expect("文本槽");
+        assert!(!slot.laid(), "注入形状后仍处于未布局状态");
+        assert!(slot.layout().lines.is_empty(), "未布局的占位布局没有行");
+        assert!(slot.runs().is_empty(), "未布局时没有 run");
     }
 }

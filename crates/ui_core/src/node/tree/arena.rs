@@ -85,6 +85,7 @@ pub(crate) fn new() -> NodeTree {
         images_need_refresh: false,
         image_nodes: Vec::new(),
         canvas_nodes: Vec::new(),
+        text_nodes: Vec::new(),
         dirty_bind: DirtySet::new(),
         dirty_layout,
         dirty_paint,
@@ -283,6 +284,13 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         .is_some_and(|target| matches!(target.kind, NodeKind::Canvas(_)))
     {
         tree.canvas_nodes.push(id);
+    }
+    if tree
+        .arena
+        .get(id)
+        .is_some_and(|target| target.kind.text().is_some())
+    {
+        tree.text_nodes.push(id);
     }
     tree.layout_cache.remove(&id);
     let index = id.index() as usize;
@@ -688,6 +696,9 @@ pub(crate) fn remove(
     }
     if !tree.canvas_nodes.is_empty() {
         tree.canvas_nodes.retain(|id| !removed.contains(id));
+    }
+    if !tree.text_nodes.is_empty() {
+        tree.text_nodes.retain(|id| !removed.contains(id));
     }
     if !tree.paint_tail.is_empty() {
         tree.paint_tail.retain(|id| !removed.contains(id));

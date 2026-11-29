@@ -23,15 +23,12 @@ use crate::{
 pub(crate) fn paint_frame(
     window: &mut Window,
     geometry: &crate::paint::geometry_store::GeometryStore,
-    atlas: Option<&crate::render::AtlasAllocator>,
-    color_atlas: Option<&crate::render::AtlasAllocator>,
+    atlases: Option<crate::window::canvas_text::GlyphAtlases>,
     resources: Option<&crate::resources::ResourceCache>,
 ) -> Result<PaintReport, EngineError> {
     #[cfg(feature = "perf-probe")]
     let mut perf_paint_cursor = std::time::Instant::now();
-    let atlases = atlas
-        .zip(color_atlas)
-        .map(|(glyph, color)| crate::window::canvas_text::GlyphAtlases { glyph, color });
+
     window.tree.reset_paint_visited();
     let mut removed: Vec<crate::paint::scene::LaneId> = Vec::new();
     for lane in window.tree.drain_removed_lanes() {
@@ -241,6 +238,11 @@ pub(crate) fn paint_frame(
     {
         #[cfg(feature = "perf-probe")]
         crate::perf::note_instance_reencoded(composed.stats.written_bytes);
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_compose_counts(
+            composed.stats.encoded_lanes,
+            composed.stats.reused_segments,
+        );
         report = annotate_report(report, composed.stats);
         window.pending_payload = Some(composed);
     }

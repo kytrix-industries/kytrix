@@ -75,11 +75,6 @@ pub(crate) fn has_renderer(window: &Window) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn glyph_page_received(window: &Window) -> bool {
-    window.glyph_page_received.is_some()
-}
-
-#[cfg(test)]
 pub(crate) fn image_page_received(window: &Window) -> bool {
     window.image_page_received.is_some()
 }
@@ -98,8 +93,8 @@ pub(crate) fn atlas_page_matches(
     spec: crate::render::AtlasArraySpec,
 ) -> bool {
     match kind {
-        AtlasKind::Glyph => window.glyph_page_received == Some(spec.page),
-        AtlasKind::ColorGlyph => window.color_glyph_page_received == Some(spec.page),
+        AtlasKind::Glyph => window.glyph_array == Some(spec),
+        AtlasKind::ColorGlyph => window.color_glyph_array == Some(spec),
         AtlasKind::Image => window.image_page_received == Some(spec),
     }
 }
@@ -110,9 +105,27 @@ pub(crate) fn mark_atlas_page_received(
     spec: crate::render::AtlasArraySpec,
 ) {
     match kind {
-        AtlasKind::Glyph => window.glyph_page_received = Some(spec.page),
-        AtlasKind::ColorGlyph => window.color_glyph_page_received = Some(spec.page),
+        AtlasKind::Glyph => window.glyph_array = Some(spec),
+        AtlasKind::ColorGlyph => window.color_glyph_array = Some(spec),
         AtlasKind::Image => window.image_page_received = Some(spec),
+    }
+}
+
+pub(crate) fn glyph_layer_received(window: &Window, kind: AtlasKind, layer: u16) -> bool {
+    let slots = match kind {
+        AtlasKind::ColorGlyph => &window.color_glyph_layers_received[..],
+        _ => &window.glyph_layers_received[..],
+    };
+    slots.get(usize::from(layer)).copied().unwrap_or(false)
+}
+
+pub(crate) fn mark_glyph_layer_received(window: &mut Window, kind: AtlasKind, layer: u16) {
+    let slots = match kind {
+        AtlasKind::ColorGlyph => &mut window.color_glyph_layers_received[..],
+        _ => &mut window.glyph_layers_received[..],
+    };
+    if let Some(slot) = slots.get_mut(usize::from(layer)) {
+        *slot = true;
     }
 }
 
@@ -125,12 +138,19 @@ pub(crate) fn mark_image_layer_received(window: &mut Window, layer: u16) {
 pub(crate) fn mark_atlas_page_stale(window: &mut Window, kind: AtlasKind) {
     match kind {
         AtlasKind::Glyph => {
-            window.glyph_page_received = None;
-            window.glyph_atlas_rects.clear();
+            window.glyph_array = None;
+            window.glyph_layers_received = [false; crate::paint::atlas::MAX_GLYPH_PAGES as usize];
+            for rects in &mut window.glyph_atlas_rects {
+                rects.clear();
+            }
         }
         AtlasKind::ColorGlyph => {
-            window.color_glyph_page_received = None;
-            window.color_glyph_atlas_rects.clear();
+            window.color_glyph_array = None;
+            window.color_glyph_layers_received =
+                [false; crate::paint::atlas::MAX_GLYPH_PAGES as usize];
+            for rects in &mut window.color_glyph_atlas_rects {
+                rects.clear();
+            }
         }
         AtlasKind::Image => {
             window.image_page_received = None;
@@ -153,15 +173,15 @@ pub(crate) fn atlas_rects(
         "atlas layer {layer} out of range for {kind:?}"
     );
     match kind {
-        AtlasKind::Glyph => &window.glyph_atlas_rects,
-        AtlasKind::ColorGlyph => &window.color_glyph_atlas_rects,
+        AtlasKind::Glyph => &window.glyph_atlas_rects[usize::from(layer)],
+        AtlasKind::ColorGlyph => &window.color_glyph_atlas_rects[usize::from(layer)],
         AtlasKind::Image => &window.image_atlas_rects[usize::from(layer)],
     }
 }
 
 fn per_window_layer_slots(kind: AtlasKind) -> u32 {
     match kind {
-        AtlasKind::Glyph | AtlasKind::ColorGlyph => 1,
+        AtlasKind::Glyph | AtlasKind::ColorGlyph => u32::from(crate::paint::atlas::MAX_GLYPH_PAGES),
         AtlasKind::Image => u32::from(crate::paint::atlas::MAX_IMAGE_PAGES),
     }
 }
@@ -176,8 +196,8 @@ pub(crate) fn atlas_rects_mut(
         "atlas layer {layer} out of range for {kind:?}"
     );
     match kind {
-        AtlasKind::Glyph => &mut window.glyph_atlas_rects,
-        AtlasKind::ColorGlyph => &mut window.color_glyph_atlas_rects,
+        AtlasKind::Glyph => &mut window.glyph_atlas_rects[usize::from(layer)],
+        AtlasKind::ColorGlyph => &mut window.color_glyph_atlas_rects[usize::from(layer)],
         AtlasKind::Image => &mut window.image_atlas_rects[usize::from(layer)],
     }
 }
@@ -188,8 +208,16 @@ pub(crate) fn clear_atlas_rects(window: &mut Window, kind: AtlasKind, layer: u16
 
 pub(crate) fn clear_all_atlas_rects(window: &mut Window, kind: AtlasKind) {
     match kind {
-        AtlasKind::Glyph => window.glyph_atlas_rects.clear(),
-        AtlasKind::ColorGlyph => window.color_glyph_atlas_rects.clear(),
+        AtlasKind::Glyph => {
+            for rects in &mut window.glyph_atlas_rects {
+                rects.clear();
+            }
+        }
+        AtlasKind::ColorGlyph => {
+            for rects in &mut window.color_glyph_atlas_rects {
+                rects.clear();
+            }
+        }
         AtlasKind::Image => {
             for rects in &mut window.image_atlas_rects {
                 rects.clear();
@@ -199,8 +227,14 @@ pub(crate) fn clear_all_atlas_rects(window: &mut Window, kind: AtlasKind) {
 }
 
 pub(crate) fn atlas_rects_pending(window: &Window) -> bool {
-    !window.glyph_atlas_rects.is_empty()
-        || !window.color_glyph_atlas_rects.is_empty()
+    window
+        .glyph_atlas_rects
+        .iter()
+        .any(|rects| !rects.is_empty())
+        || window
+            .color_glyph_atlas_rects
+            .iter()
+            .any(|rects| !rects.is_empty())
         || window
             .image_atlas_rects
             .iter()
@@ -340,13 +374,15 @@ pub(crate) fn enable_warp_offscreen_renderer(window: &mut Window) -> Result<(), 
 }
 
 fn reset_atlas_accounting(window: &mut Window) {
-    window.glyph_page_received = None;
-    window.color_glyph_page_received = None;
+    window.glyph_array = None;
+    window.glyph_layers_received = [false; crate::paint::atlas::MAX_GLYPH_PAGES as usize];
+    window.color_glyph_array = None;
+    window.color_glyph_layers_received = [false; crate::paint::atlas::MAX_GLYPH_PAGES as usize];
     window.image_page_received = None;
     window.image_layers_received = [false; crate::paint::atlas::MAX_IMAGE_PAGES as usize];
     window.image_drawable_layers = 0;
-    window.glyph_atlas_rects = crate::render::DirtyRects::default();
-    window.color_glyph_atlas_rects = crate::render::DirtyRects::default();
+    window.glyph_atlas_rects = std::array::from_fn(|_| crate::render::DirtyRects::default());
+    window.color_glyph_atlas_rects = std::array::from_fn(|_| crate::render::DirtyRects::default());
     window.image_atlas_rects = std::array::from_fn(|_| crate::render::DirtyRects::default());
 }
 

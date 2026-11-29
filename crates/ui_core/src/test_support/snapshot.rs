@@ -17,7 +17,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     test_support::app::TestApp,
-    text::TextStyle,
+    text::{TextOverflow, TextStyle},
     window::WindowOptions,
 };
 
@@ -86,10 +86,11 @@ pub enum SnapshotScene {
     Clip,
     ClipSubpixel,
     ColorEmoji,
+    Text,
 }
 
 impl SnapshotScene {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Shapes,
         Self::Shadow,
         Self::Gradient,
@@ -98,6 +99,7 @@ impl SnapshotScene {
         Self::Clip,
         Self::ClipSubpixel,
         Self::ColorEmoji,
+        Self::Text,
     ];
 
     #[must_use]
@@ -111,6 +113,7 @@ impl SnapshotScene {
             Self::Clip => "clip",
             Self::ClipSubpixel => "clip_subpixel",
             Self::ColorEmoji => "color_emoji",
+            Self::Text => "text",
         }
     }
 
@@ -121,7 +124,7 @@ impl SnapshotScene {
                 LogicalSize::new(px(240.0), px(160.0))
             }
             Self::Colors | Self::Image => LogicalSize::new(px(160.0), px(120.0)),
-            Self::ColorEmoji => LogicalSize::new(px(240.0), px(160.0)),
+            Self::ColorEmoji | Self::Text => LogicalSize::new(px(240.0), px(160.0)),
         }
     }
 
@@ -137,6 +140,7 @@ impl SnapshotScene {
             Self::Clip => build_clip(app, root, &palette),
             Self::ClipSubpixel => build_clip_subpixel(app, root, &palette),
             Self::ColorEmoji => build_color_emoji(app, root, &palette),
+            Self::Text => build_text(app, root, &palette),
         }
     }
 }
@@ -727,6 +731,58 @@ fn build_color_emoji(app: &mut TestApp, root: NodeId, palette: &Palette) {
     }
 }
 
+fn build_text(app: &mut TestApp, root: NodeId, palette: &Palette) {
+    box_node(
+        app,
+        root,
+        "text.backdrop",
+        LogicalRect::new(px(0.0), px(0.0), px(240.0), px(160.0)),
+        PaintSpec {
+            background: palette.surface,
+            ..PaintSpec::default()
+        },
+    );
+    let window = app.window_id();
+    let rows = [
+        ("text.plain", "Kytrix 0123", TextStyle::new(px(14.0)), 224.0),
+        ("text.cjk", "你好世界 引擎", TextStyle::new(px(14.0)), 224.0),
+        (
+            "text.ellipsis",
+            "A long single line truncated with an ellipsis",
+            TextStyle::new(px(14.0)).with_overflow(TextOverflow::Ellipsis, 1),
+            140.0,
+        ),
+        (
+            "text.color",
+            "Accent colored text",
+            TextStyle::new(px(14.0)).with_color(palette.accent),
+            224.0,
+        ),
+        (
+            "text.decorated",
+            "Underline and strikethrough",
+            TextStyle::new(px(14.0))
+                .with_underline(px(1.0), Some(palette.accent))
+                .with_strikethrough(px(1.0), Some(palette.accent)),
+            224.0,
+        ),
+    ];
+    for (index, (id, content, mut style, width)) in rows.into_iter().enumerate() {
+        if index != 3 {
+            style.color = palette.ink;
+        }
+        let rect = LogicalRect::new(px(8.0), px(10.0 + index as f32 * 28.0), px(width), px(24.0));
+        let _ = NodeBuilder::text(content, style)
+            .layout_override(rect)
+            .id(id)
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("text scene node");
+    }
+}
+
 fn build_shadow(app: &mut TestApp, root: NodeId, palette: &Palette) {
     build_backdrop(app, root, palette);
     box_node(
@@ -1294,6 +1350,102 @@ mod tests {
         assert!(text.contains("mismatch bounds (1,0)-(1,1)"), "{text}");
         assert!(text.contains("golden.png"), "{text}");
         assert!(text.contains("heatmap.png"), "{text}");
+    }
+
+    fn pixel(image: &SnapshotImage, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y as usize) * (image.width as usize) + (x as usize)) * 4;
+        image.rgba8[offset..offset + 4]
+            .try_into()
+            .expect("4 bytes per pixel")
+    }
+
+    fn channel_span(a: [u8; 4], b: [u8; 4]) -> u8 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn the_text_scene_renders_every_monochrome_text_path_and_matches_the_golden() {
+        let _guard = super::gpu_guard();
+        let case = SnapshotCase {
+            scene: SnapshotScene::Text,
+            theme: SnapshotTheme::Light,
+            size: SnapshotScene::Text.size(),
+            scale: DevicePixelRatio::ONE,
+        };
+        let has_golden = case.golden_path().exists() || std::env::var_os("UI_CORE_BLESS").is_some();
+        let image = match super::capture(case) {
+            Ok(image) => image,
+            Err(error) if !has_golden => {
+                eprintln!(
+                    "skip text pixel case {}: {error} (no golden for this device)",
+                    case.golden_name()
+                );
+                return;
+            }
+            Err(error) => panic!("text golden capture failed: {error}"),
+        };
+        let surface = pixel(&image, 1, 1);
+        let band = |index: usize| -> (usize, usize) {
+            let top = 10 + index * 28;
+            (top, top + 24)
+        };
+        let ink_in_band = |index: usize| {
+            let (top, bottom) = band(index);
+            let mut count = 0usize;
+            for y in top..bottom {
+                for x in 8..236 {
+                    if channel_span(pixel(&image, x as u32, y as u32), surface) > 32 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        for (index, name) in ["plain", "cjk", "ellipsis", "color", "decorated"]
+            .into_iter()
+            .enumerate()
+        {
+            let ink = ink_in_band(index);
+            assert!(
+                ink > 20,
+                "文本行 {name} 必须画出单色字形（band {index} 实测 {ink} 个非底色像素）"
+            );
+        }
+        let (top, bottom) = band(3);
+        let mut accent_pixels = 0usize;
+        for y in top..bottom {
+            for x in 8..236 {
+                let [r, g, b, a] = pixel(&image, x as u32, y as u32);
+                if a > 0 && b > 120 && b > r.saturating_add(40) && g < 220 {
+                    accent_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            accent_pixels > 20,
+            "颜色行必须用 accent 色绘制（实测 {accent_pixels} 个蓝色像素）"
+        );
+        if !has_golden {
+            eprintln!(
+                "skip text golden {}: no golden for this device (pixel checks above still ran)",
+                case.golden_name()
+            );
+            return;
+        }
+        let diff = super::assert_golden(case, Tolerance::default())
+            .unwrap_or_else(|error| panic!("golden {}: {error}", case.golden_name()));
+        eprintln!(
+            "{} max={} avg={:.3} mismatch={}/{}",
+            case.golden_name(),
+            diff.max_channel_diff,
+            diff.avg_channel_diff,
+            diff.mismatched_pixels,
+            diff.compared_pixels
+        );
     }
 
     #[test]

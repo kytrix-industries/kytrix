@@ -793,7 +793,7 @@ struct Composition {
 
 struct PlaceholderText {
     content: TextContent,
-    shaped: Rc<ShapedText>,
+    shaped: std::sync::Arc<ShapedText>,
     line: Option<Rc<ShapedLine>>,
     laid_width_bits: u32,
 }
@@ -1552,11 +1552,11 @@ impl EditableText {
     pub(crate) fn ensure_placeholder(
         &mut self,
         content: TextContent,
-        shaped: Rc<ShapedText>,
+        shaped: std::sync::Arc<ShapedText>,
     ) -> bool {
         let changed = match &self.placeholder {
             Some(placeholder) => {
-                !Rc::ptr_eq(&placeholder.shaped, &shaped)
+                !std::sync::Arc::ptr_eq(&placeholder.shaped, &shaped)
                     || placeholder.content.text != content.text
                     || placeholder.content.style.color != content.style.color
             }
@@ -1573,16 +1573,19 @@ impl EditableText {
         changed
     }
 
-    pub(crate) fn placeholder_layout(&self) -> Option<(TextContent, Rc<ShapedText>)> {
+    pub(crate) fn placeholder_layout(&self) -> Option<(TextContent, std::sync::Arc<ShapedText>)> {
         if !self.committed.is_empty()
             || self.composition.is_some()
             || self.spec.placeholder.is_empty()
         {
             return None;
         }
-        self.placeholder
-            .as_ref()
-            .map(|placeholder| (placeholder.content.clone(), Rc::clone(&placeholder.shaped)))
+        self.placeholder.as_ref().map(|placeholder| {
+            (
+                placeholder.content.clone(),
+                std::sync::Arc::clone(&placeholder.shaped),
+            )
+        })
     }
 
     pub(crate) fn placeholder_line_fresh(&self, generation: u32, width: LogicalPx) -> bool {
@@ -2150,7 +2153,10 @@ pub(crate) fn metrics(
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
-    let metrics = slot.shaped().line_metrics(width, content.style.alignment);
+    let metrics = slot
+        .layout()
+        .shaped()
+        .line_metrics(width, content.style.alignment);
     Ok(TextEditMetrics {
         line_height: metrics.line_height,
         first_baseline: metrics.first_baseline,
@@ -2925,6 +2931,7 @@ fn with_editable_layout<R>(
     let shaped = tree
         .text_slot(node)
         .ok_or_else(|| layout_error(node))?
+        .layout()
         .shaped();
     let width = tree
         .text_layout_width(node)
@@ -2951,7 +2958,7 @@ fn layout_matches(app: &App, window: WindowId, node: NodeId) -> Result<bool, Eng
     let Some(slot) = tree.text_slot(node) else {
         return Ok(false);
     };
-    let shaped = slot.shaped();
+    let shaped = slot.layout().shaped();
     Ok(shaped.text() == editable.display_text()
         && tree.text_content(node).is_some_and(|content| {
             shaped.same_shaping_inputs(&content.style, content.runs())
@@ -3093,14 +3100,14 @@ fn ready_layout_width(tree: &NodeTree, node: NodeId) -> Result<LogicalPx, Engine
     let Some(slot) = tree.text_slot(node) else {
         return Err(layout_error(node));
     };
-    let shaped = slot.shaped();
+    let shaped = slot.layout().shaped();
     if shaped.text() != content.text.as_str()
         || !shaped.same_shaping_inputs(&content.style, content.runs())
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(layout_error(node));
     }
-    if tree.text_line(node).is_none() {
+    if !slot.laid() {
         return Err(layout_error(node));
     }
     tree.text_laid_width(node).ok_or_else(|| layout_error(node))

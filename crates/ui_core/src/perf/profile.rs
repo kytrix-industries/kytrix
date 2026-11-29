@@ -60,6 +60,19 @@ pub struct AtlasProfile {
     pub eviction_epoch: u32,
     pub total_rasters: usize,
     pub total_evictions: usize,
+    pub pages: u32,
+    pub color_pages: u32,
+    pub atlas_epoch: u32,
+    pub color_atlas_epoch: u32,
+    pub page_epoch: u32,
+    pub total_misses: usize,
+    pub total_page_opens: usize,
+    pub total_epoch_bumps: usize,
+    pub total_fanout: usize,
+    pub sample_rasters: usize,
+    pub sample_misses: usize,
+    pub sample_evictions: usize,
+    pub sample_fanout: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -70,6 +83,10 @@ pub struct FrameProfile {
     pub pre_ns: u64,
     pub styles_ns: u64,
     pub text_ns: u64,
+    pub text_fanout_ns: u64,
+    pub text_shape_ns: u64,
+    pub text_regen_ns: u64,
+    pub text_upload_ns: u64,
     pub layout_ns: u64,
     pub paint_ns: u64,
     pub order_ns: u64,
@@ -96,12 +113,27 @@ pub struct FrameProfile {
     pub instances: Option<u32>,
     pub paint_scanned: Option<u32>,
     pub paint_emitted: Option<u32>,
+    pub paint_order_splice_roots: Option<u32>,
+    pub paint_order_touched: Option<u32>,
+    pub paint_order_released: Option<u32>,
+    pub paint_order_rebuild: Option<bool>,
+    pub encoded_lanes: Option<u32>,
+    pub reused_segments: Option<u32>,
+    pub text_shaped: Option<u32>,
+    pub text_laid: Option<u32>,
+    pub text_reused: Option<u32>,
+    pub text_rasterized: Option<u32>,
+    pub text_stale: Option<u32>,
+    pub paint_lanes_created: Option<u32>,
+    pub paint_lanes_cleared: Option<u32>,
     pub geometry_uploaded_bytes: Option<u64>,
     pub clip_ops: Option<u32>,
     pub gpu_ns: Option<u64>,
     pub upload_cpu_ns: Option<u64>,
     pub present_cpu_ns: Option<u64>,
     pub atlas: Option<AtlasProfile>,
+    pub atlas_fanout: Option<u32>,
+    pub atlas_epoch_bumps: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +141,10 @@ pub(crate) enum Segment {
     Pre,
     Styles,
     Text,
+    TextFanout,
+    TextShape,
+    TextRegen,
+    TextUpload,
     Layout,
     Paint,
     Order,
@@ -159,7 +195,7 @@ pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame
 
 pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, compositor supervise/take_error, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus the frame budget gate and begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps compose_ns/submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
 
-pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); perf::probe::request_atlas_snapshot forces the next frame to sample";
+pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); the sample_* counters are deltas since the previous sample, while total_* and *_epoch are cumulative; perf::probe::request_atlas_snapshot forces the next frame to sample";
 
 pub(crate) const FRAME_PROFILE_HISTORY: usize = 8;
 
@@ -365,6 +401,14 @@ mod tests {
                 eviction_epoch: 3,
                 total_rasters: 10,
                 total_evictions: 1,
+                atlas_epoch: 5,
+                page_epoch: 7,
+                total_misses: 2,
+                sample_rasters: 4,
+                sample_misses: 1,
+                sample_evictions: 1,
+                sample_fanout: 3,
+                ..AtlasProfile::default()
             }),
             ..FrameProfile::default()
         };
@@ -375,6 +419,23 @@ mod tests {
         assert_eq!(json["atlas"]["color"]["tiles"], 0);
         assert_eq!(json["atlas"]["eviction_epoch"], 3);
         assert_eq!(json["atlas"]["total_rasters"], 10);
+        assert_eq!(json["atlas"]["atlas_epoch"], 5);
+        assert_eq!(json["atlas"]["page_epoch"], 7);
+        assert_eq!(json["atlas"]["total_misses"], 2);
+        assert_eq!(json["atlas"]["sample_rasters"], 4);
+        assert_eq!(json["atlas"]["sample_fanout"], 3);
+    }
+
+    #[test]
+    fn atlas_fanout_and_epoch_bumps_serialize_as_named_fields() {
+        let profile = FrameProfile {
+            atlas_fanout: Some(1_000),
+            atlas_epoch_bumps: Some(1),
+            ..FrameProfile::default()
+        };
+        let json = serde_json::to_value(profile).expect("profile serializes");
+        assert_eq!(json["atlas_fanout"], 1_000);
+        assert_eq!(json["atlas_epoch_bumps"], 1);
     }
 
     #[test]

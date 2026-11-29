@@ -13,6 +13,7 @@ pub(crate) const ATLAS_PAGE_STEPS: [u32; 3] = [MIN_ATLAS_PAGE, MIN_ATLAS_PAGE * 
 
 pub(crate) const MAX_RESIDENT_STAGING_BYTES: u64 = 1 << 20;
 
+#[cfg(test)]
 fn next_page(page: u32, max_page: u32) -> Option<u32> {
     ATLAS_PAGE_STEPS
         .iter()
@@ -133,6 +134,7 @@ struct Slot {
 }
 
 pub(crate) struct AtlasAllocator {
+    #[cfg(test)]
     max_page: u32,
     kind: AtlasKind,
     page: (u32, u32),
@@ -156,6 +158,7 @@ pub(crate) struct Allocation {
 impl AtlasAllocator {
     pub(crate) fn with_page(kind: AtlasKind, page: (u32, u32)) -> Self {
         Self {
+            #[cfg(test)]
             max_page: MAX_ATLAS_PAGE,
             kind,
             page,
@@ -171,14 +174,6 @@ impl AtlasAllocator {
 
     pub(crate) fn set_page_index(&mut self, page_index: u16) {
         self.page_index = page_index;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cap_page_for_test(&mut self, page: u32) {
-        debug_assert!(page > 0);
-        self.max_page = page;
-        self.page = (page, page);
-        self.clear();
     }
 
     pub(crate) fn kind(&self) -> AtlasKind {
@@ -313,6 +308,7 @@ impl AtlasAllocator {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn grow(&mut self) -> bool {
         let Some(next) = next_page(self.page.0, self.max_page) else {
             return false;
@@ -324,6 +320,10 @@ impl AtlasAllocator {
 
     pub(crate) fn mark_written(&mut self, rect: DeviceRect) {
         self.dirty.mark(rect);
+    }
+
+    pub(crate) fn dirty_rect_count(&self) -> usize {
+        self.dirty.rects().len()
     }
 
     pub(crate) fn take_dirty_rects(&mut self) -> DirtyRects {
@@ -627,13 +627,6 @@ impl DirtyRects {
 
     pub(crate) fn clear(&mut self) {
         self.rects.clear();
-    }
-
-    pub(crate) fn merge(&mut self, other: &mut Self) {
-        let other = core::mem::take(other);
-        for rect in other.rects {
-            self.mark(rect);
-        }
     }
 
     pub(crate) fn merge_from(&mut self, other: &Self) {
@@ -997,9 +990,9 @@ mod tests {
         assert_eq!(source.rects().len(), 1, "分发之后源必须仍然完整");
         assert!(!source.is_empty());
 
-        first.merge(&mut source);
-        assert!(source.is_empty(), "merge 必须消费源");
+        first.merge_from(&source);
         assert_eq!(first.rects().len(), 1);
+        assert_eq!(source.rects(), first.rects(), "分发不得消费源");
     }
 
     #[test]

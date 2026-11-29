@@ -37,7 +37,7 @@ use crate::render::windows::readback::ReadbackImage;
 use crate::{
     error::EngineError,
     paint::{
-        atlas::{AtlasKind, MAX_IMAGE_PAGES},
+        atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
         color::Color,
     },
     platform::{
@@ -614,9 +614,9 @@ impl State {
 }
 
 struct AtlasSlots {
-    glyph: Option<AtlasUpload>,
+    glyph: [Option<AtlasUpload>; MAX_GLYPH_PAGES as usize],
     image: [Option<AtlasUpload>; MAX_IMAGE_PAGES as usize],
-    color_glyph: Option<AtlasUpload>,
+    color_glyph: [Option<AtlasUpload>; MAX_GLYPH_PAGES as usize],
 }
 
 struct AtlasUpload {
@@ -630,9 +630,9 @@ struct AtlasUpload {
 impl AtlasSlots {
     const fn new() -> Self {
         Self {
-            glyph: None,
+            glyph: [const { None }; MAX_GLYPH_PAGES as usize],
             image: [const { None }; MAX_IMAGE_PAGES as usize],
-            color_glyph: None,
+            color_glyph: [const { None }; MAX_GLYPH_PAGES as usize],
         }
     }
 
@@ -649,9 +649,9 @@ impl AtlasSlots {
             "atlas layer {layer} out of range for {kind:?}"
         );
         let slot = match kind {
-            AtlasKind::Glyph => &mut self.glyph,
+            AtlasKind::Glyph => &mut self.glyph[usize::from(layer)],
             AtlasKind::Image => &mut self.image[usize::from(layer)],
-            AtlasKind::ColorGlyph => &mut self.color_glyph,
+            AtlasKind::ColorGlyph => &mut self.color_glyph[usize::from(layer)],
         };
         assert!(
             slot.is_none(),
@@ -667,9 +667,10 @@ impl AtlasSlots {
     }
 
     fn take(&mut self) -> Vec<AtlasUpload> {
-        let mut uploads = Vec::with_capacity(2 + usize::from(MAX_IMAGE_PAGES));
-        uploads.extend(self.glyph.take());
-        uploads.extend(self.color_glyph.take());
+        let mut uploads =
+            Vec::with_capacity(2 * usize::from(MAX_GLYPH_PAGES) + usize::from(MAX_IMAGE_PAGES));
+        uploads.extend(self.glyph.iter_mut().filter_map(Option::take));
+        uploads.extend(self.color_glyph.iter_mut().filter_map(Option::take));
         uploads.extend(self.image.iter_mut().filter_map(Option::take));
         uploads
     }

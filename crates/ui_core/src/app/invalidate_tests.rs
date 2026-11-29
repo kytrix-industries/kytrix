@@ -236,9 +236,10 @@ fn shrinking_text_damage_covers_the_old_glyphs_outside_the_node_box() {
         let origin = target.layout().bounds.origin;
         let content = tree.content_offset(node);
         let line = tree.text_line(node).expect("首帧必须已经 shape");
+        let scale = line.scale;
         let mut bounds = LogicalRect::default();
         for run in line.glyph_runs() {
-            for glyph in &run.glyphs {
+            for glyph in run.positioned_glyphs(scale) {
                 bounds = bounds.union(LogicalRect::from_origin_size(
                     crate::math::LogicalPoint::new(
                         origin.x + content.x + glyph.position.x,

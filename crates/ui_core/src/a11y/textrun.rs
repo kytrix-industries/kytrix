@@ -68,7 +68,7 @@ pub(crate) fn character_metrics(
         return None;
     }
     let slot = tree.text_slot(node)?;
-    let shaped = slot.shaped();
+    let shaped = slot.layout().shaped();
     let direction_is_ltr = match content.style.direction {
         TextDirection::Ltr => true,
         TextDirection::Rtl => false,

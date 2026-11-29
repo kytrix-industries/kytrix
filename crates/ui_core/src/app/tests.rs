@@ -1438,7 +1438,7 @@ fn layout_text_breaks_at_the_content_width() {
 
     assert_eq!(report.laid, 1);
     let tree = app.window(window).expect("窗口存在").tree();
-    let line = tree.text_line(node).expect("行快照").clone();
+    let line = tree.text_line(node).expect("行快照");
     assert!(
         line.lines.len() >= 3,
         "content width 60 must wrap into several lines, got {}",

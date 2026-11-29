@@ -28,6 +28,7 @@ pub(crate) fn frame(
     forced: bool,
 ) -> Option<Result<FrameOutcome, EngineError>> {
     perf_frame_begin!(window);
+    app.atlas_fanout = 0;
     let outcome = frame_impl(app, window, forced);
     #[cfg(feature = "perf-probe")]
     {
@@ -35,11 +36,18 @@ pub(crate) fn frame(
         let profile = crate::perf::finish(committed, app.window(window));
         if let Some(mut profile) = profile {
             let sample = crate::perf::atlas_sample_due(
-                app.atlas.generation(),
-                app.glyph_atlas.color_generation(),
+                app.glyph_atlas.atlas_epoch(),
+                app.glyph_atlas.color_atlas_epoch(),
             )
-            .then(|| app.glyph_atlas.snapshot(&app.atlas));
+            .then(|| app.glyph_atlas.snapshot());
             crate::perf::attach_atlas(&mut profile, sample.as_ref());
+            let bumps = app
+                .glyph_atlas
+                .epoch_bumps()
+                .wrapping_sub(app.atlas_epoch_bumps_seen);
+            app.atlas_epoch_bumps_seen = app.glyph_atlas.epoch_bumps();
+            profile.atlas_fanout = Some(u32::try_from(app.atlas_fanout).unwrap_or(u32::MAX));
+            profile.atlas_epoch_bumps = Some(bumps);
             if let Some(target) = app.window_mut(window) {
                 target.install_frame_profile(profile, committed);
             }
@@ -92,6 +100,10 @@ fn frame_impl(
     app.tick_animations(window);
     let popup_tick = crate::popup::animation::tick(app, window);
     note_popup_frame_work(app, window, popup_tick);
+    perf_stage!(Text, {
+        perf_guard!(TextFanout);
+        app.repaint_text_if_atlas_changed()
+    });
     let needs_frame = app
         .windows
         .get(&window)
@@ -160,18 +172,20 @@ fn frame_impl(
         }
         return Some(Ok(FrameOutcome::Idle));
     }
-    let text = match perf_stage!(Text, app.refresh_text(window)) {
-        Some(Ok(report)) => report,
-        Some(Err(error)) => {
-            app.abort_frame(window, ticket);
-            return Some(Err(error));
-        }
-        None => {
-            app.abort_frame(window, ticket);
-            return None;
+    let text = {
+        perf_guard!(TextShape);
+        match perf_stage!(Text, app.refresh_text(window)) {
+            Some(Ok(report)) => report,
+            Some(Err(error)) => {
+                app.abort_frame(window, ticket);
+                return Some(Err(error));
+            }
+            None => {
+                app.abort_frame(window, ticket);
+                return None;
+            }
         }
     };
-    perf_stage!(Text, app.repaint_text_if_atlas_changed());
     app.refresh_images(window);
     let mut layout = match perf_stage!(
         Layout,
@@ -188,15 +202,18 @@ fn frame_impl(
         }
     };
     app.prepare_image_variants(window);
-    let mut text_layout = match perf_stage!(Text, app.layout_text(window)) {
-        Some(Ok(report)) => report,
-        Some(Err(error)) => {
-            app.abort_frame(window, ticket);
-            return Some(Err(error));
-        }
-        None => {
-            app.abort_frame(window, ticket);
-            return None;
+    let mut text_layout = {
+        perf_guard!(TextRegen);
+        match perf_stage!(Text, app.layout_text(window)) {
+            Some(Ok(report)) => report,
+            Some(Err(error)) => {
+                app.abort_frame(window, ticket);
+                return Some(Err(error));
+            }
+            None => {
+                app.abort_frame(window, ticket);
+                return None;
+            }
         }
     };
     perf_stage!(Layout, app.rewindow_virtuals(window));
@@ -217,15 +234,18 @@ fn frame_impl(
     };
     let mut resolve_rounds = 0usize;
     while resolution.evicted && resolve_rounds < super::text_pass::MAX_LAYOUT_TEXT_PASSES {
-        text_layout = match perf_stage!(Text, app.layout_text(window)) {
-            Some(Ok(report)) => report,
-            Some(Err(error)) => {
-                app.abort_frame(window, ticket);
-                return Some(Err(error));
-            }
-            None => {
-                app.abort_frame(window, ticket);
-                return None;
+        text_layout = {
+            perf_guard!(TextRegen);
+            match perf_stage!(Text, app.layout_text(window)) {
+                Some(Ok(report)) => report,
+                Some(Err(error)) => {
+                    app.abort_frame(window, ticket);
+                    return Some(Err(error));
+                }
+                None => {
+                    app.abort_frame(window, ticket);
+                    return None;
+                }
             }
         };
         resolution = match perf_stage!(Text, app.resolve_canvas_text(window)) {
@@ -265,6 +285,13 @@ fn frame_impl(
     };
     merge_layout_report(&mut layout, settlement.layout);
     merge_text_layout_report(&mut text_layout, settlement.text_layout);
+    #[cfg(feature = "perf-probe")]
+    crate::perf::note_text_work(
+        text.shaped,
+        text_layout.laid,
+        text_layout.reused,
+        text_layout.rasterized,
+    );
     if styles.text_changed > 0
         || text.shaped > 0
         || text_layout.reruns > 0
@@ -278,25 +305,25 @@ fn frame_impl(
         crate::text_edit::sync_blink(app, window);
         crate::text_edit::sync_ime_cursor_area(app, window);
     });
-    perf_stage!(Text, app.upload_atlas_pages());
+    perf_stage!(Text, {
+        perf_guard!(TextUpload);
+        app.upload_atlas_pages()
+    });
     let painted = {
         let App {
             windows,
             geometry,
-            atlas,
             glyph_atlas,
             resources,
             ..
         } = app;
-        let color_atlas = glyph_atlas.color_allocator();
-        windows.get_mut(&window).map(|target| {
-            target.paint_frame(
-                geometry,
-                Some(&*atlas),
-                Some(color_atlas),
-                Some(&*resources),
-            )
-        })
+        let atlases = crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: glyph_atlas.atlas_epoch(),
+            color_epoch: glyph_atlas.color_atlas_epoch(),
+        };
+        windows
+            .get_mut(&window)
+            .map(|target| target.paint_frame(geometry, Some(atlases), Some(&*resources)))
     };
     let mut paint = match painted {
         Some(Ok(report)) => report,
@@ -380,16 +407,12 @@ fn frame_impl(
         debug_hud::finish_frame(state);
     }
     if !stale_text.is_empty() {
-        let atlas_generations = (app.atlas.generation(), app.glyph_atlas.color_generation());
         let requested = {
             let target = app.windows.get_mut(&window)?;
             let tree = target.tree_mut();
             let mut requested = false;
             for node in stale_text {
-                if tree.request_text_line_relayout(node, atlas_generations) {
-                    tree.invalidate_text_line(node);
-                    requested = true;
-                }
+                requested |= tree.invalidate_text_line(node);
             }
             requested
         };
@@ -412,29 +435,35 @@ fn frame_impl(
     } else if let Some(target) = app.windows.get_mut(&window) {
         target.reset_canvas_text_skip();
     }
-    let glyph_extent = app.atlas.page().0;
-    let color_glyph_spec =
-        app.color_glyph_page_extent
-            .map(|extent| crate::render::AtlasArraySpec {
-                page: extent,
-                layers: 1,
-            });
+    let glyph_pages = app.glyph_atlas.page_count();
+    let glyph_spec = (glyph_pages > 0).then(|| crate::render::AtlasArraySpec {
+        page: app.glyph_atlas.page_extent(),
+        layers: u32::from(glyph_pages),
+    });
+    let color_glyph_spec = (app.glyph_atlas.color_page_count() > 0
+        && app.glyph_atlas.has_color_records())
+    .then(|| crate::render::AtlasArraySpec {
+        page: app.glyph_atlas.color_page_extent(),
+        layers: u32::from(app.glyph_atlas.color_page_count()),
+    });
     let image_pages = app.resources.page_count();
     let image_spec = (image_pages > 0).then(|| crate::render::AtlasArraySpec {
         page: app.resources.page_extent(),
         layers: u32::try_from(image_pages).expect("image atlas page count fits u32"),
     });
-    let glyph_spec = crate::render::AtlasArraySpec {
-        page: glyph_extent,
-        layers: 1,
-    };
     let deferred = app.windows.get(&window).is_some_and(|target| {
         use crate::paint::atlas::AtlasKind;
         target.has_renderer()
             && (target.atlas_rects_pending()
-                || !target.atlas_page_matches(AtlasKind::Glyph, glyph_spec)
-                || color_glyph_spec
-                    .is_some_and(|spec| !target.atlas_page_matches(AtlasKind::ColorGlyph, spec))
+                || glyph_spec.is_some_and(|spec| {
+                    !target.atlas_page_matches(AtlasKind::Glyph, spec)
+                        || (0..spec.layers as u16).any(|layer| !target.glyph_layer_received(layer))
+                })
+                || color_glyph_spec.is_some_and(|spec| {
+                    !target.atlas_page_matches(AtlasKind::ColorGlyph, spec)
+                        || (0..spec.layers as u16)
+                            .any(|layer| !target.color_glyph_layer_received(layer))
+                })
                 || image_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::Image, spec)
                         || (0..spec.layers as u16).any(|layer| !target.image_layer_received(layer))

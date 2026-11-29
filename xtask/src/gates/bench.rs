@@ -61,6 +61,32 @@ const E1_PAINT_SCANNED_PER_DIRTY: f64 = 2.0;
 const E5_SCENE_NAME: &str = "E5_scroll_1px_10k";
 const E5_P50_LIMIT_NS: f64 = 10_000.0;
 const E2_STAGE_NOTE: &str = "E2 is gated only relative to the P0 baseline (+/-10% fail, +3% explain); the absolute <=1.5 ms target is owned by P3b (§4.4.1) and is not gated here";
+const E7_SCENE_NAME: &str = "E7_text_320";
+const E7_P50_LIMIT_NS: f64 = 1_000_000.0;
+const E8A_SCENE_NAME: &str = "E8a_text_1k_unique";
+const E8A_P50_LIMIT_NS: f64 = 3_500_000.0;
+const E8B_SCENE_NAME: &str = "E8b_text_1k_repeat";
+const E8B_P50_LIMIT_NS: f64 = 2_500_000.0;
+const E4B_SCENE_NAME: &str = "E4b_dpr_500_text_5frames";
+const E4B_P50_LIMIT_NS: f64 = 10_000_000.0;
+const E4B_MIN_COMPLETE_PERCENT: f64 = 90.0;
+const E17A_SCENE_NAME: &str = "E17a_atlas_inplace_rebuild";
+const E17B_SCENE_NAME: &str = "E17b_atlas_page_evict";
+const E17_P50_FACTOR: f64 = 1.5;
+const E17_FANOUT: f64 = 1_000.0;
+const E17_EPOCHS: f64 = 1.0;
+const E17_SCANNED: f64 = 1_000.0;
+const E10_SCENE_NAME: &str = "E10_table_200x8";
+const E10_DESIGN_P50_NS: f64 = 1_700_000.0;
+const E10_STAGE_NOTE: &str = "E10 (table 200x8) is gated only relative to the P0 baseline; AD-014 defers the P2a absolute <=1.7 ms target to P2b because the 128 B-per-glyph instance form floors paint+encode at 1.76 ms, so this step records the measured value and NOTE instead of hard-failing it";
+const TEXT_SLOT_LIMIT_BYTES: f64 = 104.0;
+const TEXT_MEMORY_LIMIT_BYTES_PER_NODE: f64 = 614.4;
+const TEXT_MEMORY_GROWTH_LIMIT_PERCENT: f64 = 5.0;
+const TEXT_MEMORY_1K_SCENARIO: &str = "text_1k_repeat";
+const TEXT_MEMORY_5K_SCENARIO: &str = "text_5k_repeat";
+const TEXT_MEMORY_UNIQUE_1K_SCENARIO: &str = "text_1k_unique";
+const TEXT_MEMORY_UNIQUE_5K_SCENARIO: &str = "text_5k_unique";
+const UPLOAD_LIMIT_BYTES: f64 = 4_600_000.0;
 const ABSOLUTE_SECTION: &str = "absolute";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,16 +251,34 @@ struct PaintCounts {
     emitted: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SceneCounters {
+    fanout: Option<u64>,
+    epochs: Option<u64>,
+    pending: Option<u64>,
+    complete: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-struct PaintObservation {
+struct SceneObservation {
     name: String,
-    counts: PaintCounts,
+    paint: PaintCounts,
+    counters: SceneCounters,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct SceneLine {
     record: BenchmarkRecord,
     paint: PaintCounts,
+    counters: SceneCounters,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TextMemory {
+    per_node_1k: Option<f64>,
+    per_node_5k: Option<f64>,
+    unique_per_node_1k: Option<f64>,
+    unique_per_node_5k: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,8 +286,9 @@ struct MeasuredData {
     criterion: Vec<BenchmarkRecord>,
     criterion_probe: Vec<BenchmarkRecord>,
     scenes: Vec<BenchmarkRecord>,
-    paint: Vec<PaintObservation>,
+    observations: Vec<SceneObservation>,
     memory: MemorySection,
+    text_memory: TextMemory,
     gpu: GpuSection,
 }
 
@@ -253,13 +298,14 @@ impl MeasuredData {
             criterion: Vec::new(),
             criterion_probe: Vec::new(),
             scenes: Vec::new(),
-            paint: Vec::new(),
+            observations: Vec::new(),
             memory: MemorySection {
                 build: BaselineBuild::PerfProbe,
                 features: probe_features(),
                 text_slot_bytes: None,
                 benchmarks: Vec::new(),
             },
+            text_memory: TextMemory::default(),
             gpu: GpuSection {
                 build: BaselineBuild::Warp,
                 features: probe_features(),
@@ -466,6 +512,7 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
     let mut allocations = None;
     let mut scanned = None;
     let mut emitted = None;
+    let mut counters = SceneCounters::default();
     let mut samples = None;
     for token in tokens {
         let Some((key, value)) = token.split_once('=') else {
@@ -491,6 +538,10 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             "allocs" => allocations = scene_optional_u64(value, target, "allocs")?,
             "scanned" => scanned = scene_optional_u64(value, target, "scanned")?,
             "emitted" => emitted = scene_optional_u64(value, target, "emitted")?,
+            "fanout" => counters.fanout = scene_optional_u64(value, target, "fanout")?,
+            "epochs" => counters.epochs = scene_optional_u64(value, target, "epochs")?,
+            "pending" => counters.pending = scene_optional_u64(value, target, "pending")?,
+            "complete" => counters.complete = scene_optional_u64(value, target, "complete")?,
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
                 return Err(GateError::BenchLine {
@@ -523,6 +574,7 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             allocations,
         },
         paint: PaintCounts { scanned, emitted },
+        counters,
     })
 }
 
@@ -567,6 +619,7 @@ struct MemoryScenarioOutput {
     model_ratio: f64,
     allocation_factor: Option<f64>,
     retained_bytes: u64,
+    text_bytes_per_node: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -575,7 +628,7 @@ struct TypeSizeOutput {
     bytes: u64,
 }
 
-fn parse_memory_output(output: &str) -> Result<MemorySection, GateError> {
+fn parse_memory_output(output: &str) -> Result<(MemorySection, TextMemory), GateError> {
     const TARGET: &str = "memory";
     let json = output
         .lines()
@@ -600,6 +653,7 @@ fn parse_memory_output(output: &str) -> Result<MemorySection, GateError> {
             .find(|entry| entry.name == "TextSlot")
             .map(|entry| entry.bytes)
     });
+    let mut text_memory = TextMemory::default();
     let mut benchmarks: Vec<MemoryRecord> = Vec::with_capacity(parsed.scenarios.len());
     for scenario in parsed.scenarios {
         if benchmarks
@@ -610,6 +664,15 @@ fn parse_memory_output(output: &str) -> Result<MemorySection, GateError> {
                 target: TARGET,
                 name: scenario.scenario,
             });
+        }
+        if scenario.scenario == TEXT_MEMORY_1K_SCENARIO {
+            text_memory.per_node_1k = scenario.text_bytes_per_node;
+        } else if scenario.scenario == TEXT_MEMORY_5K_SCENARIO {
+            text_memory.per_node_5k = scenario.text_bytes_per_node;
+        } else if scenario.scenario == TEXT_MEMORY_UNIQUE_1K_SCENARIO {
+            text_memory.unique_per_node_1k = scenario.text_bytes_per_node;
+        } else if scenario.scenario == TEXT_MEMORY_UNIQUE_5K_SCENARIO {
+            text_memory.unique_per_node_5k = scenario.text_bytes_per_node;
         }
         benchmarks.push(MemoryRecord {
             name: scenario.scenario,
@@ -623,12 +686,15 @@ fn parse_memory_output(output: &str) -> Result<MemorySection, GateError> {
             retained_bytes: Some(scenario.retained_bytes),
         });
     }
-    Ok(MemorySection {
-        build: BaselineBuild::PerfProbe,
-        features: probe_features(),
-        text_slot_bytes,
-        benchmarks,
-    })
+    Ok((
+        MemorySection {
+            build: BaselineBuild::PerfProbe,
+            features: probe_features(),
+            text_slot_bytes,
+            benchmarks,
+        },
+        text_memory,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -861,7 +927,10 @@ impl AbsoluteRow {
     fn format_value(metric: &str, value: f64) -> String {
         match metric {
             "slope" => format!("{value:.4} ns/node"),
-            "paint_scanned" => format!("{value:.0}"),
+            "paint_scanned" | "fanout" | "epochs" | "scanned" => format!("{value:.0}"),
+            "complete" | "growth" => format!("{value:.2}%"),
+            "bytes_per_node" => format!("{value:.1} B/node"),
+            "text_slot" | "upload" => format_bytes(value),
             _ => format_duration_ns(value),
         }
     }
@@ -948,7 +1017,7 @@ struct ComparisonReport {
     rows: Vec<ComparisonRow>,
     absolute: Vec<AbsoluteRow>,
     absolute_missing: Vec<&'static str>,
-    paint_notes: Vec<String>,
+    stage_notes: Vec<String>,
     unrecorded: Vec<PendingRow>,
     missing: Vec<PendingRow>,
     invalid: Vec<PendingRow>,
@@ -1050,7 +1119,7 @@ impl ComparisonReport {
                 ),
             );
         }
-        for note in &self.paint_notes {
+        for note in &self.stage_notes {
             output.line(
                 StreamKind::Stdout,
                 &format!("  NOTE     [{ABSOLUTE_SECTION:<9}] {note}"),
@@ -1200,6 +1269,16 @@ fn absolute_scene_p50(measured: &MeasuredData, name: &str) -> Option<f64> {
         .and_then(|record| record.p50_ns)
 }
 
+fn absolute_observation<'a>(
+    measured: &'a MeasuredData,
+    name: &str,
+) -> Option<&'a SceneObservation> {
+    measured
+        .observations
+        .iter()
+        .find(|observation| observation.name == name)
+}
+
 fn absolute_verdict(measured: f64, limit: f64) -> ComparisonVerdict {
     if measured <= limit {
         ComparisonVerdict::Pass
@@ -1208,39 +1287,106 @@ fn absolute_verdict(measured: f64, limit: f64) -> ComparisonVerdict {
     }
 }
 
+fn absolute_at_least(measured: f64, limit: f64) -> ComparisonVerdict {
+    if measured >= limit {
+        ComparisonVerdict::Pass
+    } else {
+        ComparisonVerdict::Fail
+    }
+}
+
+fn absolute_equal(measured: f64, expected: f64) -> ComparisonVerdict {
+    if (measured - expected).abs() < 0.5 {
+        ComparisonVerdict::Pass
+    } else {
+        ComparisonVerdict::Fail
+    }
+}
+
+fn push_absolute(
+    report: &mut ComparisonReport,
+    name: &'static str,
+    metric: &'static str,
+    measured: f64,
+    limit: f64,
+    verdict: ComparisonVerdict,
+) {
+    report.absolute.push(AbsoluteRow {
+        name,
+        metric,
+        measured,
+        limit,
+        verdict,
+    });
+}
+
+fn push_absolute_p50(
+    report: &mut ComparisonReport,
+    measured: &MeasuredData,
+    name: &'static str,
+    limit: f64,
+) {
+    match absolute_scene_p50(measured, name) {
+        Some(p50) => push_absolute(
+            report,
+            name,
+            "p50",
+            p50,
+            limit,
+            absolute_verdict(p50, limit),
+        ),
+        None => report.absolute_missing.push(name),
+    }
+}
+
+const E17_GATE_ROWS: [(&str, &str, &str, &str, &str); 2] = [
+    (
+        E17A_SCENE_NAME,
+        "E17a p50",
+        "E17a fanout",
+        "E17a epochs",
+        "E17a scanned",
+    ),
+    (
+        E17B_SCENE_NAME,
+        "E17b p50",
+        "E17b fanout",
+        "E17b epochs",
+        "E17b scanned",
+    ),
+];
+
 fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
     for (index, name) in E1_SCENE_NAMES.iter().enumerate() {
         match absolute_scene_p50(measured, name) {
             Some(p50) => {
                 let limit = E1_P50_LIMIT_NS[index];
-                report.absolute.push(AbsoluteRow {
+                push_absolute(
+                    report,
                     name,
-                    metric: "p50",
-                    measured: p50,
+                    "p50",
+                    p50,
                     limit,
-                    verdict: absolute_verdict(p50, limit),
-                });
+                    absolute_verdict(p50, limit),
+                );
             }
             None => report.absolute_missing.push(name),
         }
-        let scanned = measured
-            .paint
-            .iter()
-            .find(|observation| observation.name == *name)
-            .and_then(|observation| observation.counts.scanned);
+        let scanned = absolute_observation(measured, name)
+            .and_then(|observation| observation.paint.scanned.map(|scanned| scanned as f64));
         match scanned {
             Some(scanned) => {
                 let limit = E1_PAINT_SCANNED_PER_DIRTY * E1_DIRTY_NODES;
-                let scanned = scanned as f64;
-                report.absolute.push(AbsoluteRow {
+                push_absolute(
+                    report,
                     name,
-                    metric: "paint_scanned",
-                    measured: scanned,
+                    "paint_scanned",
+                    scanned,
                     limit,
-                    verdict: absolute_verdict(scanned, limit),
-                });
+                    absolute_verdict(scanned, limit),
+                );
             }
-            None => report.paint_notes.push(format!(
+            None => report.stage_notes.push(format!(
                 "{name}: paint_scanned is not exported by this run, so the <=2x dirty gate can only NOTE the missing exit"
             )),
         }
@@ -1251,42 +1397,199 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
     ) {
         (Some(first), Some(last)) => {
             let slope = (last - first) / E1_SLOPE_NODE_SPAN;
-            report.absolute.push(AbsoluteRow {
-                name: "E1 slope (1k->50k)",
-                metric: "slope",
-                measured: slope,
-                limit: E1_SLOPE_LIMIT_NS_PER_NODE,
-                verdict: absolute_verdict(slope, E1_SLOPE_LIMIT_NS_PER_NODE),
-            });
+            push_absolute(
+                report,
+                "E1 slope (1k->50k)",
+                "slope",
+                slope,
+                E1_SLOPE_LIMIT_NS_PER_NODE,
+                absolute_verdict(slope, E1_SLOPE_LIMIT_NS_PER_NODE),
+            );
         }
         _ => report.absolute_missing.push("E1 slope (1k->50k)"),
     }
-    match absolute_scene_p50(measured, E5_SCENE_NAME) {
-        Some(p50) => report.absolute.push(AbsoluteRow {
-            name: E5_SCENE_NAME,
-            metric: "p50",
-            measured: p50,
-            limit: E5_P50_LIMIT_NS,
-            verdict: absolute_verdict(p50, E5_P50_LIMIT_NS),
-        }),
-        None => report.absolute_missing.push(E5_SCENE_NAME),
-    }
-    if let Some(observation) = measured
-        .paint
-        .iter()
-        .find(|observation| observation.name == E5_SCENE_NAME)
-    {
+    push_absolute_p50(report, measured, E5_SCENE_NAME, E5_P50_LIMIT_NS);
+    if let Some(observation) = absolute_observation(measured, E5_SCENE_NAME) {
         let scanned = observation
-            .counts
+            .paint
             .scanned
             .map_or_else(|| "null".to_owned(), |value| value.to_string());
         let emitted = observation
-            .counts
+            .paint
             .emitted
             .map_or_else(|| "null".to_owned(), |value| value.to_string());
-        report.paint_notes.push(format!(
+        report.stage_notes.push(format!(
             "{E5_SCENE_NAME}: paint_scanned={scanned} emitted={emitted} (the scroll scene exports no dirty count, so this row is a NOTE)"
         ));
+    }
+    push_absolute_p50(report, measured, E7_SCENE_NAME, E7_P50_LIMIT_NS);
+    push_absolute_p50(report, measured, E8A_SCENE_NAME, E8A_P50_LIMIT_NS);
+    push_absolute_p50(report, measured, E8B_SCENE_NAME, E8B_P50_LIMIT_NS);
+    match absolute_scene_p50(measured, E4B_SCENE_NAME) {
+        Some(p50) => push_absolute(
+            report,
+            E4B_SCENE_NAME,
+            "p50",
+            p50,
+            E4B_P50_LIMIT_NS,
+            absolute_verdict(p50, E4B_P50_LIMIT_NS),
+        ),
+        None => report.absolute_missing.push(E4B_SCENE_NAME),
+    }
+    match absolute_observation(measured, E4B_SCENE_NAME).and_then(|observation| {
+        observation
+            .counters
+            .complete
+            .map(|complete| complete as f64)
+    }) {
+        Some(complete) => push_absolute(
+            report,
+            "E4b text completeness",
+            "complete",
+            complete,
+            E4B_MIN_COMPLETE_PERCENT,
+            absolute_at_least(complete, E4B_MIN_COMPLETE_PERCENT),
+        ),
+        None => report.absolute_missing.push("E4b text completeness"),
+    }
+    let e17_limit = absolute_scene_p50(measured, E8B_SCENE_NAME).map(|p50| p50 * E17_P50_FACTOR);
+    for (scene, p50_row, fanout_row, epochs_row, scanned_row) in E17_GATE_ROWS {
+        match (absolute_scene_p50(measured, scene), e17_limit) {
+            (Some(p50), Some(limit)) => {
+                push_absolute(
+                    report,
+                    p50_row,
+                    "p50",
+                    p50,
+                    limit,
+                    absolute_verdict(p50, limit),
+                );
+            }
+            _ => report.absolute_missing.push(p50_row),
+        }
+        let observation = absolute_observation(measured, scene);
+        let counters = [
+            (
+                "fanout",
+                E17_FANOUT,
+                fanout_row,
+                observation.and_then(|observation| observation.counters.fanout),
+            ),
+            (
+                "epochs",
+                E17_EPOCHS,
+                epochs_row,
+                observation.and_then(|observation| observation.counters.epochs),
+            ),
+            (
+                "scanned",
+                E17_SCANNED,
+                scanned_row,
+                observation.and_then(|observation| observation.paint.scanned),
+            ),
+        ];
+        for (metric, expected, row, value) in counters {
+            match value {
+                Some(value) => {
+                    let value = value as f64;
+                    push_absolute(
+                        report,
+                        row,
+                        metric,
+                        value,
+                        expected,
+                        absolute_equal(value, expected),
+                    );
+                }
+                None => report.absolute_missing.push(row),
+            }
+        }
+    }
+    if e17_limit.is_some() {
+        report.stage_notes.push(format!(
+            "E17 gate: both fanout rows are judged against the measured E8b p50 x {E17_P50_FACTOR} (AD-016 takes the worse of the in-place rebuild and the real page eviction), and each row must keep fanout == {E17_FANOUT:.0}, epochs == {E17_EPOCHS:.0} and scanned == {E17_SCANNED:.0}"
+        ));
+    }
+    match absolute_scene_p50(measured, E10_SCENE_NAME) {
+        Some(p50) => report.stage_notes.push(format!(
+            "{E10_SCENE_NAME}: measured p50 {} against the design <= {} target; {E10_STAGE_NOTE}",
+            format_duration_ns(p50),
+            format_duration_ns(E10_DESIGN_P50_NS)
+        )),
+        None => report.stage_notes.push(format!(
+            "{E10_SCENE_NAME}: the row is missing from this run, so the relative E10 comparison has no measurement; {E10_STAGE_NOTE}"
+        )),
+    }
+    match measured.memory.text_slot_bytes {
+        Some(bytes) => {
+            let bytes = bytes as f64;
+            push_absolute(
+                report,
+                "TextSlot",
+                "text_slot",
+                bytes,
+                TEXT_SLOT_LIMIT_BYTES,
+                absolute_verdict(bytes, TEXT_SLOT_LIMIT_BYTES),
+            );
+        }
+        None => report.absolute_missing.push("TextSlot size"),
+    }
+    match (
+        measured.text_memory.per_node_1k,
+        measured.text_memory.per_node_5k,
+    ) {
+        (Some(one), Some(five)) => {
+            let growth = if one > 0.0 {
+                ((five - one) / one * 100.0).abs()
+            } else {
+                0.0
+            };
+            report.stage_notes.push(format!(
+                "text memory (observation, budget NOT enforced): {one:.1} B/node at 1k and {five:.1} B/node at 5k (|growth| {growth:.1}%) against the design 0.6 KiB = {TEXT_MEMORY_LIMIT_BYTES_PER_NODE:.1} B and {TEXT_MEMORY_GROWTH_LIMIT_PERCENT:.0}% growth; the global counting allocator attributes the per-App text pipeline and shared caches to the nodes, so this metric cannot isolate the node-owned text objects the budget names. The mount-only control in the same bench records the node structures themselves; a hard text-memory gate needs a per-category allocation or text-cache-bytes exit (P2a observability gap)"
+            ));
+            if let (Some(unique_one), Some(unique_five)) = (
+                measured.text_memory.unique_per_node_1k,
+                measured.text_memory.unique_per_node_5k,
+            ) {
+                report.stage_notes.push(format!(
+                    "text memory (unique text, observation only): {unique_one:.1} B/node at 1k and {unique_five:.1} B/node at 5k; unique strings own a per-node layout outside the shared cache budget"
+                ));
+            }
+        }
+        _ => report.stage_notes.push(
+            "text memory: the memory bench did not export the text scenarios, so this run has no text-memory measurement".to_owned(),
+        ),    }
+    let uploads = measured
+        .scenes
+        .iter()
+        .filter_map(|record| {
+            record
+                .uploaded_bytes
+                .map(|bytes| (record.name.as_str(), bytes))
+        })
+        .collect::<Vec<_>>();
+    match uploads.iter().map(|(_, bytes)| *bytes).max() {
+        Some(max) => {
+            let measured_on = uploads
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            report.stage_notes.push(format!(
+                "upload: {max} B measured on SCENE rows {measured_on}"
+            ));
+            push_absolute(
+                report,
+                "frame upload",
+                "upload",
+                max as f64,
+                UPLOAD_LIMIT_BYTES,
+                absolute_verdict(max as f64, UPLOAD_LIMIT_BYTES),
+            );
+        }
+        None => report.stage_notes.push(
+            "upload: no SCENE row exported uploaded_bytes in this run (the timing scenes run without a renderer), so the P2a <=4.6 MB upload budget has no measured exit here and stays a NOTE; the E8b_upload_warp scene owns the WARP offscreen upload probe".to_owned(),
+        ),
     }
 }
 
@@ -2082,10 +2385,10 @@ fn merge_gpu(runs: &[GpuSection]) -> Result<GpuSection, GateError> {
     })
 }
 
-fn merge_paint(runs: &[MeasuredData]) -> Vec<PaintObservation> {
+fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
     let mut names: Vec<&str> = Vec::new();
     for run in runs {
-        for observation in &run.paint {
+        for observation in &run.observations {
             if !names.iter().any(|name| *name == observation.name) {
                 names.push(&observation.name);
             }
@@ -2094,24 +2397,66 @@ fn merge_paint(runs: &[MeasuredData]) -> Vec<PaintObservation> {
     names
         .into_iter()
         .map(|name| {
-            let counts = runs
+            let observations = runs
                 .iter()
                 .filter_map(|run| {
-                    run.paint
+                    run.observations
                         .iter()
                         .find(|observation| observation.name == name)
                 })
-                .map(|observation| observation.counts)
                 .collect::<Vec<_>>();
-            PaintObservation {
+            SceneObservation {
                 name: name.to_owned(),
-                counts: PaintCounts {
-                    scanned: median_present_u64(counts.iter().map(|counts| counts.scanned)),
-                    emitted: median_present_u64(counts.iter().map(|counts| counts.emitted)),
+                paint: PaintCounts {
+                    scanned: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.paint.scanned),
+                    ),
+                    emitted: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.paint.emitted),
+                    ),
+                },
+                counters: SceneCounters {
+                    fanout: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.fanout),
+                    ),
+                    epochs: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.epochs),
+                    ),
+                    pending: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.pending),
+                    ),
+                    complete: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.complete),
+                    ),
                 },
             }
         })
         .collect()
+}
+
+fn merge_text_memory(runs: &[MeasuredData]) -> TextMemory {
+    TextMemory {
+        per_node_1k: median_present_f64(runs.iter().map(|run| run.text_memory.per_node_1k)),
+        per_node_5k: median_present_f64(runs.iter().map(|run| run.text_memory.per_node_5k)),
+        unique_per_node_1k: median_present_f64(
+            runs.iter().map(|run| run.text_memory.unique_per_node_1k),
+        ),
+        unique_per_node_5k: median_present_f64(
+            runs.iter().map(|run| run.text_memory.unique_per_node_5k),
+        ),
+    }
 }
 
 fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
@@ -2143,12 +2488,14 @@ fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
             .collect::<Vec<_>>(),
     )?;
     let gpu = merge_gpu(&runs.iter().map(|run| run.gpu.clone()).collect::<Vec<_>>())?;
+    let text_memory = merge_text_memory(runs);
     Ok(MeasuredData {
         criterion,
         criterion_probe,
         scenes,
-        paint: merge_paint(runs),
+        observations: merge_observations(runs),
         memory,
+        text_memory,
         gpu,
     })
 }
@@ -2312,14 +2659,18 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                     measured.criterion_probe = records;
                 }
             }
-            BenchTarget::Memory => measured.memory = parse_memory_output(text)?,
+            BenchTarget::Memory => {
+                let (memory, text_memory) = parse_memory_output(text)?;
+                measured.memory = memory;
+                measured.text_memory = text_memory;
+            }
             BenchTarget::Gpu => measured.gpu = parse_gpu_output(text)?,
             BenchTarget::Scenes | BenchTarget::FirstFrame | BenchTarget::WindowBench => {
                 let lines = parse_scene_output(text, *target)?;
                 if lines.is_empty() {
                     return Err(GateError::BenchNoOutput {
                         target: target.name(),
-                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> samples=<n>",
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> samples=<n>",
                     });
                 }
                 for line in lines {
@@ -2334,9 +2685,10 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                             name: record.name,
                         });
                     }
-                    measured.paint.push(PaintObservation {
+                    measured.observations.push(SceneObservation {
                         name: record.name.clone(),
-                        counts: line.paint,
+                        paint: line.paint,
+                        counters: line.counters,
                     });
                     measured.scenes.push(record);
                 }
@@ -2611,6 +2963,12 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         "bench: scenes/first_frame/window_bench p50/p95/p99 are nearest-rank percentiles over the harness samples; p99 is compared on its own +/-25% budget, while p50/p95 keep the +/-10% fail / +3% explain budget; frame_class must match the recorded class exactly".to_owned(),
         format!("bench: the E1 rows (1k/10k/50k single-point color change) are gated absolutely at p50 <= 3/3.5/4 us plus a slope gate (t_50k - t_1k)/49k <= {E1_SLOPE_LIMIT_NS_PER_NODE} ns/node, E5 at p50 <= {E5_P50_LIMIT_NS:.0} us (10k rows, 1 px scroll), and E1 paint_scanned <= {E1_PAINT_SCANNED_PER_DIRTY:.0}x dirty when the SCENE row exports `scanned`; a missing absolute row or count is a failure/NOTE of this step, not a baseline comparison"),
         format!("bench: {E2_STAGE_NOTE}"),
+        format!("bench: the P2a text budgets are gated absolutely from the SCENE rows: E7 p50 <= {:.1} ms, E8a <= {:.1} ms, E8b <= {:.1} ms, E4b <= {:.1} ms with the SCENE `complete` field >= {E4B_MIN_COMPLETE_PERCENT:.0}%, and the E17 fanout rows at p50 <= the measured E8b x {E17_P50_FACTOR:.1} with fanout == {E17_FANOUT:.0}, epochs == {E17_EPOCHS:.0} and scanned == {E17_SCANNED:.0}; a missing row or field fails this step", E7_P50_LIMIT_NS / 1e6, E8A_P50_LIMIT_NS / 1e6, E8B_P50_LIMIT_NS / 1e6, E4B_P50_LIMIT_NS / 1e6),
+        format!("bench: E17 covers both atlas-epoch fanout paths (AD-016): `{E17A_SCENE_NAME}` rebuilds the glyph atlas in place without moving tiles, `{E17B_SCENE_NAME}` evicts a real atlas page so the rows that reference that page fall back; the gate takes the worse of the two rows against E8b x {E17_P50_FACTOR:.1} and the fanout/epochs/scanned counters of both rows, so a synthetic in-place rebuild alone can never pass the E17 gate"),
+        format!("bench: E4b is the DPR 1.0<->1.5 switch with 500 unique text nodes: the timed frame is the first frame after the switch (p50 <= {:.1} ms) and `complete` is the worst text completeness over the following five frames (>= {E4B_MIN_COMPLETE_PERCENT:.0}%); the row also exports the timed frame's allocations and profile counters", E4B_P50_LIMIT_NS / 1e6),
+        format!("bench: text memory is measured by the memory bench as the per-node text objects of N repeated text nodes minus N plain cells minus the glyph-atlas capacity, for N = 1k and 5k ({TEXT_MEMORY_1K_SCENARIO}/{TEXT_MEMORY_5K_SCENARIO}); repeated text keeps the layout shared, so the intended value is the node-owned text object cost the 0.6 KiB budget names. The current global counting allocator also attributes the per-App text pipeline and shared caches to the nodes, so the step records the measured value as an observation NOTE instead of hard-failing a metric it cannot isolate; unique text ({TEXT_MEMORY_UNIQUE_1K_SCENARIO}/{TEXT_MEMORY_UNIQUE_5K_SCENARIO}) is recorded the same way. A hard text-memory gate needs a per-category allocation or text-cache-bytes exit (P2a observability gap). The measured `text_slot_bytes` is gated hard at <= {TEXT_SLOT_LIMIT_BYTES:.0} B (design §3.4.2)"),
+        format!("bench: frame upload is gated <= {:.1} MB (decimal) from the SCENE `uploaded_bytes` of renderer-backed rows; the timing scenes run without a renderer so their upload stays null, and the `E8b_upload_warp` row enables the WARP offscreen renderer for one frame to produce the measured exit, so an absent upload field is a NOTE (environment without WARP) rather than a fake zero", UPLOAD_LIMIT_BYTES / 1e6),
+        format!("bench: {E10_STAGE_NOTE}"),
         "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating".to_owned(),
         "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only".to_owned(),
         "bench: a11y_only_update_10k is the a11y placeholder row: P0 has no a11y producer, so the a11y part of the frame profile is not measured and the row covers the engine CPU path only".to_owned(),
@@ -2631,6 +2989,38 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         ));
     }
     notes
+}
+
+fn absolute_gate_lines(output: &Output) {
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   absolute: E1 p50 <= {} / {} / {} for 1k/10k/50k, slope (50k-1k)/{E1_SLOPE_NODE_SPAN:.0} <= {E1_SLOPE_LIMIT_NS_PER_NODE} ns/node, E5 p50 <= {}; E1 paint_scanned <= {E1_PAINT_SCANNED_PER_DIRTY:.0}x dirty when the SCENE row exports it (missing counts NOTE)",
+            format_duration_ns(E1_P50_LIMIT_NS[0]),
+            format_duration_ns(E1_P50_LIMIT_NS[1]),
+            format_duration_ns(E1_P50_LIMIT_NS[2]),
+            format_duration_ns(E5_P50_LIMIT_NS),
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   p2a:       E7 p50 <= {}, E8a <= {}, E8b <= {}, E4b <= {} with SCENE complete >= {E4B_MIN_COMPLETE_PERCENT:.0}%, E17a/E17b p50 <= E8b x {E17_P50_FACTOR:.1} with fanout/epochs/scanned == {E17_FANOUT:.0}/{E17_EPOCHS:.0}/{E17_SCANNED:.0}, TextSlot <= {TEXT_SLOT_LIMIT_BYTES:.0} B, upload <= {:.1} MB; text memory is recorded as an observation (the global allocator cannot isolate the node-owned text objects yet)",
+            format_duration_ns(E7_P50_LIMIT_NS),
+            format_duration_ns(E8A_P50_LIMIT_NS),
+            format_duration_ns(E8B_P50_LIMIT_NS),
+            format_duration_ns(E4B_P50_LIMIT_NS),
+            UPLOAD_LIMIT_BYTES / 1e6,
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!("   e2:        {E2_STAGE_NOTE}"),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!("   e10:       {E10_STAGE_NOTE}"),
+    );
 }
 
 fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
@@ -2665,7 +3055,7 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
     );
     output.line(
         StreamKind::Stdout,
-        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50 and E1 paint_scanned gates are evaluated from the merged SCENE rows; E2 stays relative to the P0 baseline",
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), text memory/TextSlot and upload gates are evaluated from the merged SCENE/memory rows; E2 and E10 stay relative to the P0 baseline",
     );
 }
 
@@ -2732,20 +3122,7 @@ pub(super) fn run(
             config.runs
         ),
     );
-    output.line(
-        StreamKind::Stdout,
-        &format!(
-            "   absolute: E1 p50 <= {} / {} / {} for 1k/10k/50k, slope (50k-1k)/{E1_SLOPE_NODE_SPAN:.0} <= {E1_SLOPE_LIMIT_NS_PER_NODE} ns/node, E5 p50 <= {}; E1 paint_scanned <= {E1_PAINT_SCANNED_PER_DIRTY:.0}x dirty when the SCENE row exports it (missing counts NOTE)",
-            format_duration_ns(E1_P50_LIMIT_NS[0]),
-            format_duration_ns(E1_P50_LIMIT_NS[1]),
-            format_duration_ns(E1_P50_LIMIT_NS[2]),
-            format_duration_ns(E5_P50_LIMIT_NS),
-        ),
-    );
-    output.line(
-        StreamKind::Stdout,
-        &format!("   e2:        {E2_STAGE_NOTE}"),
-    );
+    absolute_gate_lines(output);
 
     if config.dry_run {
         dry_run_lines(output, overhead_pairs(config), config.runs);
@@ -3021,10 +3398,24 @@ mod tests {
         names
     }
 
-    fn paint_count(name: &str, scanned: Option<u64>, emitted: Option<u64>) -> PaintObservation {
-        PaintObservation {
+    fn observation(
+        name: &str,
+        scanned: Option<u64>,
+        emitted: Option<u64>,
+        counters: SceneCounters,
+    ) -> SceneObservation {
+        SceneObservation {
             name: name.to_owned(),
-            counts: PaintCounts { scanned, emitted },
+            paint: PaintCounts { scanned, emitted },
+            counters,
+        }
+    }
+
+    fn e17_counters() -> SceneCounters {
+        SceneCounters {
+            fanout: Some(1_000),
+            epochs: Some(1),
+            ..SceneCounters::default()
         }
     }
 
@@ -3039,11 +3430,29 @@ mod tests {
 
     fn set_paint_scanned(measured: &mut MeasuredData, name: &str, scanned: Option<u64>) {
         let observation = measured
-            .paint
+            .observations
             .iter_mut()
             .find(|observation| observation.name == name)
             .expect("the paint observation exists");
-        observation.counts.scanned = scanned;
+        observation.paint.scanned = scanned;
+    }
+
+    fn set_counters(measured: &mut MeasuredData, name: &str, counters: SceneCounters) {
+        let observation = measured
+            .observations
+            .iter_mut()
+            .find(|observation| observation.name == name)
+            .expect("the scene observation exists");
+        observation.counters = counters;
+    }
+
+    fn set_uploaded_bytes(measured: &mut MeasuredData, name: &str, uploaded: Option<u64>) {
+        let record = measured
+            .scenes
+            .iter_mut()
+            .find(|record| record.name == name)
+            .expect("the scene row exists");
+        record.uploaded_bytes = uploaded;
     }
 
     fn measured_full() -> MeasuredData {
@@ -3065,15 +3474,58 @@ mod tests {
             scene("E1_single_color_10k", 3_000.0, 3_300.0, 3_500.0, 40),
             scene("E1_single_color_50k", 3_100.0, 3_400.0, 3_600.0, 40),
             scene(E5_SCENE_NAME, 2_000.0, 2_500.0, 3_000.0, 40),
+            scene(E7_SCENE_NAME, 600_000.0, 700_000.0, 800_000.0, 40),
+            scene(E8A_SCENE_NAME, 3_000_000.0, 3_600_000.0, 3_900_000.0, 40),
+            scene(E8B_SCENE_NAME, 2_200_000.0, 2_500_000.0, 2_700_000.0, 40),
+            scene(E4B_SCENE_NAME, 8_000_000.0, 9_000_000.0, 9_500_000.0, 40),
+            scene(E10_SCENE_NAME, 2_960_000.0, 3_100_000.0, 3_300_000.0, 40),
+            scene(E17A_SCENE_NAME, 3_000_000.0, 3_300_000.0, 3_500_000.0, 40),
+            scene(E17B_SCENE_NAME, 3_200_000.0, 3_500_000.0, 3_700_000.0, 40),
         ]);
-        measured.paint = vec![
-            paint_count("E1_single_color_1k", Some(1), Some(1)),
-            paint_count("E1_single_color_10k", Some(1), Some(1)),
-            paint_count("E1_single_color_50k", Some(1), Some(1)),
-            paint_count(E5_SCENE_NAME, Some(2), Some(2)),
+        let mut upload = scene("E8b_upload_warp", 900_000.0, 1_000_000.0, 1_100_000.0, 8);
+        upload.uploaded_bytes = Some(3_000_000);
+        measured.scenes.push(upload);
+        measured.observations = vec![
+            observation(
+                "E1_single_color_1k",
+                Some(1),
+                Some(1),
+                SceneCounters::default(),
+            ),
+            observation(
+                "E1_single_color_10k",
+                Some(1),
+                Some(1),
+                SceneCounters::default(),
+            ),
+            observation(
+                "E1_single_color_50k",
+                Some(1),
+                Some(1),
+                SceneCounters::default(),
+            ),
+            observation(E5_SCENE_NAME, Some(2), Some(2), SceneCounters::default()),
+            observation(
+                E4B_SCENE_NAME,
+                None,
+                None,
+                SceneCounters {
+                    pending: Some(20),
+                    complete: Some(96),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(E17A_SCENE_NAME, Some(1_000), Some(1_000), e17_counters()),
+            observation(E17B_SCENE_NAME, Some(1_000), Some(1_000), e17_counters()),
         ];
-        measured.memory.text_slot_bytes = Some(72);
+        measured.memory.text_slot_bytes = Some(104);
         measured.memory.benchmarks = vec![memory_record("containers_10k", 1_000_000, 1.25)];
+        measured.text_memory = TextMemory {
+            per_node_1k: Some(400.0),
+            per_node_5k: Some(410.0),
+            unique_per_node_1k: Some(18_000.0),
+            unique_per_node_5k: Some(16_900.0),
+        };
         measured.gpu.adapter = Some("warp".to_owned());
         measured.gpu.adapter_name = Some("Microsoft Basic Render Driver".to_owned());
         measured.gpu.measured_frames = Some(GPU_MIN_MEASURED_FRAMES);
@@ -3554,6 +4006,35 @@ SCENE E8b_text_1k_repeat p50_ns=1500000 p95_ns=1600000 p99_ns=1700000 frame_clas
     }
 
     #[test]
+    fn scene_lines_parse_the_p2a_machine_fields_and_accept_missing_ones() {
+        let output = "\
+SCENE E4b_dpr_500_text_5frames p50_ns=8000000 p95_ns=9000000 p99_ns=9500000 frame_class=bulk uploaded_bytes=null allocs=32 scanned=null emitted=null fanout=null epochs=null pending=20 complete=96 samples=40
+SCENE E17b_atlas_page_evict p50_ns=3200000 p95_ns=3300000 p99_ns=3400000 frame_class=bulk uploaded_bytes=null allocs=12 scanned=1000 emitted=1000 fanout=1000 epochs=1 pending=null complete=null samples=40
+SCENE E7_text_320 p50_ns=600000 p95_ns=700000 p99_ns=800000 frame_class=text uploaded_bytes=null allocs=null samples=40
+";
+        let parsed =
+            parse_scene_output(output, BenchTarget::Scenes).expect("parse the P2a machine fields");
+        assert_eq!(parsed[0].counters.pending, Some(20));
+        assert_eq!(parsed[0].counters.complete, Some(96));
+        assert_eq!(parsed[0].counters.fanout, None);
+        assert_eq!(parsed[1].counters.fanout, Some(1_000));
+        assert_eq!(parsed[1].counters.epochs, Some(1));
+        assert_eq!(parsed[1].paint.scanned, Some(1_000));
+        assert_eq!(parsed[2].counters, SceneCounters::default());
+        assert!(matches!(
+            parse_scene_output(
+                "SCENE broken p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null allocs=null fanout=many samples=4\n",
+                BenchTarget::Scenes
+            ),
+            Err(GateError::BenchValue {
+                target: "scenes",
+                field: "fanout",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn a_scene_line_without_the_optional_paint_counts_still_parses() {
         let output = "\
 SCENE E1_single_color_1k p50_ns=2800 p95_ns=3000 p99_ns=3200 frame_class=bulk uploaded_bytes=null allocs=0 samples=40
@@ -3624,38 +4105,124 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     fn memory_fixture() -> String {
         json!({
             "profile": "release",
-            "text_slot_bytes": 72,
-            "size_of": [{"name": "TextSlot", "bytes": 72}],
+            "text_slot_bytes": 104,
+            "size_of": [{"name": "TextSlot", "bytes": 104}],
             "size_of_unavailable": [],
             "notes": [],
-            "scenarios": [{
-                "scenario": "containers_10k",
-                "nodes": 10002,
-                "nodes_basis": "NodeTree::len() 含 root：10k 夹具实测 nodes=10002（root + 窗口固定节点 + 夹具 10k）",
-                "model_bytes_per_node": 657,
-                "model_live_bytes": 6571314,
-                "live_bytes": 25382761,
-                "peak_bytes": 31597265,
-                "alloc_calls": 11130,
-                "free_calls": 407,
-                "bytes_per_node": 2537.768546290742,
-                "model_ratio": 3.8626614098793635,
-                "allocation_factor": null,
-                "build_alloc_calls": 10252,
-                "build_alloc_basis": "reset 后紧接 mount 的分配调用数（不含 App/runtime/window 创建），与 build 计时同窗口",
-                "retained_bytes": 1344,
-                "retained_basis": "全局分配器在 App/runtime drop 后的存活分配"
-            }]
+            "scenarios": [
+                {
+                    "scenario": "containers_10k",
+                    "nodes": 10002,
+                    "nodes_basis": "NodeTree::len() 含 root：10k 夹具实测 nodes=10002（root + 窗口固定节点 + 夹具 10k）",
+                    "model_bytes_per_node": 657,
+                    "model_live_bytes": 6571314,
+                    "live_bytes": 25382761,
+                    "peak_bytes": 31597265,
+                    "alloc_calls": 11130,
+                    "free_calls": 407,
+                    "bytes_per_node": 2537.768546290742,
+                    "model_ratio": 3.8626614098793635,
+                    "allocation_factor": null,
+                    "build_alloc_calls": 10252,
+                    "build_alloc_basis": "reset 后紧接 mount 的分配调用数（不含 App/runtime/window 创建），与 build 计时同窗口",
+                    "retained_bytes": 1344,
+                    "retained_basis": "全局分配器在 App/runtime drop 后的存活分配"
+                },
+                {
+                    "scenario": "text_1k_repeat",
+                    "nodes": 1002,
+                    "nodes_basis": "text 夹具",
+                    "model_bytes_per_node": 657,
+                    "model_live_bytes": 658314,
+                    "live_bytes": 4000000,
+                    "peak_bytes": 5000000,
+                    "alloc_calls": 9000,
+                    "free_calls": 300,
+                    "bytes_per_node": 3992.0,
+                    "model_ratio": 6.0,
+                    "allocation_factor": null,
+                    "build_alloc_calls": 8000,
+                    "build_alloc_basis": "text 夹具",
+                    "retained_bytes": 1000,
+                    "retained_basis": "text 夹具",
+                    "text_nodes": 1000,
+                    "text_bytes_per_node": 250.0
+                },
+                {
+                    "scenario": "text_5k_repeat",
+                    "nodes": 5002,
+                    "nodes_basis": "text 夹具",
+                    "model_bytes_per_node": 657,
+                    "model_live_bytes": 3286314,
+                    "live_bytes": 9000000,
+                    "peak_bytes": 11000000,
+                    "alloc_calls": 45000,
+                    "free_calls": 300,
+                    "bytes_per_node": 1799.0,
+                    "model_ratio": 2.7,
+                    "allocation_factor": null,
+                    "build_alloc_calls": 40000,
+                    "build_alloc_basis": "text 夹具",
+                    "retained_bytes": 1000,
+                    "retained_basis": "text 夹具",
+                    "text_nodes": 5000,
+                    "text_bytes_per_node": 245.0
+                },
+                {
+                    "scenario": "text_1k_unique",
+                    "nodes": 1002,
+                    "nodes_basis": "text 夹具",
+                    "model_bytes_per_node": 1492,
+                    "model_live_bytes": 1494984,
+                    "live_bytes": 20904899,
+                    "peak_bytes": 20959395,
+                    "alloc_calls": 105571,
+                    "free_calls": 56544,
+                    "bytes_per_node": 20863.17,
+                    "model_ratio": 13.98,
+                    "allocation_factor": null,
+                    "build_alloc_calls": 3220,
+                    "build_alloc_basis": "text 夹具",
+                    "retained_bytes": 2432016,
+                    "retained_basis": "text 夹具",
+                    "text_nodes": 1000,
+                    "text_bytes_per_node": 18000.0
+                },
+                {
+                    "scenario": "text_5k_unique",
+                    "nodes": 5002,
+                    "nodes_basis": "text 夹具",
+                    "model_bytes_per_node": 1492,
+                    "model_live_bytes": 7462984,
+                    "live_bytes": 97640204,
+                    "peak_bytes": 98070764,
+                    "alloc_calls": 521504,
+                    "free_calls": 280498,
+                    "bytes_per_node": 19520.23,
+                    "model_ratio": 13.08,
+                    "allocation_factor": null,
+                    "build_alloc_calls": 15300,
+                    "build_alloc_basis": "text 夹具",
+                    "retained_bytes": 9728000,
+                    "retained_basis": "text 夹具",
+                    "text_nodes": 5000,
+                    "text_bytes_per_node": 16900.0
+                }
+            ]
         })
         .to_string()
     }
 
     #[test]
     fn memory_output_parses_model_ratio_and_a_null_allocation_factor() {
-        let section =
+        let (section, text_memory) =
             parse_memory_output(&format!("MEMORY {}\n", memory_fixture())).expect("parse memory");
-        assert_eq!(section.text_slot_bytes, Some(72));
-        assert_eq!(section.benchmarks.len(), 1);
+        assert_eq!(section.text_slot_bytes, Some(104));
+        assert_eq!(text_memory.per_node_1k, Some(250.0));
+        assert_eq!(text_memory.per_node_5k, Some(245.0));
+        assert_eq!(text_memory.unique_per_node_1k, Some(18_000.0));
+        assert_eq!(text_memory.unique_per_node_5k, Some(16_900.0));
+        assert_eq!(section.benchmarks.len(), 5);
         let record = &section.benchmarks[0];
         assert_eq!(record.name, "containers_10k");
         assert_eq!(record.nodes, Some(10_002));
@@ -3883,7 +4450,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         assert_eq!(loaded.criterion.benchmarks[0].samples, None);
         assert_eq!(loaded.scenes.benchmarks[0].p99_ns, Some(4_200.0));
         assert_eq!(loaded.scenes.benchmarks[0].samples, Some(40));
-        assert_eq!(loaded.memory.text_slot_bytes, Some(72));
+        assert_eq!(loaded.memory.text_slot_bytes, Some(104));
         assert_eq!(loaded.memory.benchmarks[0].model_ratio, Some(1.25));
         assert_eq!(loaded.memory.benchmarks[0].allocation_factor, None);
         assert_eq!(loaded.gpu.adapter.as_deref(), Some("warp"));
@@ -4084,7 +4651,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     }
 
     #[test]
-    fn the_absolute_e1_e5_gate_passes_clean_measurements() {
+    fn the_absolute_p1_and_p2a_gates_pass_clean_measurements() {
         let baseline = recorded_baseline();
         let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
         assert_eq!(report.failures(), 0);
@@ -4095,7 +4662,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            8
+            23
         );
         assert_eq!(
             absolute_row(&report, "E1 slope (1k->50k)", "slope").verdict,
@@ -4105,6 +4672,219 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             absolute_row(&report, E5_SCENE_NAME, "p50").limit,
             E5_P50_LIMIT_NS
         );
+        assert_eq!(
+            absolute_row(&report, E7_SCENE_NAME, "p50").limit,
+            E7_P50_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "E4b text completeness", "complete").limit,
+            E4B_MIN_COMPLETE_PERCENT
+        );
+        assert_eq!(
+            absolute_row(&report, "E17b p50", "p50").limit,
+            2_200_000.0 * E17_P50_FACTOR
+        );
+        assert_eq!(
+            absolute_row(&report, "E17a fanout", "fanout").limit,
+            1_000.0
+        );
+        assert_eq!(absolute_row(&report, "TextSlot", "text_slot").limit, 104.0);
+    }
+
+    #[test]
+    fn the_p2a_text_budgets_fail_over_budget() {
+        let baseline = recorded_baseline();
+        for (scene_name, p50) in [
+            (E7_SCENE_NAME, E7_P50_LIMIT_NS + 1.0),
+            (E8A_SCENE_NAME, E8A_P50_LIMIT_NS + 1.0),
+            (E8B_SCENE_NAME, E8B_P50_LIMIT_NS + 1.0),
+            (E4B_SCENE_NAME, E4B_P50_LIMIT_NS + 1.0),
+        ] {
+            let mut measured = measured_full();
+            set_scene_p50(&mut measured, scene_name, p50);
+            let report = compare(&baseline, &measured, Some(overhead(0.0)));
+            assert_eq!(
+                absolute_row(&report, scene_name, "p50").verdict,
+                ComparisonVerdict::Fail,
+                "{scene_name}"
+            );
+            assert!(report.failures() >= 1, "{scene_name}");
+        }
+        let mut measured = measured_full();
+        set_counters(
+            &mut measured,
+            E4B_SCENE_NAME,
+            SceneCounters {
+                pending: Some(60),
+                complete: Some(88),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E4b text completeness", "complete").verdict,
+            ComparisonVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn the_e17_p50_limit_follows_the_measured_e8b_and_both_rows_must_keep_their_counters() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, E8B_SCENE_NAME, 2_000_000.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(absolute_row(&report, "E17a p50", "p50").limit, 3_000_000.0);
+        assert_eq!(absolute_row(&report, "E17b p50", "p50").limit, 3_000_000.0);
+        assert_eq!(
+            absolute_row(&report, "E17a p50", "p50").verdict,
+            ComparisonVerdict::Pass
+        );
+        let mut over = measured.clone();
+        set_scene_p50(&mut over, E17B_SCENE_NAME, 3_200_000.0);
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E17b p50", "p50").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        for (counters, row, metric) in [
+            (
+                SceneCounters {
+                    fanout: Some(999),
+                    epochs: Some(1),
+                    ..SceneCounters::default()
+                },
+                "E17a fanout",
+                "fanout",
+            ),
+            (
+                SceneCounters {
+                    fanout: Some(1_000),
+                    epochs: Some(2),
+                    ..SceneCounters::default()
+                },
+                "E17a epochs",
+                "epochs",
+            ),
+        ] {
+            let mut measured = measured_full();
+            set_counters(&mut measured, E17A_SCENE_NAME, counters);
+            let report = compare(&baseline, &measured, Some(overhead(0.0)));
+            assert_eq!(
+                absolute_row(&report, row, metric).verdict,
+                ComparisonVerdict::Fail,
+                "{row}"
+            );
+        }
+
+        let mut measured = measured_full();
+        set_paint_scanned(&mut measured, E17B_SCENE_NAME, Some(999));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E17b scanned", "scanned").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut measured = measured_full();
+        measured
+            .observations
+            .retain(|observation| observation.name != E17B_SCENE_NAME);
+        measured
+            .scenes
+            .retain(|record| record.name != E17B_SCENE_NAME);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(report.absolute_missing.contains(&"E17b p50"));
+        assert!(report.absolute_missing.contains(&"E17b fanout"));
+        assert!(report.absolute_missing.contains(&"E17b epochs"));
+        assert!(report.absolute_missing.contains(&"E17b scanned"));
+    }
+
+    #[test]
+    fn text_memory_is_an_observation_while_the_text_slot_and_upload_budgets_fail_over_budget() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.text_memory.per_node_1k = Some(TEXT_MEMORY_LIMIT_BYTES_PER_NODE + 1_000.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            !report
+                .absolute
+                .iter()
+                .any(|row| row.metric == "bytes_per_node" || row.metric == "growth"),
+            "文本内存目前只有观测口径，不得冒充硬门禁"
+        );
+        let note = report
+            .stage_notes
+            .iter()
+            .find(|note| note.starts_with("text memory (observation"))
+            .expect("the text memory observation note");
+        assert!(note.contains("NOT enforced"), "{note}");
+        assert!(note.contains("B/node at 1k"), "{note}");
+
+        let mut measured = measured_full();
+        measured.memory.text_slot_bytes = Some(120);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "TextSlot", "text_slot").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut measured = measured_full();
+        measured.text_memory = TextMemory::default();
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.contains("no text-memory measurement")),
+            "{:?}",
+            report.stage_notes
+        );
+        assert_eq!(report.failures(), 0);
+
+        let mut measured = measured_full();
+        set_uploaded_bytes(&mut measured, "E8b_upload_warp", Some(5_000_000));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "frame upload", "upload").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut measured = measured_full();
+        for record in &mut measured.scenes {
+            record.uploaded_bytes = None;
+        }
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            !report.absolute.iter().any(|row| row.metric == "upload"),
+            "没有 renderer 行时不得伪造 0 上传"
+        );
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.contains("no SCENE row exported uploaded_bytes")),
+            "{:?}",
+            report.stage_notes
+        );
+    }
+
+    #[test]
+    fn the_e10_absolute_target_stays_a_note_while_the_relative_row_is_compared() {
+        let baseline = recorded_baseline();
+        let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
+        assert!(
+            !report.absolute.iter().any(|row| row.name == E10_SCENE_NAME),
+            "E10 的绝对目标属 P2b（AD-014），不得出现在绝对门禁行"
+        );
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.contains(E10_SCENE_NAME)),
+            "{:?}",
+            report.stage_notes
+        );
+        assert!(report.rows.iter().any(|row| row.name == E10_SCENE_NAME));
     }
 
     #[test]
@@ -4192,11 +4972,11 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         let report = compare(&baseline, &measured, Some(overhead(0.0)));
         assert!(
             report
-                .paint_notes
+                .stage_notes
                 .iter()
                 .any(|note| note.contains("E1_single_color_10k")),
             "{:?}",
-            report.paint_notes
+            report.stage_notes
         );
         assert!(
             !report
@@ -4220,21 +5000,41 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     }
 
     #[test]
-    fn merged_paint_counts_keep_the_present_median() {
+    fn merged_paint_counts_and_counters_keep_the_present_median() {
         let mut first = measured_full();
         set_paint_scanned(&mut first, "E1_single_color_1k", Some(1));
         let mut second = measured_full();
         set_paint_scanned(&mut second, "E1_single_color_1k", Some(3));
         let mut third = measured_full();
         set_paint_scanned(&mut third, "E1_single_color_1k", Some(2));
+        set_counters(
+            &mut third,
+            E17B_SCENE_NAME,
+            SceneCounters {
+                fanout: Some(1_000),
+                epochs: Some(1),
+                pending: Some(5),
+                complete: Some(98),
+            },
+        );
         let merged = merge_runs(&[first, second, third]).expect("merge three rounds");
         let observation = merged
-            .paint
+            .observations
             .iter()
             .find(|observation| observation.name == "E1_single_color_1k")
             .expect("merged paint observation");
-        assert_eq!(observation.counts.scanned, Some(2));
-        assert_eq!(observation.counts.emitted, Some(1));
+        assert_eq!(observation.paint.scanned, Some(2));
+        assert_eq!(observation.paint.emitted, Some(1));
+        let e17b = merged
+            .observations
+            .iter()
+            .find(|observation| observation.name == E17B_SCENE_NAME)
+            .expect("merged E17b observation");
+        assert_eq!(e17b.counters.fanout, Some(1_000));
+        assert_eq!(e17b.counters.epochs, Some(1));
+        assert_eq!(e17b.counters.complete, Some(98));
+        assert_eq!(merged.text_memory.per_node_1k, Some(400.0));
+        assert_eq!(merged.text_memory.per_node_5k, Some(410.0));
     }
 
     #[test]

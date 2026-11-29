@@ -9,12 +9,16 @@ mod traverse;
 
 #[cfg(feature = "test-support")]
 use std::cell::RefCell;
-use std::{fmt, rc::Rc, sync::Arc};
+#[cfg(test)]
+use std::rc::Rc;
+use std::{fmt, sync::Arc};
 
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use self::{content::TextSlot, layout::LayoutStats};
+#[cfg(test)]
+use crate::text::ShapedLine;
 use crate::{
     error::EngineError,
     event::Action,
@@ -45,7 +49,7 @@ use crate::{
         style::{Clip, PaintSpec, Style, StylePatch},
     },
     resources::ResourceId,
-    text::{ShapedLine, TextContent},
+    text::TextContent,
     text_edit::{EditableSpec, EditableText},
 };
 
@@ -446,6 +450,7 @@ pub struct NodeTree {
     images_need_refresh: bool,
     image_nodes: Vec<NodeId>,
     canvas_nodes: Vec<NodeId>,
+    text_nodes: Vec<NodeId>,
     dirty_bind: DirtySet,
     dirty_layout: DirtySet,
     dirty_paint: DirtySet,
@@ -1084,6 +1089,14 @@ impl NodeTree {
     pub(crate) fn canvas_nodes(&self) -> &[NodeId] {
         &self.canvas_nodes
     }
+    #[cfg(test)]
+    pub(crate) fn text_node_memory_per_node(&self) -> f64 {
+        content::text_node_memory_per_node(self)
+    }
+
+    pub(crate) fn text_nodes(&self) -> &[NodeId] {
+        &self.text_nodes
+    }
     pub(crate) fn refresh_image_intrinsics(
         &mut self,
         resources: &crate::resources::ResourceCache,
@@ -1153,28 +1166,29 @@ impl NodeTree {
     pub(crate) fn invalidate_text_lines(&mut self) -> usize {
         content::invalidate_text_lines(self)
     }
+    pub(crate) fn invalidate_text_generations(&mut self) -> usize {
+        content::invalidate_text_generations(self)
+    }
     pub(crate) fn mark_canvas_nodes_paint(&mut self) -> usize {
         content::mark_canvas_nodes_paint(self)
     }
     pub(crate) fn set_text_shaped(
         &mut self,
         node: NodeId,
-        shaped: Rc<crate::text::shape::ShapedText>,
-        key: crate::text::cache::ShapeKey,
+        shaped: std::sync::Arc<crate::text::shape::ShapedText>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
+        explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         dpi_epoch: u32,
         measured: LogicalSize,
-        size_changed: bool,
-        editable: bool,
     ) -> bool {
         content::set_text_shaped(
             self,
             node,
             shaped,
-            key,
+            layout_key,
+            explicit_style,
             dpi_epoch,
             measured,
-            size_changed,
-            editable,
         )
     }
     #[cfg(test)]
@@ -1187,26 +1201,38 @@ impl NodeTree {
     ) -> bool {
         content::install_text_line_for_test(self, node, content, line, width)
     }
+    #[cfg(test)]
     pub(crate) fn set_text_line(
         &mut self,
         node: NodeId,
         line: Rc<ShapedLine>,
         width: LogicalPx,
-        generation: u32,
     ) -> bool {
-        content::set_text_line(self, node, line, width, generation)
+        content::set_text_line(self, node, line, width)
     }
     pub(crate) fn text_content_width(&self, node: NodeId) -> LogicalPx {
         content::text_content_width(self, node)
     }
-    pub(crate) fn text_line(&self, node: NodeId) -> Option<&Rc<ShapedLine>> {
+    #[cfg(test)]
+    pub(crate) fn text_line(&self, node: NodeId) -> Option<ShapedLine> {
         content::text_line(self, node)
     }
+    #[cfg(test)]
     pub(crate) fn text_measured_size(&self, node: NodeId) -> Option<LogicalSize> {
         content::text_measured_size(self, node)
     }
     pub(crate) fn text_slot(&self, node: NodeId) -> Option<&TextSlot> {
         content::text_slot(self, node)
+    }
+    pub(crate) fn text_slot_mut(&mut self, node: NodeId) -> Option<&mut TextSlot> {
+        content::text_slot_mut(self, node)
+    }
+    pub(crate) fn refresh_text_style(
+        &mut self,
+        node: NodeId,
+        explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+    ) -> bool {
+        content::refresh_text_style(self, node, explicit_style)
     }
     #[must_use]
     pub(crate) fn editable(&self, node: NodeId) -> Option<&EditableText> {
@@ -1218,7 +1244,11 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn text_layout_width(&self, node: NodeId) -> Option<LogicalPx> {
         let slot = self.text_slot(node)?;
-        Some(content::expected_layout_width(self, slot.shaped(), node))
+        Some(content::expected_layout_width(
+            self,
+            slot.layout().shaped(),
+            node,
+        ))
     }
     #[must_use]
     pub(crate) fn text_laid_width(&self, node: NodeId) -> Option<LogicalPx> {
@@ -1252,16 +1282,8 @@ impl NodeTree {
     ) -> Result<usize, EngineError> {
         content::text_byte_index_at(self, node, local_point)
     }
-    pub(crate) fn invalidate_text_line(&mut self, node: NodeId) {
+    pub(crate) fn invalidate_text_line(&mut self, node: NodeId) -> bool {
         content::invalidate_text_line(self, node)
-    }
-
-    pub(crate) fn request_text_line_relayout(
-        &mut self,
-        node: NodeId,
-        atlas_generations: (u32, u32),
-    ) -> bool {
-        content::request_text_line_relayout(self, node, atlas_generations)
     }
 
     pub(crate) fn invalidate_text_layout(&mut self, node: NodeId) -> bool {

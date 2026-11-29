@@ -1,6 +1,11 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use parley::{
@@ -9,6 +14,7 @@ use parley::{
     StyleProperty, TextWrapMode as ParleyTextWrapMode, WordBreak as ParleyWordBreak,
     layout::{Alignment, AlignmentOptions},
 };
+use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 use taffy::AvailableSpace;
 
@@ -17,7 +23,7 @@ use super::{
     ShapedTextLine, TextAlign, TextBackground, TextContent, TextDecorationKind, TextDiagnostic,
     TextDirection, TextLineBreak, TextLineMetrics, TextOverflow, TextRun, TextSlant, TextStyle,
     TextWrap,
-    atlas::{GlyphAtlas, GlyphAtlasStats},
+    atlas::{GlyphAtlasPages, GlyphLookup, GlyphRequest, GlyphTile},
     fast_path::SimpleShaped,
     inline_flow,
     raster::{GlyphRasterizer, GlyphVariation, split_subpixel_x},
@@ -27,9 +33,8 @@ use crate::{
     math::{DevicePixelRatio, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, physical_px, px},
     paint::{
         color::{Color, ColorBrush},
-        primitive::PositionedGlyph,
+        primitive::GlyphQuad,
     },
-    render::atlas::AtlasAllocator,
 };
 
 #[derive(Clone, Debug)]
@@ -49,10 +54,594 @@ impl EllipsisGlyphs {
 
 pub(crate) struct RasterCtx<'a> {
     pub raster: &'a mut GlyphRasterizer,
-    pub glyph_atlas: &'a mut GlyphAtlas,
-    pub atlas: &'a mut AtlasAllocator,
+    pub glyph_atlas: &'a mut GlyphAtlasPages,
     pub generation: u32,
     pub scale: DevicePixelRatio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StyleSource {
+    Base,
+    Run(u16),
+}
+
+pub(crate) struct GlyphLayout {
+    pub text: SmolStr,
+    pub lines: Vec<LayoutLine>,
+    pub width: LogicalPx,
+    pub height: LogicalPx,
+    pub first_baseline: Option<LogicalPx>,
+    pub font_stack_version: u32,
+    pub diagnostics: Vec<TextDiagnostic>,
+    pub shaped: std::sync::Arc<ShapedText>,
+}
+
+pub(crate) struct LayoutLine {
+    pub text_range: core::ops::Range<usize>,
+    pub baseline: LogicalPx,
+    pub offset: LogicalPx,
+    pub line_top: LogicalPx,
+    pub line_height: LogicalPx,
+    pub advance: LogicalPx,
+    pub items: Vec<LayoutItem>,
+    pub decorations: Vec<LayoutDecoration>,
+    pub backgrounds: Vec<LayoutSpan>,
+    pub clipped: bool,
+}
+
+pub(crate) struct LayoutDecoration {
+    pub rect: LogicalRect,
+    pub kind: TextDecorationKind,
+    pub source: StyleSource,
+}
+
+pub(crate) struct LayoutSpan {
+    pub left: LogicalPx,
+    pub right: LogicalPx,
+    pub source: StyleSource,
+}
+
+pub(crate) enum LayoutItem {
+    GlyphRun(LayoutGlyphRun),
+    InlineBox(ShapedInlineBox),
+}
+
+pub(crate) struct LayoutGlyphRun {
+    pub text_range: core::ops::Range<usize>,
+    pub font: parley::FontData,
+    pub font_size: LogicalPx,
+    pub variation_coords: Vec<i16>,
+    pub synthesis: fontique::Synthesis,
+    pub glyphs: Vec<LayoutGlyph>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LayoutGlyph {
+    pub id: u32,
+    pub x: LogicalPx,
+    pub y: LogicalPx,
+}
+
+impl LayoutLine {
+    pub(crate) fn decoration_quads(&self, style: &super::ResolvedTextStyle) -> Vec<ShapedQuad> {
+        self.decorations
+            .iter()
+            .map(|decoration| ShapedQuad {
+                rect: decoration.rect,
+                color: style
+                    .decorations_at(decoration.source)
+                    .get(decoration.kind)
+                    .and_then(|line| line.color)
+                    .unwrap_or_else(|| style.color_for(decoration.source)),
+                corner_radius: LogicalPx::ZERO,
+            })
+            .collect()
+    }
+
+    pub(crate) fn background_quads(&self, style: &super::ResolvedTextStyle) -> Vec<ShapedQuad> {
+        let mut spans = Vec::with_capacity(self.backgrounds.len());
+        for span in &self.backgrounds {
+            let Some(background) = style.background_for(span.source) else {
+                continue;
+            };
+            if !background.is_visible() {
+                continue;
+            }
+            spans.push((span.left, span.right, background));
+        }
+        spans.sort_by(|a, b| a.0.value().total_cmp(&b.0.value()));
+        let mut merged: Vec<(LogicalPx, LogicalPx, TextBackground)> =
+            Vec::with_capacity(spans.len());
+        for (left, right, background) in spans {
+            if let Some((_, last_right, last_background)) = merged.last_mut()
+                && *last_background == background
+                && left <= *last_right + BACKGROUND_SEAM_EPSILON
+            {
+                *last_right = last_right.max(right);
+                continue;
+            }
+            merged.push((left, right, background));
+        }
+        let mut out = Vec::with_capacity(merged.len());
+        for (index, (left, right, background)) in merged.iter().copied().enumerate() {
+            let previous_right = index.checked_sub(1).map(|previous| merged[previous].1);
+            let next_left = merged.get(index + 1).map(|next| next.0);
+            let left_padding = previous_right.map_or(background.padding_x, |previous| {
+                let gap = left - previous;
+                if gap > BACKGROUND_SEAM_EPSILON {
+                    background.padding_x.min(gap * 0.5)
+                } else {
+                    LogicalPx::ZERO
+                }
+            });
+            let right_padding = next_left.map_or(background.padding_x, |next| {
+                let gap = next - right;
+                if gap > BACKGROUND_SEAM_EPSILON {
+                    background.padding_x.min(gap * 0.5)
+                } else {
+                    LogicalPx::ZERO
+                }
+            });
+            out.push(ShapedQuad {
+                rect: LogicalRect::new(
+                    left - left_padding,
+                    self.line_top,
+                    right - left + left_padding + right_padding,
+                    self.line_height,
+                ),
+                color: background.color,
+                corner_radius: background.corner_radius,
+            });
+        }
+        out
+    }
+}
+
+fn background_geometry_valid(background: TextBackground) -> bool {
+    background.padding_x.is_finite()
+        && background.padding_x >= LogicalPx::ZERO
+        && background.corner_radius.is_finite()
+        && background.corner_radius >= LogicalPx::ZERO
+}
+
+struct PendingGlyph {
+    index: usize,
+    font: parley::FontData,
+    glyph: u32,
+    ppem: f32,
+    subpixel_x: u8,
+    variation: GlyphVariation,
+    text_range: core::ops::Range<usize>,
+}
+
+pub(crate) struct ResolvedGlyphs {
+    tiles: Vec<Option<GlyphTile>>,
+    pending: Vec<PendingGlyph>,
+    scale: DevicePixelRatio,
+    mono_generation: u32,
+    color_generation: u32,
+    hits: usize,
+    misses: usize,
+    missing: usize,
+    diagnostics: Vec<TextDiagnostic>,
+}
+
+impl GlyphLayout {
+    pub(crate) fn shaped(&self) -> &std::sync::Arc<ShapedText> {
+        &self.shaped
+    }
+
+    pub(crate) fn unlaid(shaped: std::sync::Arc<ShapedText>) -> Self {
+        Self {
+            text: shaped.text.clone(),
+            lines: Vec::new(),
+            width: LogicalPx::ZERO,
+            height: LogicalPx::ZERO,
+            first_baseline: None,
+            font_stack_version: shaped.font_stack_version,
+            diagnostics: Vec::new(),
+            shaped,
+        }
+    }
+
+    pub(crate) fn glyph_count(&self) -> usize {
+        self.lines
+            .iter()
+            .flat_map(|line| &line.items)
+            .map(|item| match item {
+                LayoutItem::GlyphRun(run) => run.glyphs.len(),
+                LayoutItem::InlineBox(_) => 0,
+            })
+            .sum()
+    }
+
+    pub(crate) fn resolve(&self, ctx: &mut RasterCtx<'_>) -> Result<ResolvedGlyphs, EngineError> {
+        let scale = ctx.scale;
+        let mono_generation = ctx.generation;
+        let color_generation = ctx.glyph_atlas.color_atlas_epoch();
+        let mut resolved = ResolvedGlyphs {
+            tiles: Vec::with_capacity(self.glyph_count()),
+            pending: Vec::new(),
+            scale,
+            mono_generation,
+            color_generation,
+            hits: 0,
+            misses: 0,
+            missing: 0,
+            diagnostics: Vec::new(),
+        };
+        let RasterCtx {
+            raster,
+            glyph_atlas,
+            ..
+        } = ctx;
+        for line in &self.lines {
+            for item in &line.items {
+                let LayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let ppem = scale.to_physical(run.font_size).value().clamp(1.0, 512.0);
+                let variation = GlyphVariation::of(&run.variation_coords, run.synthesis, ppem);
+                for glyph in &run.glyphs {
+                    let (_, subpixel_x) = split_subpixel_x(scale.to_physical(glyph.x).value());
+                    let request = GlyphRequest {
+                        font: &run.font,
+                        glyph: glyph.id,
+                        ppem,
+                        subpixel_x,
+                        variation: &variation,
+                    };
+                    let index = resolved.tiles.len();
+                    let lookup = glyph_atlas.lookup(raster, request)?;
+                    match lookup {
+                        GlyphLookup::Hit(tile) => {
+                            resolved.hits += 1;
+                            if tile.color_monochrome {
+                                resolved
+                                    .diagnostics
+                                    .push(TextDiagnostic::ColorGlyphMonochrome {
+                                        font: font_label(&run.font),
+                                        glyph: glyph.id,
+                                        text_range: run.text_range.clone(),
+                                    });
+                            }
+                            resolved.tiles.push(Some(tile));
+                        }
+                        GlyphLookup::Raster => {
+                            resolved.misses += 1;
+                            resolved.tiles.push(None);
+                            resolved.pending.push(PendingGlyph {
+                                index,
+                                font: run.font.clone(),
+                                glyph: glyph.id,
+                                ppem,
+                                subpixel_x,
+                                variation: variation.clone(),
+                                text_range: run.text_range.clone(),
+                            });
+                        }
+                        GlyphLookup::Missing => {
+                            resolved.missing += 1;
+                            resolved.tiles.push(None);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) fn raster_fill(
+        &self,
+        ctx: &mut RasterCtx<'_>,
+        resolved: &mut ResolvedGlyphs,
+        budget: &mut crate::text::atlas::RasterBudget,
+    ) -> Result<crate::text::atlas::RasterFillReport, EngineError> {
+        let requested = resolved.pending.len();
+        let granted = budget.take(requested);
+        let mut report = crate::text::atlas::RasterFillReport {
+            requested,
+            filled: 0,
+            deferred: requested - granted,
+            failed: 0,
+        };
+        if granted == 0 {
+            return Ok(report);
+        }
+        let batch: Vec<PendingGlyph> = resolved.pending.drain(..granted).collect();
+        let RasterCtx {
+            raster,
+            glyph_atlas,
+            ..
+        } = ctx;
+        let mut unfilled = Vec::new();
+        for pending in batch {
+            let request = GlyphRequest {
+                font: &pending.font,
+                glyph: pending.glyph,
+                ppem: pending.ppem,
+                subpixel_x: pending.subpixel_x,
+                variation: &pending.variation,
+            };
+            match glyph_atlas.fill(raster, request)? {
+                Some(tile) => {
+                    resolved.tiles[pending.index] = Some(tile);
+                    if tile.color_monochrome {
+                        resolved
+                            .diagnostics
+                            .push(TextDiagnostic::ColorGlyphMonochrome {
+                                font: font_label(&pending.font),
+                                glyph: pending.glyph,
+                                text_range: pending.text_range.clone(),
+                            });
+                    }
+                    report.filled += 1;
+                }
+                None => match glyph_atlas.lookup(raster, request)? {
+                    GlyphLookup::Missing => {}
+                    _ => {
+                        report.failed += 1;
+                        unfilled.push(pending);
+                    }
+                },
+            }
+        }
+        if !unfilled.is_empty() {
+            let remaining = std::mem::take(&mut resolved.pending);
+            unfilled.extend(remaining);
+            resolved.pending = unfilled;
+        }
+        Ok(report)
+    }
+    pub(crate) fn emit_runs(
+        self: &std::sync::Arc<Self>,
+        resolved: &ResolvedGlyphs,
+        style: &super::ResolvedTextStyle,
+        content_width: LogicalPx,
+        may_ellipsize: bool,
+    ) -> Option<SmallVec<[std::sync::Arc<[GlyphQuad]>; 1]>> {
+        let total_lines = self.lines.len();
+        if max_visible_lines(style.max_lines, total_lines) < total_lines {
+            return None;
+        }
+        if content_width > LogicalPx::ZERO
+            && self.width > content_width + 1e-3
+            && style.overflow == TextOverflow::Ellipsis
+            && may_ellipsize
+        {
+            return None;
+        }
+        let mut runs: SmallVec<[std::sync::Arc<[GlyphQuad]>; 1]> = SmallVec::new();
+        let mut cursor = 0usize;
+        for line in &self.lines {
+            for item in &line.items {
+                let LayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let mut quads = Vec::with_capacity(run.glyphs.len());
+                for glyph in &run.glyphs {
+                    let tile = resolved.tiles[cursor];
+                    cursor += 1;
+                    quads.push(match tile {
+                        Some(tile) => {
+                            quad_from_tile(tile, glyph_position(glyph, tile, resolved.scale))
+                        }
+                        None => GlyphQuad::blank(glyph.x.value(), glyph.y.value()),
+                    });
+                }
+                runs.push(std::sync::Arc::from(quads));
+            }
+        }
+        Some(runs)
+    }
+
+    pub(crate) fn emit(
+        self: &std::sync::Arc<Self>,
+        ctx: &mut RasterCtx<'_>,
+        resolved: &ResolvedGlyphs,
+        style: &super::ResolvedTextStyle,
+        content_width: LogicalPx,
+        ellipsis: Option<&EllipsisGlyphs>,
+    ) -> Result<EmittedText, EngineError> {
+        let mut cursor = 0usize;
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let mut items = Vec::with_capacity(line.items.len());
+            for item in &line.items {
+                match item {
+                    LayoutItem::GlyphRun(run) => {
+                        let mut quads = Vec::with_capacity(run.glyphs.len());
+                        for glyph in &run.glyphs {
+                            let tile = resolved.tiles[cursor];
+                            cursor += 1;
+                            quads.push(match tile {
+                                Some(tile) => quad_from_tile(
+                                    tile,
+                                    glyph_position(glyph, tile, resolved.scale),
+                                ),
+                                None => GlyphQuad::blank(glyph.x.value(), glyph.y.value()),
+                            });
+                        }
+                        items.push(ShapedTextItem::GlyphRun(ShapedGlyphRun::new(
+                            style.color_at(&run.text_range),
+                            run.text_range.clone(),
+                            quads.into(),
+                        )));
+                    }
+                    LayoutItem::InlineBox(inline) => {
+                        items.push(ShapedTextItem::InlineBox(*inline));
+                    }
+                }
+            }
+            lines.push(ShapedTextLine {
+                text_range: line.text_range.clone(),
+                baseline: line.baseline,
+                line_top: line.line_top,
+                line_height: line.line_height,
+                advance: line.advance,
+                items,
+                decorations: line.decoration_quads(style),
+                backgrounds: line.background_quads(style),
+            });
+        }
+        let mut line = ShapedLine {
+            text: self.text.clone(),
+            lines,
+            width: self.width,
+            height: self.height,
+            first_baseline: self.first_baseline,
+            atlas_generation: resolved.mono_generation,
+            color_atlas_generation: resolved.color_generation,
+            font_stack_version: self.font_stack_version,
+            scale: resolved.scale,
+        };
+        let overflow =
+            apply_overflow_to_line(&mut line, self, style, content_width, ellipsis, ctx)?;
+        let mut runs: SmallVec<[std::sync::Arc<[GlyphQuad]>; 1]> = SmallVec::new();
+        for shaped_line in &line.lines {
+            for item in &shaped_line.items {
+                if let ShapedTextItem::GlyphRun(run) = item {
+                    runs.push(std::sync::Arc::clone(&run.quads));
+                }
+            }
+        }
+        let layout = if overflow.changed() {
+            std::sync::Arc::new(self.overflow_layout(&overflow))
+        } else {
+            std::sync::Arc::clone(self)
+        };
+        Ok(EmittedText { line, layout, runs })
+    }
+
+    fn overflow_layout(&self, overflow: &Overflow) -> GlyphLayout {
+        let mut lines: Vec<LayoutLine> = self
+            .lines
+            .iter()
+            .take(overflow.kept_lines)
+            .map(clone_layout_line)
+            .collect();
+        let last_index = overflow.kept_lines.saturating_sub(1);
+        let mut width = LogicalPx::ZERO;
+        let mut height = LogicalPx::ZERO;
+        for (index, line) in lines.iter_mut().enumerate() {
+            if index == last_index
+                && let Some(ellipsis) = &overflow.ellipsis
+            {
+                let mut remaining = ellipsis.prefix_len;
+                for item in &mut line.items {
+                    let LayoutItem::GlyphRun(run) = item else {
+                        continue;
+                    };
+                    let keep = remaining.min(run.glyphs.len());
+                    run.glyphs.truncate(keep);
+                    remaining -= keep;
+                }
+                if ellipsis.prefix_len == 0 {
+                    if let Some(LayoutItem::GlyphRun(first)) = line.items.first_mut() {
+                        first.glyphs.extend(ellipsis.glyphs.iter().cloned());
+                    } else {
+                        line.items
+                            .insert(0, LayoutItem::GlyphRun(ellipsis.layout_run()));
+                    }
+                } else if let Some(LayoutItem::GlyphRun(target)) = line.items.iter_mut().rev().find(
+                    |item| matches!(item, LayoutItem::GlyphRun(run) if !run.glyphs.is_empty()),
+                ) {
+                    target.glyphs.extend(ellipsis.glyphs.iter().cloned());
+                } else {
+                    line.items.push(LayoutItem::GlyphRun(ellipsis.layout_run()));
+                }
+                line.advance = ellipsis.prefix_end + ellipsis.advance;
+                line.clipped = true;
+            }
+            width = width.max(line.advance);
+            height += line.line_height;
+        }
+        GlyphLayout {
+            text: self.text.clone(),
+            lines,
+            width,
+            height,
+            first_baseline: self.first_baseline,
+            font_stack_version: self.font_stack_version,
+            diagnostics: self.diagnostics.clone(),
+            shaped: std::sync::Arc::clone(&self.shaped),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self, resolved: &ResolvedGlyphs) -> (usize, usize, usize, usize) {
+        (
+            resolved.hits,
+            resolved.misses,
+            resolved.missing,
+            resolved.pending.len(),
+        )
+    }
+}
+
+pub(crate) struct EmittedText {
+    pub line: ShapedLine,
+    pub layout: std::sync::Arc<GlyphLayout>,
+    pub runs: SmallVec<[std::sync::Arc<[GlyphQuad]>; 1]>,
+}
+
+impl ResolvedGlyphs {
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn take_diagnostics(&mut self) -> Vec<TextDiagnostic> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
+
+pub(crate) fn run_headers(
+    layout: &GlyphLayout,
+    quads: &[std::sync::Arc<[GlyphQuad]>],
+    style: &super::ResolvedTextStyle,
+) -> SmallVec<[super::RunHeader; 1]> {
+    let mut runs = SmallVec::with_capacity(quads.len());
+    let mut quads = quads.iter();
+    for line in &layout.lines {
+        for item in &line.items {
+            let LayoutItem::GlyphRun(run) = item else {
+                continue;
+            };
+            let Some(quads) = quads.next() else {
+                break;
+            };
+            runs.push(super::RunHeader::new(
+                Some(style.color_at(&run.text_range)),
+                std::sync::Arc::clone(quads),
+            ));
+        }
+    }
+    runs
+}
+
+fn glyph_position(glyph: &LayoutGlyph, tile: GlyphTile, scale: DevicePixelRatio) -> LogicalPoint {
+    let (base_x, _) = split_subpixel_x(scale.to_physical(glyph.x).value());
+    let origin_x = base_x + tile.left as f32;
+    let origin_y = scale.to_physical(glyph.y).value().round() - tile.top as f32;
+    LogicalPoint::new(
+        scale.to_logical(physical_px(origin_x)),
+        scale.to_logical(physical_px(origin_y)),
+    )
+}
+
+fn quad_from_tile(tile: GlyphTile, position: LogicalPoint) -> GlyphQuad {
+    GlyphQuad::from_parts(
+        position,
+        tile.tile.page as u8,
+        tile.tile.atlas == crate::paint::atlas::AtlasKind::ColorGlyph,
+        tile.tile.uv(),
+        tile.width,
+        tile.height,
+    )
 }
 
 pub(crate) struct ShapedText {
@@ -64,12 +653,12 @@ pub(crate) struct ShapedText {
     kind: ShapedKind,
     inline_diagnostics: Vec<TextDiagnostic>,
     inline_boxes: Box<[InlineBoxSpec]>,
-    measure_memo: RefCell<Option<(u32, LogicalSize)>>,
-    measure_breaks: Cell<u32>,
+    measure_memo: Mutex<Option<(u32, LogicalSize)>>,
+    measure_breaks: AtomicU32,
 }
 
 enum ShapedKind {
-    Parley(RefCell<ParleySnapshot>),
+    Parley(Mutex<ParleySnapshot>),
     Simple(SimpleShaped),
 }
 
@@ -183,11 +772,11 @@ impl ShapedText {
             runs: content.runs().to_vec().into_boxed_slice(),
             normalized_runs: content.normalized_runs(),
             font_stack_version,
-            kind: ShapedKind::Parley(RefCell::new(ParleySnapshot::new(layout, style.max_lines()))),
+            kind: ShapedKind::Parley(Mutex::new(ParleySnapshot::new(layout, style.max_lines()))),
             inline_diagnostics,
             inline_boxes: content.inline_boxes.clone(),
-            measure_memo: RefCell::new(None),
-            measure_breaks: Cell::new(0),
+            measure_memo: Mutex::new(None),
+            measure_breaks: AtomicU32::new(0),
         }
     }
 
@@ -209,8 +798,8 @@ impl ShapedText {
             kind: ShapedKind::Simple(simple),
             inline_diagnostics: Vec::new(),
             inline_boxes: content.inline_boxes.clone(),
-            measure_memo: RefCell::new(None),
-            measure_breaks: Cell::new(0),
+            measure_memo: Mutex::new(None),
+            measure_breaks: AtomicU32::new(0),
         }
     }
 
@@ -243,14 +832,14 @@ impl ShapedText {
             runs: Box::new([]),
             normalized_runs: 0,
             font_stack_version: 1,
-            kind: ShapedKind::Parley(RefCell::new(ParleySnapshot::new(
+            kind: ShapedKind::Parley(Mutex::new(ParleySnapshot::new(
                 parley::Layout::new(),
                 style.max_lines(),
             ))),
             inline_diagnostics: Vec::new(),
             inline_boxes: Box::new([]),
-            measure_memo: RefCell::new(None),
-            measure_breaks: Cell::new(0),
+            measure_memo: Mutex::new(None),
+            measure_breaks: AtomicU32::new(0),
         }
     }
 
@@ -261,7 +850,8 @@ impl ShapedText {
     pub(crate) fn has_only_ltr_runs(&self) -> bool {
         match &self.kind {
             ShapedKind::Parley(snapshot) => snapshot
-                .borrow()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .layout
                 .lines()
                 .all(|line| line.runs().all(|run| !run.is_rtl())),
@@ -277,7 +867,12 @@ impl ShapedText {
 
     pub(crate) fn max_content_size(&self) -> LogicalSize {
         match &self.kind {
-            ShapedKind::Parley(snapshot) => snapshot.borrow().max_size,
+            ShapedKind::Parley(snapshot) => {
+                snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .max_size
+            }
             ShapedKind::Simple(simple) => simple.size(),
         }
     }
@@ -294,17 +889,32 @@ impl ShapedText {
         match &self.kind {
             ShapedKind::Simple(simple) => simple.size(),
             ShapedKind::Parley(snapshot) => match available.width {
-                AvailableSpace::MinContent => snapshot.borrow().min_size,
-                AvailableSpace::MaxContent => snapshot.borrow().max_size,
+                AvailableSpace::MinContent => {
+                    snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .min_size
+                }
+                AvailableSpace::MaxContent => {
+                    snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .max_size
+                }
                 AvailableSpace::Definite(width) => {
                     let width = px(width.max(0.0));
                     let bits = width.value().to_bits();
-                    if let Some((cached, size)) = *self.measure_memo.borrow()
+                    if let Some((cached, size)) = *self
+                        .measure_memo
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         && cached == bits
                     {
                         return size;
                     }
-                    let mut snapshot = snapshot.borrow_mut();
+                    let mut snapshot = snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let size = if width >= snapshot.max_size.width {
                         snapshot.max_size
                     } else if self.style.wrap != TextWrap::BreakWord
@@ -312,12 +922,15 @@ impl ShapedText {
                     {
                         snapshot.min_size
                     } else {
-                        self.measure_breaks.set(self.measure_breaks.get() + 1);
+                        self.measure_breaks.fetch_add(1, Ordering::Relaxed);
                         let measured_width =
                             snapshot.break_and_align(Some(width), Alignment::Start);
                         LogicalSize::new(measured_width, snapshot.visible_height(max_lines))
                     };
-                    *self.measure_memo.borrow_mut() = Some((bits, size));
+                    *self
+                        .measure_memo
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((bits, size));
                     size
                 }
             },
@@ -335,7 +948,9 @@ impl ShapedText {
         let line_height = match &self.kind {
             ShapedKind::Simple(simple) => simple.metrics().line_height,
             ShapedKind::Parley(snapshot) => {
-                let snapshot = snapshot.borrow();
+                let snapshot = snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 snapshot.layout.lines().next().map_or_else(
                     || self.style.size * self.style.line_height.unwrap_or(1.0),
                     |line| px(line.metrics().line_height),
@@ -348,7 +963,9 @@ impl ShapedText {
     pub(crate) fn line_metrics(&self, width: LogicalPx, alignment: TextAlign) -> TextLineMetrics {
         match &self.kind {
             ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot.borrow_mut();
+                let mut snapshot = snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), align_of(alignment));
                 let line_height = snapshot.layout.lines().next().map_or_else(
                     || self.style.size * self.style.line_height.unwrap_or(1.0),
@@ -381,7 +998,11 @@ impl ShapedText {
     #[cfg(test)]
     pub(crate) fn layout_breaks(&self) -> u32 {
         match &self.kind {
-            ShapedKind::Parley(snapshot) => snapshot.borrow().breaks.get(),
+            ShapedKind::Parley(snapshot) => snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .breaks
+                .get(),
             ShapedKind::Simple(_) => 0,
         }
     }
@@ -389,7 +1010,9 @@ impl ShapedText {
     pub(crate) fn approx_bytes(&self) -> usize {
         let (glyphs, runs) = match &self.kind {
             ShapedKind::Parley(snapshot) => {
-                let snapshot = snapshot.borrow();
+                let snapshot = snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut glyphs = 0usize;
                 let mut runs = 0usize;
                 for line in snapshot.layout.lines() {
@@ -433,26 +1056,13 @@ impl ShapedText {
             + runs_bytes
     }
 
-    pub(crate) fn rasterize(
-        &self,
+    pub(crate) fn layout(
+        self: &std::sync::Arc<Self>,
         content_width: LogicalPx,
         alignment: TextAlign,
-        color: Color,
-        ctx: &mut RasterCtx<'_>,
-        ellipsis: Option<&EllipsisGlyphs>,
-    ) -> Result<(ShapedLine, Vec<TextDiagnostic>, GlyphAtlasStats), EngineError> {
+    ) -> GlyphLayout {
         if self.text.is_empty() {
-            return Ok((
-                ShapedLine::empty(
-                    self.text.clone(),
-                    ctx.generation,
-                    ctx.glyph_atlas.color_generation(),
-                    self.font_stack_version,
-                    ctx.scale,
-                ),
-                Vec::new(),
-                ctx.glyph_atlas.take_stats(),
-            ));
+            return GlyphLayout::unlaid(std::sync::Arc::clone(self));
         }
         let simple_offset = if let ShapedKind::Simple(simple) = &self.kind {
             super::fast_path::simple_alignment_offset(
@@ -464,54 +1074,33 @@ impl ShapedText {
         } else {
             LogicalPx::ZERO
         };
-        let (mut shaped, diagnostics, line_offset) = match &self.kind {
+        let mut layout = match &self.kind {
             ShapedKind::Simple(simple) => {
-                let shaped =
-                    simple.rasterize(self.text.clone(), &self.style, color, ctx, simple_offset)?;
-                (shaped, Vec::new(), simple_offset)
+                simple.layout(self.text.clone(), &self.style, simple_offset, self)
             }
             ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot.borrow_mut();
+                let mut snapshot = snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let width = snapshot.break_and_align(
                     Some(content_width.max(LogicalPx::ZERO)),
                     align_of(alignment),
                 );
-                let line_count = snapshot.layout.lines().len();
-                let visible_last = max_visible_lines(&self.style, line_count);
-                let line_offset = if visible_last == 0 {
-                    LogicalPx::ZERO
-                } else {
-                    snapshot
-                        .layout
-                        .lines()
-                        .nth(visible_last - 1)
-                        .map_or(LogicalPx::ZERO, |line| px(line.metrics().offset))
-                };
-                let (shaped, diagnostics) = rasterize_parley(
+                layout_parley(
                     &snapshot.layout,
                     width,
                     &self.text,
-                    color,
                     &self.runs,
                     &self.style,
-                    ctx,
                     &self.inline_diagnostics,
-                )?;
-                (shaped, diagnostics, line_offset)
+                    self.font_stack_version,
+                    self,
+                )
             }
         };
-        apply_overflow(
-            &mut shaped,
-            &self.style,
-            content_width,
-            color,
-            ctx,
-            ellipsis,
-            line_offset,
-        )?;
-        shaped.font_stack_version = self.font_stack_version;
-        shaped.color_atlas_generation = ctx.glyph_atlas.color_generation();
-        Ok((shaped, diagnostics, ctx.glyph_atlas.take_stats()))
+        layout.font_stack_version = self.font_stack_version;
+        layout.shaped = std::sync::Arc::clone(self);
+        layout
     }
 
     pub(crate) fn with_broken_layout<R>(
@@ -522,7 +1111,9 @@ impl ShapedText {
     ) -> Option<R> {
         match &self.kind {
             ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot.borrow_mut();
+                let mut snapshot = snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), align_of(alignment));
                 Some(body(&snapshot.layout))
             }
@@ -625,21 +1216,24 @@ impl ShapedText {
     }
 
     #[cfg(test)]
-    pub(crate) fn layout(&self) -> std::cell::Ref<'_, parley::Layout<ColorBrush>> {
-        std::cell::Ref::map(
-            match &self.kind {
-                ShapedKind::Parley(snapshot) => snapshot.borrow(),
-                ShapedKind::Simple(_) => panic!("simple fast-path snapshots have no parley layout"),
-            },
-            |snapshot| &snapshot.layout,
-        )
+    pub(crate) fn parley_layout(&self) -> parley::Layout<ColorBrush> {
+        match &self.kind {
+            ShapedKind::Parley(snapshot) => snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .layout
+                .clone(),
+            ShapedKind::Simple(_) => panic!("simple fast-path snapshots have no parley layout"),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn layout_at(&self, width: LogicalPx) -> parley::Layout<ColorBrush> {
         match &self.kind {
             ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot.borrow_mut();
+                let mut snapshot = snapshot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), Alignment::Start);
                 snapshot.layout.clone()
             }
@@ -649,7 +1243,7 @@ impl ShapedText {
 
     #[cfg(test)]
     pub(crate) fn measure_breaks(&self) -> u32 {
-        self.measure_breaks.get()
+        self.measure_breaks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -944,8 +1538,7 @@ fn decoration_segments(
     text: &str,
     runs: &[TextRun],
     base_style: &TextStyle,
-    base_color: Color,
-) -> Vec<ShapedQuad> {
+) -> Vec<LayoutDecoration> {
     let line_range = line.text_range();
     let line_end = line_content_end(text, &line_range);
     let capacity = (runs.len() + 1) * TextDecorationKind::ALL.len();
@@ -964,15 +1557,15 @@ fn decoration_segments(
                     .decorations()
                     .get(kind)
                     .filter(|decoration| decoration.is_visible())
-                    .map(|decoration| (decoration, style.size, style.color))
+                    .map(|decoration| (decoration, style.size))
             },
             base_style
                 .decorations()
                 .get(kind)
                 .filter(|decoration| decoration.is_visible())
-                .map(|decoration| (decoration, base_style.size, base_color)),
+                .map(|decoration| (decoration, base_style.size)),
         );
-        for (range, (decoration, em, text_color)) in segments {
+        for (range, (decoration, em), source) in segments {
             let Some((left, width)) = visual_span(line, text, range) else {
                 continue;
             };
@@ -980,15 +1573,15 @@ fn decoration_segments(
                 out.reserve(capacity);
             }
             let thickness = decoration.thickness;
-            out.push(ShapedQuad {
+            out.push(LayoutDecoration {
                 rect: LogicalRect::new(
                     left,
                     baseline + em * offset_em - thickness * 0.5,
                     width,
                     thickness,
                 ),
-                color: decoration.color.unwrap_or(text_color),
-                corner_radius: LogicalPx::ZERO,
+                kind,
+                source,
             });
         }
     }
@@ -997,12 +1590,10 @@ fn decoration_segments(
 
 fn background_segments(
     line: &parley::Line<'_, ColorBrush>,
-    line_top: LogicalPx,
-    line_height: LogicalPx,
     text: &str,
     runs: &[TextRun],
     base_style: &TextStyle,
-) -> Vec<ShapedQuad> {
+) -> Vec<LayoutSpan> {
     let line_range = line.text_range();
     let line_end = line_content_end(text, &line_range);
     let segments = covered_segments(
@@ -1012,60 +1603,23 @@ fn background_segments(
         |style| {
             style
                 .background()
-                .filter(|background| background.is_visible())
+                .filter(|background| background_geometry_valid(*background))
+                .map(|_| ())
         },
         base_style
             .background()
-            .filter(|background| background.is_visible()),
+            .filter(|background| background_geometry_valid(*background))
+            .map(|_| ()),
     );
-    let mut spans = Vec::with_capacity(segments.len());
-    for (range, background) in segments {
+    let mut out = Vec::with_capacity(segments.len());
+    for (range, (), source) in segments {
         let Some((left, width)) = visual_span(line, text, range) else {
             continue;
         };
-        spans.push((left, left + width, background));
-    }
-    spans.sort_by(|a, b| a.0.value().total_cmp(&b.0.value()));
-    let mut merged: Vec<(LogicalPx, LogicalPx, TextBackground)> = Vec::with_capacity(spans.len());
-    for (left, right, background) in spans {
-        if let Some((_, last_right, last_background)) = merged.last_mut()
-            && *last_background == background
-            && left <= *last_right + BACKGROUND_SEAM_EPSILON
-        {
-            *last_right = last_right.max(right);
-            continue;
-        }
-        merged.push((left, right, background));
-    }
-    let mut out = Vec::with_capacity(merged.len());
-    for (index, (left, right, background)) in merged.iter().copied().enumerate() {
-        let previous_right = index.checked_sub(1).map(|previous| merged[previous].1);
-        let next_left = merged.get(index + 1).map(|next| next.0);
-        let left_padding = previous_right.map_or(background.padding_x, |previous| {
-            let gap = left - previous;
-            if gap > BACKGROUND_SEAM_EPSILON {
-                background.padding_x.min(gap * 0.5)
-            } else {
-                LogicalPx::ZERO
-            }
-        });
-        let right_padding = next_left.map_or(background.padding_x, |next| {
-            let gap = next - right;
-            if gap > BACKGROUND_SEAM_EPSILON {
-                background.padding_x.min(gap * 0.5)
-            } else {
-                LogicalPx::ZERO
-            }
-        });
-        out.push(ShapedQuad {
-            rect: LogicalRect::new(
-                left - left_padding,
-                line_top,
-                right - left + left_padding + right_padding,
-                line_height,
-            ),
-            color: background.color,
-            corner_radius: background.corner_radius,
+        out.push(LayoutSpan {
+            left,
+            right: left + width,
+            source,
         });
     }
     out
@@ -1077,9 +1631,9 @@ fn covered_segments<T: Copy>(
     runs: &[TextRun],
     run_value: impl Fn(&TextStyle) -> Option<T>,
     base_value: Option<T>,
-) -> Vec<(core::ops::Range<usize>, T)> {
-    let mut run_segments: Vec<(core::ops::Range<usize>, T)> = Vec::new();
-    for run in runs {
+) -> Vec<(core::ops::Range<usize>, T, StyleSource)> {
+    let mut run_segments: Vec<(core::ops::Range<usize>, T, StyleSource)> = Vec::new();
+    for (index, run) in runs.iter().enumerate() {
         let Some(value) = run_value(&run.style) else {
             continue;
         };
@@ -1091,20 +1645,21 @@ fn covered_segments<T: Copy>(
         if run_segments.is_empty() {
             run_segments.reserve(runs.len());
         }
-        run_segments.push((start..end, value));
+        let source = StyleSource::Run(u16::try_from(index).unwrap_or(u16::MAX));
+        run_segments.push((start..end, value, source));
     }
-    let mut segments: Vec<(core::ops::Range<usize>, T)> =
+    let mut segments: Vec<(core::ops::Range<usize>, T, StyleSource)> =
         Vec::with_capacity(run_segments.len() + usize::from(base_value.is_some()));
     if let Some(value) = base_value {
         let mut cursor = line_start;
-        for (range, _) in &run_segments {
+        for (range, _, _) in &run_segments {
             if range.start > cursor {
-                segments.push((cursor..range.start, value));
+                segments.push((cursor..range.start, value, StyleSource::Base));
             }
             cursor = cursor.max(range.end);
         }
         if cursor < line_end {
-            segments.push((cursor..line_end, value));
+            segments.push((cursor..line_end, value, StyleSource::Base));
         }
     }
     segments.extend(run_segments);
@@ -1142,32 +1697,16 @@ fn visual_span(
     (width > 0.0 && left.is_finite() && width.is_finite()).then_some((px(left), px(width)))
 }
 
-fn current_run_color(
-    runs: &[TextRun],
-    range: &core::ops::Range<usize>,
-    shaped_color: Color,
-    base_color: Color,
-) -> Color {
-    let mut overlaps = false;
-    for run in runs {
-        if run.range.start <= range.start && range.end <= run.range.end {
-            return run.style.color;
-        }
-        overlaps |= run.range.start < range.end && range.start < run.range.end;
-    }
-    if overlaps { shaped_color } else { base_color }
-}
-
-fn rasterize_parley(
+fn layout_parley(
     layout: &parley::Layout<ColorBrush>,
     content_width: LogicalPx,
     text: &SmolStr,
-    color: Color,
     runs: &[TextRun],
     base_style: &TextStyle,
-    ctx: &mut RasterCtx<'_>,
     inline_diagnostics: &[TextDiagnostic],
-) -> Result<(ShapedLine, Vec<TextDiagnostic>), EngineError> {
+    font_stack_version: u32,
+    shaped: &std::sync::Arc<ShapedText>,
+) -> GlyphLayout {
     let mut diagnostics: Vec<TextDiagnostic> = inline_diagnostics.to_vec();
     let mut lines = Vec::with_capacity(layout.lines().len());
     let mut line_top = LogicalPx::ZERO;
@@ -1222,13 +1761,6 @@ fn rasterize_parley(
                         remaining = remaining.saturating_sub(*cluster_glyphs);
                     }
                     cluster_cursor = Some((run_text_range, cursor));
-                    let item_color =
-                        current_run_color(runs, &item_range, run.style().brush.color, color);
-                    let ppem = ctx
-                        .scale
-                        .to_physical(px(parley_run.font_size()))
-                        .value()
-                        .clamp(1.0, 512.0);
                     if parley_run.synthesis().any() {
                         diagnostics.push(TextDiagnostic::SyntheticStyle {
                             text_range: item_range.clone(),
@@ -1239,8 +1771,8 @@ fn rasterize_parley(
                         .iter()
                         .map(|coord| coord.to_bits())
                         .collect();
-                    let variation =
-                        GlyphVariation::of(&normalized_coords, parley_run.synthesis(), ppem);
+                    let font_size = px(parley_run.font_size());
+                    let synthesis = parley_run.synthesis();
                     let mut glyphs = Vec::with_capacity(item_glyph_count);
                     for glyph in run.positioned_glyphs() {
                         if glyph.id == 0 {
@@ -1250,30 +1782,18 @@ fn rasterize_parley(
                                 text_range: item_range.clone(),
                             });
                         }
-                        let Some((positioned, color_monochrome)) = emit_glyph(
-                            ctx,
-                            &font,
-                            glyph.id,
-                            ppem,
-                            &variation,
-                            px(glyph.x),
-                            px(glyph.y),
-                        )?
-                        else {
-                            continue;
-                        };
-                        if color_monochrome {
-                            diagnostics.push(TextDiagnostic::ColorGlyphMonochrome {
-                                font: font_label(&font),
-                                glyph: glyph.id,
-                                text_range: item_range.clone(),
-                            });
-                        }
-                        glyphs.push(positioned);
+                        glyphs.push(LayoutGlyph {
+                            id: glyph.id,
+                            x: px(glyph.x),
+                            y: px(glyph.y),
+                        });
                     }
-                    items.push(ShapedTextItem::GlyphRun(ShapedGlyphRun {
-                        color: item_color,
+                    items.push(LayoutItem::GlyphRun(LayoutGlyphRun {
                         text_range: item_range,
+                        font,
+                        font_size,
+                        variation_coords: normalized_coords,
+                        synthesis,
                         glyphs,
                     }));
                 }
@@ -1287,7 +1807,7 @@ fn rasterize_parley(
                             available: content_width,
                         });
                     }
-                    items.push(ShapedTextItem::InlineBox(ShapedInlineBox {
+                    items.push(LayoutItem::InlineBox(ShapedInlineBox {
                         id: box_.id,
                         rect,
                         baseline: box_.baseline.map(px),
@@ -1295,129 +1815,185 @@ fn rasterize_parley(
                 }
             }
         }
-        let decorations =
-            decoration_segments(&line, px(metrics.baseline), text, runs, base_style, color);
+        let decorations = decoration_segments(&line, px(metrics.baseline), text, runs, base_style);
         let line_height = px(metrics.line_height);
-        let backgrounds = background_segments(&line, line_top, line_height, text, runs, base_style);
-        lines.push(ShapedTextLine {
+        let backgrounds = background_segments(&line, text, runs, base_style);
+        lines.push(LayoutLine {
             text_range: line.text_range(),
             baseline: px(metrics.baseline),
+            offset: px(metrics.offset),
             line_top,
             line_height,
             advance: px(metrics.advance),
             items,
             decorations,
             backgrounds,
+            clipped: false,
         });
         line_top += line_height;
     }
-    let shaped = ShapedLine {
+    GlyphLayout {
         text: text.clone(),
         lines,
         width: px(layout.width()),
         height: px(layout.height()),
         first_baseline: layout.first_baseline().map(px),
-        atlas_generation: ctx.generation,
-        color_atlas_generation: ctx.glyph_atlas.color_generation(),
-        font_stack_version: 0,
-        scale: ctx.scale,
-    };
-    Ok((shaped, diagnostics))
+        font_stack_version,
+        diagnostics,
+        shaped: std::sync::Arc::clone(shaped),
+    }
 }
 
-fn emit_glyph(
-    ctx: &mut RasterCtx<'_>,
-    font: &parley::FontData,
-    glyph_id: u32,
-    ppem: f32,
-    variation: &GlyphVariation,
-    logical_x: LogicalPx,
-    logical_y: LogicalPx,
-) -> Result<Option<(PositionedGlyph, bool)>, EngineError> {
-    let (base_x, subpixel_x) = split_subpixel_x(ctx.scale.to_physical(logical_x).value());
-    let tile = ctx.glyph_atlas.ensure(
-        ctx.raster,
-        ctx.atlas,
-        font,
-        glyph_id,
-        ppem,
-        subpixel_x,
-        Some(variation),
-    )?;
-    let Some(tile) = tile else {
-        return Ok(None);
-    };
-    let origin_x = base_x + tile.left as f32;
-    let origin_y = ctx.scale.to_physical(logical_y).value().round() - tile.top as f32;
-    Ok(Some((
-        PositionedGlyph {
-            tile: tile.tile,
-            position: LogicalPoint::new(
-                ctx.scale.to_logical(physical_px(origin_x)),
-                ctx.scale.to_logical(physical_px(origin_y)),
-            ),
-            size: LogicalSize::new(
-                ctx.scale.to_logical(physical_px(tile.width as f32)),
-                ctx.scale.to_logical(physical_px(tile.height as f32)),
-            ),
-        },
-        tile.color_monochrome,
-    )))
+fn clone_layout_line(line: &LayoutLine) -> LayoutLine {
+    LayoutLine {
+        text_range: line.text_range.clone(),
+        baseline: line.baseline,
+        offset: line.offset,
+        line_top: line.line_top,
+        line_height: line.line_height,
+        advance: line.advance,
+        items: line
+            .items
+            .iter()
+            .map(|item| match item {
+                LayoutItem::GlyphRun(run) => LayoutItem::GlyphRun(LayoutGlyphRun {
+                    text_range: run.text_range.clone(),
+                    font: run.font.clone(),
+                    font_size: run.font_size,
+                    variation_coords: run.variation_coords.clone(),
+                    synthesis: run.synthesis,
+                    glyphs: run.glyphs.clone(),
+                }),
+                LayoutItem::InlineBox(inline) => LayoutItem::InlineBox(*inline),
+            })
+            .collect(),
+        decorations: line
+            .decorations
+            .iter()
+            .map(|decoration| LayoutDecoration {
+                rect: decoration.rect,
+                kind: decoration.kind,
+                source: decoration.source,
+            })
+            .collect(),
+        backgrounds: line
+            .backgrounds
+            .iter()
+            .map(|span| LayoutSpan {
+                left: span.left,
+                right: span.right,
+                source: span.source,
+            })
+            .collect(),
+        clipped: line.clipped,
+    }
 }
 
-fn apply_overflow(
-    shaped: &mut ShapedLine,
-    style: &TextStyle,
+pub(crate) struct Overflow {
+    total_lines: usize,
+    kept_lines: usize,
+    ellipsis: Option<EllipsisAppend>,
+}
+
+impl Overflow {
+    fn changed(&self) -> bool {
+        self.kept_lines != self.total_lines || self.ellipsis.is_some()
+    }
+}
+
+pub(crate) struct EllipsisAppend {
+    prefix_len: usize,
+    prefix_end: LogicalPx,
+    glyphs: Vec<LayoutGlyph>,
+    font: parley::FontData,
+    font_size: LogicalPx,
+    variation_coords: Vec<i16>,
+    synthesis: fontique::Synthesis,
+    advance: LogicalPx,
+}
+
+impl EllipsisAppend {
+    fn layout_run(&self) -> LayoutGlyphRun {
+        LayoutGlyphRun {
+            text_range: 0..0,
+            font: self.font.clone(),
+            font_size: self.font_size,
+            variation_coords: self.variation_coords.clone(),
+            synthesis: self.synthesis,
+            glyphs: self.glyphs.clone(),
+        }
+    }
+}
+
+fn apply_overflow_to_line(
+    line: &mut ShapedLine,
+    layout: &GlyphLayout,
+    style: &super::ResolvedTextStyle,
     content_width: LogicalPx,
-    color: Color,
-    ctx: &mut RasterCtx<'_>,
     ellipsis: Option<&EllipsisGlyphs>,
-    line_offset: LogicalPx,
-) -> Result<(), EngineError> {
-    if shaped.lines.is_empty() {
-        return Ok(());
+    ctx: &mut RasterCtx<'_>,
+) -> Result<Overflow, EngineError> {
+    let total_lines = line.lines.len();
+    let mut outcome = Overflow {
+        total_lines,
+        kept_lines: total_lines,
+        ellipsis: None,
+    };
+    if line.lines.is_empty() {
+        return Ok(outcome);
     }
-    let max_lines = max_visible_lines(style, shaped.lines.len());
-    let truncated = max_lines < shaped.lines.len();
+    let max_lines = max_visible_lines(style.max_lines, line.lines.len());
+    let truncated = max_lines < line.lines.len();
     if truncated {
-        shaped.lines.truncate(max_lines);
+        line.lines.truncate(max_lines);
     }
+    outcome.kept_lines = line.lines.len();
     let mut overflowing = truncated;
     if content_width > LogicalPx::ZERO {
-        overflowing |= shaped.width > content_width + 1e-3;
+        overflowing |= line.width > content_width + 1e-3;
     }
     if overflowing
-        && style.overflow() == TextOverflow::Ellipsis
+        && style.overflow == TextOverflow::Ellipsis
         && let Some(ellipsis) = ellipsis
         && !ellipsis.is_empty()
     {
-        clip_with_ellipsis(
-            shaped,
+        let visible_last = line.lines.len();
+        let line_offset = layout
+            .lines
+            .get(visible_last.saturating_sub(1))
+            .map_or(LogicalPx::ZERO, |line| line.offset);
+        let append = clip_line_with_ellipsis(
+            line,
             ellipsis,
             content_width,
-            color,
-            style,
-            ctx,
+            style.color,
+            style.size,
             line_offset,
+            ctx,
         )?;
-        if let Some(last) = shaped.lines.last_mut() {
+        if let Some(last) = line.lines.last_mut() {
             clamp_line_rects(&mut last.decorations, line_offset, last.advance);
             truncate_line_rects(&mut last.backgrounds, line_offset, last.advance);
         }
+        outcome.ellipsis = append;
     }
-    shaped.width = shaped
+    line.width = line
         .lines
         .iter()
         .map(|line| line.advance)
         .fold(LogicalPx::ZERO, LogicalPx::max);
-    shaped.height = shaped
+    line.height = line
         .lines
         .iter()
         .fold(LogicalPx::ZERO, |total, line| total + line.line_height);
-    Ok(())
+    Ok(outcome)
 }
 
-fn clamp_line_rects(rects: &mut Vec<ShapedQuad>, line_offset: LogicalPx, line_advance: LogicalPx) {
+pub(crate) fn clamp_line_rects(
+    rects: &mut Vec<ShapedQuad>,
+    line_offset: LogicalPx,
+    line_advance: LogicalPx,
+) {
     let min = line_offset;
     let max = line_offset + line_advance;
     for quad in rects.iter_mut() {
@@ -1433,7 +2009,7 @@ fn clamp_line_rects(rects: &mut Vec<ShapedQuad>, line_offset: LogicalPx, line_ad
     rects.retain(|quad| quad.rect.size.width > LogicalPx::ZERO);
 }
 
-fn truncate_line_rects(
+pub(crate) fn truncate_line_rects(
     rects: &mut Vec<ShapedQuad>,
     line_offset: LogicalPx,
     line_advance: LogicalPx,
@@ -1446,44 +2022,36 @@ fn truncate_line_rects(
     rects.retain(|quad| quad.rect.size.width > LogicalPx::ZERO);
 }
 
-fn max_visible_lines(style: &TextStyle, line_count: usize) -> usize {
-    style
-        .max_lines()
-        .map_or(line_count, |max| (usize::from(max)).max(1).min(line_count))
+fn max_visible_lines(max_lines: Option<u16>, line_count: usize) -> usize {
+    max_lines.map_or(line_count, |max| (usize::from(max)).max(1).min(line_count))
 }
 
-fn clip_with_ellipsis(
-    shaped: &mut ShapedLine,
+fn clip_line_with_ellipsis(
+    line: &mut ShapedLine,
     ellipsis: &EllipsisGlyphs,
     content_width: LogicalPx,
     color: Color,
-    style: &TextStyle,
-    ctx: &mut RasterCtx<'_>,
+    font_size: LogicalPx,
     line_offset: LogicalPx,
-) -> Result<(), EngineError> {
-    let Some(last) = shaped.lines.last_mut() else {
-        return Ok(());
+    ctx: &mut RasterCtx<'_>,
+) -> Result<Option<EllipsisAppend>, EngineError> {
+    let Some(last) = line.lines.last_mut() else {
+        return Ok(None);
     };
-    let ppem = ctx.scale.to_physical(style.size).value().clamp(1.0, 512.0);
-    let variation = GlyphVariation::of(&ellipsis.variation_coords, ellipsis.synthesis, ppem);
     let baseline = last.baseline;
 
     let glyph_count = last
         .items
         .iter()
         .map(|item| match item {
-            ShapedTextItem::GlyphRun(run) => run.glyphs.len(),
+            ShapedTextItem::GlyphRun(run) => run.quads.len(),
             ShapedTextItem::InlineBox(_) => 0,
         })
         .sum();
     let mut starts: Vec<LogicalPx> = Vec::with_capacity(glyph_count);
     for item in &last.items {
         if let ShapedTextItem::GlyphRun(run) = item {
-            starts.extend(
-                run.glyphs
-                    .iter()
-                    .map(|glyph| glyph.position.x - line_offset),
-            );
+            starts.extend(run.quads.iter().map(|quad| px(quad.x) - line_offset));
         }
     }
 
@@ -1505,51 +2073,108 @@ fn clip_with_ellipsis(
         let ShapedTextItem::GlyphRun(run) = item else {
             continue;
         };
-        let keep = remaining.min(run.glyphs.len());
-        run.glyphs.truncate(keep);
+        let keep = remaining.min(run.quads.len());
+        if keep < run.quads.len() {
+            let quads: Vec<GlyphQuad> = run.quads[..keep].to_vec();
+            *run = ShapedGlyphRun::new(run.color, run.text_range.clone(), quads.into());
+        }
         remaining -= keep;
     }
 
-    let mut rasterized = Vec::with_capacity(ellipsis.glyphs.len());
+    let mut layout_glyphs = Vec::with_capacity(ellipsis.glyphs.len());
     let mut x = prefix_end;
     for (glyph_id, advance) in &ellipsis.glyphs {
-        if let Some((positioned, _color)) = emit_glyph(
-            ctx,
-            &ellipsis.font,
-            *glyph_id,
-            ppem,
-            &variation,
-            x + line_offset,
-            baseline,
-        )? {
-            rasterized.push(positioned);
-        }
+        layout_glyphs.push(LayoutGlyph {
+            id: *glyph_id,
+            x: x + line_offset,
+            y: baseline,
+        });
         x += *advance;
     }
+    let ellipsis_quads = rasterize_ellipsis_quads(
+        &layout_glyphs,
+        &ellipsis.font,
+        font_size,
+        &ellipsis.variation_coords,
+        ellipsis.synthesis,
+        ctx,
+    )?;
+
     if prefix_len == 0 {
         if !matches!(last.items.first(), Some(ShapedTextItem::GlyphRun(_))) {
             last.items.insert(
                 0,
-                ShapedTextItem::GlyphRun(ShapedGlyphRun {
-                    color,
-                    text_range: 0..0,
-                    glyphs: Vec::new(),
-                }),
+                ShapedTextItem::GlyphRun(ShapedGlyphRun::new(color, 0..0, Vec::new().into())),
             );
         }
         if let Some(ShapedTextItem::GlyphRun(run)) = last.items.first_mut() {
-            run.glyphs.extend(rasterized);
+            let mut quads = run.quads.to_vec();
+            quads.extend(ellipsis_quads.iter().copied());
+            *run = ShapedGlyphRun::new(run.color, run.text_range.clone(), quads.into());
         }
     } else if let Some(ShapedTextItem::GlyphRun(run)) = last
         .items
         .iter_mut()
         .rev()
-        .find(|item| matches!(item, ShapedTextItem::GlyphRun(run) if !run.glyphs.is_empty()))
+        .find(|item| matches!(item, ShapedTextItem::GlyphRun(run) if !run.quads.is_empty()))
     {
-        run.glyphs.extend(rasterized);
+        let mut quads = run.quads.to_vec();
+        quads.extend(ellipsis_quads.iter().copied());
+        *run = ShapedGlyphRun::new(run.color, run.text_range.clone(), quads.into());
     }
     last.advance = prefix_end + ellipsis.advance;
-    Ok(())
+    Ok(Some(EllipsisAppend {
+        prefix_len,
+        prefix_end,
+        glyphs: layout_glyphs,
+        font: ellipsis.font.clone(),
+        font_size,
+        variation_coords: ellipsis.variation_coords.clone(),
+        synthesis: ellipsis.synthesis,
+        advance: ellipsis.advance,
+    }))
+}
+
+fn rasterize_ellipsis_quads(
+    glyphs: &[LayoutGlyph],
+    font: &parley::FontData,
+    font_size: LogicalPx,
+    variation_coords: &[i16],
+    synthesis: fontique::Synthesis,
+    ctx: &mut RasterCtx<'_>,
+) -> Result<std::sync::Arc<[GlyphQuad]>, EngineError> {
+    if glyphs.is_empty() {
+        return Ok(Vec::new().into());
+    }
+    let scale = ctx.scale;
+    let ppem = scale.to_physical(font_size).value().clamp(1.0, 512.0);
+    let variation = GlyphVariation::of(variation_coords, synthesis, ppem);
+    let RasterCtx {
+        raster,
+        glyph_atlas,
+        ..
+    } = ctx;
+    let mut quads = Vec::with_capacity(glyphs.len());
+    for glyph in glyphs {
+        let (_, subpixel_x) = split_subpixel_x(scale.to_physical(glyph.x).value());
+        let request = GlyphRequest {
+            font,
+            glyph: glyph.id,
+            ppem,
+            subpixel_x,
+            variation: &variation,
+        };
+        let tile = match glyph_atlas.lookup(raster, request)? {
+            GlyphLookup::Hit(tile) => Some(tile),
+            GlyphLookup::Raster => glyph_atlas.fill(raster, request)?,
+            GlyphLookup::Missing => None,
+        };
+        quads.push(match tile {
+            Some(tile) => quad_from_tile(tile, glyph_position(glyph, tile, scale)),
+            None => GlyphQuad::blank(glyph.x.value(), glyph.y.value()),
+        });
+    }
+    Ok(quads.into())
 }
 
 fn align_of(alignment: TextAlign) -> Alignment {
@@ -1625,7 +2250,7 @@ mod tests {
             }
         }
 
-        fn shape(&mut self, text: &str, style: TextStyle) -> super::ShapedText {
+        fn shape(&mut self, text: &str, style: TextStyle) -> std::sync::Arc<super::ShapedText> {
             self.shape_with(text, style, &[])
         }
 
@@ -1634,20 +2259,20 @@ mod tests {
             text: &str,
             style: TextStyle,
             inline: &[InlineBoxSpec],
-        ) -> super::ShapedText {
+        ) -> std::sync::Arc<super::ShapedText> {
             let content = TextContent::new(text, style).with_inline_boxes(inline.to_vec());
             self.shape_content(&content)
         }
 
-        fn shape_content(&mut self, content: &TextContent) -> super::ShapedText {
-            super::ShapedText::shape(
+        fn shape_content(&mut self, content: &TextContent) -> std::sync::Arc<super::ShapedText> {
+            std::sync::Arc::new(super::ShapedText::shape(
                 &mut self.font_cx,
                 &mut self.layout_cx,
                 &self.family,
                 content,
                 1,
                 &[],
-            )
+            ))
         }
     }
 
@@ -1666,7 +2291,7 @@ mod tests {
     }
 
     fn min_max_widths(shaped: &super::ShapedText) -> (f32, f32) {
-        let layout = shaped.layout();
+        let layout = shaped.parley_layout();
         let widths = layout.calculate_content_widths();
         (widths.min, widths.max)
     }
@@ -1676,7 +2301,10 @@ mod tests {
             .items
             .iter()
             .find_map(|item| match item {
-                ShapedTextItem::GlyphRun(run) => run.glyphs.first().map(|glyph| glyph.tile),
+                ShapedTextItem::GlyphRun(run) => run
+                    .quads
+                    .first()
+                    .map(|quad| quad.positioned(DevicePixelRatio::ONE, 0, 0).tile),
                 ShapedTextItem::InlineBox(_) => None,
             })
             .expect("the first item must be a glyph with coverage")
@@ -1684,70 +2312,71 @@ mod tests {
 
     fn all_glyphs(line: &crate::text::ShapedLine) -> Vec<crate::paint::primitive::PositionedGlyph> {
         line.glyph_runs()
-            .flat_map(|run| run.glyphs.iter().copied())
+            .flat_map(|run| run.positioned_glyphs(line.scale))
             .collect()
     }
 
     fn rasterize_line(
-        shaped: &super::ShapedText,
+        shaped: &std::sync::Arc<super::ShapedText>,
         width: LogicalPx,
         scale: DevicePixelRatio,
         raster: &mut crate::text::raster::GlyphRasterizer,
-        glyph_atlas: &mut crate::text::atlas::GlyphAtlas,
-        atlas: &mut crate::render::atlas::AtlasAllocator,
+        glyph_atlas: &mut crate::text::atlas::GlyphAtlasPages,
     ) -> (
         crate::text::ShapedLine,
         Vec<crate::text::TextDiagnostic>,
         crate::text::atlas::GlyphAtlasStats,
     ) {
-        rasterize_line_with_ellipsis(shaped, width, scale, raster, glyph_atlas, atlas, None)
+        rasterize_line_with_ellipsis(shaped, width, scale, raster, glyph_atlas, None)
     }
 
     fn rasterize_line_with_ellipsis(
-        shaped: &super::ShapedText,
+        shaped: &std::sync::Arc<super::ShapedText>,
         width: LogicalPx,
         scale: DevicePixelRatio,
         raster: &mut crate::text::raster::GlyphRasterizer,
-        glyph_atlas: &mut crate::text::atlas::GlyphAtlas,
-        atlas: &mut crate::render::atlas::AtlasAllocator,
+        glyph_atlas: &mut crate::text::atlas::GlyphAtlasPages,
+
         ellipsis: Option<&super::EllipsisGlyphs>,
     ) -> (
         crate::text::ShapedLine,
         Vec<crate::text::TextDiagnostic>,
         crate::text::atlas::GlyphAtlasStats,
     ) {
-        let generation = atlas.generation();
+        let generation = glyph_atlas.atlas_epoch();
+        let style = crate::text::ResolvedTextStyle::new(shaped.style(), shaped.runs());
+        let layout = std::sync::Arc::new(shaped.layout(width, shaped.style().alignment));
         let mut ctx = super::RasterCtx {
             raster,
             glyph_atlas,
-            atlas,
             generation,
             scale,
         };
-        shaped
-            .rasterize(
-                width,
-                shaped.style().alignment,
-                crate::paint::color::Color::BLACK,
-                &mut ctx,
-                ellipsis,
-            )
-            .expect("rasterize must not fail")
+        let mut resolved = layout.resolve(&mut ctx).expect("resolve must not fail");
+        let mut budget = crate::text::atlas::RasterBudget::unlimited();
+        loop {
+            let fill = layout
+                .raster_fill(&mut ctx, &mut resolved, &mut budget)
+                .expect("raster fill must not fail");
+            if fill.deferred == 0 {
+                break;
+            }
+        }
+        let mut diagnostics = layout.diagnostics.clone();
+        diagnostics.extend(resolved.take_diagnostics());
+        let emitted = layout
+            .emit(&mut ctx, &resolved, &style, width, ellipsis)
+            .expect("emit must not fail");
+        (emitted.line, diagnostics, ctx.glyph_atlas.take_stats())
     }
 
     fn glyph_runner() -> (
         crate::text::raster::GlyphRasterizer,
-        crate::text::atlas::GlyphAtlas,
-        crate::render::atlas::AtlasAllocator,
+        crate::text::atlas::GlyphAtlasPages,
     ) {
-        (
-            crate::text::raster::GlyphRasterizer::new(),
-            crate::text::atlas::GlyphAtlas::new(),
-            crate::render::atlas::AtlasAllocator::with_page(
-                crate::paint::atlas::AtlasKind::Glyph,
-                (512, 512),
-            ),
-        )
+        let mut pages = crate::text::atlas::GlyphAtlasPages::default();
+        pages.begin_pass();
+        (crate::text::raster::GlyphRasterizer::new(), pages)
     }
 
     fn line_glyphs(
@@ -1756,7 +2385,7 @@ mod tests {
         line.items
             .iter()
             .filter_map(|item| match item {
-                ShapedTextItem::GlyphRun(run) => Some(run.glyphs.iter().copied()),
+                ShapedTextItem::GlyphRun(run) => Some(run.positioned_glyphs(DevicePixelRatio::ONE)),
                 ShapedTextItem::InlineBox(_) => None,
             })
             .flatten()
@@ -1774,7 +2403,7 @@ mod tests {
                 continue;
             };
             if run.text_range.start < range.end && range.start < run.text_range.end {
-                for glyph in &run.glyphs {
+                for glyph in run.positioned_glyphs(DevicePixelRatio::ONE) {
                     left = left.min(glyph.position.x.value());
                     right = right.max((glyph.position.x + glyph.size.width).value());
                 }
@@ -1845,8 +2474,8 @@ mod tests {
 
         assert!(size.width > px(0.0), "width {}", size.width);
         assert!(size.height > px(0.0), "height {}", size.height);
-        assert_eq!(shaped.layout().lines().count(), 1);
-        assert_eq!(shaped.layout().text_len(), 5);
+        assert_eq!(shaped.parley_layout().lines().count(), 1);
+        assert_eq!(shaped.parley_layout().text_len(), 5);
     }
 
     #[test]
@@ -1859,7 +2488,7 @@ mod tests {
             size.height > px(30.0),
             "narrow CJK text must wrap: {size:?}"
         );
-        for line in shaped.layout().lines() {
+        for line in shaped.parley_layout().lines() {
             let range = line.text_range();
             assert!(
                 "世界世界世界世界".is_char_boundary(range.start)
@@ -1873,7 +2502,7 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape("A中🌍한", TextStyle::new(px(16.0)));
         let glyphs: usize = shaped
-            .layout()
+            .parley_layout()
             .lines()
             .flat_map(|line| line.items())
             .filter_map(|item| match item {
@@ -1895,7 +2524,10 @@ mod tests {
         let narrow = shaped.measure(none_known(), definite(60.0));
 
         assert!(narrow.height > wide.height, "{narrow:?} vs {wide:?}");
-        assert_eq!(shaped.layout().text_len(), "alpha beta gamma delta".len());
+        assert_eq!(
+            shaped.parley_layout().text_len(),
+            "alpha beta gamma delta".len()
+        );
     }
 
     #[test]
@@ -1915,55 +2547,77 @@ mod tests {
     }
 
     fn rasterize_at(
-        shaped: &super::ShapedText,
+        shaped: &std::sync::Arc<super::ShapedText>,
         width: LogicalPx,
         alignment: TextAlign,
         scale: DevicePixelRatio,
     ) -> crate::text::ShapedLine {
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-        let generation = atlas.generation();
+        let (mut raster, mut glyphs) = glyph_runner();
+        let generation = glyphs.atlas_epoch();
         let mut ctx = super::RasterCtx {
             raster: &mut raster,
             glyph_atlas: &mut glyphs,
-            atlas: &mut atlas,
             generation,
             scale,
         };
-        shaped
-            .rasterize(
-                width,
-                alignment,
-                crate::paint::color::Color::BLACK,
-                &mut ctx,
-                None,
-            )
-            .expect("rasterize")
-            .0
+        rasterize_with(shaped, width, alignment, None, None, &mut ctx)
+    }
+
+    fn rasterize_with(
+        shaped: &std::sync::Arc<super::ShapedText>,
+        width: LogicalPx,
+        alignment: crate::text::TextAlign,
+        base_color: Option<crate::paint::color::Color>,
+        ellipsis: Option<&super::EllipsisGlyphs>,
+        ctx: &mut super::RasterCtx<'_>,
+    ) -> crate::text::ShapedLine {
+        let mut style = crate::text::ResolvedTextStyle::new(shaped.style(), shaped.runs());
+        if let Some(color) = base_color {
+            style.color = color;
+        }
+        let layout = std::sync::Arc::new(shaped.layout(width, alignment));
+        let mut resolved = layout.resolve(ctx).expect("resolve");
+        let mut budget = crate::text::atlas::RasterBudget::unlimited();
+        loop {
+            let fill = layout
+                .raster_fill(ctx, &mut resolved, &mut budget)
+                .expect("raster fill");
+            if fill.deferred == 0 {
+                break;
+            }
+        }
+        layout
+            .emit(ctx, &resolved, &style, width, ellipsis)
+            .expect("emit")
+            .line
     }
 
     fn rasterize_line_in_color(
-        shaped: &super::ShapedText,
+        shaped: &std::sync::Arc<super::ShapedText>,
         width: LogicalPx,
         color: crate::paint::color::Color,
     ) -> crate::text::ShapedLine {
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-        let generation = atlas.generation();
+        let (mut raster, mut glyphs) = glyph_runner();
+        let generation = glyphs.atlas_epoch();
         let mut ctx = super::RasterCtx {
             raster: &mut raster,
             glyph_atlas: &mut glyphs,
-            atlas: &mut atlas,
             generation,
             scale: DevicePixelRatio::ONE,
         };
-        shaped
-            .rasterize(width, shaped.style().alignment, color, &mut ctx, None)
-            .expect("rasterize")
-            .0
+        rasterize_with(
+            shaped,
+            width,
+            shaped.style().alignment,
+            Some(color),
+            None,
+            &mut ctx,
+        )
     }
 
     fn all_glyph_positions(line: &crate::text::ShapedLine) -> Vec<(f32, f32)> {
         line.glyph_runs()
-            .flat_map(|run| run.glyphs.iter())
+            .flat_map(|run| run.positioned_glyphs(DevicePixelRatio::ONE))
             .map(|glyph| (glyph.position.x.value(), glyph.position.y.value()))
             .collect()
     }
@@ -2050,46 +2704,40 @@ mod tests {
             .expect("host font must provide an ellipsis glyph");
         let width = 41.84375f32;
         let left = {
-            let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-            let generation = atlas.generation();
+            let (mut raster, mut glyphs) = glyph_runner();
+            let generation = glyphs.atlas_epoch();
             let mut ctx = super::RasterCtx {
                 raster: &mut raster,
                 glyph_atlas: &mut glyphs,
-                atlas: &mut atlas,
                 generation,
                 scale: DevicePixelRatio::ONE,
             };
-            shaped
-                .rasterize(
-                    px(width),
-                    TextAlign::Left,
-                    crate::paint::color::Color::BLACK,
-                    &mut ctx,
-                    Some(ellipsis.as_ref()),
-                )
-                .expect("left raster")
-                .0
+            rasterize_with(
+                &shaped,
+                px(width),
+                TextAlign::Left,
+                None,
+                Some(ellipsis.as_ref()),
+                &mut ctx,
+            )
         };
         let right = {
-            let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-            let generation = atlas.generation();
+            let (mut raster, mut glyphs) = glyph_runner();
+            let generation = glyphs.atlas_epoch();
             let mut ctx = super::RasterCtx {
                 raster: &mut raster,
                 glyph_atlas: &mut glyphs,
-                atlas: &mut atlas,
                 generation,
                 scale: DevicePixelRatio::ONE,
             };
-            shaped
-                .rasterize(
-                    px(width),
-                    TextAlign::Right,
-                    crate::paint::color::Color::BLACK,
-                    &mut ctx,
-                    Some(ellipsis.as_ref()),
-                )
-                .expect("right raster")
-                .0
+            rasterize_with(
+                &shaped,
+                px(width),
+                TextAlign::Right,
+                None,
+                Some(ellipsis.as_ref()),
+                &mut ctx,
+            )
         };
         let mut parley_cx = crate::text::context::TextContext::new();
         parley_cx.set_digit_fast_path(false);
@@ -2098,25 +2746,22 @@ mod tests {
             .ellipsis_for(&style)
             .expect("host font must provide an ellipsis glyph");
         let parley_right = {
-            let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-            let generation = atlas.generation();
+            let (mut raster, mut glyphs) = glyph_runner();
+            let generation = glyphs.atlas_epoch();
             let mut ctx = super::RasterCtx {
                 raster: &mut raster,
                 glyph_atlas: &mut glyphs,
-                atlas: &mut atlas,
                 generation,
                 scale: DevicePixelRatio::ONE,
             };
-            parley_shaped
-                .rasterize(
-                    px(width),
-                    TextAlign::Right,
-                    crate::paint::color::Color::BLACK,
-                    &mut ctx,
-                    Some(parley_ellipsis.as_ref()),
-                )
-                .expect("parley right raster")
-                .0
+            rasterize_with(
+                &parley_shaped,
+                px(width),
+                TextAlign::Right,
+                None,
+                Some(parley_ellipsis.as_ref()),
+                &mut ctx,
+            )
         };
         let full_width = shaped.max_content_size().width;
         assert!(
@@ -2149,26 +2794,16 @@ mod tests {
     fn one_snapshot_serves_multiple_alignments() {
         let mut harness = Harness::new();
         let shaped = harness.shape("abc", TextStyle::new(px(16.0)));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-        let generation = atlas.generation();
+        let (mut raster, mut glyphs) = glyph_runner();
+        let generation = glyphs.atlas_epoch();
         let mut render = |alignment: crate::text::TextAlign| {
             let mut ctx = super::RasterCtx {
                 raster: &mut raster,
                 glyph_atlas: &mut glyphs,
-                atlas: &mut atlas,
                 generation,
                 scale: DevicePixelRatio::ONE,
             };
-            shaped
-                .rasterize(
-                    px(100.0),
-                    alignment,
-                    crate::paint::color::Color::BLACK,
-                    &mut ctx,
-                    None,
-                )
-                .expect("rasterize")
-                .0
+            rasterize_with(&shaped, px(100.0), alignment, None, None, &mut ctx)
         };
         let left = render(crate::text::TextAlign::Left);
         let center = render(crate::text::TextAlign::Center);
@@ -2185,7 +2820,7 @@ mod tests {
     fn content_widths_match_forced_breaks() {
         let mut harness = Harness::new();
         let shaped = harness.shape("The quick brown fox", TextStyle::new(px(16.0)));
-        let widths = shaped.layout().calculate_content_widths();
+        let widths = shaped.parley_layout().calculate_content_widths();
         let broken = shaped.measure(none_known(), definite(1.0));
         let single = shaped.measure(
             none_known(),
@@ -2253,7 +2888,9 @@ mod tests {
             },
         );
 
-        assert!((min.width - shaped.layout().calculate_content_widths().min).abs() < px(0.01));
+        assert!(
+            (min.width - shaped.parley_layout().calculate_content_widths().min).abs() < px(0.01)
+        );
     }
 
     #[test]
@@ -2268,7 +2905,7 @@ mod tests {
             },
         );
         let line_height = shaped
-            .layout()
+            .parley_layout()
             .lines()
             .next()
             .map(|line| line.metrics().line_height)
@@ -2299,7 +2936,8 @@ mod tests {
             "aaaa aaaa aaaa",
             TextStyle::new(px(16.0)).with_wrap(TextWrap::Anywhere),
         );
-        let max = |shaped: &super::ShapedText| shaped.layout().calculate_content_widths().max;
+        let max =
+            |shaped: &super::ShapedText| shaped.parley_layout().calculate_content_widths().max;
 
         assert!(
             (max(&wrap) - max(&anywhere)).abs() < 0.5,
@@ -2352,7 +2990,7 @@ mod tests {
         let shaped = harness.shape_with("abcd", TextStyle::new(px(16.0)), &[spec]);
 
         let boxes = shaped
-            .layout()
+            .parley_layout()
             .lines()
             .flat_map(|line| line.items())
             .filter(|item| matches!(item, parley::PositionedLayoutItem::InlineBox(_)))
@@ -2384,14 +3022,13 @@ mod tests {
         let shaped = harness.shape_content(&content);
         assert_eq!(shaped.runs().len(), 2, "快照必须保存 runs（缓存命中判据）");
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let runs: Vec<_> = line.glyph_runs().collect();
         assert_eq!(runs.len(), 2, "两个 TextRun 必须切成两个字形 run");
@@ -2402,7 +3039,7 @@ mod tests {
             "第一个 run 的文本色来自 run.style.color"
         );
         assert_eq!(runs[1].color, blue);
-        assert!(!runs[0].glyphs.is_empty() && !runs[1].glyphs.is_empty());
+        assert!(!runs[0].is_empty() && !runs[1].is_empty());
     }
 
     #[test]
@@ -2491,14 +3128,13 @@ mod tests {
                 ),
             ]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -2538,7 +3174,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert!(plain_line.lines[0].decorations.is_empty());
     }
@@ -2552,14 +3187,13 @@ mod tests {
             TextStyle::new(px(16.0)).with_underline(px(2.0), None),
         )]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let decorations = &line.lines[0].decorations;
         assert_eq!(
@@ -2580,7 +3214,7 @@ mod tests {
         assert_eq!(fallback.rect.size.height, px(1.0), "兜底用基础样式的厚度");
         assert_eq!(run.rect.size.height, px(2.0), "run 用自身厚度");
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let mixed = TextContent::new("abcdef", base).with_runs([TextRun::new(
             0..3,
             TextStyle::new(px(16.0)).with_strikethrough(px(2.0), None),
@@ -2592,7 +3226,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let decorations = &line.lines[0].decorations;
         assert_eq!(
@@ -2632,14 +3265,13 @@ mod tests {
         ]);
         let shaped = harness.shape_content(&content);
         assert_eq!(shaped.runs().len(), 3);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert_eq!(line.lines.len(), 1, "不限宽 ⇒ 单行");
         assert!(
@@ -2666,7 +3298,7 @@ mod tests {
             TextStyle::new(px(16.0)).with_underline(px(1.0), None),
         );
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let width = 40.0;
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
@@ -2674,7 +3306,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert!(
             line.lines.len() > 1,
@@ -2707,7 +3338,7 @@ mod tests {
     fn decoration_survives_hard_line_breaks() {
         let underline_thickness = px(1.0);
         let mut harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         for (text, expected) in [
             ("ab\ncd", vec![1usize, 1]),
             ("ab\r\ncd", vec![1, 1]),
@@ -2725,7 +3356,6 @@ mod tests {
                 DevicePixelRatio::ONE,
                 &mut raster,
                 &mut glyphs,
-                &mut atlas,
             );
             let counts: Vec<usize> = line
                 .lines
@@ -2786,14 +3416,13 @@ mod tests {
                 TextStyle::new(px(16.0)).with_underline(underline_thickness, None),
             )]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let counts: Vec<usize> = line
             .lines
@@ -2820,7 +3449,7 @@ mod tests {
         let underline_thickness = px(1.0);
         let rtl = TextStyle::new(px(16.0)).with_direction(TextDirection::Rtl);
         let mut harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
 
         let content = TextContent::new(
             "שלום עולם",
@@ -2833,7 +3462,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert_eq!(line.lines.len(), 1, "不限宽 ⇒ 单行");
         let shaped_line = &line.lines[0];
@@ -2866,7 +3494,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -2914,7 +3541,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(shaped_line.decorations.len(), 1, "只有 RTL run 有装饰");
@@ -2924,13 +3550,12 @@ mod tests {
             .iter()
             .find_map(|item| match item {
                 ShapedTextItem::GlyphRun(run) if run.text_range == (4..12) => {
-                    let left = run
-                        .glyphs
+                    let positioned: Vec<_> = run.positioned_glyphs(DevicePixelRatio::ONE).collect();
+                    let left = positioned
                         .iter()
                         .map(|glyph| glyph.position.x.value())
                         .fold(f32::INFINITY, f32::min);
-                    let right = run
-                        .glyphs
+                    let right = positioned
                         .iter()
                         .map(|glyph| (glyph.position.x + glyph.size.width).value())
                         .fold(f32::NEG_INFINITY, f32::max);
@@ -2965,7 +3590,7 @@ mod tests {
         };
         let rtl = TextStyle::new(px(16.0)).with_direction(TextDirection::Rtl);
         let mut harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
 
         let content = TextContent::new("שלום עולם", rtl.clone().with_background(background));
         let shaped = harness.shape_content(&content);
@@ -2975,7 +3600,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -3026,7 +3650,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -3080,7 +3703,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         let mut rects = shaped_line.backgrounds.to_vec();
@@ -3116,7 +3738,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(shaped_line.backgrounds.len(), 1, "只有 RTL run 有背景");
@@ -3126,13 +3747,12 @@ mod tests {
             .iter()
             .find_map(|item| match item {
                 ShapedTextItem::GlyphRun(run) if run.text_range == (4..12) => {
-                    let left = run
-                        .glyphs
+                    let positioned: Vec<_> = run.positioned_glyphs(DevicePixelRatio::ONE).collect();
+                    let left = positioned
                         .iter()
                         .map(|glyph| glyph.position.x.value())
                         .fold(f32::INFINITY, f32::min);
-                    let right = run
-                        .glyphs
+                    let right = positioned
                         .iter()
                         .map(|glyph| (glyph.position.x + glyph.size.width).value())
                         .fold(f32::NEG_INFINITY, f32::max);
@@ -3177,14 +3797,13 @@ mod tests {
                     .with_strikethrough(px(2.0), Some(explicit)),
             )]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -3238,7 +3857,7 @@ mod tests {
                 .with_background(background)
                 .with_underline(px(1.0), None),
         )]);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let width = px(40.0);
         let (plain_line, _, _) = rasterize_line(
             &harness.shape_content(&plain),
@@ -3246,7 +3865,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped = harness.shape_content(&highlighted);
         let (line, _, _) = rasterize_line(
@@ -3255,7 +3873,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert!(
             line.lines.len() > 1,
@@ -3330,7 +3947,7 @@ mod tests {
         }
 
         let mut merged_harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let split = highlighted.clone().with_runs([
             TextRun::new(0..5, TextStyle::new(px(16.0)).with_background(background)),
             TextRun::new(5..16, TextStyle::new(px(16.0)).with_background(background)),
@@ -3341,7 +3958,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert_eq!(
             split_line.lines.len(),
@@ -3389,14 +4005,13 @@ mod tests {
             .with_line_height(1.4)
             .with_background(background);
         let shaped = harness.shape("alpha beta gamma delta", style);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             px(40.0),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert!(
             line.lines.len() > 2,
@@ -3445,7 +4060,7 @@ mod tests {
         use crate::paint::color::Color;
 
         let mut harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         for background in [
             TextBackground {
                 color: Color::TRANSPARENT,
@@ -3477,7 +4092,6 @@ mod tests {
                 DevicePixelRatio::ONE,
                 &mut raster,
                 &mut glyphs,
-                &mut atlas,
             );
             assert!(
                 line.lines[0].backgrounds.is_empty(),
@@ -3516,14 +4130,13 @@ mod tests {
             TextRun::new(2..4, TextStyle::new(px(16.0)).with_background(right)),
         ]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -3567,7 +4180,7 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         for (text, expected) in [
             ("ab\ncd", vec![1usize, 1]),
             ("ab\r\ncd", vec![1, 1]),
@@ -3582,7 +4195,6 @@ mod tests {
                 DevicePixelRatio::ONE,
                 &mut raster,
                 &mut glyphs,
-                &mut atlas,
             );
             let counts: Vec<usize> = line
                 .lines
@@ -3635,7 +4247,7 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let base = TextStyle::new(px(16.0)).with_background(background);
 
         let content = TextContent::new("ab\n\ncd", base);
@@ -3646,7 +4258,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert_eq!(
             line.lines
@@ -3669,7 +4280,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert!(
             line.lines[0].backgrounds.is_empty(),
@@ -3689,7 +4299,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert_eq!(
             line.lines[0].backgrounds.len(),
@@ -3743,14 +4352,13 @@ mod tests {
                     .with_weight(700),
             )]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -3842,14 +4450,13 @@ mod tests {
             TextRun::new(2..3, text_style.with_background(right)),
         ]);
         let shaped = harness.shape_content(&content);
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let shaped_line = &line.lines[0];
         assert_eq!(
@@ -3904,24 +4511,22 @@ mod tests {
         )
         .expect("the host font must provide an ellipsis glyph");
         let width = shaped.max_content_size().width * 0.5;
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-        let generation = atlas.generation();
+        let (mut raster, mut glyphs) = glyph_runner();
+        let generation = glyphs.atlas_epoch();
         let mut ctx = super::RasterCtx {
             raster: &mut raster,
             glyph_atlas: &mut glyphs,
-            atlas: &mut atlas,
             generation,
             scale: DevicePixelRatio::ONE,
         };
-        let (line, _diagnostics, _stats) = shaped
-            .rasterize(
-                width,
-                crate::text::TextAlign::Start,
-                Color::BLACK,
-                &mut ctx,
-                Some(&ellipsis),
-            )
-            .expect("ellipsis clipping must not fail");
+        let line = rasterize_with(
+            &shaped,
+            width,
+            crate::text::TextAlign::Start,
+            None,
+            Some(&ellipsis),
+            &mut ctx,
+        );
         let shaped_line = &line.lines[0];
         assert_eq!(
             shaped_line.backgrounds.len(),
@@ -3945,7 +4550,7 @@ mod tests {
     fn rasterize_of_empty_text_yields_empty_snapshot() {
         let mut harness = Harness::new();
         let shaped = harness.shape("", TextStyle::new(px(16.0)));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
 
         let (line, diagnostics, _stats) = rasterize_line(
             &shaped,
@@ -3953,7 +4558,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert!(line.lines.is_empty());
@@ -3965,7 +4569,7 @@ mod tests {
     fn rasterize_positions_glyphs_and_sets_tiles() {
         let mut harness = Harness::new();
         let shaped = harness.shape("Ab", TextStyle::new(px(16.0)));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
 
         let (line, _diagnostics, stats) = rasterize_line(
             &shaped,
@@ -3973,18 +4577,17 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert_eq!(line.lines.len(), 1);
-        assert_eq!(line.atlas_generation, atlas.generation());
+        assert_eq!(line.atlas_generation, glyphs.atlas_epoch());
         let run = match &line.lines[0].items[0] {
             ShapedTextItem::GlyphRun(run) => run,
             ShapedTextItem::InlineBox(_) => panic!("first item must be a glyph run"),
         };
-        assert!(!run.glyphs.is_empty(), "both glyphs have coverage");
-        for glyph in &run.glyphs {
-            assert!(!glyph.tile.is_stale(atlas.generation()));
+        let glyphs: Vec<_> = run.positioned_glyphs(line.scale).collect();
+        assert!(!glyphs.is_empty(), "both glyphs have coverage");
+        for glyph in &glyphs {
             assert!(glyph.size.width > px(0.0) && glyph.size.height > px(0.0));
             let physical = glyph.size.width.value() * line.scale.factor();
             assert!(
@@ -3997,7 +4600,7 @@ mod tests {
                 "亚像素相位必须烘进位图，落点仍是整数物理像素（否则会被 to_physical 二次取整）：{physical_x}"
             );
         }
-        assert_eq!(stats.rasters, run.glyphs.len());
+        assert_eq!(stats.rasters, run.quads.len());
     }
 
     #[test]
@@ -4023,14 +4626,13 @@ mod tests {
             "precondition: 0.4 px 的位移必须换到不同相位桶"
         );
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (left, _, _) = rasterize_line(
             &shaped,
             px(left_width),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (right, _, _) = rasterize_line(
             &shaped,
@@ -4038,7 +4640,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert_ne!(
@@ -4077,14 +4678,13 @@ mod tests {
             "precondition: 0.4 物理像素必须换到不同相位桶"
         );
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (left, _, _) = rasterize_line(
             &shaped,
             px(left_width),
             DevicePixelRatio::new(1.25).expect("scale"),
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (right, _, _) = rasterize_line(
             &shaped,
@@ -4092,7 +4692,6 @@ mod tests {
             DevicePixelRatio::new(1.25).expect("scale"),
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert_ne!(
@@ -4137,14 +4736,13 @@ mod tests {
             fractional_logical * 1.25
         );
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (fractional_line, _, fractional_stats) = rasterize_line(
             &fractional,
             px(200.0),
             DevicePixelRatio::new(1.25).expect("scale"),
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (integer_line, _, integer_stats) = rasterize_line(
             &integer,
@@ -4152,7 +4750,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert_eq!(
@@ -4184,25 +4781,24 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape("0123456789", TextStyle::new(px(14.0)));
         let layout_width = {
-            let layout = shaped.layout();
+            let layout = shaped.parley_layout();
             layout.width()
         };
         let layout_advance = shaped
-            .layout()
+            .parley_layout()
             .lines()
             .next()
             .expect("single line")
             .metrics()
             .advance;
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, diagnostics, _) = rasterize_line(
             &shaped,
             px(layout_width),
             DevicePixelRatio::new(1.25).expect("scale"),
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert!(
@@ -4238,19 +4834,13 @@ mod tests {
         let shaped = harness.shape("HHHH", TextStyle::new(px(16.0)));
         let width = shaped.max_content_size().width;
 
-        let mut raster = crate::text::raster::GlyphRasterizer::new();
-        let mut glyphs = crate::text::atlas::GlyphAtlas::new();
-        let mut atlas = crate::render::atlas::AtlasAllocator::with_page(
-            crate::paint::atlas::AtlasKind::Glyph,
-            (2048, 2048),
-        );
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line_1x, _, _) = rasterize_line(
             &shaped,
             width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (line_125, _, _) = rasterize_line(
             &shaped,
@@ -4258,7 +4848,6 @@ mod tests {
             DevicePixelRatio::new(1.25).expect("scale"),
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         let glyphs_1x = all_glyphs(&line_1x);
@@ -4292,7 +4881,7 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape("0123456789", TextStyle::new(px(16.0)));
         let (layout_width, layout_advance) = {
-            let layout = shaped.layout();
+            let layout = shaped.parley_layout();
             let advance = layout
                 .lines()
                 .next()
@@ -4302,14 +4891,13 @@ mod tests {
             (layout.width(), advance)
         };
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, diagnostics, _) = rasterize_line(
             &shaped,
             px(layout_width),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert!(
             diagnostics.is_empty(),
@@ -4375,14 +4963,13 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape(RARE, TextStyle::new(px(16.0)));
         let width = shaped.max_content_size().width.max(px(32.0));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, diagnostics, stats) = rasterize_line(
             &shaped,
             width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         let missing = diagnostics
@@ -4434,24 +5021,22 @@ mod tests {
         let full_width = shaped.max_content_size().width;
         let width = full_width * 0.5;
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-        let generation = atlas.generation();
+        let (mut raster, mut glyphs) = glyph_runner();
+        let generation = glyphs.atlas_epoch();
         let mut ctx = super::RasterCtx {
             raster: &mut raster,
             glyph_atlas: &mut glyphs,
-            atlas: &mut atlas,
             generation,
             scale: DevicePixelRatio::ONE,
         };
-        let (line, _diagnostics, _stats) = shaped
-            .rasterize(
-                width,
-                crate::text::TextAlign::Start,
-                crate::paint::color::Color::BLACK,
-                &mut ctx,
-                Some(&ellipsis),
-            )
-            .expect("ellipsis clipping must not fail");
+        let line = rasterize_with(
+            &shaped,
+            width,
+            crate::text::TextAlign::Start,
+            None,
+            Some(&ellipsis),
+            &mut ctx,
+        );
 
         assert_eq!(line.lines.len(), 1, "NoWrap 恒为一行");
         assert!(
@@ -4493,14 +5078,13 @@ mod tests {
 
         let size = shaped.measure(none_known(), definite(narrow));
         let full_size = full.measure(none_known(), definite(narrow));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _, _) = rasterize_line(
             &shaped,
             px(narrow),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (full_line, _, _) = rasterize_line(
             &full,
@@ -4508,7 +5092,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert!(
@@ -4551,14 +5134,13 @@ mod tests {
 
         let size = clamped.measure(none_known(), definite(width));
         let full_size = full.measure(none_known(), definite(width));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _, _) = rasterize_line(
             &clamped,
             px(width),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (full_line, _, _) = rasterize_line(
             &full,
@@ -4566,7 +5148,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert!(
@@ -4648,7 +5229,7 @@ mod tests {
         );
 
         let (expected, full_height) = {
-            let layout = shaped.layout();
+            let layout = shaped.parley_layout();
             let mut lines = layout.lines();
             let first = lines.next().expect("至少一行").metrics().line_height;
             let second = lines
@@ -4681,14 +5262,13 @@ mod tests {
             "max_content_size 与 measure(MaxContent) 必须同源（都取钳制后的 max_size）"
         );
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _, _) = rasterize_line(
             &shaped,
             shaped.max_content_size().width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         assert_eq!(line.lines.len(), 2, "max_lines = 2");
         assert!(
@@ -4763,14 +5343,13 @@ mod tests {
             ellipsis_shaped.style(),
         )
         .expect("the host font must provide an ellipsis glyph");
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _, _) = rasterize_line_with_ellipsis(
             &ellipsis_shaped,
             content_width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
             Some(&ellipsis),
         );
         assert!(
@@ -4808,7 +5387,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (line, _, _) = rasterize_line_with_ellipsis(
             &multiline_ellipsis,
@@ -4816,7 +5394,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
             Some(&ellipsis),
         );
         assert!(
@@ -4865,14 +5442,13 @@ mod tests {
         )
         .expect("the host font must provide an ellipsis glyph");
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (clip_line, _, _) = rasterize_line(
             &clip_shaped,
             px(CONTENT_WIDTH),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (line, _, _) = rasterize_line_with_ellipsis(
             &ellipsis_shaped,
@@ -4880,7 +5456,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
             Some(&ellipsis),
         );
 
@@ -4906,36 +5481,66 @@ mod tests {
         );
 
         let expected_ellipsis = {
-            let generation = atlas.generation();
+            let mut run_glyphs = Vec::with_capacity(ellipsis.glyphs.len());
+            let mut x = clip_last.advance;
+            for (glyph_id, advance) in &ellipsis.glyphs {
+                run_glyphs.push(super::LayoutGlyph {
+                    id: *glyph_id,
+                    x,
+                    y: clip_last.baseline,
+                });
+                x += *advance;
+            }
+            let layout = std::sync::Arc::new(super::GlyphLayout {
+                text: smol_str::SmolStr::new_static("…"),
+                lines: vec![super::LayoutLine {
+                    text_range: 0..0,
+                    baseline: clip_last.baseline,
+                    offset: px(0.0),
+                    line_top: px(0.0),
+                    line_height: px(16.0),
+                    advance: x,
+                    items: vec![super::LayoutItem::GlyphRun(super::LayoutGlyphRun {
+                        text_range: 0..0,
+                        font: ellipsis.font.clone(),
+                        font_size: px(16.0),
+                        variation_coords: ellipsis.variation_coords.clone(),
+                        synthesis: ellipsis.synthesis,
+                        glyphs: run_glyphs,
+                    })],
+                    decorations: Vec::new(),
+                    backgrounds: Vec::new(),
+                    clipped: false,
+                }],
+                width: x,
+                height: px(16.0),
+                first_baseline: Some(clip_last.baseline),
+                font_stack_version: 1,
+                diagnostics: Vec::new(),
+                shaped: std::sync::Arc::clone(&ellipsis_shaped),
+            });
+            let generation = glyphs.atlas_epoch();
             let mut ctx = super::RasterCtx {
                 raster: &mut raster,
                 glyph_atlas: &mut glyphs,
-                atlas: &mut atlas,
                 generation,
                 scale: DevicePixelRatio::ONE,
             };
-            let ppem = (16.0f32 * 1.0).clamp(1.0, 512.0);
-            let variation =
-                super::GlyphVariation::of(&ellipsis.variation_coords, ellipsis.synthesis, ppem);
-            let mut positioned = Vec::with_capacity(ellipsis.glyphs.len());
-            let mut x = clip_last.advance;
-            for (glyph_id, advance) in &ellipsis.glyphs {
-                if let Some((glyph, _)) = super::emit_glyph(
-                    &mut ctx,
-                    &ellipsis.font,
-                    *glyph_id,
-                    ppem,
-                    &variation,
-                    x,
-                    clip_last.baseline,
-                )
-                .expect("ellipsis must not fail")
-                {
-                    positioned.push(glyph);
+            let style = crate::text::ResolvedTextStyle::new(&TextStyle::new(px(16.0)), &[]);
+            let mut resolved = layout.resolve(&mut ctx).expect("resolve");
+            let mut budget = crate::text::atlas::RasterBudget::unlimited();
+            loop {
+                let fill = layout
+                    .raster_fill(&mut ctx, &mut resolved, &mut budget)
+                    .expect("fill");
+                if fill.deferred == 0 {
+                    break;
                 }
-                x += *advance;
             }
-            positioned
+            let expected = layout
+                .emit(&mut ctx, &resolved, &style, px(0.0), None)
+                .expect("ellipsis must not fail");
+            line_glyphs(&expected.line.lines[0])
         };
         assert_eq!(
             &last_glyphs[prefix_len..],
@@ -4971,14 +5576,13 @@ mod tests {
         )
         .expect("the host font must provide an ellipsis glyph");
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (clip_line, _, _) = rasterize_line(
             &clip_shaped,
             width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (line, _, _) = rasterize_line_with_ellipsis(
             &ellipsis_shaped,
@@ -4986,7 +5590,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
             Some(&ellipsis),
         );
         assert_eq!(line.lines.len(), 1, "NoWrap 恒为一行");
@@ -4995,7 +5598,7 @@ mod tests {
         let runs = clip_last
             .items
             .iter()
-            .filter(|item| matches!(item, ShapedTextItem::GlyphRun(run) if !run.glyphs.is_empty()))
+            .filter(|item| matches!(item, ShapedTextItem::GlyphRun(run) if !run.is_empty()))
             .count();
         if runs < 2 {
             eprintln!("skip: host has no mixed-script fallback font (single run)");
@@ -5045,7 +5648,7 @@ mod tests {
             "precondition: 文本必须明显宽于省略号（{full_width} vs {min_width}）"
         );
 
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let steps = 32usize;
         let mut previous_prefix = 0usize;
         for step in 0..steps {
@@ -5057,7 +5660,6 @@ mod tests {
                 DevicePixelRatio::ONE,
                 &mut raster,
                 &mut glyphs,
-                &mut atlas,
             );
             let (line, _, _) = rasterize_line_with_ellipsis(
                 &ellipsis_shaped,
@@ -5065,7 +5667,6 @@ mod tests {
                 DevicePixelRatio::ONE,
                 &mut raster,
                 &mut glyphs,
-                &mut atlas,
                 Some(&ellipsis),
             );
             let reference = clip_line.lines.first().expect("clip line");
@@ -5114,14 +5715,13 @@ mod tests {
         let width = shaped.max_content_size().width;
 
         let size = shaped.measure(none_known(), definite(width.value()));
-        let (mut raster, mut glyphs, mut atlas) = glyph_runner();
+        let (mut raster, mut glyphs) = glyph_runner();
         let (line, _, _) = rasterize_line(
             &shaped,
             width,
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
         let (full_line, _, _) = rasterize_line(
             &full,
@@ -5129,7 +5729,6 @@ mod tests {
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
-            &mut atlas,
         );
 
         assert_eq!(line.lines.len(), 2, "max_lines = 2");
@@ -5180,7 +5779,7 @@ mod tests {
         let size = clamped.measure(none_known(), definite(100.0));
         let plain_size = plain.measure(none_known(), definite(100.0));
         let line_height = {
-            let layout = clamped.layout();
+            let layout = clamped.parley_layout();
             layout
                 .lines()
                 .next()
@@ -5216,15 +5815,9 @@ mod tests {
             DevicePixelRatio::new(1.25).expect("scale"),
             DevicePixelRatio::new(2.0).expect("scale"),
         ] {
-            let (mut raster, mut glyphs, mut atlas) = glyph_runner();
-            let (line, _, stats) = rasterize_line(
-                &shaped,
-                logical_width,
-                scale,
-                &mut raster,
-                &mut glyphs,
-                &mut atlas,
-            );
+            let (mut raster, mut glyphs) = glyph_runner();
+            let (line, _, stats) =
+                rasterize_line(&shaped, logical_width, scale, &mut raster, &mut glyphs);
             assert_eq!(stats.rasters, 1, "unique ppem ⇒ one raster");
             assert_eq!(line.width, logical_width, "逻辑宽度与 scale 无关");
             let glyph = all_glyphs(&line).pop().expect("glyph");
@@ -5369,21 +5962,21 @@ mod tests {
             std::borrow::Cow::Borrowed(FAMILY),
         ));
         let content = TextContent::new("A", TextStyle::new(px(32.0)).with_wrap(TextWrap::NoWrap));
-        let shaped =
-            super::ShapedText::shape(&mut font_cx, &mut layout_cx, &family, &content, 1, &[]);
-        let mut raster = crate::text::raster::GlyphRasterizer::new();
-        let mut glyph_atlas = crate::text::atlas::GlyphAtlas::new();
-        let mut atlas = crate::render::atlas::AtlasAllocator::with_page(
-            crate::paint::atlas::AtlasKind::Glyph,
-            (256, 256),
-        );
+        let shaped = std::sync::Arc::new(super::ShapedText::shape(
+            &mut font_cx,
+            &mut layout_cx,
+            &family,
+            &content,
+            1,
+            &[],
+        ));
+        let (mut raster, mut glyph_atlas) = glyph_runner();
         let (line, diagnostics, _) = rasterize_line(
             &shaped,
             px(256.0),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyph_atlas,
-            &mut atlas,
         );
         assert_eq!(
             diagnostics.len(),
@@ -5677,7 +6270,7 @@ mod tests {
             &text,
             TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord),
         );
-        let widths = break_word.layout().calculate_content_widths();
+        let widths = break_word.parley_layout().calculate_content_widths();
         assert!(
             (widths.min - widths.max).abs() <= 0.01,
             "BreakWord 不得改变 min-content（这是它与 Anywhere 的唯一差别）：{widths:?}"
@@ -5716,7 +6309,7 @@ mod tests {
             &text,
             TextStyle::new(px(16.0)).with_wrap(TextWrap::Anywhere),
         );
-        let anywhere_widths = anywhere.layout().calculate_content_widths();
+        let anywhere_widths = anywhere.parley_layout().calculate_content_widths();
         assert!(
             anywhere_widths.min * 2.0 < anywhere_widths.max,
             "Anywhere 必须把 min-content 压到单 atom，才能与 BreakWord 区分：break={widths:?} anywhere={anywhere_widths:?}"
@@ -5765,5 +6358,192 @@ mod tests {
                 >= 3,
             "只有整段兜底样式的 BreakWord 才改变折行"
         );
+    }
+
+    #[test]
+    fn layout_stage_independent_of_the_atlas_and_misses_never_fail_it() {
+        let mut harness = Harness::new();
+        let shaped = harness.shape("ABCDEFGH", TextStyle::new(px(16.0)));
+        let width = px(200.0);
+        let scale = DevicePixelRatio::ONE;
+        let layout = std::sync::Arc::new(shaped.layout(width, TextAlign::Start));
+        let glyph_count = layout.glyph_count();
+        assert!(glyph_count > 0, "布局必须产出字形位置");
+        let advances: Vec<f32> = layout
+            .lines
+            .iter()
+            .map(|line| line.advance.value())
+            .collect();
+
+        let (mut raster, mut glyphs) = glyph_runner();
+        let layout_generation = {
+            let generation = glyphs.atlas_epoch();
+            let mut ctx = super::RasterCtx {
+                raster: &mut raster,
+                glyph_atlas: &mut glyphs,
+                generation,
+                scale,
+            };
+            let mut resolved = layout
+                .resolve(&mut ctx)
+                .expect("冷图集上的 resolve 不得失败（布局不因图集 miss 失败）");
+            let (hits, misses, missing, pending) = layout.stats(&resolved);
+            assert_eq!((hits, missing), (0, 0));
+            assert!(misses > 0 && pending == misses);
+            let emit_style = crate::text::ResolvedTextStyle::new(shaped.style(), shaped.runs());
+            let placeholder = layout
+                .emit(&mut ctx, &resolved, &emit_style, width, None)
+                .expect("emit placeholder")
+                .line;
+            assert_eq!(placeholder.lines.len(), layout.lines.len());
+            assert_eq!(placeholder.lines[0].advance, layout.lines[0].advance);
+            let placeholder_glyphs = all_glyphs(&placeholder);
+            assert_eq!(placeholder_glyphs.len(), glyph_count);
+            assert!(
+                placeholder_glyphs
+                    .iter()
+                    .all(|glyph| glyph.size.width == px(0.0)),
+                "图集 miss 只能画空白占位，几何来自已完成的布局"
+            );
+
+            let mut frames = 0usize;
+            while !resolved.pending.is_empty() {
+                let mut budget = crate::text::atlas::RasterBudget::with_limit(2);
+                let report = layout
+                    .raster_fill(&mut ctx, &mut resolved, &mut budget)
+                    .expect("跨帧补齐不得失败");
+                assert!(report.filled <= 2, "每帧光栅预算必须生效：{report:?}");
+                frames += 1;
+                assert!(frames < glyph_count + 4, "预算收敛太慢：{frames} 帧");
+            }
+            assert!(frames > 1, "多字形 miss 必须跨帧补齐（实测 {frames} 帧）");
+            let completed = layout
+                .emit(&mut ctx, &resolved, &emit_style, width, None)
+                .expect("emit completed")
+                .line;
+            let completed_glyphs = all_glyphs(&completed);
+            assert_eq!(completed_glyphs.len(), glyph_count);
+            assert!(
+                completed_glyphs
+                    .iter()
+                    .all(|glyph| glyph.size.width > px(0.0)),
+                "补齐后的字形必须都有纹理尺寸"
+            );
+            assert_eq!(
+                layout.lines[0].advance.value(),
+                advances[0],
+                "跨帧光栅不得改变布局"
+            );
+
+            let resolved = layout.resolve(&mut ctx).expect("补齐后的 resolve");
+            let (hits, misses, missing, pending) = layout.stats(&resolved);
+            assert_eq!(
+                (hits, misses, missing, pending),
+                (glyph_count, 0, 0, 0),
+                "补齐后同一布局必须全命中"
+            );
+            glyphs.atlas_epoch()
+        };
+        assert_eq!(
+            layout_generation,
+            glyphs.atlas_epoch(),
+            "补齐过程不得改变图集代际"
+        );
+    }
+
+    #[test]
+    fn glyph_runs_store_twenty_byte_quads_instead_of_positioned_glyphs() {
+        let mut harness = Harness::new();
+        let shaped = harness.shape("hello", TextStyle::new(px(16.0)));
+        let (mut raster, mut glyphs) = glyph_runner();
+        let (line, _, _) = rasterize_line(
+            &shaped,
+            px(200.0),
+            DevicePixelRatio::ONE,
+            &mut raster,
+            &mut glyphs,
+        );
+        let runs: Vec<_> = line.glyph_runs().collect();
+        assert!(!runs.is_empty(), "文本必须产出字形 run");
+        let total: usize = runs.iter().map(|run| run.quads.len()).sum();
+        assert!(total > 0);
+        let quad_bytes: usize = runs
+            .iter()
+            .map(|run| std::mem::size_of_val(&*run.quads))
+            .sum();
+        assert_eq!(
+            quad_bytes,
+            total * 20,
+            "节点侧字形数据必须按 20 B/字形计费（不是 48 B 的 PositionedGlyph）"
+        );
+        assert!(
+            std::mem::size_of::<crate::text::ShapedGlyphRun>() <= 64,
+            "run 头必须紧凑"
+        );
+        let positioned: Vec<_> = runs
+            .iter()
+            .flat_map(|run| run.positioned_glyphs(line.scale))
+            .collect();
+        assert_eq!(positioned.len(), total);
+        assert!(
+            positioned
+                .iter()
+                .all(|glyph| glyph.size.width > px(0.0) && glyph.tile.atlas.is_glyph())
+        );
+    }
+
+    #[test]
+    fn layout_is_shared_across_device_pixel_ratios() {
+        let mut harness = Harness::new();
+        let shaped = harness.shape("alpha beta gamma", TextStyle::new(px(16.0)));
+        let width = px(60.0);
+        let (mut raster, mut glyphs) = glyph_runner();
+        let (line_1x, _, _) = rasterize_line(
+            &shaped,
+            width,
+            DevicePixelRatio::ONE,
+            &mut raster,
+            &mut glyphs,
+        );
+        let double = DevicePixelRatio::new(2.0).expect("positive scale");
+        let (line_2x, _, _) = rasterize_line(&shaped, width, double, &mut raster, &mut glyphs);
+
+        assert_eq!(line_1x.lines.len(), line_2x.lines.len(), "断行不得依赖 DPR");
+        for (left, right) in line_1x.lines.iter().zip(&line_2x.lines) {
+            assert_eq!(left.advance, right.advance, "advance 不得依赖 DPR");
+            assert_eq!(left.text_range, right.text_range, "行文本范围不得依赖 DPR");
+            let left_quads: Vec<_> = left
+                .items
+                .iter()
+                .flat_map(|item| match item {
+                    ShapedTextItem::GlyphRun(run) => run.quads.iter().copied(),
+                    ShapedTextItem::InlineBox(_) => [].iter().copied(),
+                })
+                .collect();
+            let right_quads: Vec<_> = right
+                .items
+                .iter()
+                .flat_map(|item| match item {
+                    ShapedTextItem::GlyphRun(run) => run.quads.iter().copied(),
+                    ShapedTextItem::InlineBox(_) => [].iter().copied(),
+                })
+                .collect();
+            assert_eq!(left_quads.len(), right_quads.len());
+            for (a, b) in left_quads.iter().zip(&right_quads) {
+                assert!(
+                    (a.x - b.x).abs() <= 0.5 + 1e-3 && (a.y - b.y).abs() <= 0.5 + 1e-3,
+                    "逻辑位置只差字形落点的整像素吸附（≤0.5 逻辑 px）：{:?} vs {:?}",
+                    (a.x, a.y),
+                    (b.x, b.y)
+                );
+            }
+            assert!(
+                left_quads
+                    .iter()
+                    .zip(&right_quads)
+                    .any(|(a, b)| (a.gw, a.gh) != (b.gw, b.gh)),
+                "不同 DPR 必须得到不同 ppem 的字形位图（quad 尺寸因此不同）"
+            );
+        }
     }
 }

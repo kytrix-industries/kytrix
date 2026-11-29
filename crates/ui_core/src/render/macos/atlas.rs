@@ -6,7 +6,7 @@ use objc2_metal::{
 
 use crate::{
     error::EngineError,
-    paint::atlas::{ATLAS_KINDS, AtlasKind, MAX_IMAGE_PAGES},
+    paint::atlas::{ATLAS_KINDS, AtlasKind, MAX_GLYPH_PAGES},
     render::{
         atlas::{AtlasRebuilt, DirtyRects, MAX_RESIDENT_STAGING_BYTES, RectChunk, texel_bytes},
         frame::MAX_FRAMES_IN_FLIGHT,
@@ -59,7 +59,7 @@ pub(crate) struct AtlasTextures {
     glyph: AtlasTexture,
     image: AtlasTexture,
     color_glyph: AtlasTexture,
-    force_full: [[bool; MAX_IMAGE_PAGES as usize]; 3],
+    force_full: [[bool; MAX_GLYPH_PAGES as usize]; 3],
 }
 
 impl AtlasTextures {
@@ -68,7 +68,7 @@ impl AtlasTextures {
             glyph: AtlasTexture::new(device, AtlasKind::Glyph)?,
             image: AtlasTexture::new(device, AtlasKind::Image)?,
             color_glyph: AtlasTexture::new(device, AtlasKind::ColorGlyph)?,
-            force_full: [[false; MAX_IMAGE_PAGES as usize]; 3],
+            force_full: [[false; MAX_GLYPH_PAGES as usize]; 3],
         })
     }
 
@@ -194,7 +194,7 @@ impl AtlasTextures {
             let index = kind.index() as usize;
             let force_full = std::mem::replace(
                 &mut self.force_full[index],
-                [false; MAX_IMAGE_PAGES as usize],
+                [false; MAX_GLYPH_PAGES as usize],
             );
             let texture = match kind {
                 AtlasKind::Glyph => &mut self.glyph,
@@ -285,7 +285,7 @@ impl AtlasTexture {
         sequence: u64,
         slot: usize,
         encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
-        force_full: &[bool; MAX_IMAGE_PAGES as usize],
+        force_full: &[bool; MAX_GLYPH_PAGES as usize],
     ) -> Result<(), EngineError> {
         let pendings: Vec<PendingUpload> =
             self.pending.iter_mut().filter_map(Option::take).collect();

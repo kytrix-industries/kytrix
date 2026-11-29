@@ -64,10 +64,11 @@ impl Canvas {
 
     pub(crate) fn push_glyph_run(&mut self, run: GlyphRun) {
         debug_assert!(
-            run.glyphs
-                .iter()
-                .all(|glyph| glyph.tile.atlas.is_glyph() && glyph.tile.page == 0),
-            "glyph run contains a tile from a non-glyph atlas or non-zero layer"
+            run.glyphs.iter().all(|glyph| {
+                glyph.tile.atlas.is_glyph()
+                    && glyph.tile.page < crate::paint::atlas::MAX_GLYPH_PAGES
+            }),
+            "glyph run contains a tile from a non-glyph atlas or out-of-range layer"
         );
         self.lane.push(Primitive::GlyphRun(run));
     }
@@ -410,10 +411,18 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "glyph run contains a tile")]
-    fn push_glyph_run_rejects_non_zero_glyph_atlas_page() {
+    fn push_glyph_run_rejects_out_of_range_glyph_atlas_page() {
         let mut canvas = Canvas::new(bounds());
         let mut run = glyph_run();
-        run.glyphs[0].tile.page = 1;
+        run.glyphs[0].tile.page = crate::paint::atlas::MAX_GLYPH_PAGES;
+        canvas.push_glyph_run(run);
+    }
+
+    #[test]
+    fn push_glyph_run_accepts_any_page_inside_the_glyph_page_table() {
+        let mut canvas = Canvas::new(bounds());
+        let mut run = glyph_run();
+        run.glyphs[0].tile.page = 3;
         canvas.push_glyph_run(run);
     }
 }

@@ -26,11 +26,9 @@ pub(crate) fn resolve_canvas_text(
     let App {
         text,
         raster,
-        atlas,
         glyph_atlas,
+        text_cache,
         windows,
-        pending_dirty,
-        pending_color_dirty,
         ..
     } = app;
     let target = windows.get_mut(&window)?;
@@ -48,8 +46,8 @@ pub(crate) fn resolve_canvas_text(
     let mut pass_skipped = 0usize;
     let mut pass_skipped_color = 0usize;
     loop {
-        let generation = atlas.generation();
-        let color_generation = glyph_atlas.color_generation();
+        let generation = glyph_atlas.atlas_epoch();
+        let color_generation = glyph_atlas.color_atlas_epoch();
         let eviction_epoch = glyph_atlas.eviction_epoch();
         for node in &nodes {
             let Some(canvas) = target.tree().canvas(*node).cloned() else {
@@ -62,8 +60,8 @@ pub(crate) fn resolve_canvas_text(
                 canvas_generation,
                 font_stack_version,
                 dpr_bits,
-                atlas_generation: generation,
-                color_atlas_generation: color_generation,
+                atlas_epoch: generation,
+                color_atlas_epoch: color_generation,
                 glyph_eviction_epoch: eviction_epoch,
             };
             if target
@@ -81,31 +79,58 @@ pub(crate) fn resolve_canvas_text(
             for recipe in recipes {
                 let (shaped, _hit) = text.shape_cached(&recipe);
                 let width = shaped.max_content_size().width;
+                let style = crate::text::ResolvedTextStyle::new(&recipe.style, recipe.runs());
+                let layout_key = crate::text::keys::LayoutKey::new(
+                    crate::text::keys::ShapeKey::new(&recipe, text.font_stack_version()),
+                    width,
+                    &recipe.style,
+                );
+                let layout = if let Some(cached) = text_cache.get_layout(&layout_key) {
+                    cached
+                } else {
+                    let layout = std::sync::Arc::new(shaped.layout(width, recipe.style.alignment));
+                    text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
+                    layout
+                };
                 let ellipsis = text.ellipsis_for(&recipe.style);
-                let raster_generation = atlas.generation();
+                let raster_generation = glyph_atlas.atlas_epoch();
                 let mut context = RasterCtx {
                     raster,
                     glyph_atlas,
-                    atlas,
                     generation: raster_generation,
                     scale,
                 };
-                let (line, diagnostics, stats) = match shaped.rasterize(
-                    width,
-                    recipe.style.alignment,
-                    recipe.style.color,
+                let mut resolved = match layout.resolve(&mut context) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
+                let mut budget = crate::text::atlas::RasterBudget::unlimited();
+                loop {
+                    let fill = match layout.raster_fill(&mut context, &mut resolved, &mut budget) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    if fill.deferred == 0 {
+                        break;
+                    }
+                }
+                let stats = context.glyph_atlas.take_stats();
+                skipped += stats.skipped;
+                skipped_color += stats.skipped_color;
+                let emitted = match layout.emit(
                     &mut context,
+                    &resolved,
+                    &style,
+                    width,
                     ellipsis.as_deref(),
                 ) {
                     Ok(value) => value,
                     Err(error) => return Some(Err(error)),
                 };
-                skipped += stats.skipped;
-                skipped_color += stats.skipped_color;
+                let mut diagnostics = layout.diagnostics.clone();
+                diagnostics.extend(resolved.take_diagnostics());
                 text.push_diagnostics(diagnostics);
-                pending_dirty.merge(&mut atlas.take_dirty_rects());
-                pending_color_dirty.merge(&mut glyph_atlas.color_take_dirty_rects());
-                lines.push(Rc::new(line));
+                lines.push(Rc::new(emitted.line));
             }
             pass_skipped += skipped;
             pass_skipped_color += skipped_color;
@@ -114,14 +139,14 @@ pub(crate) fn resolve_canvas_text(
                 text.push_diagnostics(vec![TextDiagnostic::AtlasFull { skipped }]);
             }
             let key = CanvasTextKey {
-                atlas_generation: atlas.generation(),
-                color_atlas_generation: glyph_atlas.color_generation(),
+                atlas_epoch: glyph_atlas.atlas_epoch(),
+                color_atlas_epoch: glyph_atlas.color_atlas_epoch(),
                 glyph_eviction_epoch: glyph_atlas.eviction_epoch(),
                 ..key
             };
             let atlases = crate::window::canvas_text::GlyphAtlases {
-                glyph: atlas,
-                color: glyph_atlas.color_allocator(),
+                mono_epoch: glyph_atlas.atlas_epoch(),
+                color_epoch: glyph_atlas.color_atlas_epoch(),
             };
             let live = lines_are_live(&lines, atlases);
             let previous_live = target
@@ -144,8 +169,8 @@ pub(crate) fn resolve_canvas_text(
             let _ = target.tree_mut().mark_paint(*node);
         }
         let evicted = glyph_atlas.take_evicted() > 0;
-        let generation_changed =
-            atlas.generation() != generation || glyph_atlas.color_generation() != color_generation;
+        let generation_changed = glyph_atlas.atlas_epoch() != generation
+            || glyph_atlas.color_atlas_epoch() != color_generation;
         if !evicted && !generation_changed {
             break;
         }
@@ -319,7 +344,14 @@ mod tests {
             .iter()
             .flat_map(|shaped| shaped.items.iter())
             .find_map(|item| match item {
-                ShapedTextItem::GlyphRun(run) => run.glyphs.first().map(|glyph| glyph.tile),
+                ShapedTextItem::GlyphRun(run) => run.quads.first().map(|quad| {
+                    quad.positioned(
+                        line.scale,
+                        line.atlas_generation,
+                        line.color_atlas_generation,
+                    )
+                    .tile
+                }),
                 ShapedTextItem::InlineBox(_) => None,
             })
             .expect("shaped text carries glyphs")
@@ -330,7 +362,7 @@ mod tests {
             .iter()
             .flat_map(|shaped| shaped.items.iter())
             .find_map(|item| match item {
-                ShapedTextItem::GlyphRun(run) => run.glyphs.first().map(|glyph| glyph.position),
+                ShapedTextItem::GlyphRun(run) => run.quads.first().map(|quad| quad.position()),
                 ShapedTextItem::InlineBox(_) => None,
             })
             .expect("shaped text carries glyphs")
@@ -341,7 +373,7 @@ mod tests {
             .iter()
             .flat_map(|shaped| shaped.items.iter())
             .filter_map(|item| match item {
-                ShapedTextItem::GlyphRun(run) => Some(run.glyphs.len()),
+                ShapedTextItem::GlyphRun(run) => Some(run.quads.len()),
                 ShapedTextItem::InlineBox(_) => None,
             })
             .sum()
@@ -359,36 +391,42 @@ mod tests {
                 continue;
             };
             for glyph in &run.glyphs {
+                let expected_generation = app
+                    .app()
+                    .glyph_atlas
+                    .page_generation(glyph.tile.atlas, glyph.tile.page);
+                assert_eq!(
+                    Some(glyph.tile.generation),
+                    expected_generation,
+                    "a stale glyph tile generation reached the scene"
+                );
                 assert!(
-                    app.app().atlas.is_alive(&glyph.tile),
-                    "a stale glyph tile reached the scene"
+                    glyph.tile.u0 >= 0.0
+                        && glyph.tile.v0 >= 0.0
+                        && glyph.tile.u1 <= 1.0
+                        && glyph.tile.v1 <= 1.0,
+                    "a glyph tile escaped its page: {:?}",
+                    glyph.tile
                 );
             }
         }
     }
     fn constrain_glyph_atlas(app: &mut TestApp) {
-        let mut atlas = crate::render::AtlasAllocator::with_page(AtlasKind::Glyph, (32, 32));
-        atlas.cap_page_for_test(32);
         let app_mut = app.app_mut();
-        app_mut.atlas = atlas;
-        app_mut.glyph_atlas.clear();
+        app_mut.force_glyph_atlas_extents_for_test(32, 512, 1);
+        app_mut.block_glyph_atlas_growth_for_test();
         app_mut.request_frame();
     }
 
     fn free_glyph_atlas(app: &mut TestApp) {
         let app_mut = app.app_mut();
-        app_mut.atlas = crate::render::AtlasAllocator::with_page(AtlasKind::Glyph, (512, 512));
+        app_mut.force_glyph_atlas_extents_for_test(512, 512, crate::paint::atlas::MAX_GLYPH_PAGES);
         app_mut.glyph_atlas.clear();
         app_mut.request_frame();
     }
 
     fn constrain_color_atlas(app: &mut TestApp) {
-        let mut color = crate::render::AtlasAllocator::with_page(AtlasKind::ColorGlyph, (512, 512));
-        color.cap_page_for_test(512);
-        assert!(color.allocate((500, 500)).is_some(), "占满彩色页");
-        app.app_mut()
-            .glyph_atlas
-            .set_color_allocator_for_test(color);
+        app.app_mut().force_glyph_atlas_extents_for_test(512, 32, 1);
         app.app_mut().request_frame();
     }
 
@@ -540,11 +578,9 @@ mod tests {
             "the frame draws the freshly resolved glyph tiles"
         );
         assert!(
-            crate::window::canvas_text::GlyphAtlases {
-                glyph: &app.app().atlas,
-                color: app.app().glyph_atlas.color_allocator(),
-            }
-            .line_is_live(&after_lines[0]),
+            app.app()
+                .glyph_atlases_for_test()
+                .line_is_live(&after_lines[0]),
             "the painted line is backed by live atlas tiles"
         );
     }
@@ -822,8 +858,9 @@ mod tests {
                 "no unresolved recipe reaches the scene"
             );
         }
-        assert!(
-            app.app().pending_dirty.rects().is_empty(),
+        assert_eq!(
+            app.app().glyph_atlas.dirty_span_count(),
+            0,
             "resolution ran before upload_atlas_pages consumed the dirty rects"
         );
         assert!(matches!(
@@ -924,13 +961,9 @@ mod tests {
         let drawn: usize = lines.iter().map(|line| glyph_count(line)).sum();
         assert!(drawn >= 8, "capacity recovery draws every glyph: {drawn}");
         assert!(
-            lines.iter().all(|line| {
-                crate::window::canvas_text::GlyphAtlases {
-                    glyph: &app.app().atlas,
-                    color: app.app().glyph_atlas.color_allocator(),
-                }
-                .line_is_live(line)
-            }),
+            lines
+                .iter()
+                .all(|line| { app.app().glyph_atlases_for_test().line_is_live(line) }),
             "the recovered frame resolves to live tiles"
         );
     }
@@ -948,7 +981,7 @@ mod tests {
         let window = app.window_id();
         let mut canvas = Canvas::new(bounds());
         assert!(canvas.push_text(
-            TextContent::new("\u{1F30D}", styled_at(32.0)),
+            TextContent::new("\u{1F30D}\u{1F468}", styled_at(16.0)),
             LogicalPoint::ZERO,
         ));
         mount(&mut app, canvas);

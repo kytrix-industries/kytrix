@@ -243,6 +243,7 @@ impl Queue {
         }
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn finish(
         &mut self,
         index: FrameIndex,

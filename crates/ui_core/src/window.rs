@@ -39,7 +39,7 @@ use crate::{
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{id::NodeId, tree::NodeTree},
     paint::{
-        atlas::{AtlasKind, MAX_IMAGE_PAGES},
+        atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
         color::{Color, ColorResolver},
         pass::PaintReport,
         scene::Scene,
@@ -266,8 +266,10 @@ pub struct Window {
     resolver: ColorResolver,
     renderer: Option<Renderer>,
     presentation: VecDeque<FramePresentation>,
-    glyph_page_received: Option<u32>,
-    color_glyph_page_received: Option<u32>,
+    glyph_array: Option<crate::render::AtlasArraySpec>,
+    glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
+    color_glyph_array: Option<crate::render::AtlasArraySpec>,
+    color_glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
     image_page_received: Option<crate::render::AtlasArraySpec>,
     image_layers_received: [bool; MAX_IMAGE_PAGES as usize],
     image_drawable_layers: u32,
@@ -275,8 +277,8 @@ pub struct Window {
     atlas_participating_override: Option<bool>,
     #[cfg(all(test, windows))]
     atlas_upload_failure_from: Option<u16>,
-    glyph_atlas_rects: crate::render::DirtyRects,
-    color_glyph_atlas_rects: crate::render::DirtyRects,
+    glyph_atlas_rects: [crate::render::DirtyRects; MAX_GLYPH_PAGES as usize],
+    color_glyph_atlas_rects: [crate::render::DirtyRects; MAX_GLYPH_PAGES as usize],
     image_atlas_rects: [crate::render::DirtyRects; MAX_IMAGE_PAGES as usize],
     atlas_deferrals: u8,
     canvas_text: ahash::HashMap<NodeId, ResolvedCanvasText>,
@@ -357,8 +359,10 @@ impl Window {
             resolver: ColorResolver,
             renderer: None,
             presentation: VecDeque::with_capacity(FRAME_PRESENTATION_HISTORY),
-            glyph_page_received: None,
-            color_glyph_page_received: None,
+            glyph_array: None,
+            glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
+            color_glyph_array: None,
+            color_glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
             image_page_received: None,
             image_layers_received: [false; MAX_IMAGE_PAGES as usize],
             image_drawable_layers: u32::MAX,
@@ -366,8 +370,8 @@ impl Window {
             atlas_participating_override: None,
             #[cfg(all(test, windows))]
             atlas_upload_failure_from: None,
-            glyph_atlas_rects: crate::render::DirtyRects::default(),
-            color_glyph_atlas_rects: crate::render::DirtyRects::default(),
+            glyph_atlas_rects: std::array::from_fn(|_| crate::render::DirtyRects::default()),
+            color_glyph_atlas_rects: std::array::from_fn(|_| crate::render::DirtyRects::default()),
             image_atlas_rects: std::array::from_fn(|_| crate::render::DirtyRects::default()),
             atlas_deferrals: 0,
             canvas_text: ahash::HashMap::default(),
@@ -752,11 +756,10 @@ impl Window {
     pub(crate) fn paint_frame(
         &mut self,
         geometry: &crate::paint::geometry_store::GeometryStore,
-        atlas: Option<&crate::render::AtlasAllocator>,
-        color_atlas: Option<&crate::render::AtlasAllocator>,
+        atlases: Option<crate::window::canvas_text::GlyphAtlases>,
         resources: Option<&crate::resources::ResourceCache>,
     ) -> Result<PaintReport, EngineError> {
-        paint::paint_frame(self, geometry, atlas, color_atlas, resources)
+        paint::paint_frame(self, geometry, atlases, resources)
     }
     fn needs_node_repaint(&self) -> bool {
         paint::needs_node_repaint(self)
@@ -842,9 +845,14 @@ impl Window {
     pub(crate) fn has_renderer(&self) -> bool {
         surface::has_renderer(self)
     }
-    #[cfg(test)]
-    pub(crate) fn glyph_page_received(&self) -> bool {
-        surface::glyph_page_received(self)
+    pub(crate) fn glyph_layer_received(&self, layer: u16) -> bool {
+        surface::glyph_layer_received(self, AtlasKind::Glyph, layer)
+    }
+    pub(crate) fn color_glyph_layer_received(&self, layer: u16) -> bool {
+        surface::glyph_layer_received(self, AtlasKind::ColorGlyph, layer)
+    }
+    pub(crate) fn mark_glyph_layer_received(&mut self, kind: AtlasKind, layer: u16) {
+        surface::mark_glyph_layer_received(self, kind, layer)
     }
     #[cfg(test)]
     pub(crate) fn image_page_received(&self) -> bool {

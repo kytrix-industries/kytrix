@@ -20,8 +20,8 @@ use crate::{
         color::Color,
         extent::PaintedExtent,
         primitive::{
-            CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Gradient, Image, PositionedGlyph,
-            Primitive, Quad, QuadPaint, Shadow,
+            CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphQuad, GlyphRun, Gradient, Image,
+            PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
         },
         scene::{LaneId, Scene},
         style::{Clip, PaintSpec, StylePatch},
@@ -44,7 +44,7 @@ pub(crate) struct PaintPass<'a> {
     pub structure: &'a [NodeId],
     pub removed_lanes: &'a mut Vec<LaneId>,
     pub focus: FocusPaint,
-    pub atlases: Option<crate::window::canvas_text::GlyphAtlases<'a>>,
+    pub atlases: Option<crate::window::canvas_text::GlyphAtlases>,
     pub resources: Option<&'a ResourceCache>,
     pub canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
     pub scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
@@ -153,6 +153,8 @@ impl PaintPass<'_> {
             rebuilt: 0,
             visited: 0,
             emitted: 0,
+            lanes_created: 0,
+            lanes_cleared: 0,
             order_touched: Vec::new(),
             order_splice_roots: 0,
             released_lanes: SmallVec::new(),
@@ -210,6 +212,17 @@ impl PaintPass<'_> {
             .note_paint_frame(context.mode.is_full(), visited);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_paint_counts(visited, emitted);
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_order_work(
+            context.order_splice_roots,
+            context.order_touched.len(),
+            context.released_lanes.len(),
+            order_rebuilt,
+        );
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_paint_lanes(context.lanes_created, context.lanes_cleared);
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_text_stale(context.stale_text.len());
         Ok(PaintReport {
             rebuilt: context.rebuilt,
             damage,
@@ -251,7 +264,7 @@ struct PaintContext<'a> {
     scroll_slot_nodes: &'a mut Vec<NodeId>,
     focus: FocusPaint,
     focus_host: Option<NodeId>,
-    atlases: Option<crate::window::canvas_text::GlyphAtlases<'a>>,
+    atlases: Option<crate::window::canvas_text::GlyphAtlases>,
     canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
     stale_text: SmallVec<[NodeId; 4]>,
     unresolved_canvas_text: usize,
@@ -262,6 +275,8 @@ struct PaintContext<'a> {
     rebuilt: usize,
     visited: usize,
     emitted: usize,
+    lanes_created: usize,
+    lanes_cleared: usize,
     order_touched: Vec<NodeId>,
     order_splice_roots: usize,
     released_lanes: SmallVec<[LaneId; 8]>,
@@ -456,7 +471,7 @@ impl ClipContext {
 
 enum Content {
     Box,
-    Text(Option<Rc<ShapedLine>>),
+    Text(bool),
     Canvas(Arc<crate::paint::canvas::Canvas>),
     Image(ImageContent),
 }
@@ -464,7 +479,7 @@ enum Content {
 fn content_needs_clip(content: &Content) -> bool {
     match content {
         Content::Box => false,
-        Content::Text(line) => line.is_some(),
+        Content::Text(laid) => *laid,
         Content::Canvas(_) => true,
         Content::Image(_) => false,
     }
@@ -481,7 +496,7 @@ fn canvas_has_text(canvas: &crate::paint::canvas::Canvas) -> bool {
 fn resolved_canvas(
     canvas: &crate::paint::canvas::Canvas,
     lines: Option<&[Rc<ShapedLine>]>,
-    atlases: Option<crate::window::canvas_text::GlyphAtlases<'_>>,
+    atlases: Option<crate::window::canvas_text::GlyphAtlases>,
     next: &mut usize,
     skipped: &mut usize,
 ) -> crate::paint::canvas::Canvas {
@@ -510,6 +525,47 @@ fn resolved_canvas(
     }
     resolved
 }
+
+struct TextPaintSnapshot {
+    layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+    style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+    runs: SmallVec<[crate::text::RunHeader; 1]>,
+    generation: u32,
+    color_generation: u32,
+}
+
+fn text_paint_snapshot(tree: &NodeTree, node: NodeId) -> Option<TextPaintSnapshot> {
+    let slot = tree.text_slot(node)?;
+    Some(TextPaintSnapshot {
+        layout: std::sync::Arc::clone(&slot.layout),
+        style: std::sync::Arc::clone(&slot.explicit_style),
+        runs: slot.runs().iter().cloned().collect(),
+        generation: slot.generation(),
+        color_generation: slot.color_generation(),
+    })
+}
+
+fn glyph_run_glyphs(
+    quads: &[GlyphQuad],
+    may_contain_blanks: bool,
+    scale: DevicePixelRatio,
+    mono_generation: u32,
+    color_generation: u32,
+    offset: LogicalPoint,
+) -> Vec<PositionedGlyph> {
+    let mut glyphs = Vec::with_capacity(quads.len());
+    for quad in quads.iter().copied() {
+        if may_contain_blanks && quad.is_blank() {
+            continue;
+        }
+        let mut glyph = quad.positioned(scale, mono_generation, color_generation);
+        glyph.position =
+            LogicalPoint::new(offset.x + glyph.position.x, offset.y + glyph.position.y);
+        glyphs.push(glyph);
+    }
+    glyphs
+}
+
 fn push_text_glyph_runs(
     canvas: &mut crate::paint::canvas::Canvas,
     text: &crate::paint::canvas::CanvasText,
@@ -535,19 +591,16 @@ fn push_text_glyph_runs(
             let ShapedTextItem::GlyphRun(run) = item else {
                 continue;
             };
-            if run.glyphs.is_empty() {
+            let glyphs = glyph_run_glyphs(
+                &run.quads,
+                true,
+                line.scale,
+                line.atlas_generation,
+                line.color_atlas_generation,
+                text.origin,
+            );
+            if glyphs.is_empty() {
                 continue;
-            }
-            let mut glyphs = Vec::with_capacity(run.glyphs.len());
-            for glyph in &run.glyphs {
-                glyphs.push(PositionedGlyph {
-                    tile: glyph.tile,
-                    position: LogicalPoint::new(
-                        text.origin.x + glyph.position.x,
-                        text.origin.y + glyph.position.y,
-                    ),
-                    size: glyph.size,
-                });
             }
             canvas.push_glyph_run(GlyphRun {
                 color: run.color,
@@ -1225,6 +1278,7 @@ fn hide_subtree(
             .lane_primitives(lane)
             .is_some_and(|primitives| !primitives.is_empty());
         if had_primitives {
+            context.lanes_cleared += 1;
             let _ = context.scene.clear_lane(lane);
             context.rebuilt += 1;
             if context.mode.is_full() {
@@ -1280,6 +1334,7 @@ fn rebuild_lane(
         None => {
             let lane = context.scene.new_lane();
             context.tree.set_lane(node, lane);
+            context.lanes_created += 1;
             lane
         }
     };
@@ -1313,7 +1368,9 @@ fn rebuild_lane(
         };
         let content = match target.kind() {
             NodeKind::Box => Content::Box,
-            NodeKind::Text(_) => Content::Text(context.tree.text_line(node).cloned()),
+            NodeKind::Text(_) => {
+                Content::Text(context.tree.text_slot(node).is_some_and(|slot| slot.laid()))
+            }
             NodeKind::Canvas(canvas) => Content::Canvas(Arc::clone(canvas)),
             NodeKind::Image(content) => Content::Image((**content).clone()),
             NodeKind::Geometry(_) => Content::Box,
@@ -1416,8 +1473,11 @@ fn rebuild_lane(
     }
 
     if primitives == 0 {
-        context.release_lane(lane, !created);
-        context.tree.clear_lane(node);
+        context.lanes_cleared += 1;
+        if created || !context.stale_text.contains(&node) {
+            context.release_lane(lane, !created);
+            context.tree.clear_lane(node);
+        }
         if !emitter.node_damage.is_empty() {
             context.rebuilt += 1;
         }
@@ -1940,7 +2000,7 @@ struct EditDecorations {
 fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
     let editable = tree.editable(node)?;
     let content = tree.text_content(node)?;
-    let shaped = tree.text_slot(node)?.shaped();
+    let shaped = tree.text_slot(node)?.layout().shaped();
     if shaped.text() != editable.display_text() {
         return None;
     }
@@ -2477,9 +2537,9 @@ impl PrimitiveEmitter {
                     .damage
                     .push_logical(extent, physical_px(1.0), self.clip);
             }
-            Content::Text(line) => {
-                if let Some(line) = line {
-                    self.emit_text(context, &line, opacity);
+            Content::Text(laid) => {
+                if laid {
+                    self.emit_text(context, opacity);
                 }
             }
             Content::Image(content) => self.emit_image(context, &content, opacity),
@@ -2489,10 +2549,23 @@ impl PrimitiveEmitter {
         }
     }
 
-    fn emit_text(&mut self, context: &mut PaintContext<'_>, line: &ShapedLine, opacity: f32) {
+    fn emit_text(&mut self, context: &mut PaintContext<'_>, opacity: f32) {
+        let ready = context
+            .tree
+            .text_slot(self.node)
+            .is_some_and(|slot| slot.laid() && !slot.raster_pending());
+        if !ready {
+            if !context.stale_text.contains(&self.node) {
+                context.stale_text.push(self.node);
+            }
+            return;
+        }
+        let Some(snapshot) = text_paint_snapshot(context.tree, self.node) else {
+            return;
+        };
         if let Some(atlases) = context.atlases
-            && (line.atlas_generation != atlases.glyph.generation()
-                || line.color_atlas_generation != atlases.color.generation())
+            && (snapshot.generation != atlases.mono_epoch
+                || snapshot.color_generation != atlases.color_epoch)
         {
             if !context.stale_text.contains(&self.node) {
                 context.stale_text.push(self.node);
@@ -2503,9 +2576,18 @@ impl PrimitiveEmitter {
             self.bounds.origin.x + self.content_offset.x,
             self.bounds.origin.y + self.content_offset.y,
         );
-        for shaped_line in &line.lines {
-            for background in shaped_line
-                .backgrounds
+        let layout = &snapshot.layout;
+        let style = &snapshot.style;
+        for line in &layout.lines {
+            let mut backgrounds = line.background_quads(style);
+            if line.clipped {
+                crate::text::shape::truncate_line_rects(
+                    &mut backgrounds,
+                    line.offset,
+                    line.advance,
+                );
+            }
+            for background in backgrounds
                 .iter()
                 .filter(|background| background.is_visible())
             {
@@ -2541,32 +2623,37 @@ impl PrimitiveEmitter {
                     .collect()
             })
             .unwrap_or_default();
-        for shaped_line in &line.lines {
-            for item in &shaped_line.items {
+        let mut runs = snapshot.runs.iter();
+        let mut runs_consumed = 0usize;
+        for line in &layout.lines {
+            for item in &line.items {
                 match item {
-                    ShapedTextItem::GlyphRun(run) => {
-                        if run.glyphs.is_empty() {
+                    crate::text::shape::LayoutItem::GlyphRun(run) => {
+                        let Some(header) = runs.next() else {
+                            break;
+                        };
+                        runs_consumed += 1;
+                        let glyphs = glyph_run_glyphs(
+                            &header.quads,
+                            header.has_blank(),
+                            context.scale,
+                            snapshot.generation,
+                            snapshot.color_generation,
+                            origin,
+                        );
+                        if glyphs.is_empty() {
                             continue;
                         }
-                        let mut glyphs = Vec::with_capacity(run.glyphs.len());
                         let mut glyph_bounds = LogicalRect::default();
-                        for glyph in &run.glyphs {
-                            let position = LogicalPoint::new(
-                                origin.x + glyph.position.x,
-                                origin.y + glyph.position.y,
-                            );
-                            let rect = LogicalRect::from_origin_size(position, glyph.size);
-                            glyph_bounds = glyph_bounds.union(rect);
-                            glyphs.push(PositionedGlyph {
-                                tile: glyph.tile,
-                                position,
-                                size: glyph.size,
-                            });
+                        for glyph in &glyphs {
+                            glyph_bounds = glyph_bounds
+                                .union(LogicalRect::from_origin_size(glyph.position, glyph.size));
                         }
                         let color = self
                             .patch
                             .foreground
-                            .unwrap_or(run.color)
+                            .or(header.color)
+                            .unwrap_or_else(|| style.color_at(&run.text_range))
                             .with_opacity(opacity);
                         if color.is_transparent() {
                             continue;
@@ -2574,7 +2661,7 @@ impl PrimitiveEmitter {
                         self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
                         self.push_damage(context, glyph_bounds, physical_px(0.0));
                     }
-                    ShapedTextItem::InlineBox(inline) => {
+                    crate::text::shape::LayoutItem::InlineBox(inline) => {
                         let paint = inline_paints
                             .iter()
                             .find(|(id, _)| *id == inline.id)
@@ -2590,7 +2677,11 @@ impl PrimitiveEmitter {
                     }
                 }
             }
-            for decoration in &shaped_line.decorations {
+            let mut decorations = line.decoration_quads(style);
+            if line.clipped {
+                crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
+            }
+            for decoration in decorations {
                 let color = self.patch.foreground.unwrap_or(decoration.color);
                 self.emit_solid_quad(
                     context,
@@ -2600,6 +2691,9 @@ impl PrimitiveEmitter {
                     opacity,
                 );
             }
+        }
+        if runs_consumed != snapshot.runs.len() && !context.stale_text.contains(&self.node) {
+            context.stale_text.push(self.node);
         }
         if let Some(decorations) = decorations {
             for rect in &decorations.underlines {
@@ -2695,20 +2789,21 @@ impl PrimitiveEmitter {
                 let ShapedTextItem::GlyphRun(run) = item else {
                     continue;
                 };
-                if run.glyphs.is_empty() {
+                let glyphs = glyph_run_glyphs(
+                    &run.quads,
+                    true,
+                    line.scale,
+                    line.atlas_generation,
+                    line.color_atlas_generation,
+                    origin,
+                );
+                if glyphs.is_empty() {
                     continue;
                 }
-                let mut glyphs = Vec::with_capacity(run.glyphs.len());
                 let mut bounds = LogicalRect::default();
-                for glyph in &run.glyphs {
-                    let position =
-                        LogicalPoint::new(origin.x + glyph.position.x, origin.y + glyph.position.y);
-                    bounds = bounds.union(LogicalRect::from_origin_size(position, glyph.size));
-                    glyphs.push(PositionedGlyph {
-                        tile: glyph.tile,
-                        position,
-                        size: glyph.size,
-                    });
+                for glyph in &glyphs {
+                    bounds =
+                        bounds.union(LogicalRect::from_origin_size(glyph.position, glyph.size));
                 }
                 self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
                 self.push_damage(context, bounds, physical_px(0.0));
@@ -2891,8 +2986,7 @@ mod tests {
         order: Vec<LaneId>,
         scroll_slots: Vec<(LogicalPoint, DeviceRect)>,
         scroll_slot_nodes: Vec<crate::node::id::NodeId>,
-        atlas: Option<crate::render::AtlasAllocator>,
-        color_atlas: crate::render::AtlasAllocator,
+        atlases: Option<crate::window::canvas_text::GlyphAtlases>,
         resources: Option<crate::resources::ResourceCache>,
         geometry: crate::paint::geometry_store::GeometryStore,
         focused: Option<crate::node::id::NodeId>,
@@ -2919,11 +3013,7 @@ mod tests {
                 order: Vec::new(),
                 scroll_slots: Vec::new(),
                 scroll_slot_nodes: Vec::new(),
-                atlas: None,
-                color_atlas: crate::render::AtlasAllocator::with_page(
-                    crate::paint::atlas::AtlasKind::ColorGlyph,
-                    (512, 512),
-                ),
+                atlases: None,
                 resources: None,
                 geometry: crate::paint::geometry_store::GeometryStore::new(),
                 focused: None,
@@ -2960,12 +3050,7 @@ mod tests {
                     target: self.focused,
                     visible: true,
                 },
-                atlases: self.atlas.as_ref().map(|glyph| {
-                    crate::window::canvas_text::GlyphAtlases {
-                        glyph,
-                        color: &self.color_atlas,
-                    }
-                }),
+                atlases: self.atlases,
                 resources: self.resources.as_ref(),
                 canvas_text: &self.canvas_text,
                 scroll_slots: &mut self.scroll_slots,
@@ -3002,12 +3087,7 @@ mod tests {
                     target: self.focused,
                     visible: true,
                 },
-                atlases: self.atlas.as_ref().map(|glyph| {
-                    crate::window::canvas_text::GlyphAtlases {
-                        glyph,
-                        color: &self.color_atlas,
-                    }
-                }),
+                atlases: self.atlases,
                 resources: self.resources.as_ref(),
                 canvas_text: &self.canvas_text,
                 scroll_slots: &mut self.scroll_slots,
@@ -4531,7 +4611,7 @@ mod tests {
         assert_damage_covers_extent(&damage, bounds, "回退的 layout.bounds");
     }
 
-    const INITIAL_ATLAS_GENERATION: u32 = 1;
+    const INITIAL_ATLAS_GENERATION: u32 = 0;
 
     fn canvas_with_text(content: TextContent, origin: LogicalPoint) -> Canvas {
         let mut canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(20.0)));
@@ -4561,9 +4641,8 @@ mod tests {
         );
         let generation = h.tree.canvas_generation(node).expect("canvas node");
         let atlas_generation = h
-            .atlas
-            .as_ref()
-            .map_or(INITIAL_ATLAS_GENERATION, |atlas| atlas.generation());
+            .atlases
+            .map_or(INITIAL_ATLAS_GENERATION, |atlases| atlases.mono_epoch);
         h.canvas_text.insert(
             node,
             crate::window::canvas_text::ResolvedCanvasText {
@@ -4571,8 +4650,8 @@ mod tests {
                     font_stack_version: 0,
                     canvas_generation: generation,
                     dpr_bits: 1.0_f32.to_bits(),
-                    atlas_generation,
-                    color_atlas_generation: INITIAL_ATLAS_GENERATION,
+                    atlas_epoch: atlas_generation,
+                    color_atlas_epoch: INITIAL_ATLAS_GENERATION,
                     glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
@@ -4636,9 +4715,8 @@ mod tests {
         ];
         let generation = h.tree.canvas_generation(node).expect("canvas node");
         let atlas_generation = h
-            .atlas
-            .as_ref()
-            .map_or(INITIAL_ATLAS_GENERATION, |atlas| atlas.generation());
+            .atlases
+            .map_or(INITIAL_ATLAS_GENERATION, |atlases| atlases.mono_epoch);
         h.canvas_text.insert(
             node,
             crate::window::canvas_text::ResolvedCanvasText {
@@ -4646,8 +4724,8 @@ mod tests {
                     font_stack_version: 0,
                     canvas_generation: generation,
                     dpr_bits: 1.0_f32.to_bits(),
-                    atlas_generation,
-                    color_atlas_generation: INITIAL_ATLAS_GENERATION,
+                    atlas_epoch: atlas_generation,
+                    color_atlas_epoch: INITIAL_ATLAS_GENERATION,
                     glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
@@ -4722,9 +4800,8 @@ mod tests {
         line.height = px(32.0);
         let generation = h.tree.canvas_generation(node).expect("canvas node");
         let atlas_generation = h
-            .atlas
-            .as_ref()
-            .map_or(INITIAL_ATLAS_GENERATION, |atlas| atlas.generation());
+            .atlases
+            .map_or(INITIAL_ATLAS_GENERATION, |atlases| atlases.mono_epoch);
         h.canvas_text.insert(
             node,
             crate::window::canvas_text::ResolvedCanvasText {
@@ -4732,8 +4809,8 @@ mod tests {
                     font_stack_version: 0,
                     canvas_generation: generation,
                     dpr_bits: 1.0_f32.to_bits(),
-                    atlas_generation,
-                    color_atlas_generation: INITIAL_ATLAS_GENERATION,
+                    atlas_epoch: atlas_generation,
+                    color_atlas_epoch: INITIAL_ATLAS_GENERATION,
                     glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
@@ -4823,28 +4900,16 @@ mod tests {
                 LogicalPoint::ZERO,
             ),
         );
-        let mut atlas = crate::render::AtlasAllocator::with_page(
-            crate::paint::atlas::AtlasKind::Glyph,
-            (64, 64),
-        );
-        assert!(atlas.grow(), "page growth invalidates the cached tiles");
-        let allocation = atlas.allocate((8, 8)).expect("the tile fits");
-        let mut run = glyph_run(Color::BLACK, 0..2, 1.0);
-        run.glyphs[0].tile = allocation.tile;
+        let run = glyph_run_with_tile(Color::BLACK, 0..2, 1.0, glyph_tile());
         let mut line = shaped_line(vec![ShapedTextItem::GlyphRun(run)], Vec::new());
-        line.atlas_generation = atlas.generation().wrapping_add(1);
-        assert!(
-            !allocation.tile.is_stale(atlas.generation()),
-            "本用例只让单色代际失效：tile 本身必须活着，否则测不出代际比较"
-        );
-        assert_eq!(
-            line.color_atlas_generation,
-            h.color_atlas.generation(),
-            "本用例只让单色代际失效，彩色代际必须保持一致"
-        );
-        h.atlas = Some(atlas);
+        line.atlas_generation = 2;
+        line.color_atlas_generation = INITIAL_ATLAS_GENERATION;
+        h.atlases = Some(crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: 1,
+            color_epoch: INITIAL_ATLAS_GENERATION,
+        });
         let generation = h.tree.canvas_generation(node).expect("canvas node");
-        let atlas_generation = h.atlas.as_ref().expect("atlas").generation();
+        let atlas_generation = 1;
         h.canvas_text.insert(
             node,
             crate::window::canvas_text::ResolvedCanvasText {
@@ -4852,8 +4917,8 @@ mod tests {
                     font_stack_version: line.font_stack_version,
                     canvas_generation: generation,
                     dpr_bits: 1.0_f32.to_bits(),
-                    atlas_generation,
-                    color_atlas_generation: INITIAL_ATLAS_GENERATION,
+                    atlas_epoch: atlas_generation,
+                    color_atlas_epoch: INITIAL_ATLAS_GENERATION,
                     glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
@@ -4897,8 +4962,8 @@ mod tests {
     }
 
     fn text_line_with_generations(h: &Harness) -> (ShapedLine, u32, u32) {
-        let glyph_generation = h.atlas.as_ref().expect("glyph atlas").generation();
-        let color_generation = h.color_atlas.generation();
+        let glyph_generation = h.atlases.expect("atlases").mono_epoch;
+        let color_generation = h.atlases.expect("atlases").color_epoch;
         let mut line = shaped_line(
             vec![ShapedTextItem::GlyphRun(glyph_run(Color::BLACK, 0..2, 0.0))],
             Vec::new(),
@@ -4911,10 +4976,10 @@ mod tests {
     #[test]
     fn a_color_atlas_generation_change_alone_marks_text_stale() {
         let mut h = Harness::new();
-        h.atlas = Some(crate::render::AtlasAllocator::with_page(
-            crate::paint::atlas::AtlasKind::Glyph,
-            (64, 64),
-        ));
+        h.atlases = Some(crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: 1,
+            color_epoch: 1,
+        });
         let (line, _, _) = text_line_with_generations(&h);
         let node = mount_text_line(&mut h, "ab", line);
         layout_all(&mut h.tree);
@@ -4927,7 +4992,10 @@ mod tests {
             "代际一致时必须画出字形"
         );
 
-        assert!(h.color_atlas.grow(), "彩色页扩容换代");
+        h.atlases = Some(crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: 1,
+            color_epoch: 2,
+        });
         h.mark_paint(node);
         let stale = h.paint();
         assert_eq!(
@@ -4941,20 +5009,20 @@ mod tests {
     #[test]
     fn a_glyph_atlas_generation_change_alone_marks_text_stale() {
         let mut h = Harness::new();
-        h.atlas = Some(crate::render::AtlasAllocator::with_page(
-            crate::paint::atlas::AtlasKind::Glyph,
-            (64, 64),
-        ));
+        h.atlases = Some(crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: 1,
+            color_epoch: 1,
+        });
         let (line, _, _) = text_line_with_generations(&h);
         let node = mount_text_line(&mut h, "ab", line);
         layout_all(&mut h.tree);
         let painted = h.paint();
         assert!(painted.stale_text.is_empty());
 
-        assert!(
-            h.atlas.as_mut().expect("glyph atlas").grow(),
-            "单色页扩容换代"
-        );
+        h.atlases = Some(crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: 2,
+            color_epoch: 1,
+        });
         h.mark_paint(node);
         let stale = h.paint();
         assert_eq!(
@@ -4988,15 +5056,24 @@ mod tests {
     }
 
     fn glyph_run(color: Color, text_range: core::ops::Range<usize>, x: f32) -> ShapedGlyphRun {
-        ShapedGlyphRun {
-            color,
-            text_range,
-            glyphs: vec![crate::paint::primitive::PositionedGlyph {
-                tile: glyph_tile(),
-                position: LogicalPoint::new(px(x), px(2.0)),
-                size: crate::math::LogicalSize::new(px(8.0), px(8.0)),
-            }],
-        }
+        glyph_run_with_tile(color, text_range, x, glyph_tile())
+    }
+
+    fn glyph_run_with_tile(
+        color: Color,
+        text_range: core::ops::Range<usize>,
+        x: f32,
+        tile: crate::paint::atlas::AtlasTile,
+    ) -> ShapedGlyphRun {
+        let quad = crate::paint::primitive::GlyphQuad::from_parts(
+            LogicalPoint::new(px(x), px(2.0)),
+            tile.page as u8,
+            tile.atlas == crate::paint::atlas::AtlasKind::ColorGlyph,
+            tile.uv(),
+            8,
+            8,
+        );
+        ShapedGlyphRun::new(color, text_range, vec![quad].into())
     }
 
     fn shaped_line(items: Vec<ShapedTextItem>, decorations: Vec<ShapedQuad>) -> ShapedLine {
@@ -5464,10 +5541,11 @@ mod tests {
                 px(40.0)
             ));
             let placeholder_content = TextContent::new("hint", text_style);
-            let placeholder_shaped = Rc::new(crate::text::shape::ShapedText::blank_for_text_test(
-                placeholder_content.text.clone(),
-                placeholder_content.style.clone(),
-            ));
+            let placeholder_shaped =
+                std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
+                    placeholder_content.text.clone(),
+                    placeholder_content.style.clone(),
+                ));
             let placeholder_line = shaped_line_with_backgrounds(vec![ShapedQuad {
                 rect: LogicalRect::new(px(-2.0), px(0.0), px(24.0), px(16.0)),
                 color: Color::WHITE,

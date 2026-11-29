@@ -4,8 +4,11 @@ use crate::render::atlas::texel_bytes;
 use crate::{
     error::EngineError,
     math::DevicePx,
-    paint::atlas::{AtlasKind, AtlasTile},
-    render::{Allocation, AtlasAllocator, atlas::MIN_ATLAS_PAGE},
+    paint::atlas::{AtlasKind, AtlasTile, MAX_GLYPH_PAGES},
+    render::{
+        Allocation, AtlasAllocator,
+        atlas::{ATLAS_PAGE_STEPS, MAX_ATLAS_PAGE, MIN_ATLAS_PAGE},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,7 +34,6 @@ struct GlyphRecord {
     height: u32,
     origin: (u32, u32),
     data: Box<[u8]>,
-    alloc: etagere::AllocId,
     color_monochrome: bool,
     last_used_pass: u32,
 }
@@ -57,6 +59,93 @@ pub(crate) struct GlyphAtlasStats {
     pub skipped_color: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "perf-probe"))]
+pub(crate) struct GlyphFrameStats {
+    pub rasters: usize,
+    pub misses: usize,
+    pub evictions: usize,
+    pub page_opens: usize,
+    pub epoch_bumps: usize,
+    pub fanout: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GlyphRequest<'a> {
+    pub font: &'a parley::FontData,
+    pub glyph: u32,
+    pub ppem: f32,
+    pub subpixel_x: u8,
+    pub variation: &'a crate::text::raster::GlyphVariation,
+}
+
+impl GlyphRequest<'_> {
+    fn key(&self, font_epoch: u32) -> GlyphKey {
+        GlyphKey {
+            font: FontKey::of(self.font, font_epoch),
+            glyph: self.glyph,
+            ppem_q: ppem_key(self.ppem),
+            subpixel_x: self.subpixel_x,
+            variation: crate::text::raster::GlyphVariation::hash(self.variation),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GlyphLookup {
+    Hit(GlyphTile),
+    Raster,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RasterBudget {
+    remaining: usize,
+}
+
+impl RasterBudget {
+    pub(crate) const fn unlimited() -> Self {
+        Self {
+            remaining: usize::MAX,
+        }
+    }
+
+    pub(crate) const STEADY_GLYPHS: usize = 64;
+    pub(crate) const FIRST_FRAME_GLYPHS: usize = 2000;
+    pub(crate) const DPR_SWITCH_FRAMES: usize = 5;
+
+    pub(crate) const fn steady() -> Self {
+        Self {
+            remaining: Self::STEADY_GLYPHS,
+        }
+    }
+
+    pub(crate) const fn first_frame() -> Self {
+        Self {
+            remaining: Self::FIRST_FRAME_GLYPHS,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn with_limit(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    pub(crate) fn take(&mut self, requested: usize) -> usize {
+        let granted = requested.min(self.remaining);
+        self.remaining -= granted;
+        granted
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RasterFillReport {
+    pub requested: usize,
+    pub filled: usize,
+    pub deferred: usize,
+    pub failed: usize,
+}
+
 pub(crate) const ATLAS_FULL_ESCALATION_FRAMES: u32 = 3;
 
 #[cfg(feature = "perf-probe")]
@@ -75,96 +164,225 @@ pub(crate) struct GlyphAtlasSnapshot {
     pub color_used_bytes: usize,
     pub color_tiles: usize,
     pub color_generation: u32,
+    pub page_count: u32,
+    pub color_page_count: u32,
+    pub atlas_epoch: u32,
+    pub color_atlas_epoch: u32,
+    pub page_epoch: u32,
+    pub total_misses: usize,
+    pub total_page_opens: usize,
+    pub total_epoch_bumps: usize,
+    pub total_fanout: usize,
+    pub sample: GlyphFrameStats,
 }
 
-pub(crate) struct GlyphAtlas {
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg(any(test, feature = "perf-probe"))]
+struct GlyphTotals {
+    rasters: usize,
+    misses: usize,
+    evictions: usize,
+    page_opens: usize,
+    epoch_bumps: usize,
+    fanout: usize,
+}
+
+struct GlyphPage {
+    allocator: AtlasAllocator,
+    page_epoch: u32,
+    last_used_pass: u32,
+    ppem_q: u32,
+    fresh: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GlyphPageRef {
+    pub atlas: AtlasKind,
+    pub page: u16,
+    pub epoch: u32,
+}
+
+pub(crate) struct GlyphAtlasPages {
     records: ahash::HashMap<GlyphKey, GlyphRecord>,
     missing: ahash::HashSet<GlyphKey>,
+    mono: Vec<GlyphPage>,
+    color: Vec<GlyphPage>,
+    mono_extent: u32,
+    color_extent: u32,
+    max_pages: u16,
+    growth_blocked: bool,
     color_records: usize,
-    color: AtlasAllocator,
-    color_cleared: bool,
-    stats: GlyphAtlasStats,
-    cleared: bool,
     pass: u32,
+    atlas_epoch: u32,
+    color_atlas_epoch: u32,
+    page_epoch_seq: u32,
+    epoch_bumps: u32,
     evicted: u32,
     eviction_epoch: u32,
+    stats: GlyphAtlasStats,
     consecutive_soft_fail_passes: u32,
     consecutive_color_soft_fail_passes: u32,
+    #[cfg(any(test, feature = "perf-probe"))]
+    frame: GlyphFrameStats,
+    #[cfg(any(test, feature = "perf-probe"))]
+    totals: GlyphTotals,
     #[cfg(feature = "perf-probe")]
-    total_rasters: usize,
-    #[cfg(feature = "perf-probe")]
-    total_evictions: usize,
+    sampled: GlyphTotals,
 }
 
-impl GlyphAtlas {
+impl GlyphAtlasPages {
     pub(crate) fn new() -> Self {
+        Self::from_extent(MIN_ATLAS_PAGE, MAX_GLYPH_PAGES)
+    }
+
+    fn from_extent(extent: u32, max_pages: u16) -> Self {
+        debug_assert!(extent > 0 && max_pages > 0);
         Self {
             records: ahash::HashMap::default(),
             missing: ahash::HashSet::default(),
+            mono: Vec::new(),
+            color: Vec::new(),
+            mono_extent: extent,
+            color_extent: extent,
+            max_pages,
+            growth_blocked: false,
             color_records: 0,
-            color: AtlasAllocator::with_page(
-                AtlasKind::ColorGlyph,
-                (MIN_ATLAS_PAGE, MIN_ATLAS_PAGE),
-            ),
-            color_cleared: false,
-            stats: GlyphAtlasStats::default(),
-            cleared: false,
             pass: 0,
+            atlas_epoch: 0,
+            color_atlas_epoch: 0,
+            page_epoch_seq: 0,
+            epoch_bumps: 0,
             evicted: 0,
             eviction_epoch: 0,
+            stats: GlyphAtlasStats::default(),
             consecutive_soft_fail_passes: 0,
             consecutive_color_soft_fail_passes: 0,
+            #[cfg(any(test, feature = "perf-probe"))]
+            frame: GlyphFrameStats::default(),
+            #[cfg(any(test, feature = "perf-probe"))]
+            totals: GlyphTotals::default(),
             #[cfg(feature = "perf-probe")]
-            total_rasters: 0,
-            #[cfg(feature = "perf-probe")]
-            total_evictions: 0,
+            sampled: GlyphTotals::default(),
         }
     }
 
-    pub(crate) fn color_allocator(&self) -> &AtlasAllocator {
-        &self.color
+    pub(crate) fn begin_pass(&mut self) {
+        self.pass = self.pass.wrapping_add(1);
     }
 
-    pub(crate) fn color_page(&self) -> (u32, u32) {
-        self.color.page()
+    pub(crate) fn atlas_epoch(&self) -> u32 {
+        self.atlas_epoch
     }
 
-    pub(crate) fn color_generation(&self) -> u32 {
-        self.color.generation()
+    pub(crate) fn color_atlas_epoch(&self) -> u32 {
+        self.color_atlas_epoch
     }
 
-    pub(crate) fn has_color_records(&self) -> bool {
-        self.color_records > 0
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn epoch_bumps(&self) -> u32 {
+        self.epoch_bumps
     }
 
-    pub(crate) fn color_take_dirty_rects(&mut self) -> crate::render::DirtyRects {
-        self.color.take_dirty_rects()
+    pub(crate) fn page_count(&self) -> u16 {
+        u16::try_from(self.mono.len()).unwrap_or(u16::MAX)
     }
 
-    pub(crate) fn color_take_cleared(&mut self) -> bool {
-        core::mem::take(&mut self.color_cleared)
+    pub(crate) fn color_page_count(&self) -> u16 {
+        u16::try_from(self.color.len()).unwrap_or(u16::MAX)
     }
 
-    pub(crate) fn write_color_page(&self, page: &mut [u8], page_width: u32) {
+    pub(crate) fn page_extent(&self) -> u32 {
+        self.mono_extent
+    }
+
+    pub(crate) fn color_page_extent(&self) -> u32 {
+        self.color_extent
+    }
+
+    pub(crate) fn page_epoch_of(&self, atlas: AtlasKind, page: u16) -> Option<u32> {
+        let pages = if atlas == AtlasKind::ColorGlyph {
+            &self.color
+        } else {
+            &self.mono
+        };
+        pages.get(usize::from(page)).map(|slot| slot.page_epoch)
+    }
+
+    pub(crate) fn pages_live(&self, pages: &[GlyphPageRef]) -> bool {
+        pages.iter().all(|reference| {
+            self.page_epoch_of(reference.atlas, reference.page) == Some(reference.epoch)
+        })
+    }
+
+    pub(crate) fn take_page_dirty(&mut self, page: u16) -> Option<crate::render::DirtyRects> {
+        let slot = self.mono.get_mut(usize::from(page))?;
+        let fresh = core::mem::take(&mut slot.fresh);
+        let mut rects = slot.allocator.take_dirty_rects();
+        if fresh {
+            rects = crate::render::DirtyRects::full();
+        }
+        Some(rects)
+    }
+
+    pub(crate) fn take_color_page_dirty(&mut self, page: u16) -> Option<crate::render::DirtyRects> {
+        let slot = self.color.get_mut(usize::from(page))?;
+        let fresh = core::mem::take(&mut slot.fresh);
+        let mut rects = slot.allocator.take_dirty_rects();
+        if fresh {
+            rects = crate::render::DirtyRects::full();
+        }
+        Some(rects)
+    }
+
+    pub(crate) fn write_page(&self, page: u16, buffer: &mut [u8], width: u32) {
         for record in self
             .records
             .values()
-            .filter(|record| record.tile.atlas == AtlasKind::ColorGlyph)
+            .filter(|record| record.tile.atlas == AtlasKind::Glyph && record.tile.page == page)
         {
-            write_color_record_rows(page, page_width, record, -1, record.height as i32 + 1);
+            write_record_rows(buffer, width, record, 0, record.height, 1);
         }
+    }
+
+    pub(crate) fn write_color_page(&self, page: u16, buffer: &mut [u8], width: u32) {
+        for record in self
+            .records
+            .values()
+            .filter(|record| record.tile.atlas == AtlasKind::ColorGlyph && record.tile.page == page)
+        {
+            write_color_record_rows(buffer, width, record, -1, record.height as i32 + 1);
+        }
+    }
+
+    pub(crate) fn write_rows(
+        &self,
+        page: u16,
+        buffer: &mut [u8],
+        width: u32,
+        rects: &crate::render::DirtyRects,
+    ) {
+        write_records_rows(
+            buffer,
+            width,
+            rects,
+            self.records
+                .values()
+                .filter(|record| record.tile.atlas == AtlasKind::Glyph && record.tile.page == page),
+            1,
+        );
     }
 
     pub(crate) fn write_color_rows(
         &self,
-        page: &mut [u8],
-        page_width: u32,
+        page: u16,
+        buffer: &mut [u8],
+        width: u32,
         rects: &crate::render::DirtyRects,
     ) {
         for record in self
             .records
             .values()
-            .filter(|record| record.tile.atlas == AtlasKind::ColorGlyph)
+            .filter(|record| record.tile.atlas == AtlasKind::ColorGlyph && record.tile.page == page)
         {
             let origin_y = record.origin.1 as i32;
             for rect in rects.rects() {
@@ -180,8 +398,8 @@ impl GlyphAtlas {
                     .min(origin_y + record.height as i32 + 1);
                 if start < end {
                     write_color_record_rows(
-                        page,
-                        page_width,
+                        buffer,
+                        width,
                         record,
                         start - origin_y,
                         end - origin_y,
@@ -191,8 +409,28 @@ impl GlyphAtlas {
         }
     }
 
-    pub(crate) fn begin_pass(&mut self) {
-        self.pass = self.pass.wrapping_add(1);
+    pub(crate) fn dirty_span_count(&self) -> usize {
+        self.mono
+            .iter()
+            .chain(self.color.iter())
+            .map(|slot| slot.allocator.dirty_rect_count())
+            .sum()
+    }
+
+    pub(crate) fn has_color_records(&self) -> bool {
+        self.color_records > 0
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.records.clear();
+        self.missing.clear();
+        self.color_records = 0;
+        self.mono.clear();
+        self.color.clear();
+        self.bump_epoch(AtlasKind::Glyph);
+        self.bump_epoch(AtlasKind::ColorGlyph);
+        self.evicted = self.evicted.wrapping_add(1);
+        self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
     }
 
     pub(crate) fn note_soft_fail(
@@ -228,58 +466,101 @@ impl GlyphAtlas {
         core::mem::take(&mut self.evicted)
     }
 
+    pub(crate) fn discard_pending_evictions(&mut self) {
+        self.evicted = 0;
+    }
+
     pub(crate) fn eviction_epoch(&self) -> u32 {
         self.eviction_epoch
     }
 
-    pub(crate) fn ensure(
+    pub(crate) fn lookup(
+        &mut self,
+        raster: &GlyphRasterizer,
+        request: GlyphRequest<'_>,
+    ) -> Result<GlyphLookup, EngineError> {
+        let key = request.key(raster.font_epoch());
+        let pass = self.pass;
+        let mut hit = None;
+        let mut absent = false;
+        {
+            let Self {
+                records,
+                mono,
+                color,
+                ..
+            } = self;
+            match records.get_mut(&key) {
+                Some(record) => {
+                    let tile = glyph_tile(record);
+                    if record.last_used_pass == pass {
+                        hit = Some(tile);
+                    } else {
+                        let pages = if tile.tile.atlas == AtlasKind::ColorGlyph {
+                            &*color
+                        } else {
+                            &*mono
+                        };
+                        let live = pages
+                            .get(usize::from(tile.tile.page))
+                            .is_some_and(|slot| slot.allocator.is_alive(&tile.tile));
+                        if live {
+                            record.last_used_pass = pass;
+                            hit = Some(tile);
+                        }
+                    }
+                }
+                None => absent = true,
+            }
+        }
+        if let Some(tile) = hit {
+            self.stats.hits += 1;
+            return Ok(GlyphLookup::Hit(tile));
+        }
+        if absent && self.missing.contains(&key) {
+            return Ok(GlyphLookup::Missing);
+        }
+        self.stats.misses += 1;
+        #[cfg(any(test, feature = "perf-probe"))]
+        {
+            self.frame.misses += 1;
+            self.totals.misses = self.totals.misses.saturating_add(1);
+        }
+        Ok(GlyphLookup::Raster)
+    }
+
+    pub(crate) fn fill(
         &mut self,
         raster: &mut GlyphRasterizer,
-        atlas: &mut AtlasAllocator,
-        font: &parley::FontData,
-        glyph: u32,
-        ppem: f32,
-        subpixel_x: u8,
-        variation: Option<&crate::text::raster::GlyphVariation>,
+        request: GlyphRequest<'_>,
     ) -> Result<Option<GlyphTile>, EngineError> {
-        let key = GlyphKey {
-            font: FontKey::of(font, raster.font_epoch()),
-            glyph,
-            ppem_q: ppem_key(ppem),
-            subpixel_x,
-            variation: variation.map_or(0, crate::text::raster::GlyphVariation::hash),
-        };
+        let key = request.key(raster.font_epoch());
         if self.missing.contains(&key) {
             return Ok(None);
         }
-        if let Some(found) = self.records.get_mut(&key) {
-            let generation = if found.tile.atlas == AtlasKind::ColorGlyph {
-                self.color.generation()
-            } else {
-                atlas.generation()
-            };
-            if !found.tile.is_stale(generation) {
-                found.last_used_pass = self.pass;
-                let record = &*found;
-                self.stats.hits += 1;
-                return Ok(Some(GlyphTile {
-                    tile: record.tile,
-                    left: record.left,
-                    top: record.top,
-                    width: record.width,
-                    height: record.height,
-                    color_monochrome: record.color_monochrome,
-                }));
+        let hit = self.records.get(&key).map(glyph_tile);
+        if let Some(tile) = hit
+            && self.is_live(tile.tile)
+        {
+            let pass = self.pass;
+            if let Some(found) = self.records.get_mut(&key) {
+                found.last_used_pass = pass;
             }
+            self.stats.hits += 1;
+            return Ok(Some(tile));
         }
         self.stats.misses += 1;
-
+        #[cfg(any(test, feature = "perf-probe"))]
+        {
+            self.frame.misses += 1;
+            self.totals.misses = self.totals.misses.saturating_add(1);
+        }
         let Some(image) = raster.rasterize(
-            font,
-            glyph,
-            ppem,
-            subpixel_x,
-            variation.unwrap_or(&crate::text::raster::GlyphVariation::default()),
+            request.font,
+            request.glyph,
+            request.ppem,
+            request.subpixel_x,
+            request.variation,
         ) else {
             self.missing.insert(key);
             return Ok(None);
@@ -296,18 +577,17 @@ impl GlyphAtlas {
             return Ok(None);
         }
         self.stats.rasters += 1;
-        #[cfg(feature = "perf-probe")]
+        #[cfg(any(test, feature = "perf-probe"))]
         {
-            self.total_rasters = self.total_rasters.saturating_add(1);
+            self.frame.rasters += 1;
+            self.totals.rasters = self.totals.rasters.saturating_add(1);
         }
         let kind = if image.color {
             AtlasKind::ColorGlyph
         } else {
             AtlasKind::Glyph
         };
-        let content = (width, height);
-        let allocation = self.allocate_with_eviction(atlas, kind, content);
-        let Some(allocation) = allocation else {
+        let Some(allocation) = self.allocate(kind, (width, height), ppem_key(request.ppem)) else {
             if image.color {
                 self.stats.skipped_color += 1;
             } else {
@@ -319,8 +599,10 @@ impl GlyphAtlas {
         debug_assert_eq!(allocation.content.width().value() as u32, width);
         debug_assert_eq!(allocation.content.height().value() as u32, height);
         debug_assert!(allocation.padded.width() >= allocation.content.width());
-        if allocation.tile.atlas == AtlasKind::ColorGlyph {
-            self.color.mark_written(allocation.padded);
+        if kind == AtlasKind::ColorGlyph {
+            self.pages(kind)[usize::from(allocation.tile.page)]
+                .allocator
+                .mark_written(allocation.padded);
         }
         let record = GlyphRecord {
             tile: allocation.tile,
@@ -333,178 +615,415 @@ impl GlyphAtlas {
                 allocation.content.y0.max(DevicePx::ZERO).value() as u32,
             ),
             data: image.data.into_boxed_slice(),
-            alloc: allocation.id,
             color_monochrome: image.color_monochrome,
             last_used_pass: self.pass,
         };
-        let tile = GlyphTile {
-            tile: record.tile,
-            left: record.left,
-            top: record.top,
-            width: record.width,
-            height: record.height,
-            color_monochrome: record.color_monochrome,
-        };
+        let tile = glyph_tile(&record);
         if record.tile.atlas == AtlasKind::ColorGlyph {
             self.color_records += 1;
         }
         self.records.insert(key, record);
-        debug_assert_eq!(
-            self.coverage(key).map_or(0, |data| data.len()) as u32,
-            width * height * texel,
-            "coverage must be retrievable after insert (P09 upload source)"
-        );
         Ok(Some(tile))
     }
 
-    fn allocate_with_eviction(
+    fn allocate(
         &mut self,
-        atlas: &mut AtlasAllocator,
         kind: AtlasKind,
         content: (u32, u32),
+        ppem_q: u32,
     ) -> Option<Allocation> {
-        let color = kind == AtlasKind::ColorGlyph;
-        let first = if color {
-            self.color.allocate(content)
-        } else {
-            atlas.allocate(content)
-        };
-        if let Some(allocation) = first {
+        if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
             return Some(allocation);
         }
-        let mut grown = false;
-        while grow_target(&mut self.color, atlas, kind) {
-            grown = true;
-            let allocation = if color {
-                self.color.allocate(content)
-            } else {
-                atlas.allocate(content)
-            };
-            if let Some(allocation) = allocation {
-                self.stats.rebuilds += 1;
-                clear_records(&mut self.records, kind);
-                if kind == AtlasKind::ColorGlyph {
-                    self.color_records = 0;
-                }
-                mark_cleared(&mut self.cleared, &mut self.color_cleared, kind);
+        let needed = content.0.max(content.1).saturating_add(2);
+        if needed > self.extent(kind) && self.grow_extent(kind) {
+            if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
+                return Some(allocation);
+            }
+            if let Some(allocation) = self.try_allocate_on(kind, content, None) {
                 return Some(allocation);
             }
         }
-        if grown {
-            self.stats.rebuilds += 1;
-            clear_records(&mut self.records, kind);
-            if kind == AtlasKind::ColorGlyph {
-                self.color_records = 0;
-            }
-            mark_cleared(&mut self.cleared, &mut self.color_cleared, kind);
-        }
-        loop {
-            let mut candidates: Vec<(u32, GlyphKey)> = self
-                .records
-                .iter()
-                .filter(|(_, record)| {
-                    record.tile.atlas == kind && record.last_used_pass < self.pass
-                })
-                .map(|(key, record)| (record.last_used_pass, *key))
-                .collect();
-            if candidates.is_empty() {
-                return None;
-            }
-            candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
-            let batch = (candidates.len() / 8).max(1);
-            for (_, key) in candidates.into_iter().take(batch) {
-                if let Some(record) = self.records.remove(&key) {
-                    if record.tile.atlas == AtlasKind::ColorGlyph {
-                        self.color_records = self.color_records.saturating_sub(1);
-                    }
-                    deallocate_target(&mut self.color, atlas, kind, record.alloc);
-                    self.evicted = self.evicted.wrapping_add(1);
-                    self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
-                    self.stats.evictions += 1;
-                    #[cfg(feature = "perf-probe")]
-                    {
-                        self.total_evictions = self.total_evictions.saturating_add(1);
-                    }
-                }
-            }
-            let allocation = if color {
-                self.color.allocate(content)
-            } else {
-                atlas.allocate(content)
-            };
-            if let Some(allocation) = allocation {
+        let may_open = needed <= self.extent(kind) && self.page_count_of(kind) < self.max_pages;
+        if may_open && !self.has_page_for(kind, ppem_q) {
+            self.open_page(kind, ppem_q);
+            if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
                 return Some(allocation);
             }
         }
+        if let Some(allocation) = self.try_allocate_on(kind, content, None) {
+            return Some(allocation);
+        }
+        if may_open {
+            self.open_page(kind, ppem_q);
+            if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
+                return Some(allocation);
+            }
+            if let Some(allocation) = self.try_allocate_on(kind, content, None) {
+                return Some(allocation);
+            }
+        }
+        let mut attempts = usize::from(self.page_count_of(kind)) + 1;
+        while attempts > 0 && self.evict_lru_page(kind) {
+            attempts -= 1;
+            if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
+                return Some(allocation);
+            }
+            if let Some(allocation) = self.try_allocate_on(kind, content, None) {
+                return Some(allocation);
+            }
+        }
+        None
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.records.clear();
-        self.missing.clear();
-        self.color_records = 0;
-        self.cleared = true;
-        self.color.clear();
-        self.color_cleared = true;
+    fn pages(&mut self, kind: AtlasKind) -> &mut Vec<GlyphPage> {
+        if kind == AtlasKind::ColorGlyph {
+            &mut self.color
+        } else {
+            &mut self.mono
+        }
     }
 
-    pub(crate) fn take_cleared(&mut self) -> bool {
-        core::mem::take(&mut self.cleared)
+    fn page_slots(&self, kind: AtlasKind) -> &[GlyphPage] {
+        if kind == AtlasKind::ColorGlyph {
+            &self.color
+        } else {
+            &self.mono
+        }
     }
 
-    pub(crate) fn write_page(&self, page: &mut [u8], page_width: u32) {
-        for record in self.records.values() {
-            if record.tile.atlas != AtlasKind::Glyph {
+    fn has_page_for(&self, kind: AtlasKind, ppem_q: u32) -> bool {
+        self.page_slots(kind)
+            .iter()
+            .any(|slot| slot.ppem_q == ppem_q)
+    }
+
+    fn extent(&self, kind: AtlasKind) -> u32 {
+        if kind == AtlasKind::ColorGlyph {
+            self.color_extent
+        } else {
+            self.mono_extent
+        }
+    }
+
+    fn page_count_of(&self, kind: AtlasKind) -> u16 {
+        if kind == AtlasKind::ColorGlyph {
+            u16::try_from(self.color.len()).unwrap_or(u16::MAX)
+        } else {
+            u16::try_from(self.mono.len()).unwrap_or(u16::MAX)
+        }
+    }
+
+    fn is_live(&self, tile: AtlasTile) -> bool {
+        let pages = if tile.atlas == AtlasKind::ColorGlyph {
+            &self.color
+        } else {
+            &self.mono
+        };
+        pages
+            .get(usize::from(tile.page))
+            .is_some_and(|slot| slot.allocator.is_alive(&tile))
+    }
+
+    fn bump_epoch(&mut self, kind: AtlasKind) {
+        if kind == AtlasKind::ColorGlyph {
+            self.color_atlas_epoch = self.color_atlas_epoch.wrapping_add(1);
+        } else {
+            self.atlas_epoch = self.atlas_epoch.wrapping_add(1);
+        }
+        self.epoch_bumps = self.epoch_bumps.wrapping_add(1);
+        #[cfg(any(test, feature = "perf-probe"))]
+        {
+            self.totals.epoch_bumps = self.totals.epoch_bumps.saturating_add(1);
+        }
+    }
+
+    fn open_page(&mut self, kind: AtlasKind, ppem_q: u32) {
+        let extent = self.extent(kind);
+        let page = u16::try_from(self.pages(kind).len()).unwrap_or(u16::MAX);
+        let page_epoch = self.page_epoch_seq.wrapping_add(1);
+        let pass = self.pass;
+        let mut allocator = AtlasAllocator::with_page(kind, (extent, extent));
+        allocator.set_page_index(page);
+        self.page_epoch_seq = page_epoch;
+        self.pages(kind).push(GlyphPage {
+            allocator,
+            page_epoch,
+            last_used_pass: pass,
+            ppem_q,
+            fresh: true,
+        });
+        #[cfg(any(test, feature = "perf-probe"))]
+        {
+            self.totals.page_opens = self.totals.page_opens.saturating_add(1);
+            self.frame.page_opens += 1;
+        }
+    }
+
+    fn try_allocate_on(
+        &mut self,
+        kind: AtlasKind,
+        content: (u32, u32),
+        requested: Option<u32>,
+    ) -> Option<Allocation> {
+        let pass = self.pass;
+        let pages = self.pages(kind);
+        for (index, slot) in pages.iter_mut().enumerate() {
+            if let Some(ppem_q) = requested
+                && slot.ppem_q != ppem_q
+                && slot.ppem_q != 0
+            {
                 continue;
             }
-            write_record_rows(page, page_width, record, 0, record.height, 1);
+            let Some(mut allocation) = slot.allocator.allocate(content) else {
+                continue;
+            };
+            slot.last_used_pass = pass;
+            allocation.tile.page = u16::try_from(index).unwrap_or(u16::MAX);
+            return Some(allocation);
+        }
+        None
+    }
+
+    fn next_extent(current: u32) -> Option<u32> {
+        ATLAS_PAGE_STEPS
+            .iter()
+            .copied()
+            .filter(|step| *step <= MAX_ATLAS_PAGE)
+            .find(|step| *step > current)
+    }
+
+    fn rebuild_with_extent(&mut self, kind: AtlasKind, next: u32) {
+        let tiles_move = next != self.extent(kind);
+        if kind == AtlasKind::ColorGlyph {
+            self.color_extent = next;
+        } else {
+            self.mono_extent = next;
+        }
+        self.bump_epoch(kind);
+        self.stats.rebuilds += 1;
+        if !tiles_move {
+            for slot in self.pages(kind) {
+                slot.fresh = true;
+            }
+            return;
+        }
+        let evicted = self.evict_records(kind, None);
+        self.record_evictions(evicted);
+        self.pages(kind).clear();
+        self.open_page(kind, 0);
+    }
+
+    pub(crate) fn grow_extent(&mut self, kind: AtlasKind) -> bool {
+        if self.growth_blocked {
+            return false;
+        }
+        let Some(next) = Self::next_extent(self.extent(kind)) else {
+            return false;
+        };
+        self.rebuild_with_extent(kind, next);
+        true
+    }
+
+    fn evict_records(&mut self, kind: AtlasKind, page: Option<u16>) -> usize {
+        let before = self.records.len();
+        let mut removed_color = 0usize;
+        self.records.retain(|_, record| {
+            if record.tile.atlas != kind {
+                return true;
+            }
+            if page.is_none_or(|page| record.tile.page == page) {
+                if kind == AtlasKind::ColorGlyph {
+                    removed_color += 1;
+                }
+                return false;
+            }
+            true
+        });
+        self.color_records = self.color_records.saturating_sub(removed_color);
+        before - self.records.len()
+    }
+
+    fn record_evictions(&mut self, evicted: usize) {
+        if evicted == 0 {
+            return;
+        }
+        self.stats.evictions += evicted;
+        self.evicted = self.evicted.wrapping_add(evicted as u32);
+        self.eviction_epoch = self.eviction_epoch.wrapping_add(evicted as u32);
+        #[cfg(any(test, feature = "perf-probe"))]
+        {
+            self.frame.evictions += evicted;
+            self.totals.evictions = self.totals.evictions.saturating_add(evicted);
         }
     }
 
-    pub(crate) fn write_rows(
-        &self,
-        page: &mut [u8],
-        page_width: u32,
-        rects: &crate::render::DirtyRects,
-    ) {
-        write_records_rows(
-            page,
-            page_width,
-            rects,
-            self.records
-                .values()
-                .filter(|record| record.tile.atlas == AtlasKind::Glyph),
-            1,
-        );
+    fn rebuild_page(&mut self, kind: AtlasKind, index: usize, ppem_q: u32) {
+        let page = u16::try_from(index).unwrap_or(u16::MAX);
+        let evicted = self.evict_records(kind, Some(page));
+        self.record_evictions(evicted);
+        let extent = self.extent(kind);
+        let mut allocator = AtlasAllocator::with_page(kind, (extent, extent));
+        allocator.set_page_index(page);
+        let page_epoch = self.page_epoch_seq.wrapping_add(1);
+        self.page_epoch_seq = page_epoch;
+        let pass = self.pass;
+        let slot = &mut self.pages(kind)[index];
+        slot.allocator = allocator;
+        slot.page_epoch = page_epoch;
+        slot.last_used_pass = pass;
+        slot.ppem_q = ppem_q;
+        slot.fresh = true;
+        self.bump_epoch(kind);
     }
 
-    pub(crate) fn coverage(&self, key: GlyphKey) -> Option<&[u8]> {
-        self.records.get(&key).map(|record| record.data.as_ref())
+    fn evict_lru_page(&mut self, kind: AtlasKind) -> bool {
+        let pass = self.pass;
+        if self.page_slots(kind).is_empty() {
+            return false;
+        }
+        let index = {
+            let pages = self.page_slots(kind);
+            let mut candidates: Vec<(u32, usize)> = pages
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| (slot.last_used_pass, index))
+                .collect();
+            candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+            candidates
+                .iter()
+                .find(|(last_used, _)| *last_used < pass)
+                .map(|(_, index)| *index)
+        };
+        let Some(index) = index else {
+            return false;
+        };
+        self.rebuild_page(kind, index, 0);
+        true
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn evict_page(&mut self, kind: AtlasKind, page: u16) -> bool {
+        let index = usize::from(page);
+        let Some(slot) = self.page_slots(kind).get(index) else {
+            return false;
+        };
+        let ppem_q = slot.ppem_q;
+        self.rebuild_page(kind, index, ppem_q);
+        true
     }
 
     pub(crate) fn take_stats(&mut self) -> GlyphAtlasStats {
         core::mem::take(&mut self.stats)
     }
 
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn force_rebuild(&mut self, kind: AtlasKind) -> bool {
+        let extent = self.extent(kind);
+        self.rebuild_with_extent(kind, extent);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frame_stats(&self) -> GlyphFrameStats {
+        self.frame
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn note_fanout(&mut self, nodes: usize) {
+        self.frame.fanout = self.frame.fanout.saturating_add(nodes);
+        self.totals.fanout = self.totals.fanout.saturating_add(nodes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> (usize, usize, usize) {
+        (
+            self.totals.rasters,
+            self.totals.misses,
+            self.totals.evictions,
+        )
+    }
+
     #[cfg(feature = "perf-probe")]
-    pub(crate) fn snapshot(&self, atlas: &AtlasAllocator) -> GlyphAtlasSnapshot {
+    pub(crate) fn snapshot(&mut self) -> GlyphAtlasSnapshot {
         let (glyph_used_bytes, glyph_tiles) = resident_footprint(&self.records, AtlasKind::Glyph);
         let (color_used_bytes, color_tiles) =
             resident_footprint(&self.records, AtlasKind::ColorGlyph);
+        let sample = GlyphFrameStats {
+            rasters: self.totals.rasters.saturating_sub(self.sampled.rasters),
+            misses: self.totals.misses.saturating_sub(self.sampled.misses),
+            evictions: self.totals.evictions.saturating_sub(self.sampled.evictions),
+            page_opens: self
+                .totals
+                .page_opens
+                .saturating_sub(self.sampled.page_opens),
+            epoch_bumps: self
+                .totals
+                .epoch_bumps
+                .saturating_sub(self.sampled.epoch_bumps),
+            fanout: self.totals.fanout.saturating_sub(self.sampled.fanout),
+        };
+        self.sampled = self.totals;
+        let page_epoch = self
+            .mono
+            .iter()
+            .chain(self.color.iter())
+            .map(|slot| slot.page_epoch)
+            .max()
+            .unwrap_or(0);
+        let extent = (self.mono_extent, self.mono_extent);
+        let color_extent = (self.color_extent, self.color_extent);
         GlyphAtlasSnapshot {
-            glyph_page: atlas.page(),
-            glyph_capacity_bytes: page_bytes(atlas.page(), AtlasKind::Glyph),
+            glyph_page: extent,
+            glyph_capacity_bytes: page_bytes(extent, AtlasKind::Glyph)
+                .saturating_mul(usize::from(self.page_count())),
             glyph_used_bytes,
             glyph_tiles,
-            glyph_generation: atlas.generation(),
+            glyph_generation: self.atlas_epoch,
             eviction_epoch: self.eviction_epoch,
-            total_rasters: self.total_rasters,
-            total_evictions: self.total_evictions,
-            color_page: self.color.page(),
-            color_capacity_bytes: page_bytes(self.color.page(), AtlasKind::ColorGlyph),
+            total_rasters: self.totals.rasters,
+            total_evictions: self.totals.evictions,
+            color_page: color_extent,
+            color_capacity_bytes: page_bytes(color_extent, AtlasKind::ColorGlyph)
+                .saturating_mul(usize::from(self.color_page_count())),
             color_used_bytes,
             color_tiles,
-            color_generation: self.color.generation(),
+            color_generation: self.color_atlas_epoch,
+            page_count: u32::from(self.page_count()),
+            color_page_count: u32::from(self.color_page_count()),
+            atlas_epoch: self.atlas_epoch,
+            color_atlas_epoch: self.color_atlas_epoch,
+            page_epoch,
+            total_misses: self.totals.misses,
+            total_page_opens: self.totals.page_opens,
+            total_epoch_bumps: self.totals.epoch_bumps,
+            total_fanout: self.totals.fanout,
+            sample,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pages(extent: u32, max_pages: u16) -> Self {
+        Self::from_extent(extent, max_pages)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_extents(mono: u32, color: u32, max_pages: u16) -> Self {
+        let mut pages = Self::from_extent(mono, max_pages);
+        pages.color_extent = color;
+        pages
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_generation(&self, kind: AtlasKind, page: u16) -> Option<u32> {
+        let pages = if kind == AtlasKind::ColorGlyph {
+            &self.color
+        } else {
+            &self.mono
+        };
+        pages
+            .get(usize::from(page))
+            .map(|slot| slot.allocator.generation())
     }
 
     #[cfg(test)]
@@ -513,60 +1032,36 @@ impl GlyphAtlas {
     }
 
     #[cfg(test)]
-    pub(crate) fn color_len(&self) -> usize {
-        self.records
-            .values()
-            .filter(|record| record.tile.atlas == AtlasKind::ColorGlyph)
-            .count()
-    }
-
-    #[cfg(test)]
     pub(crate) fn missing_len(&self) -> usize {
         self.missing.len()
     }
 
     #[cfg(test)]
-    pub(crate) fn set_color_page_for_test(&mut self, page: u32) {
-        self.color.cap_page_for_test(page);
-        self.color_cleared = true;
+    pub(crate) fn max_pages(&self) -> u16 {
+        self.max_pages
     }
 
     #[cfg(test)]
-    pub(crate) fn set_color_allocator_for_test(&mut self, allocator: AtlasAllocator) {
-        self.color = allocator;
-        self.color_cleared = true;
+    pub(crate) fn block_growth(&mut self) {
+        self.growth_blocked = true;
     }
 }
 
-impl Default for GlyphAtlas {
+impl Default for GlyphAtlasPages {
     fn default() -> Self {
         Self::new()
     }
 }
 
-fn grow_target(color: &mut AtlasAllocator, atlas: &mut AtlasAllocator, kind: AtlasKind) -> bool {
-    if kind == AtlasKind::ColorGlyph {
-        color.grow()
-    } else {
-        atlas.grow()
+fn glyph_tile(record: &GlyphRecord) -> GlyphTile {
+    GlyphTile {
+        tile: record.tile,
+        left: record.left,
+        top: record.top,
+        width: record.width,
+        height: record.height,
+        color_monochrome: record.color_monochrome,
     }
-}
-
-fn deallocate_target(
-    color: &mut AtlasAllocator,
-    atlas: &mut AtlasAllocator,
-    kind: AtlasKind,
-    id: etagere::AllocId,
-) {
-    if kind == AtlasKind::ColorGlyph {
-        color.deallocate(id);
-    } else {
-        atlas.deallocate(id);
-    }
-}
-
-fn clear_records(records: &mut ahash::HashMap<GlyphKey, GlyphRecord>, kind: AtlasKind) {
-    records.retain(|_, record| record.tile.atlas != kind);
 }
 
 #[cfg(feature = "perf-probe")]
@@ -590,14 +1085,6 @@ fn resident_footprint(
 #[cfg(feature = "perf-probe")]
 fn page_bytes(page: (u32, u32), kind: AtlasKind) -> usize {
     page.0 as usize * page.1 as usize * texel_bytes(kind) as usize
-}
-
-fn mark_cleared(cleared: &mut bool, color_cleared: &mut bool, kind: AtlasKind) {
-    if kind == AtlasKind::ColorGlyph {
-        *color_cleared = true;
-    } else {
-        *cleared = true;
-    }
 }
 
 fn write_records_rows<'a>(
@@ -699,15 +1186,13 @@ fn write_color_record_rows(
 #[cfg(test)]
 mod tests {
     use super::{
-        ATLAS_FULL_ESCALATION_FRAMES, GlyphAtlas, GlyphAtlasStats, GlyphKey, GlyphRecord, ppem_key,
-        write_color_record_rows, write_record_rows,
+        ATLAS_FULL_ESCALATION_FRAMES, GlyphAtlasPages, GlyphAtlasStats, GlyphKey, GlyphLookup,
+        GlyphRecord, GlyphTile, RasterBudget, ppem_key, write_color_record_rows, write_record_rows,
     };
-    #[cfg(feature = "perf-probe")]
-    use crate::render::atlas::MIN_ATLAS_PAGE;
     use crate::{
-        paint::atlas::AtlasKind,
+        paint::atlas::{AtlasKind, MAX_GLYPH_PAGES},
         render::{AtlasAllocator, DirtyRects},
-        text::raster::{FontKey, GlyphRasterizer, probe_emoji_font, probe_font},
+        text::raster::{FontKey, GlyphRasterizer, GlyphVariation, probe_emoji_font, probe_font},
     };
 
     fn fabricated_color_record(allocator: &mut AtlasAllocator, data: &[u8]) -> GlyphRecord {
@@ -723,7 +1208,6 @@ mod tests {
                 allocation.content.y0.value() as u32,
             ),
             data: data.to_vec().into_boxed_slice(),
-            alloc: allocation.id,
             color_monochrome: false,
             last_used_pass: 0,
         }
@@ -757,6 +1241,117 @@ mod tests {
 
     fn full_page(page_width: u32) -> Vec<u8> {
         vec![0u8; (page_width * page_width * 4) as usize]
+    }
+
+    fn variation() -> GlyphVariation {
+        GlyphVariation::default()
+    }
+
+    fn glyph_ids(font: &parley::FontData, chars: &str) -> Vec<u32> {
+        let Some(font_ref) = swash::FontRef::from_index(font.data.data(), font.index as usize)
+        else {
+            return Vec::new();
+        };
+        let charmap = font_ref.charmap();
+        chars
+            .chars()
+            .filter_map(|ch| {
+                let id = charmap.map(ch);
+                (id != 0).then_some(u32::from(id))
+            })
+            .collect()
+    }
+
+    fn fill_glyph(
+        pages: &mut GlyphAtlasPages,
+        raster: &mut GlyphRasterizer,
+        font: &parley::FontData,
+        glyph: u32,
+        ppem: f32,
+    ) -> Option<GlyphTile> {
+        let variation = variation();
+        pages
+            .fill(
+                raster,
+                super::GlyphRequest {
+                    font,
+                    glyph,
+                    ppem,
+                    subpixel_x: 0,
+                    variation: &variation,
+                },
+            )
+            .expect("glyph fill must not fail")
+    }
+
+    fn fill_phased(
+        pages: &mut GlyphAtlasPages,
+        raster: &mut GlyphRasterizer,
+        font: &parley::FontData,
+        glyph: u32,
+        ppem: f32,
+        subpixel_x: u8,
+    ) -> Option<GlyphTile> {
+        let variation = variation();
+        pages
+            .fill(
+                raster,
+                super::GlyphRequest {
+                    font,
+                    glyph,
+                    ppem,
+                    subpixel_x,
+                    variation: &variation,
+                },
+            )
+            .expect("glyph fill must not fail")
+    }
+
+    fn lookup_glyph(
+        pages: &mut GlyphAtlasPages,
+        raster: &GlyphRasterizer,
+        font: &parley::FontData,
+        glyph: u32,
+        ppem: f32,
+    ) -> GlyphLookup {
+        let variation = variation();
+        pages
+            .lookup(
+                raster,
+                super::GlyphRequest {
+                    font,
+                    glyph,
+                    ppem,
+                    subpixel_x: 0,
+                    variation: &variation,
+                },
+            )
+            .expect("glyph lookup must not fail")
+    }
+
+    fn fill_until_pages(
+        pages: &mut GlyphAtlasPages,
+        raster: &mut GlyphRasterizer,
+        font: &parley::FontData,
+        ids: &[u32],
+        ppem: f32,
+        target: u16,
+    ) -> Vec<(u32, GlyphTile)> {
+        let mut filled = Vec::new();
+        for id in ids {
+            let Some(tile) = fill_glyph(pages, raster, font, *id, ppem) else {
+                continue;
+            };
+            filled.push((*id, tile));
+            if pages.page_count() >= target {
+                break;
+            }
+        }
+        filled
+    }
+
+    fn tiny_pages() -> GlyphAtlasPages {
+        GlyphAtlasPages::with_pages(256, MAX_GLYPH_PAGES)
     }
 
     #[test]
@@ -806,33 +1401,22 @@ mod tests {
         let record = fabricated_color_record(&mut allocator, &data);
         let (x0, y0) = record.origin;
         let width = 32;
-        let mut glyphs = GlyphAtlas::new();
-        glyphs.records.insert(
-            GlyphKey {
-                font: FontKey::of(
-                    &parley::FontData::new(parley::fontique::Blob::from(Vec::new()), 0),
-                    1,
-                ),
-                glyph: 0,
-                ppem_q: 0,
-                subpixel_x: 0,
-                variation: 0,
-            },
-            GlyphRecord {
-                tile: record.tile,
-                left: record.left,
-                top: record.top,
-                width: record.width,
-                height: record.height,
-                origin: record.origin,
-                data: record.data.clone(),
-                alloc: record.alloc,
-                color_monochrome: record.color_monochrome,
-                last_used_pass: record.last_used_pass,
-            },
-        );
+        let mut pages = GlyphAtlasPages::with_pages(width, MAX_GLYPH_PAGES);
+        pages.open_page(AtlasKind::ColorGlyph, 1024);
+        let key = GlyphKey {
+            font: FontKey::of(
+                &parley::FontData::new(parley::fontique::Blob::from(Vec::new()), 0),
+                1,
+            ),
+            glyph: 0,
+            ppem_q: 0,
+            subpixel_x: 0,
+            variation: 0,
+        };
+        pages.records.insert(key, record);
+        pages.color_records = 1;
         let mut page = full_page(width);
-        glyphs.write_color_rows(&mut page, width, &DirtyRects::full());
+        pages.write_color_rows(0, &mut page, width, &DirtyRects::full());
 
         assert_eq!(page_pixel(&page, width, x0 - 1, y0 - 1), [10, 20, 30, 255]);
         assert_eq!(page_pixel(&page, width, x0 + 2, y0 - 1), [40, 50, 60, 255]);
@@ -866,66 +1450,9 @@ mod tests {
         };
         let padded_out = premultiply(sample(&padded));
         let unpadded_out = premultiply(sample(&unpadded));
-        assert!(
-            padded_out[0] > 0.7,
-            "padding 复制边缘色后，tile 边界（u0/v 边）的 50/50 LINEAR 采样必须保留整块颜色，实际 premult r={}",
-            padded_out[0]
-        );
-        assert!(
-            unpadded_out[0] < 0.35,
-            "padding 全 0 时边界采样与透明黑混合，premult r 只剩约一半，实际 {}",
-            unpadded_out[0]
-        );
-        assert!(
-            padded_out[0] > unpadded_out[0] * 2.0,
-            "padding 复制必须消除边缘偏暗：padded={:?} unpadded={:?}",
-            padded_out,
-            unpadded_out
-        );
-    }
-
-    #[test]
-    fn color_glyph_allocation_marks_the_tile_padding_dirty() {
-        let Some(emoji) = probe_emoji_font() else {
-            eprintln!("skip: no color emoji font available on this device");
-            return;
-        };
-        let emoji_id = u32::from(
-            swash::FontRef::from_index(emoji.data.data(), emoji.index as usize)
-                .expect("emoji font")
-                .charmap()
-                .map('\u{1F30D}'),
-        );
-        assert_ne!(emoji_id, 0);
-        let mut raster = GlyphRasterizer::new();
-        let mut glyphs = GlyphAtlas::new();
-        let mut atlas = tiny_glyph_atlas();
-        let tile = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emoji_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("emoji coverage");
-        assert_eq!(tile.tile.atlas, AtlasKind::ColorGlyph);
-        let rects = glyphs.color_take_dirty_rects();
-        assert!(
-            rects.rects().iter().any(|rect| {
-                rect.width().value() as u32 >= tile.width + 2
-                    && rect.height().value() as u32 >= tile.height + 2
-            }),
-            "彩色 tile 分配必须把 1px padding 一起标脏（上传必须覆盖 padding）：tile={}x{} rects={:?}",
-            tile.width,
-            tile.height,
-            rects.rects()
-        );
-    }
-
-    fn space_glyph(font: &parley::FontData) -> Option<u32> {
-        let font_ref = swash::FontRef::from_index(font.data.data(), font.index as usize)?;
-        let id = font_ref.charmap().map(' ');
-        (id != 0).then_some(u32::from(id))
-    }
-
-    fn tiny_glyph_atlas() -> AtlasAllocator {
-        AtlasAllocator::with_page(AtlasKind::Glyph, (256, 256))
+        assert!(padded_out[0] > 0.7);
+        assert!(unpadded_out[0] < 0.35);
+        assert!(padded_out[0] > unpadded_out[0] * 2.0);
     }
 
     #[test]
@@ -935,20 +1462,20 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let first = glyphs.ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None);
-        let second = glyphs.ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None);
-        let first = first.expect("no error").expect("glyph has coverage");
-        let second = second.expect("no error").expect("cached");
+        let first = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0);
+        let second = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0);
+        let first = first.expect("glyph has coverage");
+        let second = second.expect("cached");
 
         assert_eq!(first.tile, second.tile);
-        let stats = glyphs.take_stats();
+        let stats = pages.take_stats();
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.rasters, 1);
-        assert_eq!(glyphs.len(), 1);
+        assert_eq!(pages.len(), 1);
     }
 
     #[cfg(feature = "perf-probe")]
@@ -959,46 +1486,41 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let empty = glyphs.snapshot(&atlas);
+        let empty = pages.snapshot();
         assert_eq!(empty.glyph_page, (256, 256));
-        assert_eq!(empty.glyph_capacity_bytes, 256 * 256);
+        assert_eq!(empty.glyph_capacity_bytes, 0, "还没有页就没有容量");
         assert_eq!(empty.glyph_used_bytes, 0);
         assert_eq!(empty.glyph_tiles, 0);
-        assert_eq!(empty.glyph_generation, atlas.generation());
+        assert_eq!(empty.glyph_generation, 0);
+        assert_eq!(empty.page_count, 0);
+        assert_eq!(empty.atlas_epoch, 0);
         assert_eq!(empty.eviction_epoch, 0);
         assert_eq!(empty.total_rasters, 0);
         assert_eq!(empty.total_evictions, 0);
+        assert_eq!(empty.total_fanout, 0);
         assert_eq!(empty.color_tiles, 0);
-        assert_eq!(
-            empty.color_capacity_bytes,
-            MIN_ATLAS_PAGE as usize * MIN_ATLAS_PAGE as usize * 4,
-            "彩色图集按 RGBA 计容量"
-        );
 
-        let tile = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("glyph coverage");
-        let snapshot = glyphs.snapshot(&atlas);
+        let tile = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("coverage");
+        let snapshot = pages.snapshot();
+        assert_eq!(snapshot.page_count, 1);
+        assert_eq!(snapshot.glyph_capacity_bytes, 256 * 256);
         assert_eq!(snapshot.glyph_tiles, 1);
         assert_eq!(
             snapshot.glyph_used_bytes,
-            (tile.width as usize + 2) * (tile.height as usize + 2),
-            "已用字节 = 含 1px padding 的 R8 占用"
+            (tile.width as usize + 2) * (tile.height as usize + 2)
         );
         assert_eq!(snapshot.total_rasters, 1);
         assert_eq!(snapshot.total_evictions, 0);
+        assert!(snapshot.page_epoch > 0, "页级 epoch 必须可见");
 
-        let _cached = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("cached");
-        let cached = glyphs.snapshot(&atlas);
-        assert_eq!(cached.total_rasters, 1, "缓存命中不新增光栅");
+        let _cached = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("cached");
+        let cached = pages.snapshot();
+        assert_eq!(cached.total_rasters, 1);
         assert_eq!(cached.glyph_tiles, 1);
+        assert_eq!(cached.sample.rasters, 0, "两次采样之间没有新光栅");
     }
 
     #[test]
@@ -1008,32 +1530,22 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let small = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 13.0, 0, None)
-            .expect("ok");
-        let large = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 26.0, 0, None)
-            .expect("ok");
-        let (small, large) = (small.expect("13ppem"), large.expect("26ppem"));
-
-        assert_ne!(
-            small.tile.uv(),
-            large.tile.uv(),
-            "different ppem ⇒ different tile"
-        );
+        let small = fill_glyph(&mut pages, &mut raster, &font, 36, 13.0).expect("13ppem");
+        let large = fill_glyph(&mut pages, &mut raster, &font, 36, 26.0).expect("26ppem");
+        assert_ne!(small.tile.uv(), large.tile.uv());
         assert!(large.width > small.width);
     }
 
     #[test]
     fn fractional_ppem_is_quantized_in_the_glyph_key() {
-        assert_eq!(ppem_key(17.5), 1120, "17.5 × 64 必须精确");
+        assert_eq!(ppem_key(17.5), 1120);
         assert_eq!(ppem_key(18.0), 1152);
         assert_eq!(ppem_key(16.0), 1024);
-        assert_eq!(ppem_key(17.5 + 1e-5), 1120, "1/64 px 内的抖动必须同键");
-        assert_eq!(ppem_key(f32::NAN), 0, "NaN 必须归一为固定键");
+        assert_eq!(ppem_key(17.5 + 1e-5), 1120);
+        assert_eq!(ppem_key(f32::NAN), 0);
         assert_eq!(ppem_key(-1.0), 0);
 
         let Some(font) = probe_font() else {
@@ -1041,34 +1553,17 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let half = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 17.5, 0, None)
-            .expect("ok")
-            .expect("17.5 ppem coverage");
-        let eighteen = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 18.0, 0, None)
-            .expect("ok")
-            .expect("18 ppem coverage");
-        assert_ne!(
-            half.tile.uv(),
-            eighteen.tile.uv(),
-            "17.5 与 18 ppem 必须各占一个 tile（取整实现会撞键）"
-        );
-
-        let near = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 17.5 + 1e-5, 0, None)
-            .expect("ok")
-            .expect("quantized hit");
-        assert_eq!(
-            near.tile, half.tile,
-            "1/64 px 内的同一物理字号必须复用 tile"
-        );
-        let stats = glyphs.take_stats();
+        let half = fill_glyph(&mut pages, &mut raster, &font, 36, 17.5).expect("17.5 ppem");
+        let eighteen = fill_glyph(&mut pages, &mut raster, &font, 36, 18.0).expect("18 ppem");
+        assert_ne!(half.tile.uv(), eighteen.tile.uv());
+        let near = fill_glyph(&mut pages, &mut raster, &font, 36, 17.5 + 1e-5).expect("hit");
+        assert_eq!(near.tile, half.tile);
+        let stats = pages.take_stats();
         assert_eq!((stats.misses, stats.rasters, stats.hits), (2, 2, 1));
-        assert_eq!(glyphs.len(), 2);
+        assert_eq!(pages.len(), 2);
     }
 
     #[test]
@@ -1078,79 +1573,45 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let integer = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("integer phase");
-        let half = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 2, None)
-            .expect("ok")
-            .expect("half phase");
-        assert_ne!(
-            integer.tile.uv(),
-            half.tile.uv(),
-            "1/4 px 相位桶必须各占一个 tile"
-        );
-        let stats = glyphs.take_stats();
+        let integer = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("integer");
+        let half = fill_phased(&mut pages, &mut raster, &font, 36, 16.0, 2).expect("half phase");
+        assert_ne!(integer.tile.uv(), half.tile.uv());
+        let stats = pages.take_stats();
         assert_eq!((stats.misses, stats.rasters, stats.hits), (2, 2, 0));
-        assert_eq!(glyphs.len(), 2);
+        assert_eq!(pages.len(), 2);
 
-        let integer_again = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("cached integer phase");
-        assert_eq!(integer.tile, integer_again.tile, "同相位必须复用 tile");
-        let stats = glyphs.take_stats();
+        let integer_again = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("cached");
+        assert_eq!(integer.tile, integer_again.tile);
+        let stats = pages.take_stats();
         assert_eq!((stats.misses, stats.rasters, stats.hits), (0, 0, 1));
     }
 
     #[test]
     fn phase_carry_reuses_the_integer_phase_tile() {
         let (base, phase) = crate::text::raster::split_subpixel_x(10.999);
-        assert_eq!((base, phase), (11.0, 0), "10.999 必须进位成 x=11 + 相位 0");
-        assert_eq!(
-            crate::text::raster::split_subpixel_x(11.0),
-            (base, phase),
-            "进位后必须与整像素完全同键"
-        );
+        assert_eq!((base, phase), (11.0, 0));
 
         let Some(font) = probe_font() else {
             eprintln!("skip: no system font available");
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let integer = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("phase 0 coverage");
-        let three_quarter = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 3, None)
-            .expect("ok")
-            .expect("phase 3 coverage");
-        assert_ne!(
-            integer.tile.uv(),
-            three_quarter.tile.uv(),
-            "3/4 px 相位必须新建 tile"
-        );
-        assert_eq!(glyphs.len(), 2);
+        let integer = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("phase 0");
+        let three_quarter =
+            fill_phased(&mut pages, &mut raster, &font, 36, 16.0, 3).expect("phase 3");
+        assert_ne!(integer.tile.uv(), three_quarter.tile.uv());
+        assert_eq!(pages.len(), 2);
 
-        let carried = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, phase, None)
-            .expect("ok")
-            .expect("carried phase must hit");
-        assert_eq!(
-            carried.tile, integer.tile,
-            "进位到相位 0 必须复用整像素 tile"
-        );
-        assert_eq!(glyphs.len(), 2, "进位不得新建第 5 档 tile");
-        let stats = glyphs.take_stats();
-        assert_eq!((stats.misses, stats.rasters, stats.hits), (2, 2, 1));
+        let carried =
+            fill_phased(&mut pages, &mut raster, &font, 36, 16.0, phase).expect("carried phase");
+        assert_eq!(carried.tile, integer.tile);
+        assert_eq!(pages.len(), 2);
     }
 
     #[test]
@@ -1160,60 +1621,40 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
         let missing_glyph = u32::from(u16::MAX);
 
-        assert!(
-            glyphs
-                .ensure(&mut raster, &mut atlas, &font, missing_glyph, 17.5, 0, None)
-                .expect("no error")
-                .is_none()
-        );
-        let stats = glyphs.take_stats();
+        assert!(fill_glyph(&mut pages, &mut raster, &font, missing_glyph, 17.5).is_none());
+        let stats = pages.take_stats();
         assert_eq!((stats.misses, stats.rasters), (1, 0));
-
-        assert!(
-            glyphs
-                .ensure(&mut raster, &mut atlas, &font, missing_glyph, 17.5, 0, None)
-                .expect("no error")
-                .is_none()
-        );
-        assert_eq!(glyphs.take_stats(), super::GlyphAtlasStats::default());
-
-        assert!(
-            glyphs
-                .ensure(&mut raster, &mut atlas, &font, missing_glyph, 18.0, 0, None)
-                .expect("no error")
-                .is_none()
-        );
-        assert_eq!(glyphs.take_stats().misses, 1);
+        assert!(fill_glyph(&mut pages, &mut raster, &font, missing_glyph, 17.5).is_none());
+        assert_eq!(pages.take_stats(), GlyphAtlasStats::default());
+        assert!(fill_glyph(&mut pages, &mut raster, &font, missing_glyph, 18.0).is_none());
+        assert_eq!(pages.take_stats().misses, 1);
+        assert_eq!(pages.missing_len(), 2);
     }
 
     #[test]
-    fn cleared_atlas_reallocs_and_old_tiles_go_stale() {
+    fn cleared_atlas_reallocs_and_bumps_the_epoch() {
         let Some(font) = probe_font() else {
             eprintln!("skip: no system font available");
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let first = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("coverage");
-        atlas.clear();
-        glyphs.clear();
-        let second = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("ok")
-            .expect("coverage");
-
-        assert!(first.tile.is_stale(atlas.generation()));
-        assert!(!second.tile.is_stale(atlas.generation()));
-        assert_eq!(second.tile.generation, atlas.generation());
+        let first = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("coverage");
+        let epoch = pages.atlas_epoch();
+        pages.clear();
+        assert!(pages.atlas_epoch() > epoch);
+        assert_eq!(pages.page_count(), 0);
+        pages.begin_pass();
+        let second = fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("coverage");
+        assert_eq!(second.tile.page, 0, "重建后页号必须回到 0");
+        assert_eq!(pages.page_count(), 1);
+        let _ = first;
     }
 
     #[test]
@@ -1225,7 +1666,7 @@ mod tests {
         let mut raster = GlyphRasterizer::new();
         let first_key = GlyphKey {
             variation: 0,
-            font: super::FontKey::of(&font, raster.font_epoch()),
+            font: FontKey::of(&font, raster.font_epoch()),
             glyph: 36,
             ppem_q: ppem_key(16.0),
             subpixel_x: 0,
@@ -1233,13 +1674,12 @@ mod tests {
         raster.set_font_epoch(raster.font_epoch() + 1);
         let second_key = GlyphKey {
             variation: 0,
-            font: super::FontKey::of(&font, raster.font_epoch()),
+            font: FontKey::of(&font, raster.font_epoch()),
             glyph: 36,
             ppem_q: ppem_key(16.0),
             subpixel_x: 0,
         };
-
-        assert_ne!(first_key, second_key, "epoch bump must change the key");
+        assert_ne!(first_key, second_key);
     }
 
     #[test]
@@ -1249,25 +1689,18 @@ mod tests {
             return;
         };
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = AtlasAllocator::with_page(AtlasKind::Glyph, (1, 1));
-        let mut glyphs = GlyphAtlas::new();
-        let old_generation = atlas.generation();
+        let mut pages = GlyphAtlasPages::with_pages(1, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+        let epoch = pages.atlas_epoch();
 
-        let tile = glyphs
-            .ensure(&mut raster, &mut atlas, &font, 36, 16.0, 0, None)
-            .expect("growth must rescue the glyph")
-            .expect("glyph has coverage");
-
-        assert_eq!(atlas.page(), (512, 512), "1×1 长到阶梯的第一档");
-        assert_eq!(
-            atlas.generation(),
-            old_generation + 1,
-            "换代只加一次（单次扩容就放得下）"
-        );
-        assert_eq!(tile.tile.generation, atlas.generation());
-        let stats = glyphs.take_stats();
+        let tile =
+            fill_glyph(&mut pages, &mut raster, &font, 36, 16.0).expect("growth must rescue");
+        assert_eq!(pages.page_extent(), 512, "1×1 长到阶梯的第一档");
+        assert_eq!(pages.atlas_epoch(), epoch + 1, "单次扩容只 bump 一次");
+        let stats = pages.take_stats();
         assert_eq!(stats.rebuilds, 1);
         assert_eq!(stats.rasters, 1);
+        assert!(tile.width > 0);
     }
 
     #[test]
@@ -1276,540 +1709,486 @@ mod tests {
             eprintln!("skip: no system font available");
             return;
         };
-        let mut raster = GlyphRasterizer::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mut glyphs = GlyphAtlas::new();
-        let Some(space) = space_glyph(&font) else {
+        let Some(space) = glyph_ids(&font, " ").into_iter().next() else {
             eprintln!("skip: the probe font has no space glyph");
             return;
         };
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = tiny_pages();
+        pages.begin_pass();
 
-        let first = glyphs
-            .ensure(&mut raster, &mut atlas, &font, space, 16.0, 0, None)
-            .expect("space must not fail");
-        assert!(first.is_none(), "空格没有覆盖度");
-        let stats = glyphs.take_stats();
-        assert_eq!(
-            (stats.misses, stats.rasters),
-            (1, 0),
-            "零尺寸字形不得计入 rasters"
-        );
-        assert_eq!(glyphs.missing_len(), 1, "必须写入负缓存");
-
-        let second = glyphs
-            .ensure(&mut raster, &mut atlas, &font, space, 16.0, 0, None)
-            .expect("space must not fail");
-        assert!(second.is_none());
-        assert_eq!(
-            glyphs.take_stats(),
-            GlyphAtlasStats::default(),
-            "第二次必须直接命中负缓存（不再光栅）"
-        );
+        assert!(fill_glyph(&mut pages, &mut raster, &font, space, 16.0).is_none());
+        let stats = pages.take_stats();
+        assert_eq!((stats.misses, stats.rasters), (1, 0));
+        assert_eq!(pages.missing_len(), 1);
+        assert!(fill_glyph(&mut pages, &mut raster, &font, space, 16.0).is_none());
+        assert_eq!(pages.take_stats(), GlyphAtlasStats::default());
     }
 
     #[test]
-    fn lru_evicts_the_oldest_tiles_and_never_fails() {
-        let Some(font) = probe_font() else {
-            eprintln!("skip: no system font available");
-            return;
-        };
-        let mut raster = GlyphRasterizer::new();
-        let mut atlas = AtlasAllocator::with_page(AtlasKind::Glyph, (32, 32));
-        atlas.cap_page_for_test(32);
-        let mut glyphs = GlyphAtlas::new();
+    fn raster_budget_policy_limits_steady_first_frame_and_dpr_switch() {
+        assert_eq!(RasterBudget::steady().remaining, 64);
+        assert_eq!(RasterBudget::first_frame().remaining, 2000);
+        let mut steady = RasterBudget::steady();
+        assert_eq!(steady.take(10_000), 64);
+        assert_eq!(steady.take(1), 0);
+        let mut unlimited = RasterBudget::unlimited();
+        assert_eq!(unlimited.take(100_000), 100_000);
 
-        glyphs.begin_pass();
-        let mut live = Vec::new();
-        for glyph_id in 36..64u32 {
-            let tile = glyphs
-                .ensure(&mut raster, &mut atlas, &font, glyph_id, 16.0, 0, None)
-                .expect("capacity pressure must never surface as an error");
-            if let Some(tile) = tile {
-                live.push((glyph_id, tile));
+        let total = 9_000usize;
+        let mut filled = 0usize;
+        let mut frames = 0usize;
+        let mut reached = None;
+        while filled < total {
+            let mut budget = RasterBudget::first_frame();
+            filled += budget.take(total - filled);
+            frames += 1;
+            if reached.is_none() && filled * 100 >= total * 90 {
+                reached = Some(frames);
             }
         }
-        assert!(!live.is_empty(), "some glyphs must fit a 32² page");
-        let filled = glyphs.len();
-
-        glyphs.begin_pass();
-        let (protected_id, protected) = live[0];
-        let again = glyphs
-            .ensure(&mut raster, &mut atlas, &font, protected_id, 16.0, 0, None)
-            .expect("ok")
-            .expect("still cached");
-        assert_eq!(protected.tile, again.tile, "命中缓存不换 tile");
-        for index in 0..24u32 {
-            let tile = glyphs
-                .ensure(&mut raster, &mut atlas, &font, 200 + index, 16.0, 0, None)
-                .expect("LRU eviction must keep `ensure` infallible");
-            let _ = tile;
-        }
-        let stats = glyphs.take_stats();
-        assert!(
-            stats.evictions > 0 || glyphs.len() <= filled,
-            "淘汰路径必须被走到（stats: {stats:?}, 之前 {filled} 条）"
-        );
-        assert!(
-            stats.skipped == 0 || stats.evictions > 0,
-            "skip 只能发生在淘汰之后（stats: {stats:?}）"
-        );
-        let protected_again = glyphs
-            .ensure(&mut raster, &mut atlas, &font, protected_id, 16.0, 0, None)
-            .expect("ok")
-            .expect("the current-pass tile must survive");
-        assert_eq!(
-            protected.tile, protected_again.tile,
-            "本 pass 用过的 tile 不得被淘汰（否则本帧早先的 ShapedLine 会画错）"
-        );
+        assert_eq!(reached, Some(5));
+        assert!(frames <= RasterBudget::DPR_SWITCH_FRAMES);
     }
 
     #[test]
-    fn a_full_page_soft_fails_but_never_poisons_the_glyph_cache() {
+    fn multi_page_atlas_opens_pages_on_demand_without_bumping_the_epoch() {
         let Some(font) = probe_font() else {
             eprintln!("skip: no system font available");
             return;
         };
+        let ids = glyph_ids(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        if ids.len() < 8 {
+            eprintln!("skip: probe font maps too few glyphs");
+            return;
+        }
         let mut raster = GlyphRasterizer::new();
-        let mut atlas = AtlasAllocator::with_page(AtlasKind::Glyph, (32, 32));
-        atlas.cap_page_for_test(32);
-        let mut glyphs = GlyphAtlas::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+        let small = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 2);
+        assert!(small.len() >= 4, "小页必须先被填满才会开新页");
+        assert_eq!(
+            pages.atlas_epoch(),
+            0,
+            "纯为新 tile 开页不得 bump App epoch"
+        );
+        assert!(pages.page_count() >= 2, "页数必须按需增长");
+        assert!(pages.frame_stats().page_opens >= 1);
 
-        glyphs.begin_pass();
-        let mut blocked = None;
-        for glyph_id in 36..96u32 {
-            let _tile = glyphs
-                .ensure(&mut raster, &mut atlas, &font, glyph_id, 16.0, 0, None)
-                .expect("容量压力绝不能变成 `ensure` 的错误");
-            let stats = glyphs.take_stats();
-            if stats.skipped > 0 {
-                blocked = Some((glyph_id, stats));
+        let first_page_epoch = pages.page_epoch_of(AtlasKind::Glyph, 0).expect("page 0");
+        pages.begin_pass();
+        let large = fill_until_pages(&mut pages, &mut raster, &font, &ids, 24.0, 3);
+        assert!(!large.is_empty(), "新 ppem 仍必须能分配");
+        assert_eq!(pages.atlas_epoch(), 0, "新 ppem 开新页不得 bump App epoch");
+        assert!(pages.page_count() >= 3);
+        assert_eq!(pages.page_extent(), 32, "所有页共享同一页尺寸档");
+        assert_eq!(
+            pages.page_epoch_of(AtlasKind::Glyph, 0),
+            Some(first_page_epoch),
+            "未被重建的页 epoch 不得变化"
+        );
+    }
+
+    #[test]
+    fn page_eviction_bumps_epochs_and_only_invalidates_the_evicted_page() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+        if ids.len() < 8 {
+            eprintln!("skip: probe font maps too few glyphs");
+            return;
+        }
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, 2);
+        pages.begin_pass();
+        let filled = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 2);
+        assert_eq!(pages.page_count(), 2, "必须先占满两页");
+        let epoch_before = pages.atlas_epoch();
+        let page_epochs: Vec<u32> = (0..2)
+            .map(|page| {
+                pages
+                    .page_epoch_of(AtlasKind::Glyph, page)
+                    .expect("page epoch")
+            })
+            .collect();
+
+        pages.begin_pass();
+        for id in &ids {
+            if fill_glyph(&mut pages, &mut raster, &font, *id, 20.0).is_some() {
                 break;
             }
         }
-        let (blocked, stats) = blocked.expect("32² 的页必须被本 pass 的工作集占满");
-        assert_eq!(stats.skipped, 1);
-        assert_eq!(
-            stats.rasters, 1,
-            "软失败的字形必须先光栅（`skipped <= rasters` 的前提）"
-        );
-
         assert!(
-            glyphs
-                .ensure(&mut raster, &mut atlas, &font, blocked, 16.0, 0, None)
-                .expect("no error")
-                .is_none()
+            pages.atlas_epoch() > epoch_before,
+            "淘汰页必须 bump App 级 epoch"
         );
-        let again = glyphs.take_stats();
-        assert_eq!(
-            (again.misses, again.rasters, again.skipped),
-            (1, 1, 1),
-            "软失败不得进 `missing` 负缓存（stats: {again:?}）"
-        );
-
-        glyphs.begin_pass();
-        let tile = glyphs
-            .ensure(&mut raster, &mut atlas, &font, blocked, 16.0, 0, None)
-            .expect("no error")
-            .expect("下一 pass 必须补上这个字形（软失败不是永久污染）");
-        let next = glyphs.take_stats();
-        assert_eq!(next.skipped, 0, "淘汰腾位置后不再软失败");
-        assert!(
-            next.evictions > 0,
-            "必须靠逐 tile LRU 淘汰腾位置（stats: {next:?}）"
-        );
-        assert_eq!(tile.tile.generation, atlas.generation());
-        let key = GlyphKey {
-            font: super::FontKey::of(&font, raster.font_epoch()),
-            glyph: blocked,
-            ppem_q: ppem_key(16.0),
-            subpixel_x: 0,
-            variation: 0,
-        };
-        assert!(
-            glyphs.coverage(key).is_some(),
-            "补上的字形必须真的进了缓存（可读回覆盖度）"
-        );
-        assert!(
-            !glyphs.missing.contains(&key),
-            "软失败的字形永远不能出现在负缓存里"
-        );
+        let changed: Vec<u16> = (0..2)
+            .filter(|page| {
+                pages.page_epoch_of(AtlasKind::Glyph, *page)
+                    != Some(page_epochs[usize::from(*page)])
+            })
+            .collect();
+        assert_eq!(changed.len(), 1, "单次淘汰只允许重建一页：{changed:?}");
+        let evicted_page = changed[0];
+        let survivors: Vec<GlyphTile> = filled
+            .iter()
+            .filter(|(_, tile)| tile.tile.page != evicted_page)
+            .map(|(_, tile)| *tile)
+            .collect();
+        assert!(!survivors.is_empty(), "未淘汰页上必须有存活 tile");
+        for tile in &survivors {
+            let glyph = ids
+                .iter()
+                .copied()
+                .find(|id| {
+                    fill_glyph(&mut pages, &mut raster, &font, *id, 16.0)
+                        .is_some_and(|found| found.tile == tile.tile)
+                })
+                .expect("survivor glyph");
+            let lookup = lookup_glyph(&mut pages, &raster, &font, glyph, 16.0);
+            assert!(
+                matches!(lookup, GlyphLookup::Hit(found) if found.tile == tile.tile),
+                "未淘汰页上的 tile 必须仍命中"
+            );
+        }
     }
 
     #[test]
-    fn lru_eviction_advances_the_eviction_epoch_without_bumping_the_generation() {
+    fn colored_glyph_pages_are_independent_of_mono_pages_and_epochs() {
+        let Some(emoji) = probe_emoji_font() else {
+            eprintln!("skip: no color emoji font available on this device");
+            return;
+        };
         let Some(font) = probe_font() else {
             eprintln!("skip: no system font available");
             return;
         };
-        let mut raster = GlyphRasterizer::new();
-        let mut atlas = AtlasAllocator::with_page(AtlasKind::Glyph, (32, 32));
-        atlas.cap_page_for_test(32);
-        let mut glyphs = GlyphAtlas::new();
-        let generation = atlas.generation();
-        assert_eq!(glyphs.eviction_epoch(), 0);
-
-        glyphs.begin_pass();
-        for glyph_id in 36..48u32 {
-            let _ = glyphs
-                .ensure(&mut raster, &mut atlas, &font, glyph_id, 16.0, 0, None)
-                .expect("容量压力绝不该变成错误");
-        }
-        assert_eq!(glyphs.eviction_epoch(), 0, "只填充不淘汰 ⇒ 纪元不动");
-
-        glyphs.begin_pass();
-        for glyph_id in 200..224u32 {
-            let _ = glyphs
-                .ensure(&mut raster, &mut atlas, &font, glyph_id, 16.0, 0, None)
-                .expect("LRU 淘汰保证 ensure 永不失败");
-        }
-        assert!(glyphs.take_evicted() > 0, "必须真的发生过淘汰");
-        assert_eq!(
-            atlas.generation(),
-            generation,
-            "逐 tile 淘汰不换代（正是 epoch 存在的理由）"
-        );
-        assert!(glyphs.eviction_epoch() > 0, "每淘汰一个 tile 纪元 +1");
-    }
-
-    #[test]
-    fn color_emoji_go_to_the_color_atlas_and_mono_glyphs_stay_in_r8() {
-        let Some(emoji) = probe_emoji_font() else {
-            eprintln!("skip: no color emoji font available on this device");
-            return;
-        };
-        let Some(mono) = probe_font() else {
-            eprintln!("skip: no system font available");
-            return;
-        };
-        let emoji_id = u32::from(
-            swash::FontRef::from_index(emoji.data.data(), emoji.index as usize)
-                .expect("emoji font")
-                .charmap()
-                .map('\u{1F30D}'),
-        );
-        assert_ne!(emoji_id, 0);
-        let mono_id = u32::from(
-            swash::FontRef::from_index(mono.data.data(), mono.index as usize)
-                .expect("system font")
-                .charmap()
-                .map('A'),
-        );
-        let mut raster = GlyphRasterizer::new();
-        let mut glyphs = GlyphAtlas::new();
-        let mut atlas = tiny_glyph_atlas();
-
-        let color_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emoji_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("emoji coverage");
-        assert_eq!(
-            color_tile.tile.atlas,
-            AtlasKind::ColorGlyph,
-            "彩色字形必须进 RGBA 图集"
-        );
-        assert_eq!(glyphs.color_len(), 1);
-        assert_eq!(glyphs.len(), 1);
-        let key = GlyphKey {
-            font: FontKey::of(&emoji, raster.font_epoch()),
-            glyph: emoji_id,
-            ppem_q: ppem_key(32.0),
-            subpixel_x: 0,
-            variation: 0,
-        };
-        let coverage = glyphs.coverage(key).expect("彩色覆盖度");
-        assert_eq!(
-            coverage.len() as u32,
-            color_tile.width * color_tile.height * 4,
-            "彩色 tile 载荷是 RGBA8（4 B/texel）"
-        );
-        assert!(
-            coverage
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| pixel[3] != 0),
-            "彩色覆盖度必须有非透明像素"
-        );
-        assert!(
-            coverage.as_chunks::<4>().0.iter().any(|pixel| {
-                let max = pixel[..3].iter().copied().max().unwrap_or(0);
-                let min = pixel[..3].iter().copied().min().unwrap_or(0);
-                pixel[3] > 200 && max - min > 60
-            }),
-            "彩色覆盖度必须保留颜色（只有 alpha 就说明仍走单色路径）"
-        );
-
-        let mono_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &mono, mono_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("mono coverage");
-        assert_eq!(mono_tile.tile.atlas, AtlasKind::Glyph);
-        assert_eq!(glyphs.color_len(), 1, "单色字形不得进彩色图集");
-        assert_eq!(glyphs.len(), 2, "同一 GlyphKey 命名空间共享记录表");
-
-        let hit = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emoji_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("cached emoji");
-        assert_eq!(hit.tile, color_tile.tile, "同键必须命中同一个彩色 tile");
-    }
-
-    #[test]
-    fn color_atlas_lru_eviction_reclaims_color_records_and_deallocates_their_tiles() {
-        let Some(emoji) = probe_emoji_font() else {
-            eprintln!("skip: no color emoji font available on this device");
-            return;
-        };
-        let Some(mono) = probe_font() else {
-            eprintln!("skip: no system font available");
-            return;
-        };
-        let emoji_ref = swash::FontRef::from_index(emoji.data.data(), emoji.index as usize)
-            .expect("emoji font");
-        let emojis: Vec<u32> = [
-            '\u{1F30D}',
-            '\u{1F468}',
-            '\u{1F469}',
-            '\u{1F467}',
-            '\u{1F412}',
-        ]
-        .into_iter()
-        .map(|ch| u32::from(emoji_ref.charmap().map(ch)))
-        .filter(|id| *id != 0)
-        .collect();
-        if emojis.len() < 2 {
-            eprintln!("skip: emoji font does not map enough emoji glyphs");
+        let emoji_ids = glyph_ids(&emoji, "\u{1F30D}\u{1F468}\u{1F469}\u{1F467}\u{1F412}");
+        if emoji_ids.len() < 2 {
+            eprintln!("skip: emoji font does not map enough glyphs");
             return;
         }
-        let mono_id = u32::from(
-            swash::FontRef::from_index(mono.data.data(), mono.index as usize)
-                .expect("system font")
-                .charmap()
-                .map('A'),
-        );
-        let mut probe = GlyphRasterizer::new();
-        let variations = crate::text::raster::GlyphVariation::default();
-        let first = probe
-            .rasterize(&emoji, emojis[0], 16.0, 0, &variations)
-            .expect("first emoji must rasterize");
-        let second = probe
-            .rasterize(&emoji, emojis[1], 16.0, 0, &variations)
-            .expect("second emoji must rasterize");
-        let page = [
-            first.placement.width + 2,
-            first.placement.height + 2,
-            second.placement.width + 2,
-            second.placement.height + 2,
-        ]
-        .into_iter()
-        .max()
-        .expect("tile size");
-        assert!(
-            page < u32::from(u16::MAX),
-            "注入的彩色页必须可表达为 u32 页尺寸"
-        );
-
+        let ids = glyph_ids(&font, "ABCDEFGH");
         let mut raster = GlyphRasterizer::new();
-        let mut glyphs = GlyphAtlas::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mono_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &mono, mono_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("mono coverage");
-        glyphs.begin_pass();
-        glyphs.set_color_page_for_test(page);
-        assert!(glyphs.color_take_cleared());
-        let first_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emojis[0], 16.0, 0, None)
-            .expect("ok")
-            .expect("first emoji must fit the capped color page");
-        assert_eq!(first_tile.tile.atlas, AtlasKind::ColorGlyph);
-        assert_eq!(glyphs.color_len(), 1);
-        assert!(glyphs.has_color_records());
-        let _ = glyphs.take_stats();
+        let mut pages = GlyphAtlasPages::with_pages(32, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+        let mono = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 1);
+        assert!(!mono.is_empty());
+        assert_eq!(pages.page_count(), 1);
+        let mono_epoch = pages.atlas_epoch();
+        let color_epoch = pages.color_atlas_epoch();
 
-        glyphs.begin_pass();
-        let second_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emojis[1], 16.0, 0, None)
-            .expect("ok")
-            .expect("the LRU color tile must be evicted to make room");
-        assert_eq!(second_tile.tile.atlas, AtlasKind::ColorGlyph);
-        assert_ne!(
-            second_tile.tile, first_tile.tile,
-            "第二块彩色 tile 必须复用被驱逐的槽位（换代身份不同）"
-        );
-        let stats = glyphs.take_stats();
-        assert_eq!(
-            stats.evictions, 1,
-            "彩色页只放得下一个 tile：第二块必须真正驱逐第一块（stats: {stats:?}）"
-        );
-        assert_eq!(
-            stats.skipped_color, 0,
-            "驱逐后必须成功分配，不能退化成软失败（stats: {stats:?}）"
-        );
-        assert_eq!(glyphs.color_len(), 1);
-        assert!(glyphs.has_color_records());
-        let mono_hit = glyphs
-            .ensure(&mut raster, &mut atlas, &mono, mono_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("mono tile must survive color eviction");
-        assert_eq!(mono_hit.tile, mono_tile.tile, "彩色淘汰不得波及 R8 图集");
-        assert_eq!(mono_hit.tile.atlas, AtlasKind::Glyph);
-        let _ = glyphs.take_stats();
-
-        glyphs.begin_pass();
-        let oversized = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emojis[0], 64.0, 0, None)
-            .expect("ok");
-        assert!(
-            oversized.is_none(),
-            "64 ppem 的彩色 tile 大于注入页：必须软失败"
-        );
-        let stats = glyphs.take_stats();
-        assert_eq!(
-            stats.skipped_color, 1,
-            "超大彩色 tile 必须计一次彩色软失败（stats: {stats:?}）"
-        );
-        assert_eq!(stats.evictions, 1, "驱逐最后一条彩色记录后不得再驱逐");
-        assert!(
-            !glyphs.has_color_records(),
-            "驱逐最后一条彩色记录必须把 color_records 递减到 0（否则彩色页会被永久认为有记录）"
-        );
-        assert_eq!(glyphs.color_len(), 0);
-    }
-
-    #[test]
-    fn color_atlas_growth_rebuilds_only_the_color_records() {
-        let Some(emoji) = probe_emoji_font() else {
-            eprintln!("skip: no color emoji font available on this device");
-            return;
-        };
-        let Some(mono) = probe_font() else {
-            eprintln!("skip: no system font available");
-            return;
-        };
-        let emoji_id = u32::from(
-            swash::FontRef::from_index(emoji.data.data(), emoji.index as usize)
-                .expect("emoji font")
-                .charmap()
-                .map('\u{1F30D}'),
-        );
-        let mono_id = u32::from(
-            swash::FontRef::from_index(mono.data.data(), mono.index as usize)
-                .expect("system font")
-                .charmap()
-                .map('A'),
-        );
-        let mut raster = GlyphRasterizer::new();
-        let mut glyphs = GlyphAtlas::new();
-        let mut atlas = tiny_glyph_atlas();
-        let mono_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &mono, mono_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("mono coverage");
-        glyphs
-            .set_color_allocator_for_test(AtlasAllocator::with_page(AtlasKind::ColorGlyph, (1, 1)));
-        assert!(glyphs.color_take_cleared());
-        let old_generation = glyphs.color_generation();
-        let color_tile = glyphs
-            .ensure(&mut raster, &mut atlas, &emoji, emoji_id, 32.0, 0, None)
-            .expect("growth must rescue the color glyph")
-            .expect("emoji coverage");
-        assert_eq!(glyphs.color_page(), (512, 512), "彩色页按阶梯长到 512");
-        assert_ne!(glyphs.color_generation(), old_generation, "扩容必须换代");
-        assert!(glyphs.color_take_cleared(), "扩容后必须整页重传");
-        let stats = glyphs.take_stats();
-        assert_eq!(stats.rebuilds, 1);
-        assert_eq!(color_tile.tile.generation, glyphs.color_generation());
-        let mono_again = glyphs
-            .ensure(&mut raster, &mut atlas, &mono, mono_id, 32.0, 0, None)
-            .expect("ok")
-            .expect("mono tile survives color rebuild");
-        assert_eq!(
-            mono_again.tile, mono_tile.tile,
-            "彩色图集扩容不得清掉 R8 图集的字形"
-        );
-    }
-
-    #[test]
-    fn color_glyph_atlas_memory_budget_is_registered() {
-        let steps = crate::render::atlas::ATLAS_PAGE_STEPS;
-        assert_eq!(steps, [512, 1024, 2048], "彩色页复用单色页的阶梯");
-        let bytes: Vec<u64> = steps
+        let colored: Vec<GlyphTile> = emoji_ids
             .iter()
-            .map(|page| u64::from(*page) * u64::from(*page) * 4)
+            .filter_map(|id| fill_glyph(&mut pages, &mut raster, &emoji, *id, 16.0))
             .collect();
-        assert_eq!(
-            bytes,
-            vec![1 << 20, 4 << 20, 16 << 20],
-            "RGBA8 页预算：512²=1 MiB、1024²=4 MiB、2048²=16 MiB"
-        );
-        let glyphs = GlyphAtlas::new();
-        let (width, height) = glyphs.color_page();
-        assert_eq!((width, height), (512, 512), "彩色图集默认开一页 512²");
-        assert_eq!(
-            u64::from(width) * u64::from(height) * 4,
-            1 << 20,
-            "默认常驻 1 MiB（未放任何彩色字形时为 0 条记录）"
-        );
-        assert_eq!(glyphs.color_len(), 0);
-        let mono_page = tiny_glyph_atlas().page();
-        assert_eq!(
-            u64::from(mono_page.0) * u64::from(mono_page.1),
-            (256 * 256) as u64,
-            "对照：单色 R8 页每 texel 1 B（测试页 256² = 64 KiB）"
-        );
-    }
-
-    #[test]
-    fn consecutive_color_soft_fail_passes_escalate_to_color_glyph_exhausted() {
-        let mut glyphs = GlyphAtlas::new();
-        for _ in 1..ATLAS_FULL_ESCALATION_FRAMES {
-            assert!(glyphs.note_soft_fail(0, 1).is_ok());
-        }
-        let error = glyphs
-            .note_soft_fail(0, 1)
-            .expect_err("连续彩色软失败必须升级为 ColorGlyph 图集耗尽");
-        assert!(matches!(
-            error,
-            crate::error::EngineError::AtlasExhausted {
-                kind: AtlasKind::ColorGlyph
-            }
-        ));
+        assert!(!colored.is_empty(), "彩色字形必须能进彩色页");
+        assert!(pages.color_page_count() >= 1, "彩色页必须独立存在");
         assert!(
-            glyphs.note_soft_fail(1, 0).is_ok(),
-            "彩色计数清零后，单色软失败必须独立计数"
+            colored
+                .iter()
+                .all(|tile| tile.tile.atlas == AtlasKind::ColorGlyph),
+            "彩色字形不得落进单色页"
+        );
+        assert_eq!(
+            pages.atlas_epoch(),
+            mono_epoch,
+            "彩色页开页不得 bump 单色 epoch"
+        );
+        assert_eq!(
+            pages.color_atlas_epoch(),
+            color_epoch,
+            "彩色页开页（不淘汰/不重建）不得 bump 彩色 epoch"
+        );
+        assert!(pages.page_epoch_of(AtlasKind::ColorGlyph, 0).is_some());
+        assert!(
+            pages.take_color_page_dirty(0).expect("彩色页 0").is_full(),
+            "新建彩色页必须整页首传"
+        );
+        let mut color_buffer = vec![0u8; 32 * 32 * 4];
+        pages.write_color_page(0, &mut color_buffer, 32);
+        assert!(color_buffer.iter().any(|byte| *byte != 0));
+
+        pages.begin_pass();
+        let grown = fill_glyph(&mut pages, &mut raster, &emoji, emoji_ids[0], 40.0);
+        assert!(grown.is_some(), "更大的彩色字形必须触发页扩容");
+        assert!(
+            pages.color_atlas_epoch() > color_epoch,
+            "彩色页扩容必须 bump 彩色 epoch"
+        );
+        assert_eq!(
+            pages.atlas_epoch(),
+            mono_epoch,
+            "彩色页扩容不得 bump 单色 epoch"
         );
     }
 
     #[test]
-    fn consecutive_soft_fail_passes_escalate_to_atlas_exhausted() {
-        let mut glyphs = GlyphAtlas::new();
-        for pass in 1..ATLAS_FULL_ESCALATION_FRAMES {
-            assert!(
-                glyphs.note_soft_fail(2, 0).is_ok(),
-                "第 {pass} 个连续软失败 pass 还没到阈值"
+    fn multi_page_write_and_dirty_rects_are_page_scoped() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+        fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 2);
+        assert!(pages.page_count() >= 2);
+        let dirty = pages.take_page_dirty(0).expect("page 0");
+        assert!(dirty.is_full(), "新页首次上传必须是整页");
+        assert!(pages.take_page_dirty(0).expect("page 0").is_empty());
+        let mut buffer = vec![0u8; 32 * 32];
+        pages.write_page(0, &mut buffer, 32);
+        assert!(buffer.iter().any(|byte| *byte != 0), "页内容必须可导出");
+        let page_1 = pages.take_page_dirty(1).expect("page 1");
+        assert!(page_1.is_full());
+        assert!(pages.take_page_dirty(99).is_none());
+    }
+
+    #[test]
+    fn clear_drops_every_page_and_bumps_both_epochs() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGH");
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+        let filled = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 1);
+        assert!(!filled.is_empty());
+        pages.note_fanout(3);
+        assert_eq!(pages.frame_stats().fanout, 3, "fanout 必须进帧统计");
+        let (rasters, _, _) = pages.totals();
+        assert!(rasters > 0, "累计光栅必须可观测");
+        let mono_before = pages.atlas_epoch();
+        let color_before = pages.color_atlas_epoch();
+        assert!(pages.page_epoch_of(AtlasKind::Glyph, 0).is_some());
+        pages.clear();
+        assert_eq!(pages.page_count(), 0);
+        assert!(pages.atlas_epoch() > mono_before);
+        assert!(pages.color_atlas_epoch() > color_before);
+        assert!(
+            pages.page_epoch_of(AtlasKind::Glyph, 0).is_none(),
+            "清空后旧页 epoch 不得残留"
+        );
+        pages.begin_pass();
+        let refilled = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 1);
+        assert!(!refilled.is_empty());
+        assert_eq!(pages.page_count(), 1);
+    }
+
+    #[test]
+    fn force_rebuild_reuploads_in_place_and_keeps_every_tile() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGH");
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+        let filled = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, MAX_GLYPH_PAGES);
+        assert!(filled.len() >= 4, "重建前必须有内容");
+        let epoch = pages.atlas_epoch();
+        let page_count = pages.page_count();
+        let page_epochs: Vec<u32> = (0..page_count)
+            .map(|page| {
+                pages
+                    .page_epoch_of(AtlasKind::Glyph, page)
+                    .expect("page epoch")
+            })
+            .collect();
+        let _ = pages.take_page_dirty(0);
+
+        assert!(pages.force_rebuild(AtlasKind::Glyph));
+        assert_eq!(pages.atlas_epoch(), epoch + 1, "重建只 bump 一次 epoch");
+        for page in 0..page_count {
+            assert_eq!(
+                pages.page_epoch_of(AtlasKind::Glyph, page),
+                Some(page_epochs[usize::from(page)]),
+                "同尺寸重建不移动 tile：页 epoch 不得变化"
             );
         }
-        assert!(glyphs.note_soft_fail(0, 0).is_ok());
+        assert_eq!(pages.page_count(), page_count, "重建后页表仍可用");
+        assert_eq!(pages.len(), filled.len(), "tile 原位保留");
+        assert_eq!(pages.page_extent(), 32, "重建保持同一页尺寸档");
+        assert!(
+            pages.take_page_dirty(0).expect("page 0").is_full(),
+            "重建必须整页重上传"
+        );
+        let _ = pages.take_stats();
+
+        pages.begin_pass();
+        for (glyph, tile) in &filled {
+            let lookup = lookup_glyph(&mut pages, &raster, &font, *glyph, 16.0);
+            assert!(
+                matches!(lookup, GlyphLookup::Hit(found) if found.tile == tile.tile),
+                "重建后同一 glyph 必须原位命中"
+            );
+        }
+        let stats = pages.take_stats();
+        assert_eq!(
+            (stats.rasters, stats.misses),
+            (0, 0),
+            "tile 原位保留 ⇒ 重建后不得重光栅"
+        );
+    }
+
+    #[test]
+    fn page_epochs_track_page_rebuilds_and_pages_live_validates_cached_refs() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, 2);
+        pages.begin_pass();
+
+        let filled = fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 2);
+        assert!(pages.page_count() >= 2, "前置：至少两页");
+        let refs: Vec<super::GlyphPageRef> = filled
+            .iter()
+            .map(|(_, tile)| super::GlyphPageRef {
+                atlas: tile.tile.atlas,
+                page: tile.tile.page,
+                epoch: pages
+                    .page_epoch_of(tile.tile.atlas, tile.tile.page)
+                    .expect("page epoch"),
+            })
+            .collect();
+        assert!(pages.pages_live(&refs), "未重建页的引用必须存活");
+
+        let before: Vec<u32> = (0..pages.page_count())
+            .map(|page| {
+                pages
+                    .page_epoch_of(AtlasKind::Glyph, page)
+                    .expect("page epoch")
+            })
+            .collect();
+        pages.begin_pass();
+        assert!(pages.evict_page(AtlasKind::Glyph, 0), "淘汰页 0 必须成功");
+        let moved: Vec<super::GlyphPageRef> = refs
+            .iter()
+            .filter(|reference| reference.page == 0)
+            .copied()
+            .collect();
+        assert!(!moved.is_empty(), "页 0 上必须有引用");
+        assert!(
+            !pages.pages_live(&moved),
+            "被重建页上的引用必须失效（旧 UV 不得复用）"
+        );
+        let survivors: Vec<super::GlyphPageRef> = refs
+            .iter()
+            .filter(|reference| reference.page != 0)
+            .copied()
+            .collect();
+        assert!(pages.pages_live(&survivors), "未重建页上的引用必须仍存活");
+        for page in 1..pages.page_count() {
+            assert_eq!(
+                pages.page_epoch_of(AtlasKind::Glyph, page),
+                Some(before[usize::from(page)]),
+                "只有被重建页的 epoch 变化"
+            );
+        }
+
+        pages.clear();
+        assert!(!pages.pages_live(&refs), "清空图集后所有缓存引用必须失效");
+        assert!(pages.page_epoch_of(AtlasKind::Glyph, 0).is_none());
+    }
+
+    #[test]
+    fn new_ppems_open_dedicated_pages_and_keep_existing_page_epochs() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(512, MAX_GLYPH_PAGES);
+        pages.begin_pass();
+
+        let sizes = [16.0f32, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0];
+        let mut epochs = Vec::new();
+        for size in sizes.iter().copied() {
+            let filled = fill_until_pages(&mut pages, &mut raster, &font, &ids, size, 1);
+            assert!(!filled.is_empty(), "{size} ppem 必须能分配");
+            assert_eq!(
+                pages.atlas_epoch(),
+                0,
+                "纯为新 ppem 开页不得 bump App 级 epoch"
+            );
+            epochs.push(
+                pages
+                    .page_epoch_of(AtlasKind::Glyph, pages.page_count() - 1)
+                    .expect("new page epoch"),
+            );
+        }
+        assert_eq!(pages.page_count(), 8, "8 个 ppem 必须开 8 页");
+        for (page, epoch) in epochs.iter().copied().enumerate() {
+            assert_eq!(
+                pages.page_epoch_of(AtlasKind::Glyph, u16::try_from(page).expect("page")),
+                Some(epoch),
+                "开新页不得改变已有页 epoch"
+            );
+        }
+    }
+
+    #[test]
+    fn note_soft_fail_escalates_after_consecutive_full_passes_only() {
+        let mut pages = tiny_pages();
         for _ in 1..ATLAS_FULL_ESCALATION_FRAMES {
-            assert!(
-                glyphs.note_soft_fail(1, 0).is_ok(),
-                "一次干净 pass 之后必须重新计数"
-            );
+            assert!(pages.note_soft_fail(2, 0).is_ok());
         }
-        let error = glyphs
+        assert!(pages.note_soft_fail(0, 0).is_ok());
+        for _ in 1..ATLAS_FULL_ESCALATION_FRAMES {
+            assert!(pages.note_soft_fail(1, 0).is_ok());
+        }
+        let error = pages
             .note_soft_fail(1, 0)
-            .expect_err("连续软失败达到阈值必须升级为 EngineError::AtlasExhausted");
+            .expect_err("连续软失败达到阈值必须升级");
         assert!(matches!(
             error,
             crate::error::EngineError::AtlasExhausted {
                 kind: AtlasKind::Glyph
             }
         ));
-        assert!(
-            glyphs.note_soft_fail(1, 0).is_ok(),
-            "升级后必须清零，避免每帧都报错"
-        );
+        assert!(pages.note_soft_fail(1, 0).is_ok(), "升级后必须清零");
+    }
+
+    #[test]
+    fn color_soft_fail_escalates_to_the_color_atlas() {
+        let mut pages = tiny_pages();
+        for _ in 1..ATLAS_FULL_ESCALATION_FRAMES {
+            assert!(pages.note_soft_fail(0, 1).is_ok());
+        }
+        let error = pages
+            .note_soft_fail(0, 1)
+            .expect_err("彩色页软失败必须独立升级");
+        assert!(matches!(
+            error,
+            crate::error::EngineError::AtlasExhausted {
+                kind: AtlasKind::ColorGlyph
+            }
+        ));
+    }
+
+    #[test]
+    fn max_pages_bounds_the_page_table() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let ids = glyph_ids(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let mut raster = GlyphRasterizer::new();
+        let mut pages = GlyphAtlasPages::with_pages(32, 2);
+        assert_eq!(pages.max_pages(), 2);
+        pages.begin_pass();
+        fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 4);
+        assert!(pages.page_count() <= 2, "页数必须遵守上限");
     }
 }

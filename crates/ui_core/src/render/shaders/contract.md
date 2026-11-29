@@ -64,15 +64,18 @@ FS 采样分支的是 `params1.z` 的 `kind`（`KIND_GLYPH = 1` / `KIND_IMAGE = 
 `KIND_COLOR_GLYPH = 8`，`KIND_QUAD = 0` / `KIND_SHADOW = 3`）。
 
 `atlas_page`（`params1.y`）：**采样哪张图集由 `params1.z`（`kind`）决定，`.y` 只是该图集
-texture array 的层号（图集页索引）**。单色字形图集与彩色字形图集都恒 1 层、页索引恒 `0`；图片图集的层数是**运行时
+texture array 的层号（图集页索引）**。三类图集统一语义：**层号 = `AtlasTile.page`（页 id 全局）**。
+单色字形页与彩色字形页都是按需页表（`paint::atlas::MAX_GLYPH_PAGES = 8`：多页由
+`text::atlas` 的页表分配，页 id 在 App 级全局、跨窗口共享；彩色页独立于单色页、epoch 独立）；
+App 持有字形页表并逐页上传，三端数组层数 = 当前页表页数（单页时层数为 1，像素与单页路径一致）。图片图集的层数是**运行时
 值**：等于 App 当前打开的资源图集页数（`render::atlas::ImageAtlasPager::page_count`，上限
 `MAX_IMAGE_PAGES = 4`），页索引 `0..page_count` 由资源层的多页分配器给出（D-9 多页图集 + LRU）。
 数组按当前页数懒创建、**只增不减**（页数增长时按新层数重建数组 + App 全量重传每个已打开层；
 没有图片时是 1 层的 1×1 占位数组，不占 16 MiB）。`MAX_IMAGE_PAGES` 只是页号 / 待上传槽的上限，
 shader 不读任何上限（层号直接来自 `params1.y`）；对非图集 kind 写 `0` 并忽略。
 彩色字形图集的**页内尺寸**与单色字形 / 图片图集共用同一增长策略：边长 512 → 1024 → 2048
-（`ATLAS_PAGE_STEPS`，上限 `MAX_ATLAS_PAGE = 2048`），恒 1 层；满页上限下的内存是
-2048²×4 B = 16 MiB（RGBA8），单色字形图集是 2048²×1 B = 4 MiB（R8）。彩色页驱逐/重建与单色
+（`ATLAS_PAGE_STEPS`，上限 `MAX_ATLAS_PAGE = 2048`）；满页上限下的内存是
+2048²×4 B = 16 MiB（RGBA8）每页，单色字形图集是 2048²×1 B = 4 MiB（R8）每页。彩色页驱逐/重建与单色
 共用同一套 LRU 与 pass 计数，图集满的软失败走 `AtlasExhausted { kind }`。
 `gradient_kind`：`NONE = 0`、`HORIZONTAL = 1`、`VERTICAL = 2`、`RADIAL = 3`。
 `clip_depth`（`params1.w`）：链长，见 §1 硬约束 4。
@@ -254,9 +257,9 @@ API 的硬件实例基址语义**互不相同**：
 | `instances`（128 B 步进） | SRV `t0`（`StructureByteStride=128`） | `device const GpuPrimitive* [[buffer(0)]]` | set 0 binding 0，std430 `readonly buffer` |
 | `clips`（48 B 步进）      | SRV `t1`                              | `[[buffer(1)]]`                            | binding 1，std430                         |
 | `root`（112 B）           | root constants `b0`（28 DWORD）       | `[[buffer(2)]]`                            | push constants `[0, 112)`                 |
-| glyph 图集（R8，1 层 array） | SRV `t2`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
+| glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t2`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
 | image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t3`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
-| color glyph 图集（RGBA8 sRGB，1 层 array） | SRV `t4`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(2)]]`（`texture2d_array<float>`） | binding 6（combined `sampler2DArray`） |
+| color glyph 图集（RGBA8 sRGB，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t4`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(2)]]`（`texture2d_array<float>`） | binding 6（combined `sampler2DArray`） |
 | sampler                   | static `s0`                           | `[[sampler(0)]]`                           | 同上                                      |
 
 三个图集 SRV 在 descriptor 表中**连续排布**且顺序固定为「单色字形（t2）→ 图片（t3）→ 彩色字形（t4）」，
@@ -264,9 +267,10 @@ shader 侧的标识符依次为 `glyph_atlas` / `image_atlas` / `color_glyph_atl
 D3D12 的 atlas descriptor table 覆盖 `t2..=t4`（3 个 SRV，`BaseShaderRegister = 2`），Vulkan/Metal
 按 binding/texture 索引一一对应。`AtlasKind` 的 CPU 索引（0/1/2）直接等于该顺序，三端无需额外映射表。
 彩色字形图集的纹理视图**必须**声明为 sRGB（`R8G8B8A8_UNORM_SRGB` / `.rgba8Unorm_srgb` / `R8G8B8A8_SRGB`），
-三个图集共享同一个 sampler 与 `params1.y = 0`（恒第 0 层）。
+三个图集共享同一个 sampler；字形与彩色字形图集的 `params1.y` 都来自 `AtlasTile.page`（页 id 全局）。
 
-图集是 **texture array**（D-9）：字形固定 1 层（恒采样 layer 0）；图片的层数 = App 当前打开的
+图集是 **texture array**（D-9）：字形图集与彩色字形图集的层数 = 各自页表页数（`1..=MAX_GLYPH_PAGES`，
+单页时为 1 层），layer = 图集页索引；图片的层数 = App 当前打开的
 图集页数（`1..=MAX_IMAGE_PAGES`；没有图片时是 1 层的 1×1 占位数组），layer = 图集页索引。
 层数**只增不减**：页数增长时数组重建为更多层且 App 重传每个已打开层；缩容会让所有窗口已有
 `AtlasTile.page` 指向不存在的层，因此永不缩容。层号是**采样坐标**（`Texture2DArray.Sample` 的 z /
@@ -342,7 +346,7 @@ resolve 附件）。`Textured` 没有覆盖率属性，其顶点写 `KYTRIX_AA_I
 | 项         | 约定                                                                                                                                           |
 |------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | UV         | `AtlasTile::uv()` 的**边**约定；**不加**半纹素偏移；三平台纹理原点都是左上、v 向下，**不做 v 翻转**；UV 的归一化基准是**该 tile 所在页**的尺寸 |
-| 采样       | 图集是 texture array：glyph 恒 `layer = 0`；image 的 `layer = params1.y`（= `AtlasTile.page`）。应用注册的静态纹理几何（`geometry.textured_*`）没有页概念，固定 `layer = 0` |
+| 采样       | 图集是 texture array：glyph 与 color glyph 的 `layer = params1.y`（= `AtlasTile.page`）；image 的 `layer = params1.y`（= `AtlasTile.page`）。应用注册的静态纹理几何（`geometry.textured_*`）没有页概念，固定 `layer = 0` |
 | glyph 图集 | `R8_UNORM`（线性覆盖度，**非** sRGB）；`out = color0 × texel.r`（4 分量同乘）                                                                  |
 | color glyph 图集 | `RGBA8` **sRGB**；纹素是 **straight alpha 的 sRGB 编码颜色**（上传方：COLR v0 输出为 sRGB 空间预乘 → CPU 反预乘；sbix/CBDT PNG 输出本就是 straight）；shader 采样后格式解码为 linear，再 `out = vec4(texel.rgb × texel.a, texel.a)` 得到 linear premultiplied。**不乘 `color0`**（彩色 emoji 保留自身颜色，与单色字形路径的 `color0` 乘算不同） |
 | image 图集 | `BGRA8` **sRGB**；纹素是 **linear-premultiplied 后 sRGB 编码**；`out = texel × color0`                                                         |

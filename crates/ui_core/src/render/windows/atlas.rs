@@ -10,7 +10,7 @@ use windows::Win32::Graphics::{
 
 use crate::{
     error::EngineError,
-    paint::atlas::{ATLAS_KINDS, AtlasKind, MAX_IMAGE_PAGES},
+    paint::atlas::{ATLAS_KINDS, AtlasKind, MAX_GLYPH_PAGES},
     render::{
         AtlasArraySpec, AtlasPageRequest,
         atlas::{DirtyRects, MAX_RESIDENT_STAGING_BYTES, RectChunk, texel_bytes},
@@ -446,7 +446,7 @@ impl PendingUpload {
 }
 
 pub(crate) struct AtlasUploads {
-    pending: [[Option<PendingUpload>; MAX_IMAGE_PAGES as usize]; 3],
+    pending: [[Option<PendingUpload>; MAX_GLYPH_PAGES as usize]; 3],
     staging: [Option<AtlasStaging>; 3],
 }
 

@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
@@ -133,14 +133,14 @@ impl TextContext {
         list
     }
 
-    pub(crate) fn shape_cached(&mut self, content: &TextContent) -> (Rc<ShapedText>, bool) {
+    pub(crate) fn shape_cached(&mut self, content: &TextContent) -> (Arc<ShapedText>, bool) {
         self.shape_cached_impl(content, true)
     }
 
     pub(crate) fn shape_cached_editable(
         &mut self,
         content: &TextContent,
-    ) -> (Rc<ShapedText>, bool) {
+    ) -> (Arc<ShapedText>, bool) {
         self.shape_cached_impl(content, false)
     }
 
@@ -148,7 +148,7 @@ impl TextContext {
         &mut self,
         content: &TextContent,
         allow_fast_path: bool,
-    ) -> (Rc<ShapedText>, bool) {
+    ) -> (Arc<ShapedText>, bool) {
         let key = if allow_fast_path {
             ShapeKey::new(content, self.font_stack_version)
         } else {
@@ -180,8 +180,8 @@ impl TextContext {
                 &content.style,
             )
         {
-            let shaped = Rc::new(ShapedText::simple(content, simple, self.font_stack_version));
-            self.cache.insert(key, Rc::clone(&shaped));
+            let shaped = Arc::new(ShapedText::simple(content, simple, self.font_stack_version));
+            self.cache.insert(key, Arc::clone(&shaped));
             return (shaped, false);
         }
         let run_families: Vec<(core::ops::Range<usize>, parley::FontFamily<'static>)> = content
@@ -197,7 +197,7 @@ impl TextContext {
         {
             self.shapes += 1;
         }
-        let shaped = Rc::new(ShapedText::shape(
+        let shaped = Arc::new(ShapedText::shape(
             &mut self.font_cx,
             &mut self.layout_cx,
             &family,
@@ -205,7 +205,7 @@ impl TextContext {
             self.font_stack_version,
             &run_families,
         ));
-        self.cache.insert(key, Rc::clone(&shaped));
+        self.cache.insert(key, Arc::clone(&shaped));
         (shaped, false)
     }
 
@@ -405,7 +405,7 @@ mod tests {
 
         assert!(!first_hit);
         assert!(second_hit, "second identical shape must reuse the cache");
-        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
         assert_eq!(context.cached_shapes(), 1);
         assert!(context.cached_bytes() > 0);
     }
@@ -481,8 +481,8 @@ mod tests {
 
         assert!(second_hit, "颜色不参与形状缓存键（红/绿共享一份快照）");
         assert!(third_hit, "对齐不参与形状缓存键");
-        assert!(std::rc::Rc::ptr_eq(&first, &second));
-        assert!(std::rc::Rc::ptr_eq(&first, &third));
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(std::sync::Arc::ptr_eq(&first, &third));
         assert_eq!(context.cached_shapes(), 1);
     }
 
@@ -570,7 +570,10 @@ mod tests {
             highlighted_again_hit,
             "同一带背景样式第二次必须命中形状缓存（键与判据必须同构）"
         );
-        assert!(std::rc::Rc::ptr_eq(&highlighted_shaped, &highlighted_again));
+        assert!(std::sync::Arc::ptr_eq(
+            &highlighted_shaped,
+            &highlighted_again
+        ));
 
         let (underlined_shaped, underlined_hit) = context.shape_cached(&underlined);
         assert!(!underlined_hit, "装饰必须进入形状缓存键");
@@ -583,7 +586,10 @@ mod tests {
             underlined_again_hit,
             "同一装饰集合第二次必须命中形状缓存（键与判据必须同构）"
         );
-        assert!(std::rc::Rc::ptr_eq(&underlined_shaped, &underlined_again));
+        assert!(std::sync::Arc::ptr_eq(
+            &underlined_shaped,
+            &underlined_again
+        ));
         assert_eq!(context.cached_shapes(), 3);
     }
 

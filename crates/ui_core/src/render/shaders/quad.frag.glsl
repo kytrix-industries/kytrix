@@ -18,10 +18,10 @@ void main() {
 
     vec4 color;
     if (kind == KYTRIX_KIND_GLYPH) {
-        float coverage = texture(glyph_atlas, vec3(v_uv, 0.0)).r;
+        float coverage = texture(glyph_atlas, vec3(v_uv, float(uint(p.params1.y)))).r;
         color = p.color0 * coverage;
     } else if (kind == KYTRIX_KIND_COLOR_GLYPH) {
-        vec4 texel = texture(color_glyph_atlas, vec3(v_uv, 0.0));
+        vec4 texel = texture(color_glyph_atlas, vec3(v_uv, float(uint(p.params1.y))));
         color = vec4(texel.rgb * texel.a, texel.a);
     } else if (kind == KYTRIX_KIND_IMAGE) {
         color = texture(image_atlas, vec3(v_uv, float(uint(p.params1.y)))) * p.color0;

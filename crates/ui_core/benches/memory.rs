@@ -13,8 +13,9 @@ use smol_str::SmolStr;
 use ui_core::{
     app::App,
     math::{LogicalSize, px},
-    node::{id::NodeId, tree::NodeTree},
+    node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
     perf::memory::{CountingAllocator, MemoryReport, TypeSize, text_slot_bytes, type_sizes},
+    text::TextStyle,
     window::WindowOptions,
 };
 
@@ -23,6 +24,7 @@ const FRAMES: usize = 3;
 const CONTAINER_MODEL_BYTES_PER_NODE: u32 = 657;
 const BOX_MODEL_BYTES_PER_NODE: u32 = 1_168;
 const MIXED_MODEL_BYTES_PER_NODE: u32 = 1_492;
+const TEXT_MODEL_BYTES_PER_NODE: u32 = MIXED_MODEL_BYTES_PER_NODE;
 const NODES_BASIS: &str =
     "NodeTree::len() 含 root：10k 夹具实测 nodes=10002（root + 窗口固定节点 + 夹具 10k）";
 const BUILD_ALLOC_BASIS: &str =
@@ -50,6 +52,12 @@ enum InvFixture {
     Boxes10k,
     Mixed10k,
     Mixed50k,
+    Containers1k,
+    Containers5k,
+    Text1kRepeat,
+    Text5kRepeat,
+    Text1kUnique,
+    Text5kUnique,
 }
 
 struct Scenario {
@@ -58,7 +66,7 @@ struct Scenario {
     model_bytes_per_node: u32,
 }
 
-const SCENARIOS: [Scenario; 4] = [
+const CORE_SCENARIOS: [Scenario; 4] = [
     Scenario {
         name: "containers_10k",
         fixture: InvFixture::Containers10k,
@@ -81,6 +89,52 @@ const SCENARIOS: [Scenario; 4] = [
     },
 ];
 
+const TEXT_SCENARIOS: [Scenario; 6] = [
+    Scenario {
+        name: "containers_1k",
+        fixture: InvFixture::Containers1k,
+        model_bytes_per_node: CONTAINER_MODEL_BYTES_PER_NODE,
+    },
+    Scenario {
+        name: "containers_5k",
+        fixture: InvFixture::Containers5k,
+        model_bytes_per_node: CONTAINER_MODEL_BYTES_PER_NODE,
+    },
+    Scenario {
+        name: "text_1k_repeat",
+        fixture: InvFixture::Text1kRepeat,
+        model_bytes_per_node: TEXT_MODEL_BYTES_PER_NODE,
+    },
+    Scenario {
+        name: "text_5k_repeat",
+        fixture: InvFixture::Text5kRepeat,
+        model_bytes_per_node: TEXT_MODEL_BYTES_PER_NODE,
+    },
+    Scenario {
+        name: "text_1k_unique",
+        fixture: InvFixture::Text1kUnique,
+        model_bytes_per_node: TEXT_MODEL_BYTES_PER_NODE,
+    },
+    Scenario {
+        name: "text_5k_unique",
+        fixture: InvFixture::Text5kUnique,
+        model_bytes_per_node: TEXT_MODEL_BYTES_PER_NODE,
+    },
+];
+
+const SETTLE_SCENARIO: Scenario = Scenario {
+    name: "settle",
+    fixture: InvFixture::Containers1k,
+    model_bytes_per_node: CONTAINER_MODEL_BYTES_PER_NODE,
+};
+
+const TEXT_PAIRS: [(&str, &str, u64); 4] = [
+    ("text_1k_repeat", "containers_1k", 1_000),
+    ("text_5k_repeat", "containers_5k", 5_000),
+    ("text_1k_unique", "containers_1k", 1_000),
+    ("text_5k_unique", "containers_5k", 5_000),
+];
+
 #[derive(Serialize)]
 struct ScenarioReport {
     scenario: &'static str,
@@ -99,6 +153,11 @@ struct ScenarioReport {
     build_alloc_basis: &'static str,
     retained_bytes: u64,
     retained_basis: &'static str,
+    atlas_capacity_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_nodes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_bytes_per_node: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -112,15 +171,19 @@ struct BenchReport {
 }
 
 fn main() {
-    let mut scenarios = Vec::with_capacity(SCENARIOS.len());
+    let mut scenarios = Vec::with_capacity(CORE_SCENARIOS.len() + TEXT_SCENARIOS.len());
     let mut text_slot = None;
-    for scenario in &SCENARIOS {
+    for scenario in CORE_SCENARIOS.iter().chain(TEXT_SCENARIOS.iter()) {
+        if scenario.name == TEXT_SCENARIOS[0].name {
+            let _ = measure(&SETTLE_SCENARIO);
+        }
         let (report, slot) = measure(scenario);
         if text_slot.is_none() {
             text_slot = slot;
         }
         scenarios.push(report);
     }
+    annotate_text_bytes(&mut scenarios);
     let text_slot_bytes = text_slot.map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX));
     let mut size_of = type_sizes();
     if let Some(bytes) = text_slot {
@@ -143,6 +206,7 @@ fn main() {
             "model_bytes_per_node 是 P0 采样的 bare 模型（容器 657 / box 1168 / mixed 1492 B/node），P3a 定稿后按真实 NodeHot/NodeCold 分摊替换；在那之前 model_ratio 只做纵向自比，不做绝对门禁",
             "live/peak 是计数全局分配器相对「runtime 创建前」的增量：含 App/window/mount/3 帧，不是单棵树裸内存",
             "peak 是进程级高水位相对基线，delta 只做观测，不作门禁",
+            "text_bytes_per_node = (text_N 的 live_bytes - containers_N 的 live_bytes - 该帧字形图集 capacity_bytes) / N，N=1000/5000：减容器夹具抵消 App/window/root 固定成本，减图集抵消共享纹理；字体库在 scenario 基线前已加载，不计入；repeat 文本共享布局（设计 §4.4 P2a 的「TextSlot + 每节点文本对象」口径，不含 32 MiB 缓存预算），unique 文本每节点自带布局，只作观测",
         ],
         scenarios,
         size_of,
@@ -152,6 +216,33 @@ fn main() {
         "MEMORY {}",
         serde_json::to_string(&report).expect("bench report serializes")
     );
+}
+
+fn annotate_text_bytes(scenarios: &mut [ScenarioReport]) {
+    for (text_name, container_name, count) in TEXT_PAIRS {
+        let Some(text) = scenarios.iter().find(|report| report.scenario == text_name) else {
+            continue;
+        };
+        let Some(container) = scenarios
+            .iter()
+            .find(|report| report.scenario == container_name)
+        else {
+            continue;
+        };
+        let text_bytes = text
+            .live_bytes
+            .saturating_sub(container.live_bytes)
+            .saturating_sub(text.atlas_capacity_bytes)
+            .saturating_sub(container.atlas_capacity_bytes);
+        let per_node = text_bytes as f64 / count as f64;
+        if let Some(report) = scenarios
+            .iter_mut()
+            .find(|report| report.scenario == text_name)
+        {
+            report.text_nodes = Some(count);
+            report.text_bytes_per_node = Some(per_node);
+        }
+    }
 }
 
 fn measure(scenario: &Scenario) -> (ScenarioReport, Option<usize>) {
@@ -177,11 +268,27 @@ fn measure(scenario: &Scenario) -> (ScenarioReport, Option<usize>) {
         .snapshot()
         .alloc_calls
         .saturating_sub(mount_baseline.alloc_calls);
-    for _ in 0..FRAMES {
+    for frame in 0..FRAMES {
+        if frame + 1 == FRAMES {
+            ui_core::perf::probe::request_atlas_snapshot();
+        }
         app.frame(window)
             .expect("window exists")
             .expect("frame runs");
     }
+    let atlas_capacity_bytes = app
+        .window(window)
+        .and_then(ui_core::window::Window::frame_profile)
+        .and_then(|profile| profile.atlas)
+        .map_or(0, |atlas| {
+            u64::try_from(
+                atlas
+                    .glyph
+                    .capacity_bytes
+                    .saturating_add(atlas.color.capacity_bytes),
+            )
+            .unwrap_or(u64::MAX)
+        });
     let tree = app.window(window).expect("window exists").tree();
     let nodes = u64::try_from(tree.len()).unwrap_or(u64::MAX);
     let text_slot = first_text.and_then(|node| text_slot_bytes(tree, node));
@@ -210,6 +317,9 @@ fn measure(scenario: &Scenario) -> (ScenarioReport, Option<usize>) {
             build_alloc_basis: BUILD_ALLOC_BASIS,
             retained_bytes,
             retained_basis: RETAINED_BASIS,
+            atlas_capacity_bytes,
+            text_nodes: None,
+            text_bytes_per_node: None,
         },
         text_slot,
     )
@@ -248,5 +358,58 @@ fn mount(tree: &mut NodeTree, root: NodeId, fixture: InvFixture) -> Option<NodeI
         }
         InvFixture::Mixed10k => inv::fixtures::mount_mixed_10k(tree, root),
         InvFixture::Mixed50k => inv::fixtures::mount_mixed_50k(tree, root),
+        InvFixture::Containers1k => {
+            mount_plain_cells(tree, root, 1_000);
+            None
+        }
+        InvFixture::Containers5k => {
+            mount_plain_cells(tree, root, 5_000);
+            None
+        }
+        InvFixture::Text1kRepeat => Some(mount_repeat_text(tree, root, 1_000)),
+        InvFixture::Text5kRepeat => Some(mount_repeat_text(tree, root, 5_000)),
+        InvFixture::Text1kUnique => Some(mount_unique_text(tree, root, 1_000)),
+        InvFixture::Text5kUnique => Some(mount_unique_text(tree, root, 5_000)),
     }
+}
+
+fn mount_plain_cells(tree: &mut NodeTree, root: NodeId, count: usize) {
+    for index in 0..count {
+        NodeBuilder::boxed()
+            .layout_override(inv::fixtures::cell(index))
+            .build(tree, root)
+            .expect("plain cell mounts");
+    }
+}
+
+fn mount_repeat_text(tree: &mut NodeTree, root: NodeId, count: usize) -> NodeId {
+    let mut first = None;
+    for index in 0..count {
+        let node = NodeBuilder::text(
+            SmolStr::new_static("Kytrix benchmark 0123"),
+            TextStyle::new(px(13.0)),
+        )
+        .layout_override(inv::fixtures::cell(index))
+        .build(tree, root)
+        .expect("repeat text mounts");
+        if first.is_none() {
+            first = Some(node);
+        }
+    }
+    first.expect("text fixture mounts at least one node")
+}
+
+fn mount_unique_text(tree: &mut NodeTree, root: NodeId, count: usize) -> NodeId {
+    let mut first = None;
+    for index in 0..count {
+        let content = SmolStr::from(format!("Kytrix benchmark {index:04}"));
+        let node = NodeBuilder::text(content, TextStyle::new(px(13.0)))
+            .layout_override(inv::fixtures::cell(index))
+            .build(tree, root)
+            .expect("unique text mounts");
+        if first.is_none() {
+            first = Some(node);
+        }
+    }
+    first.expect("text fixture mounts at least one node")
 }

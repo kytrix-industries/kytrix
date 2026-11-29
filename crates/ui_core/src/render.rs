@@ -23,9 +23,7 @@ pub(crate) mod macos;
 #[cfg(windows)]
 pub(crate) mod windows;
 
-pub(crate) use atlas::{
-    Allocation, AtlasAllocator, AtlasArraySpec, DirtyRects, ImageAtlasPager, MIN_ATLAS_PAGE,
-};
+pub(crate) use atlas::{Allocation, AtlasAllocator, AtlasArraySpec, DirtyRects, ImageAtlasPager};
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use atlas::{AtlasPageRequest, merge_page_request};
 #[cfg(target_os = "linux")]
