@@ -7,8 +7,18 @@ downloads only the pinned commit instead of llama.cpp's history.
 
 `build.rs` owns the whole native build: it configures CMake for the selected
 Cargo features, builds the `llama` target and its `ggml` dependencies, links the
-static libraries into the final binary, and runs bindgen over `llama.h`. There is
-no separate `xtask` step and no CMake in `ai_provider`.
+static libraries into the final binary, and runs bindgen over `llama.h`. CMake is
+driven entirely through command-line definitions, including the MSVC compiler
+flags, so the crate ships no CMake files. There is no separate `xtask` step and
+no CMake in `ai_provider`.
+
+The CMake configuration follows the Cargo profile: `cargo build` builds llama.cpp
+as `Debug`, unoptimized and with assertions enabled so the native code compiles
+fast and stays debuggable, while `cargo build --release` builds it as `Release`
+with full optimization (`/O2 /Ob3` and `NDEBUG` on MSVC). Custom profiles follow
+their `opt-level` and `debug` settings. On Windows every configuration uses the
+dynamic release CRT, because rustc always links that one; the debug CRT cannot be
+linked into a Rust binary.
 
 Builds are native: cross-compiling llama.cpp is not supported yet. Windows ARM64
 is intentionally rejected here; `kytrix` omits the dependency on that target.
@@ -53,10 +63,11 @@ distribution list, or `native` for the local GPU.
 ## Cache
 
 The CMake tree is keyed by source commit, workspace path, target, features,
-CUDA architectures and toolchain files. Locations:
+CUDA architectures, build type and the build script. Locations:
 
 - Windows: `%LOCALAPPDATA%\kytrix-llama\<key>`
 - other hosts: `target/llama/<key>`
 
-Deleting that directory forces a clean native build; changing a feature creates a
-new key instead of reusing a cache configured for another backend.
+Deleting that directory forces a clean native build; changing a feature or
+switching between debug and release creates a new key instead of reusing a cache
+configured for another backend.

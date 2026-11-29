@@ -79,11 +79,12 @@ const VARIABLES: &[&str] = &[
     "LLAMA_FLASH_ATTN_TYPE_AUTO",
 ];
 
+const MSVC_RELEASE_FLAGS: &str = "/O2 /Ob3 /DNDEBUG";
+const MSVC_DEBUG_FLAGS: &str = "/MD /Od /Ob0 /Zi";
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     for path in [
-        "cmake/llama-toolchain.cmake",
-        "cmake/llama-msvc-flags.cmake",
         "llama.cpp",
         "llama.cpp/CMakeLists.txt",
         "llama.cpp/include/llama.h",
@@ -105,6 +106,8 @@ fn main() {
         "CXX",
         "CMAKE_C_COMPILER",
         "CMAKE_CXX_COMPILER",
+        "OPT_LEVEL",
+        "DEBUG",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
@@ -118,9 +121,38 @@ fn main() {
     generate_bindings(&source);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BuildType {
+    Debug,
+    Release,
+    RelWithDebInfo,
+    MinSizeRel,
+}
+
+impl BuildType {
+    fn from_cargo() -> Self {
+        match env::var("OPT_LEVEL").unwrap_or_default().as_str() {
+            "0" => Self::Debug,
+            "s" | "z" => Self::MinSizeRel,
+            _ if env::var("DEBUG").is_ok_and(|debug| debug == "true") => Self::RelWithDebInfo,
+            _ => Self::Release,
+        }
+    }
+
+    fn cmake(self) -> &'static str {
+        match self {
+            Self::Debug => "Debug",
+            Self::Release => "Release",
+            Self::RelWithDebInfo => "RelWithDebInfo",
+            Self::MinSizeRel => "MinSizeRel",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Plan {
     target: String,
+    build_type: BuildType,
     openmp: bool,
     cuda: bool,
     vulkan: bool,
@@ -178,6 +210,7 @@ impl Plan {
 
         Self {
             target,
+            build_type: BuildType::from_cargo(),
             openmp,
             cuda,
             vulkan,
@@ -264,6 +297,7 @@ fn build_directory(plan: &Plan, source: &Path, toolchain: &Toolchain) -> PathBuf
     let mut hasher = Sha256::new();
     for value in [
         plan.target.as_str(),
+        plan.build_type.cmake(),
         plan.cuda_architectures
             .as_deref()
             .unwrap_or("llama.cpp-default"),
@@ -304,18 +338,8 @@ fn build_directory(plan: &Plan, source: &Path, toolchain: &Toolchain) -> PathBuf
     {
         hasher.update(&commit.stdout);
     }
-    for path in [
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("cmake")
-            .join("llama-toolchain.cmake"),
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("cmake")
-            .join("llama-msvc-flags.cmake"),
-    ] {
-        if let Ok(contents) = fs::read(&path) {
-            hasher.update(contents);
-        }
+    if let Ok(contents) = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")) {
+        hasher.update(contents);
     }
     let key: String = hasher
         .finalize()
@@ -562,7 +586,7 @@ fn configure_and_build(plan: &Plan, source: &Path, build: &Path, toolchain: &Too
         .arg(source)
         .arg("-B")
         .arg(build)
-        .arg("-DCMAKE_BUILD_TYPE=Release")
+        .arg(format!("-DCMAKE_BUILD_TYPE={}", plan.build_type.cmake()))
         .arg("-DBUILD_SHARED_LIBS=OFF")
         .arg("-DLLAMA_BUILD_COMMON=OFF")
         .arg("-DLLAMA_BUILD_TESTS=OFF")
@@ -582,17 +606,26 @@ fn configure_and_build(plan: &Plan, source: &Path, build: &Path, toolchain: &Too
         .arg("-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared")
         .arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF");
 
+    if plan.target.contains("windows") {
+        command.arg("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL");
+        match plan.build_type {
+            BuildType::Debug => {
+                command
+                    .arg(format!("-DCMAKE_C_FLAGS_DEBUG={MSVC_DEBUG_FLAGS}"))
+                    .arg(format!("-DCMAKE_CXX_FLAGS_DEBUG={MSVC_DEBUG_FLAGS}"));
+            }
+            BuildType::Release => {
+                command
+                    .arg(format!("-DCMAKE_C_FLAGS_RELEASE={MSVC_RELEASE_FLAGS}"))
+                    .arg(format!("-DCMAKE_CXX_FLAGS_RELEASE={MSVC_RELEASE_FLAGS}"));
+            }
+            BuildType::RelWithDebInfo | BuildType::MinSizeRel => {}
+        }
+    }
+
     if plan.target.contains("aarch64") {
         command.arg("-DGGML_CPU_ARM_ARCH=armv8-a");
     }
-
-    let toolchain_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("cmake")
-        .join("llama-toolchain.cmake");
-    command.arg(format!(
-        "-DCMAKE_TOOLCHAIN_FILE={}",
-        toolchain_file.display()
-    ));
 
     if let Some(sccache) = find_in_path("sccache") {
         command
@@ -638,7 +671,7 @@ fn configure_and_build(plan: &Plan, source: &Path, build: &Path, toolchain: &Too
         .arg("--build")
         .arg(build)
         .arg("--config")
-        .arg("Release")
+        .arg(plan.build_type.cmake())
         .arg("--target")
         .arg("llama")
         .arg("--parallel")
