@@ -39,6 +39,10 @@ pub(crate) struct PaintPass<'a> {
     pub scale: DevicePixelRatio,
     pub frame: DeviceRect,
     pub order: &'a mut Vec<LaneId>,
+    pub order_dirty: bool,
+    pub structure_changed: bool,
+    pub structure: &'a [NodeId],
+    pub removed_lanes: &'a mut Vec<LaneId>,
     pub focus: FocusPaint,
     pub atlases: Option<crate::window::canvas_text::GlyphAtlases<'a>>,
     pub resources: Option<&'a ResourceCache>,
@@ -90,19 +94,23 @@ pub(crate) struct PaintReport {
 
 impl PaintPass<'_> {
     pub(crate) fn run(&mut self) -> Result<PaintReport, EngineError> {
-        self.execute(PaintMode::Full)
+        self.execute(PaintMode::Full, &[])
     }
 
-    pub(crate) fn run_incremental(&mut self) -> Result<PaintReport, EngineError> {
-        self.execute(PaintMode::Incremental)
+    pub(crate) fn run_incremental(&mut self, dirty: &[NodeId]) -> Result<PaintReport, EngineError> {
+        self.execute(PaintMode::Incremental, dirty)
     }
 
-    fn execute(&mut self, mode: PaintMode) -> Result<PaintReport, EngineError> {
+    fn execute(&mut self, mode: PaintMode, dirty: &[NodeId]) -> Result<PaintReport, EngineError> {
         let tree = &mut *self.tree;
         let focus_host = self
             .focus
             .target
             .and_then(|target| crate::focus::visible::ring_host(tree, target));
+        let order_dirty = self.order_dirty;
+        let structure_changed = self.structure_changed;
+        let structure = self.structure;
+        let removed_lanes = &mut *self.removed_lanes;
         let scene = &mut *self.scene;
         let damage = &mut *self.damage;
         let order = &mut *self.order;
@@ -144,42 +152,64 @@ impl PaintPass<'_> {
             log,
             rebuilt: 0,
             visited: 0,
-            order_changed: false,
+            emitted: 0,
+            order_touched: Vec::new(),
+            order_splice_roots: 0,
+            released_lanes: SmallVec::new(),
+            removed_lanes: SmallVec::new(),
             baked_scratch: SmallVec::new(),
             rebuild_scratch: SmallVec::new(),
         };
-        let mut clip = ClipContext::default();
-        let root = context.tree.root();
-        paint_node(
-            &mut context,
-            root,
-            false,
-            &mut clip,
-            LogicalPoint::ZERO,
-            LogicalPoint::ZERO,
-            0,
-            0,
-            1.0,
-            None,
-            mode.is_full(),
-        )?;
+        if mode.is_full() {
+            let mut clip = ClipContext::default();
+            let root = context.tree.root();
+            paint_node(
+                &mut context,
+                root,
+                false,
+                &mut clip,
+                NodePaintInput {
+                    total: LogicalPoint::ZERO,
+                    slot_offset: LogicalPoint::ZERO,
+                    slot: 0,
+                    boundary: 0,
+                    inherited_opacity: 1.0,
+                    inherited_scale: None,
+                },
+            )?;
+        } else {
+            context.tree.begin_order_marks();
+            paint_dirty(&mut context, dirty)?;
+        }
         let order_rebuilt = match context.mode {
             PaintMode::Full => {
                 context.scene.set_order(context.order);
                 false
             }
-            PaintMode::Incremental if context.order_changed => {
-                rebuild_order_only(context.tree, context.order);
-                context.scene.set_order(context.order);
-                context.tree.note_order_rebuild();
-                true
+            PaintMode::Incremental => {
+                perf_guard!(Order);
+                let rebuilt = context.apply_order_work(
+                    structure,
+                    order_dirty,
+                    structure_changed,
+                    removed_lanes,
+                );
+                removed_lanes.extend(context.removed_lanes.iter().copied());
+                rebuilt
             }
-            PaintMode::Incremental => false,
         };
-        let damage = context.damage.finish(frame);
         context
             .tree
-            .note_paint_frame(context.mode.is_full(), context.visited);
+            .note_order_splice_roots(context.order_splice_roots);
+        let damage = context.damage.finish(frame);
+        let visited = context.visited;
+        #[cfg(feature = "perf-probe")]
+        let emitted = context.emitted;
+        context
+            .tree
+            .note_paint_frame(context.mode.is_full(), visited);
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_paint_counts(visited, emitted);
         Ok(PaintReport {
             rebuilt: context.rebuilt,
             damage,
@@ -231,7 +261,11 @@ struct PaintContext<'a> {
     log: PaintLog,
     rebuilt: usize,
     visited: usize,
-    order_changed: bool,
+    emitted: usize,
+    order_touched: Vec<NodeId>,
+    order_splice_roots: usize,
+    released_lanes: SmallVec<[LaneId; 8]>,
+    removed_lanes: SmallVec<[LaneId; 8]>,
     baked_scratch: SmallVec<[crate::node::tree::BakedGeometryChunk; 2]>,
     rebuild_scratch: SmallVec<[bool; 8]>,
 }
@@ -523,64 +557,105 @@ fn push_text_glyph_runs(
     }
 }
 
-fn paint_node(
-    context: &mut PaintContext<'_>,
-    node: NodeId,
-    parent_hidden: bool,
-    clip: &mut ClipContext,
+#[derive(Clone, Copy)]
+struct NodePaintInput {
     total: LogicalPoint,
     slot_offset: LogicalPoint,
     slot: u32,
     boundary: usize,
     inherited_opacity: f32,
     inherited_scale: Option<PopupScale>,
-    force: bool,
+}
+
+struct NodePaintOutput {
+    child_count: usize,
+    child: NodePaintInput,
+    clip_pushed: bool,
+}
+
+struct PaintCtx {
+    input: NodePaintInput,
+    clip: ClipContext,
+    hidden: bool,
+}
+
+fn paint_node(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    parent_hidden: bool,
+    clip: &mut ClipContext,
+    input: NodePaintInput,
 ) -> Result<(), EngineError> {
-    if !force && !context.tree.paint_marked(node) {
+    let Some(output) = paint_node_emit(context, node, parent_hidden, clip, input)? else {
         return Ok(());
+    };
+    for index in 0..output.child_count {
+        let child = match context.tree.get(node) {
+            Ok(target) => target.children()[index],
+            Err(_) => break,
+        };
+        paint_node(context, child, false, clip, output.child)?;
     }
+    if output.clip_pushed {
+        clip.pop(context.scale);
+    }
+    Ok(())
+}
+
+fn paint_node_emit(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    parent_hidden: bool,
+    clip: &mut ClipContext,
+    input: NodePaintInput,
+) -> Result<Option<NodePaintOutput>, EngineError> {
     context.visited += 1;
     let transform = context.tree.popup_transform(node);
-    let (total, inherited_opacity) = transform.map_or((total, inherited_opacity), |transform| {
-        (
-            LogicalPoint::new(total.x - transform.offset.x, total.y - transform.offset.y),
-            inherited_opacity * transform.opacity,
-        )
-    });
+    let (total, inherited_opacity) =
+        transform.map_or((input.total, input.inherited_opacity), |transform| {
+            (
+                LogicalPoint::new(
+                    input.total.x - transform.offset.x,
+                    input.total.y - transform.offset.y,
+                ),
+                input.inherited_opacity * transform.opacity,
+            )
+        });
     let popup_scale = transform
         .map(|transform| PopupScale {
             factor: transform.paint_scale(),
             pivot: transform.pivot,
         })
         .filter(|scale| scale.factor != 1.0)
-        .or(inherited_scale);
+        .or(input.inherited_scale);
     let current_key = clip.key();
     let Some(state) = context.tree.paint_state(
         node,
         total,
-        offset_between(total, slot_offset),
+        offset_between(total, input.slot_offset),
         current_key,
         inherited_opacity,
         popup_scale.map_or((1.0, LogicalPoint::ZERO), |scale| {
             (scale.factor, scale.pivot)
         }),
     ) else {
-        return Ok(());
+        return Ok(None);
     };
     if parent_hidden || state.hidden {
         hide_subtree(context, node, clip, total);
-        return Ok(());
+        return Ok(None);
     }
     let (node_slot, node_slot_offset) = if state.needs_screen_bake {
         (0, LogicalPoint::ZERO)
     } else {
-        (slot, slot_offset)
+        (input.slot, input.slot_offset)
     };
     let reusable = state.reusable
         && state
             .lane
             .is_none_or(|lane| context.scene.lane_scroll(lane) == node_slot);
     if let Some(geometry) = state.geometry {
+        context.emitted += 1;
         paint_geometry_node(
             context,
             node,
@@ -611,6 +686,7 @@ fn paint_node(
             });
         }
     } else {
+        context.emitted += 1;
         rebuild_lane(
             context,
             node,
@@ -618,7 +694,7 @@ fn paint_node(
             total,
             node_slot,
             node_slot_offset,
-            boundary,
+            input.boundary,
             state.opacity,
             popup_scale,
         )?;
@@ -633,7 +709,7 @@ fn paint_node(
     let mut child_total = total;
     let mut child_slot = node_slot;
     let mut child_slot_offset = node_slot_offset;
-    let mut child_boundary = boundary;
+    let mut child_boundary = input.boundary;
     if let Some(own) = state.scroll {
         let viewport = clip.covering.unwrap_or_else(|| {
             state.clip_bounds.map_or_else(
@@ -647,30 +723,427 @@ fn paint_node(
         child_slot_offset = own;
         child_boundary = clip.rects.len();
     }
-    let expand = context.mode.is_full() || !reusable;
-    for index in 0..child_count {
-        let child = match context.tree.get(node) {
-            Ok(target) => target.children()[index],
-            Err(_) => break,
-        };
-        paint_node(
-            context,
-            child,
-            false,
-            clip,
-            child_total,
-            child_slot_offset,
-            child_slot,
-            child_boundary,
-            state.opacity,
-            popup_scale,
-            expand,
-        )?;
-    }
-    if clip_bounds.is_some() {
-        clip.pop(context.scale);
+    Ok(Some(NodePaintOutput {
+        child_count,
+        child: NodePaintInput {
+            total: child_total,
+            slot_offset: child_slot_offset,
+            slot: child_slot,
+            boundary: child_boundary,
+            inherited_opacity: state.opacity,
+            inherited_scale: popup_scale,
+        },
+        clip_pushed: clip_bounds.is_some(),
+    }))
+}
+
+fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), EngineError> {
+    for node in dirty.iter().copied() {
+        let ctx = ancestor_paint_ctx(context, node);
+        if ctx.hidden {
+            context.tree.clear_paint(node);
+            continue;
+        }
+        let mut clip = ctx.clip;
+        let _ = paint_node_emit(context, node, false, &mut clip, ctx.input)?;
     }
     Ok(())
+}
+
+fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx {
+    let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
+    let mut cursor = context
+        .tree
+        .get(node)
+        .ok()
+        .and_then(|target| target.parent());
+    while let Some(current) = cursor {
+        chain.push(current);
+        cursor = context
+            .tree
+            .get(current)
+            .ok()
+            .and_then(|target| target.parent());
+    }
+    let mut input = NodePaintInput {
+        total: LogicalPoint::ZERO,
+        slot_offset: LogicalPoint::ZERO,
+        slot: 0,
+        boundary: 0,
+        inherited_opacity: 1.0,
+        inherited_scale: None,
+    };
+    let mut clip = ClipContext::default();
+    let mut hidden = false;
+    for current in chain.iter().rev().copied() {
+        let transform = context.tree.popup_transform(current);
+        let (total, opacity) = transform.map_or((input.total, input.inherited_opacity), |t| {
+            (
+                LogicalPoint::new(input.total.x - t.offset.x, input.total.y - t.offset.y),
+                input.inherited_opacity * t.opacity,
+            )
+        });
+        let scale = transform
+            .map(|t| PopupScale {
+                factor: t.paint_scale(),
+                pivot: t.pivot,
+            })
+            .filter(|scale| scale.factor != 1.0)
+            .or(input.inherited_scale);
+        let Some(state) = context.tree.paint_state(
+            current,
+            total,
+            offset_between(total, input.slot_offset),
+            clip.key(),
+            opacity,
+            scale.map_or((1.0, LogicalPoint::ZERO), |s| (s.factor, s.pivot)),
+        ) else {
+            hidden = true;
+            break;
+        };
+        hidden |= state.hidden;
+        if let Some(padding_box) = state.clip_bounds {
+            clip.push(padding_box, context.scale);
+        }
+        input.total = total;
+        input.inherited_opacity = state.opacity;
+        input.inherited_scale = scale;
+        if let Some(own) = state.scroll {
+            let viewport = clip.covering.unwrap_or_else(|| {
+                state.clip_bounds.map_or_else(
+                    || DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
+                    |rect| context.scale.to_covering_device_rect(rect),
+                )
+            });
+            let index = scroll_slot_for(context, current, own, viewport);
+            input.total = LogicalPoint::new(input.total.x + own.x, input.total.y + own.y);
+            input.slot = index;
+            input.slot_offset = own;
+            input.boundary = clip.rects.len();
+        }
+    }
+    PaintCtx {
+        input,
+        clip,
+        hidden,
+    }
+}
+
+impl PaintContext<'_> {
+    fn note_order_touch(&mut self, node: NodeId) {
+        if !self.mode.is_full() && self.tree.mark_order_node(node) {
+            self.order_touched.push(node);
+        }
+    }
+
+    fn release_lane(&mut self, lane: LaneId, published: bool) {
+        self.scene.release_lane(lane);
+        if !self.mode.is_full() {
+            self.released_lanes.push(lane);
+            if published {
+                self.removed_lanes.push(lane);
+            }
+        }
+    }
+
+    fn apply_order_work(
+        &mut self,
+        structure: &[NodeId],
+        order_dirty: bool,
+        structure_changed: bool,
+        removed: &[LaneId],
+    ) -> bool {
+        if self.order_touched.is_empty()
+            && self.released_lanes.is_empty()
+            && removed.is_empty()
+            && !order_dirty
+            && !structure_changed
+        {
+            return false;
+        }
+        if self.splice_order(structure, order_dirty, structure_changed, removed) {
+            self.scene.set_order(self.order);
+            self.tree.note_order_rebuild();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn splice_order(
+        &mut self,
+        structure: &[NodeId],
+        order_dirty: bool,
+        structure_changed: bool,
+        removed: &[LaneId],
+    ) -> bool {
+        let Self {
+            tree,
+            order,
+            order_touched,
+            released_lanes,
+            order_splice_roots,
+            ..
+        } = self;
+        let tree: &mut NodeTree = tree;
+        let order: &mut Vec<LaneId> = order;
+        let touched: &[NodeId] = order_touched;
+        let released: &[LaneId] = released_lanes;
+        let order_splice_roots: &mut usize = order_splice_roots;
+        let mut changed = false;
+        if !released.is_empty() || !removed.is_empty() {
+            let mut stale: ahash::HashSet<LaneId> = ahash::HashSet::default();
+            stale.reserve(released.len() + removed.len());
+            stale.extend(released.iter().copied());
+            stale.extend(removed.iter().copied());
+            let before = order.len();
+            order.retain(|lane| !stale.contains(lane));
+            changed = order.len() != before;
+        }
+        let mut roots: Vec<NodeId> = Vec::with_capacity(structure.len() + touched.len());
+        if order_dirty || structure_changed {
+            if structure.is_empty() {
+                rebuild_order_only(tree, order);
+                return true;
+            }
+            roots.extend(structure.iter().copied());
+        }
+        roots.extend(touched.iter().copied());
+        roots.retain(|node| tree.get(*node).is_ok());
+        dedupe_topmost(tree, &mut roots);
+        if roots.is_empty() {
+            return changed;
+        }
+        let mut lane_lists: Vec<Vec<LaneId>> = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let mut lanes = Vec::new();
+            collect_order_lanes(tree, *root, &mut lanes);
+            lane_lists.push(lanes);
+        }
+        let lane_total: usize = lane_lists.iter().map(Vec::len).sum();
+        if lane_total > (order.len() / 8).max(64) {
+            rebuild_order_only(tree, order);
+            return true;
+        }
+        *order_splice_roots = roots.len();
+        let max_slot = lane_lists
+            .iter()
+            .flatten()
+            .chain(order.iter())
+            .map(|lane| lane.slot() as usize)
+            .max()
+            .map_or(0, |slot| slot + 1);
+        let mut owner: Vec<u32> = vec![0; max_slot];
+        let mut owner_generation: Vec<u32> = vec![0; max_slot];
+        for (index, lanes) in lane_lists.iter().enumerate() {
+            for lane in lanes {
+                let slot = lane.slot() as usize;
+                if slot < max_slot {
+                    owner[slot] = index as u32 + 1;
+                    owner_generation[slot] = lane.generation();
+                }
+            }
+        }
+        let mut spans: Vec<Option<(usize, usize)>> = vec![None; roots.len()];
+        let mut counts: Vec<usize> = vec![0; roots.len()];
+        for (position, lane) in order.iter().enumerate() {
+            let slot = lane.slot() as usize;
+            if slot >= max_slot || owner_generation[slot] != lane.generation() {
+                continue;
+            }
+            let plus = owner[slot];
+            if plus == 0 {
+                continue;
+            }
+            let index = plus as usize - 1;
+            counts[index] += 1;
+            spans[index] = Some(match spans[index] {
+                Some((start, _)) => (start, position),
+                None => (position, position),
+            });
+        }
+        let mut intervals: Vec<(usize, usize, usize)> = Vec::new();
+        let mut insertions: Vec<usize> = Vec::new();
+        for index in 0..roots.len() {
+            match spans[index] {
+                Some((start, end)) => {
+                    if end + 1 - start != counts[index] {
+                        rebuild_order_only(tree, order);
+                        return true;
+                    }
+                    intervals.push((start, end, index));
+                }
+                None => {
+                    if !lane_lists[index].is_empty() {
+                        insertions.push(index);
+                    }
+                }
+            }
+        }
+        intervals.sort_by_key(|(start, _, _)| *start);
+        for pair in intervals.windows(2) {
+            if pair[0].1 >= pair[1].0 {
+                rebuild_order_only(tree, order);
+                return true;
+            }
+        }
+        if !intervals.is_empty() {
+            let mut capacity = order.len() as isize;
+            for (start, end, index) in &intervals {
+                capacity += lane_lists[*index].len() as isize - (end + 1 - start) as isize;
+            }
+            let mut rebuilt: Vec<LaneId> = Vec::with_capacity(capacity.max(0) as usize);
+            let mut cursor = 0;
+            for (start, end, index) in &intervals {
+                rebuilt.extend_from_slice(&order[cursor..*start]);
+                rebuilt.extend_from_slice(&lane_lists[*index]);
+                cursor = end + 1;
+            }
+            rebuilt.extend_from_slice(&order[cursor..]);
+            if rebuilt != *order {
+                *order = rebuilt;
+                changed = true;
+            }
+        }
+        if !insertions.is_empty() {
+            insertions.sort_by(|a, b| pre_order_cmp(tree, roots[*b], roots[*a]));
+            for index in insertions {
+                let position = insertion_position(tree, order, roots[index]);
+                order.splice(position..position, lane_lists[index].iter().copied());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn node_hidden(target: &crate::node::tree::Node) -> bool {
+    matches!(target.style().inner().display, taffy::style::Display::None)
+        || target.style_patch().visible == Some(false)
+}
+
+fn collect_order_lanes(tree: &NodeTree, root: NodeId, out: &mut Vec<LaneId>) {
+    let mut stack: SmallVec<[NodeId; 32]> = SmallVec::new();
+    stack.push(root);
+    while let Some(node) = stack.pop() {
+        let Ok(target) = tree.get(node) else {
+            continue;
+        };
+        if node_hidden(target) {
+            continue;
+        }
+        out.extend(target.lanes().iter().copied());
+        for child in target.children().iter().rev() {
+            stack.push(*child);
+        }
+    }
+}
+
+fn dedupe_topmost(tree: &mut NodeTree, roots: &mut Vec<NodeId>) {
+    tree.begin_order_marks();
+    let mut unique: Vec<NodeId> = Vec::with_capacity(roots.len());
+    for root in roots.iter().copied() {
+        if tree.mark_order_node(root) {
+            unique.push(root);
+        }
+    }
+    let mut kept: Vec<NodeId> = Vec::with_capacity(unique.len());
+    for root in unique {
+        let mut cursor = tree.get(root).ok().and_then(|target| target.parent());
+        let mut covered = false;
+        while let Some(current) = cursor {
+            if tree.order_node_marked(current) {
+                covered = true;
+                break;
+            }
+            cursor = tree.get(current).ok().and_then(|target| target.parent());
+        }
+        if !covered {
+            kept.push(root);
+        }
+    }
+    *roots = kept;
+}
+
+fn pre_order_cmp(tree: &NodeTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a == b {
+        return Ordering::Equal;
+    }
+    let mut path_a: SmallVec<[NodeId; 32]> = SmallVec::new();
+    let mut cursor = Some(a);
+    while let Some(node) = cursor {
+        path_a.push(node);
+        cursor = tree.get(node).ok().and_then(|target| target.parent());
+    }
+    path_a.reverse();
+    let mut path_b: SmallVec<[NodeId; 32]> = SmallVec::new();
+    let mut cursor = Some(b);
+    while let Some(node) = cursor {
+        path_b.push(node);
+        cursor = tree.get(node).ok().and_then(|target| target.parent());
+    }
+    path_b.reverse();
+    let common = path_a
+        .iter()
+        .zip(path_b.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == path_a.len() {
+        return Ordering::Less;
+    }
+    if common == path_b.len() {
+        return Ordering::Greater;
+    }
+    let parent = path_a[common - 1];
+    let children = tree.get(parent).map_or(&[][..], |target| target.children());
+    let index_a = children
+        .iter()
+        .position(|child| *child == path_a[common])
+        .unwrap_or(0);
+    let index_b = children
+        .iter()
+        .position(|child| *child == path_b[common])
+        .unwrap_or(0);
+    index_a.cmp(&index_b)
+}
+
+fn insertion_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> usize {
+    let mut cursor = root;
+    loop {
+        let Some(parent) = tree.get(cursor).ok().and_then(|target| target.parent()) else {
+            return order.len();
+        };
+        let children = tree.get(parent).map_or(&[][..], |target| target.children());
+        let Some(index) = children.iter().position(|child| *child == cursor) else {
+            return order.len();
+        };
+        for sibling in &children[index + 1..] {
+            if let Some(position) = first_lane_position(tree, order, *sibling) {
+                return position;
+            }
+        }
+        cursor = parent;
+    }
+}
+
+fn first_lane_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> Option<usize> {
+    let mut stack: SmallVec<[NodeId; 32]> = SmallVec::new();
+    stack.push(root);
+    while let Some(node) = stack.pop() {
+        let Ok(target) = tree.get(node) else {
+            continue;
+        };
+        for lane in target.lanes() {
+            if let Some(position) = order.iter().position(|entry| entry == lane) {
+                return Some(position);
+            }
+        }
+        for child in target.children().iter().rev() {
+            stack.push(*child);
+        }
+    }
+    None
 }
 
 fn scroll_slot_for(
@@ -708,24 +1181,7 @@ fn scroll_slot_for(
 
 pub(crate) fn rebuild_order_only(tree: &NodeTree, order: &mut Vec<LaneId>) {
     order.clear();
-    let mut stack: SmallVec<[(NodeId, bool); 32]> = SmallVec::new();
-    stack.push((tree.root(), false));
-    while let Some((node, parent_hidden)) = stack.pop() {
-        let Ok(target) = tree.get(node) else {
-            continue;
-        };
-        let own_hidden = matches!(target.style().inner().display, taffy::style::Display::None)
-            || target.style_patch().visible == Some(false);
-        if parent_hidden || own_hidden {
-            continue;
-        }
-        for lane in target.lanes() {
-            order.push(*lane);
-        }
-        for child in target.children().iter().rev() {
-            stack.push((*child, false));
-        }
-    }
+    collect_order_lanes(tree, tree.root(), order);
 }
 
 fn hide_subtree(
@@ -960,20 +1416,17 @@ fn rebuild_lane(
     }
 
     if primitives == 0 {
-        context.scene.release_lane(lane);
+        context.release_lane(lane, !created);
         context.tree.clear_lane(node);
         if !emitter.node_damage.is_empty() {
             context.rebuilt += 1;
-        }
-        if !context.mode.is_full() && (created || had_primitives) {
-            context.order_changed = true;
         }
     } else {
         context.rebuilt += 1;
         if context.mode.is_full() {
             context.order.push(lane);
         } else if created || !had_primitives {
-            context.order_changed = true;
+            context.note_order_touch(node);
         }
     }
 
@@ -1093,19 +1546,11 @@ fn clear_geometry_lanes(
                 .push_logical(damage, physical_px(1.0), clip.covering);
         }
     }
-    let mut order_changed = false;
     for chunk in 0..old_lanes {
         let Some(lane) = context.tree.lane_at(node, chunk) else {
             continue;
         };
-        let had_primitives = context
-            .scene
-            .lane_primitives(lane)
-            .is_some_and(|primitives| !primitives.is_empty());
-        if !context.mode.is_full() && had_primitives {
-            order_changed = true;
-        }
-        context.scene.release_lane(lane);
+        context.release_lane(lane, true);
         #[cfg(feature = "test-support")]
         context.log.lanes.push(LanePaintEntry {
             lane,
@@ -1128,9 +1573,6 @@ fn clear_geometry_lanes(
     context.tree.set_clip_key(node, clip.key());
     context.tree.set_lane_offset(node, bake);
     context.tree.clear_paint(node);
-    if order_changed {
-        context.order_changed = true;
-    }
 }
 
 fn paint_geometry_node(
@@ -1363,10 +1805,6 @@ fn paint_geometry_node(
         let Some(lane) = context.tree.lane_at(node, chunk) else {
             continue;
         };
-        let had_primitives = context
-            .scene
-            .lane_primitives(lane)
-            .is_some_and(|primitives| !primitives.is_empty());
         if let Some(previous) = context.baked_scratch.get(chunk) {
             let damage = geometry_chunk_damage(geometry_transform, previous.bounds, total);
             if !damage.is_empty() {
@@ -1375,11 +1813,8 @@ fn paint_geometry_node(
                     .push_logical(damage, physical_px(1.0), clip.covering);
             }
         }
-        context.scene.release_lane(lane);
+        context.release_lane(lane, true);
         context.rebuilt += 1;
-        if !context.mode.is_full() && had_primitives {
-            context.order_changed = true;
-        }
     }
     context.tree.truncate_lanes(node, desired);
     context.tree.resize_baked_geometry_chunks(node, desired);
@@ -1412,7 +1847,7 @@ fn paint_geometry_node(
     context.tree.clear_paint(node);
     context.tree.set_baked_screen_bounds(node, bounds);
     if !context.mode.is_full() && created_any {
-        context.order_changed = true;
+        context.note_order_touch(node);
     }
     Ok(())
 }
@@ -2416,7 +2851,7 @@ impl PrimitiveEmitter {
 mod tests {
     use std::{rc::Rc, sync::Arc};
 
-    use super::PaintPass;
+    use super::{PaintPass, rebuild_order_only};
     use crate::{
         focus::visible::FocusPaint,
         math::{
@@ -2464,6 +2899,10 @@ mod tests {
         scale: DevicePixelRatio,
         canvas_text:
             ahash::HashMap<crate::node::id::NodeId, crate::window::canvas_text::ResolvedCanvasText>,
+        structure: Vec<crate::node::id::NodeId>,
+        order_dirty: bool,
+        structure_changed: bool,
+        removed_lanes: Vec<LaneId>,
     }
 
     impl Harness {
@@ -2490,12 +2929,20 @@ mod tests {
                 focused: None,
                 scale,
                 canvas_text: ahash::HashMap::default(),
+                structure: Vec::new(),
+                order_dirty: false,
+                structure_changed: false,
+                removed_lanes: Vec::new(),
             }
         }
 
         fn try_paint(&mut self) -> Result<super::PaintReport, crate::error::EngineError> {
             self.damage.reset(self.scale);
             self.order.clear();
+            self.structure.clear();
+            self.order_dirty = false;
+            self.structure_changed = false;
+            self.removed_lanes.clear();
             let geometry = &self.geometry;
             let mut pass = PaintPass {
                 tree: &mut self.tree,
@@ -2505,6 +2952,10 @@ mod tests {
                 scale: self.scale,
                 frame: frame(),
                 order: &mut self.order,
+                order_dirty: false,
+                structure_changed: false,
+                structure: &[],
+                removed_lanes: &mut self.removed_lanes,
                 focus: FocusPaint {
                     target: self.focused,
                     visible: true,
@@ -2534,7 +2985,6 @@ mod tests {
             dirty: &[crate::node::id::NodeId],
         ) -> Result<super::PaintReport, crate::error::EngineError> {
             self.damage.reset(self.scale);
-            self.tree.mark_paint_closure(dirty);
             let geometry = &self.geometry;
             let mut pass = PaintPass {
                 tree: &mut self.tree,
@@ -2544,6 +2994,10 @@ mod tests {
                 scale: self.scale,
                 frame: frame(),
                 order: &mut self.order,
+                order_dirty: self.order_dirty,
+                structure_changed: self.structure_changed,
+                structure: &self.structure,
+                removed_lanes: &mut self.removed_lanes,
                 focus: FocusPaint {
                     target: self.focused,
                     visible: true,
@@ -2561,12 +3015,38 @@ mod tests {
                 #[cfg(feature = "test-support")]
                 log: crate::test_support::record::PaintLog::default(),
             };
-            pass.run_incremental()
+            pass.run_incremental(dirty)
         }
 
         fn paint_incremental(&mut self, dirty: &[crate::node::id::NodeId]) -> super::PaintReport {
             self.try_paint_incremental(dirty)
                 .expect("incremental paint")
+        }
+
+        fn paint_incremental_work(&mut self) -> super::PaintReport {
+            self.removed_lanes.clear();
+            let removed: Vec<LaneId> = self.tree.drain_removed_lanes().collect();
+            for lane in removed {
+                self.scene.release_lane(lane);
+                self.removed_lanes.push(lane);
+            }
+            self.structure = self.tree.take_structure_work();
+            self.structure_changed = self.tree.structure_changed();
+            self.order_dirty = self.tree.take_order_dirty();
+            let dirty = self.tree.take_paint_work();
+            let report = self.paint_incremental(&dirty);
+            self.tree.recycle(dirty);
+            self.structure.clear();
+            self.removed_lanes.clear();
+            self.structure_changed = false;
+            self.order_dirty = false;
+            report
+        }
+
+        fn full_order(&self) -> Vec<LaneId> {
+            let mut order = Vec::new();
+            rebuild_order_only(&self.tree, &mut order);
+            order
         }
 
         fn mark_paint(&mut self, node: crate::node::id::NodeId) {
@@ -5494,8 +5974,8 @@ mod tests {
         assert_eq!(report.rebuilt, 1, "只有变化节点重建 lane");
         let counters = h.tree.paint_counters();
         assert_eq!(
-            counters.visited_nodes, 3,
-            "访问数 = left + container + root"
+            counters.visited_nodes, 1,
+            "访问数 = 脏节点自身（祖先上下文由 PaintCtx 快照提供，不再走 root DFS）"
         );
         assert!(
             counters.visited_nodes < h.tree.len(),
@@ -5547,7 +6027,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_expands_the_subtree_when_the_clip_context_changes() {
+    fn incremental_repaints_the_subtree_after_a_clip_context_change() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let container = NodeBuilder::boxed()
@@ -5571,9 +6051,8 @@ mod tests {
 
         let mut clipped = fixed_style(100.0, 100.0);
         clipped.clip = Clip::Bounds;
-        h.tree.set_style_for_test(container, clipped);
-        h.mark_paint(container);
-        let report = h.paint_incremental(&[container]);
+        h.tree.set_style(container, clipped).expect("container");
+        let report = h.paint_incremental_work();
         assert!(report.rebuilt >= 1, "clip 变化必须重建子树 lane");
         let after = lane_primitives(&h, child);
         assert!(
@@ -6218,8 +6697,7 @@ mod tests {
                 ..StylePatch::default()
             },
         );
-        h.mark_paint(group);
-        let _ = h.paint_incremental(&[group]);
+        let _ = h.paint_incremental_work();
 
         let primitives = lane_primitives(&h, group);
         assert_eq!(
@@ -6382,8 +6860,7 @@ mod tests {
                 ..StylePatch::default()
             },
         );
-        h.mark_paint(group);
-        let report = h.paint_incremental(&[group]);
+        let report = h.paint_incremental_work();
         assert!(
             report.rebuilt >= 4,
             "文本/图片/几何/焦点环四条 lane 全部重建（实际 {}）",
@@ -6455,8 +6932,7 @@ mod tests {
                 ..StylePatch::default()
             },
         );
-        h.mark_paint(group_a);
-        let report = h.paint_incremental(&[group_a]);
+        let report = h.paint_incremental_work();
         assert_eq!(report.rebuilt, 2, "只重建 group_a + child_a 两条 lane");
         assert_eq!(
             h.scene.lane_state(sibling_lane).expect("lane").0,
@@ -6509,8 +6985,7 @@ mod tests {
         let _ = h
             .tree
             .set_style_patch_for_test(group_a, StylePatch::default());
-        h.mark_paint(group_a);
-        let restored = h.paint_incremental(&[group_a]);
+        let restored = h.paint_incremental_work();
         assert_eq!(
             restored.rebuilt, 2,
             "恢复不透明度同样必须重建 group_a + child_a"
@@ -6594,8 +7069,7 @@ mod tests {
                 ..StylePatch::default()
             },
         );
-        h.mark_paint(group);
-        let report = h.paint_incremental(&[group]);
+        let report = h.paint_incremental_work();
         assert!(!report.damage.full, "局部残影修复不得退化为整帧");
         let damage = h.damage.rects().to_vec();
         assert!(
@@ -6998,6 +7472,385 @@ mod tests {
                 damage_has_point(&done.damage, spill_x, spill_y),
                 "淡出到 0 后旧阴影外溢点 ({spill_x},{spill_y}) 必须被 damage 覆盖（否则屏幕残影）：{:?}",
                 done.damage
+            );
+        }
+    }
+
+    mod p1_dirty_dispatch {
+        use super::*;
+
+        fn tile(tree: &mut NodeTree, parent: NodeId, x: f32, y: f32) -> NodeId {
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(x), px(y), px(24.0), px(18.0)))
+                .paint(with_white())
+                .build(tree, parent)
+                .expect("tile")
+        }
+
+        fn flat_tree(count: usize) -> (Harness, NodeId) {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let mut target = root;
+            for index in 0..count {
+                let node = tile(
+                    &mut h.tree,
+                    root,
+                    (index % 40) as f32 * 10.0,
+                    (index / 40) as f32 * 10.0,
+                );
+                if index == count / 2 {
+                    target = node;
+                }
+            }
+            layout_all(&mut h.tree);
+            h.paint();
+            (h, target)
+        }
+
+        fn color_alpha(color: Color) -> f32 {
+            match color {
+                Color::Srgb { alpha, .. }
+                | Color::LinearSrgb { alpha, .. }
+                | Color::DisplayP3 { alpha, .. }
+                | Color::Oklab { alpha, .. }
+                | Color::Oklch { alpha, .. } => alpha,
+            }
+        }
+
+        fn quad_alpha(primitives: &[Primitive]) -> Option<f32> {
+            primitives.iter().find_map(|primitive| match primitive {
+                Primitive::Quad(quad) => match quad.paint {
+                    QuadPaint::Solid { fill, .. } => Some(color_alpha(fill)),
+                    QuadPaint::Gradient(_) => None,
+                },
+                _ => None,
+            })
+        }
+
+        #[test]
+        fn a_single_color_change_scans_one_node_regardless_of_sibling_count() {
+            for count in [200usize, 10_000] {
+                let (mut h, target) = flat_tree(count);
+                let order_before = h.order.clone();
+                let lane = h.tree.lane_of(target).expect("lane");
+                let version = lane_version(&h, lane);
+                h.tree.set_style_patch_for_test(
+                    target,
+                    StylePatch {
+                        background: Some(Color::from_rgba8([255, 0, 0, 255])),
+                        ..StylePatch::default()
+                    },
+                );
+                h.mark_paint(target);
+                let report = h.paint_incremental(&[target]);
+                assert_eq!(report.rebuilt, 1, "{count} 个兄弟时只能重建 1 条 lane");
+                assert!(lane_version(&h, lane) > version, "被改 lane 必须重发射");
+                assert_eq!(h.order, order_before, "稳定帧不得改绘制序");
+                assert_eq!(h.scene.order(), order_before.as_slice());
+                assert_eq!(
+                    h.tree.paint_counters().visited_nodes,
+                    1,
+                    "{count} 个兄弟时 paint_scanned 必须恒为 1（不随兄弟数增长）"
+                );
+            }
+        }
+
+        #[test]
+        fn a_container_opacity_change_repaints_each_descendant_once() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let container = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("container");
+            let mut members = vec![container];
+            let child = NodeBuilder::boxed()
+                .style(fixed_style(40.0, 40.0))
+                .paint(with_white())
+                .build(&mut h.tree, container)
+                .expect("child");
+            members.push(child);
+            let grandchild = tile(&mut h.tree, child, 0.0, 0.0);
+            members.push(grandchild);
+            for index in 0..3u32 {
+                members.push(tile(
+                    &mut h.tree,
+                    container,
+                    index as f32 * 30.0 + 40.0,
+                    0.0,
+                ));
+            }
+            layout_all(&mut h.tree);
+            h.paint();
+            let lanes: Vec<LaneId> = members
+                .iter()
+                .map(|node| h.tree.lane_of(*node).expect("lane"))
+                .collect();
+            let versions: Vec<u32> = lanes.iter().map(|lane| lane_version(&h, *lane)).collect();
+
+            h.tree.set_style_patch_for_test(
+                container,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                },
+            );
+            assert_eq!(
+                h.tree.mark_subtree_paint(container),
+                members.len(),
+                "祖先上下文失效标记数 = 子树节点数"
+            );
+            let report = h.paint_incremental(&members);
+            assert_eq!(
+                report.rebuilt,
+                members.len(),
+                "改容器 opacity ⇒ 后代重发射数 = 子树节点数"
+            );
+            assert_eq!(
+                h.tree.paint_counters().visited_nodes,
+                members.len(),
+                "每个脏节点恰好访问一次（祖先由 PaintCtx 快照提供）"
+            );
+            for (lane, version) in lanes.iter().zip(versions) {
+                assert!(
+                    lane_version(&h, *lane) > version,
+                    "所有后代 lane 必须重发射"
+                );
+            }
+            let alpha = quad_alpha(&lane_primitives(&h, grandchild)).expect("grandchild quad");
+            assert!(
+                (alpha - 0.5).abs() < 0.02,
+                "逐图元 α 必须继承容器 opacity（实测 {alpha}）"
+            );
+        }
+
+        #[test]
+        fn a_dropped_paint_mark_leaves_a_stale_lane_until_the_bit_is_restored() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let left = tile(&mut h.tree, root, 0.0, 0.0);
+            let right = tile(&mut h.tree, root, 40.0, 0.0);
+            layout_all(&mut h.tree);
+            h.paint();
+            let before = lane_primitives(&h, left);
+
+            h.tree.set_style_patch_for_test(
+                left,
+                StylePatch {
+                    background: Some(Color::from_rgba8([255, 0, 0, 255])),
+                    ..StylePatch::default()
+                },
+            );
+            assert!(h.tree.clear_paint(left), "故意丢掉 left 的 PAINT 位");
+            h.mark_paint(right);
+            let report = h.paint_incremental(&[right]);
+            assert_eq!(report.rebuilt, 1, "只有被正确标脏的兄弟重建");
+            assert_eq!(
+                lane_primitives(&h, left),
+                before,
+                "漏标 PAINT ⇒ 残影：旧 lane 字节原样保留，像素门禁必须红"
+            );
+
+            h.mark_paint(left);
+            h.paint_incremental(&[left]);
+            let restored = lane_primitives(&h, left);
+            assert_ne!(restored, before, "补回 PAINT 位后 lane 必须变为新颜色");
+            assert!(
+                quad_alpha(&restored).is_some_and(|alpha| alpha > 0.9),
+                "新颜色必须真正发射进 lane"
+            );
+        }
+
+        #[test]
+        fn structural_edits_splice_the_order_and_match_a_full_rebuild() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let panel = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("panel");
+            let first = tile(&mut h.tree, panel, 0.0, 0.0);
+            let second = tile(&mut h.tree, panel, 30.0, 0.0);
+            let third = tile(&mut h.tree, panel, 60.0, 0.0);
+            let after = tile(&mut h.tree, root, 0.0, 120.0);
+            layout_all(&mut h.tree);
+            h.paint();
+            assert_eq!(h.order, h.full_order(), "首帧绘制序 = 全量前序");
+
+            let extra = tile(&mut h.tree, panel, 90.0, 0.0);
+            layout_all(&mut h.tree);
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "插入节点必须记账绘制序维护");
+            let expected = h.full_order();
+            assert_eq!(h.order, expected, "插入 splice 后必须与全量前序一致");
+            assert_eq!(h.scene.order(), expected.as_slice());
+
+            h.tree
+                .reorder_children(panel, &[third, extra, first, second])
+                .expect("重排");
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "重排必须记账绘制序维护");
+            let expected = h.full_order();
+            assert_eq!(h.order, expected, "重排 splice 后必须与全量前序一致");
+
+            h.tree.remove(extra).expect("删除");
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "删除节点必须记账绘制序维护");
+            let expected = h.full_order();
+            assert_eq!(h.order, expected, "删除 splice 后必须与全量前序一致");
+
+            h.tree.append_child(after, second).expect("跨父移动");
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "跨父移动必须记账绘制序维护");
+            let expected = h.full_order();
+            assert_eq!(h.order, expected, "跨父移动后必须与全量前序一致");
+
+            h.mark_paint(first);
+            let stable = h.paint_incremental_work();
+            assert!(!stable.order_rebuilt, "无结构变化的增量帧不得重建绘制序");
+            assert_eq!(h.order, expected, "稳定帧不得改绘制序");
+        }
+
+        #[test]
+        fn a_newly_visible_node_is_spliced_at_its_preorder_anchor() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let first = tile(&mut h.tree, root, 0.0, 0.0);
+            let hidden = NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(0.0), px(40.0), px(24.0), px(18.0)))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("hidden");
+            let last = tile(&mut h.tree, root, 0.0, 80.0);
+            layout_all(&mut h.tree);
+            h.tree.set_style_patch_for_test(
+                hidden,
+                StylePatch {
+                    visible: Some(false),
+                    ..StylePatch::default()
+                },
+            );
+            h.paint();
+            assert!(h.tree.lane_of(hidden).is_none(), "隐藏节点首帧无 lane");
+            assert_eq!(h.order, h.full_order());
+
+            h.tree.set_style_patch_for_test(
+                hidden,
+                StylePatch {
+                    visible: Some(true),
+                    ..StylePatch::default()
+                },
+            );
+            h.mark_paint(hidden);
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "重新显示必须 splice 进绘制序");
+            let expected = h.full_order();
+            let lane = h.tree.lane_of(hidden).expect("重新显示必须新建 lane");
+            assert_eq!(h.order, expected, "插入锚点必须落在全量前序位置");
+            let position = h
+                .order
+                .iter()
+                .position(|entry| *entry == lane)
+                .expect("lane");
+            let first_lane = h.tree.lane_of(first).expect("first");
+            let last_lane = h.tree.lane_of(last).expect("last");
+            assert!(
+                position
+                    > h.order
+                        .iter()
+                        .position(|entry| *entry == first_lane)
+                        .expect("first"),
+                "必须排在 previous sibling 之后"
+            );
+            assert!(
+                position
+                    < h.order
+                        .iter()
+                        .position(|entry| *entry == last_lane)
+                        .expect("last"),
+                "必须排在 next sibling 之前"
+            );
+        }
+
+        fn hidden_tiles(h: &mut Harness, panel: NodeId, count: usize) -> Vec<NodeId> {
+            let mut hidden = Vec::with_capacity(count);
+            for index in 0..count {
+                let node = tile(
+                    &mut h.tree,
+                    panel,
+                    (index % 40) as f32 * 10.0,
+                    (index / 40) as f32 * 10.0,
+                );
+                h.tree.set_style_patch_for_test(
+                    node,
+                    StylePatch {
+                        visible: Some(false),
+                        ..StylePatch::default()
+                    },
+                );
+                hidden.push(node);
+            }
+            hidden
+        }
+
+        fn reveal(h: &mut Harness, hidden: &[NodeId]) {
+            for node in hidden {
+                h.tree
+                    .set_style_patch_for_test(*node, StylePatch::default());
+            }
+        }
+
+        #[test]
+        fn a_handful_of_newly_visible_lanes_are_spliced_without_a_full_rebuild() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let panel = NodeBuilder::boxed()
+                .style(fixed_style(640.0, 480.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("panel");
+            let hidden = hidden_tiles(&mut h, panel, 4);
+            layout_all(&mut h.tree);
+            h.paint();
+            assert_eq!(h.order, h.full_order(), "前置：隐藏节点不进入绘制序");
+
+            reveal(&mut h, &hidden);
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "新可见 lane 必须维护绘制序");
+            assert_eq!(h.order, h.full_order(), "splice 后绘制序必须与全量前序一致");
+            assert_eq!(
+                h.tree.paint_counters().order_splice_roots,
+                hidden.len(),
+                "少量新 lane 走 splice 路径，受影响的 topmost root 逐条拼接"
+            );
+        }
+
+        #[test]
+        fn a_thousand_newly_visible_lanes_fall_back_to_one_order_rebuild() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let panel = NodeBuilder::boxed()
+                .style(fixed_style(640.0, 480.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("panel");
+            let hidden = hidden_tiles(&mut h, panel, 1_000);
+            layout_all(&mut h.tree);
+            h.paint();
+            assert_eq!(h.order, h.full_order(), "前置：隐藏节点不进入绘制序");
+
+            reveal(&mut h, &hidden);
+            let report = h.paint_incremental_work();
+            assert!(report.order_rebuilt, "1000 条新可见 lane 必须维护绘制序");
+            let expected = h.full_order();
+            assert_eq!(h.order, expected, "整序重建后必须与全量前序一致");
+            assert_eq!(h.scene.order(), expected.as_slice());
+            assert_eq!(
+                h.tree.paint_counters().order_splice_roots,
+                0,
+                "受影响 lane 数超过阈值必须回退整序重建，不能逐条 splice"
             );
         }
     }

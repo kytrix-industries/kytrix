@@ -1,4 +1,10 @@
-use crate::node::{dirty::DirtyFlags, id::NodeId, tree::NodeTree};
+use smallvec::SmallVec;
+
+use super::{Node, NodeTree};
+use crate::{
+    math::LogicalPoint,
+    node::{dirty::DirtyFlags, id::NodeId},
+};
 
 pub(crate) fn mark_bind(tree: &mut NodeTree, node: NodeId) -> bool {
     tree.touch(node, DirtyFlags::BIND)
@@ -37,6 +43,7 @@ pub(crate) fn mark_structure(tree: &mut NodeTree, node: NodeId) -> bool {
     ) {
         return false;
     }
+    tree.structure_work.insert(node);
     tree.structure_epoch = tree.structure_epoch.wrapping_add(1);
     tree.bubble_layout(node);
     tree.invalidate_caches_upwards(node);
@@ -77,12 +84,75 @@ fn touch_without_damage(tree: &mut NodeTree, node: NodeId, flags: DirtyFlags) ->
 }
 
 pub(crate) fn mark_subtree_paint(tree: &mut NodeTree, node: NodeId) -> usize {
-    let mut ids: Vec<NodeId> = Vec::new();
-    tree.for_each_subtree(node, |id| ids.push(id));
+    touch_subtree(tree, node, DirtyFlags::PAINT | DirtyFlags::A11Y, |_| true)
+}
+
+pub(crate) fn invalidate_context(tree: &mut NodeTree, node: NodeId, delta: LogicalPoint) -> usize {
+    let bounds = tree.subtree_bounds(node);
+    let damage = bounds.union(bounds.translate(delta));
+    let painted = touch_subtree(tree, node, DirtyFlags::PAINT, |_| true);
+    if let Some(target) = tree.arena.get_mut(node) {
+        target.damage = target.damage.union(damage);
+    }
+    painted
+}
+
+pub(crate) fn mark_screen_baked_subtree(tree: &mut NodeTree, node: NodeId) -> usize {
+    let mut baked: SmallVec<[NodeId; 8]> = SmallVec::new();
+    for candidate in tree.canvas_nodes.iter().copied() {
+        if !baked.contains(&candidate) {
+            baked.push(candidate);
+        }
+    }
+    for nodes in tree.geometry_bindings.values() {
+        for candidate in nodes.iter().copied() {
+            if !baked.contains(&candidate) {
+                baked.push(candidate);
+            }
+        }
+    }
     let mut touched = 0;
-    for id in ids {
-        if tree.touch(id, DirtyFlags::PAINT | DirtyFlags::A11Y) {
+    for candidate in baked {
+        if (candidate == node || tree.is_ancestor(node, candidate))
+            && tree.touch(candidate, DirtyFlags::PAINT)
+        {
             touched += 1;
+        }
+    }
+    touched
+}
+
+fn touch_subtree(
+    tree: &mut NodeTree,
+    node: NodeId,
+    flags: DirtyFlags,
+    mut accept: impl FnMut(&Node) -> bool,
+) -> usize {
+    let mut stack: SmallVec<[(NodeId, usize); 16]> = SmallVec::new();
+    stack.push((node, 0));
+    let mut touched = 0;
+    while let Some((current, cursor)) = stack.last().copied() {
+        if cursor == 0 {
+            let accepted = tree.arena.get(current).is_some_and(&mut accept);
+            if accepted && tree.touch(current, flags) {
+                touched += 1;
+            }
+        }
+        let child = tree
+            .arena
+            .get(current)
+            .and_then(|target| target.children().get(cursor))
+            .copied();
+        match child {
+            Some(child) => {
+                if let Some(entry) = stack.last_mut() {
+                    entry.1 += 1;
+                }
+                stack.push((child, 0));
+            }
+            None => {
+                stack.pop();
+            }
         }
     }
     touched
@@ -266,6 +336,21 @@ pub(crate) fn take_moved(tree: &mut NodeTree) -> Vec<NodeId> {
     out
 }
 
+pub(crate) fn take_structure_work(tree: &mut NodeTree) -> Vec<NodeId> {
+    let NodeTree {
+        dirty_scratch,
+        structure_work,
+        ..
+    } = tree;
+    let mut out = std::mem::take(dirty_scratch);
+    structure_work.take_into(&mut out);
+    #[cfg(feature = "test-support")]
+    for node in &out {
+        tree.note_scanned(*node);
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) fn clear_all_dirty_for_test(tree: &mut NodeTree) {
     let mut ids: Vec<NodeId> = Vec::new();
@@ -298,6 +383,7 @@ fn clear_sets(tree: &mut NodeTree) {
     tree.dirty_a11y.clear();
     tree.dirty_settle.clear();
     tree.moved_nodes.clear();
+    tree.structure_work.clear();
 }
 
 #[cfg(test)]

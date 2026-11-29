@@ -45,6 +45,18 @@ macro_rules! perf_stage {
 }
 
 #[cfg(feature = "perf-probe")]
+macro_rules! perf_mark {
+    ($segment:ident, $cursor:ident) => {
+        $crate::perf::mark($crate::perf::Segment::$segment, &mut $cursor);
+    };
+}
+
+#[cfg(not(feature = "perf-probe"))]
+macro_rules! perf_mark {
+    ($segment:ident, $cursor:ident) => {};
+}
+
+#[cfg(feature = "perf-probe")]
 macro_rules! perf_guard {
     ($segment:ident) => {
         let _perf_stage_guard = $crate::perf::StageGuard::new($crate::perf::Segment::$segment);

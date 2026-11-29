@@ -391,6 +391,7 @@ pub(crate) struct InstanceBuffer {
     instances: Vec<GpuPrimitive>,
     free: Vec<std::ops::Range<u32>>,
     used: u32,
+    drawn: u32,
     clips: Vec<ClipChain>,
     geometry: Vec<GeometryDrawGpu>,
     ops: Vec<FrameOp>,
@@ -475,6 +476,7 @@ impl InstanceBuffer {
             instances: Vec::with_capacity(256),
             free: Vec::new(),
             used: 0,
+            drawn: 0,
             clips: Vec::with_capacity(8),
             geometry: Vec::with_capacity(8),
             ops: Vec::with_capacity(16),
@@ -492,6 +494,7 @@ impl InstanceBuffer {
         self.instances.clear();
         self.free.clear();
         self.used = 0;
+        self.drawn = 0;
         self.clips.clear();
         self.clips.push(CLIP_SENTINEL);
         self.geometry.clear();
@@ -509,11 +512,12 @@ impl InstanceBuffer {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.segments
-            .iter()
-            .flatten()
-            .map(|segment| segment.len() as usize)
-            .sum()
+        self.drawn as usize
+    }
+
+    fn account_segment(&mut self, previous: u32, current: u32) {
+        debug_assert!(self.drawn >= previous);
+        self.drawn = self.drawn.saturating_sub(previous).saturating_add(current);
     }
 
     pub(crate) fn instance_count(&self) -> u32 {
@@ -774,6 +778,7 @@ pub(crate) struct InstanceEncoder {
     encoded_geometry_chunks: usize,
     written_bytes: usize,
     reused_segments: usize,
+    scanned_lanes: usize,
     primed: bool,
     #[cfg(test)]
     fast_encodes: u32,
@@ -795,6 +800,7 @@ impl InstanceEncoder {
             encoded_geometry_chunks: 0,
             reused_segments: 0,
             written_bytes: 0,
+            scanned_lanes: 0,
             primed: false,
             image_layers: u32::MAX,
             #[cfg(test)]
@@ -817,6 +823,7 @@ impl InstanceEncoder {
         self.encoded_geometry_chunks = 0;
         self.reused_segments = 0;
         self.written_bytes = 0;
+        self.scanned_lanes = 0;
         self.colors.clear();
         let reset = self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT;
         if reset {
@@ -865,8 +872,10 @@ impl InstanceEncoder {
             encoded_geometry_chunks,
             reused_segments,
             written_bytes,
+            scanned_lanes,
             ..
         } = self;
+        *scanned_lanes = order.len();
         let mut ops = std::mem::take(&mut buffer.ops);
         ops.clear();
         let mut geometry_ops = std::mem::take(&mut buffer.geometry);
@@ -874,6 +883,11 @@ impl InstanceEncoder {
         let mut group = OpGroup::new();
         for lane_id in order {
             let slot = lane_id.slot() as usize;
+            let mut previous_len = buffer
+                .segments
+                .get(slot)
+                .and_then(Option::as_ref)
+                .map_or(0, |segment| segment.len());
             let stale = buffer.segments.get(slot).is_some_and(|entry| {
                 entry
                     .as_ref()
@@ -881,6 +895,8 @@ impl InstanceEncoder {
             });
             if stale && let Some(old) = buffer.segments[slot].take() {
                 buffer.release(old.range());
+                buffer.account_segment(previous_len, 0);
+                previous_len = 0;
             }
             let Some((version, primitives)) = source.lane_state(*lane_id) else {
                 continue;
@@ -958,6 +974,7 @@ impl InstanceEncoder {
                     buffer.segments.resize_with(slot + 1, || None);
                 }
                 buffer.segments[slot] = Some(segment);
+                buffer.account_segment(previous_len, len);
                 *encoded_lanes += 1;
                 *written_bytes += len as usize * 128;
             }
@@ -1000,10 +1017,17 @@ impl InstanceEncoder {
                 encoded_lanes,
                 encoded_geometry_chunks,
                 written_bytes,
+                scanned_lanes,
                 ..
             } = self;
+            *scanned_lanes = changed.len();
             for lane_id in changed {
                 let slot = lane_id.slot() as usize;
+                let mut previous_len = buffer
+                    .segments
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .map_or(0, |segment| segment.len());
                 let stale = buffer.segments.get(slot).is_some_and(|entry| {
                     entry
                         .as_ref()
@@ -1011,6 +1035,8 @@ impl InstanceEncoder {
                 });
                 if stale && let Some(old) = buffer.segments[slot].take() {
                     buffer.release(old.range());
+                    buffer.account_segment(previous_len, 0);
+                    previous_len = 0;
                     ops_stale = true;
                 }
                 let Some((version, primitives)) = source.lane_state(*lane_id) else {
@@ -1108,6 +1134,7 @@ impl InstanceEncoder {
                     buffer.segments.resize_with(slot + 1, || None);
                 }
                 buffer.segments[slot] = Some(segment);
+                buffer.account_segment(previous_len, len);
                 *encoded_lanes += 1;
                 *written_bytes += len as usize * 128;
                 ops_stale |= previous_range.as_ref() != Some(&range);
@@ -1133,6 +1160,7 @@ impl InstanceEncoder {
         });
         if matches && let Some(segment) = self.buffer.segments[slot].take() {
             self.buffer.release(segment.range());
+            self.buffer.account_segment(segment.len(), 0);
         }
     }
 
@@ -1157,6 +1185,10 @@ impl InstanceEncoder {
         self.reused_segments
     }
 
+    pub(crate) fn scanned_lanes(&self) -> usize {
+        self.scanned_lanes
+    }
+
     pub(crate) fn needs_reset(&self, scale: DevicePixelRatio) -> bool {
         self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT
     }
@@ -1171,6 +1203,7 @@ impl InstanceEncoder {
         self.encoded_geometry_chunks = 0;
         self.reused_segments = 0;
         self.written_bytes = 0;
+        self.scanned_lanes = 0;
         self.primed = false;
     }
 
@@ -1508,6 +1541,17 @@ fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
     }
     buffer.changed.clear();
     buffer.changed.push(0..cursor);
+    buffer.drawn = cursor;
+    debug_assert_eq!(
+        buffer.drawn as usize,
+        buffer
+            .segments
+            .iter()
+            .flatten()
+            .map(|segment| segment.len() as usize)
+            .sum::<usize>(),
+        "压实后绘制计数必须与保留下来的实例段一致"
+    );
 }
 
 struct LaneEncoder<'a> {
@@ -2053,8 +2097,8 @@ mod tests {
     use super::{
         CLIP_KIND_RECT, CLIP_KIND_ROUNDED, ClipChain, ClipChainId, ClipKind, ClipState,
         DrawIndexedArgs, GRADIENT_HORIZONTAL, GRADIENT_RADIAL, GRADIENT_VERTICAL, GpuPrimitive,
-        InstanceEncoder, KIND_COLOR_GLYPH, KIND_GLYPH, KIND_QUAD, KIND_SHADOW, MAX_CLIP_ITEMS,
-        SHADOW_SIGMA_MIN, SHADOW_SIGMA_SCALE, draw_indexed_params,
+        InstanceBuffer, InstanceEncoder, KIND_COLOR_GLYPH, KIND_GLYPH, KIND_QUAD, KIND_SHADOW,
+        LaneSource, MAX_CLIP_ITEMS, SHADOW_SIGMA_MIN, SHADOW_SIGMA_SCALE, draw_indexed_params,
     };
     use crate::{
         error::EngineError,
@@ -4443,6 +4487,133 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_lane_source_never_scans_the_whole_table() {
+        const LANES: usize = 2_048;
+        let (mut scene, lanes) = grid_scene(LANES);
+        let store = empty_store();
+        let mut encoder = InstanceEncoder::new();
+
+        let all = lanes.clone();
+        let source = ChangedSource {
+            scene: &scene,
+            changed: &all,
+        };
+        encoder
+            .encode(&source, scale(), resolver(), &store)
+            .expect("首帧");
+        assert_eq!(encoder.encoded_lanes(), LANES);
+        assert_eq!(
+            encoder.scanned_lanes(),
+            LANES,
+            "首帧允许全量扫描（合成侧还没有任何实例段）"
+        );
+
+        let lane = lanes[LANES / 2];
+        assert!(scene.clear_lane(lane));
+        assert!(scene.push(lane, quad_primitive(solid())));
+        let changed = [lane];
+        let source = ChangedSource {
+            scene: &scene,
+            changed: &changed,
+        };
+        encoder
+            .encode(&source, scale(), resolver(), &store)
+            .expect("增量帧");
+        assert_eq!(encoder.encoded_lanes(), 1, "只重编码变化的 lane");
+        assert_eq!(
+            encoder.scanned_lanes(),
+            1,
+            "只允许访问变化集里的 1 条 lane（共 {LANES} 条）"
+        );
+        assert_eq!(encoder.reused_segments(), LANES - 1);
+
+        let none: [crate::paint::scene::LaneId; 0] = [];
+        let source = ChangedSource {
+            scene: &scene,
+            changed: &none,
+        };
+        encoder
+            .encode(&source, scale(), resolver(), &store)
+            .expect("稳定帧");
+        assert_eq!(encoder.encoded_lanes(), 0);
+        assert_eq!(encoder.scanned_lanes(), 0, "0 变更帧不得访问任何 lane");
+    }
+
+    struct ChangedSource<'a> {
+        scene: &'a Scene,
+        changed: &'a [crate::paint::scene::LaneId],
+    }
+
+    impl LaneSource for ChangedSource<'_> {
+        fn lane_state(&self, id: crate::paint::scene::LaneId) -> Option<(u32, &[Primitive])> {
+            self.scene.lane_state(id)
+        }
+
+        fn order(&self) -> &[crate::paint::scene::LaneId] {
+            self.scene.order()
+        }
+
+        fn changed_lanes(&self) -> Option<&[crate::paint::scene::LaneId]> {
+            Some(self.changed)
+        }
+    }
+
+    fn segment_total(buffer: &InstanceBuffer) -> usize {
+        buffer
+            .segments
+            .iter()
+            .flatten()
+            .map(|segment| segment.len() as usize)
+            .sum()
+    }
+
+    #[test]
+    fn the_drawn_count_tracks_growth_release_and_generation_reuse() {
+        let (mut scene, lanes) = grid_scene(4);
+        let store = empty_store();
+        let mut encoder = InstanceEncoder::new();
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("首帧");
+        assert_eq!(segment_total(encoder.buffer()), 4);
+        assert_eq!(encoder.buffer().len(), 4);
+
+        let lane = lanes[1];
+        assert!(scene.clear_lane(lane));
+        assert!(scene.push(lane, quad_primitive(solid())));
+        assert!(scene.push(lane, quad_primitive(solid())));
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("增长帧");
+        assert_eq!(segment_total(encoder.buffer()), 5);
+        assert_eq!(encoder.buffer().len(), 5, "实例数增长必须同步到绘制计数");
+
+        scene.release_lane(lane);
+        let fresh = scene.new_lane();
+        assert_eq!(fresh.slot(), lane.slot());
+        assert_ne!(fresh.generation(), lane.generation());
+        assert!(scene.push(fresh, quad_primitive(solid())));
+        let order: Vec<_> = lanes
+            .iter()
+            .map(|id| if *id == lane { fresh } else { *id })
+            .collect();
+        scene.set_order(&order);
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("换代际帧");
+        assert_eq!(
+            segment_total(encoder.buffer()),
+            4,
+            "换代际只允许替换旧段，不得把旧实例留在绘制计数里"
+        );
+        assert_eq!(encoder.buffer().len(), 4);
+
+        encoder.release_lane(fresh);
+        assert_eq!(encoder.buffer().len(), 3, "释放 lane 必须同步减少绘制计数");
+        assert_eq!(segment_total(encoder.buffer()), 3);
+    }
+
+    #[test]
     fn incremental_and_full_encodes_agree_byte_for_byte() {
         let (mut scene, lanes) = grid_scene(6);
         let mut incremental = InstanceEncoder::new();
@@ -4631,6 +4802,67 @@ mod tests {
             .expect("全量帧");
         assert_eq!(encoder.buffer().as_bytes(), full.buffer().as_bytes());
         assert_eq!(encoder.buffer().ops(), full.buffer().ops());
+    }
+
+    #[test]
+    fn compaction_drops_segments_missing_from_the_order_and_realigns_the_drawn_count() {
+        let (mut scene, lanes) = grid_scene(100);
+        let mut encoder = InstanceEncoder::new();
+        let store = empty_store();
+        for lane in &lanes {
+            assert!(scene.push(*lane, quad_primitive(solid())));
+        }
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("初帧");
+        assert_eq!(encoder.buffer().len(), 200, "100 条 lane × 2 个实例");
+
+        let dropped = lanes[0];
+        scene.set_order(&lanes[1..]);
+        for lane in &lanes[1..71] {
+            assert!(scene.clear_lane(*lane));
+        }
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("搬空帧");
+        assert_eq!(
+            encoder.buffer().len(),
+            60,
+            "清空 70 条 lane 后绘制计数 = 29 条存活 lane × 2 + 1 条已离开绘制序的旧段 × 2"
+        );
+        let free: u32 = encoder
+            .buffer()
+            .free
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum();
+        assert!(free >= 64, "搬空后必须留下足够碎片触发压实");
+
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("压实帧");
+        assert_eq!(encoder.encoded_lanes(), 0);
+        assert_eq!(
+            encoder.buffer().len(),
+            58,
+            "压实丢弃不在绘制序里的段后，绘制计数必须与存活实例一致"
+        );
+        assert_eq!(encoder.buffer().instance_count(), 58);
+        assert!(
+            encoder.buffer().segments[dropped.slot() as usize].is_none(),
+            "离开绘制序的 lane 段必须被压实丢弃"
+        );
+
+        let mut full = InstanceEncoder::new();
+        full.encode(&scene, scale(), resolver(), &store)
+            .expect("全量帧");
+        assert_eq!(encoder.buffer().as_bytes(), full.buffer().as_bytes());
+        assert_eq!(encoder.buffer().ops(), full.buffer().ops());
+        assert_eq!(
+            encoder.buffer().len(),
+            full.buffer().len(),
+            "压实后的绘制计数必须与全量编码一致"
+        );
     }
 
     #[test]

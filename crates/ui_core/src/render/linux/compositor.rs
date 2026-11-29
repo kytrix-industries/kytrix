@@ -527,6 +527,7 @@ impl GpuRenderer {
         })
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -884,6 +885,7 @@ impl GpuRenderer {
         self.last_sequence = slot.signal_value;
         Ok((draw_calls, geometry_uploaded_bytes))
     }
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn finish_sync(
         &mut self,
         slot: FrameSlot,

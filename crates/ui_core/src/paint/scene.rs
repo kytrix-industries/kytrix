@@ -132,6 +132,7 @@ impl LaneId {
 pub struct Scene {
     lanes: Arena<Lane, LaneId>,
     order: Vec<LaneId>,
+    order_epoch: u32,
     dirty: Vec<LaneId>,
     dirty_complete: bool,
     geometry_chunks: ahash::HashMap<LaneId, (crate::paint::geometry::GeometryId, u32)>,
@@ -142,6 +143,7 @@ impl Scene {
         Self {
             lanes: Arena::<Lane, LaneId>::new(),
             order: Vec::new(),
+            order_epoch: 0,
             dirty: Vec::new(),
             dirty_complete: true,
             geometry_chunks: ahash::HashMap::default(),
@@ -226,10 +228,17 @@ impl Scene {
         }
         self.order.clear();
         self.order.extend_from_slice(order);
+        self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
     pub fn clear_order(&mut self) {
         self.order.clear();
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub(crate) fn order_epoch(&self) -> u32 {
+        self.order_epoch
     }
 
     #[must_use]
@@ -488,6 +497,21 @@ mod tests {
         assert_eq!(kinds(&scene, a), ["quad", "clip", "clip"]);
         scene.set_order(&[a]);
         assert_eq!(scene.primitive_count(), 3);
+    }
+
+    #[test]
+    fn order_epoch_advances_only_when_the_order_changes() {
+        let mut scene = Scene::empty();
+        assert_eq!(scene.order_epoch(), 0);
+        let a = scene.new_lane();
+        scene.set_order(&[a]);
+        assert_eq!(scene.order_epoch(), 1);
+        scene.set_order(&[a]);
+        assert_eq!(scene.order_epoch(), 1, "相同内容不得推进 epoch");
+        scene.set_order(&[]);
+        assert_eq!(scene.order_epoch(), 2);
+        scene.clear_order();
+        assert_eq!(scene.order_epoch(), 3);
     }
 
     #[test]

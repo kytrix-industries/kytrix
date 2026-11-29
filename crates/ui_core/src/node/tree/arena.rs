@@ -91,6 +91,7 @@ pub(crate) fn new() -> NodeTree {
         dirty_a11y,
         dirty_settle,
         moved_nodes: DirtySet::new(),
+        structure_work: DirtySet::new(),
         scroll_containers: Vec::new(),
         virtual_containers: Vec::new(),
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
@@ -104,8 +105,8 @@ pub(crate) fn new() -> NodeTree {
         geometry_transforms: ahash::HashMap::default(),
         geometry_chunks: ahash::HashMap::default(),
         geometry_bindings: ahash::HashMap::default(),
-        paint_marks: vec![0],
-        paint_epoch: 0,
+        order_marks: vec![0],
+        order_mark_epoch: 0,
         scroll_slot_of: vec![0],
         structure_epoch: 0,
         painted_structure_epoch: 0,
@@ -114,6 +115,7 @@ pub(crate) fn new() -> NodeTree {
         force_full_paint: false,
         paint_visited: 0,
         paint_order_rebuilds: 0,
+        paint_order_splice_roots: 0,
         paint_full_frames: 0,
         paint_incremental_frames: 0,
         dirty_scratch: Vec::new(),
@@ -319,10 +321,6 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         tree.painted_extents.resize_with(index + 1, || None);
     }
     tree.painted_extents[index] = None;
-    if tree.paint_marks.len() <= index {
-        tree.paint_marks.resize(index + 1, 0);
-    }
-    tree.paint_marks[index] = 0;
     if tree.scroll_slot_of.len() <= index {
         tree.scroll_slot_of.resize(index + 1, 0);
     }
@@ -499,6 +497,7 @@ pub(crate) fn reorder_children(
         tree.invalidate_layout(parent);
     }
     tree.mark_order_dirty();
+    tree.structure_work.insert(parent);
     mark_order_a11y(tree, parent);
     let _ = tree.mark_paint_without_damage(parent);
     Ok(())
@@ -608,9 +607,6 @@ pub(crate) fn remove(
         }
         if let Some(slot) = tree.painted_extents.get_mut(index) {
             *slot = None;
-        }
-        if let Some(slot) = tree.paint_marks.get_mut(index) {
-            *slot = 0;
         }
         if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
             *slot = 0;

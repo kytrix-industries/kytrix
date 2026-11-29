@@ -5,47 +5,126 @@ use crate::node::{id::NodeId, tree::Node};
 
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct DirtyFlags: u8 {
-        const BIND = 0b0000_0001;
-        const LAYOUT = 0b0000_0010;
-        const PAINT = 0b0000_0100;
-        const A11Y = 0b0000_1000;
-        const REUSABLE = 0b0001_0000;
+    pub struct DirtyFlags: u16 {
+        const BIND = 0b0000_0000_0000_0001;
+        const LAYOUT = 0b0000_0000_0000_0010;
+        const PAINT = 0b0000_0000_0000_0100;
+        const TEXT = 0b0000_0000_0000_1000;
+        const TEXT_LAYOUT = 0b0000_0000_0001_0000;
+        const A11Y = 0b0000_0000_0010_0000;
+        const STYLE = 0b0000_0000_0100_0000;
+        const STRUCTURE = 0b0000_0000_1000_0000;
+        const CHILD_ORDER = 0b0000_0001_0000_0000;
+        const EFFECT_FX = 0b0000_0010_0000_0000;
+        const SCROLL_FX = 0b0000_0100_0000_0000;
+        const TRANSFORM_FX = 0b0000_1000_0000_0000;
+        const CANVAS = 0b0001_0000_0000_0000;
+        const RASTER_PENDING = 0b0010_0000_0000_0000;
+        const REUSABLE = 0b0100_0000_0000_0000;
+        const SETTLE = 0b1000_0000_0000_0000;
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct DirtySet {
     entries: Vec<NodeId>,
-    live: ahash::HashSet<NodeId>,
+    live: Vec<u32>,
+    position: Vec<u32>,
+    epoch: u32,
+    live_count: usize,
+}
+
+impl Default for DirtySet {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DirtySet {
     pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn insert(&mut self, node: NodeId) -> bool {
-        if self.live.insert(node) {
-            self.entries.push(node);
-            true
-        } else {
-            false
+        Self {
+            entries: Vec::new(),
+            live: Vec::new(),
+            position: Vec::new(),
+            epoch: 1,
+            live_count: 0,
         }
     }
 
+    fn ensure_index(&mut self, index: usize) {
+        if self.live.len() <= index {
+            self.live.resize(index + 1, 0);
+            self.position.resize(index + 1, u32::MAX);
+        }
+    }
+
+    fn latest(&self, index: usize) -> Option<NodeId> {
+        let position = self.position.get(index).copied()?;
+        self.entries.get(position as usize).copied()
+    }
+
+    fn is_live_at(&self, position: usize, node: NodeId) -> bool {
+        let index = node.index() as usize;
+        self.live.get(index).copied() == Some(self.epoch)
+            && self.position.get(index).copied() == Some(position as u32)
+    }
+
+    fn advance_epoch(&mut self) {
+        if self.epoch == u32::MAX {
+            self.live.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+    }
+
+    fn compact(&mut self) {
+        let mut kept = 0usize;
+        for position in 0..self.entries.len() {
+            let node = self.entries[position];
+            let index = node.index() as usize;
+            if self.live.get(index).copied() == Some(self.epoch)
+                && self.position.get(index).copied() == Some(position as u32)
+            {
+                self.entries[kept] = node;
+                self.position[index] = kept as u32;
+                kept += 1;
+            }
+        }
+        self.entries.truncate(kept);
+    }
+
+    pub(crate) fn insert(&mut self, node: NodeId) -> bool {
+        let index = node.index() as usize;
+        self.ensure_index(index);
+        if self.live[index] == self.epoch && self.latest(index) == Some(node) {
+            return false;
+        }
+        self.live[index] = self.epoch;
+        self.position[index] = self.entries.len() as u32;
+        self.entries.push(node);
+        self.live_count += 1;
+        true
+    }
+
     pub(crate) fn remove(&mut self, node: NodeId) -> bool {
-        self.live.remove(&node)
+        let index = node.index() as usize;
+        if self.live.get(index).copied() != Some(self.epoch) || self.latest(index) != Some(node) {
+            return false;
+        }
+        self.live[index] = 0;
+        self.live_count -= 1;
+        true
     }
 
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.live.is_empty()
+        self.live_count == 0
     }
 
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.live.len()
+        self.live_count
     }
 
     pub(crate) fn snapshot_into(&mut self, out: &mut Vec<NodeId>) {
@@ -53,25 +132,38 @@ impl DirtySet {
         out.extend(
             self.entries
                 .iter()
-                .copied()
-                .filter(|node| self.live.contains(node)),
+                .enumerate()
+                .filter(|(position, node)| self.is_live_at(*position, **node))
+                .map(|(_, node)| *node),
         );
+        self.shrink_stale();
     }
 
     pub(crate) fn take_into(&mut self, out: &mut Vec<NodeId>) {
+        let entries = std::mem::take(&mut self.entries);
         out.clear();
-        out.extend(self.entries.drain(..).filter(|node| self.live.remove(node)));
-        self.live.clear();
+        out.extend(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(position, node)| self.is_live_at(*position, **node))
+                .map(|(_, node)| *node),
+        );
+        self.entries = entries;
+        self.entries.clear();
+        self.live_count = 0;
+        self.advance_epoch();
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.live.clear();
+        self.live_count = 0;
+        self.advance_epoch();
     }
 
     pub(crate) fn shrink_stale(&mut self) {
-        if self.entries.len() > self.live.len() * 2 {
-            self.entries.retain(|node| self.live.contains(node));
+        if self.entries.len() > self.live_count * 2 {
+            self.compact();
         }
     }
 }
@@ -104,17 +196,21 @@ pub(crate) fn affects_parent(node: &Node) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use taffy::style::{Dimension, Position};
+    use taffy::style::{Dimension, Display, Position};
 
     use super::{DirtyFlags, DirtySet, affects_parent, depends_on_children};
     use crate::{
-        math::{LogicalRect, px},
+        math::{LogicalEdges, LogicalPoint, LogicalRect, px},
         node::{
             builder::NodeBuilder,
             id::NodeId,
-            tree::{LayoutBox, NodeTree},
+            tree::{LayoutBox, NodeTree, PopupTransform},
         },
-        paint::{canvas::Canvas, style::Style},
+        paint::{
+            canvas::Canvas,
+            color::Color,
+            style::{Clip, Style, StylePatch},
+        },
     };
 
     fn style_with(width: Dimension, height: Dimension) -> Style {
@@ -146,11 +242,24 @@ mod tests {
 
     #[test]
     fn dirty_flag_bit_values() {
-        assert_eq!(DirtyFlags::BIND.bits(), 0b0000_0001);
-        assert_eq!(DirtyFlags::LAYOUT.bits(), 0b0000_0010);
-        assert_eq!(DirtyFlags::PAINT.bits(), 0b0000_0100);
-        assert_eq!(DirtyFlags::A11Y.bits(), 0b0000_1000);
-        assert_eq!(DirtyFlags::REUSABLE.bits(), 0b0001_0000);
+        assert_eq!(DirtyFlags::BIND.bits(), 0b0000_0000_0000_0001);
+        assert_eq!(DirtyFlags::LAYOUT.bits(), 0b0000_0000_0000_0010);
+        assert_eq!(DirtyFlags::PAINT.bits(), 0b0000_0000_0000_0100);
+        assert_eq!(DirtyFlags::TEXT.bits(), 0b0000_0000_0000_1000);
+        assert_eq!(DirtyFlags::TEXT_LAYOUT.bits(), 0b0000_0000_0001_0000);
+        assert_eq!(DirtyFlags::A11Y.bits(), 0b0000_0000_0010_0000);
+        assert_eq!(DirtyFlags::STYLE.bits(), 0b0000_0000_0100_0000);
+        assert_eq!(DirtyFlags::STRUCTURE.bits(), 0b0000_0000_1000_0000);
+        assert_eq!(DirtyFlags::CHILD_ORDER.bits(), 0b0000_0001_0000_0000);
+        assert_eq!(DirtyFlags::EFFECT_FX.bits(), 0b0000_0010_0000_0000);
+        assert_eq!(DirtyFlags::SCROLL_FX.bits(), 0b0000_0100_0000_0000);
+        assert_eq!(DirtyFlags::TRANSFORM_FX.bits(), 0b0000_1000_0000_0000);
+        assert_eq!(DirtyFlags::CANVAS.bits(), 0b0001_0000_0000_0000);
+        assert_eq!(DirtyFlags::RASTER_PENDING.bits(), 0b0010_0000_0000_0000);
+        assert_eq!(DirtyFlags::REUSABLE.bits(), 0b0100_0000_0000_0000);
+        assert_eq!(DirtyFlags::SETTLE.bits(), 0b1000_0000_0000_0000);
+        assert_eq!(DirtyFlags::all().bits(), u16::MAX);
+        assert_eq!(size_of::<DirtyFlags>(), 2, "u16 位表恰为 2 B");
     }
 
     #[test]
@@ -180,6 +289,34 @@ mod tests {
     }
 
     #[test]
+    fn dirty_set_reinsert_after_remove_does_not_resurrect_entries() {
+        let mut set = DirtySet::new();
+        let a = NodeId::for_test(2, 1);
+        assert!(set.insert(a));
+        assert!(set.remove(a));
+        assert!(!set.remove(a), "重复移除必须返回 false");
+        assert!(set.insert(a), "移除后必须能重新插入");
+
+        let mut out = Vec::new();
+        set.snapshot_into(&mut out);
+        assert_eq!(out, vec![a], "移除后重插不得产生重复条目");
+        assert_eq!(set.len(), 1);
+        set.take_into(&mut out);
+        assert_eq!(out, vec![a], "take 同样只能取出一次");
+
+        let old = NodeId::for_test(4, 1);
+        let reused = NodeId::for_test(4, 2);
+        assert!(set.insert(old));
+        assert!(set.remove(old));
+        assert!(set.insert(reused), "槽位复用后新一代必须能插入");
+        set.snapshot_into(&mut out);
+        assert_eq!(out, vec![reused], "旧代际条目不得复活");
+        assert!(!set.remove(old), "旧代际的 remove 必须无效");
+        assert!(set.remove(reused));
+        assert!(set.is_empty());
+    }
+
+    #[test]
     fn dirty_set_compacts_stale_entries() {
         let mut set = DirtySet::new();
         for index in 0..16u32 {
@@ -193,6 +330,24 @@ mod tests {
         let mut out = Vec::new();
         set.take_into(&mut out);
         assert_eq!(out, vec![NodeId::for_test(15, 1)]);
+    }
+
+    #[test]
+    fn repeated_snapshots_without_removals_keep_the_entry_list_bounded() {
+        let mut set = DirtySet::new();
+        let node = NodeId::for_test(5, 1);
+        let mut out = Vec::new();
+        for frame in 0..4096 {
+            assert!(set.insert(node));
+            set.snapshot_into(&mut out);
+            assert_eq!(out, vec![node], "第 {frame} 帧的快照必须只含活动条目");
+            assert!(set.remove(node));
+        }
+        assert!(
+            set.entries.len() <= 4,
+            "无移除时 entries 不得随帧数增长（实测 {}）",
+            set.entries.len()
+        );
     }
 
     #[test]
@@ -519,5 +674,499 @@ mod tests {
             dirty(&tree, child).contains(DirtyFlags::REUSABLE),
             "BIND 不清 REUSABLE"
         );
+    }
+
+    fn layout_box(x: f32, y: f32, width: f32, height: f32) -> LayoutBox {
+        LayoutBox {
+            border: LogicalEdges::ZERO,
+            bounds: LogicalRect::new(px(x), px(y), px(width), px(height)),
+        }
+    }
+
+    fn branch_tree(tree: &mut NodeTree) -> (NodeId, NodeId, Vec<NodeId>) {
+        let root = tree.root();
+        let container = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(tree, root)
+            .expect("容器挂载成功");
+        let children: Vec<NodeId> = (0..3)
+            .map(|_| {
+                let child = NodeBuilder::boxed()
+                    .style(auto_style())
+                    .build(tree, container)
+                    .expect("子节点挂载成功");
+                let _grandchild = NodeBuilder::boxed()
+                    .style(auto_style())
+                    .build(tree, child)
+                    .expect("孙节点挂载成功");
+                child
+            })
+            .collect();
+        (root, container, children)
+    }
+
+    fn lay_out_branch(tree: &mut NodeTree, container: NodeId, children: &[NodeId]) {
+        tree.set_layout_for_test(container, layout_box(0.0, 0.0, 300.0, 200.0));
+        for (index, child) in children.iter().enumerate() {
+            tree.set_layout_for_test(*child, layout_box(0.0, index as f32 * 40.0, 100.0, 40.0));
+            let grandchild = tree.get(*child).expect("子节点存在").children()[0];
+            tree.set_layout_for_test(grandchild, layout_box(10.0, 10.0, 20.0, 20.0));
+        }
+        tree.recompute_subtree_bounds();
+    }
+
+    fn subtree_ids(tree: &NodeTree, node: NodeId) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        tree.for_each_subtree(node, |id| ids.push(id));
+        ids
+    }
+
+    fn opacity_patch(opacity: f32) -> StylePatch {
+        StylePatch {
+            opacity: Some(opacity),
+            ..StylePatch::default()
+        }
+    }
+
+    #[test]
+    fn container_opacity_change_marks_every_descendant_paint() {
+        let mut tree = NodeTree::new();
+        let (root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        let ids = subtree_ids(&tree, container);
+        assert_eq!(ids.len(), 7, "容器 + 3 子 + 3 孙");
+        let bounds = tree.subtree_bounds(container);
+        assert!(!bounds.is_empty(), "前置：子树 bounds 必须有效");
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(container, opacity_patch(0.5)));
+
+        let painted = tree.take_paint_work();
+        assert_eq!(
+            painted, ids,
+            "改容器 opacity 0→0.5 必须把子树全部（含自身）标 PAINT"
+        );
+        for id in &ids {
+            assert!(dirty(&tree, *id).contains(DirtyFlags::PAINT));
+        }
+        assert!(
+            !dirty(&tree, root).contains(DirtyFlags::PAINT),
+            "祖先不得被标 PAINT"
+        );
+        let damage = tree.get(container).expect("容器存在").damage();
+        assert_eq!(
+            damage.union(bounds),
+            damage,
+            "damage 必须覆盖子树 painted bounds（禁止只标自身）"
+        );
+
+        tree.clear_all_dirty_for_test();
+        assert!(tree.set_style_patch(container, opacity_patch(0.3)));
+        assert_eq!(
+            tree.take_paint_work(),
+            ids,
+            "改容器 opacity 0.5→0.3 同样标全子树"
+        );
+
+        tree.clear_all_dirty_for_test();
+        assert!(tree.set_style_patch(container, opacity_patch(0.3)));
+        assert!(
+            tree.take_paint_work().is_empty(),
+            "opacity 不变不得重标子树"
+        );
+    }
+
+    #[test]
+    fn container_clip_change_marks_every_descendant_paint() {
+        let mut tree = NodeTree::new();
+        let (root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        let mut style = tree.get(container).expect("容器存在").style().clone();
+        style.clip = Clip::Bounds;
+        tree.set_style(container, style).expect("节点存在");
+
+        assert_eq!(
+            tree.take_paint_work(),
+            ids,
+            "改容器 clip 必须把子树全部（含自身）标 PAINT（受影响数 = 子树节点数）"
+        );
+        assert!(!dirty(&tree, root).contains(DirtyFlags::PAINT));
+    }
+
+    #[test]
+    fn container_visibility_change_invalidates_the_subtree_for_recovery() {
+        let mut tree = NodeTree::new();
+        let (_root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![container],
+            "隐藏只需容器自身 PAINT；子树 lane 由 hide_subtree 惰性清除"
+        );
+        assert!(!dirty(&tree, children[0]).contains(DirtyFlags::PAINT));
+
+        tree.clear_all_dirty_for_test();
+        assert!(tree.set_style_patch(container, StylePatch::default()));
+        assert_eq!(
+            tree.take_paint_work(),
+            ids,
+            "hidden→visible 必须标全子树 PAINT（恢复路径）"
+        );
+
+        tree.clear_all_dirty_for_test();
+        assert!(tree.set_style_patch(container, StylePatch::default()));
+        assert!(tree.take_paint_work().is_empty(), "可见性不变不得重标子树");
+    }
+
+    #[test]
+    fn container_display_change_invalidates_the_subtree_for_recovery() {
+        let mut tree = NodeTree::new();
+        let (root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        let mut style = tree.get(container).expect("容器存在").style().clone();
+        style.display(Display::None);
+        tree.set_style(container, style.clone()).expect("节点存在");
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![container],
+            "display:none 只需容器自身 PAINT；子树 lane 由 hide_subtree 惰性清除"
+        );
+        assert!(!dirty(&tree, children[0]).contains(DirtyFlags::PAINT));
+        assert!(!dirty(&tree, root).contains(DirtyFlags::PAINT));
+
+        tree.clear_all_dirty_for_test();
+        style.display(Display::Flex);
+        tree.set_style(container, style).expect("节点存在");
+        assert_eq!(
+            tree.take_paint_work(),
+            ids,
+            "display:none→flex 必须标全子树 PAINT（恢复路径）"
+        );
+    }
+
+    #[test]
+    fn changing_a_child_color_does_not_mark_ancestors_or_siblings() {
+        let mut tree = NodeTree::new();
+        let (root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.mark_paint(children[1]));
+        assert!(tree.set_style_patch(
+            children[1],
+            StylePatch {
+                background: Some(Color::WHITE),
+                ..StylePatch::default()
+            }
+        ));
+
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![children[1]],
+            "只改子节点颜色：祖先与兄弟都不得进脏列表"
+        );
+        assert!(!dirty(&tree, container).contains(DirtyFlags::PAINT));
+        assert!(!dirty(&tree, children[0]).contains(DirtyFlags::PAINT));
+        assert!(!dirty(&tree, children[2]).contains(DirtyFlags::PAINT));
+        assert!(!dirty(&tree, root).contains(DirtyFlags::PAINT));
+    }
+
+    #[test]
+    fn popup_offset_change_marks_descendants_and_covers_old_and_new_bounds() {
+        let mut tree = NodeTree::new();
+        let (_root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        let ids = subtree_ids(&tree, container);
+        let bounds = tree.subtree_bounds(container);
+        tree.clear_all_dirty_for_test();
+
+        tree.set_popup_transform(
+            container,
+            Some(PopupTransform {
+                offset: LogicalPoint::new(px(0.0), px(40.0)),
+                opacity: 1.0,
+                scale: 1.0,
+                pivot: LogicalPoint::ZERO,
+                blocked: false,
+            }),
+        );
+
+        assert_eq!(
+            tree.take_paint_work(),
+            ids,
+            "popup offset 变必须标全子树 PAINT"
+        );
+        let damage = tree.get(container).expect("容器存在").damage();
+        let old_bounds = bounds.translate(LogicalPoint::new(px(0.0), px(-40.0)));
+        assert_eq!(
+            damage.union(bounds),
+            damage,
+            "damage 必须覆盖新位置的子树 bounds"
+        );
+        assert_eq!(
+            damage.union(old_bounds),
+            damage,
+            "damage 必须覆盖旧位置的子树 bounds（旧∪新）"
+        );
+
+        tree.clear_all_dirty_for_test();
+        tree.set_popup_transform(
+            container,
+            Some(PopupTransform {
+                offset: LogicalPoint::new(px(0.0), px(40.0)),
+                opacity: 0.5,
+                scale: 1.0,
+                pivot: LogicalPoint::ZERO,
+                blocked: false,
+            }),
+        );
+        assert_eq!(
+            tree.take_paint_work(),
+            ids,
+            "popup opacity 变（offset 不变）同样标全子树"
+        );
+
+        tree.clear_all_dirty_for_test();
+        tree.set_popup_transform(
+            container,
+            Some(PopupTransform {
+                offset: LogicalPoint::new(px(0.0), px(40.0)),
+                opacity: 0.5,
+                scale: 1.0,
+                pivot: LogicalPoint::ZERO,
+                blocked: true,
+            }),
+        );
+        assert!(
+            tree.take_paint_work().is_empty(),
+            "只改 blocked（命中面）不得触发重绘"
+        );
+
+        tree.clear_all_dirty_for_test();
+        tree.set_popup_transform(
+            container,
+            Some(PopupTransform {
+                offset: LogicalPoint::new(px(0.0), px(40.0)),
+                opacity: 0.5,
+                scale: 1.0,
+                pivot: LogicalPoint::ZERO,
+                blocked: true,
+            }),
+        );
+        assert!(
+            tree.take_paint_work().is_empty(),
+            "popup transform 不变必须是 no-op"
+        );
+    }
+
+    #[test]
+    fn scroll_screen_bake_marks_only_canvas_and_geometry() {
+        let mut tree = NodeTree::new();
+        let (root, container, _children) = branch_tree(&mut tree);
+        assert!(
+            !tree.has_screen_baked_nodes(),
+            "无 baked 节点时 O(1) 门必须为 false"
+        );
+        let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
+            px(0.0),
+            px(0.0),
+            px(10.0),
+            px(10.0),
+        )))
+        .build(&mut tree, container)
+        .expect("Canvas 挂载成功");
+        let geometry = NodeBuilder::geometry(crate::paint::geometry::GeometryId::for_test(3, 1))
+            .build(&mut tree, container)
+            .expect("Geometry 挂载成功");
+        let plain = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(&mut tree, container)
+            .expect("盒子挂载成功");
+        let outside = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
+            px(0.0),
+            px(0.0),
+            px(10.0),
+            px(10.0),
+        )))
+        .build(&mut tree, root)
+        .expect("子树外 Canvas 挂载成功");
+        assert!(tree.has_screen_baked_nodes());
+        tree.clear_all_dirty_for_test();
+
+        assert_eq!(
+            tree.mark_screen_baked_subtree(container),
+            2,
+            "screen-bake 失效只标子树内 Canvas/Geometry 叶子"
+        );
+        assert_eq!(tree.take_paint_work(), vec![canvas, geometry]);
+        assert!(!dirty(&tree, plain).contains(DirtyFlags::PAINT));
+        assert!(!dirty(&tree, container).contains(DirtyFlags::PAINT));
+        assert!(
+            !dirty(&tree, outside).contains(DirtyFlags::PAINT),
+            "子树外的 baked 节点不得被标"
+        );
+
+        tree.clear_all_dirty_for_test();
+        tree.remove(outside).expect("卸载子树外 Canvas");
+        tree.remove(canvas).expect("卸载 Canvas");
+        tree.remove(geometry).expect("卸载 Geometry");
+        assert!(
+            !tree.has_screen_baked_nodes(),
+            "移除全部 baked 节点后 O(1) 门必须回到 false"
+        );
+    }
+
+    fn insert_many(count: u32) -> std::time::Duration {
+        let mut set = DirtySet::new();
+        let start = std::time::Instant::now();
+        for index in 0..count {
+            assert!(set.insert(NodeId::for_test(index, 1)));
+        }
+        assert_eq!(set.len() as u32, count);
+        start.elapsed()
+    }
+
+    #[test]
+    fn ten_thousand_dirty_inserts_stay_linear() {
+        let small = insert_many(5_000);
+        let large = insert_many(20_000);
+        let linear_budget = small * 12 + std::time::Duration::from_millis(2);
+        assert!(
+            large < linear_budget,
+            "5k/20k 插入必须接近线性（实测 {small:?} → {large:?}）"
+        );
+    }
+
+    #[test]
+    fn dirty_set_grows_dense_marks_and_survives_epoch_wrap() {
+        let mut set = DirtySet::new();
+        let far = NodeId::for_test(70_000, 1);
+        let near = NodeId::for_test(3, 1);
+        assert!(set.insert(far));
+        assert!(set.insert(near));
+        assert!(!set.insert(far));
+        assert_eq!(set.len(), 2);
+
+        let mut out = Vec::new();
+        set.snapshot_into(&mut out);
+        assert_eq!(out, vec![far, near], "快照 = 插入序");
+        set.snapshot_into(&mut out);
+        assert_eq!(out, vec![far, near], "快照可重复读取");
+
+        set.remove(far);
+        set.epoch = u32::MAX;
+        assert!(set.insert(far));
+        set.clear();
+        assert_eq!(set.epoch, 1, "epoch 回绕必须复位");
+        assert!(set.is_empty());
+        assert!(set.insert(far));
+        assert!(set.insert(near));
+        let mut out = Vec::new();
+        set.take_into(&mut out);
+        assert_eq!(out, vec![far, near], "回绕后 take 语义不变");
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn randomized_dirty_mutations_leave_the_sets_empty_after_drain() {
+        let mut tree = NodeTree::new();
+        let (_root, container, children) = branch_tree(&mut tree);
+        lay_out_branch(&mut tree, container, &children);
+        let ids = subtree_ids(&tree, container);
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..101 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let node = ids[(seed >> 33) as usize % ids.len()];
+            let opacity = match (seed >> 17) % 3 {
+                0 => 0.25,
+                1 => 0.75,
+                _ => 1.0,
+            };
+            assert!(tree.set_style_patch(node, opacity_patch(opacity)));
+            let clip = if seed & 1 == 0 {
+                Clip::Bounds
+            } else {
+                Clip::None
+            };
+            let mut style = tree.get(node).expect("节点存在").style().clone();
+            style.clip = clip;
+            tree.set_style(node, style).expect("节点存在");
+        }
+
+        let _ = tree.take_dirty_bind();
+        let _ = tree.take_settle();
+        let _ = tree.take_a11y();
+        let _ = tree.take_paint_work();
+        let _ = tree.take_structure_work();
+        let all = tree.dfs_ids();
+        for id in &all {
+            tree.clear_bind(*id);
+            tree.clear_paint(*id);
+            tree.clear_a11y(*id);
+        }
+        let _ = tree.take_settle();
+        assert!(tree.take_paint_work().is_empty(), "paint 表必须归零");
+        assert!(tree.take_dirty_bind().is_empty(), "bind 表必须归零");
+        assert!(tree.take_a11y().is_empty(), "a11y 表必须归零");
+        assert!(tree.take_settle().is_empty(), "settle 表必须归零");
+        assert!(
+            tree.take_structure_work().is_empty(),
+            "structure 表必须归零"
+        );
+        for id in &all {
+            let flags = dirty(&tree, *id);
+            assert!(!flags.contains(DirtyFlags::PAINT), "paint 位必须归零");
+            assert!(!flags.contains(DirtyFlags::BIND), "bind 位必须归零");
+            assert!(!flags.contains(DirtyFlags::A11Y), "a11y 位必须归零");
+        }
+    }
+
+    #[test]
+    fn structure_work_tracks_parents_and_is_taken() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let first = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(&mut tree, root)
+            .expect("挂载成功");
+        let second = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(&mut tree, root)
+            .expect("挂载成功");
+        let third = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(&mut tree, root)
+            .expect("挂载成功");
+        assert_eq!(tree.take_structure_work(), vec![root]);
+
+        tree.append_child(first, second).expect("重挂成功");
+        tree.append_child(first, third).expect("重挂成功");
+        assert_eq!(tree.take_structure_work(), vec![root, first]);
+        assert!(tree.take_structure_work().is_empty(), "取完后清空");
+
+        tree.reorder_children(first, &[third, second])
+            .expect("重排成功");
+        assert_eq!(tree.take_structure_work(), vec![first]);
+
+        tree.remove(first).expect("卸载成功");
+        assert_eq!(tree.take_structure_work(), vec![root]);
     }
 }

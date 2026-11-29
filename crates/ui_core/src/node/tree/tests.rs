@@ -1058,43 +1058,6 @@ fn a_layout_override_is_positioned_against_the_parents_logical_box() {
 }
 
 #[test]
-fn paint_closure_marks_dirty_ancestors() {
-    let mut tree = NodeTree::new();
-    let root = tree.root();
-    let a = boxed(&mut tree, root);
-    let a1 = boxed(&mut tree, a);
-    let a2 = boxed(&mut tree, a);
-    let b = boxed(&mut tree, root);
-
-    tree.mark_paint_closure(&[a1]);
-    assert!(tree.paint_marked(a1));
-    assert!(tree.paint_marked(a));
-    assert!(tree.paint_marked(root));
-    assert!(!tree.paint_marked(a2), "兄弟不得入闭包");
-    assert!(!tree.paint_marked(b), "无关子树不得入闭包");
-
-    tree.mark_paint_closure(&[a2, b]);
-    assert!(tree.paint_marked(a2));
-    assert!(tree.paint_marked(b));
-    assert!(tree.paint_marked(a));
-    assert!(tree.paint_marked(root));
-    assert!(!tree.paint_marked(a1));
-}
-
-#[test]
-fn paint_closure_is_epoch_scoped() {
-    let mut tree = NodeTree::new();
-    let root = tree.root();
-    let child = boxed(&mut tree, root);
-
-    assert!(!tree.paint_marked(child), "没有闭包时任何节点都不在闭包里");
-    tree.mark_paint_closure(&[child]);
-    assert!(tree.paint_marked(child));
-    tree.mark_paint_closure(&[]);
-    assert!(!tree.paint_marked(child), "空闭包之后旧标记必须失效");
-}
-
-#[test]
 fn structure_changes_keep_incremental_painting_and_scroll_registry_changes_force_full() {
     let mut tree = NodeTree::new();
     assert!(

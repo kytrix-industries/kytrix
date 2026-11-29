@@ -709,11 +709,34 @@ pub(crate) fn set_popup_transform(
     node: NodeId,
     transform: Option<super::PopupTransform>,
 ) {
+    let previous = tree.popup_transform(node);
+    if previous == transform {
+        return;
+    }
     let index = node.index() as usize;
     if tree.popup_transforms.len() <= index {
         tree.popup_transforms.resize_with(index + 1, || None);
     }
     tree.popup_transforms[index] = transform;
+    let repaint = match (previous, transform) {
+        (Some(previous), Some(next)) => {
+            previous.offset != next.offset
+                || previous.opacity != next.opacity
+                || previous.scale != next.scale
+                || previous.pivot != next.pivot
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if repaint {
+        let previous_offset = previous.map_or(LogicalPoint::ZERO, |transform| transform.offset);
+        let next_offset = transform.map_or(LogicalPoint::ZERO, |transform| transform.offset);
+        let delta = LogicalPoint::new(
+            previous_offset.x - next_offset.x,
+            previous_offset.y - next_offset.y,
+        );
+        tree.invalidate_context(node, delta);
+    }
 }
 
 pub(crate) fn popup_pointer_transparent(tree: &NodeTree, node: NodeId) -> bool {
@@ -996,12 +1019,29 @@ pub(crate) fn set_reads_pressed(tree: &mut NodeTree, node: NodeId, reads_pressed
 }
 
 pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePatch) -> bool {
+    let Some(target) = tree.arena.get(node) else {
+        return false;
+    };
+    let previous_opacity = target
+        .style_patch
+        .as_deref()
+        .and_then(|patch| patch.opacity)
+        .map(f32::to_bits);
+    let previous_hidden = target.style_patch().visible == Some(false);
+    let next_opacity = patch.opacity.map(f32::to_bits);
+    let next_hidden = patch.visible == Some(false);
+    let hidden_changed = previous_hidden != next_hidden;
     match tree.arena.get_mut(node) {
         Some(target) => match &mut target.style_patch {
             Some(existing) => **existing = patch,
             None => target.style_patch = Some(Box::new(patch)),
         },
         None => return false,
+    }
+    if previous_opacity != next_opacity || (hidden_changed && !next_hidden) {
+        tree.invalidate_context(node, LogicalPoint::ZERO);
+    } else if hidden_changed {
+        tree.mark_paint(node);
     }
     true
 }

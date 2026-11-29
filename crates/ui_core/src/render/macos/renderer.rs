@@ -26,6 +26,8 @@ use smol_str::{SmolStr, format_smolstr};
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::macos::readback::ReadbackImage;
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::render::timer::FrameTimings;
 #[cfg(feature = "hud")]
 use crate::render::timer::GpuTimerSample;
 #[cfg(feature = "perf-probe")]
@@ -52,7 +54,6 @@ use crate::{
             swapchain,
         },
         present_evidence::{FeedbackQueue, PacingGate, pacing_work, presentation_instant},
-        timer::FrameTimings,
     },
     window::FrameIndex,
 };
@@ -209,6 +210,7 @@ impl Renderer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn publish(&mut self, request: FrameRequest) -> RenderStats {
         if self.error.is_some() {
             return RenderStats::default();
@@ -492,6 +494,7 @@ struct WindowRenderer {
     samples: Vec<GpuTimerSample>,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -548,10 +551,12 @@ impl WindowRenderer {
             samples: Vec::with_capacity(3),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             last_published: None,
         })
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -665,18 +670,21 @@ impl WindowRenderer {
             feedback.samples.len() <= 3,
             "at most three GPU sections per frame"
         );
-        debug_assert!(
-            self.last_published
-                .is_none_or(|(index, published)| index != feedback.index
-                    || feedback.completed_at >= published),
-            "frame feedback completed before it was published"
-        );
-        debug_assert!(
-            self.last_published
-                .is_none_or(|(index, published)| index != feedback.index
-                    || feedback.latency <= Instant::now().saturating_duration_since(published)),
-            "frame latency points past the current instant"
-        );
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        {
+            debug_assert!(
+                self.last_published
+                    .is_none_or(|(index, published)| index != feedback.index
+                        || feedback.completed_at >= published),
+                "frame feedback completed before it was published"
+            );
+            debug_assert!(
+                self.last_published
+                    .is_none_or(|(index, published)| index != feedback.index
+                        || feedback.latency <= Instant::now().saturating_duration_since(published)),
+                "frame latency points past the current instant"
+            );
+        }
         #[cfg(feature = "hud")]
         {
             self.samples = feedback.samples.clone();

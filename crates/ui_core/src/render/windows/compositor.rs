@@ -368,6 +368,7 @@ impl GpuRenderer {
         Ok(rebuilt)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn resize(&mut self, size: (u32, u32)) -> Result<(), EngineError> {
         persist::resize_offscreen(self, size)
     }
@@ -389,6 +390,7 @@ impl GpuRenderer {
         record::prime_detached(self, swapchain)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -455,6 +457,7 @@ impl GpuRenderer {
         self.submit_snapshot(index, &payload, frame, timings)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn finish_sync(
         &mut self,
         slot: FrameSlot,

@@ -131,7 +131,11 @@ pub(crate) fn begin_frame(window: WindowId) {
 }
 
 pub(crate) fn note_stage(segment: Segment, started: Instant) {
-    let elapsed = elapsed_ns(started);
+    note_elapsed(segment, started.elapsed());
+}
+
+pub(crate) fn note_elapsed(segment: Segment, elapsed: std::time::Duration) {
+    let elapsed = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
     PROBE.with(|probe| {
         let Ok(mut probe) = probe.try_borrow_mut() else {
             return;
@@ -141,6 +145,7 @@ pub(crate) fn note_stage(segment: Segment, started: Instant) {
         }
         let profile = &mut probe.profile;
         let slot = match segment {
+            Segment::Pre => &mut profile.pre_ns,
             Segment::Styles => &mut profile.styles_ns,
             Segment::Text => &mut profile.text_ns,
             Segment::Layout => &mut profile.layout_ns,
@@ -152,9 +157,20 @@ pub(crate) fn note_stage(segment: Segment, started: Instant) {
             Segment::Compose => &mut profile.compose_ns,
             Segment::Submit => &mut profile.submit_ns,
             Segment::A11y => &mut profile.a11y_ns,
+            Segment::Focus => &mut profile.focus_ns,
+            Segment::PaintPrologue => &mut profile.paint_prologue_ns,
+            Segment::Settle => &mut profile.settle_ns,
+            Segment::Commit => &mut profile.commit_ns,
+            Segment::Trailing => &mut profile.trailing_ns,
         };
         *slot = slot.saturating_add(elapsed);
     });
+}
+
+pub(crate) fn mark(segment: Segment, cursor: &mut Instant) {
+    let now = Instant::now();
+    note_elapsed(segment, now.saturating_duration_since(*cursor));
+    *cursor = now;
 }
 
 pub(crate) fn note_instance_reencoded(written_bytes: usize) {
@@ -180,6 +196,22 @@ pub(crate) fn note_instance_reencoded(written_bytes: usize) {
                 .unwrap_or(0)
                 .saturating_add(bytes),
         );
+    });
+}
+
+pub(crate) fn note_paint_counts(scanned: usize, emitted: usize) {
+    let scanned = u32::try_from(scanned).unwrap_or(u32::MAX);
+    let emitted = u32::try_from(emitted).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.paint_scanned = Some(profile.paint_scanned.unwrap_or(0).saturating_add(scanned));
+        profile.paint_emitted = Some(profile.paint_emitted.unwrap_or(0).saturating_add(emitted));
     });
 }
 
@@ -212,6 +244,7 @@ pub(crate) fn finish(
         let started = probe.started.take()?;
         let mut profile = probe.profile;
         profile.total_ns = elapsed_ns(started);
+        profile.other_ns = profile.total_ns.saturating_sub(profile.summed_segment_ns());
         let idle_reason = probe.idle_reason.take();
         if !committed {
             profile.frame_class = idle_reason.map_or_else(
@@ -340,9 +373,9 @@ mod tests {
 
     use super::{
         ATLAS_SAMPLE_FRAMES, IdleReason, StageGuard, apply_observation, apply_timings,
-        atlas_sample_due, attach_atlas, begin_frame, finish, forget_window, note_idle_reason,
-        note_instance_reencoded, note_stage, promote_class, request_atlas_snapshot,
-        tag_next_frame_class,
+        atlas_sample_due, attach_atlas, begin_frame, finish, forget_window, mark, note_elapsed,
+        note_idle_reason, note_instance_reencoded, note_paint_counts, note_stage, promote_class,
+        request_atlas_snapshot, tag_next_frame_class,
     };
     use crate::{
         app::App,
@@ -426,6 +459,21 @@ mod tests {
     }
 
     #[test]
+    fn paint_counts_accumulate_and_stay_absent_without_a_producer() {
+        begin_frame(window(1));
+        let untouched = finish(true, None).expect("frame without paint counts");
+        assert_eq!(untouched.paint_scanned, None);
+        assert_eq!(untouched.paint_emitted, None);
+
+        begin_frame(window(1));
+        note_paint_counts(7, 3);
+        note_paint_counts(2, 1);
+        let profile = finish(true, None).expect("frame with paint counts");
+        assert_eq!(profile.paint_scanned, Some(9));
+        assert_eq!(profile.paint_emitted, Some(4));
+    }
+
+    #[test]
     fn a_second_frame_resets_every_counter_and_segment() {
         begin_frame(window(1));
         note_instance_reencoded(640);
@@ -438,9 +486,64 @@ mod tests {
         assert_eq!(second.window, 2);
         assert_eq!(second.instance_reencoded, None);
         assert_eq!(second.instance_bytes_patched, None);
+        assert_eq!(second.paint_scanned, None);
+        assert_eq!(second.paint_emitted, None);
         assert_eq!(second.text_ns, 0);
+        assert_eq!(second.pre_ns, 0);
+        assert_eq!(second.focus_ns, 0);
+        assert_eq!(second.paint_prologue_ns, 0);
+        assert_eq!(second.settle_ns, 0);
+        assert_eq!(second.commit_ns, 0);
+        assert_eq!(second.trailing_ns, 0);
+        assert_eq!(
+            second.other_ns, second.total_ns,
+            "没有分段的一帧，残余必须等于整帧"
+        );
         assert_eq!(second.frame_class, FrameClass::Incremental);
         assert!(second.gpu_ns.is_none());
+    }
+
+    #[test]
+    fn a_cursor_mark_accumulates_into_its_segment_and_the_residual_is_other() {
+        begin_frame(window(1));
+        let mut cursor = Instant::now()
+            .checked_sub(Duration::from_millis(2))
+            .expect("instant subtraction");
+        mark(Segment::Pre, &mut cursor);
+        mark(Segment::Focus, &mut cursor);
+        let profile = finish(true, None).expect("open frame");
+        assert!(profile.pre_ns >= 2_000_000, "第一次打点必须归入 pre");
+        assert!(profile.focus_ns > 0, "第二次打点从游标续算，必须非零");
+        assert_eq!(
+            profile.other_ns,
+            profile.total_ns.saturating_sub(profile.summed_segment_ns())
+        );
+        assert!(profile.other_ns < profile.total_ns);
+        assert_eq!(profile.commit_ns, 0);
+    }
+
+    #[test]
+    fn nested_stages_are_recorded_but_never_inflate_the_residual() {
+        begin_frame(window(1));
+        note_elapsed(Segment::Commit, Duration::from_micros(300));
+        note_elapsed(Segment::Compose, Duration::from_micros(100));
+        note_elapsed(Segment::Submit, Duration::from_micros(150));
+        note_elapsed(Segment::Paint, Duration::from_micros(200));
+        note_elapsed(Segment::Order, Duration::from_micros(50));
+        std::thread::sleep(Duration::from_millis(1));
+        let profile = finish(true, None).expect("open frame");
+        assert_eq!(profile.commit_ns, 300_000);
+        assert_eq!(profile.order_ns, 50_000);
+        assert_eq!(
+            profile.summed_segment_ns(),
+            450_000,
+            "commit 包 compose/submit、order 在 paint 内，两者只作为嵌套诊断字段"
+        );
+        assert!(profile.summed_segment_ns() <= profile.total_ns);
+        assert_eq!(
+            profile.other_ns,
+            profile.total_ns - profile.summed_segment_ns()
+        );
     }
 
     #[test]

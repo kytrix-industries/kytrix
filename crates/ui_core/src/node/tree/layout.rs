@@ -54,8 +54,17 @@ pub(crate) fn set_style(
     if *target.style == style {
         return Ok(());
     }
+    let clip_changed = target.style.clip != style.clip;
+    let hidden_changed = matches!(target.style.inner().display, taffy::style::Display::None)
+        != matches!(style.inner().display, taffy::style::Display::None);
+    let hidden = matches!(style.inner().display, taffy::style::Display::None);
     *target.style = style;
     tree.invalidate_layout(node);
+    if clip_changed || (hidden_changed && !hidden) {
+        tree.invalidate_context(node, LogicalPoint::ZERO);
+    } else if hidden_changed {
+        tree.mark_paint(node);
+    }
     Ok(())
 }
 

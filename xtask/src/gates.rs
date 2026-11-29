@@ -19,6 +19,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
+    ops::Range,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Mutex, MutexGuard},
@@ -47,6 +48,29 @@ const UI_CORE_TEST_FEATURES: &str = "hud,test-support";
 const UI_CORE_TEST_SUPPORT: &str = "test-support";
 
 const UI_CORE_PROBE_FEATURE: &str = "perf-probe";
+
+const UI_CORE_SOURCE_DIR: &str = "crates/ui_core/src";
+
+const SYNC_SUBMIT_SOURCE: &str = "window/frame.rs";
+
+const SYNC_SUBMIT_WRAPPER: &str = "fn inline_submit(";
+
+const SYNC_SUBMIT_CFG: &str =
+    "#[cfg(any(test, feature = \"test-support\", feature = \"perf-probe\"))]";
+
+const SYNC_SUBMIT_CALL: &str = "renderer.publish(";
+
+const SYNC_SUBMIT_API: &str = "Renderer::publish";
+
+const UI_THREAD_BLOCKING_TOKENS: [&str; 3] = ["wait", "fence", "present"];
+
+const UI_THREAD_TOKEN_WHITELIST: [&str; 3] = ["presented_at", "present_cpu_ns", "wait_value"];
+
+const UI_CORE_RELEASE_RLIB: &str = "libui_core.rlib";
+
+const RENDERER_CONTROL_SYMBOL: &str = "8Renderer4poll";
+
+const SYNC_SUBMIT_SYMBOLS: [&str; 2] = ["8Renderer7publish", "14WindowRenderer7publish"];
 
 const ALL_TARGETS: &[&str] = &["--all-targets"];
 
@@ -602,6 +626,23 @@ pub fn run(root: &Path, config: &GatesConfig) -> Result<bool, GateError> {
         }
     }
 
+    let local_check = config.scope.includes(UI_CORE)
+        && matches!(
+            config.step,
+            Step::Fast | Step::Layer | Step::All | Step::Release
+        )
+        && plans.iter().any(|plan| plan.platform == local_platform);
+    if local_check {
+        let source = source_gate(root, &output);
+        print_result(&output, &source);
+        results.push(source);
+        if config.step == Step::Release {
+            let symbols = release_symbol_gate(root, &output);
+            print_result(&output, &symbols);
+            results.push(symbols);
+        }
+    }
+
     print_summary(&output, &results, started.elapsed(), &log_path);
 
     if let Some(source) = output.take_log_error() {
@@ -868,8 +909,248 @@ fn release_commands(scope: &Scope) -> Vec<CargoCommand> {
             args: release_args(&ui_core, true),
             env: Vec::new(),
         });
+        commands.push(CargoCommand {
+            label: "release(ui_core,no-feature)".to_owned(),
+            args: release_args(&ui_core, false),
+            env: Vec::new(),
+        });
     }
     commands
+}
+
+fn rust_sources(directory: &Path, into: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(directory)
+        .map_err(|error| format!("read {}: {error}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read {}: {error}", directory.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            rust_sources(&path, into)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            into.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn function_body_range(text: &str, signature_start: usize) -> Option<Range<usize>> {
+    let mut open = None;
+    let mut depth = 0_usize;
+    let mut chars = text[signature_start..].char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
+        let absolute = signature_start + offset;
+        match character {
+            '{' => {
+                depth += 1;
+                open.get_or_insert(absolute);
+            }
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open? + 1..absolute);
+                }
+            }
+            '"' => {
+                while let Some((_, character)) = chars.next() {
+                    match character {
+                        '\\' => {
+                            let _ = chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '\'' => {
+                let mut lookahead = chars.clone();
+                match lookahead.next() {
+                    Some((_, '\\')) => {
+                        let _ = lookahead.next();
+                        if let Some((_, '\'')) = lookahead.next() {
+                            chars = lookahead;
+                        }
+                    }
+                    Some((_, _)) => {
+                        if let Some((_, '\'')) = lookahead.next() {
+                            chars = lookahead;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            '/' => match chars.peek() {
+                Some((_, '/')) => {
+                    for (_, character) in chars.by_ref() {
+                        if character == '\n' {
+                            break;
+                        }
+                    }
+                }
+                Some((_, '*')) => {
+                    let _ = chars.next();
+                    let mut previous = '\0';
+                    for (_, character) in chars.by_ref() {
+                        if previous == '*' && character == '/' {
+                            break;
+                        }
+                        previous = character;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+fn blocking_ui_thread_token(text: &str) -> Option<(&str, &str)> {
+    for token in text.split(|character: char| !(character.is_alphanumeric() || character == '_')) {
+        if token.is_empty()
+            || UI_THREAD_TOKEN_WHITELIST
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(token))
+        {
+            continue;
+        }
+        let lowered = token.to_ascii_lowercase();
+        if let Some(blocked) = UI_THREAD_BLOCKING_TOKENS
+            .iter()
+            .find(|blocked| lowered.contains(**blocked))
+        {
+            return Some((token, blocked));
+        }
+    }
+    None
+}
+
+fn check_sync_submit_call_sites(root: &Path) -> Result<(), String> {
+    let source_dir = root.join(UI_CORE_SOURCE_DIR);
+    let mut files = Vec::new();
+    rust_sources(&source_dir, &mut files)?;
+    let allowed = source_dir.join(SYNC_SUBMIT_SOURCE);
+    for path in &files {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if (text.contains(SYNC_SUBMIT_CALL) || text.contains(SYNC_SUBMIT_API)) && path != &allowed {
+            return Err(format!(
+                "{}: references the synchronous submit API; only {} may do so",
+                path.display(),
+                allowed.display()
+            ));
+        }
+    }
+    let text = fs::read_to_string(&allowed)
+        .map_err(|error| format!("read {}: {error}", allowed.display()))?;
+    let call = text.find(SYNC_SUBMIT_CALL).ok_or_else(|| {
+        format!(
+            "{}: no synchronous submit call site; the gate expects the sealed wrapper",
+            allowed.display()
+        )
+    })?;
+    if text[call + SYNC_SUBMIT_CALL.len()..].contains(SYNC_SUBMIT_CALL) {
+        return Err(format!(
+            "{}: more than one synchronous submit call site",
+            allowed.display()
+        ));
+    }
+    let wrapper = text.find(SYNC_SUBMIT_WRAPPER).ok_or_else(|| {
+        format!(
+            "{}: missing `{SYNC_SUBMIT_WRAPPER}`; the call site must stay inside it",
+            allowed.display()
+        )
+    })?;
+    let body = function_body_range(&text, wrapper).ok_or_else(|| {
+        format!(
+            "{}: could not match the braces of `{SYNC_SUBMIT_WRAPPER}`",
+            allowed.display()
+        )
+    })?;
+    if !body.contains(&call) {
+        return Err(format!(
+            "{}: the synchronous submit call site at byte {call} is outside the `{SYNC_SUBMIT_WRAPPER}` body {body:?}",
+            allowed.display()
+        ));
+    }
+    let cfg = text[..wrapper].rfind(SYNC_SUBMIT_CFG).ok_or_else(|| {
+        format!(
+            "{}: missing `{SYNC_SUBMIT_CFG}`; the wrapper must be compiled out of production builds",
+            allowed.display()
+        )
+    })?;
+    if !text[cfg + SYNC_SUBMIT_CFG.len()..wrapper].trim().is_empty() {
+        return Err(format!(
+            "{}: `{SYNC_SUBMIT_CFG}` does not directly gate `{SYNC_SUBMIT_WRAPPER}`",
+            allowed.display()
+        ));
+    }
+    if let Some((token, blocked)) = blocking_ui_thread_token(&text) {
+        return Err(format!(
+            "{}: the UI-thread submit file references `{token}`; a synchronous submit must not block on the `{blocked}` path",
+            allowed.display()
+        ));
+    }
+    Ok(())
+}
+
+fn release_rlib_path(root: &Path) -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), |directory| root.join(directory));
+    target.join("release").join(UI_CORE_RELEASE_RLIB)
+}
+
+fn contains_symbol(bytes: &[u8], symbol: &str) -> bool {
+    String::from_utf8_lossy(bytes).contains(symbol)
+}
+
+fn check_production_submit_symbols(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    if !contains_symbol(&bytes, RENDERER_CONTROL_SYMBOL) {
+        return Err(format!(
+            "{}: control symbol `{RENDERER_CONTROL_SYMBOL}` is absent, so the scan cannot tell whether synchronous submits leaked into the production library",
+            path.display()
+        ));
+    }
+    for symbol in SYNC_SUBMIT_SYMBOLS {
+        if contains_symbol(&bytes, symbol) {
+            return Err(format!(
+                "{}: production library references the synchronous submit symbol `{symbol}`",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn source_gate(root: &Path, output: &Output) -> GateResult {
+    let started = Instant::now();
+    let outcome = check_sync_submit_call_sites(root);
+    if let Err(detail) = &outcome {
+        output.line(StreamKind::Stderr, detail);
+    }
+    GateResult {
+        platform: Platform::local(),
+        label: "source(ui_core,sync-submit)".to_owned(),
+        command: format!("scan {UI_CORE_SOURCE_DIR} for synchronous submit call sites"),
+        exit_code: Some(i32::from(outcome.is_err())),
+        elapsed: started.elapsed(),
+    }
+}
+
+fn release_symbol_gate(root: &Path, output: &Output) -> GateResult {
+    let started = Instant::now();
+    let path = release_rlib_path(root);
+    let outcome = check_production_submit_symbols(&path);
+    if let Err(detail) = &outcome {
+        output.line(StreamKind::Stderr, detail);
+    }
+    GateResult {
+        platform: Platform::local(),
+        label: "rlib(ui_core,no-feature,sync-submit)".to_owned(),
+        command: format!("scan {} for synchronous submit symbols", path.display()),
+        exit_code: Some(i32::from(outcome.is_err())),
+        elapsed: started.elapsed(),
+    }
 }
 
 /// The `--step accept` set: the headless CPU acceptance harness.
@@ -1902,6 +2183,7 @@ mod tests {
                 vec![
                     "cargo build -p xtask --release".to_owned(),
                     "cargo build -p ui_core --release --all-features".to_owned(),
+                    "cargo build -p ui_core --release".to_owned(),
                 ]
             )]
         );
@@ -3166,5 +3448,158 @@ mod tests {
         let error = remote::interpret(&plan, session(None), &Heads::default(), &[], "my_macos")
             .expect_err("an interrupted run is an error");
         assert!(matches!(&error, GateError::RemoteAborted { .. }), "{error}");
+    }
+
+    fn source_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temp dir");
+        for (name, contents) in files {
+            let path = root.path().join(UI_CORE_SOURCE_DIR).join(name);
+            fs::create_dir_all(path.parent().expect("source dir")).expect("create source dir");
+            fs::write(&path, contents).expect("write source fixture");
+        }
+        root
+    }
+
+    fn sealed_wrapper() -> String {
+        format!(
+            "{SYNC_SUBMIT_CFG}\nfn inline_submit() {{\n    renderer.publish(FrameRequest {{}});\n}}\n"
+        )
+    }
+
+    #[test]
+    fn an_ungated_synchronous_submit_fails_the_source_gate() {
+        let root = source_tree(&[(
+            SYNC_SUBMIT_SOURCE,
+            "fn submit_gpu() { renderer.publish(FrameRequest {}); }\n",
+        )]);
+        let error = check_sync_submit_call_sites(root.path())
+            .expect_err("an unsealed call site must fail the gate");
+        assert!(error.contains(SYNC_SUBMIT_WRAPPER), "{error}");
+    }
+
+    #[test]
+    fn a_sealed_synchronous_submit_passes_the_source_gate() {
+        let root = source_tree(&[
+            (SYNC_SUBMIT_SOURCE, &sealed_wrapper()),
+            ("render/compose.rs", "fn compose() {}\n"),
+        ]);
+        check_sync_submit_call_sites(root.path()).expect("a sealed wrapper passes");
+    }
+
+    #[test]
+    fn a_synchronous_submit_outside_the_sealed_file_fails_the_source_gate() {
+        let root = source_tree(&[
+            (SYNC_SUBMIT_SOURCE, &sealed_wrapper()),
+            (
+                "render/delta.rs",
+                "fn leak() { renderer.publish(FrameRequest {}); }\n",
+            ),
+        ]);
+        let error = check_sync_submit_call_sites(root.path())
+            .expect_err("a call outside the sealed file must fail");
+        assert!(error.contains("delta.rs"), "{error}");
+    }
+
+    #[test]
+    fn a_synchronous_submit_outside_the_wrapper_body_fails_the_source_gate() {
+        let root = source_tree(&[(
+            SYNC_SUBMIT_SOURCE,
+            &format!(
+                "{SYNC_SUBMIT_CFG}\nfn inline_submit() {{\n    let _ = 0;\n}}\nfn leak() {{\n    renderer.publish(FrameRequest {{}});\n}}\n"
+            ),
+        )]);
+        let error = check_sync_submit_call_sites(root.path())
+            .expect_err("a call outside the wrapper body must fail");
+        assert!(error.contains("outside"), "{error}");
+    }
+
+    #[test]
+    fn a_cfg_attribute_that_does_not_directly_gate_the_wrapper_fails_the_source_gate() {
+        let root = source_tree(&[(
+            SYNC_SUBMIT_SOURCE,
+            &format!(
+                "{SYNC_SUBMIT_CFG}\nfn spacer() {{}}\nfn inline_submit() {{\n    renderer.publish(FrameRequest {{}});\n}}\n"
+            ),
+        )]);
+        let error = check_sync_submit_call_sites(root.path())
+            .expect_err("a cfg that gates another item must fail");
+        assert!(error.contains(SYNC_SUBMIT_CFG), "{error}");
+    }
+
+    #[test]
+    fn a_blocking_token_inside_the_ui_thread_submit_file_fails_the_source_gate() {
+        for (statement, expected) in [
+            ("renderer.wait_fence();", "wait_fence"),
+            ("present.submit();", "present"),
+        ] {
+            let root = source_tree(&[(
+                SYNC_SUBMIT_SOURCE,
+                &format!(
+                    "{SYNC_SUBMIT_CFG}\nfn inline_submit() {{\n    {statement}\n    renderer.publish(FrameRequest {{}});\n}}\n"
+                ),
+            )]);
+            let error = check_sync_submit_call_sites(root.path())
+                .expect_err("a blocking token must fail the source gate");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn whitelisted_observation_names_pass_the_blocking_token_scan() {
+        let root = source_tree(&[(
+            SYNC_SUBMIT_SOURCE,
+            &format!(
+                "{SYNC_SUBMIT_CFG}\nfn inline_submit() {{\n    let presented_at = 1_u64;\n    let present_cpu_ns = presented_at;\n    let wait_value = present_cpu_ns;\n    renderer.publish(FrameRequest {{}});\n}}\n"
+            ),
+        )]);
+        check_sync_submit_call_sites(root.path()).expect("whitelisted observation names pass");
+    }
+
+    #[test]
+    fn the_repository_sources_pass_the_synchronous_submit_source_gate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        check_sync_submit_call_sites(&root)
+            .expect("the ui_core sources must keep synchronous submits sealed");
+    }
+
+    fn symbol_fixture(symbols: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path().join(UI_CORE_RELEASE_RLIB);
+        let bytes = symbols.join("..");
+        fs::write(&path, bytes.as_bytes()).expect("write rlib fixture");
+        (root, path)
+    }
+
+    #[test]
+    fn the_synchronous_submit_symbols_are_the_expected_mangled_names() {
+        assert_eq!(
+            SYNC_SUBMIT_SYMBOLS,
+            ["8Renderer7publish", "14WindowRenderer7publish"],
+            "mangled lengths are part of the scan: WindowRenderer is 14 bytes and Renderer is 8"
+        );
+    }
+
+    #[test]
+    fn the_production_symbol_scan_rejects_every_referenced_submit_symbol() {
+        for symbol in SYNC_SUBMIT_SYMBOLS {
+            let (_root, path) = symbol_fixture(&[RENDERER_CONTROL_SYMBOL, symbol]);
+            let error = check_production_submit_symbols(&path)
+                .expect_err("a leaked submit symbol must fail the gate");
+            assert!(error.contains(symbol), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_production_symbol_scan_accepts_a_library_without_the_submit_symbol() {
+        let (_root, path) = symbol_fixture(&[RENDERER_CONTROL_SYMBOL]);
+        check_production_submit_symbols(&path).expect("a sealed submit passes");
+    }
+
+    #[test]
+    fn the_production_symbol_scan_needs_its_control_symbol() {
+        let (_root, path) = symbol_fixture(&["no renderer symbols"]);
+        let error = check_production_submit_symbols(&path)
+            .expect_err("an unreadable library cannot prove anything");
+        assert!(error.contains(RENDERER_CONTROL_SYMBOL), "{error}");
     }
 }

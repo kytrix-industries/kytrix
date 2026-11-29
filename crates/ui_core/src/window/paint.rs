@@ -27,6 +27,8 @@ pub(crate) fn paint_frame(
     color_atlas: Option<&crate::render::AtlasAllocator>,
     resources: Option<&crate::resources::ResourceCache>,
 ) -> Result<PaintReport, EngineError> {
+    #[cfg(feature = "perf-probe")]
+    let mut perf_paint_cursor = std::time::Instant::now();
     let atlases = atlas
         .zip(color_atlas)
         .map(|(glyph, color)| crate::window::canvas_text::GlyphAtlases { glyph, color });
@@ -129,15 +131,12 @@ pub(crate) fn paint_frame(
             }
         }
         None => {
-            let dirty = window.tree.take_paint_work();
             let mut full = full_paint;
             if !full && scroll_damage_pending && !sync_scroll_offsets(window) {
                 full = true;
             }
-            if !full {
-                window.tree.mark_paint_closure(&dirty);
-            }
-            window.tree.recycle(dirty);
+            let dirty = window.tree.take_paint_work();
+            let structure = window.tree.take_structure_work();
             let focus = FocusPaint {
                 target: window.paint_target(),
                 visible: window.is_active() && window.focus_record().visible(),
@@ -151,6 +150,10 @@ pub(crate) fn paint_frame(
                 scale,
                 frame,
                 order: &mut window.paint_order,
+                order_dirty,
+                structure_changed,
+                structure: &structure,
+                removed_lanes: &mut removed,
                 focus,
                 atlases,
                 resources,
@@ -161,33 +164,21 @@ pub(crate) fn paint_frame(
                 log: PaintLog::default(),
             };
             let paint_report = {
+                perf_mark!(PaintPrologue, perf_paint_cursor);
                 perf_guard!(Paint);
                 if full {
                     pass.run()?
                 } else {
-                    pass.run_incremental()?
+                    pass.run_incremental(&dirty)?
                 }
             };
+            window.tree.recycle(dirty);
+            window.tree.recycle(structure);
             full_paint = full;
             paint_report
         }
     };
     let mut report = report;
-    if !full_paint
-        && !report.order_rebuilt
-        && (structure_changed || order_dirty || !removed.is_empty())
-    {
-        perf_guard!(Order);
-        let Window {
-            tree,
-            scene,
-            paint_order,
-            ..
-        } = window;
-        crate::paint::pass::rebuild_order_only(tree, paint_order);
-        scene.set_order(paint_order);
-        tree.note_order_rebuild();
-    }
     if full_paint {
         perf_class!(Full);
     } else if report.order_rebuilt || structure_changed || order_dirty || !removed.is_empty() {
@@ -282,6 +273,9 @@ fn refresh_scroll_offsets(window: &mut Window) -> Option<crate::render::damage::
     if !sync_scroll_offsets(window) {
         return None;
     }
+    if window.tree.has_paint_work() {
+        return None;
+    }
     let frame = window.frame_rect();
     Some(window.damage.finish(frame))
 }
@@ -309,6 +303,11 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
         .any(|&container| has_nested_scroll_slot(window, container))
     {
         return false;
+    }
+    if !changed.is_empty() && window.tree.has_screen_baked_nodes() {
+        for container in changed.iter().copied() {
+            window.tree.mark_screen_baked_subtree(container);
+        }
     }
     for (index, node) in window.scroll_slot_nodes.iter().copied().enumerate() {
         let Some(state) = window.tree.scroll_slot(node) else {
@@ -381,7 +380,10 @@ mod tests {
         app::App,
         math::{LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
-        paint::{color::Color, style::PaintSpec},
+        paint::{
+            color::Color,
+            style::{PaintSpec, StylePatch},
+        },
         window::{FrameOutcome, WindowId, WindowOptions},
     };
 
@@ -482,6 +484,76 @@ mod tests {
             counters.incremental_frames,
             counters_before.incremental_frames + 1,
             "本帧必须走增量路径"
+        );
+        assert!(
+            !app.window(window).expect("窗口").tree().has_paint_work(),
+            "帧结束后 PAINT 工作必须排空"
+        );
+    }
+
+    #[test]
+    fn writes_into_a_hidden_subtree_leave_no_paint_work_behind() {
+        let runtime = runtime();
+        let mut app = App::new(runtime.handle().clone());
+        let window = headless_window(&mut app);
+        let root = app.window(window).expect("窗口").tree().root();
+        let color = app.signal(Color::WHITE);
+        let visible = app.signal(true);
+        {
+            let tree = app.window_mut(window).expect("窗口").tree_mut();
+            let container = NodeBuilder::boxed()
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .size(px(200.0), px(120.0))
+                        .build(),
+                )
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .bind_style(move |cx| StylePatch {
+                    visible: Some(*cx.read(&visible)),
+                    ..StylePatch::default()
+                })
+                .build(tree, root)
+                .expect("容器");
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(10.0), px(10.0), px(40.0), px(30.0)))
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .bind_style(move |cx| StylePatch {
+                    background: Some(*cx.read(&color)),
+                    ..StylePatch::default()
+                })
+                .build(tree, container)
+                .expect("子节点");
+        }
+        let first = frame_once(&mut app, window);
+        assert!(matches!(first, FrameOutcome::Committed(_)), "首帧必须提交");
+
+        app.write(&visible, false);
+        let hidden = frame_once(&mut app, window);
+        assert!(
+            matches!(hidden, FrameOutcome::Committed(_)),
+            "隐藏帧必须提交"
+        );
+        assert!(
+            !app.window(window).expect("窗口").tree().has_paint_work(),
+            "隐藏帧后 PAINT 必须排空"
+        );
+
+        app.write(&color, Color::from_rgba8([200, 10, 10, 255]));
+        let _ = frame_once(&mut app, window);
+        assert!(
+            !app.window(window).expect("窗口").tree().has_paint_work(),
+            "隐藏子树内的绑定写入不得残留 PAINT 工作"
+        );
+        let idle = frame_once(&mut app, window);
+        assert!(
+            matches!(idle, FrameOutcome::Idle),
+            "脏位排空后窗口必须走空闲路径"
         );
     }
 
@@ -811,6 +883,90 @@ mod tests {
                 view_a, view_b,
                 "step {step} ({label}): 增量帧与全量帧产物不一致"
             );
+            for window in windows {
+                assert!(
+                    !app.window(window)
+                        .expect("窗口存在")
+                        .tree()
+                        .has_paint_work(),
+                    "step {step} ({label}): 帧后 PAINT 必须排空"
+                );
+            }
+        }
+
+        #[test]
+        fn a_dropped_paint_mark_is_caught_by_the_full_paint_oracle() {
+            let runtime = runtime();
+            let mut app = App::new(runtime.handle().clone());
+            let build = |app: &mut App| {
+                let window = headless_window(app);
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                let root = tree.root();
+                let left = tile(
+                    LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0)),
+                    Color::WHITE,
+                )
+                .build(tree, root)
+                .expect("left");
+                let right = tile(
+                    LogicalRect::new(px(80.0), px(0.0), px(40.0), px(30.0)),
+                    Color::WHITE,
+                )
+                .build(tree, root)
+                .expect("right");
+                (window, left, right)
+            };
+            let (a_window, a_left, a_right) = build(&mut app);
+            let (b_window, b_left, _b_right) = build(&mut app);
+            for window in [a_window, b_window] {
+                let outcome = frame_once(&mut app, window);
+                assert!(
+                    matches!(outcome, FrameOutcome::Committed(_)),
+                    "首帧必须提交"
+                );
+            }
+            let red = StylePatch {
+                background: Some(Color::from_rgba8([220, 20, 20, 255])),
+                ..StylePatch::default()
+            };
+            {
+                let tree = app.window_mut(a_window).expect("窗口").tree_mut();
+                tree.set_style_patch_for_test(a_left, red.clone());
+                assert!(tree.clear_paint(a_left), "故意丢掉 a_left 的 PAINT 位");
+                tree.mark_paint(a_right);
+            }
+            {
+                let tree = app.window_mut(b_window).expect("窗口").tree_mut();
+                tree.set_style_patch_for_test(b_left, red);
+                tree.mark_paint(b_left);
+            }
+            for window in [a_window, b_window] {
+                let outcome = frame_once(&mut app, window);
+                assert!(matches!(outcome, FrameOutcome::Committed(_)));
+            }
+            assert_ne!(
+                view(&app, a_window),
+                view(&app, b_window),
+                "漏标 PAINT ⇒ 增量帧产物与全量帧不一致，像素/残影门禁必须红"
+            );
+
+            app.window_mut(a_window)
+                .expect("窗口")
+                .tree_mut()
+                .mark_paint(a_left);
+            app.window_mut(b_window)
+                .expect("窗口")
+                .tree_mut()
+                .mark_paint(b_left);
+            for window in [a_window, b_window] {
+                let outcome = frame_once(&mut app, window);
+                assert!(matches!(outcome, FrameOutcome::Committed(_)));
+            }
+            assert_eq!(
+                view(&app, a_window),
+                view(&app, b_window),
+                "补回 PAINT 位后增量帧必须与全量帧一致"
+            );
         }
 
         #[test]
@@ -955,6 +1111,295 @@ mod tests {
                     compare(&app, windows, step * 2 + 1, "show");
                 }
             }
+        }
+
+        #[test]
+        fn a_lane_released_while_painting_is_published_as_removed() {
+            let runtime = runtime();
+            let mut app = App::new(runtime.handle().clone());
+            let window = headless_window(&mut app);
+            let root = app.window(window).expect("窗口").tree().root();
+            let target = {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                tile(
+                    LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0)),
+                    Color::WHITE,
+                )
+                .build(tree, root)
+                .expect("tile")
+            };
+            let first = frame_once(&mut app, window);
+            assert!(matches!(first, FrameOutcome::Committed(_)), "首帧必须提交");
+            assert_eq!(
+                app.window(window).expect("窗口").scene().order().len(),
+                1,
+                "前置：白底 tile 必须占用一条 lane"
+            );
+
+            {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                tree.set_style_patch_for_test(
+                    target,
+                    StylePatch {
+                        background: Some(Color::TRANSPARENT),
+                        ..StylePatch::default()
+                    },
+                );
+                tree.mark_paint(target);
+            }
+            let released = frame_once(&mut app, window);
+            assert!(
+                matches!(released, FrameOutcome::Committed(_)),
+                "释放 lane 的帧必须提交"
+            );
+            assert!(
+                app.window(window).expect("窗口").scene().order().is_empty(),
+                "空 lane 必须从绘制序里移除"
+            );
+            let record = app
+                .window(window)
+                .expect("窗口")
+                .record()
+                .expect("提交帧必须有记录");
+            assert_eq!(
+                record.delta.removed, 1,
+                "paint 释放的 lane 必须并入 delta.removed（否则 LaneStore/实例计数漂移）"
+            );
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    mod perf_probe {
+        use super::*;
+        use crate::paint::style::StylePatch;
+
+        fn flat_window(app: &mut App, leaves: usize) -> (WindowId, NodeId) {
+            let window = headless_window(app);
+            let root = app.window(window).expect("窗口").tree().root();
+            let mut target = root;
+            {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                for index in 0..leaves {
+                    let node = NodeBuilder::boxed()
+                        .layout_override(LogicalRect::new(
+                            px((index % 40) as f32 * 10.0),
+                            px((index / 40) as f32 * 10.0),
+                            px(8.0),
+                            px(6.0),
+                        ))
+                        .paint(PaintSpec {
+                            background: Color::WHITE,
+                            ..PaintSpec::default()
+                        })
+                        .build(tree, root)
+                        .expect("leaf");
+                    if index == leaves / 2 {
+                        target = node;
+                    }
+                }
+            }
+            (window, target)
+        }
+
+        fn recolor(app: &mut App, window: WindowId, node: NodeId) {
+            let tree = app.window_mut(window).expect("窗口").tree_mut();
+            tree.set_style_patch_for_test(
+                node,
+                StylePatch {
+                    background: Some(Color::from_rgba8([255, 0, 0, 255])),
+                    ..StylePatch::default()
+                },
+            );
+            tree.mark_paint(node);
+        }
+
+        #[test]
+        fn a_single_point_color_change_reports_constant_paint_counts() {
+            for leaves in [200usize, 10_000] {
+                let runtime = runtime();
+                let mut app = App::new(runtime.handle().clone());
+                let (window, target) = flat_window(&mut app, leaves);
+                let outcome = frame_once(&mut app, window);
+                assert!(
+                    matches!(outcome, FrameOutcome::Committed(_)),
+                    "首帧必须提交"
+                );
+
+                recolor(&mut app, window, target);
+                let outcome = frame_once(&mut app, window);
+                assert!(
+                    matches!(outcome, FrameOutcome::Committed(_)),
+                    "增量帧必须提交"
+                );
+                let profile = *app
+                    .window(window)
+                    .expect("窗口")
+                    .frame_profile()
+                    .expect("增量帧 profile");
+                assert_eq!(
+                    profile.paint_scanned,
+                    Some(1),
+                    "{leaves} 个兄弟时 paint_scanned 必须恒为 1"
+                );
+                assert_eq!(profile.paint_emitted, Some(1), "只发射 1 条 lane");
+                assert!(
+                    profile.paint_scanned.expect("scanned") <= 2,
+                    "门禁 paint_scanned ≤ 2×dirty_chunks（dirty = 1）"
+                );
+            }
+        }
+
+        #[test]
+        fn a_container_opacity_change_reports_one_emit_per_subtree_node() {
+            let runtime = runtime();
+            let mut app = App::new(runtime.handle().clone());
+            let window = headless_window(&mut app);
+            let root = app.window(window).expect("窗口").tree().root();
+            let mut members = Vec::new();
+            {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                let container = NodeBuilder::boxed()
+                    .style(
+                        crate::paint::style_builder::StyleBuilder::new()
+                            .size(px(200.0), px(100.0))
+                            .build(),
+                    )
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, root)
+                    .expect("container");
+                members.push(container);
+                for index in 0..4u32 {
+                    let child = NodeBuilder::boxed()
+                        .layout_override(LogicalRect::new(
+                            px(index as f32 * 30.0),
+                            px(10.0),
+                            px(24.0),
+                            px(18.0),
+                        ))
+                        .paint(PaintSpec {
+                            background: Color::WHITE,
+                            ..PaintSpec::default()
+                        })
+                        .build(tree, container)
+                        .expect("child");
+                    members.push(child);
+                }
+            }
+            let outcome = frame_once(&mut app, window);
+            assert!(
+                matches!(outcome, FrameOutcome::Committed(_)),
+                "首帧必须提交"
+            );
+
+            {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                tree.set_style_patch_for_test(
+                    members[0],
+                    StylePatch {
+                        opacity: Some(0.5),
+                        ..StylePatch::default()
+                    },
+                );
+            }
+            let outcome = frame_once(&mut app, window);
+            assert!(
+                matches!(outcome, FrameOutcome::Committed(_)),
+                "透明度帧必须提交"
+            );
+            let profile = *app
+                .window(window)
+                .expect("窗口")
+                .frame_profile()
+                .expect("透明度帧 profile");
+            assert_eq!(
+                profile.paint_emitted,
+                Some(members.len() as u32),
+                "改容器 opacity ⇒ 后代重发射数 = 子树节点数"
+            );
+            assert_eq!(
+                profile.paint_scanned,
+                Some(members.len() as u32),
+                "每个脏节点恰好访问一次"
+            );
+        }
+
+        #[test]
+        fn a_container_background_change_with_ten_thousand_children_scans_only_itself() {
+            let runtime = runtime();
+            let mut app = App::new(runtime.handle().clone());
+            let window = headless_window(&mut app);
+            let root = app.window(window).expect("窗口").tree().root();
+            let container = {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                let container = NodeBuilder::boxed()
+                    .style(
+                        crate::paint::style_builder::StyleBuilder::new()
+                            .size(px(640.0), px(480.0))
+                            .build(),
+                    )
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, root)
+                    .expect("container");
+                for index in 0..10_000usize {
+                    NodeBuilder::boxed()
+                        .layout_override(LogicalRect::new(
+                            px((index % 100) as f32 * 6.0),
+                            px((index / 100) as f32 * 4.0),
+                            px(4.0),
+                            px(3.0),
+                        ))
+                        .paint(PaintSpec {
+                            background: Color::WHITE,
+                            ..PaintSpec::default()
+                        })
+                        .build(tree, container)
+                        .expect("child");
+                }
+                container
+            };
+            let outcome = frame_once(&mut app, window);
+            assert!(
+                matches!(outcome, FrameOutcome::Committed(_)),
+                "首帧必须提交"
+            );
+
+            {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                tree.set_style_patch_for_test(
+                    container,
+                    StylePatch {
+                        background: Some(Color::from_rgba8([40, 80, 160, 255])),
+                        ..StylePatch::default()
+                    },
+                );
+                tree.mark_paint(container);
+            }
+            let outcome = frame_once(&mut app, window);
+            assert!(
+                matches!(outcome, FrameOutcome::Committed(_)),
+                "改容器底色必须提交"
+            );
+            let profile = *app
+                .window(window)
+                .expect("窗口")
+                .frame_profile()
+                .expect("容器底色帧 profile");
+            assert_eq!(
+                profile.paint_scanned,
+                Some(1),
+                "只改容器底色 ⇒ 只访问容器自身，1 万个子节点不得纳入扫描"
+            );
+            assert!(
+                profile.paint_scanned.expect("scanned") <= 2,
+                "门禁 paint_scanned ≤ 2×dirty_chunks（dirty = 1）"
+            );
+            assert_eq!(profile.paint_emitted, Some(1), "只重发射容器 lane");
         }
     }
 }

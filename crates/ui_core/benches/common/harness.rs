@@ -186,6 +186,8 @@ impl Default for Meter {
 pub struct FrameMetrics {
     pub frame_class: Option<FrameClass>,
     pub uploaded_bytes: Option<u64>,
+    pub paint_scanned: Option<u32>,
+    pub paint_emitted: Option<u32>,
 }
 
 impl FrameMetrics {
@@ -199,6 +201,8 @@ impl FrameMetrics {
                 .instance_bytes_uploaded
                 .zip(profile.geometry_uploaded_bytes)
                 .map(|(instances, geometry)| instances.saturating_add(geometry)),
+            paint_scanned: profile.paint_scanned,
+            paint_emitted: profile.paint_emitted,
         }
     }
 }
@@ -289,7 +293,7 @@ impl Reporter {
                 },
             );
             println!(
-                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} samples={}",
+                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} samples={}",
                 row.label,
                 row.summary.p50_ns,
                 row.summary.p95_ns,
@@ -297,6 +301,8 @@ impl Reporter {
                 format_machine_class(row.metrics.frame_class),
                 format_machine_option(row.metrics.uploaded_bytes),
                 format_machine_option(row.alloc_calls),
+                format_machine_option(row.metrics.paint_scanned.map(u64::from)),
+                format_machine_option(row.metrics.paint_emitted.map(u64::from)),
                 row.summary.samples,
             );
         }
@@ -311,10 +317,11 @@ impl Default for Reporter {
 
 pub fn format_profile(profile: &FrameProfile) -> String {
     format!(
-        "profile: window={} class={} total={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} upload={}B geometry={}B clip_ops={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{}",
+        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{}",
         profile.window,
         frame_class_name(profile.frame_class),
         format_segment(profile.total_ns),
+        format_segment(profile.pre_ns),
         format_segment(profile.styles_ns),
         format_segment(profile.text_ns),
         format_segment(profile.layout_ns),
@@ -326,6 +333,10 @@ pub fn format_profile(profile: &FrameProfile) -> String {
         format_segment(profile.compose_ns),
         format_segment(profile.submit_ns),
         format_segment(profile.a11y_ns),
+        format_segment(profile.settle_ns),
+        format_segment(profile.commit_ns),
+        format_segment(profile.trailing_ns),
+        format_segment(profile.other_ns),
         format_optional_segment(profile.gpu_ns),
         format_optional_segment(profile.upload_cpu_ns),
         format_optional_segment(profile.present_cpu_ns),
@@ -334,6 +345,8 @@ pub fn format_profile(profile: &FrameProfile) -> String {
         format_optional_count(profile.instance_bytes_uploaded),
         format_optional_count(profile.geometry_uploaded_bytes),
         format_optional_count(profile.clip_ops.map(u64::from)),
+        format_optional_count(profile.paint_scanned.map(u64::from)),
+        format_optional_count(profile.paint_emitted.map(u64::from)),
         format_optional_count(profile.instance_reencoded),
         format_optional_count(profile.color_patch_bytes),
         format_optional_count(profile.instance_bytes_patched),

@@ -1,6 +1,8 @@
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 use super::{FrameIndex, FrameOutcome, FrameTicket, Window};
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::render::frame::FrameRequest;
 use crate::{
     error::EngineError,
     layout::LayoutReport,
@@ -9,7 +11,6 @@ use crate::{
         backend::Renderer,
         compositor::{Plan, plan},
         compositor_thread::CompositorTicket,
-        frame::FrameRequest,
     },
 };
 
@@ -302,6 +303,24 @@ pub(crate) fn submit_gpu(
         }
         return None;
     }
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    {
+        inline_submit(window, renderer, index, surface)
+    }
+    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    {
+        let _ = window.pending_payload.take().map(|composed| composed.plan);
+        None
+    }
+}
+
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+fn inline_submit(
+    window: &mut Window,
+    renderer: &mut Renderer,
+    index: FrameIndex,
+    surface: (u32, u32),
+) -> Option<crate::render::RenderStats> {
     let composed = window.pending_payload.take()?;
     #[cfg(feature = "test-support")]
     {

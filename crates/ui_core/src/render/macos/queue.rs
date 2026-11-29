@@ -169,6 +169,7 @@ impl Queue {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn submit_blocking(
         &mut self,
         index: FrameIndex,

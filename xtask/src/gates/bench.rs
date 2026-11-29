@@ -48,6 +48,20 @@ const FIRST_FRAME_PREFIXES: [&str; 1] = ["S1"];
 const FIRST_FRAME_NAMES: [&str; 2] = ["first_frame_window_create", "first_frame_window_resources"];
 const WINDOW_BENCH_PREFIXES: [&str; 1] = ["W0"];
 const WINDOW_BENCH_NAMES: [&str; 0] = [];
+const E1_SCENE_NAMES: [&str; 3] = [
+    "E1_single_color_1k",
+    "E1_single_color_10k",
+    "E1_single_color_50k",
+];
+const E1_P50_LIMIT_NS: [f64; 3] = [3_000.0, 3_500.0, 4_000.0];
+const E1_SLOPE_LIMIT_NS_PER_NODE: f64 = 0.05;
+const E1_SLOPE_NODE_SPAN: f64 = 49_000.0;
+const E1_DIRTY_NODES: f64 = 1.0;
+const E1_PAINT_SCANNED_PER_DIRTY: f64 = 2.0;
+const E5_SCENE_NAME: &str = "E5_scroll_1px_10k";
+const E5_P50_LIMIT_NS: f64 = 10_000.0;
+const E2_STAGE_NOTE: &str = "E2 is gated only relative to the P0 baseline (+/-10% fail, +3% explain); the absolute <=1.5 ms target is owned by P3b (§4.4.1) and is not gated here";
+const ABSOLUTE_SECTION: &str = "absolute";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BenchTarget {
@@ -205,11 +219,30 @@ pub(super) fn cargo_commands() -> Vec<CargoCommand> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PaintCounts {
+    scanned: Option<u64>,
+    emitted: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PaintObservation {
+    name: String,
+    counts: PaintCounts,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SceneLine {
+    record: BenchmarkRecord,
+    paint: PaintCounts,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct MeasuredData {
     criterion: Vec<BenchmarkRecord>,
     criterion_probe: Vec<BenchmarkRecord>,
     scenes: Vec<BenchmarkRecord>,
+    paint: Vec<PaintObservation>,
     memory: MemorySection,
     gpu: GpuSection,
 }
@@ -220,6 +253,7 @@ impl MeasuredData {
             criterion: Vec::new(),
             criterion_probe: Vec::new(),
             scenes: Vec::new(),
+            paint: Vec::new(),
             memory: MemorySection {
                 build: BaselineBuild::PerfProbe,
                 features: probe_features(),
@@ -415,7 +449,7 @@ fn scene_u32(value: &str, target: &'static str, field: &'static str) -> Result<u
         })
 }
 
-fn parse_scene_line(rest: &str, target: &'static str) -> Result<BenchmarkRecord, GateError> {
+fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateError> {
     let mut tokens = rest.split_whitespace();
     let name = tokens
         .next()
@@ -430,6 +464,8 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<BenchmarkRecord,
     let mut frame_class = None;
     let mut uploaded_bytes = None;
     let mut allocations = None;
+    let mut scanned = None;
+    let mut emitted = None;
     let mut samples = None;
     for token in tokens {
         let Some((key, value)) = token.split_once('=') else {
@@ -453,6 +489,8 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<BenchmarkRecord,
                 uploaded_bytes = scene_optional_u64(value, target, "uploaded_bytes")?;
             }
             "allocs" => allocations = scene_optional_u64(value, target, "allocs")?,
+            "scanned" => scanned = scene_optional_u64(value, target, "scanned")?,
+            "emitted" => emitted = scene_optional_u64(value, target, "emitted")?,
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
                 return Err(GateError::BenchLine {
@@ -473,34 +511,37 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<BenchmarkRecord,
         target,
         field: "samples",
     })?;
-    Ok(BenchmarkRecord {
-        name,
-        p50_ns: Some(required(p50_ns, "p50_ns")?),
-        p95_ns: Some(required(p95_ns, "p95_ns")?),
-        p99_ns: Some(required(p99_ns, "p99_ns")?),
-        samples: Some(samples),
-        frame_class,
-        uploaded_bytes,
-        allocations,
+    Ok(SceneLine {
+        record: BenchmarkRecord {
+            name,
+            p50_ns: Some(required(p50_ns, "p50_ns")?),
+            p95_ns: Some(required(p95_ns, "p95_ns")?),
+            p99_ns: Some(required(p99_ns, "p99_ns")?),
+            samples: Some(samples),
+            frame_class,
+            uploaded_bytes,
+            allocations,
+        },
+        paint: PaintCounts { scanned, emitted },
     })
 }
 
-fn parse_scene_output(
-    output: &str,
-    target: BenchTarget,
-) -> Result<Vec<BenchmarkRecord>, GateError> {
+fn parse_scene_output(output: &str, target: BenchTarget) -> Result<Vec<SceneLine>, GateError> {
     let name = target.name();
-    let mut records: Vec<BenchmarkRecord> = Vec::new();
+    let mut records: Vec<SceneLine> = Vec::new();
     for line in output.lines() {
         let line = line.trim_end_matches('\r').trim_start();
         let Some(rest) = line.strip_prefix("SCENE ") else {
             continue;
         };
         let record = parse_scene_line(rest, name)?;
-        if records.iter().any(|existing| existing.name == record.name) {
+        if records
+            .iter()
+            .any(|existing| existing.record.name == record.record.name)
+        {
             return Err(GateError::BenchDuplicate {
                 target: name,
-                name: record.name,
+                name: record.record.name,
             });
         }
         records.push(record);
@@ -808,6 +849,36 @@ struct ComparisonRow {
     downgraded: bool,
 }
 
+struct AbsoluteRow {
+    name: &'static str,
+    metric: &'static str,
+    measured: f64,
+    limit: f64,
+    verdict: ComparisonVerdict,
+}
+
+impl AbsoluteRow {
+    fn format_value(metric: &str, value: f64) -> String {
+        match metric {
+            "slope" => format!("{value:.4} ns/node"),
+            "paint_scanned" => format!("{value:.0}"),
+            _ => format_duration_ns(value),
+        }
+    }
+
+    fn render(&self) -> String {
+        format!(
+            "  {:<8} [{:<9}] {:<34} {:<13} {} (limit {})",
+            self.verdict.label(),
+            ABSOLUTE_SECTION,
+            self.name,
+            self.metric,
+            Self::format_value(self.metric, self.measured),
+            Self::format_value(self.metric, self.limit)
+        )
+    }
+}
+
 struct PendingRow {
     section: &'static str,
     name: String,
@@ -875,6 +946,9 @@ impl OverheadRow {
 #[derive(Default)]
 struct ComparisonReport {
     rows: Vec<ComparisonRow>,
+    absolute: Vec<AbsoluteRow>,
+    absolute_missing: Vec<&'static str>,
+    paint_notes: Vec<String>,
     unrecorded: Vec<PendingRow>,
     missing: Vec<PendingRow>,
     invalid: Vec<PendingRow>,
@@ -894,6 +968,12 @@ impl ComparisonReport {
             .iter()
             .filter(|row| row.verdict == ComparisonVerdict::Fail)
             .count()
+            + self
+                .absolute
+                .iter()
+                .filter(|row| row.verdict == ComparisonVerdict::Fail)
+                .count()
+            + self.absolute_missing.len()
             + self.unrecorded.len()
             + self.missing.len()
             + self.invalid.len()
@@ -957,6 +1037,23 @@ impl ComparisonReport {
                     row.metric.format(row.baseline),
                     row.metric.format(row.measured)
                 ),
+            );
+        }
+        for row in &self.absolute {
+            output.line(StreamKind::Stdout, &row.render());
+        }
+        for name in &self.absolute_missing {
+            output.line(
+                StreamKind::Stdout,
+                &format!(
+                    "  FAIL     [{ABSOLUTE_SECTION:<9}] {name:<34} p50           the scene row is missing from this run"
+                ),
+            );
+        }
+        for note in &self.paint_notes {
+            output.line(
+                StreamKind::Stdout,
+                &format!("  NOTE     [{ABSOLUTE_SECTION:<9}] {note}"),
             );
         }
         for row in &self.unrecorded {
@@ -1095,6 +1192,104 @@ impl ComparisonReport {
     }
 }
 
+fn absolute_scene_p50(measured: &MeasuredData, name: &str) -> Option<f64> {
+    measured
+        .scenes
+        .iter()
+        .find(|record| record.name == name)
+        .and_then(|record| record.p50_ns)
+}
+
+fn absolute_verdict(measured: f64, limit: f64) -> ComparisonVerdict {
+    if measured <= limit {
+        ComparisonVerdict::Pass
+    } else {
+        ComparisonVerdict::Fail
+    }
+}
+
+fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
+    for (index, name) in E1_SCENE_NAMES.iter().enumerate() {
+        match absolute_scene_p50(measured, name) {
+            Some(p50) => {
+                let limit = E1_P50_LIMIT_NS[index];
+                report.absolute.push(AbsoluteRow {
+                    name,
+                    metric: "p50",
+                    measured: p50,
+                    limit,
+                    verdict: absolute_verdict(p50, limit),
+                });
+            }
+            None => report.absolute_missing.push(name),
+        }
+        let scanned = measured
+            .paint
+            .iter()
+            .find(|observation| observation.name == *name)
+            .and_then(|observation| observation.counts.scanned);
+        match scanned {
+            Some(scanned) => {
+                let limit = E1_PAINT_SCANNED_PER_DIRTY * E1_DIRTY_NODES;
+                let scanned = scanned as f64;
+                report.absolute.push(AbsoluteRow {
+                    name,
+                    metric: "paint_scanned",
+                    measured: scanned,
+                    limit,
+                    verdict: absolute_verdict(scanned, limit),
+                });
+            }
+            None => report.paint_notes.push(format!(
+                "{name}: paint_scanned is not exported by this run, so the <=2x dirty gate can only NOTE the missing exit"
+            )),
+        }
+    }
+    match (
+        absolute_scene_p50(measured, E1_SCENE_NAMES[0]),
+        absolute_scene_p50(measured, E1_SCENE_NAMES[2]),
+    ) {
+        (Some(first), Some(last)) => {
+            let slope = (last - first) / E1_SLOPE_NODE_SPAN;
+            report.absolute.push(AbsoluteRow {
+                name: "E1 slope (1k->50k)",
+                metric: "slope",
+                measured: slope,
+                limit: E1_SLOPE_LIMIT_NS_PER_NODE,
+                verdict: absolute_verdict(slope, E1_SLOPE_LIMIT_NS_PER_NODE),
+            });
+        }
+        _ => report.absolute_missing.push("E1 slope (1k->50k)"),
+    }
+    match absolute_scene_p50(measured, E5_SCENE_NAME) {
+        Some(p50) => report.absolute.push(AbsoluteRow {
+            name: E5_SCENE_NAME,
+            metric: "p50",
+            measured: p50,
+            limit: E5_P50_LIMIT_NS,
+            verdict: absolute_verdict(p50, E5_P50_LIMIT_NS),
+        }),
+        None => report.absolute_missing.push(E5_SCENE_NAME),
+    }
+    if let Some(observation) = measured
+        .paint
+        .iter()
+        .find(|observation| observation.name == E5_SCENE_NAME)
+    {
+        let scanned = observation
+            .counts
+            .scanned
+            .map_or_else(|| "null".to_owned(), |value| value.to_string());
+        let emitted = observation
+            .counts
+            .emitted
+            .map_or_else(|| "null".to_owned(), |value| value.to_string());
+        report.paint_notes.push(format!(
+            "{E5_SCENE_NAME}: paint_scanned={scanned} emitted={emitted} (the scroll scene exports no dirty count, so this row is a NOTE)"
+        ));
+    }
+}
+
 fn compare(
     baseline: &PerfBaseline,
     measured: &MeasuredData,
@@ -1105,6 +1300,7 @@ fn compare(
         missing_overhead: overhead.is_none(),
         ..ComparisonReport::default()
     };
+    absolute_gates(measured, &mut report);
     for record in &baseline.criterion.benchmarks {
         compare_benchmark(&mut report, "criterion", record, &measured.criterion);
     }
@@ -1886,6 +2082,38 @@ fn merge_gpu(runs: &[GpuSection]) -> Result<GpuSection, GateError> {
     })
 }
 
+fn merge_paint(runs: &[MeasuredData]) -> Vec<PaintObservation> {
+    let mut names: Vec<&str> = Vec::new();
+    for run in runs {
+        for observation in &run.paint {
+            if !names.iter().any(|name| *name == observation.name) {
+                names.push(&observation.name);
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let counts = runs
+                .iter()
+                .filter_map(|run| {
+                    run.paint
+                        .iter()
+                        .find(|observation| observation.name == name)
+                })
+                .map(|observation| observation.counts)
+                .collect::<Vec<_>>();
+            PaintObservation {
+                name: name.to_owned(),
+                counts: PaintCounts {
+                    scanned: median_present_u64(counts.iter().map(|counts| counts.scanned)),
+                    emitted: median_present_u64(counts.iter().map(|counts| counts.emitted)),
+                },
+            }
+        })
+        .collect()
+}
+
 fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
     let criterion = merge_benchmarks(
         "criterion",
@@ -1919,6 +2147,7 @@ fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
         criterion,
         criterion_probe,
         scenes,
+        paint: merge_paint(runs),
         memory,
         gpu,
     })
@@ -2086,14 +2315,15 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
             BenchTarget::Memory => measured.memory = parse_memory_output(text)?,
             BenchTarget::Gpu => measured.gpu = parse_gpu_output(text)?,
             BenchTarget::Scenes | BenchTarget::FirstFrame | BenchTarget::WindowBench => {
-                let records = parse_scene_output(text, *target)?;
-                if records.is_empty() {
+                let lines = parse_scene_output(text, *target)?;
+                if lines.is_empty() {
                     return Err(GateError::BenchNoOutput {
                         target: target.name(),
-                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> samples=<n>",
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> samples=<n>",
                     });
                 }
-                for record in records {
+                for line in lines {
+                    let record = line.record;
                     if measured
                         .scenes
                         .iter()
@@ -2104,6 +2334,10 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                             name: record.name,
                         });
                     }
+                    measured.paint.push(PaintObservation {
+                        name: record.name.clone(),
+                        counts: line.paint,
+                    });
                     measured.scenes.push(record);
                 }
             }
@@ -2375,6 +2609,8 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         format!("bench: the {OVERHEAD_BENCHMARK} probe overhead is sampled separately from the full perf rounds: {OVERHEAD_RECORD_PAIRS} alternating anchor/probe pairs run `cargo bench -p ui_core --no-default-features --bench perf -- {OVERHEAD_BENCHMARK} --save-baseline <pair tag>` and the same with `--features perf-probe --baseline <pair tag>`; each pair contributes criterion's paired change point estimate (or the p50 ratio when that row cannot be parsed) and the gate judges the paired median against +/-{PROBE_OVERHEAD_PERCENT:.0}%. A compare run samples {OVERHEAD_COMPARE_PAIRS} pairs. The full perf rounds only supply the section values and never contribute overhead samples, so one noisy round never decides the gate; the +/-{PROBE_OVERHEAD_PERCENT:.0}% budget is the design noise budget (single full-round pairs were previously observed with 13.8% noise)"),
         format!("bench: every section is the per-name median of {runs} independent bench rounds; the scene `samples` field is the harness sample count summed over the rounds. Scene rows below {SCENE_OBSERVATION_SAMPLES} harness samples (the bench harness marks them as observation-only) and rows below {MIN_STABLE_SAMPLES} samples in any other section can only be explained, never hard-failed"),
         "bench: scenes/first_frame/window_bench p50/p95/p99 are nearest-rank percentiles over the harness samples; p99 is compared on its own +/-25% budget, while p50/p95 keep the +/-10% fail / +3% explain budget; frame_class must match the recorded class exactly".to_owned(),
+        format!("bench: the E1 rows (1k/10k/50k single-point color change) are gated absolutely at p50 <= 3/3.5/4 us plus a slope gate (t_50k - t_1k)/49k <= {E1_SLOPE_LIMIT_NS_PER_NODE} ns/node, E5 at p50 <= {E5_P50_LIMIT_NS:.0} us (10k rows, 1 px scroll), and E1 paint_scanned <= {E1_PAINT_SCANNED_PER_DIRTY:.0}x dirty when the SCENE row exports `scanned`; a missing absolute row or count is a failure/NOTE of this step, not a baseline comparison"),
+        format!("bench: {E2_STAGE_NOTE}"),
         "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating".to_owned(),
         "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only".to_owned(),
         "bench: a11y_only_update_10k is the a11y placeholder row: P0 has no a11y producer, so the a11y part of the frame profile is not measured and the row covers the engine CPU path only".to_owned(),
@@ -2426,6 +2662,10 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
         &format!(
             "   rounds:   the plan above runs {runs} times; every section keeps the per-name median and the scene `samples` field is summed, then the {pairs} overhead pairs run"
         ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50 and E1 paint_scanned gates are evaluated from the merged SCENE rows; E2 stays relative to the P0 baseline",
     );
 }
 
@@ -2491,6 +2731,20 @@ pub(super) fn run(
             "   serially:  every bench target runs alone; the {} full perf rounds only supply the section values, and the overhead pairs run after them",
             config.runs
         ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   absolute: E1 p50 <= {} / {} / {} for 1k/10k/50k, slope (50k-1k)/{E1_SLOPE_NODE_SPAN:.0} <= {E1_SLOPE_LIMIT_NS_PER_NODE} ns/node, E5 p50 <= {}; E1 paint_scanned <= {E1_PAINT_SCANNED_PER_DIRTY:.0}x dirty when the SCENE row exports it (missing counts NOTE)",
+            format_duration_ns(E1_P50_LIMIT_NS[0]),
+            format_duration_ns(E1_P50_LIMIT_NS[1]),
+            format_duration_ns(E1_P50_LIMIT_NS[2]),
+            format_duration_ns(E5_P50_LIMIT_NS),
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!("   e2:        {E2_STAGE_NOTE}"),
     );
 
     if config.dry_run {
@@ -2767,6 +3021,31 @@ mod tests {
         names
     }
 
+    fn paint_count(name: &str, scanned: Option<u64>, emitted: Option<u64>) -> PaintObservation {
+        PaintObservation {
+            name: name.to_owned(),
+            counts: PaintCounts { scanned, emitted },
+        }
+    }
+
+    fn set_scene_p50(measured: &mut MeasuredData, name: &str, p50: f64) {
+        let record = measured
+            .scenes
+            .iter_mut()
+            .find(|record| record.name == name)
+            .expect("the scene row exists");
+        record.p50_ns = Some(p50);
+    }
+
+    fn set_paint_scanned(measured: &mut MeasuredData, name: &str, scanned: Option<u64>) {
+        let observation = measured
+            .paint
+            .iter_mut()
+            .find(|observation| observation.name == name)
+            .expect("the paint observation exists");
+        observation.counts.scanned = scanned;
+    }
+
     fn measured_full() -> MeasuredData {
         let mut measured = MeasuredData::empty();
         measured.criterion = CRITERION_NAMES
@@ -2781,6 +3060,18 @@ mod tests {
             .iter()
             .map(|name| scene(name, 3_500.0, 4_000.0, 4_200.0, 40))
             .collect();
+        measured.scenes.extend([
+            scene("E1_single_color_1k", 2_800.0, 3_000.0, 3_200.0, 40),
+            scene("E1_single_color_10k", 3_000.0, 3_300.0, 3_500.0, 40),
+            scene("E1_single_color_50k", 3_100.0, 3_400.0, 3_600.0, 40),
+            scene(E5_SCENE_NAME, 2_000.0, 2_500.0, 3_000.0, 40),
+        ]);
+        measured.paint = vec![
+            paint_count("E1_single_color_1k", Some(1), Some(1)),
+            paint_count("E1_single_color_10k", Some(1), Some(1)),
+            paint_count("E1_single_color_50k", Some(1), Some(1)),
+            paint_count(E5_SCENE_NAME, Some(2), Some(2)),
+        ];
         measured.memory.text_slot_bytes = Some(72);
         measured.memory.benchmarks = vec![memory_record("containers_10k", 1_000_000, 1.25)];
         measured.gpu.adapter = Some("warp".to_owned());
@@ -3239,19 +3530,38 @@ frame_full_10k          time:   [1.5300 ms 1.5300 ms 1.6300 ms]
     fn scene_lines_parse_every_field_including_samples_and_a_null_frame_class() {
         let output = "\
 # build: perf-probe=true
-SCENE E1_single_color_1k p50_ns=3500 p95_ns=4000 p99_ns=4200 frame_class=bulk uploaded_bytes=1024 allocs=10 samples=40
-SCENE E8b_text_1k_repeat p50_ns=1500000 p95_ns=1600000 p99_ns=1700000 frame_class=null uploaded_bytes=null allocs=null samples=12
+SCENE E1_single_color_1k p50_ns=3500 p95_ns=4000 p99_ns=4200 frame_class=bulk uploaded_bytes=1024 allocs=10 scanned=1 emitted=1 samples=40
+SCENE E8b_text_1k_repeat p50_ns=1500000 p95_ns=1600000 p99_ns=1700000 frame_class=null uploaded_bytes=null allocs=null scanned=null emitted=null samples=12
 ";
         let parsed = parse_scene_output(output, BenchTarget::Scenes).expect("parse the scenes");
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].p50_ns, Some(3500.0));
-        assert_eq!(parsed[0].samples, Some(40));
-        assert_eq!(parsed[0].frame_class.as_deref(), Some("bulk"));
-        assert_eq!(parsed[0].uploaded_bytes, Some(1024));
-        assert_eq!(parsed[0].allocations, Some(10));
-        assert_eq!(parsed[1].frame_class, None);
-        assert_eq!(parsed[1].samples, Some(12));
-        assert_eq!(parsed[1].uploaded_bytes, None);
+        assert_eq!(parsed[0].record.p50_ns, Some(3500.0));
+        assert_eq!(parsed[0].record.samples, Some(40));
+        assert_eq!(parsed[0].record.frame_class.as_deref(), Some("bulk"));
+        assert_eq!(parsed[0].record.uploaded_bytes, Some(1024));
+        assert_eq!(parsed[0].record.allocations, Some(10));
+        assert_eq!(
+            parsed[0].paint,
+            PaintCounts {
+                scanned: Some(1),
+                emitted: Some(1)
+            }
+        );
+        assert_eq!(parsed[1].record.frame_class, None);
+        assert_eq!(parsed[1].record.samples, Some(12));
+        assert_eq!(parsed[1].record.uploaded_bytes, None);
+        assert_eq!(parsed[1].paint, PaintCounts::default());
+    }
+
+    #[test]
+    fn a_scene_line_without_the_optional_paint_counts_still_parses() {
+        let output = "\
+SCENE E1_single_color_1k p50_ns=2800 p95_ns=3000 p99_ns=3200 frame_class=bulk uploaded_bytes=null allocs=0 samples=40
+";
+        let parsed =
+            parse_scene_output(output, BenchTarget::Scenes).expect("parse the legacy line");
+        assert_eq!(parsed[0].paint, PaintCounts::default());
+        assert_eq!(parsed[0].record.allocations, Some(0));
     }
 
     #[test]
@@ -3763,6 +4073,168 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 && row.metric == Metric::P99Ns
                 && row.verdict == ComparisonVerdict::Pass
         }));
+    }
+
+    fn absolute_row<'a>(report: &'a ComparisonReport, name: &str, metric: &str) -> &'a AbsoluteRow {
+        report
+            .absolute
+            .iter()
+            .find(|row| row.name == name && row.metric == metric)
+            .expect("the absolute gate row exists")
+    }
+
+    #[test]
+    fn the_absolute_e1_e5_gate_passes_clean_measurements() {
+        let baseline = recorded_baseline();
+        let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert!(report.absolute_missing.is_empty());
+        assert_eq!(
+            report
+                .absolute
+                .iter()
+                .filter(|row| row.verdict == ComparisonVerdict::Pass)
+                .count(),
+            8
+        );
+        assert_eq!(
+            absolute_row(&report, "E1 slope (1k->50k)", "slope").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, E5_SCENE_NAME, "p50").limit,
+            E5_P50_LIMIT_NS
+        );
+    }
+
+    #[test]
+    fn an_e1_p50_over_its_absolute_limit_fails_the_bench_step() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, "E1_single_color_1k", 3_200.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        let row = absolute_row(&report, "E1_single_color_1k", "p50");
+        assert_eq!(row.verdict, ComparisonVerdict::Fail);
+        assert_eq!(row.limit, 3_000.0);
+        assert!(report.failures() >= 1);
+
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, "E1_single_color_10k", 3_600.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E1_single_color_10k", "p50").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, "E1_single_color_50k", 4_100.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E1_single_color_50k", "p50").verdict,
+            ComparisonVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn an_e1_slope_over_the_limit_fails_even_below_the_absolute_caps() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, "E1_single_color_1k", 1_000.0);
+        set_scene_p50(&mut measured, "E1_single_color_50k", 3_900.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E1_single_color_1k", "p50").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, "E1_single_color_50k", "p50").verdict,
+            ComparisonVerdict::Pass
+        );
+        let slope = absolute_row(&report, "E1 slope (1k->50k)", "slope");
+        assert_eq!(slope.verdict, ComparisonVerdict::Fail);
+        assert!((slope.measured - (3_900.0 - 1_000.0) / 49_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_e5_p50_over_ten_microseconds_fails_the_bench_step() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, E5_SCENE_NAME, 10_500.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, E5_SCENE_NAME, "p50").verdict,
+            ComparisonVerdict::Fail
+        );
+        assert!(report.failures() >= 1);
+    }
+
+    #[test]
+    fn a_paint_scanned_over_twice_dirty_fails_and_a_missing_count_only_notes() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        set_paint_scanned(&mut measured, "E1_single_color_10k", Some(3));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        let row = absolute_row(&report, "E1_single_color_10k", "paint_scanned");
+        assert_eq!(row.verdict, ComparisonVerdict::Fail);
+        assert_eq!(row.limit, 2.0);
+        assert_eq!(row.measured, 3.0);
+
+        let mut measured = measured_full();
+        set_paint_scanned(&mut measured, "E1_single_color_10k", Some(2));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E1_single_color_10k", "paint_scanned").verdict,
+            ComparisonVerdict::Pass
+        );
+
+        let mut measured = measured_full();
+        set_paint_scanned(&mut measured, "E1_single_color_10k", None);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            report
+                .paint_notes
+                .iter()
+                .any(|note| note.contains("E1_single_color_10k")),
+            "{:?}",
+            report.paint_notes
+        );
+        assert!(
+            !report
+                .absolute
+                .iter()
+                .any(|row| row.name == "E1_single_color_10k" && row.metric == "paint_scanned")
+        );
+    }
+
+    #[test]
+    fn a_missing_absolute_scene_row_fails_the_bench_step() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured
+            .scenes
+            .retain(|record| record.name != "E1_single_color_50k");
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(report.absolute_missing.contains(&"E1_single_color_50k"));
+        assert!(report.absolute_missing.contains(&"E1 slope (1k->50k)"));
+        assert!(report.failures() >= 2);
+    }
+
+    #[test]
+    fn merged_paint_counts_keep_the_present_median() {
+        let mut first = measured_full();
+        set_paint_scanned(&mut first, "E1_single_color_1k", Some(1));
+        let mut second = measured_full();
+        set_paint_scanned(&mut second, "E1_single_color_1k", Some(3));
+        let mut third = measured_full();
+        set_paint_scanned(&mut third, "E1_single_color_1k", Some(2));
+        let merged = merge_runs(&[first, second, third]).expect("merge three rounds");
+        let observation = merged
+            .paint
+            .iter()
+            .find(|observation| observation.name == "E1_single_color_1k")
+            .expect("merged paint observation");
+        assert_eq!(observation.counts.scanned, Some(2));
+        assert_eq!(observation.counts.emitted, Some(1));
     }
 
     #[test]

@@ -54,6 +54,8 @@ fn frame_impl(
     forced: bool,
 ) -> Option<Result<FrameOutcome, EngineError>> {
     let frame_started = Instant::now();
+    #[cfg(feature = "perf-probe")]
+    let mut perf_cursor = frame_started;
     super::timer::run_due(app);
     super::animation::dispatch_completions(app);
     if !app.windows.contains_key(&window) {
@@ -120,11 +122,12 @@ fn frame_impl(
     let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
         return Some(Ok(FrameOutcome::Idle));
     };
+    perf_mark!(Pre, perf_cursor);
     let Some(mut styles) = perf_stage!(Styles, app.refresh_styles(window)) else {
         app.abort_frame(window, ticket);
         return None;
     };
-    if crate::focus::repair::pass_focus(app, window) {
+    if perf_stage!(Focus, crate::focus::repair::pass_focus(app, window)) {
         let Some(extra) = perf_stage!(Styles, app.refresh_styles(window)) else {
             app.abort_frame(window, ticket);
             return None;
@@ -242,7 +245,7 @@ fn frame_impl(
         app.request_frame();
     }
     let settle = match perf_stage!(
-        Layout,
+        Settle,
         crate::popup::settle::settle(app, window, layout.is_some())
     ) {
         Ok(outcome) => outcome,
@@ -367,7 +370,9 @@ fn frame_impl(
                 .collect(),
         );
     }
-    let outcome = target.commit_frame(ticket, paint);
+    let outcome = perf_stage!(Commit, target.commit_frame(ticket, paint));
+    #[cfg(feature = "perf-probe")]
+    let trailing_started = Instant::now();
     #[cfg(feature = "hud")]
     if matches!(outcome, FrameOutcome::Committed(_))
         && let Some(state) = app.debug_hud.get_mut(&window)
@@ -449,6 +454,8 @@ fn frame_impl(
     } else if let Some(target) = app.windows.get_mut(&window) {
         target.reset_atlas_deferrals();
     }
+    #[cfg(feature = "perf-probe")]
+    crate::perf::note_stage(crate::perf::Segment::Trailing, trailing_started);
     Some(Ok(outcome))
 }
 

@@ -421,6 +421,7 @@ impl PopupTransform {
 pub struct PaintCounters {
     pub visited_nodes: usize,
     pub order_rebuilds: u64,
+    pub order_splice_roots: usize,
     pub full_frames: u64,
     pub incremental_frames: u64,
 }
@@ -451,6 +452,7 @@ pub struct NodeTree {
     dirty_a11y: DirtySet,
     dirty_settle: DirtySet,
     moved_nodes: DirtySet,
+    structure_work: DirtySet,
     scroll_containers: Vec<NodeId>,
     virtual_containers: Vec<NodeId>,
     text_dirty: content::TextDirtyQueue,
@@ -464,8 +466,8 @@ pub struct NodeTree {
     geometry_transforms: ahash::HashMap<NodeId, Transform>,
     geometry_chunks: ahash::HashMap<NodeId, SmallVec<[BakedGeometryChunk; 2]>>,
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
-    paint_marks: Vec<u32>,
-    paint_epoch: u32,
+    order_marks: Vec<u32>,
+    order_mark_epoch: u32,
     scroll_slot_of: Vec<u32>,
     structure_epoch: u32,
     painted_structure_epoch: u32,
@@ -474,6 +476,7 @@ pub struct NodeTree {
     force_full_paint: bool,
     paint_visited: usize,
     paint_order_rebuilds: u64,
+    paint_order_splice_roots: usize,
     paint_full_frames: u64,
     paint_incremental_frames: u64,
     dirty_scratch: Vec<NodeId>,
@@ -839,6 +842,16 @@ impl NodeTree {
     pub(crate) fn mark_subtree_paint(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_paint(self, node)
     }
+    pub(crate) fn invalidate_context(&mut self, node: NodeId, delta: LogicalPoint) -> usize {
+        dirty::invalidate_context(self, node, delta)
+    }
+    pub(crate) fn mark_screen_baked_subtree(&mut self, node: NodeId) -> usize {
+        dirty::mark_screen_baked_subtree(self, node)
+    }
+    #[must_use]
+    pub(crate) fn has_screen_baked_nodes(&self) -> bool {
+        !self.canvas_nodes.is_empty() || !self.geometry_bindings.is_empty()
+    }
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)
     }
@@ -881,6 +894,7 @@ impl NodeTree {
         PaintCounters {
             visited_nodes: self.paint_visited,
             order_rebuilds: self.paint_order_rebuilds,
+            order_splice_roots: self.paint_order_splice_roots,
             full_frames: self.paint_full_frames,
             incremental_frames: self.paint_incremental_frames,
         }
@@ -906,6 +920,7 @@ impl NodeTree {
         if full_path {
             self.paint_full_frames = self.paint_full_frames.saturating_add(1);
             self.painted_scroll_reg_epoch = self.scroll_reg_epoch;
+            self.structure_work.clear();
         } else {
             self.paint_incremental_frames = self.paint_incremental_frames.saturating_add(1);
         }
@@ -917,6 +932,10 @@ impl NodeTree {
 
     pub(crate) fn note_order_rebuild(&mut self) {
         self.paint_order_rebuilds = self.paint_order_rebuilds.saturating_add(1);
+    }
+
+    pub(crate) fn note_order_splice_roots(&mut self, roots: usize) {
+        self.paint_order_splice_roots = roots;
     }
 
     pub(crate) fn take_paint_work(&mut self) -> Vec<NodeId> {
@@ -934,36 +953,29 @@ impl NodeTree {
         out
     }
 
-    pub(crate) fn mark_paint_closure(&mut self, dirty: &[NodeId]) {
-        self.paint_epoch = self.paint_epoch.wrapping_add(1);
-        if self.paint_epoch == 0 {
-            self.paint_marks.fill(0);
-            self.paint_epoch = 1;
-        }
-        let epoch = self.paint_epoch;
-        for start in dirty.iter().copied() {
-            let mut cursor = Some(start);
-            while let Some(node) = cursor {
-                let index = node.index() as usize;
-                if self.paint_marks.len() <= index {
-                    self.paint_marks.resize(index + 1, 0);
-                }
-                if self.paint_marks[index] == epoch {
-                    break;
-                }
-                self.paint_marks[index] = epoch;
-                cursor = self.arena.get(node).and_then(|target| target.parent);
-            }
+    pub(crate) fn begin_order_marks(&mut self) {
+        self.order_mark_epoch = self.order_mark_epoch.wrapping_add(1);
+        if self.order_mark_epoch == 0 {
+            self.order_marks.fill(0);
+            self.order_mark_epoch = 1;
         }
     }
 
+    pub(crate) fn mark_order_node(&mut self, node: NodeId) -> bool {
+        let index = node.index() as usize;
+        if self.order_marks.len() <= index {
+            self.order_marks.resize(index + 1, 0);
+        }
+        if self.order_marks[index] == self.order_mark_epoch {
+            return false;
+        }
+        self.order_marks[index] = self.order_mark_epoch;
+        true
+    }
+
     #[must_use]
-    pub(crate) fn paint_marked(&self, node: NodeId) -> bool {
-        self.paint_epoch != 0
-            && self
-                .paint_marks
-                .get(node.index() as usize)
-                .is_some_and(|stamp| *stamp == self.paint_epoch)
+    pub(crate) fn order_node_marked(&self, node: NodeId) -> bool {
+        self.order_marks.get(node.index() as usize).copied() == Some(self.order_mark_epoch)
     }
 
     #[cfg(feature = "test-support")]
@@ -1007,6 +1019,9 @@ impl NodeTree {
     }
     pub(crate) fn take_moved(&mut self) -> Vec<NodeId> {
         dirty::take_moved(self)
+    }
+    pub(crate) fn take_structure_work(&mut self) -> Vec<NodeId> {
+        dirty::take_structure_work(self)
     }
     pub(crate) fn recycle(&mut self, mut buffer: Vec<NodeId>) {
         buffer.clear();

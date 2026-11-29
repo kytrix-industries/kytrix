@@ -37,6 +37,7 @@ pub(crate) enum PresentRetry {
     Fatal,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(super) fn finish_sync(
     renderer: &mut GpuRenderer,
     slot: FrameSlot,

@@ -200,6 +200,7 @@ impl GpuRenderer {
         Ok(true)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
     }
@@ -253,6 +254,7 @@ impl GpuRenderer {
         Ok((stats, timings.samples().to_vec()))
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,

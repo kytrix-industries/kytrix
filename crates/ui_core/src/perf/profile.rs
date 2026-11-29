@@ -67,6 +67,7 @@ pub struct FrameProfile {
     pub window: u32,
     pub frame_class: FrameClass,
     pub total_ns: u64,
+    pub pre_ns: u64,
     pub styles_ns: u64,
     pub text_ns: u64,
     pub layout_ns: u64,
@@ -78,6 +79,12 @@ pub struct FrameProfile {
     pub compose_ns: u64,
     pub submit_ns: u64,
     pub a11y_ns: u64,
+    pub focus_ns: u64,
+    pub paint_prologue_ns: u64,
+    pub settle_ns: u64,
+    pub commit_ns: u64,
+    pub trailing_ns: u64,
+    pub other_ns: u64,
     pub color_patch_bytes: Option<u64>,
     pub instance_bytes_patched: Option<u64>,
     pub instance_reencoded: Option<u64>,
@@ -87,6 +94,8 @@ pub struct FrameProfile {
     pub fast_path_candidates: Option<u32>,
     pub draw_calls: Option<u32>,
     pub instances: Option<u32>,
+    pub paint_scanned: Option<u32>,
+    pub paint_emitted: Option<u32>,
     pub geometry_uploaded_bytes: Option<u64>,
     pub clip_ops: Option<u32>,
     pub gpu_ns: Option<u64>,
@@ -97,6 +106,7 @@ pub struct FrameProfile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Segment {
+    Pre,
     Styles,
     Text,
     Layout,
@@ -108,6 +118,31 @@ pub(crate) enum Segment {
     Compose,
     Submit,
     A11y,
+    Focus,
+    PaintPrologue,
+    Settle,
+    Commit,
+    Trailing,
+}
+
+impl FrameProfile {
+    pub(crate) fn summed_segment_ns(&self) -> u64 {
+        self.pre_ns
+            + self.styles_ns
+            + self.text_ns
+            + self.layout_ns
+            + self.paint_ns
+            + self.delta_ns
+            + self.absorb_ns
+            + self.encode_ns
+            + self.compose_ns
+            + self.submit_ns
+            + self.a11y_ns
+            + self.focus_ns
+            + self.paint_prologue_ns
+            + self.settle_ns
+            + self.trailing_ns
+    }
 }
 
 pub const DEFERRED_FIELDS: &[&str] = &[
@@ -121,6 +156,8 @@ pub const ENCODE_SEGMENT_SCOPE: &str =
     "encode_ns sums App::refresh_styles publish_decision and Window::paint_frame compose_inline";
 
 pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame predicate in App::frame; a11y_take runs in the platform adapter outside the frame path";
+
+pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, compositor supervise/take_error, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus the frame budget gate and begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps compose_ns/submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
 
 pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); perf::probe::request_atlas_snapshot forces the next frame to sample";
 
@@ -197,6 +234,32 @@ mod tests {
     }
 
     #[test]
+    fn nested_segments_stay_out_of_the_residual_and_the_sum_never_exceeds_the_frame() {
+        let profile = FrameProfile {
+            total_ns: 800,
+            pre_ns: 100,
+            styles_ns: 50,
+            paint_ns: 200,
+            order_ns: 60,
+            compose_ns: 120,
+            submit_ns: 180,
+            commit_ns: 400,
+            trailing_ns: 30,
+            ..FrameProfile::default()
+        };
+        assert_eq!(profile.summed_segment_ns(), 100 + 50 + 200 + 120 + 180 + 30);
+        assert!(
+            profile.summed_segment_ns() <= profile.total_ns,
+            "嵌套段（order 在 paint 内、commit 包 compose/submit）不得重复计入"
+        );
+        let naive = profile.summed_segment_ns() + profile.order_ns + profile.commit_ns;
+        assert!(
+            naive > profile.total_ns,
+            "把嵌套段全部相加会超过整帧，other_ns 会恒为 0"
+        );
+    }
+
+    #[test]
     fn a_profile_serializes_as_typed_fields() {
         let profile = FrameProfile {
             window: 7,
@@ -209,6 +272,8 @@ mod tests {
             fast_path_candidates: Some(7),
             draw_calls: Some(2),
             instances: Some(9),
+            paint_scanned: Some(1),
+            paint_emitted: Some(1),
             gpu_ns: Some(500),
             ..FrameProfile::default()
         };
@@ -224,6 +289,8 @@ mod tests {
         assert_eq!(json["fast_path_hits"], serde_json::Value::Null);
         assert_eq!(json["draw_calls"], 2);
         assert_eq!(json["instances"], 9);
+        assert_eq!(json["paint_scanned"], 1);
+        assert_eq!(json["paint_emitted"], 1);
         assert_eq!(json["gpu_ns"], 500);
         assert_eq!(json["clip_ops"], serde_json::Value::Null);
         assert_eq!(json["color_patch_bytes"], serde_json::Value::Null);
@@ -247,6 +314,8 @@ mod tests {
             "fast_path_candidates",
             "draw_calls",
             "instances",
+            "paint_scanned",
+            "paint_emitted",
             "geometry_uploaded_bytes",
             "clip_ops",
             "atlas",

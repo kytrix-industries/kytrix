@@ -136,8 +136,25 @@ jobs:
       - name: Gate the perf-redesign documents
         run: cargo run -p xtask -- gates --platform linux --scope ui_core --step docs
 
+  windows-sync-submit-gate:
+    name: Windows release symbol gate (no bench)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - name: Build the production release and scan it for synchronous submits
+        run: cargo run -p xtask -- gates --platform win --scope ui_core --step release
+
   windows-bench:
-    name: Windows perf bench (manual)
+    name: Windows perf bench (manual, full compare)
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
     timeout-minutes: 240

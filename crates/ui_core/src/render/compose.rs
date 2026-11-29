@@ -21,6 +21,7 @@ pub(crate) struct ComposedFrame {
 pub(crate) struct ComposeStats {
     pub encoded_lanes: usize,
     pub reused_segments: usize,
+    pub scanned_lanes: usize,
     pub written_bytes: usize,
     pub geometry_encoded_chunks: usize,
     pub geometry_uploaded_bytes: usize,
@@ -91,6 +92,7 @@ impl WindowComposer {
             self.stats = ComposeStats {
                 encoded_lanes: self.encoder.encoded_lanes(),
                 reused_segments: self.encoder.reused_segments(),
+                scanned_lanes: self.encoder.scanned_lanes(),
                 written_bytes: self.encoder.written_bytes(),
                 geometry_encoded_chunks: self.encoder.encoded_geometry_chunks(),
                 geometry_uploaded_bytes: 0,
@@ -101,6 +103,7 @@ impl WindowComposer {
         } else {
             self.stats.encoded_lanes = 0;
             self.stats.reused_segments = self.lanes.len();
+            self.stats.scanned_lanes = 0;
             self.stats.written_bytes = 0;
             self.stats.geometry_encoded_chunks = 0;
             self.stats.geometry_uploaded_bytes = 0;
@@ -246,11 +249,97 @@ mod tests {
     }
 
     #[test]
+    fn a_stable_frame_visits_no_lane() {
+        for lanes in [1_000usize, 10_000] {
+            let mut fixture = Fixture::new(lanes);
+            let full = fixture.frame(Plan::Full, true, &[]);
+            let composed = fixture.compose(&full);
+            assert_eq!(composed.stats.encoded_lanes, lanes, "首帧必须全量编码");
+            assert_eq!(
+                composed.stats.scanned_lanes, lanes,
+                "首帧/全量帧允许扫描整张 lane 表"
+            );
+
+            let stable = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
+            assert!(stable.lanes.is_empty(), "稳定帧不带 lane 变化");
+            assert!(stable.order.is_none(), "稳定帧不带绘制序");
+            let composed = fixture.compose(&stable);
+            assert_eq!(composed.stats.encoded_lanes, 0, "稳定帧不得重编码任何 lane");
+            assert_eq!(
+                composed.stats.scanned_lanes, 0,
+                "稳定帧不得遍历 {lanes} 条 lane"
+            );
+            assert_eq!(composed.stats.reused_segments, lanes, "全部实例段整段复用");
+            assert_eq!(composed.stats.drawn_instances as usize, lanes);
+            assert!(composed.payload.chunks().is_empty(), "稳定帧不产出实例块");
+        }
+    }
+
+    #[test]
+    fn a_scroll_frame_visits_no_lane() {
+        let mut fixture = Fixture::new(10_000);
+        let viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
+        let full = fixture.frame(
+            Plan::Full,
+            true,
+            &[(LogicalPoint::new(px(0.0), px(0.0)), viewport)],
+        );
+        let _ = fixture.compose(&full);
+        let scroll = fixture.frame(
+            Plan::Idle,
+            false,
+            &[(LogicalPoint::new(px(0.0), px(-8.0)), viewport)],
+        );
+        assert!(scroll.lanes.is_empty() && scroll.order.is_none());
+        let composed = fixture.compose(&scroll);
+        assert_eq!(composed.stats.encoded_lanes, 0);
+        assert_eq!(
+            composed.stats.scanned_lanes, 0,
+            "滚动帧（无 lane 变化）不得遍历 lane 表：10k 条"
+        );
+        assert_eq!(composed.stats.reused_segments, 10_000);
+    }
+
+    #[test]
+    fn one_changed_lane_scans_one_lane_at_any_scale() {
+        let mut scans = Vec::new();
+        for lanes in [1_000usize, 10_000] {
+            let mut fixture = Fixture::new(lanes);
+            let full = fixture.frame(Plan::Full, true, &[]);
+            let _ = fixture.compose(&full);
+            assert!(fixture.scene.push(fixture.lane, quad()));
+
+            let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
+            assert_eq!(delta.lanes.len(), 1, "只有脏 lane 进入 delta");
+            let composed = fixture.compose(&delta);
+            assert_eq!(composed.stats.encoded_lanes, 1, "只重编码 1 条 lane");
+            assert_eq!(
+                composed.stats.scanned_lanes, 1,
+                "只允许访问 1 条 lane（共 {lanes} 条）"
+            );
+            assert_eq!(
+                composed.stats.reused_segments,
+                lanes - 1,
+                "其余 {} 条 lane 的段整段复用",
+                lanes - 1
+            );
+            assert_eq!(composed.stats.drawn_instances as usize, lanes + 1);
+            scans.push(composed.stats.scanned_lanes);
+        }
+        assert_eq!(
+            scans,
+            vec![1, 1],
+            "单 lane 变更的扫描次数不得随 lane 总数线性增长"
+        );
+    }
+
+    #[test]
     fn the_first_frame_encodes_every_lane() {
         let mut fixture = Fixture::new(4);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let composed = fixture.compose(&delta);
         assert_eq!(composed.stats.encoded_lanes, 4);
+        assert_eq!(composed.stats.scanned_lanes, 4);
         assert_eq!(composed.stats.drawn_instances, 4);
         assert_eq!(composed.payload.instance_count(), 4);
         assert_eq!(

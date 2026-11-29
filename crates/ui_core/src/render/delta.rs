@@ -135,7 +135,7 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
 
 pub(crate) struct DeltaBuilder {
     versions: Vec<(u32, u32)>,
-    order: Arc<[LaneId]>,
+    order_epoch: Option<u32>,
     scroll: Vec<LogicalPoint>,
     scroll_viewports: Vec<DeviceRect>,
     geometries: ahash::HashMap<GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>>,
@@ -152,7 +152,7 @@ impl DeltaBuilder {
     pub(crate) fn new() -> Self {
         Self {
             versions: Vec::new(),
-            order: Arc::from(Vec::new()),
+            order_epoch: None,
             scroll: Vec::new(),
             scroll_viewports: Vec::new(),
             geometries: ahash::HashMap::default(),
@@ -203,7 +203,7 @@ impl DeltaBuilder {
         delta.full = full;
         if full {
             self.versions.clear();
-            self.order = Arc::from(Vec::new());
+            self.order_epoch = None;
             self.scroll.clear();
             self.scroll_viewports.clear();
             self.geometries.clear();
@@ -211,9 +211,10 @@ impl DeltaBuilder {
         let mut dirty = std::mem::take(&mut self.dirty);
         let complete = scene.take_dirty_lanes(&mut dirty);
         let order = scene.order();
-        if full || !same_order(&self.order, order) {
+        let order_epoch = scene.order_epoch();
+        if full || self.order_epoch != Some(order_epoch) {
             delta.order = Some(Arc::from(order));
-            self.order = delta.order.clone().expect("刚刚写入的绘制序必须存在");
+            self.order_epoch = Some(order_epoch);
         }
         if self.versions.len() < scene.lane_count() {
             self.versions.resize(scene.lane_count(), (0, 0));
@@ -354,6 +355,7 @@ pub(crate) struct LaneStore {
     lanes: Vec<Option<StoredLane>>,
     order: Vec<LaneId>,
     changed: Vec<LaneId>,
+    live: usize,
     fast: bool,
 }
 
@@ -371,6 +373,7 @@ impl LaneStore {
             lanes: Vec::new(),
             order: Vec::new(),
             changed: Vec::new(),
+            live: 0,
             fast: false,
         }
     }
@@ -382,6 +385,7 @@ impl LaneStore {
         if delta.full {
             self.lanes.clear();
             self.order.clear();
+            self.live = 0;
         }
         if let Some(order) = &delta.order
             && !same_order(&self.order, order)
@@ -402,6 +406,7 @@ impl LaneStore {
                 continue;
             }
             self.lanes[slot] = None;
+            self.live = self.live.saturating_sub(1);
             changed = true;
             self.fast = false;
             self.order.retain(|lane| *lane != *removed);
@@ -423,6 +428,7 @@ impl LaneStore {
             {
                 self.fast = false;
             }
+            let existed = self.lanes[slot].is_some();
             self.lanes[slot] = Some(StoredLane {
                 generation: lane.lane.generation(),
                 version: lane.version,
@@ -430,6 +436,9 @@ impl LaneStore {
                 geometry_chunk: lane.geometry_chunk,
                 primitives: Arc::clone(&lane.primitives),
             });
+            if !existed {
+                self.live += 1;
+            }
             self.changed.push(lane.lane);
             changed = true;
         }
@@ -437,7 +446,7 @@ impl LaneStore {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.lanes.iter().flatten().count()
+        self.live
     }
 }
 
@@ -1124,6 +1133,86 @@ mod tests {
         assert!(store.apply(&delta));
         assert!(!store.apply(&applied), "版本一致 ⇒ 不改变 lane 表");
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn the_lane_store_tracks_live_lanes_without_scanning() {
+        let mut scene = Scene::empty();
+        let first = scene.new_lane();
+        let second = scene.new_lane();
+        let third = scene.new_lane();
+        let mut full = SceneDelta::empty(header(1, Plan::Full));
+        full.full = true;
+        for lane_id in [first, second, third] {
+            full.lanes.push(lane(lane_id, 1));
+        }
+        let mut store = LaneStore::new();
+        assert!(store.apply(&full));
+        assert_eq!(store.len(), 3, "整帧的 lane 全部存活");
+
+        let mut update = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
+        update.lanes.push(lane(second, 2));
+        assert!(store.apply(&update));
+        assert_eq!(store.len(), 3, "内容更新不得改变存活 lane 数");
+
+        let mut removed = SceneDelta::empty(header(3, Plan::Partial(DamageRects::new())));
+        removed.removed.push(first);
+        assert!(store.apply(&removed));
+        assert_eq!(store.len(), 2, "移除必须同步减少存活计数");
+
+        scene.release_lane(second);
+        let fresh = scene.new_lane();
+        assert_eq!(fresh.slot(), second.slot());
+        let mut reused = SceneDelta::empty(header(4, Plan::Partial(DamageRects::new())));
+        reused.removed.push(second);
+        reused.lanes.push(lane(fresh, 1));
+        assert!(store.apply(&reused));
+        assert_eq!(store.len(), 2, "同槽换代际：一进一出，存活数不变");
+        assert!(store.lane_state(fresh).is_some());
+        assert!(store.lane_state(second).is_none());
+
+        let mut reset = SceneDelta::empty(header(5, Plan::Full));
+        reset.full = true;
+        assert!(store.apply(&reset));
+        assert_eq!(store.len(), 0, "全量帧清空 lane 表");
+    }
+
+    #[test]
+    fn an_order_change_is_published_without_comparing_the_previous_order() {
+        let mut scene = Scene::empty();
+        let first = scene.new_lane();
+        let second = scene.new_lane();
+        assert!(scene.push(first, quad()));
+        assert!(scene.push(second, quad()));
+        scene.set_order(&[first, second]);
+        let geometry = store();
+        let mut builder = DeltaBuilder::new();
+        let mut delta = SceneDelta::empty(header(1, Plan::Full));
+        let full = builder.full_for(DevicePixelRatio::ONE);
+        builder.collect(&mut scene, &geometry, &[], full, &mut delta);
+        assert_eq!(delta.order.as_deref(), Some([first, second].as_slice()));
+
+        assert!(scene.push(first, quad()));
+        let mut delta = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
+        let full = builder.full_for(DevicePixelRatio::ONE);
+        builder.collect(&mut scene, &geometry, &[], full, &mut delta);
+        assert!(delta.order.is_none(), "内容变化不得重发没变的绘制序");
+
+        scene.set_order(&[second, first]);
+        let mut delta = SceneDelta::empty(header(3, Plan::Partial(DamageRects::new())));
+        let full = builder.full_for(DevicePixelRatio::ONE);
+        builder.collect(&mut scene, &geometry, &[], full, &mut delta);
+        assert_eq!(
+            delta.order.as_deref(),
+            Some([second, first].as_slice()),
+            "绘制序变化必须发布"
+        );
+
+        scene.set_order(&[second, first]);
+        let mut delta = SceneDelta::empty(header(4, Plan::Partial(DamageRects::new())));
+        let full = builder.full_for(DevicePixelRatio::ONE);
+        builder.collect(&mut scene, &geometry, &[], full, &mut delta);
+        assert!(delta.order.is_none(), "内容相同的 set_order 不得增长 epoch");
     }
 
     #[test]
