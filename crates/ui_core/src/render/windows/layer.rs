@@ -5,7 +5,9 @@ use windows::Win32::Graphics::{
 
 use crate::{
     error::EngineError,
+    paint::instance::FrameOp,
     render::{
+        chain::Palettes,
         layer::{LayerFormat, LayerOp, LayerTarget},
         retire::GpuResourceHandle,
         windows::{
@@ -129,14 +131,16 @@ pub(crate) struct LayerPassPlan {
 
 impl LayerPassPlan {
     pub(crate) fn evaluate(layers: &[LayerOp], pool: &LayerPoolPlan) -> Self {
-        let mut blocked = layers.is_empty() || pool.over_budget;
+        let mut blocked = pool.over_budget || layers.len() != 1;
         let mut keys: Vec<LayerTargetKey> = Vec::with_capacity(layers.len());
         for layer in layers {
             let nested = layer.depth > 0 || layer.nested > 0;
             let targetless = layer.composite > 0.0 && layer.target.is_none();
+            let contentless =
+                layer.composite > 0.0 && (layer.content.is_empty() || !layer.complete);
             let alpha_invalid =
                 !(0.0..=1.0).contains(&layer.composite) || !layer.composite.is_finite();
-            blocked |= nested || targetless || alpha_invalid;
+            blocked |= nested || targetless || contentless || alpha_invalid;
             if let Some(key) = LayerTargetKey::of(layer.target) {
                 blocked |= keys.contains(&key);
                 keys.push(key);
@@ -146,6 +150,39 @@ impl LayerPassPlan {
     }
 }
 
+pub(crate) fn single_layer_draw<'a>(
+    layers: &'a [LayerOp],
+    palette: Option<&Palettes>,
+    ops: &[FrameOp],
+) -> Option<&'a LayerOp> {
+    let [layer] = layers else {
+        return None;
+    };
+    if layer.effect.is_none() || layer.depth > 0 || layer.nested > 0 || !layer.complete {
+        return None;
+    }
+    if layer.composite <= 0.0 || !(0.0..=1.0).contains(&layer.composite) {
+        return None;
+    }
+    let palette = palette?;
+    let composite = palette.composite_alpha(layer.effect.index());
+    if composite <= 0.0 || !(0.0..=1.0).contains(&composite) {
+        return None;
+    }
+    let id = layer.effect.index().saturating_add(1);
+    let mut content = 0usize;
+    for op in ops {
+        if palette.layer_of(op.effect()) != id {
+            continue;
+        }
+        if matches!(op, FrameOp::Geometry { .. }) {
+            return None;
+        }
+        content = content.saturating_add(1);
+    }
+    (content != 0).then_some(layer)
+}
+
 pub(crate) struct LayerTargets {
     heap: ID3D12DescriptorHeap,
     srv_base: u32,
@@ -153,6 +190,7 @@ pub(crate) struct LayerTargets {
     resident: Vec<LayerResident>,
     pool: LayerTargetPool,
     enabled: bool,
+    active: bool,
 }
 
 struct LayerResident {
@@ -185,6 +223,7 @@ impl LayerTargets {
             resident: Vec::with_capacity(LAYER_POOL_MAX_TARGETS),
             pool: LayerTargetPool::default(),
             enabled: false,
+            active: false,
         })
     }
 
@@ -193,23 +232,23 @@ impl LayerTargets {
         self.enabled = true;
     }
 
-    pub(crate) const fn enabled(&self) -> bool {
-        self.enabled
+    pub(crate) const fn active(&self) -> bool {
+        self.active
     }
 
     pub(crate) fn sync(
         &mut self,
         shared: &SharedGpu,
         layers: &[LayerOp],
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         if !self.enabled {
             self.release_all(shared);
-            return Ok(());
+            return Ok(false);
         }
         let plan = self.pool.plan_frame(layers);
         if !LayerPassPlan::evaluate(layers, &plan).enabled {
             self.release_all(shared);
-            return Ok(());
+            return Ok(false);
         }
         for key in &plan.evict {
             self.evict(shared, *key);
@@ -217,10 +256,12 @@ impl LayerTargets {
         for key in &plan.create {
             self.create(shared, *key)?;
         }
-        Ok(())
+        self.active = true;
+        Ok(true)
     }
 
     pub(crate) fn release_all(&mut self, shared: &SharedGpu) {
+        self.active = false;
         for entry in std::mem::take(&mut self.resident) {
             let _ = shared.release(entry.handle);
             self.free_rtv.push(entry.slot);
@@ -443,13 +484,14 @@ mod tests {
 
     use super::{
         LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerPassPlan, LayerPoolPlan,
-        LayerTargetKey, LayerTargetPool, LayerTargets,
+        LayerTargetKey, LayerTargetPool, LayerTargets, single_layer_draw,
     };
     use crate::{
-        math::{DevicePixelRatio, LogicalRect, px},
+        math::{DevicePixelRatio, DeviceRect, LogicalRect, dp, px},
+        paint::{instance::FrameOp, scene::ChunkId},
         render::{
-            chain::{ChainId, ClipId, EffectId, TransformId},
-            layer::{LayerOp, LayerTarget},
+            chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
+            layer::{LayerContent, LayerOp, LayerTarget},
             windows::device::{SharedGpu, gpu_test_lock},
         },
     };
@@ -465,7 +507,28 @@ mod tests {
             depth,
             nested,
             bounds: target.logical_rect(),
-            content: SmallVec::new(),
+            complete: true,
+            content: SmallVec::from_vec(vec![LayerContent {
+                chunk: ChunkId::for_test(0, 1),
+                translate: [0.0, 0.0],
+                clips: SmallVec::new(),
+            }]),
+        }
+    }
+
+    fn filled(effect: EffectId, composite: f32) -> LayerOp {
+        let mut layer = op(bucket(64.0, 0.0), composite, 0, 0);
+        layer.effect = effect;
+        layer
+    }
+
+    fn instances(effect: u32) -> FrameOp {
+        FrameOp::Instances {
+            start: 0,
+            len: 2,
+            bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
+            scroll: 0,
+            effect,
         }
     }
 
@@ -599,8 +662,83 @@ mod tests {
         ];
         assert!(
             !LayerPassPlan::evaluate(&collision, &pool.plan_frame(&collision)).enabled,
-            "同桶的两个层共享同一 target，必须回退烘焙"
+            "本阶段只允许单层，多层必须回退烘焙"
         );
+        let mut contentless = op(bucket(64.0, 0.0), 0.5, 0, 0);
+        contentless.content.clear();
+        assert!(
+            !LayerPassPlan::evaluate(&[contentless], &pool.plan_frame(&[])).enabled,
+            "没有内容 chunk 的层不能启用离屏 pass（内容不完整 ⇒ 回退）"
+        );
+        let mut baked = op(bucket(64.0, 0.0), 0.5, 0, 0);
+        baked.complete = false;
+        assert!(
+            !LayerPassPlan::evaluate(&[baked], &pool.plan_frame(&[])).enabled,
+            "屏幕烘焙内容（Canvas）的层必须回退烘焙"
+        );
+    }
+
+    #[test]
+    fn only_a_single_flat_layer_with_drawable_content_ops_is_composited() {
+        let layer = filled(EffectId::new(0, 1), 0.5);
+        let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
+        let inside = instances(1);
+        let outside = instances(0);
+        assert_eq!(
+            single_layer_draw(std::slice::from_ref(&layer), Some(&palette), &[inside])
+                .map(|op| op.effect),
+            Some(layer.effect),
+            "单层 + 层内实例 op ⇒ 走离屏 pass"
+        );
+        assert!(
+            single_layer_draw(
+                std::slice::from_ref(&layer),
+                Some(&palette),
+                &[inside, outside]
+            )
+            .is_some(),
+            "层外 op 不影响层内内容判定"
+        );
+        let geometry = FrameOp::Geometry {
+            index: 0,
+            clip_index: 0,
+            clip_rect: [0; 4],
+            bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
+            effect: 1,
+        };
+        assert!(
+            single_layer_draw(std::slice::from_ref(&layer), Some(&palette), &[geometry]).is_none(),
+            "几何内容 op 尚未接线 ⇒ 该层必须回退烘焙"
+        );
+        assert!(
+            single_layer_draw(std::slice::from_ref(&layer), Some(&palette), &[outside]).is_none(),
+            "层内没有任何 op ⇒ 内容不完整，回退"
+        );
+        assert!(
+            single_layer_draw(std::slice::from_ref(&layer), None, &[inside]).is_none(),
+            "没有 palette 就无法把 op 归到层"
+        );
+        assert!(
+            single_layer_draw(
+                &[layer.clone(), filled(EffectId::new(4, 1), 0.5)],
+                Some(&palette),
+                &[inside]
+            )
+            .is_none(),
+            "多层本阶段必须回退"
+        );
+        let mut nested = layer.clone();
+        nested.nested = 1;
+        assert!(single_layer_draw(&[nested], Some(&palette), &[inside]).is_none());
+        let mut deep = layer.clone();
+        deep.depth = 1;
+        assert!(single_layer_draw(&[deep], Some(&palette), &[inside]).is_none());
+        let mut invalid = layer.clone();
+        invalid.composite = 1.5;
+        assert!(single_layer_draw(&[invalid], Some(&palette), &[inside]).is_none());
+        let mut transparent = layer;
+        transparent.composite = 0.0;
+        assert!(single_layer_draw(&[transparent], Some(&palette), &[inside]).is_none());
     }
 
     #[test]
@@ -636,7 +774,11 @@ mod tests {
         let mut targets = LayerTargets::new(&shared, base).expect("layer targets");
         targets.enable();
         let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
-        targets.sync(&shared, &first).expect("first sync");
+        assert!(
+            targets.sync(&shared, &first).expect("first sync"),
+            "单层内容完整时必须激活离屏 pass"
+        );
+        assert!(targets.active());
         assert_eq!(targets.resident(), 1);
         assert_eq!(targets.resident_bytes(), 64 * 64 * 4);
         assert_eq!(
@@ -657,17 +799,20 @@ mod tests {
         );
 
         let alpha_only = gpu_ops(&[bucket(64.0, 0.0)], 0.25);
-        targets.sync(&shared, &alpha_only).expect("alpha sync");
+        assert!(
+            targets.sync(&shared, &alpha_only).expect("alpha sync"),
+            "α 变仍保持激活"
+        );
         assert_eq!(targets.resident(), 1, "α 变不得重建 target");
         assert_eq!(shared.live_resources(), baseline + 1);
 
         let moved = gpu_ops(&[bucket(64.0, 128.0)], 0.25);
-        targets.sync(&shared, &moved).expect("moved sync");
+        assert!(targets.sync(&shared, &moved).expect("moved sync"));
         assert_eq!(targets.resident(), 1, "同尺寸换原点复用 target");
         assert_eq!(shared.live_resources(), baseline + 1);
 
         let resized = gpu_ops(&[bucket(128.0, 0.0)], 0.25);
-        targets.sync(&shared, &resized).expect("rebucket sync");
+        assert!(targets.sync(&shared, &resized).expect("rebucket sync"));
         assert_eq!(targets.resident(), 1, "桶尺寸变只保留一个 target");
         assert_eq!(targets.resident_bytes(), 128 * 128 * 4);
         assert_eq!(
@@ -677,11 +822,12 @@ mod tests {
         );
 
         let nested = [op(bucket(128.0, 0.0), 0.25, 1, 0)];
-        targets.sync(&shared, &nested).expect("nested sync");
+        assert!(!targets.sync(&shared, &nested).expect("nested sync"));
+        assert!(!targets.active(), "门禁拒绝时必须停用离屏 pass");
         assert_eq!(targets.resident(), 0, "门禁拒绝时必须回退并释放");
         assert_eq!(shared.live_resources(), baseline);
 
-        targets.sync(&shared, &resized).expect("re-admit sync");
+        assert!(targets.sync(&shared, &resized).expect("re-admit sync"));
         assert_eq!(targets.resident(), 1);
         targets.release_all(&shared);
         assert_eq!(targets.resident(), 0);
@@ -695,7 +841,8 @@ mod tests {
         let baseline = shared.live_resources();
         let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
         let ops = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
-        targets.sync(&shared, &ops).expect("disabled sync");
+        assert!(!targets.sync(&shared, &ops).expect("disabled sync"));
+        assert!(!targets.active());
         assert_eq!(targets.resident(), 0, "离屏 pass 未接线时不得分配显存");
         assert_eq!(shared.live_resources(), baseline);
     }

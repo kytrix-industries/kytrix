@@ -134,6 +134,7 @@ pub(crate) struct LayerOp {
     pub depth: u8,
     pub nested: u16,
     pub bounds: LogicalRect,
+    pub complete: bool,
     pub content: SmallVec<[LayerContent; 4]>,
 }
 
@@ -413,6 +414,7 @@ mod tests {
             depth: 0,
             nested: 0,
             bounds: bounds(),
+            complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk,
                 translate: [0.0, 0.0],

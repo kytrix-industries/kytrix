@@ -4,7 +4,7 @@ use super::{
     GpuRenderer,
     persist::rtv_handle,
     plan::TargetState,
-    record::{bind_frame, draw_layer_composites, draw_ops, geometry_root, root_uniform},
+    record::{DrawView, bind_frame, draw_layer_composites, draw_ops, geometry_root, root_uniform},
 };
 use crate::{
     error::EngineError,
@@ -22,7 +22,7 @@ use crate::{
         scene::ChunkStore,
     },
     render::{
-        chain::{ChainId, ClipId, EffectId, TransformId},
+        chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,
         frame::FramePayload,
@@ -1676,7 +1676,12 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         depth: 0,
         nested: 0,
         bounds,
-        content: smallvec::SmallVec::new(),
+        complete: true,
+        content: smallvec::SmallVec::from_vec(vec![crate::render::layer::LayerContent {
+            chunk: crate::paint::scene::ChunkId::for_test(0, 1),
+            translate: [0.0, 0.0],
+            clips: smallvec::SmallVec::new(),
+        }]),
     }
 }
 
@@ -1795,6 +1800,7 @@ fn render_layer_composite(
                     layer_root,
                     layer_scissor,
                     None,
+                    DrawView::ALL,
                 )
                 .expect("layer content ops");
             }
@@ -1829,6 +1835,7 @@ fn render_layer_composite(
             shared.as_ref(),
             std::slice::from_ref(op),
             scissor,
+            true,
         );
         assert_eq!(draws, 1, "单层必须发一个合成 quad");
     }
@@ -1993,6 +2000,91 @@ fn a_composite_alpha_change_reuses_the_layer_target() {
     );
 }
 
+fn layered_overlap_scene() -> (ChunkStore, Vec<crate::paint::scene::ChunkId>) {
+    let mut scene = overlapping_opaque_quads_scene();
+    let chunks: Vec<_> = scene.order().to_vec();
+    for chunk in &chunks {
+        assert!(
+            scene.set_chunk_effect(*chunk, 1),
+            "层内 chunk 必须带 effect 索引"
+        );
+    }
+    (scene, chunks)
+}
+
+fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+    LayerOp {
+        effect: EffectId::new(0, 1),
+        base: ChainId::NONE,
+        transform: TransformId::NONE,
+        clip: ClipId::NONE,
+        target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
+        composite: 0.5,
+        depth: 0,
+        nested: 0,
+        bounds,
+        complete: true,
+        content: chunks
+            .iter()
+            .map(|chunk| crate::render::layer::LayerContent {
+                chunk: *chunk,
+                translate: [0.0, 0.0],
+                clips: smallvec::SmallVec::new(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn the_layer_pass_draws_content_into_the_target_then_composites_at_half_alpha() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let (scene, chunks) = layered_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = layer_op_for(&chunks);
+    let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+    payload.set_palette(Some(std::sync::Arc::new(Palettes::for_test(
+        &[0.5, 1.0],
+        &[0, 1],
+    ))));
+    payload.set_layers(Some(std::sync::Arc::from(vec![layer].as_slice())));
+    renderer.layer_targets.enable();
+    let mut frame = full_plan((128, 128));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)
+        .expect("离屏层帧");
+    let image = renderer.readback().expect("readback(离屏层)");
+    let overlap = pixel(&image, 128, 24, 24);
+    assert!(
+        (185..=190).contains(&overlap[0]),
+        "层内容先画进 target（不透明 1.0），合成只乘一次 0.5（sRGB ≈188），实际 {overlap:?}"
+    );
+    assert!(
+        (127..=128).contains(&overlap[3]),
+        "α_composite 只乘一次：重叠区不得是 0.75，实际 {overlap:?}"
+    );
+    let single = pixel(&image, 128, 4, 4);
+    assert!(
+        (185..=190).contains(&single[0]) && (127..=128).contains(&single[3]),
+        "层内非重叠区同样是 0.5，实际 {single:?}"
+    );
+    assert_eq!(
+        pixel(&image, 128, 100, 100),
+        [0, 0, 0, 0],
+        "层 target 之外的像素不得被合成 quad 触碰"
+    );
+    assert!(
+        stats.draw_calls >= 2,
+        "层内容 op 与合成 quad 都必须真的发 draw，实际 {}",
+        stats.draw_calls
+    );
+}
+
 #[test]
 fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
     let _guard = lock();
@@ -2043,6 +2135,7 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             shared.as_ref(),
             std::slice::from_ref(&op),
             scissor,
+            true,
         );
         assert_eq!(draws, 0, "门禁未启用时不得发合成 quad（回退烘焙）");
     }

@@ -29,8 +29,10 @@ use crate::{
     },
     render::{
         RenderStats,
+        chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         frame::{FramePayload, FrameSlot},
+        layer::LayerOp,
         retire::GpuResourceHandle,
         stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample, Section},
@@ -39,7 +41,7 @@ use crate::{
             device::{AtlasRebuildOutcome, SharedGpu},
             diagnostics,
             hresult::PresentOutcome,
-            layer::LayerTargets,
+            layer::{LayerTargets, single_layer_draw},
             pipeline::{GeometryRegistry, LAYER_UNIFORM_DWORDS, Pipeline, SrvHeap},
             swapchain::Swapchain,
         },
@@ -316,7 +318,7 @@ pub(super) fn record(
     let palette = recorder.palette.as_deref();
     let layers: &[crate::render::layer::LayerOp] =
         payload.layers().map_or(&[], |layers| layers.as_ref());
-    recorder.layer_targets.sync(recorder.shared, layers)?;
+
     timings.push(GpuTimerSample {
         section: Section::Upload,
         cpu_ns: elapsed_ns(frame_started),
@@ -339,6 +341,15 @@ pub(super) fn record(
     } else {
         plan::frame_draw(*recorder.target, frame.plan(), recorder.swapchain.is_some())
     };
+    let full_frame = matches!(draw, FrameDraw::Full | FrameDraw::Direct);
+    let layer_draw = single_layer_draw(layers, palette, payload.ops()).filter(|_| full_frame);
+    let layers_active = match layer_draw {
+        Some(_) => recorder.layer_targets.sync(recorder.shared, layers)?,
+        None => {
+            recorder.layer_targets.release_all(recorder.shared);
+            false
+        }
+    };
     let scissor_whole = RECT {
         left: 0,
         top: 0,
@@ -346,6 +357,7 @@ pub(super) fn record(
         bottom: content.1 as i32,
     };
     let mut draw_calls = 0u32;
+    let layer_content_draws: u32;
     let atlas_retired: Vec<GpuResourceHandle>;
     let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
     if !recorder.prime {
@@ -378,7 +390,33 @@ pub(super) fn record(
                 &mut geometry_retired,
             )?;
         }
-        begin_layer_passes(list, recorder.layer_targets, recorder.shared, layers);
+        let layer_draws = match layer_draw {
+            Some(layer) if layers_active => begin_layer_passes(
+                LayerPass {
+                    list,
+                    pipeline: recorder.pipeline,
+                    srv_heap,
+                    descriptors: recorder.descriptors.base(),
+                    atlas_generation: recorder.shared.atlas_generation(),
+                    shared: recorder.shared,
+                    layer_targets: recorder.layer_targets,
+                    geometry: recorder.geometry,
+                    palette,
+                    scale: recorder.scale,
+                    slot: slot.index,
+                },
+                payload,
+                layer,
+            ),
+            _ => None,
+        };
+        let layer_pass = layer_draws.is_some();
+        layer_content_draws = layer_draws.unwrap_or(0);
+        let main_view = if layer_pass {
+            DrawView::unlayered()
+        } else {
+            DrawView::ALL
+        };
         match draw {
             FrameDraw::Direct => {
                 let swapchain = recorder.swapchain.ok_or_else(|| EngineError::Swapchain {
@@ -417,6 +455,7 @@ pub(super) fn record(
                     root,
                     scissor_whole,
                     palette,
+                    main_view,
                 )?
                 .0;
                 draw_calls = draw_calls.saturating_add(draw_layer_composites(
@@ -427,6 +466,7 @@ pub(super) fn record(
                     recorder.shared,
                     layers,
                     scissor_whole,
+                    layer_pass,
                 ));
                 transition(
                     list,
@@ -474,6 +514,7 @@ pub(super) fn record(
                     root,
                     scissor_whole,
                     palette,
+                    main_view,
                 )?
                 .0;
                 draw_calls = draw_calls.saturating_add(draw_layer_composites(
@@ -484,6 +525,7 @@ pub(super) fn record(
                     recorder.shared,
                     layers,
                     scissor_whole,
+                    layer_pass,
                 ));
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
@@ -538,6 +580,7 @@ pub(super) fn record(
                             root,
                             scissor,
                             palette,
+                            main_view,
                         )?
                         .0,
                     );
@@ -549,6 +592,7 @@ pub(super) fn record(
                         recorder.shared,
                         layers,
                         scissor,
+                        layer_pass,
                     ));
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
@@ -569,6 +613,7 @@ pub(super) fn record(
             timer.end(list, slot.index);
         }
     }
+    draw_calls = draw_calls.saturating_add(layer_content_draws);
     if !recorder.prime {
         recorder.geometry.retain_recent(&mut geometry_retired);
         for handle in atlas_retired {
@@ -712,6 +757,7 @@ pub(super) fn draw_ops(
     root: RootUniform,
     scissor: RECT,
     palette: Option<&crate::render::chain::Palettes>,
+    view: DrawView,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
     let mut visited = 0u32;
@@ -719,6 +765,19 @@ pub(super) fn draw_ops(
     let mut last_topology: Option<i32> = None;
     let hits = buckets.and_then(|buckets| buckets.hits(scissor));
     let count = hits.map_or(ops.len(), <[u32]>::len);
+    let shift = view.shift();
+    let device_scissor = [
+        scissor.left - shift[0],
+        scissor.top - shift[1],
+        scissor.right - shift[0],
+        scissor.bottom - shift[1],
+    ];
+    let scissor_bounds = DeviceRect::new(
+        dp(device_scissor[0]),
+        dp(device_scissor[1]),
+        dp(device_scissor[2]),
+        dp(device_scissor[3]),
+    );
     for position in 0..count {
         let index = match hits {
             Some(hits) => hits[position],
@@ -727,17 +786,32 @@ pub(super) fn draw_ops(
         let Some(op) = ops.get(index as usize) else {
             continue;
         };
-        let scissor_bounds = DeviceRect::new(
-            dp(scissor.left),
-            dp(scissor.top),
-            dp(scissor.right),
-            dp(scissor.bottom),
-        );
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        match view.scope {
+            DrawScope::All => {}
+            DrawScope::Unlayered => {
+                if layer_of_op != 0 {
+                    continue;
+                }
+            }
+            DrawScope::Layer(index) => {
+                if layer_of_op != index {
+                    continue;
+                }
+            }
+        }
         if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
             continue;
         }
         visited = visited.saturating_add(1);
-        let alpha = palette.map_or(1.0, |palette| palette.alpha(op.effect()));
+        let alpha = match view.scope {
+            DrawScope::Layer(_) => {
+                palette.map_or(1.0, |palette| palette.content_alpha(op.effect()))
+            }
+            DrawScope::All | DrawScope::Unlayered => {
+                palette.map_or(1.0, |palette| palette.alpha(op.effect()))
+            }
+        };
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -745,11 +819,15 @@ pub(super) fn draw_ops(
                 if len == 0 {
                     continue;
                 }
-                let scroll_offset = payload
+                let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
+                let scroll_offset = [
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
+                ];
                 let uniform = root
                     .with_instance_base(start)
                     .with_scroll(scroll_offset)
@@ -757,8 +835,16 @@ pub(super) fn draw_ops(
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
-                    [scissor.left, scissor.top, scissor.right, scissor.bottom],
-                );
+                    device_scissor,
+                )
+                .map(|rect| {
+                    [
+                        rect[0] + shift[0],
+                        rect[1] + shift[1],
+                        rect[2] + shift[0],
+                        rect[3] + shift[1],
+                    ]
+                });
                 if let Some(rect) = narrowed {
                     if rect[0] >= rect[2] || rect[1] >= rect[3] {
                         continue;
@@ -803,11 +889,15 @@ pub(super) fn draw_ops(
                 if quads == 0 {
                     continue;
                 }
-                let scroll_offset = payload
+                let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
+                let scroll_offset = [
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
+                ];
                 let uniform = root
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
@@ -816,8 +906,16 @@ pub(super) fn draw_ops(
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
-                    [scissor.left, scissor.top, scissor.right, scissor.bottom],
-                );
+                    device_scissor,
+                )
+                .map(|rect| {
+                    [
+                        rect[0] + shift[0],
+                        rect[1] + shift[1],
+                        rect[2] + shift[0],
+                        rect[3] + shift[1],
+                    ]
+                });
                 if let Some(rect) = narrowed {
                     if rect[0] >= rect[2] || rect[1] >= rect[3] {
                         continue;
@@ -926,49 +1024,123 @@ pub(super) fn geometry_root(
     RootUniform::geometry(frame, draw.transform, draw.color, clip_index, rect)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrawScope {
+    All,
+    Unlayered,
+    Layer(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DrawView {
+    scope: DrawScope,
+    offset: [f32; 2],
+}
+
+impl DrawView {
+    pub(super) const ALL: Self = Self {
+        scope: DrawScope::All,
+        offset: [0.0; 2],
+    };
+
+    pub(super) const fn unlayered() -> Self {
+        Self {
+            scope: DrawScope::Unlayered,
+            offset: [0.0; 2],
+        }
+    }
+
+    pub(super) const fn layer(index: u32, offset: [f32; 2]) -> Self {
+        Self {
+            scope: DrawScope::Layer(index),
+            offset,
+        }
+    }
+
+    fn shift(self) -> [i32; 2] {
+        [self.offset[0].round() as i32, self.offset[1].round() as i32]
+    }
+}
+
+pub(super) struct LayerPass<'a> {
+    pub list: &'a ID3D12GraphicsCommandList,
+    pub pipeline: &'a Pipeline,
+    pub srv_heap: &'a SrvHeap,
+    pub descriptors: u32,
+    pub atlas_generation: u8,
+    pub shared: &'a SharedGpu,
+    pub layer_targets: &'a mut LayerTargets,
+    pub geometry: &'a mut GeometryRegistry,
+    pub palette: Option<&'a Palettes>,
+    pub scale: f32,
+    pub slot: usize,
+}
+
 pub(super) fn begin_layer_passes(
-    list: &ID3D12GraphicsCommandList,
-    layer_targets: &mut LayerTargets,
-    shared: &SharedGpu,
-    layers: &[crate::render::layer::LayerOp],
-) -> u32 {
-    if !layer_targets.enabled() || layers.is_empty() {
-        return 0;
+    pass: LayerPass<'_>,
+    payload: &FramePayload,
+    layer: &LayerOp,
+) -> Option<u32> {
+    if !pass.layer_targets.active() {
+        return None;
     }
-    layer_targets.prepare_render(list);
-    let mut cleared = 0u32;
-    for layer in layers {
-        if layer.composite <= 0.0 || !layer.composite.is_finite() {
-            continue;
-        }
-        let size = layer.target.physical_size();
-        if size[0] == 0 || size[1] == 0 {
-            continue;
-        }
-        let Some(rtv) = layer_targets.rtv(shared, layer.target) else {
-            continue;
-        };
-        unsafe {
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.RSSetViewports(&[D3D12_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: size[0] as f32,
-                Height: size[1] as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            }]);
-            list.RSSetScissorRects(&[RECT {
-                left: 0,
-                top: 0,
-                right: size[0] as i32,
-                bottom: size[1] as i32,
-            }]);
-            list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
-        }
-        cleared = cleared.saturating_add(1);
+    let size = layer.target.physical_size();
+    if size[0] == 0 || size[1] == 0 {
+        return None;
     }
-    cleared
+    let rtv = pass.layer_targets.rtv(pass.shared, layer.target)?;
+    pass.layer_targets.prepare_render(pass.list);
+    let origin = layer.target.physical_origin();
+    let offset = [-(origin[0] as f32), -(origin[1] as f32)];
+    let scissor = RECT {
+        left: 0,
+        top: 0,
+        right: size[0] as i32,
+        bottom: size[1] as i32,
+    };
+    let root = root_uniform(size[0] as f32, size[1] as f32, pass.scale);
+    unsafe {
+        pass.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        pass.list.RSSetViewports(&[D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]);
+        pass.list.RSSetScissorRects(&[scissor]);
+        pass.list
+            .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+    }
+    bind_frame(
+        pass.list,
+        pass.pipeline,
+        pass.srv_heap,
+        pass.descriptors,
+        pass.atlas_generation,
+        rtv,
+        pass.slot,
+        root,
+        (size[0], size[1]),
+    );
+    unsafe { pass.list.RSSetScissorRects(&[scissor]) };
+    let index = layer.effect.index().saturating_add(1);
+    let view = DrawView::layer(index, offset);
+    draw_ops(
+        pass.list,
+        pass.pipeline,
+        payload.ops(),
+        None,
+        pass.geometry,
+        payload,
+        root,
+        scissor,
+        pass.palette,
+        view,
+    )
+    .ok()
+    .map(|(draws, _)| draws)
 }
 
 pub(super) fn draw_layer_composites(
@@ -977,10 +1149,11 @@ pub(super) fn draw_layer_composites(
     srv_heap: &SrvHeap,
     layer_targets: &mut LayerTargets,
     shared: &SharedGpu,
-    layers: &[crate::render::layer::LayerOp],
+    layers: &[LayerOp],
     scissor: RECT,
+    active: bool,
 ) -> u32 {
-    if !layer_targets.enabled() || layers.is_empty() {
+    if !active || !layer_targets.active() || layers.is_empty() {
         return 0;
     }
     layer_targets.prepare_sample(list);

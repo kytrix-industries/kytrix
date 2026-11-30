@@ -706,6 +706,7 @@ struct LayerRecord {
     target: LayerTarget,
     composite: f32,
     bounds: LogicalRect,
+    complete: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1394,6 +1395,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
             target,
             composite,
             bounds: frame.bounds,
+            complete: !frame.baked,
         });
     }
     let Some(parent) = context.group_stack.last_mut() else {
@@ -1510,6 +1512,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             depth: depth[index],
             nested: nested[index],
             bounds: record.bounds,
+            complete: record.complete,
             content: std::mem::take(&mut content[index]),
         });
     }

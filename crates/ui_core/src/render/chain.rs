@@ -242,6 +242,7 @@ pub(crate) struct Palettes {
     clips: Vec<ClipItem>,
     effects: Vec<EffectAlpha>,
     alpha: Vec<f32>,
+    layers: Vec<u32>,
 }
 
 impl Palettes {
@@ -286,6 +287,48 @@ impl Palettes {
     pub(crate) fn alpha(&self, index: u32) -> f32 {
         self.alpha.get(index as usize).copied().unwrap_or(1.0)
     }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn content_alpha(&self, index: u32) -> f32 {
+        self.effects
+            .get(index as usize)
+            .copied()
+            .unwrap_or(EffectAlpha::IDENTITY)
+            .content()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn composite_alpha(&self, index: u32) -> f32 {
+        self.effects
+            .get(index as usize)
+            .copied()
+            .unwrap_or(EffectAlpha::IDENTITY)
+            .composite()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn layer_of(&self, index: u32) -> u32 {
+        self.layers.get(index as usize).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(content_alpha: &[f32], layers: &[u32]) -> Self {
+        Self {
+            transforms: Vec::new(),
+            clips: Vec::new(),
+            effects: content_alpha
+                .iter()
+                .map(|alpha| EffectAlpha {
+                    local: *alpha,
+                    linear_up: 1.0,
+                    channel: Channel::Linear,
+                })
+                .collect(),
+            alpha: content_alpha.to_vec(),
+            layers: layers.to_vec(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn alphas(&self) -> &[f32] {
         &self.alpha
@@ -938,6 +981,12 @@ impl ChainStore {
                 .alpha
                 .push(self.alpha_accumulated(index as u32));
         }
+        let effect_slots = self.effects.slots.len();
+        self.palettes.layers.clear();
+        self.palettes.layers.reserve(effect_slots);
+        for index in 0..effect_slots {
+            self.palettes.layers.push(self.layer_slot(index as u32));
+        }
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
@@ -949,6 +998,22 @@ impl ChainStore {
 
     pub(crate) fn take_palette(&mut self) -> Option<PaletteUpdate> {
         self.pending.take()
+    }
+
+    fn layer_slot(&self, index: u32) -> u32 {
+        let mut cursor = index;
+        let mut depth = 0u8;
+        while let Some(node) = self.effects.live(cursor) {
+            if node.channel.is_layer() {
+                return cursor.saturating_add(1);
+            }
+            if node.parent.is_none() || depth >= MAX_CHAIN_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cursor = node.parent.index();
+        }
+        0
     }
 
     fn accumulate_translate(&self, index: u32) -> [f32; 2] {
@@ -1597,6 +1662,45 @@ mod tests {
         let inner_alpha = store.effect_alpha(inner);
         assert_eq!(inner_alpha.linear_up, 1.0, "Layer 边界切断 linear_up");
         assert_eq!(inner_alpha.content(), 1.0);
+    }
+
+    #[test]
+    fn the_layer_table_maps_every_effect_to_its_nearest_layer_ancestor() {
+        let mut store = ChainStore::new();
+        let (_outer, outer_chain) = group_chain(&mut store, ChainId::NONE, 0.5);
+        let (layer, layer_chain) = group_chain(&mut store, outer_chain, 0.5);
+        assert!(store.set_effect_layer(layer, Channel::Layer, 0, LayerTarget::NONE));
+        let (_inner, inner_chain) = group_chain(&mut store, layer_chain, 0.5);
+        let outer = store.chain_effect(outer_chain);
+        let inner = store.chain_effect(inner_chain);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let palettes = store.palettes();
+        assert_eq!(
+            palettes.layer_of(outer.index()),
+            0,
+            "层外的 effect 不属于任何层"
+        );
+        assert_eq!(
+            palettes.layer_of(layer.index()),
+            layer.index() + 1,
+            "层自身的 effect 就是它自己的最近层"
+        );
+        assert_eq!(palettes.layer_of(inner.index()), layer.index() + 1);
+        assert_eq!(
+            palettes.layer_of(u32::MAX),
+            0,
+            "无 effect 的 chunk 不属于任何层"
+        );
+        assert_eq!(
+            palettes.content_alpha(inner.index()),
+            0.5,
+            "层内容只乘层内 α"
+        );
+        assert_eq!(
+            palettes.composite_alpha(layer.index()),
+            0.25,
+            "wrapper × layer"
+        );
     }
 
     #[test]
