@@ -614,8 +614,12 @@ pub(crate) fn run_headers(
             let Some(quads) = quads.next() else {
                 break;
             };
+            let explicit = style.runs.iter().any(|explicit| {
+                explicit.range.start <= run.text_range.start
+                    && run.text_range.start < explicit.range.end
+            });
             runs.push(super::RunHeader::new(
-                Some(style.color_at(&run.text_range)),
+                explicit.then(|| style.color_at(&run.text_range)),
                 std::sync::Arc::clone(quads),
             ));
         }

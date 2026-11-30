@@ -600,6 +600,8 @@ pub(crate) fn effective_description(
 }
 
 pub(crate) fn is_hidden(
+    tree: &NodeTree,
+    node: NodeId,
     target: &Node,
     role: A11yRole,
     label: Option<&crate::a11y::A11yLabel>,
@@ -613,7 +615,7 @@ pub(crate) fn is_hidden(
     } else if over.is_some_and(|over| over.hidden) {
         return true;
     }
-    if target.style_patch().visible == Some(false) {
+    if !tree.effective_visible(node) {
         return true;
     }
     if matches!(target.style().inner().display, taffy::style::Display::None) {
@@ -1077,6 +1079,8 @@ mod tests {
         let target = tree.get(node).expect("exists");
 
         assert!(!is_hidden(
+            &tree,
+            node,
             target,
             A11yRole::Button,
             Some(&label),
@@ -1092,6 +1096,8 @@ mod tests {
             },
         );
         assert!(is_hidden(
+            &tree,
+            node,
             tree.get(node).expect("exists"),
             A11yRole::Button,
             Some(&label),
@@ -1101,6 +1107,8 @@ mod tests {
 
         tree.set_style_patch_for_test(node, StylePatch::default());
         assert!(is_hidden(
+            &tree,
+            node,
             tree.get(node).expect("exists"),
             A11yRole::Button,
             Some(&label),
@@ -1126,11 +1134,13 @@ mod tests {
         .expect("mount");
         let target = tree.get(canvas).expect("exists");
         assert!(
-            is_hidden(target, A11yRole::Image, None, None, None),
+            is_hidden(&tree, canvas, target, A11yRole::Image, None, None, None),
             "自绘节点缺替代文本必须 hidden（不静默丢弃）"
         );
         let label = A11yLabel::new("K 线".into(), A11yLabelSource::Override);
         assert!(!is_hidden(
+            &tree,
+            canvas,
             target,
             A11yRole::Image,
             Some(&label),
@@ -1153,6 +1163,8 @@ mod tests {
         );
         assert!(is_disabled(tree.get(node).expect("exists"), None, None));
         assert!(!is_hidden(
+            &tree,
+            node,
             tree.get(node).expect("exists"),
             A11yRole::Button,
             None,

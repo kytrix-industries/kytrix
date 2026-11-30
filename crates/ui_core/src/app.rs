@@ -9,6 +9,7 @@ mod event_queue;
 pub(crate) mod focus;
 mod frame;
 mod geometry;
+mod inherit;
 mod input;
 mod invalidate;
 pub(crate) mod popup;
@@ -887,6 +888,22 @@ impl App {
         node: NodeId,
     ) -> Result<bool, EngineError> {
         invalidate::request_node_repaint(self, window, node)
+    }
+
+    pub fn set_root_style(
+        &mut self,
+        window: WindowId,
+        patch: crate::paint::style::StylePatch,
+    ) -> Result<(), EngineError> {
+        inherit::set_root_style(self, window, patch)
+    }
+
+    #[must_use]
+    pub fn last_style_resolve(
+        &self,
+        window: WindowId,
+    ) -> Option<crate::node::tree::style::StyleResolveStats> {
+        inherit::last_style_resolve(self, window)
     }
 
     pub(crate) fn push_event(&mut self, window: WindowId, event: crate::event::Event) {

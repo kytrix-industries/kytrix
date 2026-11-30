@@ -119,6 +119,12 @@ pub(crate) fn new() -> NodeTree {
         retired_scopes: SmallVec::new(),
         a11y_focus: None,
         popup_root: None,
+        computed: vec![None],
+        resolved_epoch: vec![0],
+        style_value_masks: vec![0],
+        style_epoch: super::style::INITIAL_STYLE_EPOCH,
+        style_writes: Vec::new(),
+        style_resolve: super::style::StyleResolveStats::default(),
         #[cfg(feature = "test-support")]
         scanned: std::cell::RefCell::new(ahash::HashSet::default()),
         bound_nodes: 0,
@@ -355,6 +361,15 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
         tree.render_slots
             .resize_with(len, crate::paint::scene::RenderSlot::default);
     }
+    if tree.computed.len() < len {
+        tree.computed.resize_with(len, || None);
+    }
+    if tree.resolved_epoch.len() < len {
+        tree.resolved_epoch.resize(len, 0);
+    }
+    if tree.style_value_masks.len() < len {
+        tree.style_value_masks.resize(len, 0);
+    }
 }
 
 fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
@@ -397,6 +412,15 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     if let Some(slot) = tree.render_slots.get_mut(index) {
         slot.reset();
     }
+    if let Some(slot) = tree.computed.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(epoch) = tree.resolved_epoch.get_mut(index) {
+        *epoch = 0;
+    }
+    if let Some(mask) = tree.style_value_masks.get_mut(index) {
+        *mask = 0;
+    }
     if let Some(cache) = tree.layout_cache.get_mut(index)
         && !cache.is_empty()
     {
@@ -424,6 +448,7 @@ pub(crate) fn append_child(
         moved = detach_with_order(tree, old_parent, child);
         tree.mark_structure(old_parent);
         tree.mark_subtree_paint(child);
+        tree.style_structure_changed();
     }
 
     if let Some(node) = tree.arena.get_mut(child) {

@@ -342,7 +342,8 @@ pub(crate) fn hit_test(tree: &NodeTree, point: LogicalPoint) -> Option<HitResult
         point,
         LogicalPoint::ZERO,
         ClipChain::default(),
-        false,
+        true,
+        true,
         transforms,
     )
 }
@@ -353,7 +354,8 @@ fn pick(
     point: LogicalPoint,
     offset: LogicalPoint,
     mut chain: ClipChain,
-    inherited_disabled: bool,
+    inherited_pointer_events: bool,
+    inherited_enabled: bool,
     transforms: bool,
 ) -> Option<HitResult> {
     let slot = tree.get(node).ok()?;
@@ -378,7 +380,11 @@ fn pick(
         return None;
     }
 
-    let disabled = inherited_disabled || !tree.is_hittable(node);
+    let pointer_events = crate::style::computed::pointer_events_declaration(slot.style_patch())
+        .unwrap_or(inherited_pointer_events);
+    let enabled = inherited_enabled
+        && crate::style::computed::enabled_declaration(slot.style_patch()).unwrap_or(true);
+    let disabled = !pointer_events || !enabled;
 
     let mut clipped = false;
     if slot.clip() == Clip::Bounds {
@@ -429,7 +435,8 @@ fn pick(
                 point,
                 child_offset,
                 chain,
-                disabled,
+                pointer_events,
+                enabled,
                 transforms,
             ) {
                 return Some(hit);

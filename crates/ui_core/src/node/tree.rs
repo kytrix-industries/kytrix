@@ -4,6 +4,7 @@ mod content;
 mod dirty;
 mod image;
 mod layout;
+pub mod style;
 #[cfg(test)]
 mod tests;
 mod traverse;
@@ -209,9 +210,21 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     border: None,
     opacity: None,
     visible: None,
+    enabled: None,
+    pointer_events: None,
     interactive: None,
     cursor: None,
     focus_ring: None,
+    text: crate::paint::style::TextStylePatch {
+        family: None,
+        size: None,
+        weight: None,
+        stretch: None,
+        slant: None,
+        line_height: None,
+        letter_spacing: None,
+    },
+    inherit: crate::style::computed::FieldMask::empty(),
     affects_layout: false,
 };
 
@@ -856,6 +869,12 @@ pub struct NodeTree {
     retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
     a11y_focus: Option<NodeId>,
     popup_root: Option<NodeId>,
+    computed: Vec<Option<Box<crate::style::computed::ComputedStyle>>>,
+    resolved_epoch: Vec<u32>,
+    style_value_masks: Vec<u16>,
+    style_epoch: u32,
+    style_writes: Vec<style::StyleWrite>,
+    style_resolve: style::StyleResolveStats,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,
     bound_nodes: usize,
@@ -1319,6 +1338,49 @@ impl NodeTree {
     }
     pub(crate) fn mark_a11y(&mut self, node: NodeId) -> bool {
         dirty::mark_a11y(self, node)
+    }
+    #[must_use]
+    pub(crate) fn style_value_mask(&self, node: NodeId) -> crate::style::computed::FieldMask {
+        style::style_value_mask(self, node)
+    }
+    pub(crate) fn style_structure_changed(&mut self) {
+        style::structure_changed(self);
+    }
+    pub(crate) fn resolve_styles(&mut self) -> style::StyleResolveStats {
+        style::resolve(self)
+    }
+    #[must_use]
+    pub(crate) fn style_resolve_stats(&self) -> style::StyleResolveStats {
+        self.style_resolve
+    }
+    #[must_use]
+    pub(crate) fn effective_visible(&self, node: NodeId) -> bool {
+        style::effective_visible(self, node)
+    }
+    #[must_use]
+    pub(crate) fn effective_enabled(&self, node: NodeId) -> bool {
+        style::effective_enabled(self, node)
+    }
+    #[must_use]
+    pub(crate) fn effective_pointer_events(&self, node: NodeId) -> bool {
+        style::effective_pointer_events(self, node)
+    }
+    #[must_use]
+    pub(crate) fn effective_cursor(&self, node: NodeId) -> crate::paint::style::Cursor {
+        style::effective_cursor(self, node)
+    }
+    pub(crate) fn effective_foreground(
+        &mut self,
+        node: NodeId,
+    ) -> Option<crate::paint::color::Color> {
+        style::effective_foreground(self, node)
+    }
+    pub(crate) fn effective_text_style(
+        &mut self,
+        node: NodeId,
+        base: &crate::text::TextStyle,
+    ) -> crate::text::TextStyle {
+        style::effective_text_style(self, node, base)
     }
     pub(crate) fn mark_structure(&mut self, node: NodeId) -> bool {
         dirty::mark_structure(self, node)
@@ -2075,6 +2137,7 @@ impl NodeTree {
         content::ensure_interaction(self, node)
     }
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn is_hittable(&self, node: NodeId) -> bool {
         content::is_hittable(self, node)
     }

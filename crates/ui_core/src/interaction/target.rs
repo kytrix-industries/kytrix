@@ -6,23 +6,14 @@ use crate::{
 
 #[must_use]
 pub(crate) fn resolve_cursor(tree: &NodeTree, hover: Option<NodeId>) -> Cursor {
-    let mut cursor = hover;
-    while let Some(node) = cursor {
-        if let Ok(target) = tree.get(node)
-            && let Some(shape) = target.style_patch().cursor
-        {
-            return shape;
-        }
-        cursor = tree.parent(node);
-    }
-    Cursor::Default
+    hover.map_or(Cursor::Default, |node| tree.effective_cursor(node))
 }
 
 #[must_use]
 pub(crate) fn action_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Action)> {
     let mut cursor = Some(from);
     while let Some(node) = cursor {
-        if !tree.is_hittable(node) {
+        if !tree.is_effectively_interactive(node) {
             return None;
         }
         if let Some(slot) = tree.interaction(node)
@@ -39,7 +30,7 @@ pub(crate) fn action_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Ac
 pub(crate) fn drag_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Action)> {
     let mut cursor = Some(from);
     while let Some(node) = cursor {
-        if !tree.is_hittable(node) {
+        if !tree.is_effectively_interactive(node) {
             return None;
         }
         if let Some(slot) = tree.interaction(node)

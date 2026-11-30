@@ -148,6 +148,7 @@ fn frame_impl(
     }
     #[cfg(feature = "hud")]
     app.apply_debug_hud(window);
+    perf_stage!(Styles, super::inherit::resolve(app, window));
     if perf_stage!(
         A11y,
         app.windows

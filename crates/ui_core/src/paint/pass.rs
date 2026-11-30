@@ -14,7 +14,7 @@ use crate::{
     node::{
         id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
-        tree::{BakedGeometryChunk, NodeKind, NodeTree, PaintNodeState},
+        tree::{BakedGeometryChunk, NodeKind, NodeKindTag, NodeTree, PaintNodeState},
     },
     paint::{
         color::Color,
@@ -1059,10 +1059,12 @@ fn rebuild_chunk(
         content_clip,
         geometry_transform,
         needs_screen_bake,
+        needs_foreground,
     ) = {
         let Ok(target) = context.tree.get(node) else {
             return Ok(());
         };
+        let needs_foreground = matches!(target.kind_tag(), NodeKindTag::Text);
         let content = match target.kind() {
             NodeKind::Box => Content::Box,
             NodeKind::Text(_) => {
@@ -1093,8 +1095,13 @@ fn rebuild_chunk(
             content_clip,
             geometry_transform,
             needs_screen_bake,
+            needs_foreground,
         )
     };
+
+    let foreground = needs_foreground
+        .then(|| context.tree.effective_foreground(node))
+        .flatten();
 
     let inner_clips = if slot == 0 {
         &clip.rects[..]
@@ -1115,6 +1122,7 @@ fn rebuild_chunk(
         bounds,
         content_offset,
         patch,
+        foreground,
         spec,
         scale: context.scale,
         clip: clip.covering,
@@ -1442,6 +1450,7 @@ fn paint_geometry_node(
         node_damage.union(painted.content)
     };
     let visible = patch.visible.unwrap_or(true);
+    let foreground = context.tree.effective_foreground(node);
     let old_chunks = context.tree.chunk_count(node);
     let previous_extent = context.tree.painted_extent(node);
     context.baked_scratch.clear();
@@ -1517,6 +1526,7 @@ fn paint_geometry_node(
             bounds,
             content_offset,
             patch: patch.clone(),
+            foreground,
             spec: spec.clone(),
             scale: context.scale,
             clip: clip.covering,
@@ -1748,6 +1758,7 @@ struct PrimitiveEmitter {
     bounds: LogicalRect,
     content_offset: LogicalPoint,
     patch: StylePatch,
+    foreground: Option<Color>,
     spec: Option<PaintSpec>,
     scale: DevicePixelRatio,
     clip: Option<DeviceRect>,
@@ -2253,6 +2264,7 @@ impl PrimitiveEmitter {
                 color: self
                     .patch
                     .foreground
+                    .or(self.foreground)
                     .unwrap_or(Color::WHITE)
                     .with_opacity(opacity),
                 range,
@@ -2423,10 +2435,10 @@ impl PrimitiveEmitter {
                             glyph_bounds = glyph_bounds
                                 .union(LogicalRect::from_origin_size(glyph.position, glyph.size));
                         }
-                        let color = self
-                            .patch
-                            .foreground
-                            .or(header.color)
+                        let color = header
+                            .color
+                            .or(self.patch.foreground)
+                            .or(self.foreground)
                             .unwrap_or_else(|| style.color_at(&run.text_range))
                             .with_opacity(opacity);
                         if color.is_transparent() {
@@ -2456,7 +2468,11 @@ impl PrimitiveEmitter {
                 crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
             }
             for decoration in decorations {
-                let color = self.patch.foreground.unwrap_or(decoration.color);
+                let color = self
+                    .patch
+                    .foreground
+                    .or(self.foreground)
+                    .unwrap_or(decoration.color);
                 self.emit_solid_quad(
                     context,
                     decoration.rect.translate(origin),
@@ -2484,10 +2500,7 @@ impl PrimitiveEmitter {
                     .atlases
                     .is_none_or(|atlases| atlases.line_is_live(placeholder));
                 if live {
-                    let color = self
-                        .patch
-                        .foreground
-                        .unwrap_or(decorations.placeholder_color);
+                    let color = decorations.placeholder_color;
                     self.emit_placeholder(context, placeholder, color, origin, opacity);
                 } else if !context.stale_text.contains(&self.node) {
                     context.stale_text.push(self.node);
@@ -4954,11 +4967,18 @@ mod tests {
         ));
         h.mark_paint(node);
         let _ = h.paint();
-        for primitive in chunk_primitives(&h, node) {
-            if let Primitive::GlyphRun(run) = primitive {
-                assert_eq!(run.color, green, "foreground 覆盖逐 run 颜色");
-            }
-        }
+        let colors: Vec<Color> = chunk_primitives(&h, node)
+            .into_iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::GlyphRun(run) => Some(run.color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            colors,
+            vec![red, blue],
+            "run 显式色必须优先于节点 foreground"
+        );
     }
 
     #[test]
@@ -5025,7 +5045,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_overrides_glyph_and_decoration_colors() {
+    fn foreground_overrides_decorations_but_not_explicit_run_colors() {
         let text_color = Color::Srgb {
             r: 0.1,
             g: 0.1,
@@ -5106,8 +5126,8 @@ mod tests {
         );
         assert_eq!(
             glyph_colors(&h),
-            vec![foreground],
-            "foreground 必须覆盖字形颜色"
+            vec![text_color],
+            "run 显式色优先于节点 foreground"
         );
 
         assert!(h.tree.set_style_patch(
@@ -5224,8 +5244,8 @@ mod tests {
             .collect();
         assert_eq!(
             glyph_colors,
-            vec![foreground],
-            "字形颜色仍被 foreground 覆盖"
+            vec![Color::BLACK],
+            "run 显式色优先于节点 foreground"
         );
 
         assert!(h.tree.set_style_patch(
@@ -5260,7 +5280,7 @@ mod tests {
             .collect();
         assert_eq!(
             glyph_colors,
-            vec![foreground.with_opacity(0.5)],
+            vec![Color::BLACK.with_opacity(0.5)],
             "组 opacity 同时照乘到字形色"
         );
     }

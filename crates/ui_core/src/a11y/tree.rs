@@ -289,7 +289,7 @@ pub(crate) fn node_a11y_records_with_cache(
     let value = effective_value(target, role, over, patch);
     let description = effective_description(over, patch);
     let checked = patch.and_then(|patch| patch.checked);
-    let hidden = is_hidden(target, role, label.as_ref(), over, patch)
+    let hidden = is_hidden(tree, node, target, role, label.as_ref(), over, patch)
         || overlay.is_some_and(|overlay| overlay.hidden)
         || hidden_by_skipped_ancestors(tree, node, parent)
         || hidden_outside_modal_scope(tree, node, context.popup)

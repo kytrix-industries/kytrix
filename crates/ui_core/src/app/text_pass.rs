@@ -585,9 +585,10 @@ pub(crate) fn refresh_text(
     while index < dirty.len() {
         let node = dirty[index];
         index += 1;
-        let Some(content) = tree.text_content(node).cloned() else {
+        let Some(mut content) = tree.text_content(node).cloned() else {
             continue;
         };
+        content.style = tree.effective_text_style(node, &content.style);
         let editable = tree.editable(node).is_some();
         let (shaped, hit) = if editable {
             text.shape_cached_editable(&content)
@@ -758,10 +759,10 @@ pub(crate) fn layout_text(
             let Some(width) = tree.text_layout_width(node) else {
                 continue;
             };
-            let Some(content) = tree.text_content(node) else {
+            let Some(content) = tree.text_content(node).cloned() else {
                 continue;
             };
-            let content_style = content.style.clone();
+            let content_style = tree.effective_text_style(node, &content.style);
             let content_runs = content.runs().to_vec();
             let placeholder = tree.editable(node).and_then(|editable| {
                 let (content, shaped) = editable.placeholder_layout()?;

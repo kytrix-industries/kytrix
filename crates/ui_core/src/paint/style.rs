@@ -14,6 +14,8 @@ use crate::{
         color::Color,
         primitive::{Border, Gradient},
     },
+    style::computed::FieldMask,
+    text::TextSlant,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -394,16 +396,130 @@ impl FromIterator<ShadowSpec> for Shadows {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextStylePatch {
+    pub family: Option<SmolStr>,
+    pub size: Option<LogicalPx>,
+    pub weight: Option<u16>,
+    pub stretch: Option<u16>,
+    pub slant: Option<TextSlant>,
+    pub line_height: Option<f32>,
+    pub letter_spacing: Option<LogicalPx>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StylePatch {
     pub background: Option<Color>,
     pub foreground: Option<Color>,
     pub border: Option<Border>,
     pub opacity: Option<f32>,
     pub visible: Option<bool>,
+    pub enabled: Option<bool>,
+    pub pointer_events: Option<bool>,
     pub interactive: Option<bool>,
     pub cursor: Option<Cursor>,
     pub focus_ring: Option<FocusRing>,
+    pub text: TextStylePatch,
+    pub inherit: FieldMask,
     pub affects_layout: bool,
+}
+
+impl StylePatch {
+    #[must_use]
+    pub fn overrides(&self) -> FieldMask {
+        crate::style::computed::overrides(self)
+    }
+
+    #[must_use]
+    pub fn value_declarations(&self) -> FieldMask {
+        crate::style::computed::value_declarations(self)
+    }
+
+    #[must_use]
+    pub fn declares_inherited(&self) -> bool {
+        !self.inherit.is_empty()
+            || self.foreground.is_some()
+            || self.visible.is_some()
+            || self.enabled.is_some()
+            || self.pointer_events.is_some()
+            || self.interactive == Some(false)
+            || self.cursor.is_some()
+            || self.text.family.is_some()
+            || self.text.size.is_some()
+            || self.text.weight.is_some()
+            || self.text.stretch.is_some()
+            || self.text.slant.is_some()
+            || self.text.line_height.is_some()
+            || self.text.letter_spacing.is_some()
+    }
+
+    #[must_use]
+    pub fn inherited_changed(&self, other: &Self) -> FieldMask {
+        if !self.declares_inherited() && !other.declares_inherited() {
+            return FieldMask::empty();
+        }
+        let candidates = self.overrides() | other.overrides();
+        let mut changed = FieldMask::empty();
+        if candidates.contains(FieldMask::FOREGROUND) {
+            let previous = if other.inherit.contains(FieldMask::FOREGROUND) {
+                None
+            } else {
+                other.foreground
+            };
+            let next = if self.inherit.contains(FieldMask::FOREGROUND) {
+                None
+            } else {
+                self.foreground
+            };
+            if previous != next {
+                changed |= FieldMask::FOREGROUND;
+            }
+        }
+        if candidates.contains(FieldMask::VISIBLE)
+            && declared_visible(self) != declared_visible(other)
+        {
+            changed |= FieldMask::VISIBLE;
+        }
+        if candidates.contains(FieldMask::POINTER_EVENTS)
+            && crate::style::computed::pointer_events_declaration(self)
+                != crate::style::computed::pointer_events_declaration(other)
+        {
+            changed |= FieldMask::POINTER_EVENTS;
+        }
+        if candidates.contains(FieldMask::ENABLED)
+            && crate::style::computed::enabled_declaration(self)
+                != crate::style::computed::enabled_declaration(other)
+        {
+            changed |= FieldMask::ENABLED;
+        }
+        if candidates.contains(FieldMask::CURSOR) && declared_cursor(self) != declared_cursor(other)
+        {
+            changed |= FieldMask::CURSOR;
+        }
+        changed |= declared_text(self).changed(&declared_text(other), candidates & FieldMask::TEXT);
+        changed
+    }
+}
+
+fn declared_visible(patch: &StylePatch) -> Option<bool> {
+    if patch.inherit.contains(FieldMask::VISIBLE) {
+        None
+    } else {
+        patch.visible
+    }
+}
+
+fn declared_cursor(patch: &StylePatch) -> Option<Cursor> {
+    if patch.inherit.contains(FieldMask::CURSOR) {
+        None
+    } else {
+        patch.cursor
+    }
+}
+
+fn declared_text(patch: &StylePatch) -> crate::style::computed::InheritedText {
+    let mut text = crate::style::computed::InheritedText::default();
+    text.apply_declarations(patch);
+    text
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

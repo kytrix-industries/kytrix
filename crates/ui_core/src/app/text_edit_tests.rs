@@ -6103,7 +6103,7 @@ fn stale_placeholder_line_is_repainted_after_a_redraw_request() {
 
 #[cfg(feature = "test-support")]
 #[test]
-fn placeholder_paint_uses_the_foreground_style_patch_when_present() {
+fn placeholder_paint_ignores_the_foreground_style_patch() {
     use crate::test_support::app::TestApp;
 
     let mut app = TestApp::new();
@@ -6112,22 +6112,18 @@ fn placeholder_paint_uses_the_foreground_style_patch_when_present() {
     let patch_color = solid_color(0.0, 0.0, 1.0, 1.0);
     let mut editable = placeholder_spec_text(TextStyle::new(px(16.0)), false, "abcd");
     editable.placeholder_color = placeholder_color;
-    let plain = test_editable_node(&mut app, editable, 200.0, "");
+    let plain = test_editable_node(&mut app, editable.clone(), 200.0, "");
     let patched = {
         let w = app.app_mut().window_mut(window).expect("窗口存在");
         let root = w.tree().root();
-        NodeBuilder::editable_text(placeholder_spec_text(
-            TextStyle::new(px(16.0)),
-            false,
-            "abcd",
-        ))
-        .style(node_style(Some(200.0)))
-        .bind_style(move |_| crate::paint::style::StylePatch {
-            foreground: Some(patch_color),
-            ..crate::paint::style::StylePatch::default()
-        })
-        .build(w.tree_mut(), root)
-        .expect("带前景 patch 的可编辑文本")
+        NodeBuilder::editable_text(editable)
+            .style(node_style(Some(200.0)))
+            .bind_style(move |_| crate::paint::style::StylePatch {
+                foreground: Some(patch_color),
+                ..crate::paint::style::StylePatch::default()
+            })
+            .build(w.tree_mut(), root)
+            .expect("带前景 patch 的可编辑文本")
     };
     app.drain().expect("帧");
     assert_eq!(
@@ -6137,8 +6133,8 @@ fn placeholder_paint_uses_the_foreground_style_patch_when_present() {
     );
     assert_eq!(
         glyph_run_color(&app, window, patched),
-        Some(patch_color),
-        "有 foreground patch 时 placeholder 必须用 patch 颜色"
+        Some(placeholder_color),
+        "placeholder 颜色恒不继承 foreground（显式 patch 也不得覆盖）"
     );
 }
 

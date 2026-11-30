@@ -13,6 +13,7 @@ pub mod node;
 pub mod paint;
 pub mod popup;
 pub mod resources;
+pub mod style;
 pub mod text;
 pub mod text_edit;
 pub mod window;

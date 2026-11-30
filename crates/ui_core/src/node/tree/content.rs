@@ -1767,13 +1767,24 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     };
     let previous_opacity = target.style_patch().opacity.map(f32::to_bits);
     let previous_hidden = target.style_patch().visible == Some(false);
+    let value_mask = patch.value_declarations();
+    let declares = !value_mask.is_empty() || !patch.inherit.is_empty();
+    let inherited_changed = if declares || !tree.style_value_mask(node).is_empty() {
+        !patch.inherited_changed(target.style_patch()).is_empty()
+    } else {
+        false
+    };
     let next_opacity = patch.opacity.map(f32::to_bits);
     let next_hidden = patch.visible == Some(false);
     let hidden_changed = previous_hidden != next_hidden;
+    if inherited_changed {
+        super::style::note_write(tree, node);
+    }
     match tree.arena.get_mut(node) {
         Some(target) => target.set_style_patch(patch),
         None => return false,
     }
+    super::style::set_value_mask(tree, node, value_mask);
     if previous_opacity != next_opacity || (hidden_changed && !next_hidden) {
         tree.invalidate_context(node, LogicalPoint::ZERO);
     } else if hidden_changed {
@@ -1801,21 +1812,17 @@ pub(crate) fn ensure_interaction(
         .map(|target| target.ensure_interaction())
 }
 
+#[cfg(test)]
 pub(crate) fn is_hittable(tree: &NodeTree, node: NodeId) -> bool {
-    tree.arena
-        .get(node)
-        .is_some_and(|target| target.style_patch().interactive != Some(false))
+    tree.arena.get(node).is_some_and(|target| {
+        let patch = target.style_patch();
+        crate::style::computed::pointer_events_declaration(patch).unwrap_or(true)
+            && crate::style::computed::enabled_declaration(patch).unwrap_or(true)
+    })
 }
 
 pub(crate) fn is_effectively_interactive(tree: &NodeTree, node: NodeId) -> bool {
-    let mut cursor = Some(node);
-    while let Some(current) = cursor {
-        if !is_hittable(tree, current) {
-            return false;
-        }
-        cursor = tree.parent(current);
-    }
-    true
+    tree.effective_pointer_events(node) && tree.effective_enabled(node)
 }
 
 pub(crate) fn note_hit_test_skip(tree: &NodeTree) {
