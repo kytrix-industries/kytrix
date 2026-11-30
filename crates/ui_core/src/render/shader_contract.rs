@@ -366,6 +366,8 @@ pub const MATH_FUNCTIONS: &[&str] = &[
     "geometry_world",
     "aa_coverage",
     "clip_mask",
+    "glyph_uv_unit",
+    "glyph_quad",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -969,7 +971,7 @@ fn uniform_bytes(source: &ShaderSource, structs: &[(String, u32)]) -> Result<u32
 }
 
 #[cfg(test)]
-const REGISTERED_STORAGE_BUFFERS: [&str; 2] = ["instances", "clips"];
+const REGISTERED_STORAGE_BUFFERS: [&str; 4] = ["instances", "clips", "glyph_runs", "glyph_quads"];
 
 #[cfg(test)]
 fn hlsl_storage_buffers(

@@ -136,6 +136,8 @@ write_mask = R | G | B | A
 | `analytic_shadow(p, half_size, radii, blur)` | `σ = max(blur × 0.5, 0.35)`（CSS `box-shadow` 的模糊半径语义）；轴对齐矩形部分是**完整的可分离二维高斯**：一维因子 = 两条对边的尾概率之差 `shadow_cdf((|x|-h)/σ) − shadow_cdf((|x|+h)/σ)`（box ⊗ gaussian 的精确解，**不能**只取近边项），角部按「角部圆度 × r/(r+σ)」混合到 `Φ(−sdf/σ)`；`r = 0` 时退化为精确的分离式 |
 | `gradient_eval(kind, p, half_size, c0, c1)` | 线性 `(p.x+hx)/(2hx)`；垂直 `(p.y+hy)/(2hy)`；径向 `length(p)/min(hx,hy)`；`saturate(t)` 后 `lerp`（premultiplied） |
 | `clip_mask(world_px, clip_index, clip_depth)` | `clip_index == 0 ⇒ 1`；否则沿 `parent` 链跑 `min(clip_depth, KYTRIX_MAX_CLIP_ITEMS=9)` 层；**任一层 `w <= 0 或 h <= 0` ⇒ 直接返回 0**（零尺寸 clip 全裁，不是 0.5 的鬼线）。按 `meta.y` 分两种语义：**矩形项**（`KYTRIX_CLIP_KIND_RECT`）= 像素精确 scissor：`pixel = floor(world_px)` 与**编码期已吸附到整数物理像素**的 `[lo, hi)` 比较（`lo = floor(x0)`、`hi = ceil(x1)`，Skia `SkIRect::roundOut`），落在框外 ⇒ 返回 0，**不参与 AA 相乘**；**不得**用 `world_px ± 0.5` 之类的浮点单元比较（`world_px` 是插值属性，1 ulp 就会翻面，覆盖率 0/1 ⇒ 整列像素越界 = AR2b P1-N1）。**圆角项**（`KYTRIX_CLIP_KIND_ROUNDED`）= `m *= aa_coverage(sd_rounded_rect(...))`（圆角项的 `rect` 按覆盖规则取整到物理像素，半径保持连续；AA 只需要半径精确） |
+| `glyph_uv_unit(v)`                          | `float(v) / KYTRIX_GLYPH_UV_UNITS`（= 2048，与 Rust `GLYPH_UV_UNITS` 同值）：quad 的 `[u16; 4]` UV 按 1/2048 梯级量化，编码期断言逐位可还原 |
+| `glyph_quad(index)`                         | 从 `glyph_quads[index]` 解 5 个 32-bit 槽位：`origin = (x, y)`、`size = (wh_page_flags & 0xFF, (wh_page_flags >> 8) & 0xFF)`、`uv_lo/uv_hi` 由 `uv01/uv23` 各拆两个 u16 后经 `glyph_uv_unit`、`page = (wh_page_flags >> 16) & 0xFF`、`color = (wh_page_flags >> 24) & 0x1`；三端逐语句一致（见 §7.1 字节视图） |
 | `apply_gamma(c)`                            | v1 恒等（见 §3）                                                                                                    |
 
 `fwidth` 纪律：只在**实例级一致**的分支里调用（`kind` / `border_width` / `clip_index` 都是逐实例常量）。因此
@@ -187,6 +189,13 @@ uber-quad 无顶点缓冲：`SV_VertexID` / `vertex_id` / `gl_VertexIndex` 取 4
 `SV_InstanceID` / `instance_id` / `gl_InstanceIndex` 取实例；实例下标以 `nointerpolation uint` / `[[flat]] uint` /
 `flat in uint` 传给片元。**索引前必须先加 `draw.clip.y`**（见 §6 的实例基址表）。
 
+glyph-run 管线（P2b，见 §7.1）无顶点缓冲、**无实例**：`DrawInstanced(6 × quad_count, 1, 0, 0)`（Metal 的
+`drawPrimitives(.triangle, vertexCount: 6 × quad_count, instanceCount: 1)` / Vulkan 的
+`cmd_draw(6 × quad_count, 1, 0, 0)`），`TriangleList` 拓扑，一个 quad 用 6 个顶点画两个三角形。
+`gid = vertex_id / 6`、`corner01` 由 12 位查表常量 `0xB64` 解出（顺序 `(0,0),(1,0),(0,1),(1,0),(1,1),(0,1)`）：
+**不得**用 `vertex_id >> 2` + `vertex_id & 3`（那是 4 顶点 strip 的映射，在 6 顶点 list 下第 2 个三角形会退化）。
+`TriangleList` 只在 glyph-run 管线里合法（6 顶点/quad 自带 index 补齐）；uber-quad 仍禁止 `TriangleList`。
+
 ## 6. `RootUniform`（112 B）与 `ClipEntry`（48 B）
 
 `RootUniform`：`frame` @ 0（32 B）+ `draw` @ 32（80 B）。三平台各一个常量槽位（D3D12 root constants `b0` /
@@ -200,7 +209,7 @@ Metal `buffer(2)` / Vulkan push constants `[0, 112)`）。
 | 48     | `draw.translation` | `(tx, ty, 0, 0)`                                                             |
 | 64     | `draw.color0`      | linear premultiplied（`Ui` 的填充色 / `Textured` 的调制色）                  |
 | 80     | `draw.clip_rect`   | 该 draw 的 clip 交集 AABB（物理浮点，`x,y,w,h`）                             |
-| 96     | `draw.clip`        | `.x = clip_index`（0 = 无裁剪）、`.y = instance_base`、`.zw` 保留恒 0        |
+| 96     | `draw.clip`        | `.x = clip_index`（0 = 无裁剪）、`.y = instance_base`（uber-quad）/ `glyph_run_index`（glyph-run）、`.z = glyph_quad_base`（仅 glyph-run）、`.w` 保留恒 0 |
 
 **`frame.params.yz` = 合成端滚动偏移（B6-2）**
 
@@ -256,18 +265,22 @@ API 的硬件实例基址语义**互不相同**：
 |---------------------------|---------------------------------------|--------------------------------------------|-------------------------------------------|
 | `instances`（128 B 步进） | SRV `t0`（`StructureByteStride=128`） | `device const GpuPrimitive* [[buffer(0)]]` | set 0 binding 0，std430 `readonly buffer` |
 | `clips`（48 B 步进）      | SRV `t1`                              | `[[buffer(1)]]`                            | binding 1，std430                         |
+| `glyph_runs`（40 B 步进，P2b） | SRV `t2`（`StructureByteStride=40`） | `device const GpuGlyphRun* [[buffer(3)]]` | binding 2，std430 `readonly buffer` |
+| `glyph_quads`（20 B 步进，P2b） | SRV `t3`（`StructureByteStride=20`） | `device const GpuGlyphQuad* [[buffer(4)]]` | binding 3，std430 `readonly buffer` |
 | `root`（112 B）           | root constants `b0`（28 DWORD）       | `[[buffer(2)]]`                            | push constants `[0, 112)`                 |
-| glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t2`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
-| image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t3`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
-| color glyph 图集（RGBA8 sRGB，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t4`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(2)]]`（`texture2d_array<float>`） | binding 6（combined `sampler2DArray`） |
+| glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t4`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
+| image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t5`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
+| color glyph 图集（RGBA8 sRGB，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t6`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(2)]]`（`texture2d_array<float>`） | binding 6（combined `sampler2DArray`） |
 | sampler                   | static `s0`                           | `[[sampler(0)]]`                           | 同上                                      |
 
-三个图集 SRV 在 descriptor 表中**连续排布**且顺序固定为「单色字形（t2）→ 图片（t3）→ 彩色字形（t4）」，
+三个图集 SRV 在 descriptor 表中**连续排布**且顺序固定为「单色字形（t4）→ 图片（t5）→ 彩色字形（t6）」，
 shader 侧的标识符依次为 `glyph_atlas` / `image_atlas` / `color_glyph_atlas`：
-D3D12 的 atlas descriptor table 覆盖 `t2..=t4`（3 个 SRV，`BaseShaderRegister = 2`），Vulkan/Metal
-按 binding/texture 索引一一对应。`AtlasKind` 的 CPU 索引（0/1/2）直接等于该顺序，三端无需额外映射表。
+D3D12 的 slot descriptor table 覆盖 `t0..=t3`（4 个 SRV，`BaseShaderRegister = 0`），atlas descriptor table
+覆盖 `t4..=t6`（3 个 SRV，`BaseShaderRegister = 4`）；Vulkan/Metal 按 binding/texture 索引一一对应
+（Metal 的 root uniform 占 `buffer(2)`，因此 glyph run/quad 顺延到 `buffer(3)/(4)`）。
+`AtlasKind` 的 CPU 索引（0/1/2）直接等于该顺序，三端无需额外映射表。
 彩色字形图集的纹理视图**必须**声明为 sRGB（`R8G8B8A8_UNORM_SRGB` / `.rgba8Unorm_srgb` / `R8G8B8A8_SRGB`），
-三个图集共享同一个 sampler；字形与彩色字形图集的 `params1.y` 都来自 `AtlasTile.page`（页 id 全局）。
+三个图集共享同一个 sampler；字形与彩色字形图集的页号都来自 `AtlasTile.page`（页 id 全局）。
 
 图集是 **texture array**（D-9）：字形图集与彩色字形图集的层数 = 各自页表页数（`1..=MAX_GLYPH_PAGES`，
 单页时为 1 层），layer = 图集页索引；图片的层数 = App 当前打开的
@@ -284,9 +297,13 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 
 * **uber-quad**：拓扑 **`TriangleStrip`**、**4 个顶点**、**`cull = NONE`**、无 index 缓冲、无深度/模板、MSAA 关闭。
   `TriangleList` 只会画出 4 个顶点中的一半（缺 index 缓冲补齐 6 顶点），**不得**使用。
+* **glyph-run（P2b）**：拓扑 **`TriangleList`**、**每 quad 6 个顶点**（`6 × quad_count`）、**1 个实例**、
+  `cull = NONE`、无 index 缓冲、无深度/模板、MSAA 关闭；与 uber-quad 共用 root signature / descriptor 表 /
+  blend / RT 格式，只换 VS/PS（`vs_run` / `ps_run`）与拓扑。
 * **geometry**：拓扑由 `GeometryDesc.topology`（`TriangleList` / `TriangleStrip`）决定，`cull = NONE`，无深度/模板，
   MSAA 关闭；顶点布局见下。
-* 两者的 scissor 都由 damage 收口；`FrameOp` 顺序即绘制序。
+* 两者的 scissor 都由 damage 收口；`FrameOp` 顺序即绘制序；glyph-run 的 `FrameOp::GlyphRun` 与
+  `FrameOp::Instances`/`Geometry` 按同一顺序插入，**不得**把字形批次挪到其它 op 之前或之后。
 
 geometry 顶点布局（P02 §9.4 冻结）：
 
@@ -340,6 +357,61 @@ resolve 附件）。`Textured` 没有覆盖率属性，其顶点写 `KYTRIX_AA_I
 三端不得各自决定；HDR（`G2084_NONE_P2020` / `extendedRange`）**显式不支持**：接入时需要新增
 `PresentedColorSpace` 变体并让三端的 `match` 逐端处理（渲染目标格式、混合空间、背景色绝对值、
 图集纹理格式都要重估）。
+
+### glyph-run 管线（P2b：实例 = run，quad 走存储缓冲）
+
+文本不再压成 128 B `GpuPrimitive` 实例：CPU 编码为「run 头 + 紧凑 quad」两块存储缓冲，draw 以
+`FrameOp::GlyphRun { run, quad_base, quads, bounds, scroll }` 为单位（**一个 run = 一个 draw call、1 个实例**）。
+`instances` / `clips` / `GpuPrimitive` 的 128 B 布局**不变**，非文本图元仍走 uber-quad。
+
+**`GpuGlyphRun`（40 B，`#[repr(C)]`，无隐式 padding）**
+
+| offset | 字段        | 语义 |
+|--------|-------------|------|
+| 0      | `color`     | `[f32; 4]` linear premultiplied（= 旧实例 `color0`；颜色图集分支不乘它） |
+| 16     | `clip_rect` | `[f32; 4]` 该 run 的 clip 交集 AABB（物理浮点，`x,y,w,h`；无裁剪 = `[MIN,MIN,MAX,MAX]`） |
+| 32     | `meta`      | `uint2`：`.x` 的 bits 0..15 = `clip_index`（0 = 无裁剪）、bits 16..23 = `clip_depth`、bits 24..31 = flags（保留恒 0）；`.y` 的 bits 0..15 = `quad_count`、bits 16..31 保留恒 0 |
+
+三端结构体字段名与字段类型一致（`build.rs` 校验字段集、逐字段类型，以及 `Σ 字段宽度 == Rust GLYPH_RUN_BYTES/GLYPH_QUAD_BYTES` 与数组步进对齐）：`color_lo/color_hi/clip_lo/clip_hi` 各是 `float2`/`vec2`，`meta` 是 `uint2`/`uvec2`。
+必须拆成两分量成员：`float4`/`vec4` 的 16 B 对齐会让 Metal 的 `sizeof` 补到 48、让 std430 数组步进补到 48，
+而 2 分量成员把结构体对齐压到 8 B，三端步进都精确等于 40 B。Rust 侧 `size_of == 40` 与
+`offset_of(color/clip_rect/meta) == 0/16/32` 是编译期断言。
+
+**`GpuGlyphQuad`（20 B，`#[repr(C)]`，无隐式 padding）**
+
+| offset | 字段       | 语义 |
+|--------|------------|------|
+| 0      | `x`, `y`   | `f32`，**吸附到整数物理像素**的 quad 左上角（与旧实例 `bounds.xy` 逐位相同） |
+| 8      | `uv`       | `[u16; 4]` = `(u0, v0, u1, v1)`，量化到 `1/KYTRIX_GLYPH_UV_UNITS = 1/2048` 的梯级（图集 tile 的 UV 恒为该梯级上的精确值；编码期 debug 断言逐位可还原） |
+| 16     | `wh_page_flags` | `u32`：bits 0..7 = `w`（物理像素宽）、bits 8..15 = `h`、bits 16..23 = `page`（图集页号 = texture array 层号）、bits 24..31 = `flags`（bit0 = `KYTRIX_GLYPH_QUAD_FLAG_COLOR`，其余位保留恒 0） |
+
+shader 侧的字节视图是 5 个 32-bit 槽位（`float x; float y; uint uv01; uint uv23; uint wh_page_flags;`），
+`uv01 = u0 | v0<<16`、`uv23 = u1 | v1<<16`、`wh_page_flags = w | h<<8 | page<<16 | flags<<24`；
+三端都用整数移位解码，**不得**用位重解释（`asuint`/`bitcast`/`floatBitsToUint` 全在 §9 禁止项内）。
+
+**VS 解析**：`run = glyph_runs[uint(draw.clip.y)]`、`gid = vertex_id / 6`、
+`quad = glyph_quads[uint(draw.clip.z) + gid]`（`draw.clip.z` = `FrameOp::GlyphRun.quad_base`，逐 draw 常量；
+run 头**不存**绝对 quad 偏移，因此 arena 压实不需要改写 run 头）。几何/UV/夹紧公式与 uber-quad 的
+Glyph 实例路径逐字相同：`pad = 0`、`size = vec2(w, h)`、`run_clip = vec4(clip_lo, clip_hi)` 按 `clip_index != 0` 夹紧、
+`uv_t` 按未夹紧四边形求比例、`local_px = world_px − (origin + size/2)`、
+`o.position = to_ndc(world_px + frame.params.yz)`。
+
+**PS 取数**：`run = glyph_runs[flat run]`、`quad = glyph_quads[flat quad_index]`；
+`half_size = max(quad.size, 0) × 0.5`、`world_px = local_px + quad.origin + half_size`、
+单色字形 `color = vec4(color_lo, color_hi) × glyph_atlas.Sample(uv, page).r`、彩色字形 `color = vec4(texel.rgb×texel.a, texel.a)`、
+再 `× clip_mask(world_px, clip_index, clip_depth)`。这条取值链与 128 B 路径**逐位等价**（P2b 的 Windows WARP
+A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/clip_hi` 与 `clip_depth` 必须由 CPU 从同一份 resolved 值写入，
+不得在 shader 里重新推导。
+
+**上传语义**：`FramePayload` 分三条 arena（instances / runs / quads）各自只发变更区间（`changes()` /
+`changes_runs()` / `changes_quads()`），稳定帧不重发未变更 run 的 quad；压实（compaction）会重排三条 arena
+并同步更新 `LaneSegment` 的 `run_start/quad_start`，`FrameOp` 的 `run/quad_base` 随之重建，run 头内容不变。
+一个 lane 的字形 quad 在其 run 顺序里连续，`quad_count` 之和 = lane 的 quad 段长度（`self_check` 断言）。
+
+**门禁**：`RenderStats.glyph_runs/glyph_quads`、`FrameProfile.glyph_runs/glyph_quads/glyph_run_bytes_uploaded/glyph_quad_bytes_uploaded`
+必须上报；WARP 离屏上传探针两行 `E8b_upload_warp`（1k 文本 / 19k 字形）与 `E8b_upload_warp_2k`（2k 文本 / 36k 字形）
+要求 `instances == runs`（字形不再进 128 B 实例）、`glyph_runs`/`glyph_quads` 为场景精确值、`glyph_quad_bytes == 20 × quads`、
+且 `uploaded_bytes == runs×40 + quads×20 + geometry`（整数精确相等）；整帧上传 ≤ 0.8 MB。
 
 ## 8. 图集采样
 

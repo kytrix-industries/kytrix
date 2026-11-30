@@ -537,6 +537,16 @@ pub fn gpu_guard() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+#[must_use]
+pub fn gpu_pixel_exempt() -> bool {
+    gpu_pixel_exempt_value(std::env::var("KYTRIX_TEST_SKIP_GPU_PIXELS").ok().as_deref())
+}
+
+#[must_use]
+pub fn gpu_pixel_exempt_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn bless_requested() -> bool {
     std::env::var_os("UI_CORE_BLESS").is_some()
 }
@@ -1137,10 +1147,24 @@ mod tests {
     use smol_str::SmolStr;
 
     use super::{
-        GoldenError, SnapshotCase, SnapshotDiff, SnapshotImage, SnapshotScene, SnapshotTheme,
-        Tolerance, compare, scale_token,
+        GoldenError, SnapshotCase, SnapshotDiff, SnapshotError, SnapshotImage, SnapshotScene,
+        SnapshotTheme, Tolerance, compare, scale_token,
     };
-    use crate::math::{DevicePixelRatio, LogicalSize, px};
+    use crate::{
+        interaction::ScrollConfig,
+        math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, dp, px},
+        node::{builder::NodeBuilder, id::NodeId},
+        paint::{
+            canvas::Canvas,
+            color::Color,
+            instance::{FrameOp, GpuGlyphRun},
+            primitive::ClipRect,
+            style::{Clip, PaintSpec},
+        },
+        test_support::app::TestApp,
+        text::{TextContent, TextStyle},
+        window::WindowOptions,
+    };
 
     fn image(width: u32, height: u32, fill: [u8; 4]) -> SnapshotImage {
         SnapshotImage {
@@ -1508,6 +1532,531 @@ mod tests {
             ),
             "{:?}",
             case.golden_path()
+        );
+    }
+
+    static LEGACY_GUARD_ENGAGED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    struct LegacyGlyphInstances;
+
+    impl LegacyGlyphInstances {
+        fn engage() -> Self {
+            debug_assert!(
+                !LEGACY_GUARD_ENGAGED.swap(true, std::sync::atomic::Ordering::Relaxed),
+                "legacy glyph A/B guard must never nest (the flag is process-global)"
+            );
+            crate::paint::instance::set_legacy_glyph_instances(true);
+            Self
+        }
+    }
+
+    impl Drop for LegacyGlyphInstances {
+        fn drop(&mut self) {
+            crate::paint::instance::set_legacy_glyph_instances(false);
+            LEGACY_GUARD_ENGAGED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn ab_gpu_failure(error: &GoldenError) -> bool {
+        matches!(
+            error,
+            GoldenError::Snapshot(SnapshotError::NoRenderer | SnapshotError::Gpu { .. })
+        )
+    }
+
+    fn skip_unsupported_gpu(label: &str, case: SnapshotCase, error: &GoldenError) {
+        assert!(
+            super::gpu_pixel_exempt(),
+            "{label} {} 的 GPU 像素比较不可执行：{error}；\
+             如需在无呈现后端的环境显式豁免，设置 KYTRIX_TEST_SKIP_GPU_PIXELS=1",
+            case.golden_name()
+        );
+        eprintln!(
+            "skip {label} {}: {error} (explicitly exempted by KYTRIX_TEST_SKIP_GPU_PIXELS=1)",
+            case.golden_name()
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AbClipScene {
+        Rect,
+        Rounded,
+        Scroll,
+    }
+
+    impl AbClipScene {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Rect => "rect clip",
+                Self::Rounded => "rounded clip",
+                Self::Scroll => "scroll",
+            }
+        }
+    }
+
+    fn ab_app(case: SnapshotCase) -> TestApp {
+        let mut app = TestApp::with_options(WindowOptions {
+            title: SmolStr::new_static("kytrix glyph-run A/B"),
+            size: case.size,
+            ..WindowOptions::default()
+        });
+        app.set_dpr(case.scale);
+        app
+    }
+
+    fn ab_text_style() -> TextStyle {
+        TextStyle::new(px(16.0)).with_color(Color::BLACK)
+    }
+
+    fn ab_backdrop(app: &mut TestApp, root: NodeId) {
+        super::box_node(
+            app,
+            root,
+            "ab.backdrop",
+            LogicalRect::new(px(0.0), px(0.0), px(240.0), px(160.0)),
+            PaintSpec {
+                background: Color::from_rgba8([0xFF, 0xFF, 0xFF, 0xFF]),
+                ..PaintSpec::default()
+            },
+        );
+    }
+
+    fn ab_panel(app: &mut TestApp, root: NodeId, id: &str, rect: LogicalRect) -> NodeId {
+        super::style_node(
+            app,
+            root,
+            id,
+            super::abs_style(rect, Clip::Bounds),
+            PaintSpec {
+                background: Color::from_rgba8([0xE8, 0xEC, 0xF2, 0xFF]),
+                ..PaintSpec::default()
+            },
+        )
+    }
+
+    fn ab_build_text_in_rect_clip(app: &mut TestApp) {
+        let root = super::root_of(app);
+        ab_backdrop(app, root);
+        let window = app.window_id();
+        let outer = ab_panel(
+            app,
+            root,
+            "ab.rect_clip.outer",
+            LogicalRect::new(px(8.0), px(8.0), px(120.0), px(80.0)),
+        );
+        NodeBuilder::text("clipped glyph run 0123", ab_text_style())
+            .layout_override(LogicalRect::new(px(-24.0), px(24.0), px(220.0), px(24.0)))
+            .id("ab.rect_clip.text")
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                outer,
+            )
+            .expect("rect clipped text");
+    }
+
+    fn ab_build_text_in_rounded_clip(app: &mut TestApp) {
+        let root = super::root_of(app);
+        ab_backdrop(app, root);
+        let window = app.window_id();
+        let outer = ab_panel(
+            app,
+            root,
+            "ab.rounded_clip.outer",
+            LogicalRect::new(px(8.0), px(8.0), px(160.0), px(100.0)),
+        );
+        let local = LogicalRect::new(px(0.0), px(0.0), px(120.0), px(64.0));
+        let mut canvas = Canvas::new(local);
+        assert!(
+            canvas.push_clip(ClipRect {
+                rect: local,
+                corner_radius: [px(18.0); 4],
+            }),
+            "圆角 clip 必须落在 MAX_CLIP_DEPTH 预算内"
+        );
+        assert!(
+            canvas.push_text(
+                TextContent::new("rounded clip glyph run 45", ab_text_style()),
+                LogicalPoint::new(px(-10.0), px(18.0)),
+            ),
+            "canvas 文本不得为空"
+        );
+        assert!(canvas.pop_clip(), "圆角 clip 必须成对弹出");
+        NodeBuilder::canvas(canvas)
+            .layout_override(LogicalRect::new(px(16.0), px(16.0), px(120.0), px(64.0)))
+            .id("ab.rounded_clip.canvas")
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                outer,
+            )
+            .expect("rounded clip canvas");
+    }
+
+    fn ab_build_text_in_scroll(app: &mut TestApp) {
+        let root = super::root_of(app);
+        ab_backdrop(app, root);
+        let window = app.window_id();
+        let viewport = ab_panel(
+            app,
+            root,
+            "ab.scroll.viewport",
+            LogicalRect::new(px(8.0), px(8.0), px(224.0), px(120.0)),
+        );
+        let handle = app
+            .app_mut()
+            .make_scroll(window, viewport, ScrollConfig::default())
+            .expect("ab scroll container");
+        app.app_mut()
+            .set_scroll_content(&handle, LogicalSize::new(px(224.0), px(400.0)))
+            .expect("ab scroll content");
+        for (index, (id, text)) in [
+            ("ab.scroll.row0", "scroll row one glyph"),
+            ("ab.scroll.row1", "scroll row two glyph"),
+            ("ab.scroll.row2", "scroll row three glyph"),
+            ("ab.scroll.row3", "scroll row four glyph"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            NodeBuilder::text(text, ab_text_style())
+                .layout_override(LogicalRect::new(
+                    px(8.0),
+                    px(index as f32 * 28.0 + 6.0),
+                    px(208.0),
+                    px(24.0),
+                ))
+                .id(id)
+                .build(
+                    app.app_mut().window_mut(window).expect("window").tree_mut(),
+                    viewport,
+                )
+                .expect("scroll text row");
+        }
+        app.app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(48.0)))
+            .expect("ab scroll to");
+    }
+
+    fn ab_glyph_ops(app: &TestApp) -> (Vec<FrameOp>, Vec<GpuGlyphRun>) {
+        let buffer = app
+            .app()
+            .window(app.window_id())
+            .expect("window")
+            .instance_buffer()
+            .expect("inline window must keep its encoded instance buffer");
+        (
+            buffer.ops().to_vec(),
+            bytemuck::cast_slice(buffer.runs_as_bytes()).to_vec(),
+        )
+    }
+
+    fn ab_assert_run_headers(app: &TestApp, scene: AbClipScene) {
+        let (ops, runs) = ab_glyph_ops(app);
+        let mut checked = 0usize;
+        for op in &ops {
+            let FrameOp::GlyphRun { run, scroll, .. } = *op else {
+                continue;
+            };
+            let header = runs[run as usize];
+            let clip_index =
+                header.meta[0] & crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK;
+            let clip_depth = (header.meta[0]
+                >> crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_SHIFT)
+                & crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_MASK;
+            let quads = header.meta[1] & crate::paint::instance::GLYPH_RUN_META_QUAD_COUNT_MASK;
+            assert!(
+                quads > 0,
+                "{} 的 run 必须真的带字形 quad（不能空跑）",
+                scene.name()
+            );
+            match scene {
+                AbClipScene::Scroll => {
+                    assert!(
+                        clip_index == 0,
+                        "scroll 容器不产生 clip 链项：视口裁剪走 payload.scroll_clip，run 头必须是 0"
+                    );
+                }
+                AbClipScene::Rect | AbClipScene::Rounded => {
+                    assert!(
+                        clip_index > 0,
+                        "{} 的 run 头必须登记非零 clip_index（文字必须真的落在 clip 容器内）",
+                        scene.name()
+                    );
+                }
+            }
+            match scene {
+                AbClipScene::Rect => {
+                    assert_eq!(clip_depth, 1, "rect clip 只占一层 clip（矩形合并项）");
+                    assert_eq!(
+                        header.clip_rect,
+                        [8.0, 8.0, 120.0, 80.0],
+                        "rect clip 的 run 头 clip_rect 必须收紧到容器矩形"
+                    );
+                }
+                AbClipScene::Rounded => {
+                    assert_eq!(clip_depth, 2, "rect 容器 + 圆角项 = 两层 clip");
+                    assert_eq!(
+                        header.clip_rect,
+                        [24.0, 24.0, 120.0, 64.0],
+                        "圆角 clip 的 run 头 clip_rect 必须收紧到 canvas 矩形"
+                    );
+                }
+                AbClipScene::Scroll => {
+                    assert_eq!(clip_depth, 0, "scroll 容器不占 clip 链层数");
+                    assert_eq!(
+                        header.clip_rect,
+                        [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
+                        "无 clip 链的 run 头 clip_rect 必须是「不裁剪」哨兵"
+                    );
+                    assert!(
+                        scroll > 0,
+                        "scroll 文本的 FrameOp 必须指向非哨兵滚动槽（实际 {scroll}）"
+                    );
+                    let slots = app
+                        .app()
+                        .window(app.window_id())
+                        .expect("window")
+                        .scroll_slots();
+                    let (offset, viewport) = slots[scroll as usize];
+                    assert_eq!(
+                        offset,
+                        LogicalPoint::new(px(0.0), px(48.0)),
+                        "滚动槽必须记录实际滚动位移（scroll 语义由 GPU 逐 draw 叠加）"
+                    );
+                    assert_eq!(
+                        (viewport.x0, viewport.y0, viewport.x1, viewport.y1),
+                        (dp(8), dp(8), dp(232), dp(128)),
+                        "滚动槽的视口矩形必须收紧到 scroll 容器（payload.scroll_clip 用它做 scissor）"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "{} 必须编码出至少一个 glyph run op（ops={ops:?}）",
+            scene.name()
+        );
+    }
+
+    fn ab_capture(
+        scene: AbClipScene,
+        case: SnapshotCase,
+        verify_run_headers: bool,
+    ) -> Result<SnapshotImage, GoldenError> {
+        let mut app = ab_app(case);
+        let window = app.window_id();
+        match scene {
+            AbClipScene::Rect => ab_build_text_in_rect_clip(&mut app),
+            AbClipScene::Rounded => ab_build_text_in_rounded_clip(&mut app),
+            AbClipScene::Scroll => ab_build_text_in_scroll(&mut app),
+        }
+        app.drain().map_err(|error| GoldenError::Frame {
+            detail: SmolStr::new(error.to_string()),
+        })?;
+        if verify_run_headers {
+            ab_assert_run_headers(&app, scene);
+        }
+        match scene {
+            AbClipScene::Scroll => {
+                let slots = app
+                    .app()
+                    .window(window)
+                    .expect("window")
+                    .scroll_slots()
+                    .to_vec();
+                app.read_pixels_with_scroll(&slots)
+                    .map_err(GoldenError::Snapshot)
+            }
+            AbClipScene::Rect | AbClipScene::Rounded => {
+                app.snapshot(case).map_err(GoldenError::Snapshot)
+            }
+        }
+    }
+
+    fn pixel_cases() -> Vec<SnapshotCase> {
+        let mut cases = Vec::with_capacity(16);
+        let mut push = |scene: SnapshotScene, theme: SnapshotTheme, scale: f32| {
+            cases.push(SnapshotCase {
+                scene,
+                theme,
+                size: scene.size(),
+                scale: DevicePixelRatio::new(scale).expect("scale"),
+            });
+        };
+        for scale in [1.0, 1.25, 2.0] {
+            for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
+                push(SnapshotScene::Shapes, theme, scale);
+            }
+        }
+        push(SnapshotScene::Shadow, SnapshotTheme::Light, 1.0);
+        push(SnapshotScene::Gradient, SnapshotTheme::Light, 1.0);
+        for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
+            push(SnapshotScene::Colors, theme, 1.0);
+        }
+        for scale in [1.0, 2.0] {
+            push(SnapshotScene::Image, SnapshotTheme::Light, scale);
+        }
+        push(SnapshotScene::ColorEmoji, SnapshotTheme::Light, 1.0);
+        push(SnapshotScene::Clip, SnapshotTheme::Light, 1.0);
+        push(SnapshotScene::ClipSubpixel, SnapshotTheme::Light, 1.0);
+        push(SnapshotScene::Text, SnapshotTheme::Light, 1.0);
+        cases
+    }
+
+    #[test]
+    fn the_glyph_run_pipeline_is_byte_identical_to_the_legacy_instance_path() {
+        let _guard = super::gpu_guard();
+        let cases = pixel_cases();
+        let mut compared = 0usize;
+        for case in cases {
+            let run_pipeline = match super::capture(case) {
+                Ok(image) => image,
+                Err(error) if ab_gpu_failure(&error) => {
+                    skip_unsupported_gpu("glyph-run A/B", case, &error);
+                    return;
+                }
+                Err(error) => panic!("glyph-run A/B capture {}: {error}", case.golden_name()),
+            };
+            let legacy = {
+                let _legacy = LegacyGlyphInstances::engage();
+                match super::capture(case) {
+                    Ok(image) => image,
+                    Err(error) if ab_gpu_failure(&error) => {
+                        skip_unsupported_gpu("legacy A/B", case, &error);
+                        return;
+                    }
+                    Err(error) => panic!("legacy A/B capture {}: {error}", case.golden_name()),
+                }
+            };
+            let diff = compare(&run_pipeline, &legacy, Tolerance::EXACT)
+                .unwrap_or_else(|error| panic!("glyph-run A/B {}: {error}", case.golden_name()));
+            assert_eq!(
+                diff.mismatched_pixels,
+                0,
+                "{} 的 run 管线必须与 128 B 实例路径逐字节一致（max channel diff {}）",
+                case.golden_name(),
+                diff.max_channel_diff
+            );
+            assert!(
+                diff.compared_pixels > 0,
+                "{} 必须真的比较过像素",
+                case.golden_name()
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 16, "A/B 必须覆盖 16 个快照用例");
+    }
+
+    #[test]
+    fn the_glyph_run_pipeline_matches_the_legacy_path_across_text_dpr_and_themes() {
+        let _guard = super::gpu_guard();
+        let mut cases = Vec::with_capacity(8);
+        for scale in [1.0, 1.25, 2.0] {
+            for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
+                cases.push(SnapshotCase {
+                    scene: SnapshotScene::Text,
+                    theme,
+                    size: SnapshotScene::Text.size(),
+                    scale: DevicePixelRatio::new(scale).expect("scale"),
+                });
+            }
+        }
+        for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
+            cases.push(SnapshotCase {
+                scene: SnapshotScene::ColorEmoji,
+                theme,
+                size: SnapshotScene::ColorEmoji.size(),
+                scale: DevicePixelRatio::ONE,
+            });
+        }
+        let mut compared = 0usize;
+        for case in cases {
+            let run_pipeline = match super::capture(case) {
+                Ok(image) => image,
+                Err(error) if ab_gpu_failure(&error) => {
+                    skip_unsupported_gpu("glyph-run text A/B", case, &error);
+                    return;
+                }
+                Err(error) => panic!("glyph-run text A/B capture {}: {error}", case.golden_name()),
+            };
+            let legacy = {
+                let _legacy = LegacyGlyphInstances::engage();
+                match super::capture(case) {
+                    Ok(image) => image,
+                    Err(error) if ab_gpu_failure(&error) => {
+                        skip_unsupported_gpu("legacy text A/B", case, &error);
+                        return;
+                    }
+                    Err(error) => panic!("legacy text A/B capture {}: {error}", case.golden_name()),
+                }
+            };
+            let diff = compare(&run_pipeline, &legacy, Tolerance::EXACT).unwrap_or_else(|error| {
+                panic!("glyph-run text A/B {}: {error}", case.golden_name())
+            });
+            assert_eq!(
+                diff.mismatched_pixels,
+                0,
+                "{} 的 run 管线必须与 128 B 实例路径逐字节一致",
+                case.golden_name()
+            );
+            compared += 1;
+        }
+        assert_eq!(
+            compared, 8,
+            "文本 A/B 必须覆盖 8 个 DPR × 主题/彩色字形用例"
+        );
+    }
+
+    #[test]
+    fn the_glyph_run_pipeline_matches_the_legacy_path_inside_clips_and_scroll() {
+        let _guard = super::gpu_guard();
+        let mut compared = 0usize;
+        for scene in [AbClipScene::Rect, AbClipScene::Rounded, AbClipScene::Scroll] {
+            let case = SnapshotCase {
+                scene: SnapshotScene::Text,
+                theme: SnapshotTheme::Light,
+                size: SnapshotScene::Text.size(),
+                scale: DevicePixelRatio::ONE,
+            };
+            let run_pipeline = match ab_capture(scene, case, true) {
+                Ok(image) => image,
+                Err(error) if ab_gpu_failure(&error) => {
+                    skip_unsupported_gpu(&format!("glyph-run {} A/B", scene.name()), case, &error);
+                    return;
+                }
+                Err(error) => panic!("glyph-run {} A/B: {error}", scene.name()),
+            };
+            let legacy = {
+                let _legacy = LegacyGlyphInstances::engage();
+                match ab_capture(scene, case, false) {
+                    Ok(image) => image,
+                    Err(error) if ab_gpu_failure(&error) => {
+                        skip_unsupported_gpu(&format!("legacy {} A/B", scene.name()), case, &error);
+                        return;
+                    }
+                    Err(error) => panic!("legacy {} A/B: {error}", scene.name()),
+                }
+            };
+            let diff = compare(&run_pipeline, &legacy, Tolerance::EXACT)
+                .unwrap_or_else(|error| panic!("glyph-run {} A/B: {error}", scene.name()));
+            assert_eq!(
+                diff.mismatched_pixels,
+                0,
+                "{} 的 run 管线必须与 128 B 实例路径逐字节一致（max channel diff {}）",
+                scene.name(),
+                diff.max_channel_diff
+            );
+            assert!(
+                diff.compared_pixels > 0,
+                "{} 必须真的比较过像素",
+                scene.name()
+            );
+            compared += 1;
+        }
+        assert_eq!(
+            compared, 3,
+            "A/B 必须覆盖 rect clip / rounded clip / scroll 三个新用例"
         );
     }
 }

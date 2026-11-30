@@ -440,6 +440,12 @@ pub(crate) fn apply_observation(
     }
     profile.draw_calls = Some(stats.draw_calls);
     profile.instances = Some(stats.instances);
+    profile.glyph_runs = Some(stats.glyph_runs);
+    profile.glyph_quads = Some(stats.glyph_quads);
+    profile.glyph_run_bytes_uploaded =
+        Some(u64::try_from(stats.glyph_run_bytes_uploaded).unwrap_or(u64::MAX));
+    profile.glyph_quad_bytes_uploaded =
+        Some(u64::try_from(stats.glyph_quad_bytes_uploaded).unwrap_or(u64::MAX));
     profile.instance_bytes_uploaded =
         Some(u64::try_from(stats.instance_bytes_uploaded).unwrap_or(u64::MAX));
     profile.geometry_uploaded_bytes =
@@ -982,6 +988,10 @@ mod tests {
             RenderStats {
                 draw_calls: 7,
                 instances: 9,
+                glyph_runs: 4,
+                glyph_quads: 40,
+                glyph_run_bytes_uploaded: 160,
+                glyph_quad_bytes_uploaded: 960,
                 instance_bytes_uploaded: 1_280,
                 geometry_uploaded_bytes: 256,
                 clip_ops: 2,
@@ -991,6 +1001,7 @@ mod tests {
         );
         assert_eq!(profile.draw_calls, Some(7));
         assert_eq!(profile.instances, Some(9));
+        assert_eq!(profile.glyph_run_bytes_uploaded, Some(160));
         assert_eq!(profile.instance_bytes_uploaded, Some(1_280));
         assert_eq!(profile.geometry_uploaded_bytes, Some(256));
         assert_eq!(profile.clip_ops, Some(2));
@@ -1085,6 +1096,10 @@ mod tests {
         let stats = RenderStats {
             draw_calls: 7,
             instances: 9,
+            glyph_runs: 4,
+            glyph_quads: 40,
+            glyph_run_bytes_uploaded: 160,
+            glyph_quad_bytes_uploaded: 960,
             instance_bytes_uploaded: 1_280,
             geometry_uploaded_bytes: 256,
             clip_ops: 2,
@@ -1107,6 +1122,7 @@ mod tests {
             .expect("backfilled profile");
         assert_eq!(profile.draw_calls, Some(7));
         assert_eq!(profile.instances, Some(9));
+        assert_eq!(profile.glyph_run_bytes_uploaded, Some(160));
         assert_eq!(profile.instance_bytes_uploaded, Some(1_280));
         assert_eq!(profile.geometry_uploaded_bytes, Some(256));
         assert_eq!(profile.clip_ops, Some(2));

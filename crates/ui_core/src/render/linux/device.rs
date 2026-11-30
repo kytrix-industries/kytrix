@@ -14,7 +14,7 @@ use super::{
     atlas::SharedAtlas,
     instance::VulkanInstance,
     memory::{MemoryArena, MemoryNeed, Suballocation, pick_memory_type},
-    pipeline::{DescriptorPool, MAX_WINDOWS, Pipeline},
+    pipeline::{DescriptorPool, MAX_WINDOWS, Pipeline, UploadRegions},
     plan::{
         self, CandidateFacts, DEVICE_OVERRIDE_ENV, DeviceFacts, DeviceSelector,
         choose_surface_format, required_usage,
@@ -835,13 +835,13 @@ impl SharedGpu {
         sets: &[vk::DescriptorSet; MAX_FRAMES_IN_FLIGHT],
         slot: usize,
         upload: vk::Buffer,
-        clip_offset: u64,
+        regions: UploadRegions,
     ) {
         let _guard = self
             .descriptors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.pipeline.write_slot(sets[slot], upload, clip_offset);
+        self.pipeline.write_slot(sets[slot], upload, regions);
     }
 
     pub(crate) fn allocate(&self, object: GpuObject) -> GpuResourceHandle {

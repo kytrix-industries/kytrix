@@ -80,6 +80,7 @@ pub(crate) enum BlendMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineLayout {
     Quad,
+    QuadRun,
     GeometryUi,
     GeometryTextured(AtlasKind),
 }
@@ -94,7 +95,7 @@ impl PipelineLayout {
 
     fn vertex_stride(self) -> Option<usize> {
         match self {
-            Self::Quad => None,
+            Self::Quad | Self::QuadRun => None,
             Self::GeometryUi => Some(12),
             Self::GeometryTextured(_) => Some(16),
         }
@@ -102,7 +103,7 @@ impl PipelineLayout {
 
     fn second_attribute(self) -> Option<MTLVertexFormat> {
         match self {
-            Self::Quad => None,
+            Self::Quad | Self::QuadRun => None,
             Self::GeometryUi => Some(MTLVertexFormat::Float),
             Self::GeometryTextured(_) => Some(MTLVertexFormat::Float2),
         }
@@ -111,6 +112,7 @@ impl PipelineLayout {
     fn functions(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Quad => (QUAD_METALLIB, "vs_main", "ps_main"),
+            Self::QuadRun => (QUAD_METALLIB, "vs_run", "ps_run"),
             Self::GeometryUi => (GEOMETRY_METALLIB, "vs_ui", "ps_ui"),
             Self::GeometryTextured(AtlasKind::Image) => {
                 (GEOMETRY_METALLIB, "vs_textured", "ps_textured_image")
@@ -122,7 +124,7 @@ impl PipelineLayout {
     }
 
     fn uses_geometry_library(self) -> bool {
-        !matches!(self, Self::Quad)
+        matches!(self, Self::GeometryUi | Self::GeometryTextured(_))
     }
 }
 
@@ -135,18 +137,24 @@ pub(crate) struct PipelineKey {
 
 pub(crate) struct PipelineSet {
     quad: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    quad_run: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_ui: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_image: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_glyph: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
 impl PipelineSet {
-    pub(crate) fn keys(format: MTLPixelFormat, blend: BlendMode) -> [PipelineKey; 4] {
+    pub(crate) fn keys(format: MTLPixelFormat, blend: BlendMode) -> [PipelineKey; 5] {
         [
             PipelineKey {
                 format,
                 blend,
                 layout: PipelineLayout::Quad,
+            },
+            PipelineKey {
+                format,
+                blend,
+                layout: PipelineLayout::QuadRun,
             },
             PipelineKey {
                 format,
@@ -171,11 +179,12 @@ impl PipelineSet {
     }
 
     pub(crate) fn from_resolved(
-        resolved: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 4],
+        resolved: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 5],
     ) -> Self {
-        let [quad, geometry_ui, geometry_image, geometry_glyph] = resolved;
+        let [quad, quad_run, geometry_ui, geometry_image, geometry_glyph] = resolved;
         Self {
             quad,
+            quad_run,
             geometry_ui,
             geometry_image,
             geometry_glyph,
@@ -184,6 +193,10 @@ impl PipelineSet {
 
     pub(crate) fn quad(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
         &self.quad
+    }
+
+    pub(crate) fn quad_run(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        &self.quad_run
     }
 
     pub(crate) fn geometry(
@@ -205,6 +218,7 @@ impl PipelineSet {
     pub(crate) fn distinct_states(&self) -> bool {
         let pointers = [
             Retained::as_ptr(&self.quad),
+            Retained::as_ptr(&self.quad_run),
             Retained::as_ptr(&self.geometry_ui),
             Retained::as_ptr(&self.geometry_image),
             Retained::as_ptr(&self.geometry_glyph),
@@ -293,6 +307,7 @@ mod tests {
     #[test]
     fn the_cache_key_separates_every_pso_input() {
         assert_eq!(key(PipelineLayout::Quad), key(PipelineLayout::Quad));
+        assert_ne!(key(PipelineLayout::Quad), key(PipelineLayout::QuadRun));
         assert_ne!(key(PipelineLayout::Quad), key(PipelineLayout::GeometryUi));
         assert_ne!(
             key(PipelineLayout::GeometryUi),
@@ -310,20 +325,21 @@ mod tests {
     #[test]
     fn the_pipeline_set_keys_match_the_geometry_selector() {
         let keys = PipelineSet::keys(MTLPixelFormat::BGRA8Unorm_sRGB, BlendMode::Premultiplied);
-        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.len(), 5);
         assert_eq!(keys[0].layout, PipelineLayout::Quad);
+        assert_eq!(keys[1].layout, PipelineLayout::QuadRun);
         assert_eq!(
-            keys[1].layout,
+            keys[2].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Ui)
         );
         assert_eq!(
-            keys[2].layout,
+            keys[3].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Image,
             })
         );
         assert_eq!(
-            keys[3].layout,
+            keys[4].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Glyph,
             })
@@ -332,6 +348,7 @@ mod tests {
             assert!(!keys[index + 1..].contains(left), "键 {left:?} 与后面重复");
         }
         assert_eq!(PipelineLayout::Quad.vertex_stride(), None);
+        assert_eq!(PipelineLayout::QuadRun.vertex_stride(), None);
         assert_eq!(PipelineLayout::GeometryUi.vertex_stride(), Some(12));
         assert_eq!(
             PipelineLayout::GeometryTextured(AtlasKind::Image).vertex_stride(),
@@ -348,5 +365,6 @@ mod tests {
             "16 B 布局的第二个属性是 uv"
         );
         assert_eq!(PipelineLayout::Quad.second_attribute(), None);
+        assert_eq!(PipelineLayout::QuadRun.second_attribute(), None);
     }
 }

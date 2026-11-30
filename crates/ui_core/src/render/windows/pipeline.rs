@@ -27,7 +27,7 @@ use crate::{
     },
 };
 
-const SLOT_SRVS: u32 = 2;
+const SLOT_SRVS: u32 = 4;
 const SLOT_COUNT: u32 = MAX_FRAMES_IN_FLIGHT as u32;
 const WINDOW_SRVS: u32 = SLOT_SRVS * SLOT_COUNT;
 const ATLAS_SRVS: u32 = 3;
@@ -38,6 +38,8 @@ pub(crate) const MAX_WINDOWS: u32 = (SRV_HEAP_CAPACITY - ATLAS_DESCRIPTORS) / WI
 
 const QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.dxil"));
 const QUAD_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.dxil"));
+const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
+const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
 const GEOMETRY_VS_UI: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/geometry.vs_ui.dxil"));
 const GEOMETRY_VS_TEXTURED: &[u8] = include_bytes!(concat!(
@@ -69,6 +71,7 @@ fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], Eng
 pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
     quad: ID3D12PipelineState,
+    quad_run: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
     geometry_image: ID3D12PipelineState,
     geometry_glyph: ID3D12PipelineState,
@@ -78,6 +81,8 @@ impl Pipeline {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Self, EngineError> {
         let quad_vs = shader(QUAD_VS, "quad.vs.dxil")?;
         let quad_ps = shader(QUAD_PS, "quad.ps.dxil")?;
+        let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
+        let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
         let geometry_vs_ui = shader(GEOMETRY_VS_UI, "geometry.vs_ui.dxil")?;
         let geometry_vs_textured = shader(GEOMETRY_VS_TEXTURED, "geometry.vs_textured.dxil")?;
         let geometry_ps_ui = shader(GEOMETRY_PS_UI, "geometry.ps_ui.dxil")?;
@@ -92,6 +97,16 @@ impl Pipeline {
                 &root_signature,
                 quad_vs,
                 quad_ps,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                None,
+            )
+        }?;
+        let quad_run = unsafe {
+            create_pipeline_state(
+                device,
+                &root_signature,
+                quad_run_vs,
+                quad_run_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -138,6 +153,7 @@ impl Pipeline {
         Ok(Self {
             root_signature,
             quad,
+            quad_run,
             geometry_ui,
             geometry_image,
             geometry_glyph,
@@ -150,6 +166,10 @@ impl Pipeline {
 
     pub(crate) fn quad(&self) -> &ID3D12PipelineState {
         &self.quad
+    }
+
+    pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
+        &self.quad_run
     }
 
     pub(crate) fn geometry(&self, pipeline: GeometryPipeline) -> &ID3D12PipelineState {
@@ -213,9 +233,21 @@ impl SrvHeap {
         instance_count: u32,
         clips: &ID3D12Resource,
         clip_count: u32,
+        runs: &ID3D12Resource,
+        run_count: u32,
+        quads: &ID3D12Resource,
+        quad_count: u32,
     ) {
         let instances_srv = buffer_srv(instance_count.max(1), 128);
         let clips_srv = buffer_srv(clip_count.max(1), 48);
+        let runs_srv = buffer_srv(
+            run_count.max(1),
+            u32::try_from(crate::paint::instance::GLYPH_RUN_BYTES).unwrap_or(u32::MAX),
+        );
+        let quads_srv = buffer_srv(
+            quad_count.max(1),
+            u32::try_from(crate::paint::instance::GLYPH_QUAD_BYTES).unwrap_or(u32::MAX),
+        );
         let first = window_base + slot as u32 * SLOT_SRVS;
         unsafe {
             device.CreateShaderResourceView(
@@ -224,6 +256,8 @@ impl SrvHeap {
                 self.cpu_handle(first),
             );
             device.CreateShaderResourceView(clips, Some(&clips_srv), self.cpu_handle(first + 1));
+            device.CreateShaderResourceView(runs, Some(&runs_srv), self.cpu_handle(first + 2));
+            device.CreateShaderResourceView(quads, Some(&quads_srv), self.cpu_handle(first + 3));
         }
     }
 

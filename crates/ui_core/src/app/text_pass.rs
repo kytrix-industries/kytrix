@@ -1504,15 +1504,15 @@ mod tests {
                 .expect("窗口存在")
                 .instance_buffer()
                 .expect("inline window 必须有实例缓冲")
-                .instance_kinds()
+                .glyph_kinds()
                 .to_vec();
             assert!(
                 kinds.contains(&crate::paint::instance::KIND_COLOR_GLYPH),
-                "彩色字形必须编码为 KIND_COLOR_GLYPH：{kinds:?}"
+                "彩色字形必须在 quad 上标彩色位：{kinds:?}"
             );
             assert!(
                 kinds.contains(&crate::paint::instance::KIND_GLYPH),
-                "单色字形必须仍编码为 KIND_GLYPH：{kinds:?}"
+                "单色字形必须仍走 R8 图集：{kinds:?}"
             );
         }
     }

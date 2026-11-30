@@ -17,6 +17,7 @@
 #define KYTRIX_SHADOW_SIGMA_SCALE 0.5
 #define KYTRIX_SHADOW_SIGMA_MIN 0.35
 #define KYTRIX_AA_INSIDE -65536.0
+#define KYTRIX_GLYPH_UV_UNITS 2048.0
 
 struct FrameUniform {
     vec4 viewport;
@@ -48,8 +49,35 @@ struct GpuPrimitive {
     vec4 clip_rect;
 };
 
+struct GpuGlyphRun {
+    vec2  color_lo;
+    vec2  color_hi;
+    vec2  clip_lo;
+    vec2  clip_hi;
+    uvec2 meta;
+};
+
+struct GpuGlyphQuad {
+    float x;
+    float y;
+    uint  uv01;
+    uint  uv23;
+    uint  wh_page_flags;
+};
+
+struct GlyphQuadData {
+    vec2  origin;
+    vec2  size;
+    vec2  uv_lo;
+    vec2  uv_hi;
+    uint  page;
+    uint  color;
+};
+
 layout(std430, set = 0, binding = 0) readonly buffer Instances { GpuPrimitive instances[]; };
 layout(std430, set = 0, binding = 1) readonly buffer Clips { ClipEntry clips[]; };
+layout(std430, set = 0, binding = 2) readonly buffer GlyphRuns { GpuGlyphRun glyph_runs[]; };
+layout(std430, set = 0, binding = 3) readonly buffer GlyphQuads { GpuGlyphQuad glyph_quads[]; };
 layout(push_constant) uniform RootPush { FrameUniform frame; GeometryDrawUniform draw; } root;
 layout(set = 0, binding = 4) uniform sampler2DArray glyph_atlas;
 layout(set = 0, binding = 5) uniform sampler2DArray image_atlas;
@@ -59,6 +87,23 @@ float saturate(float x) { return clamp(x, 0.0, 1.0); }
 float lerp(float a, float b, float t) { return mix(a, b, t); }
 vec2 lerp(vec2 a, vec2 b, vec2 t) { return mix(a, b, t); }
 vec4 lerp(vec4 a, vec4 b, float t) { return mix(a, b, t); }
+
+float glyph_uv_unit(uint value) {
+    return float(value) / KYTRIX_GLYPH_UV_UNITS;
+}
+
+GlyphQuadData glyph_quad(uint index) {
+    GpuGlyphQuad quad = glyph_quads[index];
+    GlyphQuadData data;
+    data.origin = vec2(quad.x, quad.y);
+    data.size = vec2(float(quad.wh_page_flags & 0xFFu),
+                     float((quad.wh_page_flags >> 8) & 0xFFu));
+    data.uv_lo = vec2(glyph_uv_unit(quad.uv01 & 0xFFFFu), glyph_uv_unit(quad.uv01 >> 16));
+    data.uv_hi = vec2(glyph_uv_unit(quad.uv23 & 0xFFFFu), glyph_uv_unit(quad.uv23 >> 16));
+    data.page = (quad.wh_page_flags >> 16) & 0xFFu;
+    data.color = (quad.wh_page_flags >> 24) & 0x1u;
+    return data;
+}
 
 
 vec2 to_ndc(vec2 world_px) {

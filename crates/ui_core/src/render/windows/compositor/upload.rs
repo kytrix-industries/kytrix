@@ -11,7 +11,10 @@ use windows::Win32::Graphics::{
 use super::{GpuRenderer, UploadArena, UploadSlot, on_gpu_thread};
 use crate::{
     error::EngineError,
-    paint::{atlas::AtlasKind, instance::GpuClipEntry},
+    paint::{
+        atlas::AtlasKind,
+        instance::{GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES, GpuClipEntry},
+    },
     render::{
         frame::{FramePayload, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         retire::GpuResourceHandle,
@@ -50,6 +53,12 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
         let clips = create_upload(shared.raw(), 8 * 48)?;
         let clip_handle = shared.allocate(clips.clone());
         let clip_ptr = map_upload(&clips)?;
+        let runs = create_upload(shared.raw(), 16 * GLYPH_RUN_BYTES as u64)?;
+        let run_handle = shared.allocate(runs.clone());
+        let run_ptr = map_upload(&runs)?;
+        let quads = create_upload(shared.raw(), 64 * GLYPH_QUAD_BYTES as u64)?;
+        let quad_handle = shared.allocate(quads.clone());
+        let quad_ptr = map_upload(&quads)?;
         slots.push(UploadSlot {
             instances,
             instance_handle,
@@ -59,6 +68,14 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
             clip_handle,
             clip_capacity: 8,
             clip_ptr,
+            runs,
+            run_handle,
+            run_capacity: 16,
+            run_ptr,
+            quads,
+            quad_handle,
+            quad_capacity: 64,
+            quad_ptr,
         });
     }
     Ok(UploadArena { slots })
@@ -165,6 +182,8 @@ pub(super) fn write_uploads(
     let instance_count = payload.instance_count();
     let clips = payload.clips();
     let clip_count = clips.len() as u32;
+    let run_count = payload.run_count();
+    let quad_count = payload.quad_count();
     let needs_instances = instance_count > arena.slots[slot].instance_capacity;
     if needs_instances {
         let capacity = instance_count.next_power_of_two().max(256);
@@ -192,26 +211,43 @@ pub(super) fn write_uploads(
         arena.slots[slot].clip_ptr = pointer;
         stream.retire(sequence, old);
     }
+    if run_count > arena.slots[slot].run_capacity {
+        let capacity = run_count.next_power_of_two().max(16);
+        let resource = create_upload(shared.raw(), u64::from(capacity) * GLYPH_RUN_BYTES as u64)?;
+        let handle = shared.allocate(resource.clone());
+        let pointer = map_upload(&resource)?;
+        let old = arena.slots[slot].run_handle;
+        arena.slots[slot].runs = resource;
+        arena.slots[slot].run_handle = handle;
+        arena.slots[slot].run_capacity = capacity;
+        arena.slots[slot].run_ptr = pointer;
+        stream.retire(sequence, old);
+        mirror.invalidate(slot);
+    }
+    if quad_count > arena.slots[slot].quad_capacity {
+        let capacity = quad_count.next_power_of_two().max(64);
+        let resource = create_upload(shared.raw(), u64::from(capacity) * GLYPH_QUAD_BYTES as u64)?;
+        let handle = shared.allocate(resource.clone());
+        let pointer = map_upload(&resource)?;
+        let old = arena.slots[slot].quad_handle;
+        arena.slots[slot].quads = resource;
+        arena.slots[slot].quad_handle = handle;
+        arena.slots[slot].quad_capacity = capacity;
+        arena.slots[slot].quad_ptr = pointer;
+        stream.retire(sequence, old);
+        mirror.invalidate(slot);
+    }
 
-    let full = mirror.prepare(slot, payload);
+    mirror.prepare(slot, payload);
     #[cfg(feature = "perf-probe")]
-    let uploaded = InstanceUpload::uploaded_bytes(full, instance_count, mirror.writes());
-    let instance_ptr = arena.slots[slot].instance_ptr;
+    let uploaded = {
+        let (instances, runs, quads) = mirror.uploaded_bytes();
+        crate::render::stats::glyph_upload_bytes(instances, runs, quads)
+    };
+    mirror.instances().copy_into(arena.slots[slot].instance_ptr);
+    mirror.runs().copy_into(arena.slots[slot].run_ptr);
+    mirror.quads().copy_into(arena.slots[slot].quad_ptr);
     unsafe {
-        if full {
-            let bytes = &mirror.bytes()[..instance_count as usize * 128];
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), instance_ptr, bytes.len());
-        } else {
-            for range in mirror.writes() {
-                let start = range.start as usize * 128;
-                let end = range.end as usize * 128;
-                std::ptr::copy_nonoverlapping(
-                    mirror.bytes()[start..end].as_ptr(),
-                    instance_ptr.add(start),
-                    end - start,
-                );
-            }
-        }
         std::ptr::copy_nonoverlapping(
             bytemuck::cast_slice::<GpuClipEntry, u8>(clips).as_ptr(),
             arena.slots[slot].clip_ptr,
@@ -219,7 +255,7 @@ pub(super) fn write_uploads(
         );
     }
     mirror.finish(slot);
-    let upload = InstanceUpload::new(instance_count, clip_count);
+    let upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
     #[cfg(feature = "perf-probe")]
     let upload = upload.with_uploaded_bytes(uploaded);
     Ok(upload)

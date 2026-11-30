@@ -45,6 +45,7 @@ pub struct InstanceDump {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpDump {
     pub instances: Option<(u32, u32)>,
+    pub glyph_runs: Option<(u32, u32)>,
     pub geometry: Option<u32>,
     pub clip_index: u32,
 }
@@ -175,6 +176,13 @@ fn op_dump(op: &FrameOp) -> OpDump {
     match op {
         FrameOp::Instances { start, len, .. } => OpDump {
             instances: Some((*start, *len)),
+            glyph_runs: None,
+            geometry: None,
+            clip_index: 0,
+        },
+        FrameOp::GlyphRun { run, quads, .. } => OpDump {
+            instances: None,
+            glyph_runs: Some((*run, *quads)),
             geometry: None,
             clip_index: 0,
         },
@@ -182,6 +190,7 @@ fn op_dump(op: &FrameOp) -> OpDump {
             index, clip_index, ..
         } => OpDump {
             instances: None,
+            glyph_runs: None,
             geometry: Some(*index),
             clip_index: *clip_index,
         },
@@ -655,19 +664,30 @@ mod tests {
     }
 
     #[test]
-    fn op_dump_distinguishes_instances_and_geometry() {
+    fn op_dump_distinguishes_instances_glyph_runs_and_geometry() {
         let instances = OpDump {
             instances: Some((0, 5)),
+            glyph_runs: None,
+            geometry: None,
+            clip_index: 0,
+        };
+        let runs = OpDump {
+            instances: None,
+            glyph_runs: Some((3, 7)),
             geometry: None,
             clip_index: 0,
         };
         let geometry = OpDump {
             instances: None,
+            glyph_runs: None,
             geometry: Some(2),
             clip_index: 1,
         };
         assert_ne!(instances, geometry);
+        assert_ne!(instances, runs);
+        assert_ne!(runs, geometry);
         assert_eq!(instances.instances, Some((0, 5)));
+        assert_eq!(runs.glyph_runs, Some((3, 7)));
         assert_eq!(geometry.geometry, Some(2));
     }
 

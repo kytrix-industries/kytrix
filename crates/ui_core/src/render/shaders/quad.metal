@@ -90,3 +90,79 @@ fragment float4 ps_main(QuadVsOut in [[stage_in]],
     color *= clip_mask(world_px, uint(p.params1.x), uint(p.params1.w), clips);
     return apply_gamma(color);
 }
+
+struct RunVsOut {
+    float4 position [[position]];
+    float2 local_px;
+    float2 uv;
+    uint   run [[flat]];
+    uint   quad_index [[flat]];
+};
+
+vertex RunVsOut vs_run(uint vertex_id [[vertex_id]],
+                       device const GpuGlyphRun* glyph_runs [[buffer(3)]],
+                       device const GpuGlyphQuad* glyph_quads [[buffer(4)]],
+                       constant RootUniform& root [[buffer(2)]]) {
+    uint run_index = uint(root.draw.clip.y);
+    GpuGlyphRun run = glyph_runs[run_index];
+    uint run_clip_index = run.meta.x & 0xFFFFu;
+    uint gid = vertex_id / 6u;
+    uint corner_bits = (0xB64u >> ((vertex_id % 6u) * 2u)) & 3u;
+    uint quad_index = uint(root.draw.clip.z) + gid;
+    GlyphQuadData quad = glyph_quad(quad_index, glyph_quads);
+
+    float2 corner = float2(float(corner_bits & 1u), float(corner_bits >> 1));
+    float2 origin = quad.origin;
+    float2 size = max(quad.size, 0.0);
+    float2 pad = float2(0.0, 0.0);
+
+    float2 lo = origin - pad;
+    float2 hi = origin + size + pad;
+    float2 full_lo = lo;
+    float2 full_hi = hi;
+
+    if (run_clip_index != 0u) {
+        float4 run_clip = float4(run.clip_lo, run.clip_hi);
+        lo = max(lo, run_clip.xy - KYTRIX_CLIP_VERTEX_SLACK);
+        hi = min(hi, run_clip.xy + max(run_clip.zw, 0.0) + KYTRIX_CLIP_VERTEX_SLACK);
+        hi = max(hi, lo);
+    }
+
+    float2 world_px = mix(lo, hi, corner);
+    float2 center = origin + size * 0.5;
+    float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6, 1e-6));
+
+    RunVsOut o;
+    o.position = float4(to_ndc(world_px + root.frame.params.yz, root.frame), 0.0, 1.0);
+    o.local_px = world_px - center;
+    o.uv = mix(quad.uv_lo, quad.uv_hi, uv_t);
+    o.run = run_index;
+    o.quad_index = quad_index;
+    return o;
+}
+
+fragment float4 ps_run(RunVsOut in [[stage_in]],
+                       device const GpuGlyphRun* glyph_runs [[buffer(3)]],
+                       device const GpuGlyphQuad* glyph_quads [[buffer(4)]],
+                       device const ClipEntry* clips [[buffer(1)]],
+                       texture2d_array<float> glyph_atlas [[texture(0)]],
+                       texture2d_array<float> color_glyph_atlas [[texture(2)]],
+                       sampler atlas_sampler [[sampler(0)]]) {
+    GpuGlyphRun run = glyph_runs[in.run];
+    GlyphQuadData quad = glyph_quad(in.quad_index, glyph_quads);
+
+    float2 half_size = max(quad.size, 0.0) * 0.5;
+    float2 world_px = in.local_px + quad.origin + half_size;
+
+    float4 color;
+    if (quad.color == 0u) {
+        float coverage = glyph_atlas.sample(atlas_sampler, in.uv, quad.page).r;
+        color = float4(run.color_lo, run.color_hi) * coverage;
+    } else {
+        float4 texel = color_glyph_atlas.sample(atlas_sampler, in.uv, quad.page);
+        color = float4(texel.rgb * texel.a, texel.a);
+    }
+
+    color *= clip_mask(world_px, run.meta.x & 0xFFFFu, (run.meta.x >> 16) & 0xFFu, clips);
+    return apply_gamma(color);
+}

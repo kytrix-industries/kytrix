@@ -19,7 +19,10 @@ use crate::render::timer::GpuTimings;
 use crate::{
     error::EngineError,
     math::{DevicePoint, DeviceRect, dp},
-    paint::{atlas::AtlasKind, instance::FrameOp},
+    paint::{
+        atlas::AtlasKind,
+        instance::{FrameOp, GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES},
+    },
     render::{
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         damage::MAX_DAMAGE_RECTS,
@@ -469,7 +472,7 @@ impl GpuRenderer {
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or_else(|| init_error("renderCommandEncoder", "returned nil"))?;
             let root = self.bind(&encoder, slot.index);
-            let instances = self.upload.slot(slot.index).0.clone();
+            let instances = self.upload.slot(slot.index).instances.clone();
             let pipeline = self
                 .pipeline
                 .as_ref()
@@ -560,9 +563,15 @@ impl GpuRenderer {
             command,
             crate::render::RenderStats {
                 draw_calls,
-                instances: payload.drawn_instances(),
+                instances: payload.drawn_instances() + payload.drawn_runs(),
+                glyph_runs: payload.drawn_runs(),
+                glyph_quads: payload.drawn_quads(),
                 #[cfg(feature = "perf-probe")]
                 instance_bytes_uploaded: upload.instance_bytes,
+                #[cfg(feature = "perf-probe")]
+                glyph_run_bytes_uploaded: upload.glyph_run_bytes,
+                #[cfg(feature = "perf-probe")]
+                glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
                 geometry_uploaded_bytes,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
@@ -578,7 +587,7 @@ impl GpuRenderer {
         slot: usize,
     ) -> RootUniform {
         encoder.setRenderPipelineState(self.resolved_pipeline().quad());
-        let (instances, clips) = self.upload.slot(slot);
+        let buffers = self.upload.slot(slot);
         let root = root_uniform(self.surface, self.scale);
         unsafe {
             encoder.setVertexBytes_length_atIndex(
@@ -586,9 +595,13 @@ impl GpuRenderer {
                 ROOT_UNIFORM_BYTES,
                 2,
             );
-            encoder.setVertexBuffer_offset_atIndex(Some(instances), 0, 0);
-            encoder.setFragmentBuffer_offset_atIndex(Some(instances), 0, 0);
-            encoder.setFragmentBuffer_offset_atIndex(Some(clips), 0, 1);
+            encoder.setVertexBuffer_offset_atIndex(Some(&buffers.instances), 0, 0);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.instances), 0, 0);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.clips), 0, 1);
+            encoder.setVertexBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
+            encoder.setVertexBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
+            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
             encoder.setFragmentTexture_atIndex(Some(self.atlas.texture(AtlasKind::Glyph)), 0);
             encoder.setFragmentTexture_atIndex(Some(self.atlas.texture(AtlasKind::Image)), 1);
             encoder.setFragmentTexture_atIndex(Some(self.atlas.texture(AtlasKind::ColorGlyph)), 2);
@@ -812,6 +825,12 @@ struct UploadSlot {
     clips: Retained<ProtocolObject<dyn MTLBuffer>>,
     clip_handle: GpuResourceHandle,
     clip_capacity: u32,
+    runs: Retained<ProtocolObject<dyn MTLBuffer>>,
+    run_handle: GpuResourceHandle,
+    run_capacity: u32,
+    quads: Retained<ProtocolObject<dyn MTLBuffer>>,
+    quad_handle: GpuResourceHandle,
+    quad_capacity: u32,
 }
 
 impl UploadArena {
@@ -822,6 +841,10 @@ impl UploadArena {
             let instance_handle = device.allocate(GpuObject::Buffer(instances.clone()));
             let clips = create_upload(device, 8 * 48)?;
             let clip_handle = device.allocate(GpuObject::Buffer(clips.clone()));
+            let runs = create_upload(device, 16 * GLYPH_RUN_BYTES as u64)?;
+            let run_handle = device.allocate(GpuObject::Buffer(runs.clone()));
+            let quads = create_upload(device, 64 * GLYPH_QUAD_BYTES as u64)?;
+            let quad_handle = device.allocate(GpuObject::Buffer(quads.clone()));
             slots.push(UploadSlot {
                 instances,
                 instance_handle,
@@ -829,20 +852,19 @@ impl UploadArena {
                 clips,
                 clip_handle,
                 clip_capacity: 8,
+                runs,
+                run_handle,
+                run_capacity: 16,
+                quads,
+                quad_handle,
+                quad_capacity: 64,
             });
         }
         Ok(Self { slots })
     }
 
-    fn slot(
-        &self,
-        slot: usize,
-    ) -> (
-        &Retained<ProtocolObject<dyn MTLBuffer>>,
-        &Retained<ProtocolObject<dyn MTLBuffer>>,
-    ) {
-        let slot = &self.slots[slot];
-        (&slot.instances, &slot.clips)
+    fn slot(&self, slot: usize) -> &UploadSlot {
+        &self.slots[slot]
     }
 
     fn write(
@@ -855,6 +877,8 @@ impl UploadArena {
         payload: &FramePayload,
     ) -> Result<InstanceUpload, EngineError> {
         let instance_count = payload.instance_count();
+        let run_count = payload.run_count();
+        let quad_count = payload.quad_count();
         let clips = payload.clips();
         let clip_count = clips.len() as u32;
         if instance_count > self.slots[slot].instance_capacity {
@@ -878,22 +902,46 @@ impl UploadArena {
             self.slots[slot].clip_capacity = capacity;
             queue.retire(sequence, old);
         }
-        let buffer = &self.slots[slot].instances;
-        let full = mirror.prepare(slot, payload);
-        #[cfg(feature = "perf-probe")]
-        let uploaded = InstanceUpload::uploaded_bytes(full, instance_count, mirror.writes());
-        if full {
-            write_upload(buffer, &mirror.bytes()[..instance_count as usize * 128]);
-        } else {
-            for range in mirror.writes() {
-                let start = range.start as usize * 128;
-                let end = range.end as usize * 128;
-                write_upload_at(buffer, start, &mirror.bytes()[start..end]);
-            }
+        if run_count > self.slots[slot].run_capacity {
+            let capacity = run_count.next_power_of_two().max(16);
+            let buffer = create_upload(device, u64::from(capacity) * GLYPH_RUN_BYTES as u64)?;
+            let handle = device.allocate(GpuObject::Buffer(buffer.clone()));
+            let old = self.slots[slot].run_handle;
+            self.slots[slot].runs = buffer;
+            self.slots[slot].run_handle = handle;
+            self.slots[slot].run_capacity = capacity;
+            queue.retire(sequence, old);
+            mirror.invalidate(slot);
         }
-        mirror.finish(slot);
+        if quad_count > self.slots[slot].quad_capacity {
+            let capacity = quad_count.next_power_of_two().max(64);
+            let buffer = create_upload(device, u64::from(capacity) * GLYPH_QUAD_BYTES as u64)?;
+            let handle = device.allocate(GpuObject::Buffer(buffer.clone()));
+            let old = self.slots[slot].quad_handle;
+            self.slots[slot].quads = buffer;
+            self.slots[slot].quad_handle = handle;
+            self.slots[slot].quad_capacity = capacity;
+            queue.retire(sequence, old);
+            mirror.invalidate(slot);
+        }
+        mirror.prepare(slot, payload);
+        #[cfg(feature = "perf-probe")]
+        let uploaded = {
+            let (instances, runs, quads) = mirror.uploaded_bytes();
+            crate::render::stats::glyph_upload_bytes(instances, runs, quads)
+        };
+        mirror
+            .instances()
+            .copy_into(self.slots[slot].instances.contents().as_ptr().cast::<u8>());
+        mirror
+            .runs()
+            .copy_into(self.slots[slot].runs.contents().as_ptr().cast::<u8>());
+        mirror
+            .quads()
+            .copy_into(self.slots[slot].quads.contents().as_ptr().cast::<u8>());
         write_upload(&self.slots[slot].clips, bytemuck::cast_slice(clips));
-        let upload = InstanceUpload::new(instance_count, clip_count);
+        mirror.finish(slot);
+        let upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
         #[cfg(feature = "perf-probe")]
         let upload = upload.with_uploaded_bytes(uploaded);
         Ok(upload)
@@ -918,19 +966,6 @@ fn write_upload(buffer: &ProtocolObject<dyn MTLBuffer>, bytes: &[u8]) {
         std::ptr::copy_nonoverlapping(
             bytes.as_ptr(),
             buffer.contents().as_ptr().cast::<u8>(),
-            bytes.len(),
-        );
-    }
-}
-
-fn write_upload_at(buffer: &ProtocolObject<dyn MTLBuffer>, offset: usize, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            buffer.contents().as_ptr().cast::<u8>().add(offset),
             bytes.len(),
         );
     }
@@ -1024,6 +1059,56 @@ fn draw_ops(
                         0usize,
                         4usize,
                         len as usize,
+                        0usize,
+                    );
+                }
+                if narrowed.is_some() {
+                    encoder.setScissorRect(scissor_rect(scissor));
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            FrameOp::GlyphRun {
+                run,
+                quad_base,
+                quads,
+                scroll,
+                ..
+            } => {
+                if quads == 0 {
+                    continue;
+                }
+                let scroll_offset = payload
+                    .scroll()
+                    .get(scroll as usize)
+                    .copied()
+                    .unwrap_or([0.0, 0.0]);
+                let uniform = root
+                    .with_instance_base(run)
+                    .with_quad_base(quad_base)
+                    .with_scroll(scroll_offset);
+                let narrowed = crate::paint::instance::scrolled_scissor(
+                    payload.scroll_clip(),
+                    scroll,
+                    scissor,
+                );
+                if let Some(rect) = narrowed {
+                    if rect[0] >= rect[2] || rect[1] >= rect[3] {
+                        continue;
+                    }
+                    encoder.setScissorRect(scissor_rect(rect));
+                }
+                unsafe {
+                    encoder.setRenderPipelineState(pipeline.quad_run());
+                    encoder.setVertexBytes_length_atIndex(
+                        NonNull::from(uniform.words()).cast::<c_void>(),
+                        ROOT_UNIFORM_BYTES,
+                        2,
+                    );
+                    encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        MTLPrimitiveType::Triangle,
+                        0usize,
+                        6 * quads as usize,
+                        1usize,
                         0usize,
                     );
                 }

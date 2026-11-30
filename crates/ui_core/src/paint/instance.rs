@@ -79,10 +79,78 @@ const _: () = {
     assert!(offset_of!(GpuPrimitive, clip_rect) == 112);
 };
 
+pub(crate) const GLYPH_RUN_BYTES: usize = 40;
+
+pub(crate) const GLYPH_QUAD_BYTES: usize = 20;
+
+pub(crate) const GLYPH_RUN_META_CLIP_INDEX_MASK: u32 = 0xFFFF;
+
+pub(crate) const GLYPH_RUN_META_CLIP_DEPTH_SHIFT: u32 = 16;
+
+pub(crate) const GLYPH_RUN_META_CLIP_DEPTH_MASK: u32 = 0xFF;
+
+#[cfg(any(debug_assertions, test))]
+pub(crate) const GLYPH_RUN_META_FLAGS_SHIFT: u32 = 24;
+
+pub(crate) const GLYPH_RUN_META_QUAD_COUNT_WORD: usize = 1;
+
+pub(crate) const GLYPH_RUN_META_QUAD_COUNT_MASK: u32 = 0xFFFF;
+
+#[cfg(any(debug_assertions, test))]
+pub(crate) const GLYPH_QUAD_COMPONENT_MASK: u32 = 0xFF;
+
+pub(crate) const GLYPH_QUAD_H_SHIFT: u32 = 8;
+
+pub(crate) const GLYPH_QUAD_PAGE_SHIFT: u32 = 16;
+
+pub(crate) const GLYPH_QUAD_FLAGS_SHIFT: u32 = 24;
+
+pub(crate) const GLYPH_QUAD_FLAG_COLOR: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct GpuGlyphRun {
+    pub color: [f32; 4],
+    pub clip_rect: [f32; 4],
+    pub meta: [u32; 2],
+}
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<GpuGlyphRun>() == GLYPH_RUN_BYTES);
+    assert!(align_of::<GpuGlyphRun>() == 4);
+    assert!(offset_of!(GpuGlyphRun, color) == 0);
+    assert!(offset_of!(GpuGlyphRun, clip_rect) == 16);
+    assert!(offset_of!(GpuGlyphRun, meta) == 32);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct GpuGlyphQuad {
+    pub x: f32,
+    pub y: f32,
+    pub uv: [u16; 4],
+    pub wh_page_flags: u32,
+}
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<GpuGlyphQuad>() == GLYPH_QUAD_BYTES);
+    assert!(align_of::<GpuGlyphQuad>() == 4);
+    assert!(offset_of!(GpuGlyphQuad, x) == 0);
+    assert!(offset_of!(GpuGlyphQuad, y) == 4);
+    assert!(offset_of!(GpuGlyphQuad, uv) == 8);
+    assert!(offset_of!(GpuGlyphQuad, wh_page_flags) == 16);
+};
+
 pub(crate) const KIND_QUAD: f32 = 0.0;
+#[cfg(any(debug_assertions, test))]
 pub(crate) const KIND_GLYPH: f32 = 1.0;
 pub(crate) const KIND_IMAGE: f32 = 2.0;
 pub(crate) const KIND_SHADOW: f32 = 3.0;
+#[cfg(any(debug_assertions, test))]
 pub(crate) const KIND_COLOR_GLYPH: f32 = 8.0;
 
 pub(crate) const GRADIENT_NONE: f32 = 0.0;
@@ -126,6 +194,20 @@ impl ClipKind {
             Self::Rounded => CLIP_KIND_ROUNDED as u32,
         }
     }
+}
+
+#[cfg(any(debug_assertions, test))]
+static LEGACY_GLYPH_INSTANCES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_legacy_glyph_instances(legacy: bool) {
+    LEGACY_GLYPH_INSTANCES.store(legacy, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(debug_assertions, test))]
+fn legacy_glyph_instances() -> bool {
+    LEGACY_GLYPH_INSTANCES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +255,13 @@ pub(crate) enum FrameOp {
         bounds: DeviceRect,
         scroll: u32,
     },
+    GlyphRun {
+        run: u32,
+        quad_base: u32,
+        quads: u32,
+        bounds: DeviceRect,
+        scroll: u32,
+    },
     Geometry {
         index: u32,
         clip_index: u32,
@@ -184,13 +273,15 @@ pub(crate) enum FrameOp {
 impl FrameOp {
     pub(crate) fn bounds(self) -> DeviceRect {
         match self {
-            Self::Instances { bounds, .. } | Self::Geometry { bounds, .. } => bounds,
+            Self::Instances { bounds, .. }
+            | Self::GlyphRun { bounds, .. }
+            | Self::Geometry { bounds, .. } => bounds,
         }
     }
 
     pub(crate) fn scroll(self) -> u32 {
         match self {
-            Self::Instances { scroll, .. } => scroll,
+            Self::Instances { scroll, .. } | Self::GlyphRun { scroll, .. } => scroll,
             Self::Geometry { .. } => 0,
         }
     }
@@ -229,9 +320,12 @@ fn run_bounds(instances: &[GpuPrimitive]) -> DeviceRect {
 }
 
 fn instance_bounds(primitive: &GpuPrimitive) -> Option<DeviceRect> {
-    let (Some(extent), Some(clip)) = (instance_extent(primitive), clip_extent(primitive)) else {
-        return None;
-    };
+    quad_bounds(primitive.bounds, primitive.params0[3], primitive.clip_rect)
+}
+
+fn quad_bounds(bounds: [f32; 4], pad: f32, clip_rect: [f32; 4]) -> Option<DeviceRect> {
+    let extent = extent_of(bounds[0], bounds[1], bounds[2], bounds[3], pad)?;
+    let clip = clip_extent_of(clip_rect)?;
     let x0 = extent[0].max(clip[0]);
     let y0 = extent[1].max(clip[1]);
     let x1 = extent[2].min(clip[2]);
@@ -258,18 +352,11 @@ fn bounds_of_aabb(aabb: [f32; 4]) -> DeviceRect {
     }
 }
 
-fn instance_extent(primitive: &GpuPrimitive) -> Option<[i32; 4]> {
-    let [x, y, w, h] = primitive.bounds;
-    let pad = primitive.params0[3];
-    extent_of(x, y, w, h, pad)
-}
-
 fn is_unclipped(clip_rect: [f32; 4]) -> bool {
     clip_rect[2] >= 1.0e30 && clip_rect[3] >= 1.0e30
 }
 
-fn clip_extent(primitive: &GpuPrimitive) -> Option<[i32; 4]> {
-    let clip_rect = primitive.clip_rect;
+fn clip_extent_of(clip_rect: [f32; 4]) -> Option<[i32; 4]> {
     if clip_rect.iter().any(|value| value.is_nan()) {
         return None;
     }
@@ -313,6 +400,10 @@ struct LaneSegment {
     scroll: u32,
     start: u32,
     end: u32,
+    run_start: u32,
+    run_end: u32,
+    quad_start: u32,
+    quad_end: u32,
     parts: SmallVec<[LanePart; 2]>,
 }
 
@@ -324,10 +415,36 @@ impl LaneSegment {
     fn len(&self) -> u32 {
         self.end - self.start
     }
+
+    fn run_range(&self) -> std::ops::Range<u32> {
+        self.run_start..self.run_end
+    }
+
+    fn quad_range(&self) -> std::ops::Range<u32> {
+        self.quad_start..self.quad_end
+    }
+
+    fn run_len(&self) -> u32 {
+        self.run_end - self.run_start
+    }
+
+    fn quad_len(&self) -> u32 {
+        self.quad_end - self.quad_start
+    }
 }
 
 enum LanePart {
-    Instances { len: u32, bounds: DeviceRect },
+    Instances {
+        len: u32,
+        bounds: DeviceRect,
+    },
+    Glyphs {
+        run_offset: u32,
+        run_len: u32,
+        quad_offset: u32,
+        quad_len: u32,
+        bounds: DeviceRect,
+    },
     Geometry(Box<LaneGeometry>),
 }
 
@@ -392,11 +509,21 @@ pub(crate) struct InstanceBuffer {
     free: Vec<std::ops::Range<u32>>,
     used: u32,
     drawn: u32,
+    runs: Vec<GpuGlyphRun>,
+    free_runs: Vec<std::ops::Range<u32>>,
+    used_runs: u32,
+    drawn_runs: u32,
+    quads: Vec<GpuGlyphQuad>,
+    free_quads: Vec<std::ops::Range<u32>>,
+    used_quads: u32,
+    drawn_quads: u32,
     clips: Vec<ClipChain>,
     geometry: Vec<GeometryDrawGpu>,
     ops: Vec<FrameOp>,
     segments: Vec<Option<Box<LaneSegment>>>,
     changed: ChangeSet,
+    changed_runs: ChangeSet,
+    changed_quads: ChangeSet,
 }
 
 #[derive(Clone, Debug)]
@@ -472,19 +599,30 @@ impl GeometryDrawGpu {
 
 impl InstanceBuffer {
     fn new() -> Self {
+        let empty = || ChangeSet {
+            ranges: Vec::new(),
+            sorted: true,
+        };
         let mut buffer = Self {
             instances: Vec::with_capacity(256),
             free: Vec::new(),
             used: 0,
             drawn: 0,
+            runs: Vec::new(),
+            free_runs: Vec::new(),
+            used_runs: 0,
+            drawn_runs: 0,
+            quads: Vec::new(),
+            free_quads: Vec::new(),
+            used_quads: 0,
+            drawn_quads: 0,
             clips: Vec::with_capacity(8),
             geometry: Vec::with_capacity(8),
             ops: Vec::with_capacity(16),
             segments: Vec::new(),
-            changed: ChangeSet {
-                ranges: Vec::new(),
-                sorted: true,
-            },
+            changed: empty(),
+            changed_runs: empty(),
+            changed_quads: empty(),
         };
         buffer.clips.push(CLIP_SENTINEL);
         buffer
@@ -495,19 +633,35 @@ impl InstanceBuffer {
         self.free.clear();
         self.used = 0;
         self.drawn = 0;
+        self.runs.clear();
+        self.free_runs.clear();
+        self.used_runs = 0;
+        self.drawn_runs = 0;
+        self.quads.clear();
+        self.free_quads.clear();
+        self.used_quads = 0;
+        self.drawn_quads = 0;
         self.clips.clear();
         self.clips.push(CLIP_SENTINEL);
         self.geometry.clear();
         self.ops.clear();
         self.segments.clear();
         self.changed.clear();
+        self.changed_runs.clear();
+        self.changed_quads.clear();
     }
 
     #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn instance_kinds(&self) -> Vec<f32> {
-        self.instances
+    pub(crate) fn glyph_kinds(&self) -> Vec<f32> {
+        self.quads
             .iter()
-            .map(|instance| instance.params1[2])
+            .map(|quad| {
+                if (quad.wh_page_flags >> GLYPH_QUAD_FLAGS_SHIFT) & GLYPH_QUAD_FLAG_COLOR != 0 {
+                    KIND_COLOR_GLYPH
+                } else {
+                    KIND_GLYPH
+                }
+            })
             .collect()
     }
 
@@ -515,13 +669,41 @@ impl InstanceBuffer {
         self.drawn as usize
     }
 
+    pub(crate) fn run_len(&self) -> usize {
+        self.drawn_runs as usize
+    }
+
+    pub(crate) fn quad_len(&self) -> usize {
+        self.drawn_quads as usize
+    }
+
     fn account_segment(&mut self, previous: u32, current: u32) {
         debug_assert!(self.drawn >= previous);
         self.drawn = self.drawn.saturating_sub(previous).saturating_add(current);
     }
 
+    fn account_glyphs(&mut self, previous: (u32, u32), current: (u32, u32)) {
+        debug_assert!(self.drawn_runs >= previous.0 && self.drawn_quads >= previous.1);
+        self.drawn_runs = self
+            .drawn_runs
+            .saturating_sub(previous.0)
+            .saturating_add(current.0);
+        self.drawn_quads = self
+            .drawn_quads
+            .saturating_sub(previous.1)
+            .saturating_add(current.1);
+    }
+
     pub(crate) fn instance_count(&self) -> u32 {
         self.used
+    }
+
+    pub(crate) fn run_count(&self) -> u32 {
+        self.used_runs
+    }
+
+    pub(crate) fn quad_count(&self) -> u32 {
+        self.used_quads
     }
 
     #[cfg(all(test, feature = "test-support"))]
@@ -540,6 +722,14 @@ impl InstanceBuffer {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.instances)
+    }
+
+    pub(crate) fn runs_as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.runs)
+    }
+
+    pub(crate) fn quads_as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.quads)
     }
 
     pub(crate) fn ops(&self) -> &[FrameOp] {
@@ -568,8 +758,18 @@ impl InstanceBuffer {
         self.changed.merged()
     }
 
+    pub(crate) fn changes_runs(&mut self) -> &[std::ops::Range<u32>] {
+        self.changed_runs.merged()
+    }
+
+    pub(crate) fn changes_quads(&mut self) -> &[std::ops::Range<u32>] {
+        self.changed_quads.merged()
+    }
+
     pub(crate) fn clear_changes(&mut self) {
         self.changed.clear();
+        self.changed_runs.clear();
+        self.changed_quads.clear();
     }
 
     #[cfg(feature = "test-support")]
@@ -588,48 +788,42 @@ impl InstanceBuffer {
     }
 
     fn allocate(&mut self, len: u32) -> std::ops::Range<u32> {
-        if len == 0 {
-            return self.used..self.used;
-        }
-        for index in 0..self.free.len() {
-            let range = self.free[index].clone();
-            if range.end - range.start < len {
-                continue;
-            }
-            let start = range.start;
-            if range.end - start > len {
-                self.free[index] = start + len..range.end;
-            } else {
-                self.free.remove(index);
-            }
-            return start..start + len;
-        }
-        let start = self.used;
-        self.used += len;
+        let range = allocate_range(&mut self.free, &mut self.used, len);
         if self.instances.len() < self.used as usize {
             self.instances
                 .resize(self.used as usize, bytemuck::Zeroable::zeroed());
         }
-        start..start + len
+        range
+    }
+
+    fn allocate_runs(&mut self, len: u32) -> std::ops::Range<u32> {
+        let range = allocate_range(&mut self.free_runs, &mut self.used_runs, len);
+        if self.runs.len() < self.used_runs as usize {
+            self.runs
+                .resize(self.used_runs as usize, bytemuck::Zeroable::zeroed());
+        }
+        range
+    }
+
+    fn allocate_quads(&mut self, len: u32) -> std::ops::Range<u32> {
+        let range = allocate_range(&mut self.free_quads, &mut self.used_quads, len);
+        if self.quads.len() < self.used_quads as usize {
+            self.quads
+                .resize(self.used_quads as usize, bytemuck::Zeroable::zeroed());
+        }
+        range
     }
 
     fn release(&mut self, range: std::ops::Range<u32>) {
-        if range.is_empty() {
-            return;
-        }
-        let mut index = 0;
-        while index < self.free.len() && self.free[index].start < range.start {
-            index += 1;
-        }
-        self.free.insert(index, range);
-        if index + 1 < self.free.len() && self.free[index].end == self.free[index + 1].start {
-            let next = self.free.remove(index + 1);
-            self.free[index].end = next.end;
-        }
-        if index > 0 && self.free[index - 1].end == self.free[index].start {
-            let current = self.free.remove(index);
-            self.free[index - 1].end = current.end;
-        }
+        release_range(&mut self.free, range);
+    }
+
+    fn release_runs(&mut self, range: std::ops::Range<u32>) {
+        release_range(&mut self.free_runs, range);
+    }
+
+    fn release_quads(&mut self, range: std::ops::Range<u32>) {
+        release_range(&mut self.free_quads, range);
     }
 
     fn write_instances(&mut self, range: std::ops::Range<u32>, source: &[GpuPrimitive]) {
@@ -638,10 +832,110 @@ impl InstanceBuffer {
         self.changed.push(range);
     }
 
-    fn needs_compaction(&self) -> bool {
-        let free: u32 = self.free.iter().map(|range| range.end - range.start).sum();
-        free >= 64 && free * 4 >= self.used
+    fn write_runs(&mut self, range: std::ops::Range<u32>, source: &[GpuGlyphRun]) {
+        debug_assert_eq!(range.len(), source.len());
+        self.runs[range.start as usize..range.end as usize].copy_from_slice(source);
+        self.changed_runs.push(range);
     }
+
+    fn write_quads(&mut self, range: std::ops::Range<u32>, source: &[GpuGlyphQuad]) {
+        debug_assert_eq!(range.len(), source.len());
+        self.quads[range.start as usize..range.end as usize].copy_from_slice(source);
+        self.changed_quads.push(range);
+    }
+
+    fn needs_compaction(&self) -> bool {
+        compaction_due(&self.free, self.used)
+            || compaction_due(&self.free_runs, self.used_runs)
+            || compaction_due(&self.free_quads, self.used_quads)
+    }
+}
+
+fn allocate_range(
+    free: &mut Vec<std::ops::Range<u32>>,
+    used: &mut u32,
+    len: u32,
+) -> std::ops::Range<u32> {
+    if len == 0 {
+        return *used..*used;
+    }
+    for index in 0..free.len() {
+        let range = free[index].clone();
+        if range.end - range.start < len {
+            continue;
+        }
+        let start = range.start;
+        if range.end - start > len {
+            free[index] = start + len..range.end;
+        } else {
+            free.remove(index);
+        }
+        return start..start + len;
+    }
+    let start = *used;
+    *used += len;
+    start..start + len
+}
+
+fn release_range(free: &mut Vec<std::ops::Range<u32>>, range: std::ops::Range<u32>) {
+    if range.is_empty() {
+        return;
+    }
+    let mut index = 0;
+    while index < free.len() && free[index].start < range.start {
+        index += 1;
+    }
+    free.insert(index, range);
+    if index + 1 < free.len() && free[index].end == free[index + 1].start {
+        let next = free.remove(index + 1);
+        free[index].end = next.end;
+    }
+    if index > 0 && free[index - 1].end == free[index].start {
+        let current = free.remove(index);
+        free[index - 1].end = current.end;
+    }
+}
+
+fn compaction_due(free: &[std::ops::Range<u32>], used: u32) -> bool {
+    let free: u32 = free.iter().map(|range| range.end - range.start).sum();
+    free >= 64 && free * 4 >= used
+}
+
+#[inline(never)]
+fn write_glyph_arenas(
+    buffer: &mut InstanceBuffer,
+    segment: &mut LaneSegment,
+    existed: bool,
+    run_len: u32,
+    quad_len: u32,
+    runs: &[GpuGlyphRun],
+    quads: &[GpuGlyphQuad],
+) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+    let run_range = if existed && segment.run_len() == run_len {
+        let range = segment.run_range();
+        buffer.write_runs(range.clone(), runs);
+        range
+    } else {
+        if existed {
+            buffer.release_runs(segment.run_range());
+        }
+        let range = buffer.allocate_runs(run_len);
+        buffer.write_runs(range.clone(), runs);
+        range
+    };
+    let quad_range = if existed && segment.quad_len() == quad_len {
+        let range = segment.quad_range();
+        buffer.write_quads(range.clone(), quads);
+        range
+    } else {
+        if existed {
+            buffer.release_quads(segment.quad_range());
+        }
+        let range = buffer.allocate_quads(quad_len);
+        buffer.write_quads(range.clone(), quads);
+        range
+    };
+    (run_range, quad_range)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -765,6 +1059,12 @@ const CLIP_SENTINEL: ClipChain = ClipChain {
     corner_radius: [0.0; 4],
 };
 
+struct LaneSet<'a> {
+    lanes: &'a [crate::paint::scene::LaneId],
+    order: &'a [crate::paint::scene::LaneId],
+    rebuild_ops: bool,
+}
+
 pub(crate) struct InstanceEncoder {
     buffer: InstanceBuffer,
     state: ClipState,
@@ -773,6 +1073,8 @@ pub(crate) struct InstanceEncoder {
     colors: crate::paint::color::ResolveCache,
     scale: Option<DevicePixelRatio>,
     scratch: Vec<GpuPrimitive>,
+    scratch_runs: Vec<GpuGlyphRun>,
+    scratch_quads: Vec<GpuGlyphQuad>,
     scratch_parts: SmallVec<[LanePart; 2]>,
     encoded_lanes: usize,
     encoded_geometry_chunks: usize,
@@ -795,6 +1097,8 @@ impl InstanceEncoder {
             colors: crate::paint::color::ResolveCache::new(),
             scale: None,
             scratch: Vec::with_capacity(64),
+            scratch_runs: Vec::new(),
+            scratch_quads: Vec::new(),
             scratch_parts: SmallVec::new(),
             encoded_lanes: 0,
             encoded_geometry_chunks: 0,
@@ -859,138 +1163,17 @@ impl InstanceEncoder {
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<(), EngineError> {
-        let Self {
-            buffer,
-            state,
-            saved,
-            chains,
-            colors,
-            scratch,
-            scratch_parts,
-            image_layers,
-            encoded_lanes,
-            encoded_geometry_chunks,
-            reused_segments,
-            written_bytes,
-            scanned_lanes,
-            ..
-        } = self;
-        *scanned_lanes = order.len();
-        let mut ops = std::mem::take(&mut buffer.ops);
-        ops.clear();
-        let mut geometry_ops = std::mem::take(&mut buffer.geometry);
-        geometry_ops.clear();
-        let mut group = OpGroup::new();
-        for lane_id in order {
-            let slot = lane_id.slot() as usize;
-            let mut previous_len = buffer
-                .segments
-                .get(slot)
-                .and_then(Option::as_ref)
-                .map_or(0, |segment| segment.len());
-            let stale = buffer.segments.get(slot).is_some_and(|entry| {
-                entry
-                    .as_ref()
-                    .is_some_and(|segment| segment.generation != lane_id.generation())
-            });
-            if stale && let Some(old) = buffer.segments[slot].take() {
-                buffer.release(old.range());
-                buffer.account_segment(previous_len, 0);
-                previous_len = 0;
-            }
-            let Some((version, primitives)) = source.lane_state(*lane_id) else {
-                continue;
-            };
-            let scroll_slot = source.lane_scroll(*lane_id);
-            let geometry_chunk = source.lane_geometry_chunk(*lane_id);
-            let reusable = buffer
-                .segments
-                .get(slot)
-                .and_then(Option::as_ref)
-                .is_some_and(|segment| segment.version == version && segment.scroll == scroll_slot);
-            if reusable {
-                *reused_segments += 1;
-            } else {
-                scratch.clear();
-                scratch_parts.clear();
-                {
-                    let mut lane = LaneEncoder {
-                        instances: scratch,
-                        parts: scratch_parts,
-                        clips: &mut buffer.clips,
-                        chains,
-                        state,
-                        saved,
-                        scale,
-                        resolver,
-                        colors,
-                        geometry,
-                        chunk_scope: geometry_chunk,
-                        emitted_geometry_chunks: 0,
-                        run_start: 0,
-                        image_layers: *image_layers,
-                    };
-                    lane.encode_lane(primitives, geometry_chunk)?;
-                    *encoded_geometry_chunks += lane.emitted_geometry_chunks;
-                }
-                let len = scratch.len() as u32;
-                let previous = buffer.segments.get_mut(slot).and_then(Option::take);
-                let (mut segment, range) = match previous {
-                    Some(old) if old.len() == len => {
-                        let range = old.range();
-                        buffer.write_instances(range.clone(), scratch);
-                        (old, range)
-                    }
-                    Some(old) => {
-                        buffer.release(old.range());
-                        let range = buffer.allocate(len);
-                        buffer.write_instances(range.clone(), scratch);
-                        (old, range)
-                    }
-                    None => {
-                        let range = buffer.allocate(len);
-                        buffer.write_instances(range.clone(), scratch);
-                        (
-                            Box::new(LaneSegment {
-                                generation: lane_id.generation(),
-                                version,
-                                scroll: scroll_slot,
-                                start: 0,
-                                end: 0,
-                                parts: SmallVec::new(),
-                            }),
-                            range,
-                        )
-                    }
-                };
-                segment.generation = lane_id.generation();
-                segment.version = version;
-                segment.scroll = scroll_slot;
-                segment.start = range.start;
-                segment.end = range.start + len;
-                segment.parts.clear();
-                std::mem::swap(&mut segment.parts, scratch_parts);
-                if buffer.segments.len() <= slot {
-                    buffer.segments.resize_with(slot + 1, || None);
-                }
-                buffer.segments[slot] = Some(segment);
-                buffer.account_segment(previous_len, len);
-                *encoded_lanes += 1;
-                *written_bytes += len as usize * 128;
-            }
-            if let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                && segment.generation == lane_id.generation()
-            {
-                append_segment_ops(&mut ops, &mut geometry_ops, &mut group, segment);
-            }
-        }
-        flush_group(&mut ops, &mut group);
-        buffer.ops = ops;
-        buffer.geometry = geometry_ops;
-        if *encoded_lanes == 0 && *reused_segments > 0 && buffer.needs_compaction() {
-            compact(buffer, order);
-            build_ops(buffer, order);
-        }
+        self.encode_lanes(
+            source,
+            LaneSet {
+                lanes: order,
+                order,
+                rebuild_ops: true,
+            },
+            scale,
+            resolver,
+            geometry,
+        )?;
         Ok(())
     }
 
@@ -1003,6 +1186,41 @@ impl InstanceEncoder {
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<(), EngineError> {
+        let ops_stale = self.encode_lanes(
+            source,
+            LaneSet {
+                lanes: changed,
+                order,
+                rebuild_ops: false,
+            },
+            scale,
+            resolver,
+            geometry,
+        )?;
+        if ops_stale {
+            build_ops(&mut self.buffer, order);
+        }
+        if self.encoded_lanes == 0 && !order.is_empty() && self.buffer.needs_compaction() {
+            compact(&mut self.buffer, order);
+            build_ops(&mut self.buffer, order);
+        }
+        self.reused_segments = order.len().saturating_sub(self.encoded_lanes);
+        Ok(())
+    }
+
+    fn encode_lanes<S: LaneSource>(
+        &mut self,
+        source: &S,
+        set: LaneSet<'_>,
+        scale: DevicePixelRatio,
+        resolver: ColorResolver,
+        geometry: &dyn GeometryLookup,
+    ) -> Result<bool, EngineError> {
+        let LaneSet {
+            lanes,
+            order,
+            rebuild_ops,
+        } = set;
         let mut ops_stale = false;
         {
             let Self {
@@ -1012,31 +1230,50 @@ impl InstanceEncoder {
                 chains,
                 colors,
                 scratch,
+                scratch_runs,
+                scratch_quads,
                 scratch_parts,
                 image_layers,
                 encoded_lanes,
                 encoded_geometry_chunks,
+                reused_segments,
                 written_bytes,
                 scanned_lanes,
                 ..
             } = self;
-            *scanned_lanes = changed.len();
-            for lane_id in changed {
+            *scanned_lanes = lanes.len();
+            let mut ops = if rebuild_ops {
+                let mut ops = std::mem::take(&mut buffer.ops);
+                ops.clear();
+                ops
+            } else {
+                Vec::new()
+            };
+            let mut geometry_ops = if rebuild_ops {
+                let mut geometry = std::mem::take(&mut buffer.geometry);
+                geometry.clear();
+                geometry
+            } else {
+                Vec::new()
+            };
+            let mut group = OpGroup::new();
+            for lane_id in lanes {
                 let slot = lane_id.slot() as usize;
-                let mut previous_len = buffer
-                    .segments
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .map_or(0, |segment| segment.len());
-                let stale = buffer.segments.get(slot).is_some_and(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|segment| segment.generation != lane_id.generation())
-                });
+                let previous = buffer.segments.get(slot).and_then(Option::as_ref);
+                let mut previous_len = previous.map_or(0, |segment| segment.len());
+                let mut previous_runs = previous.map_or(0, |segment| segment.run_len());
+                let mut previous_quads = previous.map_or(0, |segment| segment.quad_len());
+                let stale =
+                    previous.is_some_and(|segment| segment.generation != lane_id.generation());
                 if stale && let Some(old) = buffer.segments[slot].take() {
                     buffer.release(old.range());
+                    buffer.release_runs(old.run_range());
+                    buffer.release_quads(old.quad_range());
                     buffer.account_segment(previous_len, 0);
+                    buffer.account_glyphs((previous_runs, previous_quads), (0, 0));
                     previous_len = 0;
+                    previous_runs = 0;
+                    previous_quads = 0;
                     ops_stale = true;
                 }
                 let Some((version, primitives)) = source.lane_state(*lane_id) else {
@@ -1052,23 +1289,43 @@ impl InstanceEncoder {
                         segment.version == version && segment.scroll == scroll_slot
                     });
                 if reusable {
+                    *reused_segments += 1;
+                    if rebuild_ops
+                        && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
+                        && segment.generation == lane_id.generation()
+                    {
+                        append_segment_ops(
+                            &mut ops,
+                            &mut geometry_ops,
+                            &mut group,
+                            segment,
+                            &buffer.runs,
+                        );
+                    }
                     continue;
                 }
-                let previous_range = buffer
-                    .segments
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .map(|segment| segment.range());
-                let previous_scroll = buffer
-                    .segments
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .map(|segment| segment.scroll);
+                let previous_ranges =
+                    buffer
+                        .segments
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .map(|segment| {
+                            (
+                                segment.range(),
+                                segment.run_range(),
+                                segment.quad_range(),
+                                segment.scroll,
+                            )
+                        });
                 scratch.clear();
+                scratch_runs.clear();
+                scratch_quads.clear();
                 scratch_parts.clear();
                 {
                     let mut lane = LaneEncoder {
                         instances: scratch,
+                        runs: scratch_runs,
+                        quads: scratch_quads,
                         parts: scratch_parts,
                         clips: &mut buffer.clips,
                         chains,
@@ -1086,48 +1343,70 @@ impl InstanceEncoder {
                     lane.encode_lane(primitives, geometry_chunk)?;
                     *encoded_geometry_chunks += lane.emitted_geometry_chunks;
                 }
-                let parts_unchanged = buffer
-                    .segments
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|segment| parts_equal(&segment.parts, scratch_parts));
-                ops_stale |= !parts_unchanged;
-                ops_stale |= previous_scroll != Some(scroll_slot);
+                if !rebuild_ops {
+                    let parts_unchanged = previous_ranges.is_some()
+                        && buffer
+                            .segments
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|segment| parts_equal(&segment.parts, scratch_parts));
+                    ops_stale |= !parts_unchanged;
+                }
                 let len = scratch.len() as u32;
+                let run_len = scratch_runs.len() as u32;
+                let quad_len = scratch_quads.len() as u32;
                 let previous = buffer.segments.get_mut(slot).and_then(Option::take);
-                let (mut segment, range) = match previous {
-                    Some(old) if old.len() == len => {
-                        let range = old.range();
-                        buffer.write_instances(range.clone(), scratch);
-                        (old, range)
+                let existed = previous.is_some();
+                let mut segment = previous.unwrap_or_else(|| {
+                    Box::new(LaneSegment {
+                        generation: lane_id.generation(),
+                        version,
+                        scroll: scroll_slot,
+                        start: 0,
+                        end: 0,
+                        run_start: 0,
+                        run_end: 0,
+                        quad_start: 0,
+                        quad_end: 0,
+                        parts: SmallVec::new(),
+                    })
+                });
+                let inst_range = if existed && segment.len() == len {
+                    let range = segment.range();
+                    buffer.write_instances(range.clone(), scratch);
+                    range
+                } else {
+                    if existed {
+                        buffer.release(segment.range());
                     }
-                    Some(old) => {
-                        buffer.release(old.range());
-                        let range = buffer.allocate(len);
-                        buffer.write_instances(range.clone(), scratch);
-                        (old, range)
-                    }
-                    None => {
-                        let range = buffer.allocate(len);
-                        buffer.write_instances(range.clone(), scratch);
-                        (
-                            Box::new(LaneSegment {
-                                generation: lane_id.generation(),
-                                version,
-                                scroll: scroll_slot,
-                                start: 0,
-                                end: 0,
-                                parts: SmallVec::new(),
-                            }),
-                            range,
-                        )
-                    }
+                    let range = buffer.allocate(len);
+                    buffer.write_instances(range.clone(), scratch);
+                    range
+                };
+                let glyphs =
+                    run_len != 0 || quad_len != 0 || previous_runs != 0 || previous_quads != 0;
+                let (run_range, quad_range) = if glyphs {
+                    write_glyph_arenas(
+                        buffer,
+                        &mut segment,
+                        existed,
+                        run_len,
+                        quad_len,
+                        scratch_runs,
+                        scratch_quads,
+                    )
+                } else {
+                    (segment.run_range(), segment.quad_range())
                 };
                 segment.generation = lane_id.generation();
                 segment.version = version;
                 segment.scroll = scroll_slot;
-                segment.start = range.start;
-                segment.end = range.start + len;
+                segment.start = inst_range.start;
+                segment.end = inst_range.start + len;
+                segment.run_start = run_range.start;
+                segment.run_end = run_range.start + run_len;
+                segment.quad_start = quad_range.start;
+                segment.quad_end = quad_range.start + quad_len;
                 segment.parts.clear();
                 std::mem::swap(&mut segment.parts, scratch_parts);
                 if buffer.segments.len() <= slot {
@@ -1135,20 +1414,43 @@ impl InstanceEncoder {
                 }
                 buffer.segments[slot] = Some(segment);
                 buffer.account_segment(previous_len, len);
+                buffer.account_glyphs((previous_runs, previous_quads), (run_len, quad_len));
                 *encoded_lanes += 1;
-                *written_bytes += len as usize * 128;
-                ops_stale |= previous_range.as_ref() != Some(&range);
+                *written_bytes += len as usize * core::mem::size_of::<GpuPrimitive>()
+                    + run_len as usize * GLYPH_RUN_BYTES
+                    + quad_len as usize * GLYPH_QUAD_BYTES;
+                if !rebuild_ops {
+                    ops_stale |= previous_ranges.is_none_or(|(inst, runs, quads, scroll)| {
+                        inst != inst_range
+                            || runs != run_range
+                            || quads != quad_range
+                            || scroll != scroll_slot
+                    });
+                }
+                if rebuild_ops
+                    && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
+                    && segment.generation == lane_id.generation()
+                {
+                    append_segment_ops(
+                        &mut ops,
+                        &mut geometry_ops,
+                        &mut group,
+                        segment,
+                        &buffer.runs,
+                    );
+                }
+            }
+            if rebuild_ops {
+                flush_group(&mut ops, &mut group);
+                buffer.ops = ops;
+                buffer.geometry = geometry_ops;
+                if *encoded_lanes == 0 && *reused_segments > 0 && buffer.needs_compaction() {
+                    compact(buffer, order);
+                    build_ops(buffer, order);
+                }
             }
         }
-        if ops_stale {
-            build_ops(&mut self.buffer, order);
-        }
-        if self.encoded_lanes == 0 && !order.is_empty() && self.buffer.needs_compaction() {
-            compact(&mut self.buffer, order);
-            build_ops(&mut self.buffer, order);
-        }
-        self.reused_segments = order.len().saturating_sub(self.encoded_lanes);
-        Ok(())
+        Ok(ops_stale)
     }
 
     pub(crate) fn release_lane(&mut self, lane: crate::paint::scene::LaneId) {
@@ -1160,7 +1462,11 @@ impl InstanceEncoder {
         });
         if matches && let Some(segment) = self.buffer.segments[slot].take() {
             self.buffer.release(segment.range());
+            self.buffer.release_runs(segment.run_range());
+            self.buffer.release_quads(segment.quad_range());
             self.buffer.account_segment(segment.len(), 0);
+            self.buffer
+                .account_glyphs((segment.run_len(), segment.quad_len()), (0, 0));
         }
     }
 
@@ -1219,6 +1525,8 @@ impl InstanceEncoder {
     fn self_check(&self, order: &[crate::paint::scene::LaneId]) {
         let buffer = &self.buffer;
         let mut covered = 0usize;
+        let mut covered_runs = 0usize;
+        let mut covered_quads = 0usize;
         for op in &buffer.ops {
             match *op {
                 FrameOp::Instances { start, len, .. } => {
@@ -1228,6 +1536,36 @@ impl InstanceEncoder {
                         (start as usize) + (len as usize) <= buffer.instances.len(),
                         "FrameOp::Instances out of range"
                     );
+                }
+                FrameOp::GlyphRun {
+                    run,
+                    quad_base,
+                    quads,
+                    ..
+                } => {
+                    debug_assert!(
+                        (run as usize) < buffer.runs.len(),
+                        "FrameOp::GlyphRun run index out of range"
+                    );
+                    let header = buffer.runs[run as usize];
+                    let count = header.meta[GLYPH_RUN_META_QUAD_COUNT_WORD]
+                        & GLYPH_RUN_META_QUAD_COUNT_MASK;
+                    let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
+                    debug_assert!(count > 0, "FrameOp::GlyphRun must carry at least one quad");
+                    debug_assert_eq!(
+                        count, quads,
+                        "FrameOp::GlyphRun quad count must match its run"
+                    );
+                    debug_assert!(
+                        (quad_base as usize) + count as usize <= buffer.quads.len(),
+                        "FrameOp::GlyphRun quad range out of range"
+                    );
+                    debug_assert!(
+                        (clip_index as usize) < buffer.clips.len(),
+                        "FrameOp::GlyphRun clip index out of range"
+                    );
+                    covered_runs += 1;
+                    covered_quads += count as usize;
                 }
                 FrameOp::Geometry {
                     index,
@@ -1263,7 +1601,11 @@ impl InstanceEncoder {
             );
         }
         let mut live = 0usize;
+        let mut live_runs = 0usize;
+        let mut live_quads = 0usize;
         let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        let mut run_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        let mut quad_ranges: Vec<std::ops::Range<u32>> = Vec::new();
         for (slot, entry) in buffer.segments.iter().enumerate() {
             let Some(segment) = entry.as_deref() else {
                 continue;
@@ -1277,21 +1619,52 @@ impl InstanceEncoder {
                 (segment.end as usize) <= buffer.instances.len(),
                 "segment {slot} escapes the instance arena"
             );
-            let parts_len: u32 = segment
-                .parts
-                .iter()
-                .map(|part| match part {
-                    LanePart::Instances { len, .. } => *len,
-                    LanePart::Geometry(_) => 0,
-                })
-                .sum();
+            debug_assert!(
+                (segment.run_end as usize) <= buffer.runs.len(),
+                "segment {slot} escapes the glyph run arena"
+            );
+            debug_assert!(
+                (segment.quad_end as usize) <= buffer.quads.len(),
+                "segment {slot} escapes the glyph quad arena"
+            );
+            let mut parts_len = 0u32;
+            let mut parts_runs = 0u32;
+            let mut parts_quads = 0u32;
+            for part in &segment.parts {
+                match part {
+                    LanePart::Instances { len, .. } => parts_len += *len,
+                    LanePart::Glyphs {
+                        run_len, quad_len, ..
+                    } => {
+                        parts_runs += *run_len;
+                        parts_quads += *quad_len;
+                    }
+                    LanePart::Geometry(_) => {}
+                }
+            }
             debug_assert_eq!(
                 parts_len,
                 segment.len(),
                 "segment {slot} parts disagree with its length"
             );
+            debug_assert_eq!(
+                parts_runs,
+                segment.run_len(),
+                "segment {slot} glyph parts disagree with its run range"
+            );
+            debug_assert_eq!(
+                parts_quads,
+                segment.quad_len(),
+                "segment {slot} glyph parts disagree with its quad range"
+            );
             if !segment.range().is_empty() {
                 ranges.push(segment.range());
+            }
+            if !segment.run_range().is_empty() {
+                run_ranges.push(segment.run_range());
+            }
+            if !segment.quad_range().is_empty() {
+                quad_ranges.push(segment.quad_range());
             }
         }
         for lane_id in order {
@@ -1300,14 +1673,85 @@ impl InstanceEncoder {
                 && segment.generation == lane_id.generation()
             {
                 live += segment.len() as usize;
+                live_runs += segment.run_len() as usize;
+                live_quads += segment.quad_len() as usize;
             }
         }
         debug_assert_eq!(covered, live, "FrameOp must cover every live instance");
-        ranges.sort_unstable_by_key(|range| range.start);
-        for pair in ranges.windows(2) {
+        debug_assert_eq!(
+            covered_runs, live_runs,
+            "FrameOp must cover every live glyph run exactly once"
+        );
+        debug_assert_eq!(
+            covered_quads, live_quads,
+            "FrameOp must cover every live glyph quad exactly once"
+        );
+        for ranges in [&mut ranges, &mut run_ranges, &mut quad_ranges] {
+            ranges.sort_unstable_by_key(|range| range.start);
+            for pair in ranges.windows(2) {
+                debug_assert!(
+                    pair[0].end <= pair[1].start,
+                    "arena segments must not overlap"
+                );
+            }
+        }
+        for (index, header) in buffer.runs.iter().enumerate() {
             debug_assert!(
-                pair[0].end <= pair[1].start,
-                "instance segments must not overlap"
+                header.color.iter().all(|value| value.is_finite()),
+                "glyph run {index} color must be finite"
+            );
+            debug_assert!(
+                header.clip_rect.iter().all(|value| value.is_finite()),
+                "glyph run {index} clip rect must be finite"
+            );
+            let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
+            let clip_depth = (header.meta[0] >> GLYPH_RUN_META_CLIP_DEPTH_SHIFT)
+                & GLYPH_RUN_META_CLIP_DEPTH_MASK;
+            debug_assert!(
+                (clip_index as usize) < buffer.clips.len(),
+                "glyph run {index} clip index out of range"
+            );
+            let mut depth = 0usize;
+            let mut cursor = clip_index as usize;
+            while cursor != 0 {
+                depth += 1;
+                debug_assert!(
+                    depth <= MAX_CLIP_ITEMS as usize,
+                    "glyph run {index} clip chain longer than MAX_CLIP_ITEMS"
+                );
+                cursor = buffer.clips[cursor]
+                    .parent
+                    .map_or(0, |parent| parent.index());
+            }
+            debug_assert_eq!(
+                depth, clip_depth as usize,
+                "glyph run {index} clip depth must match the chain length"
+            );
+            debug_assert_eq!(
+                header.meta[0] >> GLYPH_RUN_META_FLAGS_SHIFT,
+                0,
+                "glyph run {index} meta flags are reserved and must stay 0"
+            );
+            debug_assert_eq!(
+                header.meta[GLYPH_RUN_META_QUAD_COUNT_WORD] & !GLYPH_RUN_META_QUAD_COUNT_MASK,
+                0,
+                "glyph run {index} quad count must fit its 16-bit field"
+            );
+        }
+        for (index, quad) in buffer.quads.iter().enumerate() {
+            debug_assert!(
+                quad.x.is_finite() && quad.y.is_finite(),
+                "glyph quad {index} origin must be finite"
+            );
+            debug_assert!(
+                ((quad.wh_page_flags >> GLYPH_QUAD_PAGE_SHIFT) & GLYPH_QUAD_COMPONENT_MASK)
+                    < crate::paint::atlas::MAX_GLYPH_PAGES as u32,
+                "glyph quad {index} page out of range"
+            );
+            debug_assert_eq!(
+                (quad.wh_page_flags >> GLYPH_QUAD_FLAGS_SHIFT) & !GLYPH_QUAD_FLAG_COLOR,
+                0,
+                "glyph quad {index} flags must only use known bits"
             );
         }
         for (index, chain) in buffer.clips.iter().enumerate() {
@@ -1399,6 +1843,7 @@ fn append_segment_ops(
     geometry: &mut Vec<GeometryDrawGpu>,
     group: &mut OpGroup,
     segment: &LaneSegment,
+    runs: &[GpuGlyphRun],
 ) {
     let mut cursor = segment.start;
     let mut lane_counted = false;
@@ -1431,6 +1876,30 @@ fn append_segment_ops(
                 group.bounds = group.bounds.union(*bounds);
                 cursor += *len;
             }
+            LanePart::Glyphs {
+                run_offset,
+                run_len,
+                quad_offset,
+                bounds,
+                ..
+            } => {
+                flush_group(ops, group);
+                let run_base = segment.run_start + run_offset;
+                let mut quad = segment.quad_start + quad_offset;
+                for index in 0..*run_len {
+                    let run = run_base + index;
+                    let count = runs[run as usize].meta[GLYPH_RUN_META_QUAD_COUNT_WORD]
+                        & GLYPH_RUN_META_QUAD_COUNT_MASK;
+                    ops.push(FrameOp::GlyphRun {
+                        run,
+                        quad_base: quad,
+                        quads: count,
+                        bounds: *bounds,
+                        scroll: segment.scroll,
+                    });
+                    quad += count;
+                }
+            }
             LanePart::Geometry(part) => {
                 flush_group(ops, group);
                 let index = geometry.len() as u32;
@@ -1460,7 +1929,7 @@ fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId])
         if segment.generation != lane_id.generation() {
             continue;
         }
-        append_segment_ops(&mut ops, &mut geometry, &mut group, segment);
+        append_segment_ops(&mut ops, &mut geometry, &mut group, segment, &buffer.runs);
     }
     flush_group(&mut ops, &mut group);
     buffer.ops = ops;
@@ -1483,6 +1952,28 @@ fn parts_equal(previous: &[LanePart], current: &[LanePart]) -> bool {
                         bounds: new_bounds,
                     },
                 ) => old_len == new_len && old_bounds == new_bounds,
+                (
+                    LanePart::Glyphs {
+                        run_offset: old_run_offset,
+                        run_len: old_run_len,
+                        quad_offset: old_quad_offset,
+                        quad_len: old_quad_len,
+                        bounds: old_bounds,
+                    },
+                    LanePart::Glyphs {
+                        run_offset: new_run_offset,
+                        run_len: new_run_len,
+                        quad_offset: new_quad_offset,
+                        quad_len: new_quad_len,
+                        bounds: new_bounds,
+                    },
+                ) => {
+                    old_run_offset == new_run_offset
+                        && old_run_len == new_run_len
+                        && old_quad_offset == new_quad_offset
+                        && old_quad_len == new_quad_len
+                        && old_bounds == new_bounds
+                }
                 _ => false,
             })
 }
@@ -1503,9 +1994,13 @@ fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
 
 fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
     let mut packed: Vec<GpuPrimitive> = Vec::with_capacity(buffer.instances.len());
-    let mut starts: Vec<(usize, u32)> = Vec::with_capacity(order.len());
+    let mut packed_runs: Vec<GpuGlyphRun> = Vec::with_capacity(buffer.runs.len());
+    let mut packed_quads: Vec<GpuGlyphQuad> = Vec::with_capacity(buffer.quads.len());
+    let mut starts: Vec<(usize, u32, u32, u32)> = Vec::with_capacity(order.len());
     let mut seen: Vec<bool> = vec![false; buffer.segments.len()];
     let mut cursor = 0u32;
+    let mut run_cursor = 0u32;
+    let mut quad_cursor = 0u32;
     for lane_id in order {
         let slot = lane_id.slot() as usize;
         let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref) else {
@@ -1516,9 +2011,17 @@ fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
         }
         let range = segment.range();
         packed.extend_from_slice(&buffer.instances[range.start as usize..range.end as usize]);
-        starts.push((slot, cursor));
+        let run_range = segment.run_range();
+        packed_runs
+            .extend_from_slice(&buffer.runs[run_range.start as usize..run_range.end as usize]);
+        let quad_range = segment.quad_range();
+        packed_quads
+            .extend_from_slice(&buffer.quads[quad_range.start as usize..quad_range.end as usize]);
+        starts.push((slot, cursor, run_cursor, quad_cursor));
         seen[slot] = true;
         cursor += segment.len();
+        run_cursor += segment.run_len();
+        quad_cursor += segment.quad_len();
     }
     for (live, entry) in seen.iter().zip(buffer.segments.iter_mut()) {
         if !*live {
@@ -1531,17 +2034,43 @@ fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
     buffer
         .instances
         .resize(buffer.used as usize, bytemuck::Zeroable::zeroed());
+    buffer.runs.clear();
+    buffer.runs.extend_from_slice(&packed_runs);
+    buffer.used_runs = run_cursor;
+    buffer
+        .runs
+        .resize(buffer.used_runs as usize, bytemuck::Zeroable::zeroed());
+    buffer.quads.clear();
+    buffer.quads.extend_from_slice(&packed_quads);
+    buffer.used_quads = quad_cursor;
+    buffer
+        .quads
+        .resize(buffer.used_quads as usize, bytemuck::Zeroable::zeroed());
     buffer.free.clear();
-    for (slot, start) in starts {
+    buffer.free_runs.clear();
+    buffer.free_quads.clear();
+    for (slot, start, run_start, quad_start) in starts {
         if let Some(segment) = buffer.segments[slot].as_mut() {
             let len = segment.len();
             segment.start = start;
             segment.end = start + len;
+            let run_len = segment.run_len();
+            segment.run_start = run_start;
+            segment.run_end = run_start + run_len;
+            let quad_len = segment.quad_len();
+            segment.quad_start = quad_start;
+            segment.quad_end = quad_start + quad_len;
         }
     }
     buffer.changed.clear();
     buffer.changed.push(0..cursor);
+    buffer.changed_runs.clear();
+    buffer.changed_runs.push(0..run_cursor);
+    buffer.changed_quads.clear();
+    buffer.changed_quads.push(0..quad_cursor);
     buffer.drawn = cursor;
+    buffer.drawn_runs = run_cursor;
+    buffer.drawn_quads = quad_cursor;
     debug_assert_eq!(
         buffer.drawn as usize,
         buffer
@@ -1552,10 +2081,32 @@ fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
             .sum::<usize>(),
         "压实后绘制计数必须与保留下来的实例段一致"
     );
+    debug_assert_eq!(
+        buffer.drawn_runs as usize,
+        buffer
+            .segments
+            .iter()
+            .flatten()
+            .map(|segment| segment.run_len() as usize)
+            .sum::<usize>(),
+        "压实后 run 计数必须与保留下来的字形段一致"
+    );
+    debug_assert_eq!(
+        buffer.drawn_quads as usize,
+        buffer
+            .segments
+            .iter()
+            .flatten()
+            .map(|segment| segment.quad_len() as usize)
+            .sum::<usize>(),
+        "压实后 quad 计数必须与保留下来的字形段一致"
+    );
 }
 
 struct LaneEncoder<'a> {
     instances: &'a mut Vec<GpuPrimitive>,
+    runs: &'a mut Vec<GpuGlyphRun>,
+    quads: &'a mut Vec<GpuGlyphQuad>,
     parts: &'a mut SmallVec<[LanePart; 2]>,
     clips: &'a mut Vec<ClipChain>,
     state: &'a mut ClipState,
@@ -1614,9 +2165,18 @@ impl LaneEncoder<'_> {
             Primitive::GlyphRun(run) => {
                 if !run.color.is_transparent() {
                     let color0 = self.colors.resolve(&self.resolver, run.color);
-                    for glyph in &run.glyphs {
-                        self.emit_glyph(color0, glyph, offset);
+                    #[cfg(any(debug_assertions, test))]
+                    {
+                        if legacy_glyph_instances() {
+                            for glyph in &run.glyphs {
+                                self.emit_glyph(color0, glyph, offset);
+                            }
+                        } else {
+                            self.emit_glyphs(color0, &run.glyphs, offset);
+                        }
                     }
+                    #[cfg(not(any(debug_assertions, test)))]
+                    self.emit_glyphs(color0, &run.glyphs, offset);
                 }
             }
             Primitive::Text(_) => {}
@@ -2026,6 +2586,7 @@ impl LaneEncoder<'_> {
         self.instances.push(instance);
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn emit_glyph(
         &mut self,
         color0: LinearPremulRgba,
@@ -2072,6 +2633,101 @@ impl LaneEncoder<'_> {
         };
         self.instances.push(instance);
     }
+
+    fn emit_glyphs(
+        &mut self,
+        color0: LinearPremulRgba,
+        glyphs: &[crate::paint::primitive::PositionedGlyph],
+        offset: LogicalPoint,
+    ) {
+        let clip_rect = self.clip_rect();
+        let quad_base = self.quads.len() as u32;
+        let mut bounds = DeviceRect::default();
+        let mut count = 0u32;
+        for glyph in glyphs {
+            debug_assert!(
+                u32::from(glyph.tile.page) < u32::from(crate::paint::atlas::MAX_GLYPH_PAGES),
+                "glyph atlas tile page {} out of range (MAX_GLYPH_PAGES={})",
+                glyph.tile.page,
+                crate::paint::atlas::MAX_GLYPH_PAGES
+            );
+            debug_assert!(
+                glyph.tile.atlas.is_glyph(),
+                "glyph run tile must come from a glyph atlas"
+            );
+            if glyph.size.is_empty() {
+                continue;
+            }
+            let position =
+                LogicalPoint::new(glyph.position.x + offset.x, glyph.position.y + offset.y);
+            let rect = self
+                .scale
+                .to_device_rect(LogicalRect::from_origin_size(position, glyph.size));
+            let device = device_bounds(rect);
+            let Some(visible) = quad_bounds(device, 0.0, clip_rect) else {
+                continue;
+            };
+            let uv = glyph.tile.uv();
+            let mut quantized = [0u16; 4];
+            for (target, value) in quantized.iter_mut().zip(uv) {
+                let units = (value * f32::from(crate::paint::primitive::GLYPH_UV_UNITS)).round();
+                let quantized_value = u16::try_from(
+                    units.clamp(0.0, f32::from(crate::paint::primitive::GLYPH_UV_UNITS)) as u32,
+                )
+                .unwrap_or(crate::paint::primitive::GLYPH_UV_UNITS);
+                debug_assert!(
+                    (f32::from(quantized_value)
+                        / f32::from(crate::paint::primitive::GLYPH_UV_UNITS)
+                        - value)
+                        .abs()
+                        < 1e-6,
+                    "glyph atlas UV must be representable on the 1/{GLYPH_UV_UNITS} ladder",
+                    GLYPH_UV_UNITS = crate::paint::primitive::GLYPH_UV_UNITS
+                );
+                *target = quantized_value;
+            }
+            let flags = if glyph.tile.atlas == crate::paint::atlas::AtlasKind::ColorGlyph {
+                GLYPH_QUAD_FLAG_COLOR
+            } else {
+                0
+            };
+            let page = u8::try_from(glyph.tile.page).unwrap_or(u8::MAX);
+            self.quads.push(GpuGlyphQuad {
+                x: device[0],
+                y: device[1],
+                uv: quantized,
+                wh_page_flags: u32::from(device[2] as u8)
+                    | (u32::from(device[3] as u8) << GLYPH_QUAD_H_SHIFT)
+                    | (u32::from(page) << GLYPH_QUAD_PAGE_SHIFT)
+                    | (flags << GLYPH_QUAD_FLAGS_SHIFT),
+            });
+            bounds = bounds.union(visible);
+            count += 1;
+        }
+        if count == 0 {
+            self.quads.truncate(quad_base as usize);
+            return;
+        }
+        self.flush_run();
+        let run_index = self.runs.len() as u32;
+        self.runs.push(GpuGlyphRun {
+            color: color0.to_array(),
+            clip_rect,
+            meta: [
+                (self.clip_index() as u32 & GLYPH_RUN_META_CLIP_INDEX_MASK)
+                    | ((self.clip_depth() as u32 & GLYPH_RUN_META_CLIP_DEPTH_MASK)
+                        << GLYPH_RUN_META_CLIP_DEPTH_SHIFT),
+                count,
+            ],
+        });
+        self.parts.push(LanePart::Glyphs {
+            run_offset: run_index,
+            run_len: 1,
+            quad_offset: quad_base,
+            quad_len: count,
+            bounds,
+        });
+    }
 }
 
 fn device_bounds(rect: crate::math::DeviceRect) -> [f32; 4] {
@@ -2104,8 +2760,8 @@ mod tests {
     use super::{
         CLIP_KIND_RECT, CLIP_KIND_ROUNDED, ClipChain, ClipChainId, ClipKind, ClipState,
         DrawIndexedArgs, GRADIENT_HORIZONTAL, GRADIENT_RADIAL, GRADIENT_VERTICAL, GpuPrimitive,
-        InstanceBuffer, InstanceEncoder, KIND_COLOR_GLYPH, KIND_GLYPH, KIND_QUAD, KIND_SHADOW,
-        LaneSource, MAX_CLIP_ITEMS, SHADOW_SIGMA_MIN, SHADOW_SIGMA_SCALE, draw_indexed_params,
+        InstanceBuffer, InstanceEncoder, KIND_QUAD, KIND_SHADOW, LaneSource, MAX_CLIP_ITEMS,
+        SHADOW_SIGMA_MIN, SHADOW_SIGMA_SCALE, draw_indexed_params,
     };
     use crate::{
         error::EngineError,
@@ -2179,6 +2835,8 @@ mod tests {
 
     struct Encoded {
         instances: Vec<GpuPrimitive>,
+        runs: Vec<super::GpuGlyphRun>,
+        quads: Vec<super::GpuGlyphQuad>,
         ops: Vec<super::FrameOp>,
         clips: Vec<ClipChain>,
     }
@@ -2207,6 +2865,8 @@ mod tests {
             .expect("encode");
         Encoded {
             instances: buffer.instances.clone(),
+            runs: buffer.runs.clone(),
+            quads: buffer.quads.clone(),
             clips: buffer.clips.clone(),
             ops: buffer.ops.clone(),
         }
@@ -2222,6 +2882,8 @@ mod tests {
         )?;
         Ok(Encoded {
             instances: buffer.instances.clone(),
+            runs: buffer.runs.clone(),
+            quads: buffer.quads.clone(),
             clips: buffer.clips.clone(),
             ops: buffer.ops.clone(),
         })
@@ -2423,7 +3085,7 @@ mod tests {
             .iter()
             .find(|primitive| primitive.clip_rect[0] > 0.0)
             .expect("被裁剪的 quad");
-        let extent = super::clip_extent(primitive).expect("有限 clip");
+        let extent = super::clip_extent_of(primitive.clip_rect).expect("有限 clip");
         assert_eq!(extent[2], 1801, "右边界必须是 x+w（不是 w）：{extent:?}");
         assert_eq!(extent[3], 1301, "下边界必须是 y+h（不是 h）：{extent:?}");
         let bounds = super::bounds_of_aabb([100.0, 50.0, 900.0, 650.0]);
@@ -3540,11 +4202,30 @@ mod tests {
             }
         });
         let buffer = encode(&scene);
-        assert_eq!(buffer.instances.len(), 2);
-        assert_eq!(buffer.instances[0].params1[2], KIND_GLYPH);
-        assert_eq!(buffer.instances[1].params1[2], KIND_COLOR_GLYPH);
-        assert_eq!(buffer.instances[1].params1[1], 0.0, "彩色字形图集恒第 0 层");
-        assert_eq!(buffer.instances[0].params1[1], 0.0);
+        assert!(buffer.instances.is_empty(), "字形不得再压成 128 B 实例");
+        assert_eq!(buffer.runs.len(), 2);
+        assert_eq!(buffer.quads.len(), 2);
+        assert_eq!(
+            (buffer.quads[0].wh_page_flags >> super::GLYPH_QUAD_FLAGS_SHIFT)
+                & super::GLYPH_QUAD_FLAG_COLOR,
+            0
+        );
+        assert_eq!(
+            (buffer.quads[1].wh_page_flags >> super::GLYPH_QUAD_FLAGS_SHIFT)
+                & super::GLYPH_QUAD_FLAG_COLOR,
+            super::GLYPH_QUAD_FLAG_COLOR
+        );
+        assert_eq!(
+            (buffer.quads[1].wh_page_flags >> super::GLYPH_QUAD_PAGE_SHIFT)
+                & super::GLYPH_QUAD_COMPONENT_MASK,
+            0,
+            "彩色字形图集恒第 0 层"
+        );
+        assert_eq!(
+            (buffer.quads[0].wh_page_flags >> super::GLYPH_QUAD_PAGE_SHIFT)
+                & super::GLYPH_QUAD_COMPONENT_MASK,
+            0
+        );
     }
 
     #[test]
@@ -3574,9 +4255,21 @@ mod tests {
             ));
         });
         let buffer = encode(&scene);
-        for value in buffer.instances[0].bounds {
+        assert!(buffer.instances.is_empty());
+        let quad = buffer.quads[0];
+        for value in [quad.x, quad.y] {
             assert_eq!(value.fract(), 0.0);
         }
+        assert_eq!(
+            quad.wh_page_flags & super::GLYPH_QUAD_COMPONENT_MASK,
+            6,
+            "3 逻辑 × scale 2"
+        );
+        assert_eq!(
+            (quad.wh_page_flags >> super::GLYPH_QUAD_H_SHIFT) & super::GLYPH_QUAD_COMPONENT_MASK,
+            8,
+            "4 逻辑 × scale 2"
+        );
     }
 
     #[test]
@@ -3586,8 +4279,8 @@ mod tests {
             page: 0,
             u0,
             v0: 0.0,
-            u1: u0 + 0.1,
-            v1: 0.1,
+            u1: u0 + 0.125,
+            v1: 0.125,
             generation: 0,
             slot: 0,
             slot_epoch: 0,
@@ -3604,12 +4297,12 @@ mod tests {
                             size: LogicalSize::new(px(2.0), px(2.0)),
                         },
                         PositionedGlyph {
-                            tile: tile(0.1),
+                            tile: tile(0.125),
                             position: LogicalPoint::new(px(2.0), px(0.0)),
                             size: LogicalSize::new(px(2.0), px(2.0)),
                         },
                         PositionedGlyph {
-                            tile: tile(0.2),
+                            tile: tile(0.25),
                             position: LogicalPoint::new(px(4.0), px(0.0)),
                             size: LogicalSize::new(px(2.0), px(2.0)),
                         },
@@ -3618,14 +4311,24 @@ mod tests {
             ));
         });
         let buffer = encode(&scene);
-        assert_eq!(buffer.instances.len(), 3);
+        assert!(buffer.instances.is_empty(), "字形不得再压成 128 B 实例");
+        assert_eq!(buffer.runs.len(), 1, "一个 run = 一个实例");
+        assert_eq!(buffer.quads.len(), 3);
         assert!(
-            buffer.instances.iter().all(|i| i.params1[1] == 0.0),
-            "字形图集恒 1 层：层号必须是 0"
+            buffer
+                .quads
+                .iter()
+                .all(|quad| (quad.wh_page_flags >> super::GLYPH_QUAD_PAGE_SHIFT)
+                    & super::GLYPH_QUAD_COMPONENT_MASK
+                    == 0)
         );
-        assert!(buffer.instances.iter().all(|i| i.params1[2] == KIND_GLYPH));
-        assert_ne!(buffer.instances[0].uv, buffer.instances[1].uv);
-        assert_ne!(buffer.instances[0].bounds, buffer.instances[1].bounds);
+        assert_ne!(buffer.quads[0].uv, buffer.quads[1].uv);
+        assert_ne!(buffer.quads[0].x, buffer.quads[1].x);
+        assert_eq!(
+            buffer.runs[0].meta[super::GLYPH_RUN_META_QUAD_COUNT_WORD]
+                & super::GLYPH_RUN_META_QUAD_COUNT_MASK,
+            3
+        );
     }
 
     #[test]
@@ -4494,6 +5197,48 @@ mod tests {
     }
 
     #[test]
+    fn a_text_free_lane_never_touches_the_glyph_arenas() {
+        let (mut scene, lanes) = grid_scene(8);
+        let store = empty_store();
+        let mut encoder = InstanceEncoder::new();
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("初帧");
+        encoder.buffer_mut().clear_changes();
+
+        let lane = lanes[3];
+        assert!(scene.clear_lane(lane));
+        assert!(scene.push(lane, quad_primitive(solid())));
+        encoder
+            .encode(&scene, scale(), resolver(), &store)
+            .expect("增量帧");
+
+        let buffer = encoder.buffer_mut();
+        assert_eq!(buffer.run_count(), 0, "无文本帧不得占用字形 run 环");
+        assert_eq!(buffer.quad_count(), 0, "无文本帧不得占用字形 quad 环");
+        assert_eq!(buffer.run_len(), 0, "无文本帧不得绘制字形 run");
+        assert_eq!(buffer.quad_len(), 0, "无文本帧不得绘制字形 quad");
+        assert_eq!(
+            buffer.runs.capacity(),
+            0,
+            "无文本帧不得为字形 run 环分配内存"
+        );
+        assert_eq!(
+            buffer.quads.capacity(),
+            0,
+            "无文本帧不得为字形 quad 环分配内存"
+        );
+        assert!(
+            buffer.changes_runs().is_empty(),
+            "无文本帧不得产生字形 run 增量"
+        );
+        assert!(
+            buffer.changes_quads().is_empty(),
+            "无文本帧不得产生字形 quad 增量"
+        );
+    }
+
+    #[test]
     fn a_changed_lane_source_never_scans_the_whole_table() {
         const LANES: usize = 2_048;
         let (mut scene, lanes) = grid_scene(LANES);
@@ -4880,7 +5625,8 @@ mod tests {
             .ops
             .iter()
             .filter_map(|op| match op {
-                super::FrameOp::Instances { bounds, .. } => Some(*bounds),
+                super::FrameOp::Instances { bounds, .. }
+                | super::FrameOp::GlyphRun { bounds, .. } => Some(*bounds),
                 super::FrameOp::Geometry { .. } => None,
             })
             .collect();

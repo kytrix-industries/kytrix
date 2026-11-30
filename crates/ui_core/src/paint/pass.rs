@@ -4255,7 +4255,8 @@ mod tests {
                     .geometry()
                     .get(*index as usize)
                     .map(|draw| (draw.id, *bounds)),
-                crate::paint::instance::FrameOp::Instances { .. } => None,
+                crate::paint::instance::FrameOp::Instances { .. }
+                | crate::paint::instance::FrameOp::GlyphRun { .. } => None,
             })
             .collect()
     }

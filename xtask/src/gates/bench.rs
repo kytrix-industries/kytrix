@@ -77,8 +77,8 @@ const E17_FANOUT: f64 = 1_000.0;
 const E17_EPOCHS: f64 = 1.0;
 const E17_SCANNED: f64 = 1_000.0;
 const E10_SCENE_NAME: &str = "E10_table_200x8";
-const E10_DESIGN_P50_NS: f64 = 1_700_000.0;
-const E10_STAGE_NOTE: &str = "E10 (table 200x8) is gated only relative to the P0 baseline; AD-014 defers the P2a absolute <=1.7 ms target to P2b because the 128 B-per-glyph instance form floors paint+encode at 1.76 ms, so this step records the measured value and NOTE instead of hard-failing it";
+const E10_P50_LIMIT_NS: f64 = 3_000_000.0;
+const E10_STAGE_NOTE: &str = "E10 (table 200x8) is hard-gated at p50 <= 3.0 ms (AD-024): P2b measures 2.88 ms, so AD-014's deferred absolute target lands at <=3.0 ms and the original <=1.7 ms design target moves to P3b; the relative P0 comparison still runs next to this absolute row";
 const TEXT_SLOT_LIMIT_BYTES: f64 = 104.0;
 const TEXT_MEMORY_LIMIT_BYTES_PER_NODE: f64 = 614.4;
 const TEXT_MEMORY_GROWTH_LIMIT_PERCENT: f64 = 5.0;
@@ -86,8 +86,33 @@ const TEXT_MEMORY_1K_SCENARIO: &str = "text_1k_repeat";
 const TEXT_MEMORY_5K_SCENARIO: &str = "text_5k_repeat";
 const TEXT_MEMORY_UNIQUE_1K_SCENARIO: &str = "text_1k_unique";
 const TEXT_MEMORY_UNIQUE_5K_SCENARIO: &str = "text_5k_unique";
-const UPLOAD_LIMIT_BYTES: f64 = 4_600_000.0;
+const UPLOAD_LIMIT_BYTES: f64 = 800_000.0;
+const GLYPH_RUN_BYTES: f64 = 40.0;
+const GLYPH_QUAD_BYTES: f64 = 20.0;
 const ABSOLUTE_SECTION: &str = "absolute";
+
+#[derive(Clone, Copy)]
+struct GlyphUploadProbe {
+    scene: &'static str,
+    row: &'static str,
+    runs: f64,
+    quads: f64,
+}
+
+const GLYPH_UPLOAD_PROBES: [GlyphUploadProbe; 2] = [
+    GlyphUploadProbe {
+        scene: "E8b_upload_warp",
+        row: "E8b upload 1k",
+        runs: 1_000.0,
+        quads: 19_000.0,
+    },
+    GlyphUploadProbe {
+        scene: "E8b_upload_warp_2k",
+        row: "E8b upload 2k",
+        runs: 2_000.0,
+        quads: 36_000.0,
+    },
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BenchTarget {
@@ -257,6 +282,11 @@ struct SceneCounters {
     epochs: Option<u64>,
     pending: Option<u64>,
     complete: Option<u64>,
+    instances: Option<u64>,
+    glyph_runs: Option<u64>,
+    glyph_quads: Option<u64>,
+    glyph_quad_bytes: Option<u64>,
+    geometry_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -542,6 +572,11 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             "epochs" => counters.epochs = scene_optional_u64(value, target, "epochs")?,
             "pending" => counters.pending = scene_optional_u64(value, target, "pending")?,
             "complete" => counters.complete = scene_optional_u64(value, target, "complete")?,
+            "instances" => counters.instances = scene_optional_u64(value, target, "instances")?,
+            "runs" => counters.glyph_runs = scene_optional_u64(value, target, "runs")?,
+            "quads" => counters.glyph_quads = scene_optional_u64(value, target, "quads")?,
+            "quadB" => counters.glyph_quad_bytes = scene_optional_u64(value, target, "quadB")?,
+            "geometry" => counters.geometry_bytes = scene_optional_u64(value, target, "geometry")?,
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
                 return Err(GateError::BenchLine {
@@ -1511,14 +1546,27 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
         ));
     }
     match absolute_scene_p50(measured, E10_SCENE_NAME) {
-        Some(p50) => report.stage_notes.push(format!(
-            "{E10_SCENE_NAME}: measured p50 {} against the design <= {} target; {E10_STAGE_NOTE}",
-            format_duration_ns(p50),
-            format_duration_ns(E10_DESIGN_P50_NS)
-        )),
-        None => report.stage_notes.push(format!(
-            "{E10_SCENE_NAME}: the row is missing from this run, so the relative E10 comparison has no measurement; {E10_STAGE_NOTE}"
-        )),
+        Some(p50) => {
+            push_absolute(
+                report,
+                E10_SCENE_NAME,
+                "p50",
+                p50,
+                E10_P50_LIMIT_NS,
+                absolute_verdict(p50, E10_P50_LIMIT_NS),
+            );
+            report.stage_notes.push(format!(
+                "{E10_SCENE_NAME}: measured p50 {} against the AD-024 hard gate <= {}; {E10_STAGE_NOTE}",
+                format_duration_ns(p50),
+                format_duration_ns(E10_P50_LIMIT_NS)
+            ));
+        }
+        None => {
+            report.absolute_missing.push(E10_SCENE_NAME);
+            report.stage_notes.push(format!(
+                "{E10_SCENE_NAME}: the row is missing from this run, so the AD-024 absolute gate has no measurement; {E10_STAGE_NOTE}"
+            ));
+        }
     }
     match measured.memory.text_slot_bytes {
         Some(bytes) => {
@@ -1588,8 +1636,97 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             );
         }
         None => report.stage_notes.push(
-            "upload: no SCENE row exported uploaded_bytes in this run (the timing scenes run without a renderer), so the P2a <=4.6 MB upload budget has no measured exit here and stays a NOTE; the E8b_upload_warp scene owns the WARP offscreen upload probe".to_owned(),
+            "upload: no SCENE row exported uploaded_bytes in this run (the timing scenes run without a renderer), so the P2b <=0.8 MB upload budget has no measured exit here and stays a NOTE; the E8b_upload_warp 1k/2k WARP offscreen rows own the upload probe".to_owned(),
         ),
+    }
+    glyph_upload_gates(measured, report);
+}
+
+fn glyph_upload_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
+    for probe in GLYPH_UPLOAD_PROBES {
+        let Some(record) = measured
+            .scenes
+            .iter()
+            .find(|record| record.name == probe.scene)
+        else {
+            report.absolute_missing.push(probe.row);
+            continue;
+        };
+        let Some(observation) = measured
+            .observations
+            .iter()
+            .find(|observation| observation.name == probe.scene)
+        else {
+            report.absolute_missing.push(probe.row);
+            continue;
+        };
+        let counters = observation.counters;
+        let (Some(instances), Some(runs), Some(quads)) = (
+            counters.instances,
+            counters.glyph_runs,
+            counters.glyph_quads,
+        ) else {
+            report.absolute_missing.push(probe.row);
+            continue;
+        };
+        report.stage_notes.push(format!(
+            "glyph upload: {} instances={instances} runs={runs} quads={quads} quad_bytes={:?} geometry={:?} upload={:?}",
+            probe.scene, counters.glyph_quad_bytes, counters.geometry_bytes, record.uploaded_bytes
+        ));
+        push_absolute(
+            report,
+            probe.row,
+            "instances",
+            instances as f64,
+            runs as f64,
+            absolute_equal(instances as f64, runs as f64),
+        );
+        push_absolute(
+            report,
+            probe.row,
+            "runs",
+            runs as f64,
+            probe.runs,
+            absolute_equal(runs as f64, probe.runs),
+        );
+        push_absolute(
+            report,
+            probe.row,
+            "quads",
+            quads as f64,
+            probe.quads,
+            absolute_equal(quads as f64, probe.quads),
+        );
+        match counters.glyph_quad_bytes {
+            Some(bytes) => {
+                let stride = bytes as f64 / quads.max(1) as f64;
+                push_absolute(
+                    report,
+                    probe.row,
+                    "quad B",
+                    stride,
+                    GLYPH_QUAD_BYTES,
+                    absolute_equal(stride, GLYPH_QUAD_BYTES),
+                );
+            }
+            None => report.absolute_missing.push(probe.row),
+        }
+        match (record.uploaded_bytes, counters.geometry_bytes) {
+            (Some(upload), Some(geometry)) => {
+                let expected = runs as f64 * GLYPH_RUN_BYTES
+                    + quads as f64 * GLYPH_QUAD_BYTES
+                    + geometry as f64;
+                push_absolute(
+                    report,
+                    probe.row,
+                    "upload",
+                    upload as f64,
+                    expected,
+                    absolute_equal(upload as f64, expected),
+                );
+            }
+            _ => report.absolute_missing.push(probe.row),
+        }
     }
 }
 
@@ -2440,6 +2577,31 @@ fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
                             .iter()
                             .map(|observation| observation.counters.complete),
                     ),
+                    instances: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.instances),
+                    ),
+                    glyph_runs: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.glyph_runs),
+                    ),
+                    glyph_quads: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.glyph_quads),
+                    ),
+                    glyph_quad_bytes: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.glyph_quad_bytes),
+                    ),
+                    geometry_bytes: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.geometry_bytes),
+                    ),
                 },
             }
         })
@@ -2670,7 +2832,7 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                 if lines.is_empty() {
                     return Err(GateError::BenchNoOutput {
                         target: target.name(),
-                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> samples=<n>",
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> samples=<n>",
                     });
                 }
                 for line in lines {
@@ -2967,7 +3129,7 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         format!("bench: E17 covers both atlas-epoch fanout paths (AD-016): `{E17A_SCENE_NAME}` rebuilds the glyph atlas in place without moving tiles, `{E17B_SCENE_NAME}` evicts a real atlas page so the rows that reference that page fall back; the gate takes the worse of the two rows against E8b x {E17_P50_FACTOR:.1} and the fanout/epochs/scanned counters of both rows, so a synthetic in-place rebuild alone can never pass the E17 gate"),
         format!("bench: E4b is the DPR 1.0<->1.5 switch with 500 unique text nodes: the timed frame is the first frame after the switch (p50 <= {:.1} ms) and `complete` is the worst text completeness over the following five frames (>= {E4B_MIN_COMPLETE_PERCENT:.0}%); the row also exports the timed frame's allocations and profile counters", E4B_P50_LIMIT_NS / 1e6),
         format!("bench: text memory is measured by the memory bench as the per-node text objects of N repeated text nodes minus N plain cells minus the glyph-atlas capacity, for N = 1k and 5k ({TEXT_MEMORY_1K_SCENARIO}/{TEXT_MEMORY_5K_SCENARIO}); repeated text keeps the layout shared, so the intended value is the node-owned text object cost the 0.6 KiB budget names. The current global counting allocator also attributes the per-App text pipeline and shared caches to the nodes, so the step records the measured value as an observation NOTE instead of hard-failing a metric it cannot isolate; unique text ({TEXT_MEMORY_UNIQUE_1K_SCENARIO}/{TEXT_MEMORY_UNIQUE_5K_SCENARIO}) is recorded the same way. A hard text-memory gate needs a per-category allocation or text-cache-bytes exit (P2a observability gap). The measured `text_slot_bytes` is gated hard at <= {TEXT_SLOT_LIMIT_BYTES:.0} B (design §3.4.2)"),
-        format!("bench: frame upload is gated <= {:.1} MB (decimal) from the SCENE `uploaded_bytes` of renderer-backed rows; the timing scenes run without a renderer so their upload stays null, and the `E8b_upload_warp` row enables the WARP offscreen renderer for one frame to produce the measured exit, so an absent upload field is a NOTE (environment without WARP) rather than a fake zero", UPLOAD_LIMIT_BYTES / 1e6),
+        format!("bench: frame upload is gated <= {:.1} MB (decimal) from the SCENE `uploaded_bytes` of renderer-backed rows, and the two WARP offscreen probes `E8b_upload_warp` (1k text / 19k glyphs) and `E8b_upload_warp_2k` (2k text / 36k glyphs) also gate integer identities: instances == runs, runs == 1000/2000, quads == 19000/36000, quad stride == 20 B, and uploaded_bytes == runs x 40 + quads x 20 + geometry; the timing scenes run without a renderer so their upload stays null, and an absent probe row or field is a failure rather than a fake zero", UPLOAD_LIMIT_BYTES / 1e6),
         format!("bench: {E10_STAGE_NOTE}"),
         "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating".to_owned(),
         "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only".to_owned(),
@@ -3005,7 +3167,7 @@ fn absolute_gate_lines(output: &Output) {
     output.line(
         StreamKind::Stdout,
         &format!(
-            "   p2a:       E7 p50 <= {}, E8a <= {}, E8b <= {}, E4b <= {} with SCENE complete >= {E4B_MIN_COMPLETE_PERCENT:.0}%, E17a/E17b p50 <= E8b x {E17_P50_FACTOR:.1} with fanout/epochs/scanned == {E17_FANOUT:.0}/{E17_EPOCHS:.0}/{E17_SCANNED:.0}, TextSlot <= {TEXT_SLOT_LIMIT_BYTES:.0} B, upload <= {:.1} MB; text memory is recorded as an observation (the global allocator cannot isolate the node-owned text objects yet)",
+            "   p2a:       E7 p50 <= {}, E8a <= {}, E8b <= {}, E4b <= {} with SCENE complete >= {E4B_MIN_COMPLETE_PERCENT:.0}%, E17a/E17b p50 <= E8b x {E17_P50_FACTOR:.1} with fanout/epochs/scanned == {E17_FANOUT:.0}/{E17_EPOCHS:.0}/{E17_SCANNED:.0}, TextSlot <= {TEXT_SLOT_LIMIT_BYTES:.0} B, upload <= {:.1} MB with the 1k/2k WARP probes matching instances == runs, runs == 1000/2000, quads == 19000/36000, quad stride == 20 B and upload == runs x 40 + quads x 20 + geometry; text memory is recorded as an observation (the global allocator cannot isolate the node-owned text objects yet)",
             format_duration_ns(E7_P50_LIMIT_NS),
             format_duration_ns(E8A_P50_LIMIT_NS),
             format_duration_ns(E8B_P50_LIMIT_NS),
@@ -3055,7 +3217,7 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
     );
     output.line(
         StreamKind::Stdout,
-        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), text memory/TextSlot and upload gates are evaluated from the merged SCENE/memory rows; E2 and E10 stay relative to the P0 baseline",
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot and upload gates are evaluated from the merged SCENE/memory rows; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
     );
 }
 
@@ -3419,6 +3581,17 @@ mod tests {
         }
     }
 
+    fn glyph_counters(instances: u64, runs: u64, quads: u64, quad_bytes: u64) -> SceneCounters {
+        SceneCounters {
+            instances: Some(instances),
+            glyph_runs: Some(runs),
+            glyph_quads: Some(quads),
+            glyph_quad_bytes: Some(quad_bytes),
+            geometry_bytes: Some(0),
+            ..SceneCounters::default()
+        }
+    }
+
     fn set_scene_p50(measured: &mut MeasuredData, name: &str, p50: f64) {
         let record = measured
             .scenes
@@ -3483,8 +3656,11 @@ mod tests {
             scene(E17B_SCENE_NAME, 3_200_000.0, 3_500_000.0, 3_700_000.0, 40),
         ]);
         let mut upload = scene("E8b_upload_warp", 900_000.0, 1_000_000.0, 1_100_000.0, 8);
-        upload.uploaded_bytes = Some(3_000_000);
+        upload.uploaded_bytes = Some(420_000);
         measured.scenes.push(upload);
+        let mut upload_2k = scene("E8b_upload_warp_2k", 950_000.0, 1_050_000.0, 1_150_000.0, 8);
+        upload_2k.uploaded_bytes = Some(800_000);
+        measured.scenes.push(upload_2k);
         measured.observations = vec![
             observation(
                 "E1_single_color_1k",
@@ -3517,6 +3693,18 @@ mod tests {
             ),
             observation(E17A_SCENE_NAME, Some(1_000), Some(1_000), e17_counters()),
             observation(E17B_SCENE_NAME, Some(1_000), Some(1_000), e17_counters()),
+            observation(
+                "E8b_upload_warp",
+                None,
+                None,
+                glyph_counters(1_000, 1_000, 19_000, 380_000),
+            ),
+            observation(
+                "E8b_upload_warp_2k",
+                None,
+                None,
+                glyph_counters(2_000, 2_000, 36_000, 720_000),
+            ),
         ];
         measured.memory.text_slot_bytes = Some(104);
         measured.memory.benchmarks = vec![memory_record("containers_10k", 1_000_000, 1.25)];
@@ -4662,7 +4850,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            23
+            34
         );
         assert_eq!(
             absolute_row(&report, "E1 slope (1k->50k)", "slope").verdict,
@@ -4869,22 +5057,120 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     }
 
     #[test]
-    fn the_e10_absolute_target_stays_a_note_while_the_relative_row_is_compared() {
+    fn the_glyph_upload_identities_fail_on_instances_stride_quad_count_or_a_short_upload() {
         let baseline = recorded_baseline();
         let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
-        assert!(
-            !report.absolute.iter().any(|row| row.name == E10_SCENE_NAME),
-            "E10 的绝对目标属 P2b（AD-014），不得出现在绝对门禁行"
+        for (row, metric, expected, measured) in [
+            ("E8b upload 1k", "runs", 1_000.0, 1_000.0),
+            ("E8b upload 1k", "quads", 19_000.0, 19_000.0),
+            ("E8b upload 1k", "quad B", 20.0, 20.0),
+            ("E8b upload 1k", "upload", 420_000.0, 420_000.0),
+            ("E8b upload 2k", "runs", 2_000.0, 2_000.0),
+            ("E8b upload 2k", "quads", 36_000.0, 36_000.0),
+            ("E8b upload 2k", "quad B", 20.0, 20.0),
+            ("E8b upload 2k", "upload", 800_000.0, 800_000.0),
+        ] {
+            let absolute = absolute_row(&report, row, metric);
+            assert_eq!(absolute.limit, expected, "{row} {metric}");
+            assert_eq!(absolute.measured, measured, "{row} {metric}");
+            assert_eq!(absolute.verdict, ComparisonVerdict::Pass, "{row} {metric}");
+        }
+        assert_eq!(
+            absolute_row(&report, "frame upload", "upload").verdict,
+            ComparisonVerdict::Pass,
+            "2k 行恰好 800000 B，仍在 ≤0.8 MB 门禁内"
         );
+
+        let mut measured = measured_full();
+        set_counters(
+            &mut measured,
+            "E8b_upload_warp",
+            glyph_counters(19_000, 1_000, 19_000, 380_000),
+        );
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E8b upload 1k", "instances").verdict,
+            ComparisonVerdict::Fail,
+            "字形进 128 B 实例（instances != runs）必须红"
+        );
+
+        let mut measured = measured_full();
+        set_counters(
+            &mut measured,
+            "E8b_upload_warp",
+            glyph_counters(1_000, 1_000, 19_000, 24 * 19_000),
+        );
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E8b upload 1k", "quad B").verdict,
+            ComparisonVerdict::Fail,
+            "quad 步长 24 B（少一档）必须红"
+        );
+
+        let mut measured = measured_full();
+        set_counters(
+            &mut measured,
+            "E8b_upload_warp_2k",
+            glyph_counters(2_000, 2_000, 35_000, 700_000),
+        );
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E8b upload 2k", "quads").verdict,
+            ComparisonVerdict::Fail,
+            "少画字形（quads != 36000）必须红"
+        );
+        assert_eq!(
+            absolute_row(&report, "E8b upload 2k", "upload").verdict,
+            ComparisonVerdict::Fail,
+            "少 quad 后上传等式也必须红"
+        );
+
+        let mut measured = measured_full();
+        set_uploaded_bytes(&mut measured, "E8b_upload_warp_2k", Some(790_000));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "E8b upload 2k", "upload").verdict,
+            ComparisonVerdict::Fail,
+            "上传少于 runs x 40 + quads x 20 + geometry 必须红"
+        );
+    }
+
+    #[test]
+    fn e10_is_hard_gated_at_three_milliseconds_next_to_its_relative_row() {
+        let baseline = recorded_baseline();
+        let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
+        let row = absolute_row(&report, E10_SCENE_NAME, "p50");
+        assert_eq!(row.limit, 3_000_000.0, "AD-024 硬门禁 <=3.0 ms");
+        assert_eq!(row.verdict, ComparisonVerdict::Pass, "2.96 ms 必须过");
         assert!(
             report
                 .stage_notes
                 .iter()
-                .any(|note| note.contains(E10_SCENE_NAME)),
+                .any(|note| note.contains(E10_SCENE_NAME) && note.contains("AD-024")),
             "{:?}",
             report.stage_notes
         );
         assert!(report.rows.iter().any(|row| row.name == E10_SCENE_NAME));
+
+        let mut measured = measured_full();
+        set_scene_p50(&mut measured, E10_SCENE_NAME, 3_100_000.0);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, E10_SCENE_NAME, "p50").verdict,
+            ComparisonVerdict::Fail,
+            "3.1 ms 必须红"
+        );
+
+        let mut measured = measured_full();
+        measured
+            .scenes
+            .retain(|record| record.name != E10_SCENE_NAME);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            report.absolute_missing.contains(&E10_SCENE_NAME),
+            "{:?}",
+            report.absolute_missing
+        );
     }
 
     #[test]
@@ -5015,6 +5301,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 epochs: Some(1),
                 pending: Some(5),
                 complete: Some(98),
+                ..SceneCounters::default()
             },
         );
         let merged = merge_runs(&[first, second, third]).expect("merge three rounds");

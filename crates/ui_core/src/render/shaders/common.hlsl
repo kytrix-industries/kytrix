@@ -17,6 +17,7 @@
 #define KYTRIX_SHADOW_SIGMA_SCALE 0.5
 #define KYTRIX_SHADOW_SIGMA_MIN 0.35
 #define KYTRIX_AA_INSIDE -65536.0
+#define KYTRIX_GLYPH_UV_UNITS 2048.0
 
 struct FrameUniform {
     float4 viewport;
@@ -50,13 +51,58 @@ struct GpuPrimitive {
     float4 clip_rect;
 };
 
+struct GpuGlyphRun {
+    float2 color_lo;
+    float2 color_hi;
+    float2 clip_lo;
+    float2 clip_hi;
+    uint2  meta;
+};
+
+struct GpuGlyphQuad {
+    float x;
+    float y;
+    uint  uv01;
+    uint  uv23;
+    uint  wh_page_flags;
+};
+
+struct GlyphQuadData {
+    float2 origin;
+    float2 size;
+    float2 uv_lo;
+    float2 uv_hi;
+    uint   page;
+    uint   color;
+};
+
 StructuredBuffer<GpuPrimitive> instances : register(t0);
 StructuredBuffer<ClipEntry> clips : register(t1);
+StructuredBuffer<GpuGlyphRun> glyph_runs : register(t2);
+StructuredBuffer<GpuGlyphQuad> glyph_quads : register(t3);
 
-Texture2DArray<float>  glyph_atlas : register(t2);
-Texture2DArray<float4> image_atlas : register(t3);
-Texture2DArray<float4> color_glyph_atlas : register(t4);
+Texture2DArray<float>  glyph_atlas : register(t4);
+Texture2DArray<float4> image_atlas : register(t5);
+Texture2DArray<float4> color_glyph_atlas : register(t6);
 SamplerState           atlas_sampler : register(s0);
+
+
+float glyph_uv_unit(uint value) {
+    return float(value) / KYTRIX_GLYPH_UV_UNITS;
+}
+
+GlyphQuadData glyph_quad(uint index) {
+    GpuGlyphQuad quad = glyph_quads[index];
+    GlyphQuadData data;
+    data.origin = float2(quad.x, quad.y);
+    data.size = float2(float(quad.wh_page_flags & 0xFFu),
+                       float((quad.wh_page_flags >> 8) & 0xFFu));
+    data.uv_lo = float2(glyph_uv_unit(quad.uv01 & 0xFFFFu), glyph_uv_unit(quad.uv01 >> 16));
+    data.uv_hi = float2(glyph_uv_unit(quad.uv23 & 0xFFFFu), glyph_uv_unit(quad.uv23 >> 16));
+    data.page = (quad.wh_page_flags >> 16) & 0xFFu;
+    data.color = (quad.wh_page_flags >> 24) & 0x1u;
+    return data;
+}
 
 
 float2 to_ndc(float2 world_px) {

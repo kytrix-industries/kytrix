@@ -192,6 +192,11 @@ pub struct FrameMetrics {
     pub atlas_epoch_bumps: Option<u32>,
     pub text_pending: Option<u32>,
     pub text_complete: Option<u32>,
+    pub instances: Option<u32>,
+    pub glyph_runs: Option<u32>,
+    pub glyph_quads: Option<u32>,
+    pub glyph_quad_bytes: Option<u64>,
+    pub geometry_bytes: Option<u64>,
 }
 
 impl FrameMetrics {
@@ -209,6 +214,11 @@ impl FrameMetrics {
             paint_emitted: profile.paint_emitted,
             atlas_fanout: profile.atlas_fanout,
             atlas_epoch_bumps: profile.atlas_epoch_bumps,
+            instances: profile.instances,
+            glyph_runs: profile.glyph_runs,
+            glyph_quads: profile.glyph_quads,
+            glyph_quad_bytes: profile.glyph_quad_bytes_uploaded,
+            geometry_bytes: profile.geometry_uploaded_bytes,
             ..Self::default()
         }
     }
@@ -305,7 +315,7 @@ impl Reporter {
                 },
             );
             println!(
-                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} samples={}",
+                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} samples={}",
                 row.label,
                 row.summary.p50_ns,
                 row.summary.p95_ns,
@@ -319,6 +329,11 @@ impl Reporter {
                 format_machine_option(row.metrics.atlas_epoch_bumps.map(u64::from)),
                 format_machine_option(row.metrics.text_pending.map(u64::from)),
                 format_machine_option(row.metrics.text_complete.map(u64::from)),
+                format_machine_option(row.metrics.instances.map(u64::from)),
+                format_machine_option(row.metrics.glyph_runs.map(u64::from)),
+                format_machine_option(row.metrics.glyph_quads.map(u64::from)),
+                format_machine_option(row.metrics.glyph_quad_bytes),
+                format_machine_option(row.metrics.geometry_bytes),
                 row.summary.samples,
             );
         }
@@ -333,7 +348,7 @@ impl Default for Reporter {
 
 pub fn format_profile(profile: &FrameProfile) -> String {
     format!(
-        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_lanes={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} lanes_new={} lanes_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
+        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_lanes={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} lanes_new={} lanes_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
         profile.window,
         frame_class_name(profile.frame_class),
         format_segment(profile.total_ns),
@@ -358,6 +373,9 @@ pub fn format_profile(profile: &FrameProfile) -> String {
         format_optional_segment(profile.present_cpu_ns),
         format_optional_count(profile.draw_calls.map(u64::from)),
         format_optional_count(profile.instances.map(u64::from)),
+        format_optional_count(profile.glyph_runs.map(u64::from)),
+        format_optional_count(profile.glyph_quads.map(u64::from)),
+        format_optional_count(profile.glyph_quad_bytes_uploaded),
         format_optional_count(profile.instance_bytes_uploaded),
         format_optional_count(profile.geometry_uploaded_bytes),
         format_optional_count(profile.clip_ops.map(u64::from)),

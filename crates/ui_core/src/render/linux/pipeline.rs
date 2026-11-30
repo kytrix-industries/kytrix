@@ -22,14 +22,25 @@ pub(crate) const MAX_WINDOWS: u32 = 64;
 
 const BINDING_INSTANCES: u32 = 0;
 const BINDING_CLIPS: u32 = 1;
+const BINDING_GLYPH_RUNS: u32 = 2;
+const BINDING_GLYPH_QUADS: u32 = 3;
 const BINDING_GLYPH_ATLAS: u32 = 4;
 const BINDING_IMAGE_ATLAS: u32 = 5;
 const BINDING_COLOR_GLYPH_ATLAS: u32 = 6;
 
 const QUAD_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv");
 const QUAD_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad.ps.spv");
+const QUAD_RUN_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.spv");
+const QUAD_RUN_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.spv");
 const SPIRV_MAGIC: [u8; 4] = [0x03, 0x02, 0x23, 0x07];
 const SKIPPED: &[u8] = b"KYTRIX-SHADER-SKIPPED";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UploadRegions {
+    pub runs: u64,
+    pub quads: u64,
+    pub clips: u64,
+}
 
 #[derive(Clone, Copy)]
 struct GeometryPipelineSet {
@@ -74,6 +85,7 @@ pub(crate) struct Pipeline {
     pass_clear: vk::RenderPass,
     pass_load: vk::RenderPass,
     quad: vk::Pipeline,
+    quad_run: vk::Pipeline,
     geometry: GeometryPipelines,
     cache: PipelineCache,
 }
@@ -91,6 +103,16 @@ impl Pipeline {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_GLYPH_RUNS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_GLYPH_QUADS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(BINDING_GLYPH_ATLAS)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -142,7 +164,30 @@ impl Pipeline {
             vk::AttachmentLoadOp::LOAD,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         )?;
-        let quad = create_quad_pipeline(device.raw(), cache.raw(), layout, pass_clear)?;
+        let quad = create_quad_pipeline(
+            device.raw(),
+            cache.raw(),
+            layout,
+            pass_clear,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv")),
+            QUAD_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.spv")),
+            QUAD_PS,
+            vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_STRIP),
+        )?;
+        let quad_run = create_quad_pipeline(
+            device.raw(),
+            cache.raw(),
+            layout,
+            pass_clear,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.spv")),
+            QUAD_RUN_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.spv")),
+            QUAD_RUN_PS,
+            vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST),
+        )?;
         let create_set =
             |topology: vk::PrimitiveTopology| -> Result<GeometryPipelineSet, EngineError> {
                 Ok(GeometryPipelineSet {
@@ -191,6 +236,7 @@ impl Pipeline {
             pass_clear,
             pass_load,
             quad,
+            quad_run,
             geometry,
         })
     }
@@ -219,14 +265,31 @@ impl Pipeline {
         self.quad
     }
 
-    pub(crate) fn write_slot(&self, set: vk::DescriptorSet, upload: vk::Buffer, clip_offset: u64) {
+    pub(crate) fn quad_run(&self) -> vk::Pipeline {
+        self.quad_run
+    }
+
+    pub(crate) fn write_slot(
+        &self,
+        set: vk::DescriptorSet,
+        upload: vk::Buffer,
+        regions: UploadRegions,
+    ) {
         let instance_info = [vk::DescriptorBufferInfo::default()
             .buffer(upload)
             .offset(0)
             .range(vk::WHOLE_SIZE)];
         let clip_info = [vk::DescriptorBufferInfo::default()
             .buffer(upload)
-            .offset(clip_offset)
+            .offset(regions.clips)
+            .range(vk::WHOLE_SIZE)];
+        let run_info = [vk::DescriptorBufferInfo::default()
+            .buffer(upload)
+            .offset(regions.runs)
+            .range(vk::WHOLE_SIZE)];
+        let quad_info = [vk::DescriptorBufferInfo::default()
+            .buffer(upload)
+            .offset(regions.quads)
             .range(vk::WHOLE_SIZE)];
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -239,6 +302,16 @@ impl Pipeline {
                 .dst_binding(BINDING_CLIPS)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&clip_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(BINDING_GLYPH_RUNS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&run_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(BINDING_GLYPH_QUADS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&quad_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
@@ -298,6 +371,7 @@ impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_pipeline(self.quad, None);
+            self.device.destroy_pipeline(self.quad_run, None);
             for set in [self.geometry.list, self.geometry.strip] {
                 self.device.destroy_pipeline(set.ui, None);
                 self.device.destroy_pipeline(set.image, None);
@@ -434,7 +508,7 @@ impl DescriptorPool {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(set_count * 2),
+                .descriptor_count(set_count * 4),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(set_count * 2),
@@ -550,17 +624,14 @@ fn create_quad_pipeline(
     cache: vk::PipelineCache,
     layout: vk::PipelineLayout,
     pass: vk::RenderPass,
+    vertex_bytes: &[u8],
+    vertex_path: &str,
+    fragment_bytes: &[u8],
+    fragment_path: &str,
+    input_assembly: vk::PipelineInputAssemblyStateCreateInfo,
 ) -> Result<vk::Pipeline, EngineError> {
-    let vs = shader_module(
-        device,
-        include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv")),
-        QUAD_VS,
-    )?;
-    let ps = shader_module(
-        device,
-        include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.spv")),
-        QUAD_PS,
-    )?;
+    let vs = shader_module(device, vertex_bytes, vertex_path)?;
+    let ps = shader_module(device, fragment_bytes, fragment_path)?;
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
@@ -572,8 +643,6 @@ fn create_quad_pipeline(
             .name(c"main"),
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);

@@ -189,7 +189,7 @@ mod tests {
         let payload = app.app().window(window)?.instance_buffer()?;
         payload.ops().iter().find_map(|op| match op {
             FrameOp::Geometry { bounds, .. } => Some(*bounds),
-            FrameOp::Instances { .. } => None,
+            FrameOp::Instances { .. } | FrameOp::GlyphRun { .. } => None,
         })
     }
 

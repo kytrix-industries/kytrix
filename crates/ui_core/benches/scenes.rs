@@ -166,10 +166,9 @@ fn mount_text_band(
     count: usize,
     unique: bool,
     font_size: f32,
+    band: &'static str,
 ) -> Signal<SmolStr> {
-    let value = fixture
-        .app
-        .signal(SmolStr::new_static("Kytrix benchmark 0123"));
+    let value = fixture.app.signal(SmolStr::new_static(band));
     let style = text_style(font_size);
     let tree = fixture.tree_mut();
     for index in 0..count {
@@ -179,7 +178,7 @@ fn mount_text_band(
         let initial = if unique {
             format_smolstr!("row {index} item")
         } else {
-            SmolStr::new_static("Kytrix benchmark 0123")
+            SmolStr::new_static(band)
         };
         let builder =
             NodeBuilder::text(initial, style.clone()).layout_override(rect(x, y, 94.0, 14.0));
@@ -631,7 +630,14 @@ fn text_band_scenario(
 ) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
-    let value = mount_text_band(&mut fixture, root, count, unique, 11.0);
+    let value = mount_text_band(
+        &mut fixture,
+        root,
+        count,
+        unique,
+        11.0,
+        "Kytrix benchmark 0123",
+    );
     fixture.frames(2);
     let mut toggle = 0usize;
     let samples = Meter::new().measure(|| {
@@ -653,10 +659,17 @@ fn text_band_scenario(
     reporter.add_frame(label, &samples, profile_metrics(&fixture), &note);
 }
 #[cfg(all(windows, feature = "perf-probe"))]
-fn e8b_upload_warp(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+fn e8b_upload_warp(
+    handle: &tokio::runtime::Handle,
+    reporter: &mut Reporter,
+    label: &str,
+    count: usize,
+    band: &'static str,
+    toggled: &'static str,
+) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
-    let value = mount_text_band(&mut fixture, root, 1_000, false, 11.0);
+    let value = mount_text_band(&mut fixture, root, count, false, 11.0, band);
     fixture.frames(2);
     if fixture
         .app
@@ -665,19 +678,19 @@ fn e8b_upload_warp(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         .enable_warp_offscreen_renderer()
         .is_err()
     {
-        eprintln!("scenes: WARP 离屏 renderer 不可用，E8b_upload_warp 不输出（上传门禁只 NOTE）");
+        eprintln!("scenes: WARP 离屏 renderer 不可用，{label} 不输出（上传门禁只 NOTE）");
         return;
     }
     let mut samples = Samples::with_capacity(2);
     let mut metrics = None;
     for toggle in 0..2usize {
         let next = if toggle.is_multiple_of(2) {
-            SmolStr::new_static("Kytrix benchmark 0123")
+            band
         } else {
-            SmolStr::new_static("Kytrix benchmark 3210")
+            toggled
         };
         fixture.tag_bulk();
-        fixture.app.write(&value, next);
+        fixture.app.write(&value, SmolStr::new_static(next));
         let started = Instant::now();
         fixture.frame();
         samples.add_ns(nanos(started.elapsed()));
@@ -685,19 +698,19 @@ fn e8b_upload_warp(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     }
     let metrics = metrics.expect("两帧上传探针");
     let Some(uploaded) = metrics.uploaded_bytes else {
-        eprintln!("scenes: WARP 离屏帧未回填上传字节，E8b_upload_warp 不输出（上传门禁只 NOTE）");
+        eprintln!("scenes: WARP 离屏帧未回填上传字节，{label} 不输出（上传门禁只 NOTE）");
         return;
     };
     assert!(
-        uploaded <= 4_600_000,
-        "P2a 上传门禁：≤4.6 MB/帧（实际 {uploaded} B）"
+        uploaded <= 800_000,
+        "P2b 上传门禁：≤0.8 MB/帧（实际 {uploaded} B）"
     );
     reporter.add_frame(
-        "E8b_upload_warp",
+        label,
         &samples,
         metrics,
         &format!(
-            "1k 重复文本全变 + WARP 离屏同步渲染，只测上传、不计时（samples=2）；上传 {uploaded} B/帧（instance+geometry），门禁 ≤4.6 MB；{}",
+            "{count} 重复文本全变 + WARP 离屏同步渲染，只测上传、不计时（samples=2）；上传 {uploaded} B/帧（instances+runs+quads+geometry），门禁 ≤0.8 MB；{}",
             capture_profile(&fixture)
         ),
     );
@@ -1241,7 +1254,7 @@ fn e4b_dpr_text(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
     let _ = mount_boxes(&mut fixture, 2_000);
-    let _ = mount_text_band(&mut fixture, root, 500, true, 11.0);
+    let _ = mount_text_band(&mut fixture, root, 500, true, 11.0, "Kytrix benchmark 0123");
     fixture.frames(2);
     let one = ui_core::math::DevicePixelRatio::ONE;
     let one_five = ui_core::math::DevicePixelRatio::new(1.5).expect("dpr");
@@ -1317,7 +1330,14 @@ fn e4b_dpr_text(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
 fn e17a_atlas_inplace_rebuild(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
-    let _ = mount_text_band(&mut fixture, root, 1_000, true, 11.0);
+    let _ = mount_text_band(
+        &mut fixture,
+        root,
+        1_000,
+        true,
+        11.0,
+        "Kytrix benchmark 0123",
+    );
     let _ = mount_boxes(&mut fixture, 9_000);
     fixture.frames(2);
     let (_pending, text_nodes) = fixture.app.text_pending_for_probe();
@@ -2570,7 +2590,7 @@ fn animation_batch(fixture: &mut Fixture) -> (u64, u64, Option<FrameProfile>) {
     }
     (elapsed, frames, last)
 }
-const SCENES: [&str; 34] = [
+const SCENES: [&str; 35] = [
     "e1",
     "e2",
     "e2_criterion",
@@ -2584,6 +2604,7 @@ const SCENES: [&str; 34] = [
     "e8a",
     "e8b",
     "e8b_upload_warp",
+    "e8b_upload_warp_2k",
     "e9",
     "e10",
     "e11",
@@ -2673,7 +2694,25 @@ fn main() {
     }
     #[cfg(all(windows, feature = "perf-probe"))]
     if selected("e8b") || selected("e8b_upload_warp") {
-        e8b_upload_warp(&handle, &mut reporter);
+        e8b_upload_warp(
+            &handle,
+            &mut reporter,
+            "E8b_upload_warp",
+            1_000,
+            "Kytrix benchmark 0123",
+            "Kytrix benchmark 3210",
+        );
+    }
+    #[cfg(all(windows, feature = "perf-probe"))]
+    if selected("e8b") || selected("e8b_upload_warp_2k") {
+        e8b_upload_warp(
+            &handle,
+            &mut reporter,
+            "E8b_upload_warp_2k",
+            2_000,
+            "Kytrix benchmark 012",
+            "Kytrix benchmark 321",
+        );
     }
     if selected("e9") {
         text_band_scenario(&handle, &mut reporter, "E9_text_5k_stress", 5_000, true);

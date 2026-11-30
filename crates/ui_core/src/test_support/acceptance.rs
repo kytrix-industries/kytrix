@@ -534,8 +534,8 @@ mod tests {
         );
         assert_eq!(stats.encoded_lanes + stats.reused_segments, total_lanes);
         assert!(
-            stats.uploaded_bytes >= 600_000 && stats.uploaded_bytes <= 1_400_000,
-            "1000 个数字单元格的实例字节应在 0.6–1.4 MB（实际 {} B）",
+            stats.uploaded_bytes >= 120_000 && stats.uploaded_bytes <= 800_000,
+            "P2b：1000 个数字单元格的实例+run+quad 字节应在 0.12–0.8 MB（实际 {} B）",
             stats.uploaded_bytes
         );
     }

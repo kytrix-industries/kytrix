@@ -4,6 +4,8 @@ pub(crate) const ROOT_UNIFORM_DWORDS: usize = 28;
 
 const INSTANCE_BASE_DWORD: usize = 25;
 
+const QUAD_BASE_DWORD: usize = 26;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RootUniform {
     words: [f32; ROOT_UNIFORM_DWORDS],
@@ -49,6 +51,11 @@ impl RootUniform {
         self
     }
 
+    pub(crate) fn with_quad_base(mut self, base: u32) -> Self {
+        self.words[QUAD_BASE_DWORD] = base as f32;
+        self
+    }
+
     pub(crate) fn with_scroll(mut self, offset: [f32; 2]) -> Self {
         self.words[5] = offset[0];
         self.words[6] = offset[1];
@@ -62,7 +69,7 @@ impl RootUniform {
 
 #[cfg(test)]
 mod tests {
-    use super::{INSTANCE_BASE_DWORD, ROOT_UNIFORM_DWORDS, RootUniform};
+    use super::{INSTANCE_BASE_DWORD, QUAD_BASE_DWORD, ROOT_UNIFORM_DWORDS, RootUniform};
     use crate::math::{Transform, px};
 
     #[test]
@@ -108,6 +115,18 @@ mod tests {
         let uniform = RootUniform::frame(64.0, 64.0, 1.0).with_instance_base(37);
         assert_eq!(uniform.words()[INSTANCE_BASE_DWORD], 37.0);
         assert_eq!(uniform.words()[24], 0.0, "clip_index 不受影响");
+    }
+
+    #[test]
+    fn quad_base_lands_in_draw_clip_z() {
+        let uniform = RootUniform::frame(64.0, 64.0, 1.0).with_quad_base(11);
+        assert_eq!(uniform.words()[QUAD_BASE_DWORD], 11.0);
+        assert_eq!(
+            uniform.words()[INSTANCE_BASE_DWORD],
+            0.0,
+            "run 基址不受影响"
+        );
+        assert_eq!(uniform.words()[27], 0.0, "draw.clip.w 保留恒 0");
     }
 
     #[test]

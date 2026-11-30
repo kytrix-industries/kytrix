@@ -111,6 +111,10 @@ pub struct FrameProfile {
     pub fast_path_candidates: Option<u32>,
     pub draw_calls: Option<u32>,
     pub instances: Option<u32>,
+    pub glyph_runs: Option<u32>,
+    pub glyph_quads: Option<u32>,
+    pub glyph_run_bytes_uploaded: Option<u64>,
+    pub glyph_quad_bytes_uploaded: Option<u64>,
     pub paint_scanned: Option<u32>,
     pub paint_emitted: Option<u32>,
     pub paint_order_splice_roots: Option<u32>,
@@ -308,6 +312,10 @@ mod tests {
             fast_path_candidates: Some(7),
             draw_calls: Some(2),
             instances: Some(9),
+            glyph_runs: Some(4),
+            glyph_quads: Some(40),
+            glyph_run_bytes_uploaded: Some(160),
+            glyph_quad_bytes_uploaded: Some(960),
             paint_scanned: Some(1),
             paint_emitted: Some(1),
             gpu_ns: Some(500),
@@ -325,6 +333,10 @@ mod tests {
         assert_eq!(json["fast_path_hits"], serde_json::Value::Null);
         assert_eq!(json["draw_calls"], 2);
         assert_eq!(json["instances"], 9);
+        assert_eq!(json["glyph_runs"], 4);
+        assert_eq!(json["glyph_quads"], 40);
+        assert_eq!(json["glyph_run_bytes_uploaded"], 160);
+        assert_eq!(json["glyph_quad_bytes_uploaded"], 960);
         assert_eq!(json["paint_scanned"], 1);
         assert_eq!(json["paint_emitted"], 1);
         assert_eq!(json["gpu_ns"], 500);
@@ -350,6 +362,10 @@ mod tests {
             "fast_path_candidates",
             "draw_calls",
             "instances",
+            "glyph_runs",
+            "glyph_quads",
+            "glyph_run_bytes_uploaded",
+            "glyph_quad_bytes_uploaded",
             "paint_scanned",
             "paint_emitted",
             "geometry_uploaded_bytes",

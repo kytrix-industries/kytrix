@@ -2,7 +2,8 @@ use ui_core::{
     math::DevicePixelRatio,
     test_support::snapshot::{
         GoldenError, SnapshotCase, SnapshotError, SnapshotImage, SnapshotScene, SnapshotTheme,
-        Tolerance, assert_golden, capture, compare, gpu_guard,
+        Tolerance, assert_golden, capture, compare, gpu_guard, gpu_pixel_exempt,
+        gpu_pixel_exempt_value,
     },
 };
 
@@ -87,14 +88,6 @@ fn golden_color_emoji() {
         return;
     }
     run(case);
-}
-
-fn gpu_pixel_exempt() -> bool {
-    gpu_pixel_exempt_value(std::env::var("KYTRIX_TEST_SKIP_GPU_PIXELS").ok().as_deref())
-}
-
-fn gpu_pixel_exempt_value(value: Option<&str>) -> bool {
-    value == Some("1")
 }
 
 #[test]

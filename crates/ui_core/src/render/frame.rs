@@ -8,7 +8,10 @@ use std::{
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
 use crate::{
-    paint::instance::{FrameOp, GeometryDrawGpu, GpuClipEntry, GpuPrimitive, InstanceBuffer},
+    paint::instance::{
+        FrameOp, GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES, GeometryDrawGpu, GpuClipEntry, GpuPrimitive,
+        InstanceBuffer,
+    },
     render::{compositor::Plan, stats::RenderStats, timer::GpuTimerSample},
     window::FrameIndex,
 };
@@ -18,11 +21,12 @@ const INSTANCE_BYTES: usize = size_of::<GpuPrimitive>();
 pub(crate) struct InstanceChunk {
     start: u32,
     bytes: Arc<[u8]>,
+    stride: usize,
 }
 
 impl InstanceChunk {
     pub(crate) fn range(&self) -> Range<u32> {
-        self.start..self.start + (self.bytes.len() / INSTANCE_BYTES) as u32
+        self.start..self.start + (self.bytes.len() / self.stride) as u32
     }
 
     #[cfg(all(test, windows))]
@@ -33,8 +37,14 @@ impl InstanceChunk {
 
 pub(crate) struct FramePayload {
     chunks: Vec<InstanceChunk>,
+    run_chunks: Vec<InstanceChunk>,
+    quad_chunks: Vec<InstanceChunk>,
     instance_count: u32,
     drawn_instances: u32,
+    run_count: u32,
+    drawn_runs: u32,
+    quad_count: u32,
+    drawn_quads: u32,
     ops: Vec<FrameOp>,
     clips: Vec<GpuClipEntry>,
     geometry: Vec<GeometryDrawGpu>,
@@ -50,7 +60,9 @@ impl FramePayload {
     ) -> Self {
         let mut buffers = pool_lock().pop().unwrap_or_default();
         buffers.chunks.clear();
-        let count = buffer.instance_count();
+        buffers.run_chunks.clear();
+        buffers.quad_chunks.clear();
+        let instance_count = buffer.instance_count();
         let ranges = buffer.changes().len();
         for index in 0..ranges {
             let range = buffer.changes()[index].clone();
@@ -59,7 +71,36 @@ impl FramePayload {
             buffers.chunks.push(InstanceChunk {
                 start: range.start,
                 bytes: Arc::from(bytes),
+                stride: INSTANCE_BYTES,
             });
+        }
+        let run_count = buffer.run_count();
+        if run_count > 0 {
+            let run_ranges = buffer.changes_runs().len();
+            for index in 0..run_ranges {
+                let range = buffer.changes_runs()[index].clone();
+                let bytes = &buffer.runs_as_bytes()
+                    [range.start as usize * GLYPH_RUN_BYTES..range.end as usize * GLYPH_RUN_BYTES];
+                buffers.run_chunks.push(InstanceChunk {
+                    start: range.start,
+                    bytes: Arc::from(bytes),
+                    stride: GLYPH_RUN_BYTES,
+                });
+            }
+        }
+        let quad_count = buffer.quad_count();
+        if quad_count > 0 {
+            let quad_ranges = buffer.changes_quads().len();
+            for index in 0..quad_ranges {
+                let range = buffer.changes_quads()[index].clone();
+                let bytes = &buffer.quads_as_bytes()[range.start as usize * GLYPH_QUAD_BYTES
+                    ..range.end as usize * GLYPH_QUAD_BYTES];
+                buffers.quad_chunks.push(InstanceChunk {
+                    start: range.start,
+                    bytes: Arc::from(bytes),
+                    stride: GLYPH_QUAD_BYTES,
+                });
+            }
         }
         buffer.clear_changes();
         buffers.ops.clear();
@@ -70,10 +111,19 @@ impl FramePayload {
         buffers.geometry.extend_from_slice(buffer.geometry());
         buffers.scroll = scroll;
         buffers.scroll_clip = scroll_clip;
+        let drawn_instances = buffer.len() as u32;
+        let drawn_runs = buffer.run_len() as u32;
+        let drawn_quads = buffer.quad_len() as u32;
         Self {
             chunks: buffers.chunks,
-            instance_count: count,
-            drawn_instances: buffer.len() as u32,
+            run_chunks: buffers.run_chunks,
+            quad_chunks: buffers.quad_chunks,
+            instance_count,
+            drawn_instances,
+            run_count,
+            drawn_runs,
+            quad_count,
+            drawn_quads,
             ops: buffers.ops,
             clips: buffers.clips,
             geometry: buffers.geometry,
@@ -89,11 +139,30 @@ impl FramePayload {
     ) -> Self {
         let mut buffers = pool_lock().pop().unwrap_or_default();
         buffers.chunks.clear();
-        let count = buffer.instance_count();
-        if count > 0 {
+        let instance_count = buffer.instance_count();
+        if instance_count > 0 {
             buffers.chunks.push(InstanceChunk {
                 start: 0,
                 bytes: Arc::from(buffer.as_bytes()),
+                stride: INSTANCE_BYTES,
+            });
+        }
+        buffers.run_chunks.clear();
+        let run_count = buffer.run_count();
+        if run_count > 0 {
+            buffers.run_chunks.push(InstanceChunk {
+                start: 0,
+                bytes: Arc::from(buffer.runs_as_bytes()),
+                stride: GLYPH_RUN_BYTES,
+            });
+        }
+        buffers.quad_chunks.clear();
+        let quad_count = buffer.quad_count();
+        if quad_count > 0 {
+            buffers.quad_chunks.push(InstanceChunk {
+                start: 0,
+                bytes: Arc::from(buffer.quads_as_bytes()),
+                stride: GLYPH_QUAD_BYTES,
             });
         }
         buffers.ops.clear();
@@ -104,10 +173,19 @@ impl FramePayload {
         buffers.geometry.extend_from_slice(buffer.geometry());
         buffers.scroll = scroll;
         buffers.scroll_clip = scroll_clip;
+        let drawn_instances = buffer.len() as u32;
+        let drawn_runs = buffer.run_len() as u32;
+        let drawn_quads = buffer.quad_len() as u32;
         Self {
             chunks: buffers.chunks,
-            instance_count: count,
-            drawn_instances: buffer.len() as u32,
+            run_chunks: buffers.run_chunks,
+            quad_chunks: buffers.quad_chunks,
+            instance_count,
+            drawn_instances,
+            run_count,
+            drawn_runs,
+            quad_count,
+            drawn_quads,
             ops: buffers.ops,
             clips: buffers.clips,
             geometry: buffers.geometry,
@@ -117,39 +195,53 @@ impl FramePayload {
     }
 
     pub(crate) fn absorb(&mut self, mut dropped: Self) {
-        let dropped_chunks = std::mem::take(&mut dropped.chunks);
-        if dropped_chunks.is_empty() {
-            return;
-        }
-        let mut kept: Vec<InstanceChunk> = Vec::with_capacity(dropped_chunks.len());
-        let exhaustive = dropped_chunks.len().saturating_mul(self.chunks.len()) <= 4096;
-        for older in dropped_chunks {
-            let range = older.range();
-            if range.end > self.instance_count {
-                continue;
-            }
-            let covered = exhaustive
-                && self.chunks.iter().any(|newer| {
-                    newer.range().start <= range.start && range.end <= newer.range().end
-                });
-            if !covered {
-                kept.push(older);
-            }
-        }
-        kept.append(&mut self.chunks);
-        self.chunks = kept;
+        absorb_chunks(&mut self.chunks, &mut dropped.chunks, self.instance_count);
+        absorb_chunks(
+            &mut self.run_chunks,
+            &mut dropped.run_chunks,
+            self.run_count,
+        );
+        absorb_chunks(
+            &mut self.quad_chunks,
+            &mut dropped.quad_chunks,
+            self.quad_count,
+        );
     }
 
     pub(crate) fn chunks(&self) -> &[InstanceChunk] {
         &self.chunks
     }
 
+    pub(crate) fn run_chunks(&self) -> &[InstanceChunk] {
+        &self.run_chunks
+    }
+
+    pub(crate) fn quad_chunks(&self) -> &[InstanceChunk] {
+        &self.quad_chunks
+    }
+
     pub(crate) fn instance_count(&self) -> u32 {
         self.instance_count
     }
 
+    pub(crate) fn run_count(&self) -> u32 {
+        self.run_count
+    }
+
+    pub(crate) fn quad_count(&self) -> u32 {
+        self.quad_count
+    }
+
     pub(crate) fn drawn_instances(&self) -> u32 {
         self.drawn_instances
+    }
+
+    pub(crate) fn drawn_runs(&self) -> u32 {
+        self.drawn_runs
+    }
+
+    pub(crate) fn drawn_quads(&self) -> u32 {
+        self.drawn_quads
     }
 
     pub(crate) fn ops(&self) -> &[FrameOp] {
@@ -176,6 +268,8 @@ impl FramePayload {
     pub(crate) fn uploaded_bytes(&self) -> usize {
         self.chunks
             .iter()
+            .chain(&self.run_chunks)
+            .chain(&self.quad_chunks)
             .map(|chunk| chunk.bytes.len())
             .sum::<usize>()
     }
@@ -184,8 +278,14 @@ impl FramePayload {
     pub(crate) fn empty() -> Self {
         Self {
             chunks: Vec::new(),
+            run_chunks: Vec::new(),
+            quad_chunks: Vec::new(),
             instance_count: 0,
             drawn_instances: 0,
+            run_count: 0,
+            drawn_runs: 0,
+            quad_count: 0,
+            drawn_quads: 0,
             ops: Vec::new(),
             clips: Vec::new(),
             geometry: Vec::new(),
@@ -195,9 +295,35 @@ impl FramePayload {
     }
 }
 
+fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>, count: u32) {
+    let dropped_chunks = std::mem::take(dropped);
+    if dropped_chunks.is_empty() {
+        return;
+    }
+    let mut result: Vec<InstanceChunk> = Vec::with_capacity(dropped_chunks.len());
+    let exhaustive = dropped_chunks.len().saturating_mul(kept.len()) <= 4096;
+    for older in dropped_chunks {
+        let range = older.range();
+        if range.end > count {
+            continue;
+        }
+        let covered = exhaustive
+            && kept
+                .iter()
+                .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
+        if !covered {
+            result.push(older);
+        }
+    }
+    result.append(kept);
+    *kept = result;
+}
+
 #[derive(Default)]
 struct PayloadBuffers {
     chunks: Vec<InstanceChunk>,
+    run_chunks: Vec<InstanceChunk>,
+    quad_chunks: Vec<InstanceChunk>,
     ops: Vec<FrameOp>,
     clips: Vec<GpuClipEntry>,
     geometry: Vec<GeometryDrawGpu>,
@@ -221,6 +347,8 @@ fn pool_lock() -> std::sync::MutexGuard<'static, Vec<PayloadBuffers>> {
 impl Drop for FramePayload {
     fn drop(&mut self) {
         if self.chunks.capacity() == 0
+            && self.run_chunks.capacity() == 0
+            && self.quad_chunks.capacity() == 0
             && self.ops.capacity() == 0
             && self.clips.capacity() == 0
             && self.geometry.capacity() == 0
@@ -235,6 +363,8 @@ impl Drop for FramePayload {
         }
         pool.push(PayloadBuffers {
             chunks: std::mem::take(&mut self.chunks),
+            run_chunks: std::mem::take(&mut self.run_chunks),
+            quad_chunks: std::mem::take(&mut self.quad_chunks),
             ops: std::mem::take(&mut self.ops),
             clips: std::mem::take(&mut self.clips),
             geometry: std::mem::take(&mut self.geometry),
@@ -356,10 +486,71 @@ impl ResyncGate {
 const MAX_PENDING_RANGES: usize = 128;
 
 pub(crate) struct InstanceMirror {
+    instances: ArenaMirror,
+    runs: ArenaMirror,
+    quads: ArenaMirror,
+}
+
+impl InstanceMirror {
+    pub(crate) fn new(slots: usize) -> Self {
+        Self {
+            instances: ArenaMirror::new(slots, INSTANCE_BYTES),
+            runs: ArenaMirror::new(slots, GLYPH_RUN_BYTES),
+            quads: ArenaMirror::new(slots, GLYPH_QUAD_BYTES),
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, slot: usize) {
+        self.instances.invalidate(slot);
+        self.runs.invalidate(slot);
+        self.quads.invalidate(slot);
+    }
+
+    pub(crate) fn prepare(&mut self, slot: usize, payload: &FramePayload) -> bool {
+        let instances_full =
+            self.instances
+                .prepare(slot, payload.instance_count(), payload.chunks());
+        self.runs
+            .prepare(slot, payload.run_count(), payload.run_chunks());
+        self.quads
+            .prepare(slot, payload.quad_count(), payload.quad_chunks());
+        instances_full
+    }
+
+    pub(crate) fn instances(&self) -> &ArenaMirror {
+        &self.instances
+    }
+
+    pub(crate) fn runs(&self) -> &ArenaMirror {
+        &self.runs
+    }
+
+    pub(crate) fn quads(&self) -> &ArenaMirror {
+        &self.quads
+    }
+
+    pub(crate) fn finish(&mut self, slot: usize) {
+        self.instances.finish(slot);
+        self.runs.finish(slot);
+        self.quads.finish(slot);
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn uploaded_bytes(&self) -> (usize, usize, usize) {
+        (
+            self.instances.uploaded_bytes(),
+            self.runs.uploaded_bytes(),
+            self.quads.uploaded_bytes(),
+        )
+    }
+}
+
+pub(crate) struct ArenaMirror {
+    stride: usize,
     bytes: Vec<u8>,
     slots: Vec<SlotMirror>,
     writes: Vec<Range<u32>>,
-    write_full: bool,
+    last_full: bool,
     payload_ranges: Vec<Range<u32>>,
 }
 
@@ -368,9 +559,10 @@ struct SlotMirror {
     pending: Vec<Range<u32>>,
 }
 
-impl InstanceMirror {
-    pub(crate) fn new(slots: usize) -> Self {
+impl ArenaMirror {
+    fn new(slots: usize, stride: usize) -> Self {
         Self {
+            stride,
             bytes: Vec::new(),
             slots: (0..slots)
                 .map(|_| SlotMirror {
@@ -379,7 +571,7 @@ impl InstanceMirror {
                 })
                 .collect(),
             writes: Vec::new(),
-            write_full: false,
+            last_full: false,
             payload_ranges: Vec::new(),
         }
     }
@@ -390,30 +582,27 @@ impl InstanceMirror {
         state.pending.clear();
     }
 
-    pub(crate) fn prepare(&mut self, slot: usize, payload: &FramePayload) -> bool {
+    fn prepare(&mut self, slot: usize, count: u32, chunks: &[InstanceChunk]) -> bool {
         let Self {
+            stride,
             bytes,
             slots,
             writes,
-            write_full,
+            last_full,
             payload_ranges,
         } = self;
-        let count = payload.instance_count();
-        let needed = count as usize * INSTANCE_BYTES;
+        let needed = count as usize * *stride;
         if bytes.len() < needed {
             bytes.resize(needed, 0);
         } else {
             bytes.truncate(needed);
         }
         payload_ranges.clear();
-        for chunk in payload.chunks() {
+        for chunk in chunks {
             let range = chunk.range();
-            let start = range.start as usize * INSTANCE_BYTES;
+            let start = range.start as usize * *stride;
             let end = start + chunk.bytes.len();
-            assert!(
-                end <= bytes.len(),
-                "payload chunk escapes the instance arena"
-            );
+            assert!(end <= bytes.len(), "payload chunk escapes its arena");
             bytes[start..end].copy_from_slice(&chunk.bytes);
             payload_ranges.push(range);
         }
@@ -424,7 +613,7 @@ impl InstanceMirror {
                 .retain(|range| range.start < count && range.end <= count);
         }
         writes.clear();
-        *write_full = false;
+        *last_full = false;
         let state = &mut slots[slot];
         let outstanding: u32 = state
             .pending
@@ -432,7 +621,7 @@ impl InstanceMirror {
             .map(|range| range.end - range.start)
             .sum();
         if state.needs_full || outstanding.saturating_mul(2) >= count {
-            *write_full = true;
+            *last_full = true;
             return true;
         }
         writes.extend(state.pending.iter().cloned());
@@ -440,23 +629,59 @@ impl InstanceMirror {
         normalize_ranges(writes);
         let written: u32 = writes.iter().map(|range| range.end - range.start).sum();
         if written.saturating_mul(2) >= count {
-            *write_full = true;
+            *last_full = true;
         }
-        *write_full
+        *last_full
     }
 
+    #[cfg(test)]
     pub(crate) fn writes(&self) -> &[Range<u32>] {
         &self.writes
     }
 
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    pub(crate) fn finish(&mut self, slot: usize) {
+    pub(crate) fn copy_into(&self, destination: *mut u8) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        unsafe {
+            if self.last_full {
+                std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), destination, self.bytes.len());
+                return;
+            }
+            for range in &self.writes {
+                let start = range.start as usize * self.stride;
+                let end = range.end as usize * self.stride;
+                if end > start {
+                    std::ptr::copy_nonoverlapping(
+                        self.bytes.as_ptr().add(start),
+                        destination.add(start),
+                        end - start,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn uploaded_bytes(&self) -> usize {
+        if self.last_full {
+            return self.bytes.len();
+        }
+        self.writes
+            .iter()
+            .map(|range| (range.end - range.start) as usize * self.stride)
+            .sum()
+    }
+
+    fn finish(&mut self, slot: usize) {
         let Self {
             slots,
-            write_full,
+            last_full,
             payload_ranges,
             writes,
             ..
@@ -476,7 +701,7 @@ impl InstanceMirror {
             }
         }
         writes.clear();
-        *write_full = false;
+        *last_full = false;
     }
 }
 
@@ -924,10 +1149,17 @@ mod tests {
                 .map(|(start, bytes)| InstanceChunk {
                     start: *start,
                     bytes: Arc::from(*bytes),
+                    stride: super::INSTANCE_BYTES,
                 })
                 .collect(),
+            run_chunks: Vec::new(),
+            quad_chunks: Vec::new(),
             instance_count: count,
             drawn_instances: count,
+            run_count: 0,
+            drawn_runs: 0,
+            quad_count: 0,
+            drawn_quads: 0,
             ops: Vec::new(),
             clips: Vec::new(),
             geometry: Vec::new(),
@@ -938,13 +1170,13 @@ mod tests {
 
     fn apply_mirror(mirror: &InstanceMirror, full: bool, target: &mut [u8]) {
         if full {
-            target.copy_from_slice(&mirror.bytes()[..target.len()]);
+            target.copy_from_slice(&mirror.instances().bytes()[..target.len()]);
             return;
         }
-        for range in mirror.writes() {
+        for range in mirror.instances().writes() {
             let start = range.start as usize * 128;
             let end = range.end as usize * 128;
-            target[start..end].copy_from_slice(&mirror.bytes()[start..end]);
+            target[start..end].copy_from_slice(&mirror.instances().bytes()[start..end]);
         }
     }
 
@@ -996,7 +1228,7 @@ mod tests {
         let mut mirror = InstanceMirror::new(1);
         assert!(mirror.prepare(0, &newer), "合并后的载荷必须整块写进镜像");
         assert!(
-            mirror.bytes().iter().all(|byte| *byte == 9),
+            mirror.instances().bytes().iter().all(|byte| *byte == 9),
             "镜像里只允许出现新帧的字节"
         );
     }
@@ -1029,31 +1261,35 @@ mod tests {
         ];
         apply_mirror(&mirror, true, &mut gpu[0]);
         mirror.finish(0);
-        assert_eq!(gpu[0], mirror.bytes(), "槽 0 与镜像一致");
+        assert_eq!(gpu[0], mirror.instances().bytes(), "槽 0 与镜像一致");
 
         let second = manual_payload(&[(3, &[2u8; 128])], 16);
         assert!(mirror.prepare(1, &second));
         apply_mirror(&mirror, true, &mut gpu[1]);
         mirror.finish(1);
-        assert_eq!(gpu[1], mirror.bytes());
+        assert_eq!(gpu[1], mirror.instances().bytes());
 
         let third = manual_payload(&[(0, &[3u8; 128])], 16);
         assert!(!mirror.prepare(0, &third), "欠账 + 本帧变化不足以整块写");
-        let writes: Vec<std::ops::Range<u32>> = mirror.writes().to_vec();
+        let writes: Vec<std::ops::Range<u32>> = mirror.instances().writes().to_vec();
         assert_eq!(writes, vec![0..1, 3..4], "只写「欠账 ∪ 本帧变化」的区间");
         apply_mirror(&mirror, false, &mut gpu[0]);
         mirror.finish(0);
-        assert_eq!(gpu[0], mirror.bytes(), "增量补写之后槽 0 与镜像一致");
+        assert_eq!(
+            gpu[0],
+            mirror.instances().bytes(),
+            "增量补写之后槽 0 与镜像一致"
+        );
 
         let fourth = manual_payload(&[(8, &[4u8; 128])], 16);
         assert!(mirror.prepare(2, &fourth));
         apply_mirror(&mirror, true, &mut gpu[2]);
         mirror.finish(2);
-        assert_eq!(gpu[2], mirror.bytes());
-        assert_eq!(mirror.bytes()[0], 3);
-        assert_eq!(mirror.bytes()[128 * 3], 2);
-        assert_eq!(mirror.bytes()[128 * 8], 4);
-        assert_eq!(mirror.bytes()[128 * 5], 1);
+        assert_eq!(gpu[2], mirror.instances().bytes());
+        assert_eq!(mirror.instances().bytes()[0], 3);
+        assert_eq!(mirror.instances().bytes()[128 * 3], 2);
+        assert_eq!(mirror.instances().bytes()[128 * 8], 4);
+        assert_eq!(mirror.instances().bytes()[128 * 5], 1);
     }
 
     #[test]

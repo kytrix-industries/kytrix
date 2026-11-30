@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 15] = [
+const SOURCES: [&str; 17] = [
     "common.hlsl",
     "quad.hlsl",
     "geometry.hlsl",
@@ -15,6 +15,8 @@ const SOURCES: [&str; 15] = [
     "common.frag.glsl",
     "quad.vert.glsl",
     "quad.frag.glsl",
+    "quad_run.vert.glsl",
+    "quad_run.frag.glsl",
     "geometry.ui.vert.glsl",
     "geometry.textured.vert.glsl",
     "geometry.ui.frag.glsl",
@@ -34,6 +36,20 @@ const GPU_FIELDS: [&str; 8] = [
     "uv",
     "clip_rect",
 ];
+const GLYPH_RUN_FIELDS: [&str; 5] = ["color_lo", "color_hi", "clip_lo", "clip_hi", "meta"];
+const GLYPH_RUN_TYPES: [&[&str]; 5] = [
+    &["float2", "vec2"],
+    &["float2", "vec2"],
+    &["float2", "vec2"],
+    &["float2", "vec2"],
+    &["uint2", "uvec2"],
+];
+const GLYPH_QUAD_FIELDS: [&str; 5] = ["x", "y", "uv01", "uv23", "wh_page_flags"];
+const GLYPH_QUAD_TYPES: [&[&str]; 5] = [&["float"], &["float"], &["uint"], &["uint"], &["uint"]];
+const RUST_GLYPH_RUN_FIELDS: [&str; 3] = ["color", "clip_rect", "meta"];
+const RUST_GLYPH_RUN_TYPES: [&str; 3] = ["[f32; 4]", "[f32; 4]", "[u32; 2]"];
+const RUST_GLYPH_QUAD_FIELDS: [&str; 4] = ["x", "y", "uv", "wh_page_flags"];
+const RUST_GLYPH_QUAD_TYPES: [&str; 4] = ["f32", "f32", "[u16; 4]", "u32"];
 const CLIP_FIELDS: [&str; 3] = ["rect", "corner_radius", "meta"];
 const FRAME_FIELDS: [&str; 2] = ["viewport", "params"];
 const DRAW_FIELDS: [&str; 5] = ["basis", "translation", "color0", "clip_rect", "clip"];
@@ -55,7 +71,11 @@ const CONSTANTS: [&str; 14] = [
     "SHADOW_SIGMA_MIN",
 ];
 
-const SHADER_ONLY_CONSTANTS: [&str; 2] = ["KYTRIX_CLIP_VERTEX_SLACK", "KYTRIX_AA_INSIDE"];
+const SHADER_ONLY_CONSTANTS: [&str; 3] = [
+    "KYTRIX_CLIP_VERTEX_SLACK",
+    "KYTRIX_AA_INSIDE",
+    "KYTRIX_GLYPH_UV_UNITS",
+];
 
 const FORBIDDEN: [&str; 6] = [
     "asuint(",
@@ -84,9 +104,11 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 7] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 9] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
+    ("quad.hlsl", "vs_6_2", "vs_run", "quad_run.vs.dxil"),
+    ("quad.hlsl", "ps_6_2", "ps_run", "quad_run.ps.dxil"),
     ("geometry.hlsl", "vs_6_2", "vs_ui", "geometry.vs_ui.dxil"),
     (
         "geometry.hlsl",
@@ -109,9 +131,11 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 7] = [
     ),
 ];
 
-const VULKAN_ENTRIES: [(&str, &str); 7] = [
+const VULKAN_ENTRIES: [(&str, &str); 9] = [
     ("quad.vert.glsl", "quad.vs.spv"),
     ("quad.frag.glsl", "quad.ps.spv"),
+    ("quad_run.vert.glsl", "quad_run.vs.spv"),
+    ("quad_run.frag.glsl", "quad_run.ps.spv"),
     ("geometry.ui.vert.glsl", "geometry.vs_ui.spv"),
     ("geometry.textured.vert.glsl", "geometry.vs_textured.spv"),
     ("geometry.ui.frag.glsl", "geometry.ps_ui.spv"),
@@ -253,10 +277,67 @@ fn validate(manifest: &Path, shader_dir: &Path) {
         fail("src/paint/instance.rs", "GpuPrimitive", "[f32; 4]", ty);
     }
 
+    for (name, expected_fields, expected_types) in [
+        (
+            "GpuGlyphRun",
+            &RUST_GLYPH_RUN_FIELDS[..],
+            &RUST_GLYPH_RUN_TYPES[..],
+        ),
+        (
+            "GpuGlyphQuad",
+            &RUST_GLYPH_QUAD_FIELDS[..],
+            &RUST_GLYPH_QUAD_TYPES[..],
+        ),
+    ] {
+        let fields = rust_struct(&instance_src, name, "src/paint/instance.rs");
+        let names: Vec<&str> = fields.iter().map(|(_, field)| field.as_str()).collect();
+        if names.as_slice() != expected_fields {
+            fail(
+                "src/paint/instance.rs",
+                name,
+                &format!("{expected_fields:?}"),
+                &format!("{names:?}"),
+            );
+        }
+        let types: Vec<&str> = fields.iter().map(|(ty, _)| ty.as_str()).collect();
+        if types.as_slice() != expected_types {
+            fail(
+                "src/paint/instance.rs",
+                name,
+                &format!("{expected_types:?}"),
+                &format!("{types:?}"),
+            );
+        }
+    }
+
     let mut shader_sources = Vec::new();
+    let instance_consts = rust_consts(&instance_src);
+    let glyph_run_stride =
+        const_value(&instance_consts, "GLYPH_RUN_BYTES", "src/paint/instance.rs");
+    let glyph_quad_stride = const_value(
+        &instance_consts,
+        "GLYPH_QUAD_BYTES",
+        "src/paint/instance.rs",
+    );
     for file in COMMON_FILES {
         let src = strip_comments(&read(&shader_dir.join(file)));
         check_struct(file, &src, "GpuPrimitive", &GPU_FIELDS, &["float4", "vec4"]);
+        check_glyph_struct(
+            file,
+            &src,
+            "GpuGlyphRun",
+            &GLYPH_RUN_FIELDS,
+            &GLYPH_RUN_TYPES,
+            glyph_run_stride,
+        );
+        check_glyph_struct(
+            file,
+            &src,
+            "GpuGlyphQuad",
+            &GLYPH_QUAD_FIELDS,
+            &GLYPH_QUAD_TYPES,
+            glyph_quad_stride,
+        );
         check_struct(
             file,
             &src,
@@ -281,7 +362,6 @@ fn validate(manifest: &Path, shader_dir: &Path) {
         shader_sources.push((file, defines(&src)));
     }
 
-    let instance_consts = rust_consts(&instance_src);
     for name in CONSTANTS {
         let key = format!("KYTRIX_{name}");
         let expected = const_value(&instance_consts, name, "src/paint/instance.rs");
@@ -295,6 +375,25 @@ fn validate(manifest: &Path, shader_dir: &Path) {
                     &actual.to_string(),
                 );
             }
+        }
+    }
+
+    let primitive_src = strip_comments(&read(&manifest.join("src/paint/primitive.rs")));
+    let primitive_consts = rust_consts(&primitive_src);
+    let uv_units = const_value(
+        &primitive_consts,
+        "GLYPH_UV_UNITS",
+        "src/paint/primitive.rs",
+    );
+    for (file, values) in &shader_sources {
+        let actual = const_value(values, "KYTRIX_GLYPH_UV_UNITS", file);
+        if actual != uv_units {
+            fail(
+                file,
+                "KYTRIX_GLYPH_UV_UNITS",
+                &format!("{uv_units}（Rust GLYPH_UV_UNITS）"),
+                &actual.to_string(),
+            );
         }
     }
 
@@ -399,7 +498,7 @@ fn validate_color_glyph_branch(shader_dir: &Path) {
         (
             "common.hlsl",
             &hlsl_common,
-            "color_glyph_atlas : register(t4)",
+            "color_glyph_atlas : register(t6)",
             "彩色字形图集 SRV 注册到 t4",
         ),
         (
@@ -749,8 +848,8 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/render/windows/pipeline.rs",
-        "D3D12 槽位 SRV 数量（atlas 表起点 t2）",
-        "const SLOT_SRVS: u32 = 2;",
+        "D3D12 槽位 SRV 数量（instances t0 + clips t1 + runs t2 + quads t3，atlas 表起点 t4）",
+        "const SLOT_SRVS: u32 = 4;",
     ),
     (
         "src/render/windows/pipeline.rs",
@@ -880,12 +979,12 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
     (
         "src/render/shaders/common.hlsl",
         "D3D12 glyph 图集 SRV t2",
-        "glyph_atlas : register(t2)",
+        "glyph_atlas : register(t4)",
     ),
     (
         "src/render/shaders/common.hlsl",
         "D3D12 image 图集 SRV t3",
-        "image_atlas : register(t3)",
+        "image_atlas : register(t5)",
     ),
     (
         "src/render/shaders/common.hlsl",
@@ -901,6 +1000,36 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
         "src/render/shaders/common.glsl",
         "Vulkan image 图集 binding 5",
         "binding = 5) uniform sampler2DArray image_atlas",
+    ),
+    (
+        "src/render/shaders/common.glsl",
+        "Vulkan glyph run SSBO binding 2",
+        "binding = 2) readonly buffer GlyphRuns { GpuGlyphRun glyph_runs[]; }",
+    ),
+    (
+        "src/render/shaders/common.glsl",
+        "Vulkan glyph quad SSBO binding 3",
+        "binding = 3) readonly buffer GlyphQuads { GpuGlyphQuad glyph_quads[]; }",
+    ),
+    (
+        "src/render/shaders/common.hlsl",
+        "D3D12 glyph run SRV t2",
+        "glyph_runs : register(t2)",
+    ),
+    (
+        "src/render/shaders/common.hlsl",
+        "D3D12 glyph quad SRV t3",
+        "glyph_quads : register(t3)",
+    ),
+    (
+        "src/render/shaders/quad.metal",
+        "Metal glyph run buffer(3)",
+        "GpuGlyphRun* glyph_runs [[buffer(3)]]",
+    ),
+    (
+        "src/render/shaders/quad.metal",
+        "Metal glyph quad buffer(4)",
+        "GpuGlyphQuad* glyph_quads [[buffer(4)]]",
     ),
     (
         "src/render/shaders/quad.metal",
@@ -950,11 +1079,11 @@ fn validate_atlas_bindings(manifest: &Path) {
             &generations.to_string(),
         );
     }
-    if slot_srvs != 2.0 {
+    if slot_srvs != 4.0 {
         fail(
             d3d12_path,
             "SLOT_SRVS",
-            "2（instances t0 + clips t1，图集表起点 t2）",
+            "4（instances t0 + clips t1 + glyph runs t2 + glyph quads t3，图集表起点 t4）",
             &slot_srvs.to_string(),
         );
     }
@@ -1005,6 +1134,63 @@ fn check_struct(file: &str, src: &str, name: &str, expected: &[&str], allowed_ty
         .find(|(ty, _)| !allowed_types.contains(&ty.as_str()))
     {
         fail(file, name, &format!("{allowed_types:?}"), ty);
+    }
+}
+
+fn check_glyph_struct(
+    file: &str,
+    src: &str,
+    name: &str,
+    expected_fields: &[&str],
+    expected_types: &[&[&str]],
+    stride: f32,
+) {
+    let fields = c_struct(src, name, file);
+    let names: Vec<&str> = fields.iter().map(|(_, field)| field.as_str()).collect();
+    if names != expected_fields {
+        fail(
+            file,
+            name,
+            &format!("{expected_fields:?}"),
+            &format!("{names:?}"),
+        );
+    }
+    let mut bytes = 0u32;
+    let mut align = 4u32;
+    for (index, (ty, field)) in fields.iter().enumerate() {
+        let allowed = expected_types.get(index).copied().unwrap_or_default();
+        if !allowed.contains(&ty.as_str()) {
+            fail(file, name, &format!("{field}: {allowed:?}"), ty);
+        }
+        let Some((width, field_align)) = glyph_field_size(ty) else {
+            fail(file, name, "float/uint/float2/vec2/uint2/uvec2", ty);
+        };
+        bytes = bytes.saturating_add(width);
+        align = align.max(field_align);
+    }
+    if f64::from(bytes) != f64::from(stride) {
+        fail(
+            file,
+            name,
+            &format!("{stride} B（Rust GLYPH stride）"),
+            &format!("{bytes} B"),
+        );
+    }
+    if !bytes.is_multiple_of(align) {
+        fail(
+            file,
+            name,
+            &format!("{bytes} B 是 {align} B 对齐的整数倍（无隐式 padding）"),
+            &format!("{bytes} B / {align} B"),
+        );
+    }
+}
+
+fn glyph_field_size(ty: &str) -> Option<(u32, u32)> {
+    match ty {
+        "float" | "uint" => Some((4, 4)),
+        "float2" | "vec2" | "uint2" | "uvec2" => Some((8, 8)),
+        _ => None,
     }
 }
 

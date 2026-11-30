@@ -82,3 +82,70 @@ float4 ps_main(VsOut input) : SV_Target {
     color *= clip_mask(world_px, (uint)p.params1.x, (uint)p.params1.w);
     return apply_gamma(color);
 }
+
+struct RunVsOut {
+    float4 position : SV_Position;
+    float2 local_px : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint run : TEXCOORD2;
+    nointerpolation uint quad_index : TEXCOORD3;
+};
+
+RunVsOut vs_run(uint vertex_id : SV_VertexID) {
+    uint run_index = (uint)draw.clip.y;
+    GpuGlyphRun run = glyph_runs[run_index];
+    uint run_clip_index = run.meta.x & 0xFFFFu;
+    uint gid = vertex_id / 6u;
+    uint corner_bits = (0xB64u >> ((vertex_id % 6u) * 2u)) & 3u;
+    uint quad_index = (uint)draw.clip.z + gid;
+    GlyphQuadData quad = glyph_quad(quad_index);
+
+    float2 corner = float2((float)(corner_bits & 1u), (float)(corner_bits >> 1));
+    float2 origin = quad.origin;
+    float2 size = max(quad.size, 0.0);
+    float2 pad = float2(0.0, 0.0);
+
+    float2 lo = origin - pad;
+    float2 hi = origin + size + pad;
+    float2 full_lo = lo;
+    float2 full_hi = hi;
+
+    if (run_clip_index != 0u) {
+        float4 run_clip = float4(run.clip_lo, run.clip_hi);
+        lo = max(lo, run_clip.xy - KYTRIX_CLIP_VERTEX_SLACK);
+        hi = min(hi, run_clip.xy + max(run_clip.zw, 0.0) + KYTRIX_CLIP_VERTEX_SLACK);
+        hi = max(hi, lo);
+    }
+
+    float2 world_px = lerp(lo, hi, corner);
+    float2 center = origin + size * 0.5;
+    float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6, 1e-6));
+
+    RunVsOut o;
+    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.local_px = world_px - center;
+    o.uv = lerp(quad.uv_lo, quad.uv_hi, uv_t);
+    o.run = run_index;
+    o.quad_index = quad_index;
+    return o;
+}
+
+float4 ps_run(RunVsOut input) : SV_Target {
+    GpuGlyphRun run = glyph_runs[input.run];
+    GlyphQuadData quad = glyph_quad(input.quad_index);
+
+    float2 half_size = max(quad.size, 0.0) * 0.5;
+    float2 world_px = input.local_px + quad.origin + half_size;
+
+    float4 color;
+    if (quad.color == 0u) {
+        float coverage = glyph_atlas.Sample(atlas_sampler, float3(input.uv, (float)quad.page)).r;
+        color = float4(run.color_lo, run.color_hi) * coverage;
+    } else {
+        float4 texel = color_glyph_atlas.Sample(atlas_sampler, float3(input.uv, (float)quad.page));
+        color = float4(texel.rgb * texel.a, texel.a);
+    }
+
+    color *= clip_mask(world_px, run.meta.x & 0xFFFFu, (run.meta.x >> 16) & 0xFFu);
+    return apply_gamma(color);
+}

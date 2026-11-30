@@ -326,7 +326,8 @@ fn inline_submit(
     {
         window.stats.encoded_lanes = composed.stats.encoded_lanes;
         window.stats.reused_segments = composed.stats.reused_segments;
-        window.stats.instances = composed.stats.drawn_instances as usize;
+        window.stats.instances =
+            (composed.stats.drawn_instances + composed.stats.drawn_runs) as usize;
         window.stats.scroll_offset_frames = composed.stats.scroll_slots;
         window.stats.encode_on_compositor = false;
         window.stats.compositor_inbox_latency = None;

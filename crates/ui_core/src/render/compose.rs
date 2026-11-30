@@ -27,6 +27,8 @@ pub(crate) struct ComposeStats {
     pub geometry_uploaded_bytes: usize,
     pub instance_count: u32,
     pub drawn_instances: u32,
+    pub drawn_runs: u32,
+    pub drawn_quads: u32,
     pub scroll_slots: usize,
 }
 
@@ -98,6 +100,8 @@ impl WindowComposer {
                 geometry_uploaded_bytes: 0,
                 instance_count: buffer.instance_count(),
                 drawn_instances: buffer.len() as u32,
+                drawn_runs: buffer.run_len() as u32,
+                drawn_quads: buffer.quad_len() as u32,
                 scroll_slots,
             };
         } else {
@@ -111,6 +115,8 @@ impl WindowComposer {
             let buffer = self.encoder.buffer();
             self.stats.instance_count = buffer.instance_count();
             self.stats.drawn_instances = buffer.len() as u32;
+            self.stats.drawn_runs = buffer.run_len() as u32;
+            self.stats.drawn_quads = buffer.quad_len() as u32;
         }
         let mut scroll_payload = Vec::new();
         self.scroll.to_payload(scale, &mut scroll_payload);
@@ -298,6 +304,45 @@ mod tests {
             "滚动帧（无 lane 变化）不得遍历 lane 表：10k 条"
         );
         assert_eq!(composed.stats.reused_segments, 10_000);
+    }
+
+    #[test]
+    fn a_text_free_frame_never_emits_a_glyph_arena_payload() {
+        let mut fixture = Fixture::new(8);
+        let full = fixture.frame(Plan::Full, true, &[]);
+        let composed = fixture.compose(&full);
+        assert_eq!(composed.stats.drawn_runs, 0, "无文本帧不得绘制字形 run");
+        assert_eq!(composed.stats.drawn_quads, 0, "无文本帧不得绘制字形 quad");
+        assert!(
+            composed.payload.run_chunks().is_empty(),
+            "无文本帧不得产出字形 run 块"
+        );
+        assert!(
+            composed.payload.quad_chunks().is_empty(),
+            "无文本帧不得产出字形 quad 块"
+        );
+        assert_eq!(
+            composed.payload.uploaded_bytes(),
+            8 * 128,
+            "无文本帧的上传字节只含 128 B 实例"
+        );
+
+        assert!(fixture.scene.clear_lane(fixture.lane));
+        assert!(fixture.scene.push(fixture.lane, quad()));
+        let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
+        assert_eq!(delta.lanes.len(), 1, "只有脏 lane 进入 delta");
+        let composed = fixture.compose(&delta);
+        assert_eq!(composed.stats.drawn_runs, 0);
+        assert_eq!(composed.stats.drawn_quads, 0);
+        assert!(composed.payload.run_chunks().is_empty());
+        assert!(composed.payload.quad_chunks().is_empty());
+        assert_eq!(
+            composed.stats.written_bytes, 128,
+            "增量帧的写入字节只含那 1 个 128 B 实例（不得计入字形环）"
+        );
+        let buffer = fixture.composer.buffer();
+        assert_eq!(buffer.run_count(), 0, "无文本帧不得占用字形 run 环");
+        assert_eq!(buffer.quad_count(), 0, "无文本帧不得占用字形 quad 环");
     }
 
     #[test]
@@ -499,6 +544,7 @@ mod tests {
             .iter()
             .filter_map(|op| match op {
                 crate::paint::instance::FrameOp::Instances { bounds, .. } => Some(bounds.x1),
+                crate::paint::instance::FrameOp::GlyphRun { bounds, .. } => Some(bounds.x1),
                 crate::paint::instance::FrameOp::Geometry { .. } => None,
             })
             .max()
@@ -625,7 +671,11 @@ mod tests {
             "从未写过的槽必须整块写"
         );
         mirror.finish(0);
-        assert_eq!(mirror.bytes().len(), LANES * 128, "镜像 = 整张实例环");
+        assert_eq!(
+            mirror.instances().bytes().len(),
+            LANES * 128,
+            "镜像 = 整张实例环"
+        );
 
         assert!(fixture.scene.clear_lane(fixture.lane));
         assert!(fixture.scene.push(fixture.lane, quad()));
@@ -639,10 +689,13 @@ mod tests {
             "增量帧不得整块重写镜像"
         );
         mirror.finish(0);
-        let before = mirror.bytes().to_vec();
+        let before = mirror.instances().bytes().to_vec();
 
         let mut rebuilt = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
-        assert!(rebuilt.bytes().is_empty(), "重建后的镜像没有任何内容");
+        assert!(
+            rebuilt.instances().bytes().is_empty(),
+            "重建后的镜像没有任何内容"
+        );
         fixture.builder.force_full();
         assert!(fixture.builder.forced_full(), "信号必须先置位");
 
@@ -672,7 +725,7 @@ mod tests {
         );
         rebuilt.finish(0);
         assert_eq!(
-            rebuilt.bytes(),
+            rebuilt.instances().bytes(),
             before.as_slice(),
             "恢复后的镜像内容必须与重建前逐字节一致"
         );
@@ -699,7 +752,7 @@ mod tests {
         );
         rebuilt_without_signal.finish(0);
         assert_ne!(
-            rebuilt_without_signal.bytes(),
+            rebuilt_without_signal.instances().bytes(),
             before.as_slice(),
             "增量载荷喂给重建后的空镜像 ⇒ 内容与重建前不一致（所以 full 信号不可省）"
         );
@@ -743,6 +796,7 @@ mod tests {
             .map(|op| match *op {
                 crate::paint::instance::FrameOp::Instances { start, len, .. } => [start, len],
                 crate::paint::instance::FrameOp::Geometry { .. } => panic!("没有几何 op"),
+                crate::paint::instance::FrameOp::GlyphRun { .. } => panic!("没有几何 op"),
             })
             .collect();
         let total: u32 = ops.iter().map(|entry| entry[1]).sum();
@@ -796,6 +850,7 @@ mod tests {
             .map(|op| match *op {
                 crate::paint::instance::FrameOp::Instances { len, .. } => len,
                 crate::paint::instance::FrameOp::Geometry { .. } => panic!("没有几何 op"),
+                crate::paint::instance::FrameOp::GlyphRun { .. } => panic!("没有几何 op"),
             })
             .sum();
         assert_eq!(
@@ -861,6 +916,7 @@ mod tests {
                     (bounds.x0.value(), bounds.x1.value())
                 }
                 crate::paint::instance::FrameOp::Geometry { .. } => panic!("没有几何 op"),
+                crate::paint::instance::FrameOp::GlyphRun { .. } => panic!("没有几何 op"),
             })
             .collect();
         assert_eq!(
@@ -902,7 +958,7 @@ mod tests {
         let mut mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         assert!(mirror.prepare(0, &merged), "合并后的载荷必须能写进实例环");
         assert_eq!(
-            mirror.bytes().len(),
+            mirror.instances().bytes().len(),
             (LANES - 1) * 128,
             "镜像只覆盖新的实例环"
         );

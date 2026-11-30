@@ -256,7 +256,7 @@ pub(crate) fn paint_frame(
 
 #[cfg(feature = "test-support")]
 fn annotate_report(mut report: PaintReport, stats: ComposeStats) -> PaintReport {
-    report.instances = stats.drawn_instances as usize;
+    report.instances = (stats.drawn_instances + stats.drawn_runs) as usize;
     report.encoded_lanes = stats.encoded_lanes;
     report.reused_segments = stats.reused_segments;
     report.uploaded_bytes = stats.written_bytes;

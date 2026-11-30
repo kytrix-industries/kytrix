@@ -5,7 +5,10 @@ use std::{
 
 use windows::Win32::{
     Foundation::RECT,
-    Graphics::{Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, Direct3D12::*},
+    Graphics::{
+        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+        Direct3D12::*,
+    },
 };
 
 use super::{
@@ -294,6 +297,10 @@ pub(super) fn record(
             written.instances,
             recorder.upload.slot(slot.index).clips(),
             written.clips,
+            recorder.upload.slot(slot.index).runs(),
+            written.runs,
+            recorder.upload.slot(slot.index).quads(),
+            written.quads,
         );
         written
     };
@@ -535,9 +542,15 @@ pub(super) fn record(
     Ok(RecordedFrame {
         stats: RenderStats {
             draw_calls,
-            instances: payload.drawn_instances(),
+            instances: payload.drawn_instances() + payload.drawn_runs(),
+            glyph_runs: payload.drawn_runs(),
+            glyph_quads: payload.drawn_quads(),
             #[cfg(feature = "perf-probe")]
             instance_bytes_uploaded: upload.instance_bytes,
+            #[cfg(feature = "perf-probe")]
+            glyph_run_bytes_uploaded: upload.glyph_run_bytes,
+            #[cfg(feature = "perf-probe")]
+            glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
             geometry_uploaded_bytes,
             #[cfg(feature = "perf-probe")]
             clip_ops: upload.clips,
@@ -586,6 +599,7 @@ pub(super) fn bind_frame(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PsoTag {
     Quad,
+    QuadRun,
     Geometry(GeometryPipeline),
 }
 
@@ -726,6 +740,64 @@ pub(super) fn draw_ops(
                     }
                 }
                 unsafe { list.DrawInstanced(4, len, 0, 0) };
+                if narrowed.is_some() {
+                    unsafe { list.RSSetScissorRects(&[scissor]) };
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            FrameOp::GlyphRun {
+                run,
+                quad_base,
+                quads,
+                scroll,
+                ..
+            } => {
+                if quads == 0 {
+                    continue;
+                }
+                let scroll_offset = payload
+                    .scroll()
+                    .get(scroll as usize)
+                    .copied()
+                    .unwrap_or([0.0, 0.0]);
+                let uniform = root
+                    .with_instance_base(run)
+                    .with_quad_base(quad_base)
+                    .with_scroll(scroll_offset);
+                let narrowed = crate::paint::instance::scrolled_scissor(
+                    payload.scroll_clip(),
+                    scroll,
+                    [scissor.left, scissor.top, scissor.right, scissor.bottom],
+                );
+                if let Some(rect) = narrowed {
+                    if rect[0] >= rect[2] || rect[1] >= rect[3] {
+                        continue;
+                    }
+                    let narrow = RECT {
+                        left: rect[0],
+                        top: rect[1],
+                        right: rect[2],
+                        bottom: rect[3],
+                    };
+                    unsafe { list.RSSetScissorRects(&[narrow]) };
+                }
+                unsafe {
+                    if last_pipeline != Some(PsoTag::QuadRun) {
+                        list.SetPipelineState(pipeline.quad_run());
+                        last_pipeline = Some(PsoTag::QuadRun);
+                    }
+                    list.SetGraphicsRoot32BitConstants(
+                        0,
+                        ROOT_UNIFORM_DWORDS as u32,
+                        uniform.words().as_ptr().cast(),
+                        0,
+                    );
+                    if last_topology != Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0) {
+                        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        last_topology = Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0);
+                    }
+                }
+                unsafe { list.DrawInstanced(6 * quads, 1, 0, 0) };
                 if narrowed.is_some() {
                     unsafe { list.RSSetScissorRects(&[scissor]) };
                 }
