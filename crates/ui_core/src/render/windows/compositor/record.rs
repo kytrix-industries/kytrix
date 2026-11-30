@@ -92,6 +92,7 @@ pub(super) fn prime_detached(
             geometry_upload: &mut renderer.geometry_upload,
             mirror: &mut renderer.mirror,
             geometry: &mut renderer.geometry,
+            layer_targets: &mut renderer.layer_targets,
             timer: None,
             swapchain: Some(swapchain),
             clear_color: renderer.clear_color,
@@ -246,6 +247,7 @@ fn record_and_submit(
             geometry_upload: &mut renderer.geometry_upload,
             mirror: &mut renderer.mirror,
             geometry: &mut renderer.geometry,
+            layer_targets: &mut renderer.layer_targets,
             timer: renderer.timer.as_ref(),
             swapchain,
             clear_color: renderer.clear_color,
@@ -311,6 +313,9 @@ pub(super) fn record(
         *recorder.palette = Some(Arc::clone(palette));
     }
     let palette = recorder.palette.as_deref();
+    let layers: &[crate::render::layer::LayerOp] =
+        payload.layers().map_or(&[], |layers| layers.as_ref());
+    recorder.layer_targets.sync(recorder.shared, layers)?;
     timings.push(GpuTimerSample {
         section: Section::Upload,
         cpu_ns: elapsed_ns(frame_started),

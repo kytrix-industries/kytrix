@@ -32,6 +32,7 @@ use crate::{
         windows::{
             atlas::{AtlasUploads, SharedAtlas},
             device::{DescriptorLease, SharedGpu, init_error_from},
+            layer::LayerTargets,
             pipeline::{GeometryRegistry, Pipeline},
             queue::{CommandStream, WaitOutcome},
             swapchain::Swapchain,
@@ -82,6 +83,7 @@ pub(crate) struct GpuRenderer {
     geometry_upload: GeometryUploadArena,
     mirror: InstanceMirror,
     geometry: GeometryRegistry,
+    layer_targets: LayerTargets,
     timer: Option<GpuTimer>,
     swapchain: Option<Swapchain>,
     background_swapchain: Option<Swapchain>,
@@ -224,6 +226,7 @@ impl GpuRenderer {
         let geometry_upload = GeometryUploadArena::new(&shared)?;
         let mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         let timer = GpuTimer::new(&shared, &stream)?;
+        let layer_targets = LayerTargets::new(&shared)?;
 
         Ok(Self {
             shared,
@@ -235,6 +238,7 @@ impl GpuRenderer {
             geometry_upload,
             mirror,
             geometry: GeometryRegistry::new(),
+            layer_targets,
             timer,
             swapchain: None,
             background_swapchain: None,
@@ -602,6 +606,7 @@ impl Drop for GpuRenderer {
         self.upload.release(&self.shared);
         self.geometry_upload.release(&self.shared);
         self.geometry.release(&self.shared);
+        self.layer_targets.release_all(&self.shared);
         self.atlas_uploads.release(&self.shared);
         let _ = self.shared.release(self.persist.handle);
     }
@@ -624,6 +629,7 @@ struct FrameRecorder<'a> {
     geometry_upload: &'a mut GeometryUploadArena,
     mirror: &'a mut InstanceMirror,
     geometry: &'a mut GeometryRegistry,
+    layer_targets: &'a mut LayerTargets,
     timer: Option<&'a GpuTimer>,
     swapchain: Option<&'a Swapchain>,
     clear_color: [f32; 4],

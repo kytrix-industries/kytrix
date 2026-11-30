@@ -1,0 +1,587 @@
+use windows::Win32::Graphics::{
+    Direct3D12::*,
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC},
+};
+
+use crate::{
+    error::EngineError,
+    render::{
+        layer::{LayerFormat, LayerOp, LayerTarget},
+        retire::GpuResourceHandle,
+        windows::device::{SharedGpu, init_error_from},
+    },
+};
+
+pub(crate) const LAYER_POOL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) const LAYER_POOL_MAX_TARGETS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LayerTargetKey {
+    physical: [u32; 2],
+    format: LayerFormat,
+}
+
+impl LayerTargetKey {
+    fn of(target: LayerTarget) -> Option<Self> {
+        if target.is_none() {
+            return None;
+        }
+        let physical = target.physical_size();
+        if physical[0] == 0 || physical[1] == 0 {
+            return None;
+        }
+        Some(Self {
+            physical,
+            format: target.format(),
+        })
+    }
+
+    pub(crate) const fn physical(self) -> [u32; 2] {
+        self.physical
+    }
+
+    pub(crate) const fn format(self) -> LayerFormat {
+        self.format
+    }
+
+    pub(crate) fn bytes(self) -> u64 {
+        let [width, height] = self.physical;
+        u64::from(width) * u64::from(height) * 4
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerPoolPlan {
+    pub create: Vec<LayerTargetKey>,
+    pub evict: Vec<LayerTargetKey>,
+    pub over_budget: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LayerTargetPool {
+    live: Vec<LayerTargetKey>,
+}
+
+impl LayerTargetPool {
+    fn plan_frame(&mut self, layers: &[LayerOp]) -> LayerPoolPlan {
+        let mut wanted: Vec<LayerTargetKey> = Vec::with_capacity(layers.len());
+        for layer in layers {
+            if layer.composite <= 0.0 || !layer.composite.is_finite() {
+                continue;
+            }
+            if let Some(key) = LayerTargetKey::of(layer.target)
+                && !wanted.contains(&key)
+            {
+                wanted.push(key);
+            }
+        }
+        let mut admitted: Vec<LayerTargetKey> = Vec::with_capacity(wanted.len());
+        let mut admitted_bytes = 0u64;
+        let mut over_budget = false;
+        for key in wanted {
+            let fits = admitted.len() < LAYER_POOL_MAX_TARGETS
+                && admitted_bytes.saturating_add(key.bytes()) <= LAYER_POOL_BUDGET_BYTES;
+            if fits {
+                admitted_bytes = admitted_bytes.saturating_add(key.bytes());
+                admitted.push(key);
+            } else {
+                over_budget = true;
+            }
+        }
+        let mut plan = LayerPoolPlan {
+            create: Vec::with_capacity(admitted.len()),
+            evict: Vec::new(),
+            over_budget,
+        };
+        for key in &self.live {
+            if !admitted.contains(key) {
+                plan.evict.push(*key);
+            }
+        }
+        self.live.retain(|key| admitted.contains(key));
+        for key in &admitted {
+            if !self.live.contains(key) {
+                self.live.push(*key);
+                plan.create.push(*key);
+            }
+        }
+        plan
+    }
+
+    fn reset(&mut self) {
+        self.live.clear();
+    }
+
+    #[cfg(test)]
+    fn live_bytes(&self) -> u64 {
+        self.live.iter().map(|key| key.bytes()).sum()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerPassPlan {
+    pub enabled: bool,
+}
+
+impl LayerPassPlan {
+    pub(crate) fn evaluate(layers: &[LayerOp], pool: &LayerPoolPlan) -> Self {
+        let mut blocked = layers.is_empty() || pool.over_budget;
+        for layer in layers {
+            let nested = layer.depth > 0 || layer.nested > 0;
+            let targetless = layer.composite > 0.0 && layer.target.is_none();
+            let alpha_invalid =
+                !(0.0..=1.0).contains(&layer.composite) || !layer.composite.is_finite();
+            blocked |= nested || targetless || alpha_invalid;
+        }
+        Self { enabled: !blocked }
+    }
+}
+
+pub(crate) struct LayerTargets {
+    heap: ID3D12DescriptorHeap,
+    free_rtv: Vec<u32>,
+    resident: Vec<LayerResident>,
+    pool: LayerTargetPool,
+    enabled: bool,
+}
+
+struct LayerResident {
+    key: LayerTargetKey,
+    handle: GpuResourceHandle,
+    slot: u32,
+}
+
+impl LayerTargets {
+    pub(crate) fn new(shared: &SharedGpu) -> Result<Self, EngineError> {
+        let heap: ID3D12DescriptorHeap = unsafe {
+            shared
+                .raw()
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: LAYER_POOL_MAX_TARGETS as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+        }
+        .map_err(|error| init_error_from("CreateDescriptorHeap(layer RTV)", error))?;
+        let mut free_rtv = Vec::with_capacity(LAYER_POOL_MAX_TARGETS);
+        free_rtv.extend((0..LAYER_POOL_MAX_TARGETS as u32).rev());
+        Ok(Self {
+            heap,
+            free_rtv,
+            resident: Vec::with_capacity(LAYER_POOL_MAX_TARGETS),
+            pool: LayerTargetPool::default(),
+            enabled: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable(&mut self) {
+        self.enabled = true;
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        shared: &SharedGpu,
+        layers: &[LayerOp],
+    ) -> Result<(), EngineError> {
+        if !self.enabled {
+            self.release_all(shared);
+            return Ok(());
+        }
+        let plan = self.pool.plan_frame(layers);
+        if !LayerPassPlan::evaluate(layers, &plan).enabled {
+            self.release_all(shared);
+            return Ok(());
+        }
+        for key in &plan.evict {
+            self.evict(shared, *key);
+        }
+        for key in &plan.create {
+            self.create(shared, *key)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_all(&mut self, shared: &SharedGpu) {
+        for entry in std::mem::take(&mut self.resident) {
+            let _ = shared.release(entry.handle);
+            self.free_rtv.push(entry.slot);
+        }
+        self.pool.reset();
+    }
+
+    fn create(&mut self, shared: &SharedGpu, key: LayerTargetKey) -> Result<(), EngineError> {
+        let Some(slot) = self.free_rtv.pop() else {
+            return Err(EngineError::AppInit {
+                detail: smol_str::SmolStr::new_static("layer target descriptors exhausted"),
+            });
+        };
+        let texture = create_target(shared.raw(), key)?;
+        let handle = shared.allocate(texture.clone());
+        let rtv = rtv_handle(shared.raw(), &self.heap, slot);
+        create_render_target_view(shared.raw(), &texture, format_of(key.format()), rtv);
+        self.resident.push(LayerResident { key, handle, slot });
+        Ok(())
+    }
+
+    fn evict(&mut self, shared: &SharedGpu, key: LayerTargetKey) {
+        let Some(index) = self.resident.iter().position(|entry| entry.key == key) else {
+            return;
+        };
+        let entry = self.resident.swap_remove(index);
+        let _ = shared.release(entry.handle);
+        self.free_rtv.push(entry.slot);
+    }
+
+    #[cfg(test)]
+    fn resident(&self) -> usize {
+        self.resident.len()
+    }
+
+    #[cfg(test)]
+    fn resident_bytes(&self) -> u64 {
+        self.resident.iter().map(|entry| entry.key.bytes()).sum()
+    }
+}
+
+fn format_of(format: LayerFormat) -> DXGI_FORMAT {
+    match format {
+        LayerFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    }
+}
+
+fn rtv_handle(
+    device: &ID3D12Device,
+    heap: &ID3D12DescriptorHeap,
+    index: u32,
+) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    let size = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
+    let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: start.ptr + index as usize * size as usize,
+    }
+}
+
+fn create_target(
+    device: &ID3D12Device,
+    key: LayerTargetKey,
+) -> Result<ID3D12Resource, EngineError> {
+    let physical = key.physical();
+    let format = format_of(key.format());
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(physical[0]),
+        Height: physical[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..D3D12_RESOURCE_DESC::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+    };
+    let clear = D3D12_CLEAR_VALUE {
+        Format: format,
+        Anonymous: D3D12_CLEAR_VALUE_0 {
+            Color: [0.0, 0.0, 0.0, 0.0],
+        },
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            Some(&clear),
+            &mut out,
+        )
+    }
+    .map_err(|error| init_error_from("CreateCommittedResource(layer target)", error))?;
+    out.ok_or_else(|| EngineError::AppInit {
+        detail: smol_str::SmolStr::new_static("d3d12 layer target missing"),
+    })
+}
+
+fn create_render_target_view(
+    device: &ID3D12Device,
+    resource: &ID3D12Resource,
+    format: DXGI_FORMAT,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let desc = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_RTV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
+    };
+    unsafe { device.CreateRenderTargetView(resource, Some(&desc), handle) };
+}
+
+#[cfg(test)]
+mod tests {
+    use smallvec::SmallVec;
+
+    use super::{
+        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerPassPlan, LayerPoolPlan,
+        LayerTargetKey, LayerTargetPool, LayerTargets,
+    };
+    use crate::{
+        math::{DevicePixelRatio, LogicalRect, px},
+        render::{
+            chain::{ChainId, ClipId, EffectId, TransformId},
+            layer::{LayerOp, LayerTarget},
+            windows::device::{SharedGpu, gpu_test_lock},
+        },
+    };
+
+    fn op(target: LayerTarget, composite: f32, depth: u8, nested: u16) -> LayerOp {
+        LayerOp {
+            effect: EffectId::NONE,
+            base: ChainId::NONE,
+            transform: TransformId::NONE,
+            clip: ClipId::NONE,
+            target,
+            composite,
+            depth,
+            nested,
+            bounds: target.logical_rect(),
+            content: SmallVec::new(),
+        }
+    }
+
+    fn bucket(width: f32, x: f32) -> LayerTarget {
+        LayerTarget::bucket(
+            LogicalRect::new(px(x), px(0.0), px(width), px(width)),
+            DevicePixelRatio::ONE,
+        )
+    }
+
+    fn big_bucket(width: f32, x: f32) -> LayerTarget {
+        LayerTarget::bucket(
+            LogicalRect::new(px(x), px(0.0), px(width), px(4096.0)),
+            DevicePixelRatio::ONE,
+        )
+    }
+
+    #[test]
+    fn the_target_pool_reuses_equal_buckets_and_evicts_stale_ones() {
+        let mut pool = LayerTargetPool::default();
+        let ops = [op(bucket(64.0, 0.0), 0.5, 0, 0)];
+        let plan = pool.plan_frame(&ops);
+        assert_eq!(plan.create.len(), 1, "首帧必须新建 target");
+        assert!(plan.evict.is_empty());
+        assert!(!plan.over_budget);
+        assert_eq!(pool.live_bytes(), 64 * 64 * 4);
+
+        let plan = pool.plan_frame(&ops);
+        assert!(plan.create.is_empty(), "同桶同 dpr 必须复用");
+        assert!(plan.evict.is_empty());
+
+        let moved = [op(bucket(64.0, 128.0), 0.5, 0, 0)];
+        let plan = pool.plan_frame(&moved);
+        assert!(
+            plan.create.is_empty() && plan.evict.is_empty(),
+            "同尺寸换原点不换 target（位置在合成 quad 上施加）"
+        );
+
+        let resized = [op(bucket(128.0, 0.0), 0.5, 0, 0)];
+        let plan = pool.plan_frame(&resized);
+        assert_eq!(plan.create.len(), 1, "桶尺寸变必须重建 target（#31）");
+        assert_eq!(plan.evict.len(), 1, "旧桶必须回收");
+        assert_eq!(pool.live_bytes(), 128 * 128 * 4);
+
+        let plan = pool.plan_frame(&[]);
+        assert_eq!(plan.evict.len(), 1, "层消失后 target 必须回收");
+        assert_eq!(pool.live_bytes(), 0, "池不得泄漏 target");
+    }
+
+    #[test]
+    fn an_alpha_change_keeps_the_target_and_a_dpr_change_rebuilds_it() {
+        let mut pool = LayerTargetPool::default();
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let one = [op(
+            LayerTarget::bucket(rect, DevicePixelRatio::ONE),
+            0.5,
+            0,
+            0,
+        )];
+        pool.plan_frame(&one);
+        let alpha_only = [op(
+            LayerTarget::bucket(rect, DevicePixelRatio::ONE),
+            0.25,
+            0,
+            0,
+        )];
+        let plan = pool.plan_frame(&alpha_only);
+        assert!(
+            plan.create.is_empty() && plan.evict.is_empty(),
+            "α 变只改合成，不换 target"
+        );
+        let two = [op(
+            LayerTarget::bucket(rect, DevicePixelRatio::new(2.0).expect("scale")),
+            0.25,
+            0,
+            0,
+        )];
+        let plan = pool.plan_frame(&two);
+        assert_eq!(plan.create.len(), 1, "DPR 是 target 有效键（#8a）");
+        assert_eq!(plan.evict.len(), 1);
+        assert_eq!(pool.live_bytes(), 128 * 128 * 4);
+    }
+
+    #[test]
+    fn the_budget_admits_targets_until_it_is_exhausted() {
+        let mut pool = LayerTargetPool::default();
+        assert_eq!(LAYER_POOL_BUDGET_BYTES, 64 * 1024 * 1024);
+        let ops = [
+            op(big_bucket(4096.0, 0.0), 0.5, 0, 0),
+            op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
+        ];
+        let plan = pool.plan_frame(&ops);
+        assert!(plan.over_budget, "64 MB + 128 MB 超出 64 MB 层预算");
+        assert_eq!(plan.create.len(), 1, "只允许放得下的 target");
+        assert_eq!(pool.live_bytes(), LAYER_POOL_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn the_layer_pass_gate_requires_flat_unnested_targets() {
+        let mut pool = LayerTargetPool::default();
+        let flat = [op(bucket(64.0, 0.0), 0.5, 0, 0)];
+        assert!(LayerPassPlan::evaluate(&flat, &pool.plan_frame(&flat)).enabled);
+        assert!(
+            !LayerPassPlan::evaluate(&[], &pool.plan_frame(&[])).enabled,
+            "没有层时不得走离屏"
+        );
+        let deep = [op(bucket(64.0, 0.0), 0.5, 1, 0)];
+        assert!(
+            !LayerPassPlan::evaluate(&deep, &pool.plan_frame(&deep)).enabled,
+            "嵌套层本阶段必须回退烘焙"
+        );
+        let nesting = [op(bucket(64.0, 0.0), 0.5, 0, 2)];
+        assert!(!LayerPassPlan::evaluate(&nesting, &pool.plan_frame(&nesting)).enabled);
+        let targetless = [op(LayerTarget::NONE, 0.5, 0, 0)];
+        assert!(!LayerPassPlan::evaluate(&targetless, &pool.plan_frame(&targetless)).enabled);
+        let invalid = [op(bucket(64.0, 0.0), 1.5, 0, 0)];
+        assert!(!LayerPassPlan::evaluate(&invalid, &pool.plan_frame(&invalid)).enabled);
+        let zero = [op(LayerTarget::NONE, 0.0, 0, 0)];
+        assert!(
+            LayerPassPlan::evaluate(&zero, &pool.plan_frame(&zero)).enabled,
+            "α=0 的层不发合成 op，也不需要 target"
+        );
+        let over = [
+            op(big_bucket(4096.0, 0.0), 0.5, 0, 0),
+            op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
+        ];
+        assert!(!LayerPassPlan::evaluate(&over, &pool.plan_frame(&over)).enabled);
+    }
+
+    #[test]
+    fn the_target_key_is_derived_from_the_physical_bucket_and_format() {
+        let key = LayerTargetKey::of(bucket(64.0, 0.0)).expect("target");
+        assert_eq!(key.physical(), [64, 64]);
+        assert_eq!(key.bytes(), 64 * 64 * 4);
+        assert_eq!(LayerTargetKey::of(LayerTarget::NONE), None);
+        assert_eq!(
+            LayerTargetKey::of(bucket(128.0, 0.0))
+                .expect("target")
+                .physical(),
+            [128, 128]
+        );
+        assert_eq!(LAYER_POOL_MAX_TARGETS, 16);
+    }
+
+    fn gpu_ops(targets: &[LayerTarget], composite: f32) -> Vec<LayerOp> {
+        targets
+            .iter()
+            .map(|target| op(*target, composite, 0, 0))
+            .collect()
+    }
+
+    #[test]
+    fn layer_targets_create_reuse_evict_and_release_on_the_device() {
+        let _guard = gpu_test_lock();
+        let shared = SharedGpu::new_warp().expect("WARP shared gpu");
+        let baseline = shared.live_resources();
+        let mut targets = LayerTargets::new(&shared).expect("layer targets");
+        targets.enable();
+        let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        targets.sync(&shared, &first).expect("first sync");
+        assert_eq!(targets.resident(), 1);
+        assert_eq!(targets.resident_bytes(), 64 * 64 * 4);
+        assert_eq!(
+            shared.live_resources(),
+            baseline + 1,
+            "纹理必须登记进资源表"
+        );
+
+        let alpha_only = gpu_ops(&[bucket(64.0, 0.0)], 0.25);
+        targets.sync(&shared, &alpha_only).expect("alpha sync");
+        assert_eq!(targets.resident(), 1, "α 变不得重建 target");
+        assert_eq!(shared.live_resources(), baseline + 1);
+
+        let moved = gpu_ops(&[bucket(64.0, 128.0)], 0.25);
+        targets.sync(&shared, &moved).expect("moved sync");
+        assert_eq!(targets.resident(), 1, "同尺寸换原点复用 target");
+        assert_eq!(shared.live_resources(), baseline + 1);
+
+        let resized = gpu_ops(&[bucket(128.0, 0.0)], 0.25);
+        targets.sync(&shared, &resized).expect("rebucket sync");
+        assert_eq!(targets.resident(), 1, "桶尺寸变只保留一个 target");
+        assert_eq!(targets.resident_bytes(), 128 * 128 * 4);
+        assert_eq!(
+            shared.live_resources(),
+            baseline + 1,
+            "evict 必须释放旧纹理"
+        );
+
+        let nested = [op(bucket(128.0, 0.0), 0.25, 1, 0)];
+        targets.sync(&shared, &nested).expect("nested sync");
+        assert_eq!(targets.resident(), 0, "门禁拒绝时必须回退并释放");
+        assert_eq!(shared.live_resources(), baseline);
+
+        targets.sync(&shared, &resized).expect("re-admit sync");
+        assert_eq!(targets.resident(), 1);
+        targets.release_all(&shared);
+        assert_eq!(targets.resident(), 0);
+        assert_eq!(shared.live_resources(), baseline, "退出时不得泄漏 target");
+    }
+
+    #[test]
+    fn disabled_layer_targets_allocate_nothing() {
+        let _guard = gpu_test_lock();
+        let shared = SharedGpu::new_warp().expect("WARP shared gpu");
+        let baseline = shared.live_resources();
+        let mut targets = LayerTargets::new(&shared).expect("layer targets");
+        let ops = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        targets.sync(&shared, &ops).expect("disabled sync");
+        assert_eq!(targets.resident(), 0, "离屏 pass 未接线时不得分配显存");
+        assert_eq!(shared.live_resources(), baseline);
+    }
+
+    #[test]
+    fn the_budget_plan_reports_the_same_keys_as_the_pool() {
+        let mut pool = LayerTargetPool::default();
+        let ops = gpu_ops(&[big_bucket(4096.0, 0.0), big_bucket(8192.0, 0.0)], 0.5);
+        let plan: LayerPoolPlan = pool.plan_frame(&ops);
+        assert_eq!(plan.create.len(), 1);
+        assert_eq!(plan.create[0].physical(), [4096, 4096]);
+        assert!(plan.over_budget);
+    }
+}

@@ -54,6 +54,8 @@ pub(crate) struct FramePayload {
     scroll_clip: Vec<[i32; 4]>,
     #[cfg(windows)]
     palette: Option<Arc<Palettes>>,
+    #[cfg(windows)]
+    layers: Option<Arc<[crate::render::layer::LayerOp]>>,
 }
 
 impl FramePayload {
@@ -135,6 +137,8 @@ impl FramePayload {
             scroll_clip: buffers.scroll_clip,
             #[cfg(windows)]
             palette: None,
+            #[cfg(windows)]
+            layers: None,
         }
     }
 
@@ -199,6 +203,8 @@ impl FramePayload {
             scroll_clip: buffers.scroll_clip,
             #[cfg(windows)]
             palette: None,
+            #[cfg(windows)]
+            layers: None,
         }
     }
 
@@ -219,6 +225,9 @@ impl FramePayload {
             if self.palette.is_none() {
                 self.palette = dropped.palette.take();
             }
+            if self.layers.is_none() {
+                self.layers = dropped.layers.take();
+            }
         }
     }
 
@@ -230,6 +239,16 @@ impl FramePayload {
     #[cfg(windows)]
     pub(crate) fn palette(&self) -> Option<&Arc<Palettes>> {
         self.palette.as_ref()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_layers(&mut self, layers: Option<Arc<[crate::render::layer::LayerOp]>>) {
+        self.layers = layers;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn layers(&self) -> Option<&Arc<[crate::render::layer::LayerOp]>> {
+        self.layers.as_ref()
     }
 
     pub(crate) fn chunks(&self) -> &[InstanceChunk] {
@@ -317,6 +336,8 @@ impl FramePayload {
             scroll_clip: Vec::new(),
             #[cfg(windows)]
             palette: None,
+            #[cfg(windows)]
+            layers: None,
         }
     }
 }
@@ -1222,6 +1243,8 @@ mod tests {
             scroll_clip: Vec::new(),
             #[cfg(windows)]
             palette: None,
+            #[cfg(windows)]
+            layers: None,
         }
     }
 

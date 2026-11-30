@@ -176,6 +176,9 @@ impl WindowComposer {
             if palette_changed || full {
                 payload.set_palette(self.palette.clone());
             }
+            if delta.layers.is_some() || full {
+                payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
+            }
         }
         #[cfg(not(windows))]
         let _ = &mut payload;
@@ -1065,6 +1068,15 @@ mod tests {
         assert_eq!(composed.stats.layer_alpha_out_of_range, 0);
         assert_eq!(composed.stats.layer_empty_targets, 0);
         assert_eq!(composed.stats.layer_target_bytes, target.physical_bytes());
+        #[cfg(windows)]
+        assert_eq!(
+            composed
+                .payload
+                .layers()
+                .map(|layers| layers.as_ref().len()),
+            Some(1),
+            "Windows 帧载荷必须携带层图（target 池与离屏 pass 的唯一输入）"
+        );
 
         let next = fixture.frame(Plan::Idle, false, &[]);
         assert!(next.layers.is_none(), "层图没变 ⇒ delta 不重发");

@@ -10,7 +10,7 @@ use crate::{
 
 pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum LayerFormat {
     Rgba8,
