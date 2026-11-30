@@ -92,7 +92,7 @@ pub(crate) fn invalidate_context(tree: &mut NodeTree, node: NodeId, delta: Logic
     let damage = bounds.union(bounds.translate(delta));
     let painted = touch_subtree(tree, node, DirtyFlags::PAINT, |_| true);
     if let Some(target) = tree.arena.get_mut(node) {
-        target.damage = target.damage.union(damage);
+        target.set_damage(target.damage().union(damage));
     }
     painted
 }

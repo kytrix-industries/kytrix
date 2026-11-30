@@ -2,7 +2,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    HitFocusSkip, LayoutBox, Node, NodeKind, NodeSpec, NodeTree,
+    HitFocusSkip, LayoutBox, Node, NodeCold, NodeKind, NodeSpec, NodeTree,
     children::{ChildRange, ChildrenArena},
     layout::LayoutStats,
 };
@@ -15,7 +15,7 @@ use crate::{
     },
     interaction::NodeInteraction,
     layout::{LayoutOverride, MeasureFn},
-    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize},
+    math::{LogicalEdges, LogicalPoint, LogicalRect},
     node::{
         dependency::ReadCtx,
         dirty::{DirtyFlags, DirtySet},
@@ -29,37 +29,22 @@ use crate::{
 pub(crate) fn new() -> NodeTree {
     let mut root_style = Style::default();
     root_style.size_percent(1.0, 1.0);
+    let cold = NodeCold {
+        style: root_style,
+        ..NodeCold::default()
+    };
     let mut arena: Arena<Node> = Arena::new();
     let root = arena.insert_with(|id| Node {
         id,
         parent: None,
         children: ChildRange::default(),
         kind: NodeKind::Box,
-        canvas_generation: 0,
-        style: Box::new(root_style),
-        style_patch: None,
-        bind_style: None,
-        measure: None,
-        hit_shape: None,
-        layout_override: None,
-        focus: FocusBehavior::Never,
-        paint: None,
-        content_offset: LogicalPoint::ZERO,
-        text_bind: None,
-        text_measured_size: LogicalSize::ZERO,
-        text_content_width: LogicalPx::ZERO,
         layout: LayoutBox::default(),
         local: LogicalRect::default(),
         local_border: LogicalEdges::ZERO,
         laid_out_epoch: 0,
-        damage: LogicalRect::default(),
-        lanes: SmallVec::new(),
-        deps: None,
-        reads: 0,
         dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
-        interaction: None,
-        lane_offset: LogicalPoint::ZERO,
-        paint_opacity: 1.0,
+        cold: Box::new(cold),
     });
     let mut dirty_layout = DirtySet::new();
     dirty_layout.insert(root);
@@ -244,36 +229,29 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
             slot.hit_focus_skip = hit_focus_skip;
             Box::new(slot)
         });
-    let id = tree.arena.insert_with(move |id| Node {
-        id,
-        parent: None,
-        children: ChildRange::default(),
-        kind,
-        canvas_generation: 0,
-        style: Box::new(style),
-        style_patch: None,
+    let cold = NodeCold {
+        style,
         bind_style,
         measure,
         hit_shape: hit_shape.map(Box::new),
         layout_override,
         focus,
         paint,
-        content_offset: LogicalPoint::ZERO,
         text_bind: bind_text,
-        text_measured_size: LogicalSize::ZERO,
-        text_content_width: LogicalPx::ZERO,
+        interaction,
+        ..NodeCold::default()
+    };
+    let id = tree.arena.insert_with(move |id| Node {
+        id,
+        parent: None,
+        children: ChildRange::default(),
+        kind,
         layout: LayoutBox::default(),
         local: LogicalRect::default(),
         local_border: LogicalEdges::ZERO,
         laid_out_epoch: 0,
-        damage: LogicalRect::default(),
-        lanes: SmallVec::new(),
-        deps: None,
-        reads: 0,
         dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
-        interaction,
-        lane_offset: LogicalPoint::ZERO,
-        paint_opacity: 1.0,
+        cold: Box::new(cold),
     });
     if tree
         .arena
@@ -493,7 +471,7 @@ pub(crate) fn reorder_children(
         }
     }
     if let Some(node) = tree.arena.get_mut(parent) {
-        node.damage = node.damage.union(damage);
+        node.set_damage(node.damage().union(damage));
     }
     tree.replace_children(parent, order);
     if order.iter().any(|child| !tree.is_out_of_flow(*child)) {
@@ -576,16 +554,16 @@ pub(crate) fn remove(
             let painted = tree
                 .painted_extent(*id)
                 .map_or_else(LogicalRect::default, |extent| extent.layout_bounds());
-            let paint = target.damage.union(target.layout.bounds).union(painted);
+            let paint = target.damage().union(target.layout.bounds).union(painted);
             subtree_damage =
                 subtree_damage.union(paint.translate(LogicalPoint::new(-extra.x, -extra.y)));
-            if !target.lanes.is_empty() {
-                tree.removed_lanes.extend(target.lanes.iter().copied());
+            if !target.lanes().is_empty() {
+                tree.removed_lanes.extend(target.lanes().iter().copied());
             }
         }
     }
     if let Some(p) = tree.arena.get_mut(parent) {
-        p.damage = p.damage.union(subtree_damage);
+        p.set_damage(p.damage().union(subtree_damage));
     }
     let mut detached: Vec<(NodeId, SmallVec<[SignalId; 8]>)> = Vec::with_capacity(block.len());
     for id in block.iter().rev() {
@@ -643,11 +621,10 @@ pub(crate) fn remove(
         for geometry in geometry_ids {
             super::content::unbind_geometry_node(tree, geometry, *id);
         }
-        let had_bind = tree
-            .arena
-            .get(*id)
-            .is_some_and(|target| target.bind_style.is_some() || target.text_bind.is_some())
-            || tree
+        let had_bind =
+            tree.arena.get(*id).is_some_and(|target| {
+                target.bind_style().is_some() || target.text_bind().is_some()
+            }) || tree
                 .a11y_slots
                 .get(id.index() as usize)
                 .and_then(|slot| slot.as_deref())
@@ -667,10 +644,10 @@ pub(crate) fn remove(
         }
         tree.release_children(*id);
         if let Some(target) = tree.arena.remove(*id)
-            && let Some(deps) = target.deps
+            && let Some(deps) = target.take_deps()
             && !deps.is_empty()
         {
-            detached.push((*id, *deps));
+            detached.push((*id, deps));
         }
     }
     if !tree.hoisted.is_empty() {

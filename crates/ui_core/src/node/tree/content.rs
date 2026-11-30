@@ -49,7 +49,7 @@ pub(crate) fn set_canvas(
     };
     let fresh = Arc::new(canvas);
     let previous = std::mem::replace(existing, Arc::clone(&fresh));
-    target.canvas_generation = target.canvas_generation.saturating_add(1);
+    target.bump_canvas_generation();
     for geometry in canvas_geometry_ids(&previous) {
         unbind_geometry_node(tree, geometry, node);
     }
@@ -215,18 +215,18 @@ pub(crate) fn set_text_shaped(
         return false;
     };
     let fixed_layout = target.layout_override().is_some();
-    let previous = target.text_measured_size;
+    let previous = target.text_measured_size();
     let size_changed = !fixed_layout
         && (previous.width.value().to_bits() != measured.width.value().to_bits()
             || previous.height.value().to_bits() != measured.height.value().to_bits());
     let layout = std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped));
     let measure_layout = std::sync::Arc::clone(&layout);
-    target.measure = Some(if editable {
+    target.set_measure(if editable {
         Box::new(move |known, available| measure_layout.shaped().measure_editable(known, available))
     } else {
         Box::new(move |known, available| measure_layout.shaped().measure(known, available))
     });
-    target.text_measured_size = measured;
+    target.set_text_measured_size(measured);
 
     let index = node.index() as usize;
     if tree.text_slots.len() <= index {
@@ -440,7 +440,7 @@ fn install_test_slot(
     let closure = std::sync::Arc::clone(&shaped);
     let editable = tree.editable(node).is_some();
     if let Some(target) = tree.arena.get_mut(node) {
-        target.measure = Some(if editable {
+        target.set_measure(if editable {
             Box::new(move |known, available| closure.measure_editable(known, available))
         } else {
             Box::new(move |known, available| closure.measure(known, available))
@@ -556,7 +556,7 @@ pub(crate) fn text_line(tree: &NodeTree, node: NodeId) -> Option<crate::text::Sh
 pub(crate) fn text_content_width(tree: &NodeTree, node: NodeId) -> LogicalPx {
     tree.arena
         .get(node)
-        .map_or(LogicalPx::ZERO, |target| target.text_content_width)
+        .map_or(LogicalPx::ZERO, |target| target.text_content_width())
 }
 
 pub(crate) fn refresh_text_style(
@@ -588,7 +588,9 @@ pub(crate) fn refresh_text_style(
 
 #[cfg(test)]
 pub(crate) fn text_measured_size(tree: &NodeTree, node: NodeId) -> Option<LogicalSize> {
-    tree.arena.get(node).map(|target| target.text_measured_size)
+    tree.arena
+        .get(node)
+        .map(|target| target.text_measured_size())
 }
 
 pub(crate) fn text_slot(tree: &NodeTree, node: NodeId) -> Option<&TextSlot> {
@@ -789,7 +791,7 @@ pub(crate) fn take_bind_text(
     tree: &mut NodeTree,
     node: NodeId,
 ) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>> {
-    tree.arena.get_mut(node)?.text_bind.take()
+    tree.arena.get_mut(node)?.take_text_bind()
 }
 
 pub(crate) fn put_bind_text(
@@ -799,7 +801,7 @@ pub(crate) fn put_bind_text(
 ) -> bool {
     match tree.arena.get_mut(node) {
         Some(target) => {
-            target.text_bind = Some(bind_text);
+            target.set_text_bind(bind_text);
             true
         }
         None => false,
@@ -838,7 +840,7 @@ pub(crate) fn set_geometry_transform(
     }
     tree.mark_paint(node);
     if let Some(target) = tree.arena.get_mut(node) {
-        target.damage = target.damage.union(extra_damage);
+        target.set_damage(target.damage().union(extra_damage));
     }
     Ok(())
 }
@@ -846,41 +848,43 @@ pub(crate) fn set_geometry_transform(
 pub(crate) fn content_offset(tree: &NodeTree, node: NodeId) -> LogicalPoint {
     tree.arena
         .get(node)
-        .map_or(LogicalPoint::ZERO, |target| target.content_offset)
+        .map_or(LogicalPoint::ZERO, |target| target.content_offset())
 }
 
 pub(crate) fn lane_of(tree: &NodeTree, node: NodeId) -> Option<LaneId> {
     tree.arena
         .get(node)
-        .and_then(|target| target.lanes.first().copied())
+        .and_then(|target| target.lanes().first().copied())
 }
 
 pub(crate) fn lane_count(tree: &NodeTree, node: NodeId) -> usize {
-    tree.arena.get(node).map_or(0, |target| target.lanes.len())
+    tree.arena
+        .get(node)
+        .map_or(0, |target| target.lanes().len())
 }
 
 pub(crate) fn lane_at(tree: &NodeTree, node: NodeId, index: usize) -> Option<LaneId> {
     tree.arena
         .get(node)
-        .and_then(|target| target.lanes.get(index).copied())
+        .and_then(|target| target.lanes().get(index).copied())
 }
 
 pub(crate) fn set_lane(tree: &mut NodeTree, node: NodeId, lane: LaneId) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes.clear();
-        target.lanes.push(lane);
+        target.lanes_mut().clear();
+        target.lanes_mut().push(lane);
     }
 }
 
 pub(crate) fn push_lane(tree: &mut NodeTree, node: NodeId, lane: LaneId) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes.push(lane);
+        target.lanes_mut().push(lane);
     }
 }
 
 pub(crate) fn truncate_lanes(tree: &mut NodeTree, node: NodeId, len: usize) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes.truncate(len);
+        target.lanes_mut().truncate(len);
     }
 }
 
@@ -963,12 +967,12 @@ pub(crate) fn unbind_geometry_node(tree: &mut NodeTree, geometry: GeometryId, no
 pub(crate) fn lane_offset(tree: &NodeTree, node: NodeId) -> LogicalPoint {
     tree.arena
         .get(node)
-        .map_or(LogicalPoint::ZERO, |target| target.lane_offset)
+        .map_or(LogicalPoint::ZERO, |target| target.lane_offset())
 }
 
 pub(crate) fn set_lane_offset(tree: &mut NodeTree, node: NodeId, offset: LogicalPoint) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lane_offset = offset;
+        target.set_lane_offset(offset);
     }
 }
 
@@ -1062,7 +1066,7 @@ pub(crate) fn paint_state(
     paint_scale: (f32, LogicalPoint),
 ) -> Option<super::PaintNodeState> {
     let target = tree.arena.get(node)?;
-    let hidden = matches!(target.style.inner().display, taffy::style::Display::None)
+    let hidden = matches!(target.style().inner().display, taffy::style::Display::None)
         || target.style_patch().visible == Some(false);
     let needs_screen_bake = matches!(
         target.kind(),
@@ -1092,11 +1096,11 @@ pub(crate) fn paint_state(
         };
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
         && tree.clip_key(node) == Some(clip_key)
-        && target.lane_offset == effective_bake
-        && target.paint_opacity == opacity
+        && target.lane_offset() == effective_bake
+        && target.paint_opacity() == opacity
         && paint_scale_of(tree, node) == paint_scale
         && stored_screen_bounds == current_screen_bounds;
-    let clip_bounds = (target.style.clip == crate::paint::style::Clip::Bounds).then(|| {
+    let clip_bounds = (target.style().clip == crate::paint::style::Clip::Bounds).then(|| {
         target
             .layout
             .bounds
@@ -1104,8 +1108,7 @@ pub(crate) fn paint_state(
             .inset(target.layout.border)
     });
     let scroll = target
-        .interaction
-        .as_deref()
+        .interaction()
         .and_then(|slot| slot.scroll)
         .map(|slot| slot.offset);
     let geometry = match target.kind() {
@@ -1115,7 +1118,7 @@ pub(crate) fn paint_state(
     Some(super::PaintNodeState {
         hidden,
         reusable,
-        lane: target.lanes.first().copied(),
+        lane: target.lanes().first().copied(),
         geometry,
         children: tree.children(node).len(),
         clip_bounds,
@@ -1127,7 +1130,7 @@ pub(crate) fn paint_state(
 
 pub(crate) fn set_paint_opacity(tree: &mut NodeTree, node: NodeId, opacity: f32) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.paint_opacity = opacity;
+        target.set_paint_opacity(opacity);
     }
 }
 
@@ -1187,7 +1190,7 @@ pub(crate) fn force_repaint_all(tree: &mut NodeTree) {
 
 pub(crate) fn clear_lane(tree: &mut NodeTree, node: NodeId) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes.clear();
+        target.lanes_mut().clear();
     }
 }
 
@@ -1259,7 +1262,7 @@ pub(crate) fn take_bind_style(
     tree: &mut NodeTree,
     node: NodeId,
 ) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>> {
-    tree.arena.get_mut(node)?.bind_style.take()
+    tree.arena.get_mut(node)?.take_bind_style()
 }
 
 pub(crate) fn put_bind_style(
@@ -1269,7 +1272,7 @@ pub(crate) fn put_bind_style(
 ) -> bool {
     match tree.arena.get_mut(node) {
         Some(target) => {
-            target.bind_style = Some(bind_style);
+            target.set_bind_style(bind_style);
             true
         }
         None => false,
@@ -1278,13 +1281,7 @@ pub(crate) fn put_bind_style(
 
 pub(crate) fn set_deps(tree: &mut NodeTree, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
     match tree.arena.get_mut(node) {
-        Some(target) => match &mut target.deps {
-            Some(existing) => {
-                existing.clear();
-                existing.extend_from_slice(&deps);
-            }
-            None => target.deps = Some(Box::new(deps)),
-        },
+        Some(target) => target.set_deps(deps),
         None => return false,
     }
     true
@@ -1292,16 +1289,10 @@ pub(crate) fn set_deps(tree: &mut NodeTree, node: NodeId, deps: SmallVec<[Signal
 
 fn set_reads_flag(tree: &mut NodeTree, node: NodeId, flag: u8, value: bool) -> bool {
     match tree.arena.get_mut(node) {
-        Some(target) => {
-            if value {
-                target.reads |= flag;
-            } else {
-                target.reads &= !flag;
-            }
-            true
-        }
-        None => false,
+        Some(target) => target.set_read_flag(flag, value),
+        None => return false,
     }
+    true
 }
 
 pub(crate) fn set_reads_focus(tree: &mut NodeTree, node: NodeId, reads_focus: bool) -> bool {
@@ -1320,20 +1311,13 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     let Some(target) = tree.arena.get(node) else {
         return false;
     };
-    let previous_opacity = target
-        .style_patch
-        .as_deref()
-        .and_then(|patch| patch.opacity)
-        .map(f32::to_bits);
+    let previous_opacity = target.style_patch().opacity.map(f32::to_bits);
     let previous_hidden = target.style_patch().visible == Some(false);
     let next_opacity = patch.opacity.map(f32::to_bits);
     let next_hidden = patch.visible == Some(false);
     let hidden_changed = previous_hidden != next_hidden;
     match tree.arena.get_mut(node) {
-        Some(target) => match &mut target.style_patch {
-            Some(existing) => **existing = patch,
-            None => target.style_patch = Some(Box::new(patch)),
-        },
+        Some(target) => target.set_style_patch(patch),
         None => return false,
     }
     if previous_opacity != next_opacity || (hidden_changed && !next_hidden) {
@@ -1347,13 +1331,11 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
 pub(crate) fn has_visual_bind(tree: &NodeTree, node: NodeId) -> bool {
     tree.arena
         .get(node)
-        .is_some_and(|target| target.bind_style.is_some() || target.text_bind.is_some())
+        .is_some_and(|target| target.bind_style().is_some() || target.text_bind().is_some())
 }
 
 pub(crate) fn interaction(tree: &NodeTree, node: NodeId) -> Option<&NodeInteraction> {
-    tree.arena
-        .get(node)
-        .and_then(|target| target.interaction.as_deref())
+    tree.arena.get(node).and_then(|target| target.interaction())
 }
 
 pub(crate) fn ensure_interaction(
@@ -1362,12 +1344,7 @@ pub(crate) fn ensure_interaction(
 ) -> Option<&mut NodeInteraction> {
     tree.arena
         .get_mut(node)
-        .map(|target| {
-            target
-                .interaction
-                .get_or_insert_with(|| Box::new(NodeInteraction::new()))
-        })
-        .map(Box::as_mut)
+        .map(|target| target.ensure_interaction())
 }
 
 pub(crate) fn is_hittable(tree: &NodeTree, node: NodeId) -> bool {
@@ -1436,7 +1413,7 @@ pub(crate) fn virtual_slot_mut(tree: &mut NodeTree, node: NodeId) -> Option<&mut
 pub(crate) fn set_style_for_test(tree: &mut NodeTree, node: NodeId, style: Style) -> bool {
     match tree.arena.get_mut(node) {
         Some(target) => {
-            *target.style = style;
+            *target.style_mut() = style;
             true
         }
         None => false,
@@ -1459,7 +1436,7 @@ pub(crate) fn edit_style_for_test(
     edit: impl FnOnce(&mut Style),
 ) {
     if let Some(target) = tree.arena.get_mut(node) {
-        edit(&mut target.style);
+        edit(target.style_mut());
     }
 }
 

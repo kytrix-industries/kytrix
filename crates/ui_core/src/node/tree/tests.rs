@@ -16,10 +16,7 @@ use crate::{
     text_edit::EditableSpec,
 };
 
-#[cfg(target_os = "linux")]
-const NODE_SIZE_BASELINE: usize = 320;
-#[cfg(not(target_os = "linux"))]
-const NODE_SIZE_BASELINE: usize = 328;
+const NODE_SIZE_MAX: usize = 160;
 
 fn boxed(tree: &mut NodeTree, parent: NodeId) -> NodeId {
     NodeBuilder::boxed().build(tree, parent).expect("挂载成功")
@@ -253,6 +250,7 @@ fn insert_child_and_bind_style_roundtrip() {
 fn node_and_handle_sizes() {
     let node_size = size_of::<Node>();
     println!("size_of::<Node>() = {node_size}");
+    println!("size_of::<NodeCold>() = {}", size_of::<super::NodeCold>());
     println!("size_of::<LayoutBox>() = {}", size_of::<LayoutBox>());
     println!("size_of::<NodeKind>() = {}", size_of::<NodeKind>());
     println!(
@@ -285,17 +283,15 @@ fn node_and_handle_sizes() {
         "size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>() = {}",
         size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>()
     );
-    assert_eq!(
-        node_size, NODE_SIZE_BASELINE,
-        "Node 尺寸基线: {node_size} B（children 改为 12 B 的 ChildRange 取代 24 B 的 Vec 后 336 → 328 B；\
-         上限 328 B：冷字段必须装箱，后续加字段须先装箱搬走冷字段；\
-         Linux 的 wayland-backend 启用 smallvec/union ⇒ 少 8 B 为 320 B）"
+    assert!(
+        node_size <= NODE_SIZE_MAX,
+        "Node 必须 ≤160 B：冷字段全部并入一次分配的 NodeCold 后 328 → 136 B；当前 {node_size} B"
     );
     assert_eq!(
         size_of::<crate::text::TextContent>(),
         112,
         "TextContent 的尺寸基线（v2.1 E2 的 `runs: Option<Box<ThinSlice>>` +8；E2b 的归一化诊断 \
-         计数 +8。`NodeKind::Text` 装箱持有 TextContent ⇒ Node 328 B（Linux 320 B），上限 328 B）"
+         计数 +8。`NodeKind::Text` 装箱持有 TextContent ⇒ Node 恒 136 B，与 TextContent 尺寸无关）"
     );
     assert_eq!(
         size_of::<Option<NodeId>>(),
@@ -982,9 +978,9 @@ fn clip_key_roundtrip_and_clear() {
 fn node_size_after_p06() {
     let size = size_of::<Node>();
     println!("size_of::<Node>() = {size}");
-    assert_eq!(
-        size, NODE_SIZE_BASELINE,
-        "Node 尺寸基线：{size} B（备选瘦身：删掉未被读取的 `Node.id` 字段）"
+    assert!(
+        size <= NODE_SIZE_MAX,
+        "Node 尺寸上限 160 B（冷字段并入 NodeCold 的单次分配后 136 B；当前 {size} B）"
     );
 }
 

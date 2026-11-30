@@ -25,26 +25,24 @@ fn measure_for(intrinsic: LogicalSize) -> crate::layout::MeasureFn {
 }
 
 pub(crate) fn set_intrinsic(tree: &mut NodeTree, node: NodeId, intrinsic: LogicalSize) -> bool {
-    let changed = {
+    {
         let Some(target) = tree.arena.get_mut(node) else {
             return false;
         };
+        let needs_measure = target.measure().is_none();
         let NodeKind::Image(content) = &mut target.kind else {
             return false;
         };
-        let changed = content.intrinsic() != Some(intrinsic) || target.measure.is_none();
-        if changed {
-            content.set_intrinsic(intrinsic);
-            target.measure = Some(measure_for(intrinsic));
+        if content.intrinsic() == Some(intrinsic) && !needs_measure {
+            return false;
         }
-        changed
-    };
-    if changed {
-        tree.invalidate_caches_upwards(node);
-        tree.mark_layout(node);
-        tree.mark_paint(node);
+        content.set_intrinsic(intrinsic);
+        target.set_measure(measure_for(intrinsic));
     }
-    changed
+    tree.invalidate_caches_upwards(node);
+    tree.mark_layout(node);
+    tree.mark_paint(node);
+    true
 }
 
 pub(crate) fn refresh_intrinsics(
@@ -269,7 +267,7 @@ fn apply_ready(
         };
         content.set_source(ImageSource::Ready(image.id()));
         content.set_intrinsic(intrinsic);
-        target.measure = Some(measure_for(intrinsic));
+        target.set_measure(measure_for(intrinsic));
     }
     tree.invalidate_caches_upwards(node);
     tree.mark_layout(node);

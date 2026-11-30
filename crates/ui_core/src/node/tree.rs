@@ -187,13 +187,8 @@ pub(crate) const READS_FOCUS: u8 = 0b0000_0001;
 pub(crate) const READS_HOVER: u8 = 0b0000_0010;
 pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
 
-pub struct Node {
-    id: NodeId,
-    parent: Option<NodeId>,
-    children: ChildRange,
-    kind: NodeKind,
-    canvas_generation: u32,
-    style: Box<Style>,
+struct NodeCold {
+    style: Style,
     style_patch: Option<Box<StylePatch>>,
     bind_style: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>>,
     measure: Option<MeasureFn>,
@@ -205,18 +200,54 @@ pub struct Node {
     text_bind: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
     text_measured_size: LogicalSize,
     text_content_width: LogicalPx,
-    layout: LayoutBox,
-    local: LogicalRect,
-    local_border: LogicalEdges,
-    laid_out_epoch: u32,
+    canvas_generation: u32,
     damage: LogicalRect,
     lanes: SmallVec<[LaneId; 2]>,
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
     reads: u8,
-    dirty: DirtyFlags,
     interaction: Option<Box<NodeInteraction>>,
     lane_offset: LogicalPoint,
     paint_opacity: f32,
+}
+
+impl Default for NodeCold {
+    fn default() -> Self {
+        Self {
+            style: Style::default(),
+            style_patch: None,
+            bind_style: None,
+            measure: None,
+            hit_shape: None,
+            layout_override: None,
+            focus: FocusBehavior::Never,
+            paint: None,
+            content_offset: LogicalPoint::ZERO,
+            text_bind: None,
+            text_measured_size: LogicalSize::ZERO,
+            text_content_width: LogicalPx::ZERO,
+            canvas_generation: 0,
+            damage: LogicalRect::default(),
+            lanes: SmallVec::new(),
+            deps: None,
+            reads: 0,
+            interaction: None,
+            lane_offset: LogicalPoint::ZERO,
+            paint_opacity: 1.0,
+        }
+    }
+}
+
+pub struct Node {
+    id: NodeId,
+    parent: Option<NodeId>,
+    children: ChildRange,
+    kind: NodeKind,
+    layout: LayoutBox,
+    local: LogicalRect,
+    local_border: LogicalEdges,
+    laid_out_epoch: u32,
+    dirty: DirtyFlags,
+    cold: Box<NodeCold>,
 }
 
 impl fmt::Debug for Node {
@@ -226,28 +257,28 @@ impl fmt::Debug for Node {
             .field("parent", &self.parent)
             .field("children", &self.children)
             .field("kind", &self.kind)
-            .field("style", &self.style)
-            .field("style_patch", &self.style_patch())
-            .field("bind_style", &self.bind_style.as_ref().map(|_| "<closure>"))
-            .field("measure", &self.measure.as_ref().map(|_| "<closure>"))
-            .field("hit_shape", &self.hit_shape)
-            .field("layout_override", &self.layout_override)
-            .field("paint", &self.paint)
-            .field("content_offset", &self.content_offset)
-            .field("text_bind", &self.text_bind.as_ref().map(|_| "<closure>"))
-            .field("text_measured_size", &self.text_measured_size)
-            .field("text_content_width", &self.text_content_width)
+            .field("style", self.style())
+            .field("style_patch", self.style_patch())
+            .field("bind_style", &self.bind_style().map(|_| "<closure>"))
+            .field("measure", &self.measure().map(|_| "<closure>"))
+            .field("hit_shape", &self.hit_shape())
+            .field("layout_override", &self.layout_override())
+            .field("paint", &self.paint_spec())
+            .field("content_offset", &self.content_offset())
+            .field("text_bind", &self.text_bind().map(|_| "<closure>"))
+            .field("text_measured_size", &self.text_measured_size())
+            .field("text_content_width", &self.text_content_width())
             .field("layout", &self.layout)
             .field("local", &self.local)
             .field("local_border", &self.local_border)
             .field("laid_out_epoch", &self.laid_out_epoch)
-            .field("damage", &self.damage)
-            .field("lanes", &self.lanes)
+            .field("damage", &self.damage())
+            .field("lanes", &self.lanes())
             .field("deps", &self.deps())
             .field("dirty", &self.dirty)
-            .field("interaction", &self.interaction)
-            .field("lane_offset", &self.lane_offset)
-            .field("paint_opacity", &self.paint_opacity)
+            .field("interaction", &self.interaction())
+            .field("lane_offset", &self.lane_offset())
+            .field("paint_opacity", &self.paint_opacity())
             .finish()
     }
 }
@@ -268,34 +299,51 @@ impl Node {
 
     #[must_use]
     pub(crate) fn canvas_generation(&self) -> u32 {
-        self.canvas_generation
+        self.cold.canvas_generation
+    }
+
+    pub(crate) fn bump_canvas_generation(&mut self) {
+        self.cold.canvas_generation = self.cold.canvas_generation.saturating_add(1);
     }
 
     #[must_use]
     pub fn style(&self) -> &Style {
-        &self.style
+        &self.cold.style
+    }
+
+    #[must_use]
+    pub(crate) fn style_mut(&mut self) -> &mut Style {
+        &mut self.cold.style
     }
 
     #[must_use]
     pub(crate) fn focus(&self) -> FocusBehavior {
-        self.focus
+        self.cold.focus
     }
 
     #[must_use]
     pub(crate) fn focus_delegate(&self) -> Option<FocusDelegate> {
-        self.interaction
-            .as_deref()
-            .and_then(|slot| slot.focus_delegate)
+        self.interaction().and_then(|slot| slot.focus_delegate)
     }
 
     #[must_use]
     pub(crate) fn focus_scope(&self) -> Option<ScopeState> {
-        self.interaction.as_deref().and_then(|slot| slot.scope)
+        self.interaction().and_then(|slot| slot.scope)
     }
 
     #[must_use]
     pub fn style_patch(&self) -> &StylePatch {
-        self.style_patch.as_deref().unwrap_or(&EMPTY_STYLE_PATCH)
+        self.cold
+            .style_patch
+            .as_deref()
+            .unwrap_or(&EMPTY_STYLE_PATCH)
+    }
+
+    pub(crate) fn set_style_patch(&mut self, patch: StylePatch) {
+        match &mut self.cold.style_patch {
+            Some(existing) => **existing = patch,
+            None => self.cold.style_patch = Some(Box::new(patch)),
+        }
     }
 
     #[must_use]
@@ -319,7 +367,11 @@ impl Node {
 
     #[must_use]
     pub fn damage(&self) -> LogicalRect {
-        self.damage
+        self.cold.damage
+    }
+
+    pub(crate) fn set_damage(&mut self, damage: LogicalRect) {
+        self.cold.damage = damage;
     }
 
     #[must_use]
@@ -329,56 +381,189 @@ impl Node {
 
     #[must_use]
     pub fn lane(&self) -> Option<LaneId> {
-        self.lanes.first().copied()
+        self.cold.lanes.first().copied()
     }
 
     #[must_use]
     pub fn lanes(&self) -> &[LaneId] {
-        &self.lanes
+        &self.cold.lanes
+    }
+
+    #[must_use]
+    pub(crate) fn lanes_mut(&mut self) -> &mut SmallVec<[LaneId; 2]> {
+        &mut self.cold.lanes
     }
 
     #[must_use]
     pub fn clip(&self) -> Clip {
-        self.style.clip
+        self.cold.style.clip
     }
 
     #[must_use]
     pub fn hit_shape(&self) -> Option<&HitShape> {
-        self.hit_shape.as_deref()
+        self.cold.hit_shape.as_deref()
     }
 
     #[must_use]
     pub fn layout_override(&self) -> Option<LayoutOverride> {
-        self.layout_override
+        self.cold.layout_override
+    }
+
+    pub(crate) fn set_layout_override(&mut self, layout_override: Option<LayoutOverride>) {
+        self.cold.layout_override = layout_override;
     }
 
     #[must_use]
     pub(crate) fn paint_spec(&self) -> Option<&PaintSpec> {
-        self.paint.as_deref()
+        self.cold.paint.as_deref()
+    }
+
+    #[must_use]
+    pub(crate) fn measure(&self) -> Option<&MeasureFn> {
+        self.cold.measure.as_ref()
+    }
+
+    pub(crate) fn set_measure(&mut self, measure: MeasureFn) {
+        self.cold.measure = Some(measure);
+    }
+
+    #[must_use]
+    pub(crate) fn bind_style(&self) -> Option<&dyn Fn(&mut ReadCtx<'_>) -> StylePatch> {
+        self.cold.bind_style.as_deref()
+    }
+
+    pub(crate) fn take_bind_style(
+        &mut self,
+    ) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>> {
+        self.cold.bind_style.take()
+    }
+
+    pub(crate) fn set_bind_style(
+        &mut self,
+        bind_style: Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>,
+    ) {
+        self.cold.bind_style = Some(bind_style);
+    }
+
+    #[must_use]
+    pub(crate) fn text_bind(&self) -> Option<&dyn Fn(&mut ReadCtx<'_>) -> SmolStr> {
+        self.cold.text_bind.as_deref()
+    }
+
+    pub(crate) fn take_text_bind(&mut self) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>> {
+        self.cold.text_bind.take()
+    }
+
+    pub(crate) fn set_text_bind(&mut self, text_bind: Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>) {
+        self.cold.text_bind = Some(text_bind);
+    }
+
+    #[must_use]
+    pub(crate) fn content_offset(&self) -> LogicalPoint {
+        self.cold.content_offset
+    }
+
+    pub(crate) fn set_content_offset(&mut self, offset: LogicalPoint) {
+        self.cold.content_offset = offset;
+    }
+
+    #[must_use]
+    pub(crate) fn text_measured_size(&self) -> LogicalSize {
+        self.cold.text_measured_size
+    }
+
+    pub(crate) fn set_text_measured_size(&mut self, size: LogicalSize) {
+        self.cold.text_measured_size = size;
+    }
+
+    #[must_use]
+    pub(crate) fn text_content_width(&self) -> LogicalPx {
+        self.cold.text_content_width
+    }
+
+    pub(crate) fn set_text_content_width(&mut self, width: LogicalPx) {
+        self.cold.text_content_width = width;
     }
 
     #[must_use]
     pub(crate) fn deps(&self) -> Option<&[SignalId]> {
-        self.deps.as_deref().map(SmallVec::as_slice)
+        self.cold.deps.as_deref().map(SmallVec::as_slice)
+    }
+
+    pub(crate) fn set_deps(&mut self, deps: SmallVec<[SignalId; 8]>) {
+        match &mut self.cold.deps {
+            Some(existing) => {
+                existing.clear();
+                existing.extend_from_slice(&deps);
+            }
+            None => self.cold.deps = Some(Box::new(deps)),
+        }
+    }
+
+    pub(crate) fn take_deps(self) -> Option<SmallVec<[SignalId; 8]>> {
+        self.cold.deps.map(|deps| *deps)
     }
 
     #[must_use]
     pub(crate) fn reads_focus(&self) -> bool {
-        self.reads & READS_FOCUS != 0
+        self.cold.reads & READS_FOCUS != 0
     }
 
     #[must_use]
     pub(crate) fn reads_hover(&self) -> bool {
-        self.reads & READS_HOVER != 0
+        self.cold.reads & READS_HOVER != 0
     }
 
     #[must_use]
     pub(crate) fn reads_pressed(&self) -> bool {
-        self.reads & READS_PRESSED != 0
+        self.cold.reads & READS_PRESSED != 0
+    }
+
+    pub(crate) fn set_read_flag(&mut self, flag: u8, value: bool) {
+        if value {
+            self.cold.reads |= flag;
+        } else {
+            self.cold.reads &= !flag;
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn interaction(&self) -> Option<&NodeInteraction> {
+        self.cold.interaction.as_deref()
+    }
+
+    pub(crate) fn interaction_mut(&mut self) -> Option<&mut NodeInteraction> {
+        self.cold.interaction.as_deref_mut()
+    }
+
+    pub(crate) fn ensure_interaction(&mut self) -> &mut NodeInteraction {
+        self.cold
+            .interaction
+            .get_or_insert_with(|| Box::new(NodeInteraction::new()))
+            .as_mut()
+    }
+
+    #[must_use]
+    pub(crate) fn lane_offset(&self) -> LogicalPoint {
+        self.cold.lane_offset
+    }
+
+    pub(crate) fn set_lane_offset(&mut self, offset: LogicalPoint) {
+        self.cold.lane_offset = offset;
+    }
+
+    #[must_use]
+    pub(crate) fn paint_opacity(&self) -> f32 {
+        self.cold.paint_opacity
+    }
+
+    pub(crate) fn set_paint_opacity(&mut self, opacity: f32) {
+        self.cold.paint_opacity = opacity;
     }
 
     fn accumulate_damage(&mut self) {
-        self.damage = self.damage.union(self.layout.bounds);
+        let damage = self.damage().union(self.layout.bounds);
+        self.set_damage(damage);
     }
 }
 
@@ -1603,7 +1788,7 @@ impl NodeTree {
     }
     pub(crate) fn clear_scroll(&mut self, node: NodeId) {
         if let Some(target) = self.arena.get_mut(node)
-            && let Some(interaction) = target.interaction.as_deref_mut()
+            && let Some(interaction) = target.interaction_mut()
         {
             interaction.scroll = None;
         }
