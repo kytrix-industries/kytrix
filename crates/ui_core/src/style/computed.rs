@@ -330,6 +330,15 @@ pub fn pointer_events_declaration(patch: &StylePatch) -> Option<bool> {
 }
 
 #[must_use]
+pub fn visible_declaration(patch: &StylePatch) -> Option<bool> {
+    if patch.inherit.contains(FieldMask::VISIBLE) {
+        None
+    } else {
+        patch.visible
+    }
+}
+
+#[must_use]
 pub fn enabled_declaration(patch: &StylePatch) -> Option<bool> {
     patch.enabled
 }

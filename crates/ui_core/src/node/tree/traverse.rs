@@ -58,22 +58,18 @@ pub(crate) fn for_each_subtree(tree: &NodeTree, root: NodeId, mut visit: impl Fn
     }
 }
 
-pub(crate) fn is_visible_locally(tree: &NodeTree, node: NodeId) -> bool {
-    tree.arena.get(node).is_some_and(|target| {
-        !matches!(target.style().inner().display, taffy::style::Display::None)
-            && target.style_patch().visible != Some(false)
-    })
-}
-
 pub(crate) fn is_effectively_visible(tree: &NodeTree, node: NodeId) -> bool {
-    let mut current = Some(node);
-    while let Some(candidate) = current {
-        if !is_visible_locally(tree, candidate) {
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        let Ok(target) = tree.get(current) else {
+            return false;
+        };
+        if matches!(target.style().inner().display, taffy::style::Display::None) {
             return false;
         }
-        current = tree.parent(candidate);
+        cursor = tree.parent(current);
     }
-    true
+    super::style::effective_visible(tree, node)
 }
 
 pub(crate) fn is_ancestor(tree: &NodeTree, ancestor: NodeId, node: NodeId) -> bool {

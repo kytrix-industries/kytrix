@@ -312,6 +312,53 @@ fn static_and_dynamic_modulation_reach_the_image_primitive() {
 }
 
 #[test]
+fn fixed_tint_ignores_inherited_foreground_and_follow_tint_uses_it() {
+    let mut fixture = Fixture::new();
+    let resource = fixture.insert(&png(8, 8));
+    let fixed_node = fixture.mount(|tree, root| {
+        NodeBuilder::image(resource.id(), ImageFit::Fill)
+            .style(fixed(8.0, 8.0))
+            .build(tree, root)
+            .expect("image")
+    });
+    let follow_node = fixture.mount(|tree, root| {
+        NodeBuilder::image(resource.id(), ImageFit::Fill)
+            .image_tint(crate::node::image::ImageTint::FollowForeground)
+            .style(fixed(8.0, 8.0))
+            .build(tree, root)
+            .expect("image")
+    });
+    let record = fixture.committed();
+    assert_eq!(
+        image(&record, follow_node).image_modulation,
+        Some(ColorResolver.resolve(Color::WHITE)),
+        "无继承前景时 FollowForeground 回退到 modulation"
+    );
+
+    fixture
+        .app
+        .set_root_style(
+            fixture.window,
+            crate::paint::style::StylePatch {
+                foreground: Some(Color::BLACK),
+                ..crate::paint::style::StylePatch::default()
+            },
+        )
+        .expect("root foreground");
+    let record = fixture.committed();
+    assert_eq!(
+        image(&record, fixed_node).image_modulation,
+        Some(ColorResolver.resolve(Color::WHITE)),
+        "Fixed 默认不跟随继承前景（头像/品牌图不误染）"
+    );
+    assert_eq!(
+        image(&record, follow_node).image_modulation,
+        Some(ColorResolver.resolve(Color::BLACK)),
+        "FollowForeground 必须用 computed.foreground 染色"
+    );
+}
+
+#[test]
 fn missing_resource_paints_no_image_primitive() {
     let mut fixture = Fixture::new();
     let stale = crate::resources::ResourceId::for_test(99, 1);

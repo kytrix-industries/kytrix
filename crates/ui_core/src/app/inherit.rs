@@ -190,6 +190,65 @@ mod tests {
     }
 
     #[test]
+    fn an_explicitly_visible_descendant_stays_visible_in_the_a11y_projection() {
+        let mut app = TestApp::new();
+        app.enable_a11y_capture();
+        let window = app.window_id();
+        let (container, revived) = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            let container = NodeBuilder::boxed()
+                .a11y(crate::a11y::A11yOverride {
+                    role: Some(A11yRole::Group),
+                    ..crate::a11y::A11yOverride::default()
+                })
+                .build(tree, root)
+                .expect("container");
+            let revived = NodeBuilder::boxed()
+                .a11y(crate::a11y::A11yOverride {
+                    role: Some(A11yRole::Button),
+                    label: Some(smol_str::SmolStr::new_static("revived")),
+                    ..crate::a11y::A11yOverride::default()
+                })
+                .build(tree, container)
+                .expect("revived");
+            (container, revived)
+        };
+        app.drain().expect("a11y warm");
+        {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            tree.set_style_patch(
+                container,
+                StylePatch {
+                    visible: Some(false),
+                    ..StylePatch::default()
+                },
+            );
+            tree.set_style_patch(
+                revived,
+                StylePatch {
+                    visible: Some(true),
+                    ..StylePatch::default()
+                },
+            );
+        }
+        app.drain().expect("hidden a11y frame");
+        let container_hidden = app
+            .a11y()
+            .and_then(|snapshot| snapshot.node_for(container))
+            .is_none_or(|node| node.hidden);
+        assert!(container_hidden, "容器自身必须隐藏");
+        let revived_visible = app
+            .a11y()
+            .and_then(|snapshot| snapshot.node_for(revived))
+            .is_some_and(|node| !node.hidden);
+        assert!(
+            revived_visible,
+            "显式 visible=true 的后代必须在 a11y 投影中复活"
+        );
+    }
+
+    #[test]
     fn e14_style_resolve_marks_only_foreground_consumers() {
         let mut app = TestApp::new();
         let window = app.window_id();

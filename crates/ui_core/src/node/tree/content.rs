@@ -1529,8 +1529,8 @@ pub(crate) fn paint_state(
     let target = tree.arena.get_at(slot.index())?;
     let style = target.style();
     let patch = target.style_patch();
-    let hidden = matches!(style.inner().display, taffy::style::Display::None)
-        || patch.visible == Some(false);
+    let display_none = matches!(style.inner().display, taffy::style::Display::None);
+    let visible = crate::style::computed::visible_declaration(patch);
     let needs_screen_bake = matches!(
         target.kind_tag(),
         super::NodeKindTag::Geometry | super::NodeKindTag::Canvas
@@ -1575,7 +1575,8 @@ pub(crate) fn paint_state(
         _ => None,
     };
     Some(super::PaintNodeState {
-        hidden,
+        visible,
+        display_none,
         reusable,
         chunk_head: chunk_of(tree, tree.id_of_slot(slot)),
         geometry,
@@ -1761,8 +1762,9 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     let Some(target) = tree.arena.get(node) else {
         return false;
     };
+    let previous_override = super::style::SubtreeOverrideCounts::of(target.style_patch());
     let previous_opacity = target.style_patch().opacity.map(f32::to_bits);
-    let previous_hidden = target.style_patch().visible == Some(false);
+    let previous_visible = crate::style::computed::visible_declaration(target.style_patch());
     let value_mask = patch.value_declarations();
     let declares = !value_mask.is_empty() || !patch.inherit.is_empty();
     let inherited_changed = if declares || !tree.style_value_mask(node).is_empty() {
@@ -1771,8 +1773,7 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
         false
     };
     let next_opacity = patch.opacity.map(f32::to_bits);
-    let next_hidden = patch.visible == Some(false);
-    let hidden_changed = previous_hidden != next_hidden;
+    let next_visible = crate::style::computed::visible_declaration(&patch);
     if inherited_changed {
         super::style::note_write(tree, node);
     }
@@ -1781,9 +1782,12 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
         None => return false,
     }
     super::style::set_value_mask(tree, node, value_mask);
-    if previous_opacity != next_opacity || (hidden_changed && !next_hidden) {
+    super::style::note_override_declaration_change(tree, node, previous_override);
+    if previous_opacity != next_opacity
+        || (previous_visible != next_visible && next_visible != Some(false))
+    {
         tree.invalidate_context(node, LogicalPoint::ZERO);
-    } else if hidden_changed {
+    } else if previous_visible != next_visible {
         tree.mark_paint(node);
     }
     true

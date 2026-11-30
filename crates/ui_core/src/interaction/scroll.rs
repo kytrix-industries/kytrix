@@ -1133,9 +1133,10 @@ mod tests {
             },
         );
 
-        assert!(
-            tree.is_visible_locally(pane),
-            "代理目标自身可见，但祖先隐藏"
+        assert_eq!(
+            tree.get(pane).expect("pane").style_patch().visible,
+            None,
+            "代理目标自身没有 visible 声明，但祖先隐藏"
         );
         assert!(!tree.is_effectively_visible(pane));
         assert_eq!(

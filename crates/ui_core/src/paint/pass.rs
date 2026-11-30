@@ -14,7 +14,7 @@ use crate::{
     node::{
         id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
-        tree::{BakedGeometryChunk, NodeKind, NodeKindTag, NodeTree, PaintNodeState},
+        tree::{BakedGeometryChunk, NodeKind, NodeTree, PaintNodeState},
     },
     paint::{
         color::Color,
@@ -622,6 +622,7 @@ struct NodePaintInput {
 struct NodePaintOutput {
     children_range: crate::node::tree::ChildRange,
     child: NodePaintInput,
+    child_hidden: bool,
     clip_pushed: bool,
 }
 
@@ -629,6 +630,23 @@ struct PaintCtx {
     input: NodePaintInput,
     clip: ClipContext,
     hidden: bool,
+    display_none: bool,
+}
+
+fn paint_children(
+    context: &mut PaintContext<'_>,
+    range: crate::node::tree::ChildRange,
+    child_hidden: bool,
+    clip: &mut ClipContext,
+    child: NodePaintInput,
+) -> Result<(), EngineError> {
+    for index in 0..range.len() {
+        let Some(child_slot) = context.tree.child_range_slice(range).get(index).copied() else {
+            break;
+        };
+        paint_node(context, child_slot, child_hidden, clip, child)?;
+    }
+    Ok(())
 }
 
 fn paint_node(
@@ -641,17 +659,13 @@ fn paint_node(
     let Some(output) = paint_node_emit(context, slot, parent_hidden, clip, input)? else {
         return Ok(());
     };
-    for index in 0..output.children_range.len() {
-        let child = match context
-            .tree
-            .child_range_slice(output.children_range)
-            .get(index)
-        {
-            Some(child) => *child,
-            None => break,
-        };
-        paint_node(context, child, false, clip, output.child)?;
-    }
+    paint_children(
+        context,
+        output.children_range,
+        output.child_hidden,
+        clip,
+        output.child,
+    )?;
     if output.clip_pushed {
         clip.pop(context.scale);
     }
@@ -697,75 +711,82 @@ fn paint_node_emit(
     ) else {
         return Ok(None);
     };
-    if parent_hidden || state.hidden {
-        let node = context.tree.id_of_slot(slot);
+    let node = context.tree.id_of_slot(slot);
+    if state.display_none {
         hide_subtree(context, node, clip, total);
         return Ok(None);
     }
-    if context.mode.is_full()
-        && let Some(render) = context.tree.render_slots.get_mut(slot.index() as usize)
-    {
-        render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
+    let hidden = state.visible.map_or(parent_hidden, |visible| !visible);
+    if hidden {
+        if !context.tree.subtree_visible_override(node) {
+            hide_subtree(context, node, clip, total);
+            return Ok(None);
+        }
+        hide_node_content(context, node, clip, total);
     }
-    let (node_slot, node_slot_offset) = if state.needs_screen_bake {
-        (0, LogicalPoint::ZERO)
-    } else {
-        (input.slot, input.slot_offset)
-    };
-    let reusable = state.reusable
-        && state
-            .chunk_head
-            .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
-    if let Some(geometry) = state.geometry {
-        let node = context.tree.id_of_slot(slot);
-        context.emitted += 1;
-        paint_geometry_node(
-            context,
-            node,
-            &state,
-            geometry,
-            clip,
-            total,
-            state.opacity,
-            popup_scale,
-        )?;
-    } else if reusable {
+    if !hidden {
         if context.mode.is_full()
-            && let Some(head) = state.chunk_head
+            && let Some(render) = context.tree.render_slots.get_mut(slot.index() as usize)
         {
-            for chunk in context.tree.chunks.chain(head) {
-                context.order.push(chunk);
-            }
+            render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
         }
-        #[cfg(feature = "test-support")]
-        if let Some(chunk) = state.chunk_head {
-            let node = context.tree.id_of_slot(slot);
-            let primitives = context
-                .tree
-                .chunks
-                .chunk_primitives(chunk)
-                .map_or(0, <[Primitive]>::len);
-            context.log.chunks.push(ChunkPaintEntry {
-                chunk,
+        let (node_slot, node_slot_offset) = if state.needs_screen_bake {
+            (0, LogicalPoint::ZERO)
+        } else {
+            (input.slot, input.slot_offset)
+        };
+        let reusable = state.reusable
+            && state
+                .chunk_head
+                .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
+        if let Some(geometry) = state.geometry {
+            context.emitted += 1;
+            paint_geometry_node(
+                context,
                 node,
-                outcome: ChunkOutcome::Reused,
-                primitives,
-            });
+                &state,
+                geometry,
+                clip,
+                total,
+                state.opacity,
+                popup_scale,
+            )?;
+        } else if reusable {
+            if context.mode.is_full()
+                && let Some(head) = state.chunk_head
+            {
+                for chunk in context.tree.chunks.chain(head) {
+                    context.order.push(chunk);
+                }
+            }
+            #[cfg(feature = "test-support")]
+            if let Some(chunk) = state.chunk_head {
+                let primitives = context
+                    .tree
+                    .chunks
+                    .chunk_primitives(chunk)
+                    .map_or(0, <[Primitive]>::len);
+                context.log.chunks.push(ChunkPaintEntry {
+                    chunk,
+                    node,
+                    outcome: ChunkOutcome::Reused,
+                    primitives,
+                });
+            }
+        } else {
+            context.emitted += 1;
+            rebuild_chunk(
+                context,
+                node,
+                clip,
+                total,
+                node_slot,
+                node_slot_offset,
+                input.boundary,
+                state.opacity,
+                popup_scale,
+            )?;
         }
-    } else {
-        let node = context.tree.id_of_slot(slot);
-        context.emitted += 1;
-        rebuild_chunk(
-            context,
-            node,
-            clip,
-            total,
-            node_slot,
-            node_slot_offset,
-            input.boundary,
-            state.opacity,
-            popup_scale,
-        )?;
     }
 
     let children_range = state.children_range;
@@ -775,8 +796,16 @@ fn paint_node_emit(
     }
 
     let mut child_total = total;
-    let mut child_slot = node_slot;
-    let mut child_slot_offset = node_slot_offset;
+    let mut child_slot = if state.needs_screen_bake {
+        0
+    } else {
+        input.slot
+    };
+    let mut child_slot_offset = if state.needs_screen_bake {
+        LogicalPoint::ZERO
+    } else {
+        input.slot_offset
+    };
     let mut child_boundary = input.boundary;
     if let Some(own) = state.scroll {
         let viewport = clip.covering.unwrap_or_else(|| {
@@ -785,7 +814,6 @@ fn paint_node_emit(
                 |rect| context.scale.to_covering_device_rect(rect),
             )
         });
-        let node = context.tree.id_of_slot(slot);
         let index = scroll_slot_for(context, node, own, viewport);
         child_total = LogicalPoint::new(total.x + own.x, total.y + own.y);
         child_slot = index;
@@ -802,18 +830,34 @@ fn paint_node_emit(
             inherited_opacity: state.opacity,
             inherited_scale: popup_scale,
         },
+        child_hidden: hidden,
         clip_pushed: clip_bounds.is_some(),
     }))
 }
 fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), EngineError> {
     for node in dirty.iter().copied() {
         let ctx = ancestor_paint_ctx(context, node);
-        if ctx.hidden {
-            context.tree.clear_paint(node);
+        if ctx.display_none {
+            hide_subtree(context, node, &ctx.clip, ctx.input.total);
             continue;
         }
         let mut clip = ctx.clip;
-        let _ = paint_node_emit(context, node.into(), false, &mut clip, ctx.input)?;
+        let Some(output) = paint_node_emit(context, node.into(), ctx.hidden, &mut clip, ctx.input)?
+        else {
+            continue;
+        };
+        if output.child_hidden {
+            paint_children(
+                context,
+                output.children_range,
+                true,
+                &mut clip,
+                output.child,
+            )?;
+        }
+        if output.clip_pushed {
+            clip.pop(context.scale);
+        }
     }
     Ok(())
 }
@@ -835,6 +879,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
     };
     let mut clip = ClipContext::default();
     let mut hidden = false;
+    let mut display_none = false;
     for current in chain.iter().rev().copied() {
         let transform = context.tree.popup_transform(current);
         let (total, opacity) = transform.map_or((input.total, input.inherited_opacity), |t| {
@@ -858,10 +903,11 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
             opacity,
             scale.map_or((1.0, LogicalPoint::ZERO), |s| (s.factor, s.pivot)),
         ) else {
-            hidden = true;
+            display_none = true;
             break;
         };
-        hidden |= state.hidden;
+        display_none |= state.display_none;
+        hidden = state.visible.map_or(hidden, |visible| !visible);
         if let Some(padding_box) = state.clip_bounds {
             clip.push(padding_box, context.scale);
         }
@@ -886,6 +932,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         input,
         clip,
         hidden,
+        display_none,
     }
 }
 
@@ -941,12 +988,24 @@ fn hide_subtree(
     clip: &ClipContext,
     total: LogicalPoint,
 ) {
+    let Some((children, child_offset)) = hide_node_content(context, node, clip, total) else {
+        return;
+    };
+    for child in children {
+        hide_subtree(context, child, clip, child_offset);
+    }
+}
+
+fn hide_node_content(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    clip: &ClipContext,
+    total: LogicalPoint,
+) -> Option<(SmallVec<[NodeId; 4]>, LogicalPoint)> {
     let previous_content = painted_content(context.tree, node, context.scale);
     let previous_extent = context.tree.painted_extent(node);
     let (children, damage_rect, child_offset, screen_bounds) = {
-        let Ok(target) = context.tree.get(node) else {
-            return;
-        };
+        let target = context.tree.get(node).ok()?;
         let children: SmallVec<[NodeId; 4]> = context.tree.children_ids(node).collect();
         let mut damage_rect = target
             .damage()
@@ -1022,9 +1081,7 @@ fn hide_subtree(
             .damage
             .push_logical(previous_content.screen, physical_px(1.0), clip.covering);
     }
-    for child in children {
-        hide_subtree(context, child, clip, child_offset);
-    }
+    Some((children, child_offset))
 }
 
 fn rebuild_chunk(
@@ -1064,7 +1121,13 @@ fn rebuild_chunk(
         let Ok(target) = context.tree.get(node) else {
             return Ok(());
         };
-        let needs_foreground = matches!(target.kind_tag(), NodeKindTag::Text);
+        let needs_foreground = match target.kind() {
+            NodeKind::Text(_) => true,
+            NodeKind::Image(content) => {
+                content.tint() == crate::node::image::ImageTint::FollowForeground
+            }
+            _ => false,
+        };
         let content = match target.kind() {
             NodeKind::Box => Content::Box,
             NodeKind::Text(_) => {
@@ -2632,11 +2695,15 @@ impl PrimitiveEmitter {
             }
             ImageFit::Contain | ImageFit::Fill => tile,
         };
-        let modulation = self
-            .patch
-            .foreground
-            .unwrap_or(content.modulation())
-            .with_opacity(opacity);
+        let modulation = match content.tint() {
+            crate::node::image::ImageTint::Fixed => {
+                self.patch.foreground.unwrap_or(content.modulation())
+            }
+            crate::node::image::ImageTint::FollowForeground => {
+                self.foreground.unwrap_or(content.modulation())
+            }
+        }
+        .with_opacity(opacity);
         if modulation.is_transparent() || rect.size.is_empty() {
             return;
         }
@@ -7371,6 +7438,157 @@ mod tests {
                 done.damage
             );
         }
+    }
+
+    fn painted_primitives(h: &Harness, node: NodeId) -> usize {
+        (0..h.tree.chunk_count(node))
+            .filter_map(|index| h.tree.chunk_at(node, index))
+            .map(|chunk| {
+                h.tree
+                    .chunks
+                    .chunk_primitives(chunk)
+                    .map_or(0, <[Primitive]>::len)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_hidden_ancestor_prunes_the_painted_subtree_unless_a_descendant_revives() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let container = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("container");
+        let plain = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size(px(24.0), px(18.0))
+                    .build(),
+            )
+            .paint(with_white())
+            .build(&mut h.tree, container)
+            .expect("plain");
+        let revived = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(24.0))
+                    .top(px(0.0))
+                    .size(px(24.0), px(18.0))
+                    .build(),
+            )
+            .paint(with_white())
+            .build(&mut h.tree, container)
+            .expect("revived");
+        layout_all(&mut h.tree);
+        h.paint();
+        assert!(painted_primitives(&h, container) > 0);
+        assert!(painted_primitives(&h, plain) > 0);
+        assert!(painted_primitives(&h, revived) > 0);
+
+        h.tree.set_style_patch_for_test(
+            container,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        layout_all(&mut h.tree);
+        h.paint();
+        assert_eq!(painted_primitives(&h, container), 0, "隐藏祖先自身无图元");
+        assert_eq!(painted_primitives(&h, plain), 0, "无 override 整棵剪枝");
+        assert_eq!(painted_primitives(&h, revived), 0);
+        assert!(
+            h.tree.paint_counters().visited_nodes <= 3,
+            "无 override 时全量发射必须剪掉整棵子树（visited={}）",
+            h.tree.paint_counters().visited_nodes
+        );
+
+        h.tree.set_style_patch_for_test(
+            revived,
+            StylePatch {
+                visible: Some(true),
+                ..StylePatch::default()
+            },
+        );
+        layout_all(&mut h.tree);
+        h.paint();
+        assert_eq!(painted_primitives(&h, container), 0, "隐藏祖先自身不得绘制");
+        assert_eq!(painted_primitives(&h, plain), 0, "未复活的兄弟必须继续隐藏");
+        assert!(
+            painted_primitives(&h, revived) > 0,
+            "显式 visible=true 的后代必须在隐藏祖先下重新绘制"
+        );
+    }
+
+    #[test]
+    fn incremental_paint_hides_and_revives_descendants_of_a_hidden_ancestor() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let container = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("container");
+        let plain = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size(px(24.0), px(18.0))
+                    .build(),
+            )
+            .paint(with_white())
+            .build(&mut h.tree, container)
+            .expect("plain");
+        let revived = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(24.0))
+                    .top(px(0.0))
+                    .size(px(24.0), px(18.0))
+                    .build(),
+            )
+            .paint(with_white())
+            .build(&mut h.tree, container)
+            .expect("revived");
+        layout_all(&mut h.tree);
+        h.paint();
+        h.tree.set_style_patch_for_test(
+            revived,
+            StylePatch {
+                visible: Some(true),
+                ..StylePatch::default()
+            },
+        );
+        h.paint_incremental_work();
+
+        h.tree.set_style_patch_for_test(
+            container,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        layout_all(&mut h.tree);
+        h.paint_incremental_work();
+        assert_eq!(painted_primitives(&h, container), 0);
+        assert_eq!(painted_primitives(&h, plain), 0);
+        assert!(
+            painted_primitives(&h, revived) > 0,
+            "增量帧里隐藏祖先下的复活后代必须保持绘制"
+        );
+        assert!(
+            !h.tree.has_paint_work(),
+            "隐藏子树处理完必须清空 PAINT 脏位"
+        );
     }
 
     mod p1_dirty_dispatch {

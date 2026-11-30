@@ -759,7 +759,8 @@ impl Node {
 }
 
 pub(crate) struct PaintNodeState {
-    pub hidden: bool,
+    pub visible: Option<bool>,
+    pub display_none: bool,
     pub reusable: bool,
     pub chunk_head: Option<ChunkId>,
 
@@ -876,6 +877,7 @@ pub struct NodeTree {
     computed: Vec<Option<Box<crate::style::computed::ComputedStyle>>>,
     resolved_epoch: Vec<u32>,
     style_value_masks: Vec<u16>,
+    subtree_override_counts: Vec<style::SubtreeOverrideCounts>,
     style_epoch: u32,
     style_writes: Vec<style::StyleWrite>,
     style_resolve: style::StyleResolveStats,
@@ -1109,10 +1111,6 @@ impl NodeTree {
     }
     pub(crate) fn for_each_subtree(&self, root: NodeId, visit: impl FnMut(NodeId)) {
         traverse::for_each_subtree(self, root, visit)
-    }
-    #[must_use]
-    pub(crate) fn is_visible_locally(&self, node: NodeId) -> bool {
-        traverse::is_visible_locally(self, node)
     }
     #[must_use]
     pub(crate) fn is_effectively_visible(&self, node: NodeId) -> bool {
@@ -1368,6 +1366,14 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn effective_pointer_events(&self, node: NodeId) -> bool {
         style::effective_pointer_events(self, node)
+    }
+    #[must_use]
+    pub(crate) fn subtree_visible_override(&self, node: NodeId) -> bool {
+        style::subtree_visible_override(self, node)
+    }
+    #[must_use]
+    pub(crate) fn subtree_pointer_events_override(&self, node: NodeId) -> bool {
+        style::subtree_pointer_events_override(self, node)
     }
     #[must_use]
     pub(crate) fn effective_cursor(&self, node: NodeId) -> crate::paint::style::Cursor {

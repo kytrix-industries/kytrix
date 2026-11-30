@@ -113,8 +113,8 @@ fn propagate(
         let Ok(kind) = tree.get(node).map(Node::kind_tag) else {
             continue;
         };
-        let consumes_foreground = matches!(kind, NodeKindTag::Text | NodeKindTag::Geometry)
-            && active.contains(FieldMask::FOREGROUND);
+        let consumes_foreground =
+            foreground_consumer(tree, node, kind) && active.contains(FieldMask::FOREGROUND);
         let consumes_text = matches!(kind, NodeKindTag::Text) && active.intersects(FieldMask::TEXT);
         if consumes_foreground || consumes_text {
             materialize(tree, node);
@@ -177,6 +177,18 @@ fn propagate_enabled(
     }
 }
 
+fn foreground_consumer(tree: &NodeTree, node: NodeId, kind: NodeKindTag) -> bool {
+    match kind {
+        NodeKindTag::Text | NodeKindTag::Geometry => true,
+        NodeKindTag::Image => tree.get(node).is_ok_and(|target| {
+            target.kind().image().is_some_and(|image| {
+                image.tint() == crate::node::image::ImageTint::FollowForeground
+            })
+        }),
+        _ => false,
+    }
+}
+
 fn mark_propagated(
     tree: &mut NodeTree,
     node: NodeId,
@@ -185,7 +197,7 @@ fn mark_propagated(
     stats: &mut StyleResolveStats,
 ) {
     if active.contains(FieldMask::FOREGROUND)
-        && matches!(kind, NodeKindTag::Text | NodeKindTag::Geometry)
+        && foreground_consumer(tree, node, kind)
         && tree.mark_paint(node)
     {
         stats.paint_marked += 1;
@@ -219,6 +231,144 @@ pub(crate) fn set_value_mask(tree: &mut NodeTree, node: NodeId, mask: FieldMask)
         tree.style_value_masks.resize(index + 1, 0);
     }
     tree.style_value_masks[index] = mask.bits();
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SubtreeOverrideCounts {
+    pub visible: u32,
+    pub pointer_events: u32,
+}
+
+impl SubtreeOverrideCounts {
+    #[must_use]
+    pub(crate) fn of(patch: &StylePatch) -> Self {
+        Self {
+            visible: u32::from(revives_visible(patch)),
+            pointer_events: u32::from(revives_pointer_events(patch)),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.visible == 0 && self.pointer_events == 0
+    }
+}
+
+#[must_use]
+pub(crate) fn revives_visible(patch: &StylePatch) -> bool {
+    patch.visible == Some(true) && !patch.inherit.contains(FieldMask::VISIBLE)
+}
+
+#[must_use]
+pub(crate) fn revives_pointer_events(patch: &StylePatch) -> bool {
+    patch.pointer_events == Some(true) && !patch.inherit.contains(FieldMask::POINTER_EVENTS)
+}
+
+#[must_use]
+pub(crate) fn subtree_override_total(tree: &NodeTree, node: NodeId) -> SubtreeOverrideCounts {
+    tree.subtree_override_counts
+        .get(node.index() as usize)
+        .copied()
+        .unwrap_or_default()
+}
+
+#[must_use]
+pub(crate) fn subtree_visible_override(tree: &NodeTree, node: NodeId) -> bool {
+    let total = subtree_override_total(tree, node);
+    let own = tree
+        .get(node)
+        .is_ok_and(|target| revives_visible(target.style_patch()));
+    total.visible > u32::from(own)
+}
+
+#[must_use]
+pub(crate) fn subtree_pointer_events_override(tree: &NodeTree, node: NodeId) -> bool {
+    let total = subtree_override_total(tree, node);
+    let own = tree
+        .get(node)
+        .is_ok_and(|target| revives_pointer_events(target.style_patch()));
+    total.pointer_events > u32::from(own)
+}
+
+pub(crate) fn note_override_declaration_change(
+    tree: &mut NodeTree,
+    node: NodeId,
+    previous: SubtreeOverrideCounts,
+) {
+    let Some(target) = tree.arena.get(node) else {
+        return;
+    };
+    let next = SubtreeOverrideCounts::of(target.style_patch());
+    let delta = [
+        i64::from(next.visible) - i64::from(previous.visible),
+        i64::from(next.pointer_events) - i64::from(previous.pointer_events),
+    ];
+    if delta == [0, 0] {
+        return;
+    }
+    adjust_chain(tree, node, delta);
+}
+
+pub(crate) fn attach_subtree_overrides(
+    tree: &mut NodeTree,
+    parent: NodeId,
+    total: SubtreeOverrideCounts,
+) {
+    shift_subtree_overrides(tree, parent, total, 1);
+}
+
+pub(crate) fn detach_subtree_overrides(
+    tree: &mut NodeTree,
+    parent: NodeId,
+    total: SubtreeOverrideCounts,
+) {
+    shift_subtree_overrides(tree, parent, total, -1);
+}
+
+fn shift_subtree_overrides(
+    tree: &mut NodeTree,
+    parent: NodeId,
+    total: SubtreeOverrideCounts,
+    sign: i64,
+) {
+    if total.is_empty() {
+        return;
+    }
+    adjust_chain(
+        tree,
+        parent,
+        [
+            sign * i64::from(total.visible),
+            sign * i64::from(total.pointer_events),
+        ],
+    );
+}
+
+fn adjust_chain(tree: &mut NodeTree, start: NodeId, delta: [i64; 2]) {
+    adjust_override_counts(tree, start, delta);
+    let mut cursor = tree.parent(start);
+    while let Some(current) = cursor {
+        adjust_override_counts(tree, current, delta);
+        cursor = tree.parent(current);
+    }
+}
+
+fn adjust_override_counts(tree: &mut NodeTree, node: NodeId, delta: [i64; 2]) {
+    let index = node.index() as usize;
+    if tree.subtree_override_counts.len() <= index {
+        tree.subtree_override_counts
+            .resize(index + 1, SubtreeOverrideCounts::default());
+    }
+    let counts = &mut tree.subtree_override_counts[index];
+    counts.visible = apply_delta(counts.visible, delta[0]);
+    counts.pointer_events = apply_delta(counts.pointer_events, delta[1]);
+}
+
+fn apply_delta(value: u32, delta: i64) -> u32 {
+    if delta >= 0 {
+        value.saturating_add(u32::try_from(delta).unwrap_or(u32::MAX))
+    } else {
+        value.saturating_sub(u32::try_from(-delta).unwrap_or(u32::MAX))
+    }
 }
 
 fn is_materialized(tree: &NodeTree, node: NodeId) -> bool {
@@ -318,7 +468,7 @@ fn resolve_field<T: Copy>(
 
 pub(crate) fn effective_visible(tree: &NodeTree, node: NodeId) -> bool {
     resolve_field(tree, node, true, ComputedStyle::visible_value, |patch| {
-        declared_visible(patch)
+        crate::style::computed::visible_declaration(patch)
     })
 }
 
@@ -427,14 +577,6 @@ fn apply_text_style(base: &TextStylePatch, text: &InheritedText) -> TextStylePat
     let mut style = base.clone();
     style.merge_inherited(text);
     style
-}
-
-fn declared_visible(patch: &StylePatch) -> Option<bool> {
-    if patch.inherit.contains(FieldMask::VISIBLE) {
-        None
-    } else {
-        patch.visible
-    }
 }
 
 fn declared_cursor(patch: &StylePatch) -> Option<Cursor> {
@@ -979,6 +1121,32 @@ mod tests {
         None
     }
 
+    fn reference_subtree_override(
+        tree: &NodeTree,
+        node: NodeId,
+        revives: impl Fn(&StylePatch) -> bool,
+    ) -> bool {
+        let mut found = false;
+        tree.for_each_subtree(node, |candidate| {
+            if candidate != node
+                && tree
+                    .get(candidate)
+                    .is_ok_and(|target| revives(target.style_patch()))
+            {
+                found = true;
+            }
+        });
+        found
+    }
+
+    fn reference_revives_visible(patch: &StylePatch) -> bool {
+        patch.visible == Some(true) && !patch.inherit.contains(FieldMask::VISIBLE)
+    }
+
+    fn reference_revives_pointer_events(patch: &StylePatch) -> bool {
+        patch.pointer_events == Some(true) && !patch.inherit.contains(FieldMask::POINTER_EVENTS)
+    }
+
     fn chain_debug(tree: &NodeTree, node: NodeId) -> Vec<String> {
         let mut out = Vec::new();
         let mut cursor = Some(node);
@@ -1035,6 +1203,74 @@ mod tests {
                 [FieldMask::FOREGROUND, FieldMask::VISIBLE, FieldMask::SIZE][rng.below(3)];
         }
         patch
+    }
+
+    #[test]
+    fn subtree_override_gates_follow_explicit_revival_declarations() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let outer = mount(&mut tree, root);
+        let inner = mount(&mut tree, outer);
+        assert!(!tree.subtree_visible_override(outer));
+        assert!(!tree.subtree_pointer_events_override(outer));
+
+        assert!(tree.set_style_patch(
+            inner,
+            StylePatch {
+                visible: Some(true),
+                pointer_events: Some(true),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(
+            tree.subtree_visible_override(outer) && tree.subtree_visible_override(root),
+            "显式 visible=true 必须让全部祖先的子树闸门打开"
+        );
+        assert!(
+            tree.subtree_pointer_events_override(outer)
+                && tree.subtree_pointer_events_override(root)
+        );
+        assert!(
+            !tree.subtree_visible_override(inner),
+            "闸门只统计严格后代，不统计本节点自己的声明"
+        );
+
+        assert!(tree.set_style_patch(
+            inner,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(!tree.subtree_visible_override(outer));
+        assert!(!tree.subtree_pointer_events_override(outer));
+
+        assert!(tree.set_style_patch(
+            inner,
+            StylePatch {
+                inherit: FieldMask::VISIBLE,
+                ..StylePatch::default()
+            }
+        ));
+        assert!(
+            !tree.subtree_visible_override(outer),
+            "显式复位到继承值不是复活声明"
+        );
+
+        let revived = mount(&mut tree, outer);
+        assert!(tree.set_style_patch(
+            revived,
+            StylePatch {
+                visible: Some(true),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(tree.subtree_visible_override(outer));
+        tree.remove(revived).expect("remove");
+        assert!(
+            !tree.subtree_visible_override(outer),
+            "删除子树必须精确回收闸门计数"
+        );
     }
 
     #[test]
@@ -1116,6 +1352,16 @@ mod tests {
                     computed.cursor_value(),
                     reference_cursor(&tree, node),
                     "第 {round} 轮 cursor"
+                );
+                assert_eq!(
+                    tree.subtree_visible_override(node),
+                    reference_subtree_override(&tree, node, reference_revives_visible),
+                    "第 {round} 轮 subtree_visible_override node={node:?}"
+                );
+                assert_eq!(
+                    tree.subtree_pointer_events_override(node),
+                    reference_subtree_override(&tree, node, reference_revives_pointer_events),
+                    "第 {round} 轮 subtree_pointer_events_override node={node:?}"
                 );
                 assert_eq!(
                     computed.text.weight.value(),

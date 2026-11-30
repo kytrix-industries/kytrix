@@ -11,6 +11,13 @@ pub enum ImageFit {
     Cover,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageTint {
+    #[default]
+    Fixed,
+    FollowForeground,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageSource {
     Ready(ResourceId),
@@ -31,6 +38,7 @@ impl ImageSource {
 pub struct ImageContent {
     source: ImageSource,
     fit: ImageFit,
+    tint: ImageTint,
     modulation: Color,
     intrinsic: Option<LogicalSize>,
     prepared_target: Option<DeviceSize>,
@@ -41,6 +49,7 @@ impl ImageContent {
         Self {
             source,
             fit,
+            tint: ImageTint::Fixed,
             modulation: Color::WHITE,
             intrinsic: None,
             prepared_target: None,
@@ -55,6 +64,11 @@ impl ImageContent {
     #[must_use]
     pub const fn fit(&self) -> ImageFit {
         self.fit
+    }
+
+    #[must_use]
+    pub const fn tint(&self) -> ImageTint {
+        self.tint
     }
 
     #[must_use]
@@ -79,6 +93,10 @@ impl ImageContent {
 
     pub(crate) fn set_modulation(&mut self, modulation: Color) {
         self.modulation = modulation;
+    }
+
+    pub(crate) fn set_tint(&mut self, tint: ImageTint) {
+        self.tint = tint;
     }
 
     pub(crate) fn set_intrinsic(&mut self, intrinsic: LogicalSize) {

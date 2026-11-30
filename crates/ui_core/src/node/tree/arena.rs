@@ -122,6 +122,7 @@ pub(crate) fn new() -> NodeTree {
         computed: vec![None],
         resolved_epoch: vec![0],
         style_value_masks: vec![0],
+        subtree_override_counts: vec![super::style::SubtreeOverrideCounts::default()],
         style_epoch: super::style::INITIAL_STYLE_EPOCH,
         style_writes: Vec::new(),
         style_resolve: super::style::StyleResolveStats::default(),
@@ -370,6 +371,10 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.style_value_masks.len() < len {
         tree.style_value_masks.resize(len, 0);
     }
+    if tree.subtree_override_counts.len() < len {
+        tree.subtree_override_counts
+            .resize(len, super::style::SubtreeOverrideCounts::default());
+    }
 }
 
 fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
@@ -421,6 +426,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     if let Some(mask) = tree.style_value_masks.get_mut(index) {
         *mask = 0;
     }
+    if let Some(counts) = tree.subtree_override_counts.get_mut(index) {
+        *counts = super::style::SubtreeOverrideCounts::default();
+    }
     if let Some(cache) = tree.layout_cache.get_mut(index)
         && !cache.is_empty()
     {
@@ -445,6 +453,8 @@ pub(crate) fn append_child(
 
     let mut moved: Option<SmallVec<[crate::paint::scene::ChunkId; 8]>> = None;
     if let Some(old_parent) = tree.parent(child) {
+        let overrides = super::style::subtree_override_total(tree, child);
+        super::style::detach_subtree_overrides(tree, old_parent, overrides);
         moved = detach_with_order(tree, old_parent, child);
         tree.mark_structure(old_parent);
         tree.mark_subtree_paint(child);
@@ -457,6 +467,8 @@ pub(crate) fn append_child(
     let position = child_insert_position(tree, parent);
     tree.insert_child_at(parent, position, child);
     attach_with_order(tree, parent, child, position, moved.as_deref());
+    let overrides = super::style::subtree_override_total(tree, child);
+    super::style::attach_subtree_overrides(tree, parent, overrides);
     if !tree.scroll_containers.is_empty()
         && tree
             .scroll_containers
@@ -667,6 +679,8 @@ pub(crate) fn remove(
         }
     }
     tree.detach_child(parent, node);
+    let override_total = super::style::subtree_override_total(tree, node);
+    super::style::detach_subtree_overrides(tree, parent, override_total);
     let parent_own = tree
         .scroll_slot(parent)
         .map_or(LogicalPoint::ZERO, |slot| slot.offset);

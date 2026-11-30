@@ -178,6 +178,14 @@ impl NodeBuilder {
     }
 
     #[must_use]
+    pub fn image_tint(mut self, tint: crate::node::image::ImageTint) -> Self {
+        if let NodeKind::Image(content) = &mut self.kind {
+            content.set_tint(tint);
+        }
+        self
+    }
+
+    #[must_use]
     pub fn text(text: impl Into<SmolStr>, style: TextStylePatch) -> Self {
         Self {
             kind: NodeKind::Text(Box::new(TextContent::new(text, style))),
@@ -469,6 +477,36 @@ mod tests {
             .build(&mut tree, root)
             .expect("挂载成功");
         assert_eq!(tree.get(node).expect("存在").kind(), &NodeKind::Box);
+    }
+
+    #[test]
+    fn image_tint_defaults_to_fixed_and_the_builder_can_follow_the_foreground() {
+        use crate::{
+            node::image::{ImageFit, ImageTint},
+            resources::ResourceId,
+        };
+
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let resource = ResourceId::for_test(5, 1);
+        let fixed = NodeBuilder::image(resource, ImageFit::Fill)
+            .build(&mut tree, root)
+            .expect("挂载成功");
+        let follow = NodeBuilder::image(resource, ImageFit::Fill)
+            .image_tint(ImageTint::FollowForeground)
+            .build(&mut tree, root)
+            .expect("挂载成功");
+
+        let tint_of = |node| match tree.get(node).expect("存在").kind() {
+            NodeKind::Image(content) => content.tint(),
+            other => panic!("expected Image, got {other:?}"),
+        };
+        assert_eq!(
+            tint_of(fixed),
+            ImageTint::Fixed,
+            "默认 Fixed：不误染头像/品牌图"
+        );
+        assert_eq!(tint_of(follow), ImageTint::FollowForeground);
     }
 
     #[test]

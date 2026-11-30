@@ -423,3 +423,73 @@ fn batched_node_repaints_merge_into_one_wakeup() {
         "两棵被请求子树的 chunk 在同一帧按 DFS 序重建"
     );
 }
+
+#[test]
+fn hiding_an_ancestor_repaints_and_damages_the_previous_subtree() {
+    let (_rt, mut app, window) = setup();
+    let Fixture { panel, node, .. } = warm(&mut app, window);
+    let _ = app.take_wake_request();
+    {
+        let tree = app.window_mut(window).expect("window").tree_mut();
+        assert!(tree.set_style_patch(
+            panel,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            },
+        ));
+        assert!(tree.has_paint_work(), "visible 变化必须进入 paint 结构处理");
+    }
+    assert!(
+        dirty(&app, window, panel).contains(DirtyFlags::PAINT),
+        "隐藏节点自身必须标 PAINT"
+    );
+    frame(&mut app, window);
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("可见性变化必须提交一帧");
+    assert!(record.rendered);
+    assert!(
+        record.damage_full || !record.damage.is_empty(),
+        "隐藏前的旧像素必须进入 damage（否则残影）：{:?}",
+        record.damage
+    );
+    assert!(
+        record
+            .frame
+            .as_ref()
+            .is_none_or(|frame| frame.quads.iter().all(|quad| quad.node != node)),
+        "隐藏子树不得再产出图元"
+    );
+}
+
+#[test]
+fn pointer_events_change_produces_no_paint_work_and_no_damage() {
+    let (_rt, mut app, window) = setup();
+    let Fixture { panel, node, .. } = warm(&mut app, window);
+    let _ = app.take_wake_request();
+    {
+        let tree = app.window_mut(window).expect("window").tree_mut();
+        assert!(tree.set_style_patch(
+            panel,
+            StylePatch {
+                pointer_events: Some(false),
+                ..StylePatch::default()
+            },
+        ));
+        assert!(
+            !tree.has_paint_work(),
+            "pointer_events 不影响像素，damage 必须为 0"
+        );
+        assert!(!tree.effective_pointer_events(node));
+    }
+    assert!(!app.take_wake_request(), "damage 为 0 时不得请求平台帧");
+    let point = crate::math::LogicalPoint::new(px(20.0), px(20.0));
+    assert!(
+        crate::layout::hit_test::hit_test(app.window(window).expect("window").tree(), point)
+            .is_none_or(|hit| hit.node != node),
+        "pointer_events=false 的子树不再参与命中路由"
+    );
+}

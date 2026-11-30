@@ -344,6 +344,7 @@ pub(crate) fn hit_test(tree: &NodeTree, point: LogicalPoint) -> Option<HitResult
         ClipChain::default(),
         true,
         true,
+        true,
         transforms,
     )
 }
@@ -356,6 +357,7 @@ fn pick(
     mut chain: ClipChain,
     inherited_pointer_events: bool,
     inherited_enabled: bool,
+    inherited_visible: bool,
     transforms: bool,
 ) -> Option<HitResult> {
     let slot = tree.get(node).ok()?;
@@ -376,12 +378,20 @@ fn pick(
     let bounds = slot.layout().bounds.translate(negate(offset));
     let ancestors = chain;
 
-    if !tree.is_visible_locally(node) {
+    if matches!(slot.style().inner().display, taffy::style::Display::None) {
+        return None;
+    }
+    let visible = crate::style::computed::visible_declaration(slot.style_patch())
+        .unwrap_or(inherited_visible);
+    if !visible && !tree.subtree_visible_override(node) {
         return None;
     }
 
     let pointer_events = crate::style::computed::pointer_events_declaration(slot.style_patch())
         .unwrap_or(inherited_pointer_events);
+    if !pointer_events && !tree.subtree_pointer_events_override(node) {
+        return None;
+    }
     let enabled = inherited_enabled
         && crate::style::computed::enabled_declaration(slot.style_patch()).unwrap_or(true);
     let disabled = !pointer_events || !enabled;
@@ -437,6 +447,7 @@ fn pick(
                 chain,
                 pointer_events,
                 enabled,
+                visible,
                 transforms,
             ) {
                 return Some(hit);
@@ -444,7 +455,7 @@ fn pick(
         }
     }
 
-    if disabled {
+    if disabled || !visible {
         return None;
     }
     if tree.hit_focus_skip(node) == crate::node::tree::HitFocusSkip::Container {
@@ -1659,5 +1670,94 @@ mod tests {
             None,
             "禁用控件不派发动作"
         );
+    }
+
+    #[test]
+    fn a_hidden_ancestor_prunes_hits_unless_a_descendant_explicitly_revives() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let hidden = add(&mut tree, root, fixed(px(100.0), px(100.0)));
+        let plain = add(&mut tree, hidden, absolute(px(40.0)));
+        let revived = add(&mut tree, hidden, absolute(px(40.0)));
+        layout(&mut tree);
+        assert_eq!(hit_node(&tree, px(10.0), px(10.0)), Some(revived));
+
+        tree.set_style_patch_for_test(
+            hidden,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(
+            hit_node(&tree, px(10.0), px(10.0)),
+            Some(root),
+            "无 override 时隐藏祖先整棵剪枝"
+        );
+
+        tree.set_style_patch_for_test(
+            revived,
+            StylePatch {
+                visible: Some(true),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(
+            hit_node(&tree, px(10.0), px(10.0)),
+            Some(revived),
+            "显式 visible=true 的后代在隐藏祖先下仍可命中"
+        );
+        assert!(
+            !tree.effective_visible(plain),
+            "没有声明 true 的兄弟仍然不可见"
+        );
+        assert!(
+            crate::interaction::focus::focusable_without_behavior(&tree, revived),
+            "焦点/可交互判定必须与可复活语义一致"
+        );
+        assert!(!crate::interaction::focus::focusable_without_behavior(
+            &tree, plain
+        ));
+        tree.set_style_patch_for_test(revived, StylePatch::default());
+        assert_eq!(
+            hit_node(&tree, px(10.0), px(10.0)),
+            Some(root),
+            "撤回复活声明后重新整棵剪枝"
+        );
+    }
+
+    #[test]
+    fn pointer_events_none_prunes_the_subtree_unless_a_descendant_revives_it() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = add(&mut tree, root, fixed(px(100.0), px(100.0)));
+        let child = add(&mut tree, panel, absolute(px(40.0)));
+        layout(&mut tree);
+        tree.set_style_patch_for_test(
+            panel,
+            StylePatch {
+                pointer_events: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(
+            hit_node(&tree, px(10.0), px(10.0)),
+            Some(root),
+            "pointer_events=false 的子树不可命中"
+        );
+
+        tree.set_style_patch_for_test(
+            child,
+            StylePatch {
+                pointer_events: Some(true),
+                ..StylePatch::default()
+            },
+        );
+        assert_eq!(
+            hit_node(&tree, px(10.0), px(10.0)),
+            Some(child),
+            "显式 pointer_events=true 的后代可复活并命中"
+        );
+        assert!(!tree.effective_pointer_events(panel));
     }
 }
