@@ -202,6 +202,7 @@ pub(crate) fn paint_frame(
                 ..
             } = window;
             delta_builder.collect(&mut tree.chunks, geometry, scroll_slots, full, &mut delta);
+            delta.layers = tree.layers_mut().snapshot();
         }
         for chunk in removed {
             window.delta_builder.note_removed(chunk, &mut delta);

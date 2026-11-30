@@ -118,6 +118,7 @@ pub(crate) fn new() -> NodeTree {
         paint_full_frames: 0,
         paint_incremental_frames: 0,
         effect_repaints: 0,
+        layers: crate::render::layer::LayerTable::default(),
         dirty_scratch: Vec::new(),
         paint_tail: SmallVec::new(),
         order_dirty: false,

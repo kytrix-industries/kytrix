@@ -2,7 +2,10 @@ use std::{ops::Range, sync::Arc};
 
 use smallvec::SmallVec;
 
-use crate::math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, PhysicalPx, px};
+use crate::{
+    math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, PhysicalPx, px},
+    render::layer::LayerTarget,
+};
 
 pub(crate) const MAX_CHAIN_DEPTH: u8 = 16;
 
@@ -110,6 +113,8 @@ pub(crate) struct EffectNode {
     pub channel: Channel,
     pub flags: u8,
     pub content_bounds_local: LogicalRect,
+    pub target: LayerTarget,
+    pub content_epoch: u32,
     pub op_count: u16,
     pub subtree_op_count: u16,
 }
@@ -122,6 +127,8 @@ impl EffectNode {
             channel: Channel::Linear,
             flags,
             content_bounds_local: LogicalRect::default(),
+            target: LayerTarget::NONE,
+            content_epoch: 0,
             op_count: 0,
             subtree_op_count: 0,
         }
@@ -163,7 +170,6 @@ impl EffectAlpha {
         }
     }
 
-    #[cfg(test)]
     pub(crate) const fn composite(self) -> f32 {
         self.local * self.linear_up
     }
@@ -239,7 +245,6 @@ pub(crate) struct Palettes {
 }
 
 impl Palettes {
-    #[cfg(test)]
     pub(crate) fn transform(&self, id: TransformId) -> [f32; 2] {
         if id.is_none() {
             return [0.0, 0.0];
@@ -281,7 +286,6 @@ impl Palettes {
     pub(crate) fn alpha(&self, index: u32) -> f32 {
         self.alpha.get(index as usize).copied().unwrap_or(1.0)
     }
-
     #[cfg(test)]
     pub(crate) fn alphas(&self) -> &[f32] {
         &self.alpha
@@ -589,17 +593,44 @@ impl ChainStore {
         true
     }
 
-    pub(crate) fn set_effect_channel(&mut self, id: EffectId, channel: Channel, flags: u8) -> bool {
+    pub(crate) fn set_effect_layer(
+        &mut self,
+        id: EffectId,
+        channel: Channel,
+        flags: u8,
+        target: LayerTarget,
+    ) -> bool {
         let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
             return false;
         };
-        if effect.channel == channel && effect.flags == flags {
+        if effect.channel == channel && effect.flags == flags && effect.target == target {
             return false;
         }
         effect.channel = channel;
         effect.flags = flags;
+        effect.target = target;
+        effect.content_epoch = effect.content_epoch.wrapping_add(1).max(1);
         self.dirty = true;
         true
+    }
+
+    pub(crate) fn bump_content_epoch(&mut self, id: EffectId) -> bool {
+        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
+            return false;
+        };
+        effect.content_epoch = effect.content_epoch.wrapping_add(1).max(1);
+        true
+    }
+
+    pub(crate) fn effect_is_layer(&self, id: EffectId) -> bool {
+        self.effect_node(id)
+            .is_some_and(|node| node.channel.is_layer())
+    }
+
+    pub(crate) fn clip_parent(&self, id: ClipId) -> Option<ClipId> {
+        self.clips
+            .get(id.index(), id.generation())
+            .map(|node| node.parent)
     }
 
     pub(crate) fn set_effect_content(
@@ -621,6 +652,7 @@ impl ChainStore {
         effect.content_bounds_local = bounds;
         effect.op_count = op_count;
         effect.subtree_op_count = subtree_op_count;
+        effect.content_epoch = effect.content_epoch.wrapping_add(1).max(1);
         true
     }
 
@@ -669,7 +701,6 @@ impl ChainStore {
         self.effects.live_count()
     }
 
-    #[cfg(test)]
     pub(crate) fn palettes(&self) -> &Palettes {
         &self.palettes
     }
@@ -1009,7 +1040,10 @@ mod tests {
         ClipNode, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS, EffectAlpha, EffectId,
         EffectNode, MAX_CLIP_DEPTH, PaletteDelta, ScrollId, ScrollSlot, TransformId, TransformNode,
     };
-    use crate::math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px};
+    use crate::{
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
+        render::layer::LayerTarget,
+    };
 
     fn effect(parent: EffectId, alpha: f32) -> EffectNode {
         EffectNode::new(parent, alpha, 0)
@@ -1062,7 +1096,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
         assert_eq!(core::mem::size_of::<ClipItem>(), 48);
         assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
-        assert_eq!(core::mem::size_of::<EffectNode>(), 36);
+        assert_eq!(core::mem::size_of::<EffectNode>(), 64);
     }
 
     #[test]
@@ -1547,7 +1581,7 @@ mod tests {
         let mut store = ChainStore::new();
         let (_wrapper, wrapper_chain) = group_chain(&mut store, ChainId::NONE, 0.5);
         let (layer, layer_chain) = group_chain(&mut store, wrapper_chain, 0.5);
-        assert!(store.set_effect_channel(layer, Channel::Layer, 0));
+        assert!(store.set_effect_layer(layer, Channel::Layer, 0, LayerTarget::NONE));
         let (_inner, inner_chain) = group_chain(&mut store, layer_chain, 1.0);
         let inner = store.chain_effect(inner_chain);
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
@@ -1569,10 +1603,10 @@ mod tests {
     fn nested_layers_multiply_each_local_exactly_once() {
         let mut store = ChainStore::new();
         let (first, first_chain) = group_chain(&mut store, ChainId::NONE, 0.5);
-        assert!(store.set_effect_channel(first, Channel::Layer, 0));
+        assert!(store.set_effect_layer(first, Channel::Layer, 0, LayerTarget::NONE));
         let (_linear, linear_chain) = group_chain(&mut store, first_chain, 0.5);
         let (second, _second_chain) = group_chain(&mut store, linear_chain, 0.5);
-        assert!(store.set_effect_channel(second, Channel::Layer, 0));
+        assert!(store.set_effect_layer(second, Channel::Layer, 0, LayerTarget::NONE));
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let first_alpha = store.palettes().effect(first);
         let second_alpha = store.palettes().effect(second);
@@ -1600,7 +1634,7 @@ mod tests {
         let mut store = ChainStore::new();
         let (_wrapper, wrapper_chain) = group_chain(&mut store, ChainId::NONE, 0.5);
         let (layer, layer_chain) = group_chain(&mut store, wrapper_chain, 0.5);
-        assert!(store.set_effect_channel(layer, Channel::Layer, 0));
+        assert!(store.set_effect_layer(layer, Channel::Layer, 0, LayerTarget::NONE));
         let (_inner, inner_chain) = group_chain(&mut store, layer_chain, 0.5);
         let inner = store.chain_effect(inner_chain);
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));

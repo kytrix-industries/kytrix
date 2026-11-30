@@ -849,6 +849,7 @@ pub struct NodeTree {
     paint_full_frames: u64,
     paint_incremental_frames: u64,
     effect_repaints: u32,
+    layers: crate::render::layer::LayerTable,
     dirty_scratch: Vec<NodeId>,
     paint_tail: SmallVec<[NodeId; 2]>,
     order_dirty: bool,
@@ -887,6 +888,23 @@ impl NodeTree {
     }
     pub(crate) fn chains_mut(&mut self) -> &mut crate::render::chain::ChainStore {
         &mut self.chains
+    }
+    pub(crate) fn layers_mut(&mut self) -> &mut crate::render::layer::LayerTable {
+        &mut self.layers
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn layers(&self) -> &crate::render::layer::LayerTable {
+        &self.layers
+    }
+    pub(crate) fn layer_parts(
+        &mut self,
+    ) -> (
+        &mut crate::render::layer::LayerTable,
+        &mut crate::render::chain::ChainStore,
+        &crate::paint::scene::ChunkStore,
+    ) {
+        (&mut self.layers, &mut self.chains, &self.chunks)
     }
     pub(crate) fn install_popup_root(&mut self) -> NodeId {
         arena::install_popup_root(self)

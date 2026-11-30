@@ -57,6 +57,7 @@ pub(crate) struct SceneDelta {
     pub scroll: Vec<ScrollDelta>,
     pub palette: Option<PaletteUpdate>,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
+    pub layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     pub full: bool,
     pub image_layers: u32,
 }
@@ -71,6 +72,7 @@ impl SceneDelta {
             scroll: Vec::with_capacity(0),
             palette: None,
             geometries: Vec::with_capacity(0),
+            layers: None,
             full: false,
             image_layers: u32::MAX,
         }
@@ -86,6 +88,7 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         scroll,
         palette,
         geometries,
+        layers,
         full,
         ..
     } = old;
@@ -94,6 +97,9 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     new.full |= full;
     if new.order.is_none() {
         new.order = order;
+    }
+    if new.layers.is_none() {
+        new.layers = layers;
     }
     new.palette = match (new.palette.take(), palette) {
         (Some(mut fresh), Some(older)) => {

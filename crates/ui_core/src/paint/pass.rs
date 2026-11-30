@@ -27,8 +27,12 @@ use crate::{
         style::{Clip, PaintSpec, StylePatch},
     },
     render::{
-        chain::{ChainOwn, Channel, EffectId, EffectNode},
+        chain::{ChainOwn, Channel, ClipId, EffectId, EffectNode, TransformId},
         damage::{DamageAccumulator, DamageSummary},
+        layer::{
+            LayerContent, LayerOp, LayerTarget, layer_clips, nearest_layer_of_chain,
+            rebase_translate,
+        },
     },
     resources::ResourceCache,
     text::{InlineBoxPaint, ShapedLine, ShapedTextItem},
@@ -154,6 +158,7 @@ impl PaintPass<'_> {
             baked_scratch: SmallVec::new(),
             rebuild_scratch: SmallVec::new(),
             group_stack: Vec::new(),
+            layer_records: Vec::new(),
             effect_cache: None,
         };
         let effect_work = self.effect_work;
@@ -190,6 +195,23 @@ impl PaintPass<'_> {
             paint_dirty(&mut context, dirty)?;
         }
         context.tree.chains_mut().rebuild_palettes(scale);
+        if context.mode.is_full() {
+            let layers = build_layer_ops(&mut context);
+            context.tree.layers_mut().replace(layers);
+        } else if context.chunks_created > 0 || !context.released_chunks.is_empty() {
+            context.tree.layers_mut().invalidate();
+        } else if !context.tree.layers_mut().is_empty() {
+            let mut dirty_chunks: SmallVec<[ChunkId; 16]> = SmallVec::new();
+            for node in dirty.iter().copied() {
+                for index in 0..context.tree.chunk_count(node) {
+                    if let Some(chunk) = context.tree.chunk_at(node, index) {
+                        dirty_chunks.push(chunk);
+                    }
+                }
+            }
+            let (layers, chains, chunks) = context.tree.layer_parts();
+            layers.refresh(chains, chunks, &dirty_chunks);
+        }
         let mut order_splices = context.tree.take_order_splices();
         let order_rebuilt = match context.mode {
             PaintMode::Full => {
@@ -306,6 +328,7 @@ struct PaintContext<'a> {
     baked_scratch: SmallVec<[crate::node::tree::BakedGeometryChunk; 2]>,
     rebuild_scratch: SmallVec<[bool; 8]>,
     group_stack: Vec<GroupFrame>,
+    layer_records: Vec<LayerRecord>,
     effect_cache: Option<(EffectId, crate::render::chain::EffectAlpha, bool)>,
 }
 
@@ -663,6 +686,7 @@ struct PaintCtx {
 
 struct GroupFrame {
     effect: EffectId,
+    chain: ChainId,
     origin: LogicalPoint,
     bounds: LogicalRect,
     ops: u16,
@@ -672,6 +696,16 @@ struct GroupFrame {
     overlap: bool,
     baked: bool,
     complete: bool,
+}
+
+struct LayerRecord {
+    effect: EffectId,
+    base: ChainId,
+    transform: TransformId,
+    clip: ClipId,
+    target: LayerTarget,
+    composite: f32,
+    bounds: LogicalRect,
 }
 
 #[derive(Clone, Copy)]
@@ -857,7 +891,7 @@ fn paint_node_emit(
                 .chunk_head
                 .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
         if group {
-            start_group(context, effect, total);
+            start_group(context, effect, chain, total);
         }
         if state.needs_screen_bake {
             note_baked_group_content(context);
@@ -1033,12 +1067,16 @@ fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usiz
             .get(node.index() as usize)
             .map_or(ChainId::NONE, |slot| slot.chain);
         let effect = context.tree.chains().chain_effect(chain);
-        let Some(bounds) = context
-            .tree
-            .chains()
-            .effect_node(effect)
-            .map(|effect| effect.content_bounds_local)
-        else {
+        let Some(bounds) = context.tree.chains().effect_node(effect).map(|effect| {
+            if effect.channel.is_layer() && !effect.target.is_none() {
+                effect
+                    .target
+                    .logical_rect()
+                    .union(effect.content_bounds_local)
+            } else {
+                effect.content_bounds_local
+            }
+        }) else {
             continue;
         };
         if !bounds.is_empty() {
@@ -1240,9 +1278,15 @@ fn resolve_chain(
     chain
 }
 
-fn start_group(context: &mut PaintContext<'_>, effect: EffectId, origin: LogicalPoint) {
+fn start_group(
+    context: &mut PaintContext<'_>,
+    effect: EffectId,
+    chain: ChainId,
+    origin: LogicalPoint,
+) {
     context.group_stack.push(GroupFrame {
         effect,
+        chain,
         origin,
         bounds: LogicalRect::default(),
         ops: 0,
@@ -1323,12 +1367,34 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         0
     } | layer_pass
         | palette_subtree;
+    let composite = if channel.is_layer() {
+        context.tree.chains().effect_alpha(frame.effect).composite()
+    } else {
+        1.0
+    };
+    let target = if channel.is_layer() && composite > 0.0 {
+        LayerTarget::bucket(frame.bounds, context.scale)
+    } else {
+        LayerTarget::NONE
+    };
     let switched = context
         .tree
         .chains_mut()
-        .set_effect_channel(frame.effect, channel, flags);
+        .set_effect_layer(frame.effect, channel, flags, target);
     if switched {
         context.effect_cache = None;
+    }
+    if channel.is_layer() {
+        let chain = context.tree.chains().chain_value(frame.chain).copied();
+        context.layer_records.push(LayerRecord {
+            effect: frame.effect,
+            base: frame.chain,
+            transform: chain.map_or(TransformId::NONE, |chain| chain.transform),
+            clip: chain.map_or(ClipId::NONE, |chain| chain.clip),
+            target,
+            composite,
+            bounds: frame.bounds,
+        });
     }
     let Some(parent) = context.group_stack.last_mut() else {
         context.tree.chains_mut().set_effect_content(
@@ -1359,6 +1425,95 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         parent.overlap = true;
     }
     parent.bounds = parent.bounds.union(local);
+}
+
+fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
+    let records = std::mem::take(&mut context.layer_records);
+    if records.is_empty() {
+        return Vec::new();
+    }
+    let mut record_of: ahash::HashMap<u32, usize> = ahash::HashMap::default();
+    record_of.reserve(records.len());
+    for (index, record) in records.iter().enumerate() {
+        record_of.insert(record.effect.index(), index);
+    }
+    let mut depth = vec![0u8; records.len()];
+    let mut nested = vec![0u16; records.len()];
+    for (index, record) in records.iter().enumerate() {
+        let mut cursor = record.effect;
+        let mut steps = 0u8;
+        let mut levels = 0u8;
+        let mut nearest = None;
+        loop {
+            if steps >= crate::render::chain::MAX_CHAIN_DEPTH {
+                break;
+            }
+            let chains = context.tree.chains();
+            let Some(node) = chains.effect_node(cursor) else {
+                break;
+            };
+            steps = steps.saturating_add(1);
+            cursor = node.parent;
+            if cursor.is_none() {
+                break;
+            }
+            if let Some(parent) = record_of.get(&cursor.index()).copied() {
+                levels = levels.saturating_add(1);
+                if nearest.is_none() {
+                    nearest = Some(parent);
+                }
+            }
+        }
+        depth[index] = levels;
+        if let Some(parent) = nearest {
+            nested[parent] = nested[parent].saturating_add(1);
+        }
+    }
+    let mut content: Vec<SmallVec<[LayerContent; 4]>> = Vec::with_capacity(records.len());
+    content.resize_with(records.len(), SmallVec::new);
+    for chunk in context.order.iter().copied() {
+        let chains = context.tree.chains();
+        let Some(chain) = context.tree.chunks.get(chunk).map(|stored| stored.chain) else {
+            continue;
+        };
+        let Some(layer) = nearest_layer_of_chain(chains, chain) else {
+            continue;
+        };
+        let Some(index) = record_of.get(&layer.index()).copied() else {
+            continue;
+        };
+        let Some(value) = chains.chain_value(chain) else {
+            continue;
+        };
+        let palettes = chains.palettes();
+        let translate = rebase_translate(
+            palettes.transform(records[index].transform),
+            palettes.transform(value.transform),
+        );
+        let mut clips = SmallVec::new();
+        layer_clips(chains, value.clip, records[index].clip, &mut clips);
+        content[index].push(LayerContent {
+            chunk,
+            translate,
+            clips,
+        });
+    }
+    let mut ops = Vec::with_capacity(records.len());
+    for (index, record) in records.into_iter().enumerate() {
+        ops.push(LayerOp {
+            effect: record.effect,
+            base: record.base,
+            transform: record.transform,
+            clip: record.clip,
+            target: record.target,
+            composite: record.composite,
+            depth: depth[index],
+            nested: nested[index],
+            bounds: record.bounds,
+            content: std::mem::take(&mut content[index]),
+        });
+    }
+    ops
 }
 
 fn note_group_op(context: &mut PaintContext<'_>, total: LogicalPoint, primitive: &Primitive) {
@@ -9475,5 +9630,201 @@ mod tests {
                 "A15: 0.25 只施加一次"
             );
         }
+    }
+    fn overlapping_paint() -> PaintSpec {
+        PaintSpec {
+            gradient: Some(Gradient {
+                from: Color::WHITE,
+                to: Color::BLACK,
+                kind: GradientKind::Horizontal,
+            }),
+            border: Some(Border {
+                width: px(1.0),
+                color: Color::BLACK,
+            }),
+            ..PaintSpec::default()
+        }
+    }
+
+    fn fade(h: &mut Harness, node: NodeId, alpha: f32) {
+        let _ = h.tree.set_style_patch_for_test(
+            node,
+            StylePatch {
+                opacity: Some(alpha),
+                ..StylePatch::default()
+            },
+        );
+    }
+
+    #[test]
+    fn a_single_op_group_is_linear_and_produces_no_layer_op() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 30.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("node");
+        layout_all(&mut h.tree);
+        fade(&mut h, node, 0.5);
+        let _ = h.paint();
+        assert!(
+            h.tree.layers().ops().is_empty(),
+            "单 op 组走 Linear 通道，不得产生 LayerOp"
+        );
+    }
+
+    #[test]
+    fn an_overlapping_group_becomes_one_layer_op_with_its_content_chunk() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 30.0))
+            .paint(overlapping_paint())
+            .build(&mut h.tree, root)
+            .expect("node");
+        layout_all(&mut h.tree);
+        fade(&mut h, node, 0.5);
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "重叠组必须成为离屏层");
+        let layer = &layers[0];
+        let chunk = h.tree.chunk_of(node).expect("chunk");
+        assert_eq!(layer.content.len(), 1, "层内容 = 该组自己的 chunk");
+        assert_eq!(layer.content[0].chunk, chunk);
+        assert_eq!(layer.composite, 0.5);
+        assert_eq!(layer.depth, 0);
+        assert_eq!(layer.nested, 0);
+        assert!(!layer.target.is_none(), "Layer 组必须带 target 桶");
+        assert!(
+            layer.target.logical_rect().union(layer.bounds) == layer.target.logical_rect(),
+            "桶必须包含组内容包围盒"
+        );
+        assert!(
+            layer.content[0].translate[0].is_finite() && layer.content[0].translate[1].is_finite()
+        );
+    }
+
+    #[test]
+    fn a_nested_layer_group_counts_as_one_op_in_its_parent_layer() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let outer = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .build(&mut h.tree, root)
+            .expect("outer");
+        let inner_a = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0)))
+            .paint(overlapping_paint())
+            .build(&mut h.tree, outer)
+            .expect("inner_a");
+        let inner_b = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(10.0), px(10.0), px(40.0), px(30.0)))
+            .paint(overlapping_paint())
+            .build(&mut h.tree, outer)
+            .expect("inner_b");
+        layout_all(&mut h.tree);
+        set_layout(
+            &mut h.tree,
+            inner_a,
+            LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0)),
+        );
+        set_layout(
+            &mut h.tree,
+            inner_b,
+            LogicalRect::new(px(10.0), px(10.0), px(40.0), px(30.0)),
+        );
+        fade(&mut h, outer, 0.5);
+        fade(&mut h, inner_a, 0.5);
+        fade(&mut h, inner_b, 0.5);
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 3, "两个子层 + 一个父层");
+        assert_eq!(layers[0].depth, 1, "子层在父层内（后序：子在前）");
+        assert_eq!(layers[1].depth, 1);
+        assert_eq!(layers[2].depth, 0, "父层是最外层");
+        assert_eq!(layers[2].nested, 2, "子层各折叠为父层的 1 个 op");
+        assert!(layers[2].content.is_empty(), "父层没有直接内容 chunk");
+        assert_eq!(layers[0].content.len(), 1);
+        assert_eq!(layers[1].content.len(), 1);
+        assert_eq!(layers[2].composite, 0.5);
+        let effect_of = |h: &Harness, node: NodeId| {
+            let chunk = h.tree.chunk_of(node).expect("chunk");
+            let stored = h.scene().get(chunk).expect("stored");
+            h.tree.chains().chain_effect(stored.chain)
+        };
+        assert_eq!(layers[0].effect, effect_of(&h, inner_a), "后序：子层在前");
+        assert_eq!(layers[1].effect, effect_of(&h, inner_b));
+        assert_eq!(
+            layers[0].content[0].chunk,
+            h.tree.chunk_of(inner_a).expect("chunk"),
+            "子层内容 = 自己的 chunk"
+        );
+        assert_eq!(
+            layers[0].base,
+            h.scene()
+                .get(h.tree.chunk_of(inner_a).expect("chunk"))
+                .expect("stored")
+                .chain,
+            "layer_base = 层组自身的 chain"
+        );
+    }
+
+    #[test]
+    fn an_alpha_only_change_republishes_the_composite_without_new_layer_ops() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 30.0))
+            .paint(overlapping_paint())
+            .build(&mut h.tree, root)
+            .expect("node");
+        layout_all(&mut h.tree);
+        fade(&mut h, node, 0.5);
+        let _ = h.paint();
+        let before = h.tree.layers().ops()[0].clone();
+        fade(&mut h, node, 0.25);
+        let _ = h.paint_incremental_work();
+        let after = h.tree.layers().ops()[0].clone();
+        assert_eq!(after.composite, 0.25, "α 数值只改 composite");
+        assert_eq!(after.content, before.content, "α 变化不得重画层内容");
+        assert_eq!(after.target, before.target, "α 变化不得换桶");
+        assert_eq!(after.effect, before.effect, "α 变化不得换 effect/chain");
+    }
+    #[test]
+    fn a_layer_alpha_of_zero_keeps_the_group_but_drops_the_target() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 30.0))
+            .paint(overlapping_paint())
+            .build(&mut h.tree, root)
+            .expect("node");
+        layout_all(&mut h.tree);
+        fade(&mut h, node, 0.5);
+        let _ = h.paint();
+        let effect = h.tree.layers().ops()[0].effect;
+        let before = h
+            .tree
+            .chains()
+            .effect_node(effect)
+            .expect("effect")
+            .content_epoch;
+        assert!(!h.tree.layers().ops()[0].target.is_none());
+
+        fade(&mut h, node, 0.0);
+        let _ = h.paint();
+        let layer = &h.tree.layers().ops()[0];
+        assert_eq!(layer.composite, 0.0, "Layer α=0 时组仍然存在（INV-A6）");
+        assert!(layer.target.is_none(), "α=0 ⇒ 不分配 target（INV-A6）");
+        assert_ne!(
+            h.tree
+                .chains()
+                .effect_node(effect)
+                .expect("effect")
+                .content_epoch,
+            before,
+            "α 跨 0 是结构变化 ⇒ content_epoch 递增"
+        );
     }
 }

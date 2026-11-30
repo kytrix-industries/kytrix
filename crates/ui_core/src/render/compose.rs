@@ -28,6 +28,13 @@ pub(crate) struct ComposeStats {
     pub drawn_runs: u32,
     pub drawn_quads: u32,
     pub scroll_slots: usize,
+    pub layers: usize,
+    pub layer_content_chunks: usize,
+    pub layer_op_count: usize,
+    pub layer_target_bytes: u64,
+    pub layer_missing_chunks: usize,
+    pub layer_alpha_out_of_range: usize,
+    pub layer_empty_targets: usize,
 }
 
 pub(crate) struct WindowComposer {
@@ -36,6 +43,7 @@ pub(crate) struct WindowComposer {
     geometry: GeometryCatalog,
     geometry_uploads: GeometryUploadTracker,
     scroll: ScrollTable,
+    layers: Vec<crate::render::layer::LayerOp>,
     stats: ComposeStats,
     image_layers: u32,
     #[cfg(windows)]
@@ -50,6 +58,7 @@ impl WindowComposer {
             geometry: GeometryCatalog::new(),
             geometry_uploads: GeometryUploadTracker::new(),
             scroll: ScrollTable::new(),
+            layers: Vec::new(),
             stats: ComposeStats::default(),
             image_layers: u32::MAX,
             #[cfg(windows)]
@@ -62,6 +71,11 @@ impl WindowComposer {
         self.encoder.buffer()
     }
 
+    #[cfg(test)]
+    pub(crate) fn layers(&self) -> &[crate::render::layer::LayerOp] {
+        &self.layers
+    }
+
     pub(crate) fn compose(
         &mut self,
         delta: &SceneDelta,
@@ -72,6 +86,10 @@ impl WindowComposer {
             self.encoder.release_chunk(*chunk);
         }
         let chunks_changed = self.chunks.apply(delta);
+        if let Some(layers) = &delta.layers {
+            self.layers.clear();
+            self.layers.extend(layers.iter().cloned());
+        }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
         let viewports: Vec<_> = delta
@@ -105,6 +123,13 @@ impl WindowComposer {
                 drawn_runs: buffer.run_len() as u32,
                 drawn_quads: buffer.quad_len() as u32,
                 scroll_slots,
+                layers: 0,
+                layer_content_chunks: 0,
+                layer_op_count: 0,
+                layer_target_bytes: 0,
+                layer_missing_chunks: 0,
+                layer_alpha_out_of_range: 0,
+                layer_empty_targets: 0,
             };
         } else {
             self.stats.encoded_chunks = 0;
@@ -120,6 +145,14 @@ impl WindowComposer {
             self.stats.drawn_runs = buffer.run_len() as u32;
             self.stats.drawn_quads = buffer.quad_len() as u32;
         }
+        let layers = crate::render::layer::audit(&self.layers, &self.chunks);
+        self.stats.layers = layers.layers;
+        self.stats.layer_content_chunks = layers.content_chunks;
+        self.stats.layer_op_count = layers.ops;
+        self.stats.layer_target_bytes = layers.target_bytes;
+        self.stats.layer_missing_chunks = layers.missing_chunks;
+        self.stats.layer_alpha_out_of_range = layers.alpha_out_of_range;
+        self.stats.layer_empty_targets = layers.empty_targets;
         let mut scroll_payload = Vec::new();
         self.scroll.to_payload(scale, &mut scroll_payload);
         let mut scroll_clip = Vec::new();
@@ -985,5 +1018,73 @@ mod tests {
             (CHUNKS - 1) * 128,
             "镜像只覆盖新的实例环"
         );
+    }
+
+    fn layer_op(fixture: &Fixture) -> crate::render::layer::LayerOp {
+        use crate::render::{
+            chain::{ClipId, EffectId, TransformId},
+            layer::{LayerContent, LayerOp, LayerTarget},
+        };
+        let bounds = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0));
+        let mut content = smallvec::SmallVec::new();
+        content.push(LayerContent {
+            chunk: fixture.chunk,
+            translate: [0.0, 0.0],
+            clips: smallvec::SmallVec::new(),
+        });
+        LayerOp {
+            effect: EffectId::new(3, 1),
+            base: crate::paint::scene::ChainId::NONE,
+            transform: TransformId::NONE,
+            clip: ClipId::NONE,
+            target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
+            composite: 0.5,
+            depth: 0,
+            nested: 0,
+            bounds,
+            content,
+        }
+    }
+
+    #[test]
+    fn the_compositor_consumes_and_audits_the_layer_graph() {
+        let mut fixture = Fixture::new(1);
+        let op = layer_op(&fixture);
+        let target = op.target;
+        let mut delta = fixture.frame(Plan::Full, true, &[]);
+        delta.layers = Some(Arc::from(vec![op]));
+        let composed = fixture.compose(&delta);
+        assert_eq!(fixture.composer.layers().len(), 1);
+        assert_eq!(composed.stats.layers, 1);
+        assert_eq!(composed.stats.layer_content_chunks, 1);
+        assert_eq!(
+            composed.stats.layer_op_count, 1,
+            "内容 chunk 的 1 个 op + 0 个子层"
+        );
+        assert_eq!(composed.stats.layer_missing_chunks, 0);
+        assert_eq!(composed.stats.layer_alpha_out_of_range, 0);
+        assert_eq!(composed.stats.layer_empty_targets, 0);
+        assert_eq!(composed.stats.layer_target_bytes, target.physical_bytes());
+
+        let next = fixture.frame(Plan::Idle, false, &[]);
+        assert!(next.layers.is_none(), "层图没变 ⇒ delta 不重发");
+        let composed = fixture.compose(&next);
+        assert_eq!(
+            fixture.composer.layers().len(),
+            1,
+            "没有新层图的帧必须沿用上一份"
+        );
+        assert_eq!(composed.stats.layers, 1);
+    }
+
+    #[test]
+    fn a_layer_graph_referencing_a_released_chunk_is_reported_not_panicked() {
+        let mut fixture = Fixture::new(1);
+        let mut op = layer_op(&fixture);
+        op.content[0].chunk = crate::paint::scene::ChunkId::for_test(7, 2);
+        let mut delta = fixture.frame(Plan::Full, true, &[]);
+        delta.layers = Some(Arc::from(vec![op]));
+        let composed = fixture.compose(&delta);
+        assert_eq!(composed.stats.layer_missing_chunks, 1);
     }
 }
