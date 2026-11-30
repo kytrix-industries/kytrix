@@ -1,5 +1,5 @@
 use smallvec::smallvec;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 use super::{LayoutBox, MaxSize, Node, NodeKind, NodeSpec, NodeTree};
 use crate::{
@@ -188,6 +188,249 @@ fn remove_clears_the_extent_and_baked_screen_bounds_side_tables() {
 }
 
 #[test]
+fn slot_reuse_resets_subtree_bounds_and_order_marks() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let parent = NodeBuilder::boxed()
+        .style(fixed_style(120.0, 80.0))
+        .build(&mut tree, root)
+        .expect("挂载成功");
+    let child = NodeBuilder::boxed()
+        .style(fixed_style(40.0, 30.0))
+        .build(&mut tree, parent)
+        .expect("挂载成功");
+    layout_to(&mut tree, 200.0, 200.0);
+    let index = child.index() as usize;
+    assert!(
+        !tree.subtree_bounds(child).is_empty(),
+        "前置：子树包围盒已建立"
+    );
+    tree.begin_order_marks();
+    assert!(tree.mark_order_node(child), "前置：order mark 可写入");
+    assert!(tree.order_node_marked(child));
+
+    tree.remove(child).expect("卸载成功");
+
+    assert_eq!(
+        tree.subtree_bounds.get(index).copied(),
+        Some(LogicalRect::default()),
+        "remove 必须重置 subtree_bounds"
+    );
+    assert_eq!(
+        tree.order_marks.get(index).copied(),
+        Some(0),
+        "remove 必须重置 order_marks"
+    );
+
+    let reused = boxed(&mut tree, parent);
+    assert_eq!(reused.index() as usize, index, "槽位必须复用");
+    assert!(
+        tree.subtree_bounds(reused).is_empty(),
+        "复用槽位不得继承 subtree_bounds"
+    );
+    assert!(
+        !tree.order_node_marked(reused),
+        "复用槽位不得继承 order mark"
+    );
+}
+
+#[test]
+fn layout_cache_is_dense_by_slot_and_capacity_is_bounded() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let mut nodes = Vec::new();
+    for _ in 0..300 {
+        nodes.push(boxed(&mut tree, root));
+    }
+    layout_to(&mut tree, 200.0, 200.0);
+
+    let max_index = nodes
+        .iter()
+        .map(|node| node.index() as usize)
+        .max()
+        .expect("有子节点");
+    assert_eq!(
+        tree.layout_cache.len(),
+        max_index + 1,
+        "稠密缓存长度必须等于布局访问过的最高 slot + 1（不经 NodeId 哈希）"
+    );
+    for node in &nodes {
+        assert!(
+            tree.layout_cache(*node)
+                .is_some_and(|cache| !cache.is_empty()),
+            "每个布局过的槽位都必须有缓存"
+        );
+    }
+    assert!(
+        tree.layout_cache.capacity() <= 2 * (max_index + 1).next_multiple_of(1024),
+        "稠密缓存容量必须按槽位高水位有界增长（当前 {} 项）",
+        tree.layout_cache.capacity()
+    );
+}
+
+#[test]
+fn side_tables_are_reclaimed_after_randomized_slot_churn() {
+    use crate::paint::extent::PaintedExtent;
+
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let mut live: Vec<NodeId> = Vec::new();
+    let mut peak_slots = 1usize;
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rng = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+
+    for round in 0..101usize {
+        if !live.is_empty() && rng() % 3 == 0 {
+            let victim = live.swap_remove(rng() as usize % live.len());
+            tree.remove(victim).expect("卸载成功");
+            live.retain(|node| tree.get(*node).is_ok());
+            continue;
+        }
+        let parent = if live.is_empty() || rng() % 5 == 0 {
+            root
+        } else {
+            live[rng() as usize % live.len()]
+        };
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(16.0, 12.0))
+            .id(format_smolstr!("churn-{round}"))
+            .a11y(crate::a11y::A11yOverride::default())
+            .build(&mut tree, parent)
+            .expect("挂载成功");
+        let rect = LogicalRect::new(px(round as f32), px(round as f32), px(24.0), px(18.0));
+        tree.set_painted_extent(node, PaintedExtent::new(rect));
+        tree.set_baked_screen_bounds(node, rect);
+        tree.set_popup_transform(
+            node,
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::new(px(1.0), px(2.0)),
+                opacity: 0.5,
+                scale: 0.9,
+                pivot: LogicalPoint::ZERO,
+                blocked: false,
+            }),
+        );
+        tree.set_popup_pointer_transparent(node, true);
+        tree.set_paint_scale(node, 0.95, LogicalPoint::new(px(3.0), px(4.0)));
+        tree.set_clip_key(node, (1, None));
+        tree.set_scroll_slot(node, 3);
+        tree.begin_order_marks();
+        assert!(tree.mark_order_node(node));
+        peak_slots = peak_slots.max(node.index() as usize + 1);
+        live.push(node);
+        if round % 8 == 0 {
+            let _ = tree.compute_layout(taffy::geometry::Size {
+                width: Some(320.0),
+                height: Some(240.0),
+            });
+        }
+    }
+    while let Some(node) = live.pop() {
+        tree.remove(node).expect("卸载成功");
+    }
+
+    assert_eq!(tree.len(), 1, "101 次随机分配/释放后必须只剩根节点");
+    let sparse_entries = tree.text_slots.iter().flatten().count()
+        + tree.editable_slots.iter().flatten().count()
+        + tree.debug_ids.iter().flatten().count()
+        + tree.clip_keys.iter().flatten().count()
+        + tree.baked_screen_bounds.iter().flatten().count()
+        + tree.painted_extents.iter().flatten().count()
+        + tree.popup_transforms.iter().flatten().count()
+        + tree.a11y_slots.iter().flatten().count();
+    assert_eq!(sparse_entries, 0, "所有稀疏侧表在全部释放后必须归零");
+    assert_eq!(
+        tree.paint_scales
+            .iter()
+            .filter(|scale| **scale != (1.0, LogicalPoint::ZERO))
+            .count(),
+        0,
+        "paint_scales 必须全部回到默认值"
+    );
+    assert!(
+        !tree.popup_pointer_transparent.iter().any(|value| *value),
+        "popup_pointer_transparent 必须全部回到默认值"
+    );
+    assert_eq!(
+        tree.scroll_slot_of
+            .iter()
+            .filter(|slot| **slot != 0)
+            .count(),
+        0,
+        "scroll_slot_of 必须全部归零"
+    );
+    assert_eq!(
+        tree.order_marks.iter().filter(|mark| **mark != 0).count(),
+        0,
+        "order_marks 必须全部归零"
+    );
+    assert!(
+        tree.layout_cache.iter().all(taffy::Cache::is_empty),
+        "layout_cache 的所有槽位必须回到空缓存"
+    );
+    assert!(
+        tree.subtree_bounds
+            .iter()
+            .enumerate()
+            .all(|(index, bounds)| index == 0 || *bounds == LogicalRect::default()),
+        "根之外的 subtree_bounds 必须全部归零"
+    );
+
+    let dense_capacity_bound = peak_slots.next_power_of_two().max(16) * 2;
+    for (table, capacity) in [
+        ("text_slots", tree.text_slots.capacity()),
+        ("editable_slots", tree.editable_slots.capacity()),
+        ("debug_ids", tree.debug_ids.capacity()),
+        ("clip_keys", tree.clip_keys.capacity()),
+        ("baked_screen_bounds", tree.baked_screen_bounds.capacity()),
+        ("painted_extents", tree.painted_extents.capacity()),
+        ("popup_transforms", tree.popup_transforms.capacity()),
+        ("a11y_slots", tree.a11y_slots.capacity()),
+        ("subtree_bounds", tree.subtree_bounds.capacity()),
+        ("paint_scales", tree.paint_scales.capacity()),
+        (
+            "popup_pointer_transparent",
+            tree.popup_pointer_transparent.capacity(),
+        ),
+        ("scroll_slot_of", tree.scroll_slot_of.capacity()),
+        ("order_marks", tree.order_marks.capacity()),
+    ] {
+        assert!(
+            capacity <= dense_capacity_bound,
+            "{table} 容量必须由槽位高水位界定（容量 {capacity} > 界 {dense_capacity_bound}，峰值 {peak_slots}）"
+        );
+    }
+    assert!(
+        tree.layout_cache.capacity() <= peak_slots.next_multiple_of(1024),
+        "layout_cache 容量必须按 1024 槽块增长（容量 {}，峰值 {peak_slots}）",
+        tree.layout_cache.capacity()
+    );
+
+    for _ in 0..3 {
+        let node = boxed(&mut tree, root);
+        let index = node.index() as usize;
+        assert!(tree.debug_ids.get(index).is_none_or(Option::is_none));
+        assert!(tree.a11y_slots.get(index).is_none_or(Option::is_none));
+        assert_eq!(
+            tree.paint_scales
+                .get(index)
+                .copied()
+                .unwrap_or((1.0, LogicalPoint::ZERO)),
+            (1.0, LogicalPoint::ZERO)
+        );
+        assert!(
+            tree.layout_cache(node).is_none_or(taffy::Cache::is_empty),
+            "复用槽位不得继承上一代缓存"
+        );
+    }
+}
+
+#[test]
 fn remove_root_is_error() {
     let mut tree = NodeTree::new();
     let root = tree.root();
@@ -356,20 +599,40 @@ fn slot_reuse_drops_cache() {
     let mut tree = NodeTree::new();
     let root = tree.root();
     let doomed = boxed(&mut tree, root);
-    let index = doomed.index();
-    let _ = tree.taffy_cache(doomed);
-    assert!(tree.layout_cache(doomed).is_some(), "缓存条目必须建立");
+    let index = doomed.index() as usize;
+    let _ = tree
+        .compute_layout(taffy::geometry::Size {
+            width: Some(100.0),
+            height: Some(100.0),
+        })
+        .expect("布局成功");
+    assert!(
+        tree.layout_cache(doomed)
+            .is_some_and(|cache| !cache.is_empty()),
+        "布局后槽位的缓存条目必须建立"
+    );
+    assert_eq!(
+        tree.layout_cache.len(),
+        index + 1,
+        "稠密缓存必须严格按 slot 下标增长（根 0 + 新节点 1）"
+    );
 
     tree.remove(doomed).expect("卸载成功");
     assert!(
-        tree.layout_cache(doomed).is_none(),
+        tree.layout_cache(doomed)
+            .is_some_and(taffy::Cache::is_empty),
         "卸载必须清掉槽位的缓存"
+    );
+    assert!(
+        tree.layout_cache(root).is_some_and(taffy::Cache::is_empty),
+        "卸载是结构变更 ⇒ 祖先链缓存必须清空"
     );
 
     let reused = boxed(&mut tree, root);
-    assert_eq!(reused.index(), index, "槽位必须复用");
+    assert_eq!(reused.index() as usize, index, "槽位必须复用");
     assert!(
-        tree.layout_cache(doomed).is_none(),
+        tree.layout_cache(doomed)
+            .is_some_and(taffy::Cache::is_empty),
         "复用槽位不得继承上一代节点的缓存"
     );
 }
@@ -388,7 +651,8 @@ fn set_style_clears_caches_to_root() {
         })
         .expect("布局成功");
     assert!(
-        tree.layout_cache(sibling).is_some(),
+        tree.layout_cache(sibling)
+            .is_some_and(|cache| !cache.is_empty()),
         "布局后兄弟必须有缓存条目"
     );
 
@@ -412,15 +676,27 @@ fn remove_drops_cache_and_hoisted_entries() {
     let root = tree.root();
     let parent = boxed(&mut tree, root);
     let child = boxed(&mut tree, parent);
-    let _ = tree.taffy_cache(child);
+    let _ = tree
+        .compute_layout(taffy::geometry::Size {
+            width: Some(100.0),
+            height: Some(100.0),
+        })
+        .expect("布局成功");
+    assert!(
+        tree.layout_cache(child)
+            .is_some_and(|cache| !cache.is_empty()),
+        "前置：子节点缓存已建立"
+    );
     tree.hoisted_push(parent, &[child]);
 
     tree.remove(parent).expect("卸载成功");
 
-    assert!(
-        tree.layout_cache(child).is_none(),
-        "子树内每个节点的缓存都要清"
-    );
+    for stale in [parent, child] {
+        assert!(
+            tree.layout_cache(stale).is_none_or(taffy::Cache::is_empty),
+            "子树内每个节点的缓存都要清"
+        );
+    }
     assert!(
         !tree.hoisted.contains_key(&parent),
         "包含块的 hoisted 列表要清"

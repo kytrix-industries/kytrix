@@ -890,7 +890,7 @@ pub struct NodeTree {
     child_arena: ChildrenArena,
     window: Option<crate::window::WindowId>,
     hit_test_skips: std::cell::Cell<u64>,
-    layout_cache: ahash::HashMap<NodeId, taffy::Cache>,
+    layout_cache: Vec<taffy::Cache>,
     text_slots: Vec<Option<TextSlot>>,
     editable_slots: Vec<Option<Box<EditableText>>>,
     debug_ids: Vec<Option<SmolStr>>,

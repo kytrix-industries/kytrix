@@ -202,13 +202,29 @@ pub(crate) fn taffy_children(tree: &NodeTree, node: NodeId) -> &[NodeId] {
     tree.children(node)
 }
 
+const LAYOUT_CACHE_GROWTH: usize = 1024;
+
+fn grow_layout_cache(tree: &mut NodeTree, needed: usize) {
+    if tree.layout_cache.len() >= needed {
+        return;
+    }
+    if tree.layout_cache.capacity() < needed {
+        let target = needed.next_multiple_of(LAYOUT_CACHE_GROWTH);
+        tree.layout_cache
+            .reserve_exact(target - tree.layout_cache.len());
+    }
+    tree.layout_cache.resize_with(needed, taffy::Cache::default);
+}
+
 pub(crate) fn taffy_cache(tree: &mut NodeTree, node: NodeId) -> &mut taffy::Cache {
-    tree.layout_cache.entry(node).or_default()
+    let index = node.index() as usize;
+    grow_layout_cache(tree, index + 1);
+    &mut tree.layout_cache[index]
 }
 
 #[cfg(test)]
 pub(crate) fn layout_cache(tree: &NodeTree, node: NodeId) -> Option<&taffy::Cache> {
-    tree.layout_cache.get(&node)
+    tree.layout_cache.get(node.index() as usize)
 }
 
 pub(crate) fn set_local_layout(tree: &mut NodeTree, node: NodeId, layout: &taffy::Layout) {
@@ -542,7 +558,7 @@ pub(crate) fn subtree_bounds(tree: &NodeTree, node: NodeId) -> LogicalRect {
 pub(crate) fn invalidate_caches_upwards(tree: &mut NodeTree, node: NodeId) {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
-        if let Some(cache) = tree.layout_cache.get_mut(&current) {
+        if let Some(cache) = tree.layout_cache.get_mut(current.index() as usize) {
             cache.clear();
         }
         cursor = tree.parent(current);

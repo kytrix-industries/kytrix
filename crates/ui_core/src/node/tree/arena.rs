@@ -58,7 +58,7 @@ pub(crate) fn new() -> NodeTree {
         child_arena: ChildrenArena::new(),
         window: None,
         hit_test_skips: std::cell::Cell::new(0),
-        layout_cache: ahash::HashMap::default(),
+        layout_cache: vec![taffy::Cache::default()],
         text_slots: vec![None],
         editable_slots: vec![None],
         debug_ids: vec![None],
@@ -277,15 +277,9 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     if kind_tag.is_text() {
         tree.text_nodes.push(id);
     }
-    tree.layout_cache.remove(&id);
     let index = id.index() as usize;
-    if tree.text_slots.len() <= index {
-        tree.text_slots.resize_with(index + 1, || None);
-    }
-    tree.text_slots[index] = None;
-    if tree.editable_slots.len() <= index {
-        tree.editable_slots.resize_with(index + 1, || None);
-    }
+    grow_slot_tables(tree, index);
+    reset_slot_tables(tree, index);
     tree.editable_slots[index] = editable.map(|spec| Box::new(EditableText::new(spec)));
     if kind_tag.is_text() {
         tree.mark_text_dirty(id);
@@ -294,38 +288,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         tree.bound_nodes += 1;
         let _ = tree.touch(id, DirtyFlags::BIND);
     }
-    if tree.debug_ids.len() <= index {
-        tree.debug_ids.resize_with(index + 1, || None);
-    }
     tree.debug_ids[index] = debug_id;
-    if tree.clip_keys.len() <= index {
-        tree.clip_keys.resize_with(index + 1, || None);
-    }
-    tree.clip_keys[index] = None;
-    if tree.baked_screen_bounds.len() <= index {
-        tree.baked_screen_bounds.resize_with(index + 1, || None);
-    }
-    tree.baked_screen_bounds[index] = None;
-    if tree.painted_extents.len() <= index {
-        tree.painted_extents.resize_with(index + 1, || None);
-    }
-    tree.painted_extents[index] = None;
-    if tree.scroll_slot_of.len() <= index {
-        tree.scroll_slot_of.resize(index + 1, 0);
-    }
-    tree.scroll_slot_of[index] = 0;
-    if tree.subtree_bounds.len() <= index {
-        tree.subtree_bounds
-            .resize_with(index + 1, LogicalRect::default);
-    }
-    tree.subtree_bounds[index] = LogicalRect::default();
-    if tree.popup_transforms.len() <= index {
-        tree.popup_transforms.resize_with(index + 1, || None);
-    }
-
-    if tree.a11y_slots.len() <= index {
-        tree.a11y_slots.resize_with(index + 1, || None);
-    }
     tree.a11y_slots[index] = (a11y.is_some() || bind_a11y.is_some())
         .then(|| Box::new(crate::a11y::tree::NodeA11y::new(a11y, bind_a11y)));
     if tree.editable(id).is_some() {
@@ -352,6 +315,87 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     }
     tree.mark_structure(parent);
     id
+}
+
+fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
+    let len = index + 1;
+    if tree.text_slots.len() < len {
+        tree.text_slots.resize_with(len, || None);
+    }
+    if tree.editable_slots.len() < len {
+        tree.editable_slots.resize_with(len, || None);
+    }
+    if tree.debug_ids.len() < len {
+        tree.debug_ids.resize_with(len, || None);
+    }
+    if tree.clip_keys.len() < len {
+        tree.clip_keys.resize_with(len, || None);
+    }
+    if tree.baked_screen_bounds.len() < len {
+        tree.baked_screen_bounds.resize_with(len, || None);
+    }
+    if tree.painted_extents.len() < len {
+        tree.painted_extents.resize_with(len, || None);
+    }
+    if tree.popup_transforms.len() < len {
+        tree.popup_transforms.resize_with(len, || None);
+    }
+    if tree.subtree_bounds.len() < len {
+        tree.subtree_bounds.resize_with(len, LogicalRect::default);
+    }
+    if tree.a11y_slots.len() < len {
+        tree.a11y_slots.resize_with(len, || None);
+    }
+    if tree.scroll_slot_of.len() < len {
+        tree.scroll_slot_of.resize(len, 0);
+    }
+}
+
+fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
+    if let Some(slot) = tree.text_slots.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.editable_slots.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.debug_ids.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.clip_keys.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.baked_screen_bounds.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.painted_extents.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.popup_transforms.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.paint_scales.get_mut(index) {
+        *slot = (1.0, LogicalPoint::ZERO);
+    }
+    if let Some(slot) = tree.popup_pointer_transparent.get_mut(index) {
+        *slot = false;
+    }
+    if let Some(slot) = tree.subtree_bounds.get_mut(index) {
+        *slot = LogicalRect::default();
+    }
+    if let Some(slot) = tree.a11y_slots.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
+        *slot = 0;
+    }
+    if let Some(slot) = tree.order_marks.get_mut(index) {
+        *slot = 0;
+    }
+    if let Some(cache) = tree.layout_cache.get_mut(index)
+        && !cache.is_empty()
+    {
+        *cache = taffy::Cache::default();
+    }
 }
 
 pub(crate) fn append_child(
@@ -564,41 +608,7 @@ pub(crate) fn remove(
     let mut detached: Vec<(NodeId, SmallVec<[SignalId; 8]>)> = Vec::with_capacity(block.len());
     for id in block.iter().rev() {
         let index = id.index() as usize;
-        tree.layout_cache.remove(id);
-        if let Some(slot) = tree.text_slots.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.editable_slots.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.debug_ids.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.clip_keys.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.baked_screen_bounds.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.painted_extents.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
-            *slot = 0;
-        }
-
-        if let Some(slot) = tree.popup_transforms.get_mut(index) {
-            *slot = None;
-        }
-        if let Some(slot) = tree.paint_scales.get_mut(index) {
-            *slot = (1.0, LogicalPoint::ZERO);
-        }
-        if let Some(slot) = tree.popup_pointer_transparent.get_mut(index) {
-            *slot = false;
-        }
-        if let Some(slot) = tree.a11y_slots.get_mut(index) {
-            *slot = None;
-        }
+        reset_slot_tables(tree, index);
         tree.dirty_bind.remove(*id);
         tree.dirty_layout.remove(*id);
         tree.dirty_paint.remove(*id);
