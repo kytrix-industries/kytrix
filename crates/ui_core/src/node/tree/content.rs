@@ -1645,10 +1645,13 @@ pub(crate) fn try_mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
     if !current.layer_pass() || !current.palette_subtree() || current.alpha_local >= 1.0 {
         return false;
     }
+    if current.alpha_local <= 0.0 {
+        return false;
+    }
     let Some(next) = local_alpha(tree, node) else {
         return false;
     };
-    if next >= 1.0 {
+    if next >= 1.0 || next <= 0.0 {
         return false;
     }
     tree.chains_mut().set_effect_alpha(effect, next);

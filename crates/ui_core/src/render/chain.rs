@@ -238,11 +238,11 @@ impl ClipItem {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Palettes {
-    transforms: Vec<[f32; 2]>,
-    clips: Vec<ClipItem>,
-    effects: Vec<EffectAlpha>,
-    alpha: Vec<f32>,
-    layers: Vec<u32>,
+    transforms: Arc<[[f32; 2]]>,
+    clips: Arc<[ClipItem]>,
+    effects: Arc<[EffectAlpha]>,
+    alpha: Arc<[f32]>,
+    layers: Arc<[u32]>,
 }
 
 impl Palettes {
@@ -305,8 +305,8 @@ impl Palettes {
     #[cfg(test)]
     pub(crate) fn for_test(content_alpha: &[f32], layers: &[u32]) -> Self {
         Self {
-            transforms: Vec::new(),
-            clips: Vec::new(),
+            transforms: Arc::from(Vec::new()),
+            clips: Arc::from(Vec::new()),
             effects: content_alpha
                 .iter()
                 .map(|alpha| EffectAlpha {
@@ -314,9 +314,10 @@ impl Palettes {
                     linear_up: 1.0,
                     channel: Channel::Linear,
                 })
-                .collect(),
-            alpha: content_alpha.to_vec(),
-            layers: layers.to_vec(),
+                .collect::<Vec<_>>()
+                .into(),
+            alpha: Arc::from(content_alpha.to_vec()),
+            layers: Arc::from(layers.to_vec()),
         }
     }
 
@@ -556,6 +557,7 @@ pub(crate) struct ChainStore {
     chain_intern: ahash::HashMap<ChainKey, (u32, u32)>,
     palettes: Palettes,
     pending: Option<PaletteUpdate>,
+    alpha_dirty: SmallVec<[u32; 8]>,
     epoch: u32,
     dirty: bool,
 }
@@ -580,6 +582,7 @@ impl ChainStore {
             chain_intern: ahash::HashMap::default(),
             palettes: Palettes::default(),
             pending: None,
+            alpha_dirty: SmallVec::new(),
             epoch: 0,
             dirty: true,
         }
@@ -612,7 +615,9 @@ impl ChainStore {
             return false;
         }
         effect.alpha_local = alpha;
-        self.dirty = true;
+        if !self.alpha_dirty.contains(&id.index()) {
+            self.alpha_dirty.push(id.index());
+        }
         true
     }
 
@@ -942,42 +947,55 @@ impl ChainStore {
     }
 
     pub(crate) fn rebuild_palettes(&mut self, scale: DevicePixelRatio) -> bool {
-        if !self.dirty {
+        if !self.dirty && self.alpha_dirty.is_empty() {
             return false;
         }
+        if !self.dirty {
+            let slots = self.effects.slots.len();
+            let mut effects: Vec<EffectAlpha> = Vec::with_capacity(slots);
+            let mut alpha: Vec<f32> = Vec::with_capacity(slots);
+            for index in 0..slots {
+                effects.push(self.alpha_at(index as u32));
+                alpha.push(self.alpha_accumulated(index as u32));
+            }
+            self.palettes.effects = Arc::from(effects);
+            self.palettes.alpha = Arc::from(alpha);
+            self.alpha_dirty.clear();
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.pending = Some(PaletteUpdate {
+                values: Arc::new(self.palettes.clone()),
+                delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
+            });
+            return true;
+        }
         let transforms = self.transforms.live_count();
-        self.palettes.transforms.clear();
-        self.palettes.transforms.reserve(transforms);
+        let mut palette_transforms: Vec<[f32; 2]> = Vec::with_capacity(transforms);
         for index in 0..self.transforms.slots.len() {
-            self.palettes
-                .transforms
-                .push(self.accumulate_translate(index as u32));
+            palette_transforms.push(self.accumulate_translate(index as u32));
         }
         let clips = self.clips.live_count();
-        self.palettes.clips.clear();
-        self.palettes.clips.reserve(clips);
+        let mut palette_clips: Vec<ClipItem> = Vec::with_capacity(clips);
         for index in 0..self.clips.slots.len() {
-            self.palettes
-                .clips
-                .push(self.compose_clip(index as u32, scale));
+            palette_clips.push(self.compose_clip(index as u32, scale));
         }
         let effects = self.effects.live_count();
-        self.palettes.effects.clear();
-        self.palettes.effects.reserve(effects);
-        self.palettes.alpha.clear();
-        self.palettes.alpha.reserve(effects);
+        let mut palette_effects: Vec<EffectAlpha> = Vec::with_capacity(effects);
+        let mut palette_alpha: Vec<f32> = Vec::with_capacity(effects);
         for index in 0..self.effects.slots.len() {
-            self.palettes.effects.push(self.alpha_at(index as u32));
-            self.palettes
-                .alpha
-                .push(self.alpha_accumulated(index as u32));
+            palette_effects.push(self.alpha_at(index as u32));
+            palette_alpha.push(self.alpha_accumulated(index as u32));
         }
         let effect_slots = self.effects.slots.len();
-        self.palettes.layers.clear();
-        self.palettes.layers.reserve(effect_slots);
+        let mut palette_layers: Vec<u32> = Vec::with_capacity(effect_slots);
         for index in 0..effect_slots {
-            self.palettes.layers.push(self.layer_slot(index as u32));
+            palette_layers.push(self.layer_slot(index as u32));
         }
+        self.palettes.transforms = Arc::from(palette_transforms);
+        self.palettes.clips = Arc::from(palette_clips);
+        self.palettes.effects = Arc::from(palette_effects);
+        self.palettes.alpha = Arc::from(palette_alpha);
+        self.palettes.layers = Arc::from(palette_layers);
+        self.alpha_dirty.clear();
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
@@ -1062,6 +1080,7 @@ impl ChainStore {
         self.scroll_intern.clear();
         self.chain_intern.clear();
         self.pending = None;
+        self.alpha_dirty.clear();
         self.dirty = true;
     }
 }
@@ -1091,6 +1110,8 @@ fn clip_device_radius(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
         CLIP_FLAG_ROUNDED, Chain, ChainId, ChainOwn, ChainStore, Channel, ClipId, ClipItem,
         ClipNode, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS, EffectAlpha, EffectId,
@@ -1750,6 +1771,44 @@ mod tests {
         let marked =
             store.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, EFFECT_FLAG_LAYER_PASS));
         assert!(store.effect_node(marked).expect("effect").layer_pass());
+    }
+
+    #[test]
+    fn an_alpha_only_change_shares_the_structural_palette_entries() {
+        let mut store = ChainStore::new();
+        let transformed = store.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                transform: Some(translate(TransformId::NONE, 4.0, 6.0)),
+                ..ChainOwn::default()
+            },
+        );
+        let _nested = group_chain(&mut store, transformed, 0.5);
+        let (group, _chain) = group_chain(&mut store, ChainId::NONE, 0.5);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        store.take_palette();
+        let before = store.palettes().clone();
+        assert!(store.set_effect_alpha(group, 0.25));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let after = store.palettes();
+        assert!(
+            Arc::ptr_eq(&before.transforms, &after.transforms)
+                && Arc::ptr_eq(&before.clips, &after.clips)
+                && Arc::ptr_eq(&before.layers, &after.layers),
+            "α 只改效果表：transform/clip/layer 表必须原样共享（不深拷贝）"
+        );
+        assert!(
+            !Arc::ptr_eq(&before.effects, &after.effects)
+                && !Arc::ptr_eq(&before.alpha, &after.alpha),
+            "受影响的效果表必须换成新快照"
+        );
+        assert_eq!(after.effect(group).content(), 0.25);
+        let update = store.take_palette().expect("palette");
+        assert_eq!(update.values.effect(group).content(), 0.25);
+        assert!(
+            !store.rebuild_palettes(DevicePixelRatio::ONE),
+            "排空后不再重建"
+        );
     }
 
     #[test]

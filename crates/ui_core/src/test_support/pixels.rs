@@ -29,6 +29,15 @@ fn attach_palette(window: &Window, payload: &mut FramePayload) {
 #[cfg(not(windows))]
 fn attach_palette(_window: &Window, _payload: &mut FramePayload) {}
 
+#[cfg(windows)]
+fn attach_layers(window: &Window, payload: &mut FramePayload) {
+    let layers = window.tree().layers().published();
+    payload.set_layers(Some(layers));
+}
+
+#[cfg(not(windows))]
+fn attach_layers(_window: &Window, _payload: &mut FramePayload) {}
+
 pub fn render_offscreen(
     app: &App,
     window: &Window,
@@ -42,6 +51,7 @@ pub fn render_offscreen(
     let buffer = inline_buffer(window)?;
     let mut payload = FramePayload::full(buffer, offsets, clip);
     attach_palette(window, &mut payload);
+    attach_layers(window, &mut payload);
     let mut frame = FramePlan::new(Plan::Full, true);
     let mut timings = FrameTimings::new();
     renderer.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
@@ -122,6 +132,7 @@ impl PersistentPixels {
         let (offsets, clip) = scroll_payload(target.scroll_slots(), target.device_pixel_ratio());
         let mut payload = FramePayload::full(buffer, offsets, clip);
         attach_palette(target, &mut payload);
+        attach_layers(target, &mut payload);
         let fresh = self.renderer.is_fresh();
         let mut frame = FramePlan::new(plan, fresh);
         let mut timings = FrameTimings::new();
@@ -1206,6 +1217,205 @@ mod tests {
             WHITE,
             "删除后旧行位置必须回到背景"
         );
+    }
+
+    #[test]
+    fn a_painted_layer_composites_in_op_stream_order_and_animates_its_alpha() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let under = mount(
+            &mut app,
+            root,
+            LogicalRect::new(px(100.0), px(100.0), px(30.0), px(30.0)),
+            PaintSpec {
+                background: Color::srgb(1.0, 1.0, 0.0, 1.0),
+                ..PaintSpec::default()
+            },
+        );
+        assert!(under.index() != u32::MAX);
+        let opacity = app.app_mut().signal(0.5f32);
+        let _group = mount_overlap_group(&mut app, &opacity);
+        let _over = mount(
+            &mut app,
+            root,
+            LogicalRect::new(px(140.0), px(140.0), px(40.0), px(40.0)),
+            blue(),
+        );
+        let first = drain(&mut app);
+        assert!(first.rendered, "首帧必须渲染");
+        let layers = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layers()
+            .published();
+        assert_eq!(layers.len(), 1, "重叠组必须真的产出一层（不是零层烘焙）");
+        assert_eq!(layers[0].composite, 0.5, "层合成 α 必须来自组 opacity");
+
+        let pixels = baseline(&app);
+        assert_eq!(
+            pixel(&pixels, 150, 150),
+            BLUE,
+            "层之后画的不透明 unlayered quad 必须在层合成之上（z 序 in-stream）"
+        );
+        let red_only = pixel(&pixels, 170, 110);
+        assert!(
+            red_only[0] == 255
+                && (185..=191).contains(&red_only[1])
+                && (185..=191).contains(&red_only[2]),
+            "组内红块 α=0.5 over 白底 ⇒ (255,188,188)，实际 {red_only:?}"
+        );
+        let overlap = pixel(&pixels, 135, 135);
+        assert!(
+            overlap[1] == 255
+                && (185..=191).contains(&overlap[0])
+                && (185..=191).contains(&overlap[2]),
+            "组内绿盖红在 target 内仍是 1.0，合成 0.5 ⇒ (188,255,188)，实际 {overlap:?}"
+        );
+        let tinted = pixel(&pixels, 110, 110);
+        assert!(
+            tinted[0] == 255 && (185..=191).contains(&tinted[1]) && tinted[2] <= 2,
+            "层之前画的黄块必须被 0.5 α 的红盖住 ⇒ (255,188,0)，实际 {tinted:?}"
+        );
+
+        let baked = baked_reference_pixels();
+        let baked_overlap = pixel(&baked, 135, 135);
+        assert!(
+            baked_overlap[1].abs_diff(overlap[1]) > 16,
+            "回退对照：逐图元 α 烘焙在重叠区过冲（0.5 over 0.5 = 0.75），离屏层必须是 0.5；baked={baked_overlap:?} layered={overlap:?}"
+        );
+        let baked_red_only = pixel(&baked, 170, 110);
+        assert!(
+            baked_red_only
+                .iter()
+                .zip(red_only.iter())
+                .all(|(a, b)| a.abs_diff(*b) <= 1),
+            "回退对照：非重叠区域两条路径必须逐通道一致 baked={baked_red_only:?} layered={red_only:?}"
+        );
+
+        assert!(app.app_mut().write(&opacity, 0.25));
+        let second = drain(&mut app);
+        assert!(second.rendered, "α 动画帧必须渲染");
+        assert!(!second.damage_full, "α 动画不得整帧");
+        let layers = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layers()
+            .published();
+        assert_eq!(layers.len(), 1, "α 动画不得拆层");
+        assert_eq!(layers[0].composite, 0.25, "α 动画只改合成系数");
+
+        let animated = baseline(&app);
+        let moved_red = pixel(&animated, 170, 110);
+        assert!(
+            moved_red[0] == 255
+                && (222..=228).contains(&moved_red[1])
+                && (222..=228).contains(&moved_red[2]),
+            "第二帧 α=0.25 over 白底 ⇒ (255,225,225)，实际 {moved_red:?}"
+        );
+        assert_eq!(
+            pixel(&animated, 150, 150),
+            BLUE,
+            "α 动画后 z 序不得回退（层之后的 unlayered 仍在上）"
+        );
+        assert_ne!(
+            pixel(&animated, 135, 135),
+            overlap,
+            "α 动画两帧的重叠区像素必须变化"
+        );
+    }
+
+    fn mount_overlap_group(
+        app: &mut TestApp,
+        opacity: &crate::node::signal::Signal<f32>,
+    ) -> NodeId {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let source = *opacity;
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(100.0),
+                px(100.0),
+                px(100.0),
+                px(100.0),
+            )))
+            .bind_style(move |cx| crate::paint::style::StylePatch {
+                opacity: Some(*cx.read(&source)),
+                ..crate::paint::style::StylePatch::default()
+            })
+            .build(tree, root)
+            .expect("组");
+        for (bounds, fill) in [
+            (
+                LogicalRect::new(px(0.0), px(0.0), px(80.0), px(80.0)),
+                Color::srgb(1.0, 0.0, 0.0, 1.0),
+            ),
+            (
+                LogicalRect::new(px(20.0), px(20.0), px(80.0), px(80.0)),
+                Color::srgb(0.0, 1.0, 0.0, 1.0),
+            ),
+        ] {
+            NodeBuilder::boxed()
+                .style(absolute_at(bounds))
+                .paint(PaintSpec {
+                    background: fill,
+                    ..PaintSpec::default()
+                })
+                .build(tree, group)
+                .expect("组子节点");
+        }
+        group
+    }
+
+    fn baked_reference_pixels() -> SnapshotImage {
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        for (bounds, fill) in [
+            (
+                LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0)),
+                Color::srgb(1.0, 0.0, 0.0, 1.0),
+            ),
+            (
+                LogicalRect::new(px(120.0), px(120.0), px(80.0), px(80.0)),
+                Color::srgb(0.0, 1.0, 0.0, 1.0),
+            ),
+        ] {
+            NodeBuilder::boxed()
+                .style(absolute_at(bounds))
+                .bind_style(|_| crate::paint::style::StylePatch {
+                    opacity: Some(0.5),
+                    ..crate::paint::style::StylePatch::default()
+                })
+                .paint(PaintSpec {
+                    background: fill,
+                    ..PaintSpec::default()
+                })
+                .build(tree, root)
+                .expect("烘焙参考节点");
+        }
+        drain(&mut app);
+        let layers = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layers()
+            .published();
+        assert!(
+            layers.is_empty(),
+            "逐图元 α 参考场景不得产层（否则不是回退对照）"
+        );
+        app.read_pixels().expect("烘焙参考读回")
     }
 
     #[test]

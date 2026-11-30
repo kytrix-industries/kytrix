@@ -1295,6 +1295,27 @@ fn e13_group_alpha(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         ),
     );
     let (mut fixture, value) = group_alpha_fixture(handle);
+    fixture.app.write(&value, 0.6);
+    fixture.frames(2);
+    let mut toggle = 0usize;
+    let half = Meter::new().measure(|| {
+        toggle += 1;
+        fixture
+            .app
+            .write(&value, if toggle.is_multiple_of(2) { 0.6 } else { 0.4 });
+        fixture.frame();
+        black_box(toggle);
+    });
+    reporter.add_frame(
+        "E13_group_alpha_half",
+        &half,
+        profile_metrics(&fixture),
+        &format!(
+            "α∈(0,1) 中间帧（10k 组，只改 palette 合成 α，不重发射 chunk；profile/metrics 取被计时最后一帧）; {}",
+            capture_profile(&fixture)
+        ),
+    );
+    let (mut fixture, value) = group_alpha_fixture(handle);
     fixture.app.write(&value, 1.0);
     fixture.frames(2);
     let settled = Meter::new().measure(|| {

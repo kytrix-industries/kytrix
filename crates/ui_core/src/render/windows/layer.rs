@@ -71,27 +71,19 @@ struct LayerTargetPool {
 }
 
 impl LayerTargetPool {
-    fn plan_frame(&mut self, layers: &[LayerOp]) -> LayerPoolPlan {
-        let mut wanted: Vec<LayerTargetKey> = Vec::with_capacity(layers.len());
-        for layer in layers {
-            if layer.composite <= 0.0 || !layer.composite.is_finite() {
-                continue;
-            }
-            if let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer))
-                && !wanted.contains(&key)
-            {
-                wanted.push(key);
-            }
-        }
+    fn plan_frame(&mut self, wanted: &[LayerTargetKey]) -> LayerPoolPlan {
         let mut admitted: Vec<LayerTargetKey> = Vec::with_capacity(wanted.len());
         let mut admitted_bytes = 0u64;
         let mut over_budget = false;
         for key in wanted {
+            if admitted.contains(key) {
+                continue;
+            }
             let fits = admitted.len() < LAYER_POOL_MAX_TARGETS
                 && admitted_bytes.saturating_add(key.bytes()) <= LAYER_POOL_BUDGET_BYTES;
             if fits {
                 admitted_bytes = admitted_bytes.saturating_add(key.bytes());
-                admitted.push(key);
+                admitted.push(*key);
             } else {
                 over_budget = true;
             }
@@ -136,21 +128,10 @@ pub(crate) struct LayerPassPlan {
 }
 
 impl LayerPassPlan {
-    pub(crate) fn evaluate(layers: &[LayerOp], pool: &LayerPoolPlan) -> Self {
-        let mut blocked = pool.over_budget || layers.is_empty();
-        let mut keys: Vec<LayerTargetKey> = Vec::with_capacity(layers.len());
-        for layer in layers {
-            let alpha_invalid =
-                !layer.composite.is_finite() || layer.composite <= 0.0 || layer.composite > 1.0;
-            let targetless = layer.target.is_none();
-            let contentless = layer.content.is_empty() && layer.nested == 0;
-            blocked |= !layer.complete || alpha_invalid || targetless || contentless;
-            if let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) {
-                blocked |= keys.contains(&key);
-                keys.push(key);
-            }
+    pub(crate) fn evaluate(pool: &LayerPoolPlan) -> Self {
+        Self {
+            enabled: !pool.over_budget,
         }
-        Self { enabled: !blocked }
     }
 }
 
@@ -222,6 +203,7 @@ pub(crate) struct LayerPlanEntry {
     pub content: LayerContentKey,
     pub depth: u8,
     pub parent: Option<usize>,
+    pub first_op: usize,
     pub insertions: Vec<(usize, usize)>,
 }
 
@@ -229,6 +211,7 @@ pub(crate) struct LayerPlanEntry {
 pub(crate) struct LayerPlan {
     entries: Vec<LayerPlanEntry>,
     order: Vec<usize>,
+    roots: Vec<usize>,
 }
 
 impl LayerPlan {
@@ -251,17 +234,6 @@ impl LayerPlan {
             if index_of.insert(layer_slot(layer), index).is_some() {
                 return None;
             }
-        }
-        let mut entries: Vec<LayerPlanEntry> = Vec::with_capacity(layers.len());
-        for (index, layer) in layers.iter().enumerate() {
-            entries.push(LayerPlanEntry {
-                layer: index,
-                target: LayerTargetKey::of(layer.target, layer_slot(layer))?,
-                content: LayerContentKey::of(layer, dpr, 0),
-                depth: layer.depth,
-                parent: None,
-                insertions: Vec::new(),
-            });
         }
         let mut first_op: Vec<Option<usize>> = vec![None; layers.len()];
         let mut scroll_hashes: Vec<u64> = vec![FNV_OFFSET; layers.len()];
@@ -291,47 +263,107 @@ impl LayerPlan {
                 depth = depth.saturating_add(1);
             }
         }
+        let mut parent_of: Vec<Option<usize>> = vec![None; layers.len()];
         for (index, layer) in layers.iter().enumerate() {
-            first_op[index]?;
-            entries[index].content = LayerContentKey::of(layer, dpr, scroll_hashes[index]);
             if let Some(&parent) = index_of.get(&layer.parent) {
-                if parent == index || entries[parent].depth.saturating_add(1) != layer.depth {
+                if parent == index || layers[parent].depth.saturating_add(1) != layer.depth {
                     return None;
                 }
-                entries[index].parent = Some(parent);
+                parent_of[index] = Some(parent);
             } else if layer.depth != 0 {
                 return None;
             }
         }
+        let mut participating = vec![false; layers.len()];
+        let mut depth_order: Vec<usize> = (0..layers.len()).collect();
+        depth_order.sort_by_key(|index| layers[*index].depth);
+        for index in depth_order.iter().copied() {
+            let layer = &layers[index];
+            let hidden = parent_of[index].is_some_and(|parent| !participating[parent]);
+            if hidden || layer.composite <= 0.0 || first_op[index].is_none() {
+                continue;
+            }
+            if !layer.composite.is_finite() || layer.composite > 1.0 {
+                return None;
+            }
+            if !layer.complete || layer.target.is_none() {
+                return None;
+            }
+            LayerTargetKey::of(layer.target, layer_slot(layer))?;
+            participating[index] = true;
+        }
+        for index in depth_order.iter().rev().copied() {
+            if !participating[index] {
+                continue;
+            }
+            let contentful = !layers[index].content.is_empty()
+                || parent_of
+                    .iter()
+                    .enumerate()
+                    .any(|(child, parent)| *parent == Some(index) && participating[child]);
+            if !contentful {
+                participating[index] = false;
+            }
+        }
+        let mut entry_of: Vec<Option<usize>> = vec![None; layers.len()];
+        let mut entries: Vec<LayerPlanEntry> = Vec::with_capacity(layers.len());
+        for (index, layer) in layers.iter().enumerate() {
+            if !participating[index] {
+                continue;
+            }
+            entry_of[index] = Some(entries.len());
+            entries.push(LayerPlanEntry {
+                layer: index,
+                target: LayerTargetKey::of(layer.target, layer_slot(layer))?,
+                content: LayerContentKey::of(layer, dpr, scroll_hashes[index]),
+                depth: layer.depth,
+                parent: None,
+                first_op: first_op[index]?,
+                insertions: Vec::new(),
+            });
+        }
         for index in 0..layers.len() {
-            let Some(parent) = entries[index].parent else {
+            let Some(entry) = entry_of[index] else {
                 continue;
             };
-            let position = first_op[index]?;
-            entries[parent].insertions.push((position, index));
+            let Some(parent) = parent_of[index].and_then(|parent| entry_of[parent]) else {
+                continue;
+            };
+            entries[entry].parent = Some(parent);
+            let position = entries[entry].first_op;
+            entries[parent].insertions.push((position, entry));
         }
         for entry in &mut entries {
             entry
                 .insertions
                 .sort_unstable_by_key(|(position, _)| *position);
         }
-        let mut order: Vec<usize> = (0..layers.len()).collect();
+        let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_by_key(|index| std::cmp::Reverse(entries[*index].depth));
         for &index in &order {
             let Some(parent) = entries[index].parent else {
                 continue;
             };
             let fingerprint = entries[index].content.fingerprint();
+            let signature = composite_signature(&layers[entries[index].layer], palette);
             entries[parent].content.absorb(fingerprint);
-            entries[parent]
-                .content
-                .absorb(composite_signature(&layers[index], palette));
+            entries[parent].content.absorb(signature);
         }
-        Some(Self { entries, order })
+        let mut roots: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|index| entries[*index].parent.is_none())
+            .collect();
+        roots.sort_unstable_by_key(|index| entries[*index].first_op);
+        Some(Self {
+            entries,
+            order,
+            roots,
+        })
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn entries(&self) -> &[LayerPlanEntry] {
+        &self.entries
     }
 
     pub(crate) fn entry(&self, index: usize) -> Option<&LayerPlanEntry> {
@@ -344,8 +376,18 @@ impl LayerPlan {
             .filter_map(|index| self.entries.get(*index))
     }
 
+    pub(crate) fn root_order(&self) -> impl Iterator<Item = &LayerPlanEntry> {
+        self.roots
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
+    }
+
+    pub(crate) fn targets(&self) -> impl Iterator<Item = LayerTargetKey> + '_ {
+        self.entries.iter().map(|entry| entry.target)
+    }
+
     pub(crate) fn needs_full_damage(&self, targets: &LayerTargets) -> bool {
-        self.entries.iter().any(|entry| {
+        self.entries().iter().any(|entry| {
             targets.needs_content(entry.target, entry.content)
                 && targets.content_needs_full_damage(entry.target, entry.content)
         })
@@ -357,6 +399,7 @@ pub(crate) struct LayerTargets {
     srv_base: u32,
     free_rtv: Vec<u32>,
     retired_slots: Vec<(u64, u32)>,
+    retired_handles: Vec<GpuResourceHandle>,
     resident: Vec<LayerResident>,
     pool: LayerTargetPool,
     active: bool,
@@ -393,6 +436,7 @@ impl LayerTargets {
             srv_base,
             free_rtv,
             retired_slots: Vec::new(),
+            retired_handles: Vec::new(),
             resident: Vec::with_capacity(LAYER_POOL_MAX_TARGETS),
             pool: LayerTargetPool::default(),
             active: false,
@@ -420,20 +464,21 @@ impl LayerTargets {
         shared: &SharedGpu,
         completed: u64,
         signal: u64,
-        layers: &[LayerOp],
+        plan: &LayerPlan,
     ) -> bool {
         self.recycle(completed);
-        let plan = self.pool.plan_frame(layers);
-        if !LayerPassPlan::evaluate(layers, &plan).enabled {
-            self.release_all(shared, signal);
+        let wanted: Vec<LayerTargetKey> = plan.targets().collect();
+        let pool_plan = self.pool.plan_frame(&wanted);
+        if !LayerPassPlan::evaluate(&pool_plan).enabled {
+            self.release_all(signal);
             return false;
         }
-        for key in &plan.evict {
-            self.evict(shared, *key, signal);
+        for key in &pool_plan.evict {
+            self.evict(*key, signal);
         }
-        for key in &plan.create {
+        for key in &pool_plan.create {
             if !self.create(shared, *key) {
-                self.release_all(shared, signal);
+                self.release_all(signal);
                 return false;
             }
         }
@@ -457,10 +502,18 @@ impl LayerTargets {
         self.retired_slots.push((signal, slot));
     }
 
-    pub(crate) fn release_all(&mut self, shared: &SharedGpu, signal: u64) {
+    fn release_handle(&mut self, handle: GpuResourceHandle) {
+        self.retired_handles.push(handle);
+    }
+
+    pub(crate) fn take_retired(&mut self) -> Vec<GpuResourceHandle> {
+        std::mem::take(&mut self.retired_handles)
+    }
+
+    pub(crate) fn release_all(&mut self, signal: u64) {
         self.active = false;
         for entry in std::mem::take(&mut self.resident) {
-            let _ = shared.release(entry.handle);
+            self.release_handle(entry.handle);
             self.release_slot(entry.slot, signal);
         }
         self.pool.reset();
@@ -471,6 +524,9 @@ impl LayerTargets {
         for entry in std::mem::take(&mut self.resident) {
             let _ = shared.release(entry.handle);
             self.free_rtv.push(entry.slot);
+        }
+        for handle in std::mem::take(&mut self.retired_handles) {
+            let _ = shared.release(handle);
         }
         self.retired_slots.clear();
         self.pool.reset();
@@ -588,12 +644,12 @@ impl LayerTargets {
         true
     }
 
-    fn evict(&mut self, shared: &SharedGpu, key: LayerTargetKey, signal: u64) {
+    fn evict(&mut self, key: LayerTargetKey, signal: u64) {
         let Some(index) = self.resident.iter().position(|entry| entry.key == key) else {
             return;
         };
         let entry = self.resident.swap_remove(index);
-        let _ = shared.release(entry.handle);
+        self.release_handle(entry.handle);
         self.release_slot(entry.slot, signal);
     }
 
@@ -793,28 +849,40 @@ mod tests {
         )
     }
 
+    fn keys(layers: &[LayerOp]) -> Vec<LayerTargetKey> {
+        layers
+            .iter()
+            .filter_map(|layer| LayerTargetKey::of(layer.target, layer_slot(layer)))
+            .collect()
+    }
+
+    fn plan_of(layers: &[LayerOp], palette: &Palettes, ops: &[FrameOp]) -> LayerPlan {
+        LayerPlan::new(layers, palette, ops, &[], 1.0).expect("层图")
+    }
+
     #[test]
     fn the_target_pool_reuses_equal_buckets_and_evicts_stale_ones() {
         let mut pool = LayerTargetPool::default();
         let ops = [op(bucket(64.0, 0.0), 0.5, 0, 0)];
-        let plan = pool.plan_frame(&ops);
+        let wanted = keys(&ops);
+        let plan = pool.plan_frame(&wanted);
         assert_eq!(plan.create.len(), 1, "首帧必须新建 target");
         assert!(plan.evict.is_empty());
         assert!(!plan.over_budget);
         assert_eq!(pool.live_bytes(), 64 * 64 * 4);
 
-        let plan = pool.plan_frame(&ops);
+        let plan = pool.plan_frame(&wanted);
         assert!(plan.create.is_empty(), "同桶同 dpr 必须复用");
         assert!(plan.evict.is_empty());
 
-        let moved = [op(bucket(64.0, 128.0), 0.5, 0, 0)];
+        let moved = keys(&[op(bucket(64.0, 128.0), 0.5, 0, 0)]);
         let plan = pool.plan_frame(&moved);
         assert!(
             plan.create.is_empty() && plan.evict.is_empty(),
             "同尺寸换原点不换 target（位置在合成 quad 上施加）"
         );
 
-        let resized = [op(bucket(128.0, 0.0), 0.5, 0, 0)];
+        let resized = keys(&[op(bucket(128.0, 0.0), 0.5, 0, 0)]);
         let plan = pool.plan_frame(&resized);
         assert_eq!(plan.create.len(), 1, "桶尺寸变必须重建 target（#31）");
         assert_eq!(plan.evict.len(), 1, "旧桶必须回收");
@@ -829,30 +897,30 @@ mod tests {
     fn an_alpha_change_keeps_the_target_and_a_dpr_change_rebuilds_it() {
         let mut pool = LayerTargetPool::default();
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let one = [op(
+        let one = keys(&[op(
             LayerTarget::bucket(rect, DevicePixelRatio::ONE),
             0.5,
             0,
             0,
-        )];
+        )]);
         pool.plan_frame(&one);
-        let alpha_only = [op(
+        let alpha_only = keys(&[op(
             LayerTarget::bucket(rect, DevicePixelRatio::ONE),
             0.25,
             0,
             0,
-        )];
+        )]);
         let plan = pool.plan_frame(&alpha_only);
         assert!(
             plan.create.is_empty() && plan.evict.is_empty(),
             "α 变只改合成，不换 target"
         );
-        let two = [op(
+        let two = keys(&[op(
             LayerTarget::bucket(rect, DevicePixelRatio::new(2.0).expect("scale")),
             0.25,
             0,
             0,
-        )];
+        )]);
         let plan = pool.plan_frame(&two);
         assert_eq!(plan.create.len(), 1, "DPR 是 target 有效键（#8a）");
         assert_eq!(plan.evict.len(), 1);
@@ -867,61 +935,36 @@ mod tests {
             op(big_bucket(4096.0, 0.0), 0.5, 0, 0),
             op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
         ];
-        let plan = pool.plan_frame(&ops);
+        let plan = pool.plan_frame(&keys(&ops));
         assert!(plan.over_budget, "64 MB + 128 MB 超出 64 MB 层预算");
         assert_eq!(plan.create.len(), 1, "只允许放得下的 target");
         assert_eq!(pool.live_bytes(), LAYER_POOL_BUDGET_BYTES);
     }
 
     #[test]
-    fn the_layer_pass_gate_accepts_flat_and_nested_graphs() {
+    fn the_layer_pass_gate_rejects_duplicate_layer_slots_and_over_budget() {
         let mut pool = LayerTargetPool::default();
-        let flat = [op(bucket(64.0, 0.0), 0.5, 0, 0)];
-        assert!(LayerPassPlan::evaluate(&flat, &pool.plan_frame(&flat)).enabled);
-        assert!(
-            !LayerPassPlan::evaluate(&[], &pool.plan_frame(&[])).enabled,
-            "没有层时不得走离屏"
-        );
-        let deep = [op(bucket(64.0, 0.0), 0.5, 1, 0)];
-        assert!(
-            LayerPassPlan::evaluate(&deep, &pool.plan_frame(&deep)).enabled,
-            "嵌套层必须走离屏（子层先合成到父层 target）"
-        );
-        let nesting = [op(bucket(64.0, 0.0), 0.5, 0, 2)];
-        assert!(LayerPassPlan::evaluate(&nesting, &pool.plan_frame(&nesting)).enabled);
-        let targetless = [op(LayerTarget::NONE, 0.5, 0, 0)];
-        assert!(!LayerPassPlan::evaluate(&targetless, &pool.plan_frame(&targetless)).enabled);
-        let invalid = [op(bucket(64.0, 0.0), 1.5, 0, 0)];
-        assert!(!LayerPassPlan::evaluate(&invalid, &pool.plan_frame(&invalid)).enabled);
-        let zero = [op(LayerTarget::NONE, 0.0, 0, 0)];
-        assert!(
-            !LayerPassPlan::evaluate(&zero, &pool.plan_frame(&zero)).enabled,
-            "α=0 的层不允许参与（整体回退烘焙，不做半启用）"
-        );
+        let duplicates = [
+            filled(EffectId::new(0, 1), 0.5),
+            filled(EffectId::new(0, 1), 0.5),
+        ];
+        let palette = Palettes::for_test(&[0.5, 0.5], &[1, 1]);
+        let plan = LayerPlan::new(&duplicates, &palette, &[instances(0)], &[], 1.0);
+        assert!(plan.is_none(), "同一层重复出现（target key 冲突）必须回退");
         let over = [
             op(big_bucket(4096.0, 0.0), 0.5, 0, 0),
             op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
         ];
-        assert!(!LayerPassPlan::evaluate(&over, &pool.plan_frame(&over)).enabled);
-        let duplicate = [
-            filled(EffectId::new(0, 1), 0.5),
-            filled(EffectId::new(0, 1), 0.5),
-        ];
+        let mut first = over[0].clone();
+        first.effect = EffectId::new(0, 1);
+        let mut second = over[1].clone();
+        second.effect = EffectId::new(1, 1);
+        let palette = Palettes::for_test(&[0.5, 0.5], &[1, 2]);
+        let plan = plan_of(&[first, second], &palette, &[instances(0), instances(1)]);
+        let pool_plan = pool.plan_frame(&plan.targets().collect::<Vec<_>>());
         assert!(
-            !LayerPassPlan::evaluate(&duplicate, &pool.plan_frame(&duplicate)).enabled,
-            "同一层重复出现（target key 冲突）必须回退"
-        );
-        let mut contentless = op(bucket(64.0, 0.0), 0.5, 0, 0);
-        contentless.content.clear();
-        assert!(
-            !LayerPassPlan::evaluate(&[contentless], &pool.plan_frame(&[])).enabled,
-            "没有内容 chunk 的层不能启用离屏 pass（内容不完整 ⇒ 回退）"
-        );
-        let mut baked = op(bucket(64.0, 0.0), 0.5, 0, 0);
-        baked.complete = false;
-        assert!(
-            !LayerPassPlan::evaluate(&[baked], &pool.plan_frame(&[])).enabled,
-            "屏幕烘焙内容（Canvas）的层必须回退烘焙"
+            !LayerPassPlan::evaluate(&pool_plan).enabled,
+            "超预算必须整图回退（不半启用）"
         );
     }
 
@@ -932,7 +975,7 @@ mod tests {
         first.effect = EffectId::new(0, 1);
         let mut second = op(bucket(64.0, 0.0), 0.5, 0, 0);
         second.effect = EffectId::new(1, 1);
-        let plan = pool.plan_frame(&[first, second]);
+        let plan = pool.plan_frame(&keys(&[first, second]));
         assert_eq!(plan.create.len(), 2, "同一桶的两个层必须各自拥有 target");
         assert_eq!(pool.live_bytes(), 2 * 64 * 64 * 4);
     }
@@ -957,10 +1000,9 @@ mod tests {
             .is_some(),
             "层外 op 不影响层内内容判定"
         );
-        assert!(
-            LayerPlan::new(std::slice::from_ref(&layer), &palette, &[], &[], 1.0).is_none(),
-            "层内没有任何 op ⇒ 内容不完整，回退"
-        );
+        let orphan = LayerPlan::new(std::slice::from_ref(&layer), &palette, &[], &[], 1.0)
+            .expect("孤儿层必须被跳过而不是整图回退");
+        assert!(orphan.entries().is_empty(), "孤儿层不参与层图");
         let gear = FrameOp::Geometry {
             index: 0,
             clip_index: 0,
@@ -972,6 +1014,32 @@ mod tests {
             LayerPlan::new(std::slice::from_ref(&layer), &palette, &[gear], &[], 1.0).is_none(),
             "几何内容 op 尚未接线 ⇒ 该层必须回退烘焙"
         );
+        let mut contentless = layer.clone();
+        contentless.content.clear();
+        let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
+        let plan = LayerPlan::new(
+            std::slice::from_ref(&contentless),
+            &palette,
+            &[instances(1)],
+            &[],
+            1.0,
+        )
+        .expect("没有内容的层必须被跳过");
+        assert!(plan.entries().is_empty(), "空内容层不参与层图");
+        let mut baked = layer.clone();
+        baked.complete = false;
+        let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
+        assert!(
+            LayerPlan::new(
+                std::slice::from_ref(&baked),
+                &palette,
+                &[instances(1)],
+                &[],
+                1.0
+            )
+            .is_none(),
+            "屏幕烘焙内容（Canvas）的层必须回退烘焙"
+        );
         assert!(
             LayerPlan::new(
                 std::slice::from_ref(&layer),
@@ -980,8 +1048,78 @@ mod tests {
                 &[],
                 1.0
             )
+            .is_some(),
+            "层内 op 属于别的层不算本层内容 ⇒ 该层被跳过（不整图回退）"
+        );
+    }
+
+    #[test]
+    fn the_layer_plan_skips_zero_alpha_layers_instead_of_blocking_the_frame() {
+        let mut hidden = filled(EffectId::new(0, 1), 0.0);
+        hidden.target = LayerTarget::NONE;
+        let visible = filled(EffectId::new(1, 1), 0.5);
+        let palette = Palettes::for_test(&[0.0, 0.5], &[1, 2]);
+        let ops = [instances(0), instances(1)];
+        let plan = plan_of(&[hidden, visible], &palette, &ops);
+        assert_eq!(plan.entries().len(), 1, "α=0 的层必须跳过而不是整图回退");
+        assert_eq!(plan.entries()[0].layer, 1, "剩下的层保持原图层索引");
+        assert_eq!(
+            plan.entries()[0].first_op,
+            1,
+            "根层合成位置 = 该层首个 op 在流里的位置"
+        );
+        let mut pool = LayerTargetPool::default();
+        let pool_plan = pool.plan_frame(&plan.targets().collect::<Vec<_>>());
+        assert!(
+            LayerPassPlan::evaluate(&pool_plan).enabled,
+            "跳过的 α=0 层不得让 pass 整体 blocked"
+        );
+    }
+
+    #[test]
+    fn ai_zero_alpha_ancestors_hide_their_nested_layers() {
+        let mut parent = filled(EffectId::new(0, 1), 0.0);
+        parent.target = LayerTarget::NONE;
+        let mut child = filled(EffectId::new(1, 1), 0.5);
+        child.depth = 1;
+        child.parent = 1;
+        let palette = Palettes::for_test(&[0.0, 0.5], &[1, 2]);
+        let ops = [instances(0), instances(1)];
+        let plan = plan_of(&[parent, child], &palette, &ops);
+        assert!(
+            plan.entries().is_empty(),
+            "α=0 的父层连同其子层都不可见 ⇒ 整棵子树跳过"
+        );
+    }
+
+    #[test]
+    fn the_layer_plan_skips_orphan_layers_without_falling_back() {
+        let live = filled(EffectId::new(0, 1), 0.5);
+        let orphan = filled(EffectId::new(1, 1), 0.5);
+        let palette = Palettes::for_test(&[0.5, 0.5], &[1, 2]);
+        let plan = plan_of(&[live, orphan], &palette, &[instances(0)]);
+        assert_eq!(
+            plan.entries().len(),
+            1,
+            "op 流里没有内容的层必须是孤儿跳过，而不是整图回退"
+        );
+        assert_eq!(plan.entries()[0].layer, 0);
+    }
+
+    #[test]
+    fn a_layer_referenced_by_an_op_but_missing_from_the_table_falls_back() {
+        let table = filled(EffectId::new(0, 1), 0.5);
+        let palette = Palettes::for_test(&[0.5, 0.5], &[1, 2]);
+        assert!(
+            LayerPlan::new(
+                std::slice::from_ref(&table),
+                &palette,
+                &[instances(0), instances(1)],
+                &[],
+                1.0
+            )
             .is_none(),
-            "层内 op 全属于层外 ⇒ 回退"
+            "stale 层表（op 属于表里没有的层）必须整图回退"
         );
     }
 
@@ -1051,6 +1189,24 @@ mod tests {
     }
 
     #[test]
+    fn the_root_order_follows_the_first_op_position() {
+        let palette = Palettes::for_test(&[1.0, 1.0], &[1, 2]);
+        let first = filled(EffectId::new(0, 1), 0.5);
+        let second = filled(EffectId::new(1, 1), 0.5);
+        let ops = [instances(0), instances(1), instances(0)];
+        let plan = plan_of(&[second, first], &palette, &ops);
+        let roots: Vec<(usize, usize)> = plan
+            .root_order()
+            .map(|entry| (entry.layer, entry.first_op))
+            .collect();
+        assert_eq!(
+            roots,
+            vec![(1, 0), (0, 1)],
+            "根层合成必须按层内首个 op 的流内位置排序（保留 z 序）"
+        );
+    }
+
+    #[test]
     fn the_target_key_is_derived_from_the_physical_bucket_format_and_layer() {
         let key = LayerTargetKey::of(bucket(64.0, 0.0), 3).expect("target");
         assert_eq!(key.physical(), [64, 64]);
@@ -1083,6 +1239,21 @@ mod tests {
             .collect()
     }
 
+    fn gpu_palette(layers: &[LayerOp]) -> Palettes {
+        let alphas: Vec<f32> = layers.iter().map(|layer| layer.composite).collect();
+        let slots: Vec<u32> = layers.iter().map(layer_slot).collect();
+        Palettes::for_test(&alphas, &slots)
+    }
+
+    fn gpu_plan(layers: &[LayerOp]) -> LayerPlan {
+        let palette = gpu_palette(layers);
+        let ops: Vec<FrameOp> = layers
+            .iter()
+            .map(|layer| instances(layer.effect.index()))
+            .collect();
+        LayerPlan::new(layers, &palette, &ops, &[], 1.0).expect("层图")
+    }
+
     fn key_of(layer: &LayerOp) -> LayerTargetKey {
         LayerTargetKey::of(layer.target, layer_slot(layer)).expect("target key")
     }
@@ -1097,8 +1268,9 @@ mod tests {
             .expect("window descriptor segment");
         let mut targets = LayerTargets::new(&shared, base).expect("layer targets");
         let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        let plan = gpu_plan(&first);
         assert!(
-            targets.sync(&shared, u64::MAX, 1, &first),
+            targets.sync(&shared, u64::MAX, 1, &plan),
             "单层内容完整时必须激活离屏 pass"
         );
         assert!(targets.active());
@@ -1124,50 +1296,78 @@ mod tests {
         );
 
         let alpha_only = gpu_ops(&[bucket(64.0, 0.0)], 0.25);
-        assert!(
-            targets.sync(&shared, u64::MAX, 1, &alpha_only),
-            "α 变仍保持激活"
-        );
+        let plan = gpu_plan(&alpha_only);
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan), "α 变仍保持激活");
         assert_eq!(targets.resident(), 1, "α 变不得重建 target");
         assert_eq!(shared.live_resources(), baseline + 1);
 
         let moved = gpu_ops(&[bucket(64.0, 128.0)], 0.25);
-        assert!(targets.sync(&shared, u64::MAX, 1, &moved));
+        let plan = gpu_plan(&moved);
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan));
         assert_eq!(targets.resident(), 1, "同尺寸换原点复用 target");
         assert_eq!(shared.live_resources(), baseline + 1);
 
         let resized = gpu_ops(&[bucket(128.0, 0.0)], 0.25);
-        assert!(targets.sync(&shared, u64::MAX, 1, &resized));
+        let plan = gpu_plan(&resized);
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan));
         assert_eq!(targets.resident(), 1, "桶尺寸变只保留一个 target");
         assert_eq!(targets.resident_bytes(), 128 * 128 * 4);
         assert_eq!(
             shared.live_resources(),
+            baseline + 2,
+            "被驱逐的旧纹理不得提前释放（在飞帧仍可能采样）"
+        );
+        for handle in targets.take_retired() {
+            assert!(shared.release(handle), "完成点之后必须能释放");
+        }
+        assert_eq!(
+            shared.live_resources(),
             baseline + 1,
-            "evict 必须释放旧纹理"
+            "evict 只释放旧纹理，新纹理保留"
         );
 
-        let mut nested = resized.clone();
-        nested[0].depth = 1;
+        let mut child = resized[0].clone();
+        child.depth = 1;
+        child.parent = 2;
+        let mut parent = op(bucket(128.0, 0.0), 0.5, 0, 0);
+        parent.effect = EffectId::new(1, 1);
+        let nested = vec![parent, child];
+        let plan = gpu_plan(&nested);
         assert!(
-            targets.sync(&shared, u64::MAX, 1, &nested),
+            targets.sync(&shared, u64::MAX, 1, &plan),
             "嵌套层必须能激活离屏 pass（子层先合成到父层 target）"
         );
-        assert_eq!(targets.resident(), 1);
-        let mut baked = resized.clone();
-        baked[0].complete = false;
-        assert!(
-            !targets.sync(&shared, u64::MAX, 1, &baked),
-            "内容不完整必须回退烘焙"
-        );
-        assert!(!targets.active(), "门禁拒绝时必须停用离屏 pass");
-        assert_eq!(targets.resident(), 0, "门禁拒绝时必须回退并释放");
-        assert_eq!(shared.live_resources(), baseline);
+        assert_eq!(targets.resident(), 2, "父层与子层各自一张 target");
+        assert_eq!(shared.live_resources(), baseline + 2);
 
-        assert!(targets.sync(&shared, u64::MAX, 1, &resized));
-        assert_eq!(targets.resident(), 1);
-        targets.release_all(&shared, u64::MAX);
+        targets.release_idle(&shared);
         assert_eq!(targets.resident(), 0);
         assert_eq!(shared.live_resources(), baseline, "退出时不得泄漏 target");
+    }
+
+    #[test]
+    fn a_released_target_waits_for_the_in_flight_frames() {
+        let _guard = gpu_test_lock();
+        let shared = SharedGpu::new_warp().expect("WARP shared gpu");
+        let baseline = shared.live_resources();
+        let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
+        let layers = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        let plan = gpu_plan(&layers);
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan));
+        assert_eq!(shared.live_resources(), baseline + 1);
+
+        targets.release_all(2);
+        assert_eq!(
+            targets.take_retired().len(),
+            1,
+            "release_all 必须把纹理交给 retire（同 atlas/geometry）"
+        );
+        assert_eq!(
+            shared.live_resources(),
+            baseline + 1,
+            "在飞帧未完成前不得立即释放 target 纹理"
+        );
+        assert!(!targets.active());
     }
 
     #[test]
@@ -1176,9 +1376,14 @@ mod tests {
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let baseline = shared.live_resources();
         let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
-        assert!(!targets.sync(&shared, u64::MAX, 1, &[]));
-        assert!(!targets.active());
-        assert_eq!(targets.resident(), 0, "没有层图时不得分配显存");
+        let mut layers = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        layers[0].effect = EffectId::new(0, 1);
+        let palette = Palettes::for_test(&[0.5], &[1]);
+        let plan = LayerPlan::new(&layers, &palette, &[], &[], 1.0).expect("层表存在");
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan));
+        assert_eq!(targets.resident(), 0, "没有参与层时不得分配显存");
+        assert_eq!(shared.live_resources(), baseline);
+        targets.release_idle(&shared);
         assert_eq!(shared.live_resources(), baseline);
     }
 
@@ -1192,7 +1397,9 @@ mod tests {
         first.effect = EffectId::new(0, 1);
         let mut second = op(bucket(64.0, 0.0), 0.5, 0, 0);
         second.effect = EffectId::new(1, 1);
-        assert!(targets.sync(&shared, u64::MAX, 1, &[first.clone(), second.clone()]));
+        let layers = vec![first.clone(), second.clone()];
+        let plan = gpu_plan(&layers);
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan));
         assert_eq!(targets.resident(), 2, "同桶的父层与子层必须各有 target");
         let parent = targets.rtv(&shared, key_of(&first)).expect("父层 RTV");
         let child = targets.rtv(&shared, key_of(&second)).expect("子层 RTV");
@@ -1211,7 +1418,8 @@ mod tests {
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
         let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
-        assert!(targets.sync(&shared, u64::MAX, 1, &first));
+        let plan = gpu_plan(&first);
+        assert!(targets.sync(&shared, u64::MAX, 1, &plan));
         let target = key_of(&first[0]);
         let key = LayerContentKey::of(&first[0], 1.0, 7);
         assert!(
@@ -1246,18 +1454,25 @@ mod tests {
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let baseline = shared.live_resources();
         let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
-        let ops = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        let layers = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        let plan = gpu_plan(&layers);
         for _ in 0..LAYER_POOL_MAX_TARGETS {
-            assert!(targets.sync(&shared, 0, 1, &ops));
-            targets.release_all(&shared, 1);
+            assert!(targets.sync(&shared, 0, 1, &plan));
+            targets.release_all(1);
+            for handle in targets.take_retired() {
+                let _ = shared.release(handle);
+            }
         }
         assert!(
-            !targets.sync(&shared, 0, 1, &ops),
+            !targets.sync(&shared, 0, 1, &plan),
             "描述符都被在飞帧占用时必须回退，不得覆写"
         );
+        for handle in targets.take_retired() {
+            let _ = shared.release(handle);
+        }
         assert_eq!(shared.live_resources(), baseline, "回退不得泄漏纹理");
         assert!(
-            targets.sync(&shared, 1, 2, &ops),
+            targets.sync(&shared, 1, 2, &plan),
             "在飞帧完成后描述符必须可回收"
         );
         assert_eq!(targets.resident(), 1);
@@ -1269,7 +1484,7 @@ mod tests {
     fn the_budget_plan_reports_the_same_keys_as_the_pool() {
         let mut pool = LayerTargetPool::default();
         let ops = gpu_ops(&[big_bucket(4096.0, 0.0), big_bucket(8192.0, 0.0)], 0.5);
-        let plan: LayerPoolPlan = pool.plan_frame(&ops);
+        let plan: LayerPoolPlan = pool.plan_frame(&keys(&ops));
         assert_eq!(plan.create.len(), 1);
         assert_eq!(plan.create[0].physical(), [4096, 4096]);
         assert!(plan.over_budget);

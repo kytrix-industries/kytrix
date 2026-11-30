@@ -9545,6 +9545,110 @@ mod tests {
             );
         }
 
+        fn layered_group(harness: &mut Harness, opacity: f32) -> NodeId {
+            let group = pad_group(harness, opacity);
+            let colors = [Color::WHITE, Color::BLACK];
+            let mut children = Vec::with_capacity(colors.len());
+            for fill in colors {
+                let child = NodeBuilder::boxed()
+                    .paint(PaintSpec {
+                        background: fill,
+                        ..PaintSpec::default()
+                    })
+                    .build(&mut harness.tree, group)
+                    .expect("child");
+                children.push(child);
+            }
+            layout_all(&mut harness.tree);
+            for (index, child) in children.into_iter().enumerate() {
+                set_bounds(
+                    harness,
+                    child,
+                    LogicalRect::new(px(index as f32 * 10.0), px(0.0), px(20.0), px(20.0)),
+                );
+            }
+            group
+        }
+
+        #[test]
+        fn a_group_alpha_reaching_zero_never_takes_the_fast_path() {
+            let mut h = Harness::new();
+            let group = layered_group(&mut h, 0.5);
+            h.paint();
+            assert_eq!(channel_of(&h, group), Some(Channel::Layer));
+            assert_eq!(h.tree.layers().ops().len(), 1, "重叠组必须产出一层");
+            assert!(
+                !h.tree.layers().ops()[0].target.is_none(),
+                "α=0.5 的层必须有 target"
+            );
+
+            assert!(h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.0),
+                    ..StylePatch::default()
+                }
+            ));
+            assert!(
+                !h.tree.has_effect_work(),
+                "α 跨 0 不得走 EFFECT_FX（composite=0 时层必须退出合成）"
+            );
+            assert!(h.tree.has_paint_work(), "α 跨 0 ⇒ PAINT/结构");
+            let crossed = h.paint_incremental_work();
+            assert!(crossed.rebuilt >= 1, "跨 0 必须重发射组内容");
+            assert!(
+                h.tree
+                    .layers()
+                    .ops()
+                    .iter()
+                    .all(|layer| layer.composite == 0.0),
+                "α=0 的层不得以复活后的 α 留在层表"
+            );
+
+            assert!(h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                }
+            ));
+            assert!(!h.tree.has_effect_work(), "从 0 回来同样必须走 PAINT");
+            let _ = h.paint_incremental_work();
+            h.paint();
+            let layers = h.tree.layers().ops();
+            assert_eq!(layers.len(), 1, "下一全量帧必须重建该层");
+            assert!(!layers[0].target.is_none(), "下一全量帧 target 必须恢复");
+            assert_eq!(layers[0].composite, 0.5);
+        }
+
+        #[test]
+        fn a_group_alpha_returning_to_one_drops_its_layer_in_the_same_frame() {
+            let mut h = Harness::new();
+            let group = layered_group(&mut h, 0.5);
+            h.paint();
+            assert_eq!(h.tree.layers().ops().len(), 1);
+
+            assert!(
+                h.tree
+                    .set_style_patch_for_test(group, StylePatch::default())
+            );
+            assert!(!h.tree.has_effect_work(), "α 回 1.0 不走 EFFECT_FX");
+            assert!(h.tree.has_paint_work(), "α 回 1.0 ⇒ PAINT");
+            let _ = h.paint_incremental_work();
+            assert_eq!(channel_of(&h, group), None, "effect 已释放");
+            assert!(
+                h.tree.layers().ops().is_empty(),
+                "effect 消失必须当帧删层（不得残留 8 帧后按 α=1.0 重画）"
+            );
+            for _ in 0..8 {
+                let _ = h.paint_incremental_work();
+                assert!(
+                    h.tree.layers().ops().is_empty(),
+                    "之后的增量帧不得复活孤儿层"
+                );
+            }
+        }
+
         #[test]
         fn a_group_with_screen_baked_content_never_takes_the_fast_path() {
             let mut h = Harness::new();

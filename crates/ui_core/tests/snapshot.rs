@@ -295,8 +295,8 @@ fn group_opacity_is_a_composite_multiplier_in_the_readback() {
     let outside_alpha = pixel(&image, 300, 300)[3];
 
     assert!(
-        (i32::from(child_alpha) - 159).abs() <= 6,
-        "子区域 alpha 应为 0.625×255≈159（组 0.5 叠子 0.25），实测 {child_alpha}"
+        (i32::from(child_alpha) - 128).abs() <= 6,
+        "重叠组必须走离屏层语义：组内容先拍平（白底上叠半透明白 ⇒ 不透明），再整体乘组 α 0.5 ⇒ 子区域 128（逐图元烘焙的 0.625 过冲已被消除），实测 {child_alpha}"
     );
     assert!(
         (i32::from(group_only_alpha) - 128).abs() <= 6,

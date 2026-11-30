@@ -361,11 +361,11 @@ pub(super) fn record(
         )
     });
     let mut layer_pass = match &layer_plan {
-        Some(_) => recorder
+        Some(plan) => recorder
             .layer_targets
-            .sync(recorder.shared, completed, signal, layers),
+            .sync(recorder.shared, completed, signal, plan),
         None => {
-            recorder.layer_targets.release_all(recorder.shared, signal);
+            recorder.layer_targets.release_all(signal);
             false
         }
     };
@@ -439,15 +439,10 @@ pub(super) fn record(
                 Some(draws) => layer_content_draws = draws,
                 None => {
                     layer_pass = false;
-                    recorder.layer_targets.release_all(recorder.shared, signal);
+                    recorder.layer_targets.release_all(signal);
                 }
             }
         }
-        let main_view = if layer_pass {
-            DrawView::unlayered()
-        } else {
-            DrawView::ALL
-        };
         match draw {
             FrameDraw::Direct => {
                 let swapchain = recorder.swapchain.ok_or_else(|| EngineError::Swapchain {
@@ -476,30 +471,22 @@ pub(super) fn record(
                     content,
                 );
                 unsafe { list.RSSetScissorRects(&[scissor_whole]) };
-                draw_calls = draw_ops(
-                    list,
-                    recorder.pipeline,
-                    payload.ops(),
-                    None,
-                    recorder.geometry,
-                    payload,
-                    root,
-                    scissor_whole,
-                    palette,
-                    main_view,
-                )?
-                .0;
-                draw_calls = draw_calls.saturating_add(draw_layer_composites(
+                draw_calls = draw_scene_pass(
                     list,
                     recorder.pipeline,
                     recorder.layer_targets,
                     recorder.shared,
                     layers,
-                    scissor_whole,
+                    layer_plan.as_ref(),
                     layer_pass,
+                    scissor_whole,
+                    None,
+                    recorder.geometry,
+                    payload,
+                    root,
                     palette,
                     recorder.scale,
-                ));
+                )?;
                 transition(
                     list,
                     &back,
@@ -536,30 +523,22 @@ pub(super) fn record(
                     content,
                 );
                 unsafe { list.RSSetScissorRects(&[scissor_whole]) };
-                draw_calls = draw_ops(
-                    list,
-                    recorder.pipeline,
-                    payload.ops(),
-                    None,
-                    recorder.geometry,
-                    payload,
-                    root,
-                    scissor_whole,
-                    palette,
-                    main_view,
-                )?
-                .0;
-                draw_calls = draw_calls.saturating_add(draw_layer_composites(
+                draw_calls = draw_scene_pass(
                     list,
                     recorder.pipeline,
                     recorder.layer_targets,
                     recorder.shared,
                     layers,
-                    scissor_whole,
+                    layer_plan.as_ref(),
                     layer_pass,
+                    scissor_whole,
+                    None,
+                    recorder.geometry,
+                    payload,
+                    root,
                     palette,
                     recorder.scale,
-                ));
+                )?;
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
                     copy_to_back(list, recorder.persist, &back, CopyExtent::Full)?;
@@ -602,32 +581,22 @@ pub(super) fn record(
                         bottom: rect.y1.value(),
                     };
                     unsafe { list.RSSetScissorRects(&[scissor]) };
-                    draw_calls = draw_calls.saturating_add(
-                        draw_ops(
-                            list,
-                            recorder.pipeline,
-                            payload.ops(),
-                            Some(&*recorder.buckets),
-                            recorder.geometry,
-                            payload,
-                            root,
-                            scissor,
-                            palette,
-                            main_view,
-                        )?
-                        .0,
-                    );
-                    draw_calls = draw_calls.saturating_add(draw_layer_composites(
+                    draw_calls = draw_calls.saturating_add(draw_scene_pass(
                         list,
                         recorder.pipeline,
                         recorder.layer_targets,
                         recorder.shared,
                         layers,
-                        scissor,
+                        layer_plan.as_ref(),
                         layer_pass,
+                        scissor,
+                        Some(&*recorder.buckets),
+                        recorder.geometry,
+                        payload,
+                        root,
                         palette,
                         recorder.scale,
-                    ));
+                    )?);
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
                 if let Some(swapchain) = recorder.swapchain {
@@ -648,6 +617,9 @@ pub(super) fn record(
         }
     }
     draw_calls = draw_calls.saturating_add(layer_content_draws);
+    for handle in recorder.layer_targets.take_retired() {
+        recorder.stream.retire(slot.signal_value, handle);
+    }
     if !recorder.prime {
         recorder.geometry.retain_recent(&mut geometry_retired);
         for handle in atlas_retired {
@@ -1135,7 +1107,7 @@ pub(super) fn draw_layer_contents(
         return None;
     }
     let mut draws = 0u32;
-    let mut forced = vec![false; plan.len()];
+    let mut forced = vec![false; layers.len()];
     for entry in plan.draw_order() {
         let needs_content = forced[entry.layer]
             || pass
@@ -1193,7 +1165,6 @@ pub(super) fn draw_layer_contents(
         let view = DrawView::layer(index, offset);
         let ops = payload.ops();
         let mut cursor = 0usize;
-        let mut composite_bound = false;
         for &(boundary, child) in &entry.insertions {
             if cursor < boundary {
                 draws = draws.saturating_add(
@@ -1219,14 +1190,7 @@ pub(super) fn draw_layer_contents(
                 .layer_targets
                 .use_sample(pass.list, pass.shared, child_entry.target)?;
             let words = layer_composite_words(child_layer, pass.palette, origin, pass.scale);
-            submit_layer_composite(
-                pass.list,
-                pass.pipeline,
-                &mut composite_bound,
-                srv,
-                words,
-                scissor,
-            );
+            submit_layer_composite(pass.list, pass.pipeline, srv, words, scissor);
             draws = draws.saturating_add(1);
             cursor = boundary;
         }
@@ -1251,7 +1215,8 @@ pub(super) fn draw_layer_contents(
         pass.layer_targets
             .note_content_drawn(entry.target, entry.content);
         if let Some(parent) = entry.parent {
-            forced[parent] = true;
+            let parent_layer = plan.entry(parent)?.layer;
+            forced[parent_layer] = true;
         }
     }
     Some(draws)
@@ -1312,67 +1277,131 @@ fn layer_composite_words(
 fn submit_layer_composite(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
-    bound: &mut bool,
     srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     words: [f32; LAYER_UNIFORM_DWORDS as usize],
     scissor: RECT,
 ) {
     unsafe {
-        if !*bound {
-            list.SetPipelineState(pipeline.layer());
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            list.RSSetScissorRects(&[scissor]);
-            *bound = true;
-        }
+        list.SetPipelineState(pipeline.layer());
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        list.RSSetScissorRects(&[scissor]);
         list.SetGraphicsRoot32BitConstants(3, LAYER_UNIFORM_DWORDS, words.as_ptr().cast(), 0);
         list.SetGraphicsRootDescriptorTable(4, srv);
         list.DrawInstanced(4, 1, 0, 0);
     }
 }
 
-pub(super) fn draw_layer_composites(
+pub(super) fn draw_scene_pass(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
     layer_targets: &mut LayerTargets,
     shared: &SharedGpu,
     layers: &[LayerOp],
+    plan: Option<&LayerPlan>,
+    layer_pass: bool,
     scissor: RECT,
-    active: bool,
+    buckets: Option<&OpBuckets>,
+    geometry: &mut GeometryRegistry,
+    payload: &FramePayload,
+    root: RootUniform,
+    palette: Option<&Palettes>,
+    scale: f32,
+) -> Result<u32, EngineError> {
+    let view = if layer_pass {
+        DrawView::unlayered()
+    } else {
+        DrawView::ALL
+    };
+    let ops = payload.ops();
+    let mut draws = 0u32;
+    let mut cursor = 0usize;
+    if layer_pass && let Some(plan) = plan {
+        for entry in plan.root_order() {
+            let boundary = entry.first_op.min(ops.len());
+            if cursor < boundary {
+                draws = draws.saturating_add(
+                    draw_ops(
+                        list,
+                        pipeline,
+                        ops,
+                        buckets,
+                        geometry,
+                        payload,
+                        root,
+                        scissor,
+                        palette,
+                        view.range(cursor, boundary),
+                    )?
+                    .0,
+                );
+                cursor = boundary;
+            }
+            let Some(layer) = layers.get(entry.layer) else {
+                continue;
+            };
+            draws = draws.saturating_add(draw_root_composite(
+                list,
+                pipeline,
+                layer_targets,
+                shared,
+                layer,
+                scissor,
+                palette,
+                scale,
+            ));
+        }
+    }
+    if cursor < ops.len() {
+        draws = draws.saturating_add(
+            draw_ops(
+                list,
+                pipeline,
+                ops,
+                buckets,
+                geometry,
+                payload,
+                root,
+                scissor,
+                palette,
+                view.range(cursor, ops.len()),
+            )?
+            .0,
+        );
+    }
+    Ok(draws)
+}
+
+pub(super) fn draw_root_composite(
+    list: &ID3D12GraphicsCommandList,
+    pipeline: &Pipeline,
+    layer_targets: &mut LayerTargets,
+    shared: &SharedGpu,
+    layer: &LayerOp,
+    scissor: RECT,
     palette: Option<&Palettes>,
     scale: f32,
 ) -> u32 {
-    if !active || !layer_targets.active() || layers.is_empty() {
+    let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
+        return 0;
+    };
+    let bounds = layer.absolute_bounds();
+    let bounds_px = [
+        (bounds.origin.x.value() * scale).floor() as i32,
+        (bounds.origin.y.value() * scale).floor() as i32,
+        ((bounds.origin.x.value() + bounds.size.width.value()) * scale).ceil() as i32,
+        ((bounds.origin.y.value() + bounds.size.height.value()) * scale).ceil() as i32,
+    ];
+    if bounds_px[0] >= scissor.right
+        || bounds_px[1] >= scissor.bottom
+        || bounds_px[2] <= scissor.left
+        || bounds_px[3] <= scissor.top
+    {
         return 0;
     }
-    let mut draws = 0u32;
-    let mut bound = false;
-    for layer in layers {
-        if layer.depth > 0 || layer.composite <= 0.0 || !layer.composite.is_finite() {
-            continue;
-        }
-        let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
-            continue;
-        };
-        let bounds = layer.absolute_bounds();
-        let bounds_px = [
-            (bounds.origin.x.value() * scale).floor() as i32,
-            (bounds.origin.y.value() * scale).floor() as i32,
-            ((bounds.origin.x.value() + bounds.size.width.value()) * scale).ceil() as i32,
-            ((bounds.origin.y.value() + bounds.size.height.value()) * scale).ceil() as i32,
-        ];
-        if bounds_px[0] >= scissor.right
-            || bounds_px[1] >= scissor.bottom
-            || bounds_px[2] <= scissor.left
-            || bounds_px[3] <= scissor.top
-        {
-            continue;
-        }
-        let Some(srv) = layer_targets.use_sample(list, shared, key) else {
-            continue;
-        };
-        let words = layer_composite_words(layer, palette, [0, 0], scale);
-        submit_layer_composite(list, pipeline, &mut bound, srv, words, scissor);
-        draws = draws.saturating_add(1);
-    }
-    draws
+    let Some(srv) = layer_targets.use_sample(list, shared, key) else {
+        return 0;
+    };
+    let words = layer_composite_words(layer, palette, [0, 0], scale);
+    submit_layer_composite(list, pipeline, srv, words, scissor);
+    1
 }

@@ -4,7 +4,7 @@ use super::{
     GpuRenderer,
     persist::rtv_handle,
     plan::TargetState,
-    record::{DrawView, bind_frame, draw_layer_composites, draw_ops, geometry_root, root_uniform},
+    record::{DrawView, bind_frame, draw_ops, draw_root_composite, geometry_root, root_uniform},
 };
 use crate::{
     error::EngineError,
@@ -28,7 +28,7 @@ use crate::{
         frame::FramePayload,
         layer::{LayerOp, LayerTarget},
         timer::FrameTimings,
-        windows::layer::{LayerTargetKey, layer_slot},
+        windows::layer::{LayerPlan, LayerTargetKey, layer_slot},
     },
     window::FrameIndex,
 };
@@ -1668,7 +1668,7 @@ fn incremental_instance_upload_matches_a_full_upload() {
 fn layer_composite_op(alpha: f32) -> LayerOp {
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
     LayerOp {
-        effect: EffectId::NONE,
+        effect: EffectId::new(0, 1),
         base: ChainId::NONE,
         transform: TransformId::NONE,
         clip: ClipId::NONE,
@@ -1689,6 +1689,18 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
     }
 }
 
+fn composite_plan(op: &LayerOp) -> LayerPlan {
+    let palette = Palettes::for_test(&[op.composite], &[layer_slot(op)]);
+    let ops = [FrameOp::Instances {
+        start: 0,
+        len: 1,
+        bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
+        scroll: 0,
+        effect: op.effect.index(),
+    }];
+    LayerPlan::new(std::slice::from_ref(op), &palette, &ops, &[], 1.0).expect("层图")
+}
+
 enum LayerFill<'a> {
     ClearOpaque,
     Reuse,
@@ -1705,9 +1717,13 @@ fn render_layer_composite(
     fill: LayerFill<'_>,
 ) -> super::ReadbackImage {
     let shared = std::sync::Arc::clone(&renderer.shared);
-    renderer
-        .layer_targets
-        .sync(&shared, u64::MAX, 1, std::slice::from_ref(op));
+    let plan = composite_plan(op);
+    assert!(
+        renderer
+            .layer_targets
+            .sync(shared.as_ref(), u64::MAX, 1, &plan),
+        "单层层图必须启用离屏 pass"
+    );
     let slot = renderer.stream.acquire_slot();
     assert!(
         renderer
@@ -1834,14 +1850,13 @@ fn render_layer_composite(
             (width, height),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
-        let draws = draw_layer_composites(
+        let draws = draw_root_composite(
             list,
             shared.pipeline(),
             &mut renderer.layer_targets,
             shared.as_ref(),
-            std::slice::from_ref(op),
+            op,
             scissor,
-            true,
             None,
             1.0,
         );
@@ -2137,14 +2152,13 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             (width, height),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
-        let draws = draw_layer_composites(
+        let draws = draw_root_composite(
             list,
             shared.pipeline(),
             &mut renderer.layer_targets,
             shared.as_ref(),
-            std::slice::from_ref(&op),
+            &op,
             scissor,
-            true,
             None,
             1.0,
         );
@@ -3078,6 +3092,186 @@ fn nested_sibling_layers_composite_into_the_parent_target_in_op_order() {
         "后画的兄弟子层必须覆盖先画的（绿在上），实际 {center:?}"
     );
     assert_alpha_between(center, 96, 2, "父层 0.5 × 两层合成 0.75");
+}
+
+#[test]
+fn a_dead_layer_never_recomposites_at_full_alpha_and_releases_its_target() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let shared = std::sync::Arc::clone(&renderer.shared);
+    let empty = FramePayload::full(
+        encode_layer_content(&mut InstanceEncoder::new(), &ChunkStore::empty()),
+        Vec::new(),
+        Vec::new(),
+    );
+    let warmup = submit_frame(&mut renderer, 1, &empty, full_plan((128, 128)));
+    assert_eq!(pixel(&warmup, 128, 24, 24), [0, 0, 0, 0]);
+    let baseline = shared.live_resources();
+
+    let (mut scene, chunks) = half_white_overlap_scene();
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        DevicePixelRatio::ONE,
+    );
+    let (palette, effect, clip) = chain_layer_palette(0.5, target, None);
+    for chunk in &chunks {
+        assert!(scene.set_chunk_effect(*chunk, effect.index()));
+    }
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = production_layer(
+        effect,
+        clip,
+        target,
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        [0.0, 0.0],
+        0.5,
+        0,
+        true,
+        &chunks,
+    );
+    let payload = layer_payload(buffer, palette, layer);
+    let layered = submit_frame(&mut renderer, 2, &payload, full_plan((128, 128)));
+    assert!(renderer.layer_targets.active(), "层帧必须启用离屏 pass");
+    assert_eq!(shared.live_resources(), baseline + 1, "层 target 必须驻留");
+    let overlap = pixel(&layered, 128, 24, 24);
+    assert!(
+        (160..=170).contains(&overlap[0]),
+        "层内 0.5 over 0.5 = 0.75 × 合成 0.5 = 0.375（sRGB≈165），实际 {overlap:?}"
+    );
+    let draws = renderer.layer_targets.content_draws();
+
+    let (died, _) = half_white_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &died);
+    let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+    payload.set_palette(Some(std::sync::Arc::new(Palettes::for_test(&[1.0], &[1]))));
+    payload.set_layers(Some(std::sync::Arc::from([])));
+    let dead = submit_frame(&mut renderer, 3, &payload, full_plan((128, 128)));
+    assert!(
+        !renderer.layer_targets.active(),
+        "层表清空后必须停用离屏 pass"
+    );
+    assert_eq!(
+        renderer.layer_targets.content_draws(),
+        draws,
+        "孤儿层不得重画内容（也就不会按 α=1.0 复活）"
+    );
+    let after = pixel(&dead, 128, 24, 24);
+    assert!(
+        (222..=228).contains(&after[0]),
+        "逐图元 α 烘焙 = 0.75（sRGB≈225）；若孤儿层按 α=1.0 再合成一次会是 255，实际 {after:?}"
+    );
+    assert_eq!(
+        shared.live_resources(),
+        baseline,
+        "在飞帧完成后层 target 资源必须归零（不得泄漏也不得提前释放）"
+    );
+}
+
+fn half_white_overlap_scene() -> (ChunkStore, Vec<crate::paint::scene::ChunkId>) {
+    let mut scene = ChunkStore::empty();
+    let first = scene.new_chunk();
+    assert!(scene.push(
+        first,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(48.0), px(48.0)),
+            Color::srgb(1.0, 1.0, 1.0, 0.5),
+        )
+    ));
+    let second = scene.new_chunk();
+    assert!(scene.push(
+        second,
+        quad(
+            LogicalRect::new(px(16.0), px(16.0), px(48.0), px(48.0)),
+            Color::srgb(1.0, 1.0, 1.0, 0.5),
+        )
+    ));
+    scene.set_order(&[first, second]);
+    (scene, vec![first, second])
+}
+
+#[test]
+fn root_layers_composite_in_stream_order_around_unlayered_ops() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+    let first_target = LayerTarget::bucket(bounds, DevicePixelRatio::ONE);
+    let second_target = LayerTarget::bucket(bounds, DevicePixelRatio::ONE);
+    use crate::render::chain::{ChainOwn, ChainStore, Channel, EffectNode};
+    let mut chains = ChainStore::new();
+    let first_effect = chains.alloc_effect(EffectNode::new(EffectId::NONE, 1.0, 0));
+    let second_effect = chains.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, 0));
+    for (effect, target) in [(first_effect, first_target), (second_effect, second_target)] {
+        chains.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                effect: Some(effect),
+                ..ChainOwn::default()
+            },
+        );
+        let _ = chains.set_effect_layer(effect, Channel::Layer, 0, target);
+    }
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    let palette = chains.palette_payload();
+
+    let mut scene = ChunkStore::empty();
+    let under = scene.new_chunk();
+    assert!(scene.push(under, quad(bounds, Color::srgb(1.0, 1.0, 1.0, 1.0)),));
+    let middle = scene.new_chunk();
+    assert!(scene.push(middle, quad(bounds, Color::srgb(1.0, 0.0, 0.0, 1.0)),));
+    let over = scene.new_chunk();
+    assert!(scene.push(over, quad(bounds, Color::srgb(0.0, 1.0, 0.0, 1.0)),));
+    scene.set_order(&[under, middle, over]);
+    assert!(scene.set_chunk_effect(under, first_effect.index()));
+    assert!(scene.set_chunk_effect(over, second_effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+    payload.set_palette(Some(palette));
+    payload.set_layers(Some(std::sync::Arc::from(
+        vec![
+            production_layer(
+                first_effect,
+                ClipId::NONE,
+                first_target,
+                bounds,
+                [0.0, 0.0],
+                1.0,
+                0,
+                true,
+                &[under],
+            ),
+            production_layer(
+                second_effect,
+                ClipId::NONE,
+                second_target,
+                bounds,
+                [0.0, 0.0],
+                0.5,
+                0,
+                true,
+                &[over],
+            ),
+        ]
+        .as_slice(),
+    )));
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
+    let center = pixel(&image, 128, 32, 32);
+    assert!(
+        (185..=191).contains(&center[0]) && (185..=191).contains(&center[1]) && center[2] <= 2,
+        "第二个根层（α=0.5 绿）必须合成在中间的不透明红之上 ⇒ (188,188,0)；统一帧尾合成会得到 (188,255,188)，实际 {center:?}"
+    );
+    assert_eq!(center[3], 255);
+    let above_first = pixel(&image, 128, 32, 32);
+    assert_eq!(
+        above_first, center,
+        "同一像素重复读取必须稳定（合成 quad 的 PSO/常量不得被相邻 op 覆盖）"
+    );
 }
 
 #[test]

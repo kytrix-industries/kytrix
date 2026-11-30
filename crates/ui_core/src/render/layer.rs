@@ -16,8 +16,6 @@ pub(crate) enum LayerFormat {
     Bgra8,
 }
 
-pub(crate) const LAYER_SPLIT_IDLE_FRAMES: u8 = 8;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LayerTarget {
     origin: [f32; 2],
@@ -237,7 +235,6 @@ pub(crate) fn layer_clips(
 pub(crate) struct LayerTable {
     ops: Vec<LayerOp>,
     published: Arc<[LayerOp]>,
-    deferring: SmallVec<[(EffectId, u8); 8]>,
 }
 
 impl Default for LayerTable {
@@ -245,7 +242,6 @@ impl Default for LayerTable {
         Self {
             ops: Vec::new(),
             published: Arc::from([]),
-            deferring: SmallVec::new(),
         }
     }
 }
@@ -253,12 +249,10 @@ impl Default for LayerTable {
 impl LayerTable {
     pub(crate) fn replace(&mut self, ops: Vec<LayerOp>) {
         self.ops = ops;
-        self.deferring.clear();
     }
 
     pub(crate) fn invalidate(&mut self) {
         self.ops.clear();
-        self.deferring.clear();
     }
 
     #[cfg(test)]
@@ -270,12 +264,19 @@ impl LayerTable {
         self.ops.is_empty()
     }
 
+    #[cfg(all(windows, feature = "test-support"))]
+    pub(crate) fn published(&self) -> Arc<[LayerOp]> {
+        Arc::clone(&self.published)
+    }
+
     pub(crate) fn refresh(
         &mut self,
         chains: &mut ChainStore,
         chunks: &ChunkStore,
         dirty: &[ChunkId],
     ) {
+        self.ops
+            .retain(|layer| chains.effect_is_layer(layer.effect));
         for op in &mut self.ops {
             op.composite = chains.effect_alpha(op.effect).composite();
         }
@@ -288,47 +289,11 @@ impl LayerTable {
                 chains.bump_content_epoch(layer);
             }
         }
-        self.expire(chains);
         for op in &mut self.ops {
             op.content_epoch = chains
                 .effect_node(op.effect)
                 .map_or(op.content_epoch, |node| node.content_epoch);
         }
-    }
-
-    fn expire(&mut self, chains: &ChainStore) -> usize {
-        let pending = &mut self.deferring;
-        let mut released = 0usize;
-        self.ops.retain(|layer| {
-            if chains.effect_is_layer(layer.effect) {
-                pending.retain(|(effect, _)| *effect != layer.effect);
-                return true;
-            }
-            match pending
-                .iter()
-                .position(|(effect, _)| *effect == layer.effect)
-            {
-                None => {
-                    pending.push((layer.effect, LAYER_SPLIT_IDLE_FRAMES));
-                    true
-                }
-                Some(index) if pending[index].1 > 1 => {
-                    pending[index].1 -= 1;
-                    true
-                }
-                Some(index) => {
-                    pending.remove(index);
-                    released = released.saturating_add(1);
-                    false
-                }
-            }
-        });
-        released
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deferring(&self) -> usize {
-        self.deferring.len()
     }
 
     pub(crate) fn snapshot(&mut self) -> Option<Arc<[LayerOp]>> {
@@ -365,8 +330,8 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        LAYER_SPLIT_IDLE_FRAMES, LayerAudit, LayerContent, LayerFormat, LayerOp, LayerTable,
-        LayerTarget, audit, layer_clips, rebase_translate,
+        LayerAudit, LayerContent, LayerFormat, LayerOp, LayerTable, LayerTarget, audit,
+        layer_clips, rebase_translate,
     };
     use crate::{
         math::{DevicePixelRatio, LogicalPoint, LogicalRect, px},
@@ -713,37 +678,54 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_layer_is_split_after_eight_idle_frames() {
+    fn a_dead_layer_is_dropped_on_the_next_refresh() {
         let mut chain_store = ChainStore::new();
         let mut chunks = ChunkStore::new();
         let (effect, base) = layer_group(&mut chain_store, 0.5);
         let op = layer_op(effect, base, &mut chunks);
         let mut table = LayerTable::default();
         table.replace(vec![op]);
+        assert!(table.snapshot().is_some(), "全量帧必须发布层列表");
         chain_store.release_chain(base);
-        for _ in 0..usize::from(LAYER_SPLIT_IDLE_FRAMES) {
-            table.refresh(&mut chain_store, &chunks, &[]);
-            assert_eq!(table.ops().len(), 1, "空闲不足 8 帧不得拆层（#16）");
-            assert_eq!(table.deferring(), 1);
-        }
         table.refresh(&mut chain_store, &chunks, &[]);
-        assert!(table.ops().is_empty(), "8 帧空闲后必须拆层并回收 target");
-        assert_eq!(table.deferring(), 0);
+        assert!(
+            table.ops().is_empty(),
+            "effect 消失必须立即删层（不得 8 帧残留后按 α=1.0 重画）"
+        );
+        assert!(
+            table
+                .snapshot()
+                .is_some_and(|published| published.is_empty()),
+            "删层必须发布空列表（target 同帧回收）"
+        );
     }
 
     #[test]
-    fn a_layer_that_stays_alive_is_never_split() {
+    fn a_layer_that_stays_alive_is_never_dropped() {
         let mut chain_store = ChainStore::new();
         let mut chunks = ChunkStore::new();
         let (effect, base) = layer_group(&mut chain_store, 0.5);
         let op = layer_op(effect, base, &mut chunks);
         let mut table = LayerTable::default();
         table.replace(vec![op]);
-        for _ in 0..(LAYER_SPLIT_IDLE_FRAMES + 4) {
+        for _ in 0..16 {
             table.refresh(&mut chain_store, &chunks, &[]);
             assert_eq!(table.ops().len(), 1);
-            assert_eq!(table.deferring(), 0);
         }
+    }
+
+    #[test]
+    fn a_layer_downgraded_to_linear_is_dropped_without_resurrecting_its_composite() {
+        let mut chain_store = ChainStore::new();
+        let mut chunks = ChunkStore::new();
+        let (effect, base) = layer_group(&mut chain_store, 0.5);
+        let op = layer_op(effect, base, &mut chunks);
+        let mut table = LayerTable::default();
+        table.replace(vec![op]);
+        let target = chain_store.effect_node(effect).expect("effect").target;
+        assert!(chain_store.set_effect_layer(effect, Channel::Linear, 0, target));
+        table.refresh(&mut chain_store, &chunks, &[]);
+        assert!(table.ops().is_empty(), "降级为 Linear 的层必须立即删除");
     }
 
     #[test]
