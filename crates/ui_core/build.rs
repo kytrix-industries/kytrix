@@ -86,7 +86,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 9] = [
+const CONTRACT_ANCHORS: [&str; 10] = [
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -96,6 +96,31 @@ const CONTRACT_ANCHORS: [&str; 9] = [
     "instance_base",
     "KIND_COLOR_GLYPH",
     "color_glyph_atlas",
+    "draw.clip.w",
+];
+
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 12] = [
+    ("quad.hlsl", "o.alpha = draw.clip.w;"),
+    ("quad.hlsl", "return apply_gamma(color * input.alpha);"),
+    ("geometry.hlsl", "o.alpha = draw.clip.w;"),
+    ("quad.metal", "o.alpha = root.draw.clip.w;"),
+    ("quad.metal", "float  alpha [[flat]];"),
+    ("quad.metal", "return apply_gamma(color * in.alpha);"),
+    ("geometry.metal", "o.alpha = root.draw.clip.w;"),
+    ("quad.vert.glsl", "v_alpha = root.draw.clip.w;"),
+    (
+        "quad.frag.glsl",
+        "layout(location = 3) flat in float v_alpha;",
+    ),
+    (
+        "quad.frag.glsl",
+        "out_color = apply_gamma(color * v_alpha);",
+    ),
+    ("geometry.ui.vert.glsl", "v_alpha = root.draw.clip.w;"),
+    (
+        "geometry.ui.frag.glsl",
+        "KYTRIX_MAX_CLIP_ITEMS) * v_alpha);",
+    ),
 ];
 
 const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
@@ -481,6 +506,8 @@ fn validate(manifest: &Path, shader_dir: &Path) {
 
     validate_color_glyph_branch(shader_dir);
 
+    validate_alpha_channel(shader_dir);
+
     validate_math_equivalence(shader_dir);
 
     validate_render_state(manifest);
@@ -552,6 +579,20 @@ fn validate_color_glyph_branch(shader_dir: &Path) {
     ] {
         if !src.contains(anchor) {
             fail(file, "彩色字形分支", expected, &format!("缺少 `{anchor}`"));
+        }
+    }
+}
+
+fn validate_alpha_channel(shader_dir: &Path) {
+    for (file, anchor) in ALPHA_CHANNEL_ANCHORS {
+        let src = read(&shader_dir.join(file));
+        if !src.contains(anchor) {
+            fail(
+                file,
+                "组 α（draw.clip.w）通道",
+                &format!("包含 `{anchor}`"),
+                "找不到（组 α 只能经 flat 插值器进片元，且只在片元末尾乘一次）",
+            );
         }
     }
 }

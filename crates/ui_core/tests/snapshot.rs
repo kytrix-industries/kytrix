@@ -313,6 +313,98 @@ fn group_opacity_is_a_composite_multiplier_in_the_readback() {
 }
 
 #[test]
+fn palette_group_alpha_is_bit_equal_to_baked_alpha() {
+    use std::time::Duration;
+
+    use ui_core::{
+        math::px,
+        node::builder::NodeBuilder,
+        paint::{
+            color::Color,
+            style::{PaintSpec, Style, StylePatch},
+            style_builder::StyleBuilder,
+        },
+        test_support::app::TestApp,
+    };
+
+    fn placed(x: f32, y: f32, size: f32) -> Style {
+        StyleBuilder::new()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .size(px(size), px(size))
+            .build()
+    }
+
+    fn white() -> PaintSpec {
+        PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        }
+    }
+
+    let _guard = gpu_guard();
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let fade = app.app_mut().signal(0.5_f32);
+    let source = fade;
+    let root = app.app().window(window).expect("窗口").tree().root();
+    {
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        for y in [0.0f32, 150.0] {
+            NodeBuilder::boxed()
+                .style(placed(0.0, y, 100.0))
+                .paint(white())
+                .bind_style(
+                    move |cx: &mut ui_core::node::dependency::ReadCtx<'_>| StylePatch {
+                        opacity: Some(*cx.read(&source)),
+                        ..StylePatch::default()
+                    },
+                )
+                .build(tree, root)
+                .expect("group");
+        }
+        for (x, y, factor) in [(200.0f32, 0.0f32, 0.5f32), (200.0, 150.0, 0.25)] {
+            NodeBuilder::boxed()
+                .style(placed(x, y, 100.0))
+                .paint(PaintSpec {
+                    background: Color::WHITE.with_opacity(factor),
+                    ..PaintSpec::default()
+                })
+                .build(tree, root)
+                .expect("baked sibling");
+        }
+    }
+    app.drain().expect("首帧");
+    let image = app.read_pixels().expect("WARP / Metal 离屏读回");
+    let group_half = pixel(&image, 50, 50);
+    assert!(
+        (i32::from(group_half[3]) - 128).abs() <= 2,
+        "组 α=0.5 必须真的画出半透明白：{group_half:?}"
+    );
+    assert_eq!(
+        channel_span(group_half, pixel(&image, 250, 50)),
+        0,
+        "组 α=0.5 的 palette 通道必须与烘焙 0.5 逐字节一致"
+    );
+
+    assert!(app.app_mut().write(&fade, 0.25));
+    app.advance(Duration::from_millis(16));
+    app.drain().expect("α 变化帧");
+    let image = app.read_pixels().expect("WARP / Metal 离屏读回");
+    let group_quarter = pixel(&image, 50, 50);
+    assert!(
+        (i32::from(group_quarter[3]) - 64).abs() <= 2,
+        "EFFECT_FX 之后组 α=0.25：{group_quarter:?}"
+    );
+    assert_eq!(
+        channel_span(group_quarter, pixel(&image, 250, 200)),
+        0,
+        "EFFECT_FX 之后组 α=0.25 的像素必须等于烘焙 0.25"
+    );
+}
+
+#[test]
 fn clip_content_never_leaks_past_the_rect_clip_boundaries() {
     let _guard = gpu_guard();
     let image = capture(case(SnapshotScene::Clip, SnapshotTheme::Light, 1.0))

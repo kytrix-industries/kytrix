@@ -8,6 +8,7 @@ layout(location = 0) in vec2 v_local_px;
 layout(location = 1) in vec2 v_uv;
 layout(location = 2) flat in uint v_run;
 layout(location = 3) flat in uint v_quad_index;
+layout(location = 4) flat in float v_alpha;
 layout(location = 0) out vec4 out_color;
 
 void main() {
@@ -27,5 +28,5 @@ void main() {
     }
 
     color *= clip_mask(world_px, run.meta.x & 0xFFFFu, (run.meta.x >> 16) & 0xFFu);
-    out_color = apply_gamma(color);
+    out_color = apply_gamma(color * v_alpha);
 }

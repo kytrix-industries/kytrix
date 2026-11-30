@@ -5,6 +5,7 @@ struct VsOut {
     float2 local_px : TEXCOORD0;
     float2 uv : TEXCOORD1;
     nointerpolation uint instance : TEXCOORD2;
+    nointerpolation float alpha : TEXCOORD3;
 };
 
 VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
@@ -37,6 +38,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     o.local_px = world_px - center;
     o.uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance_id + base;
+    o.alpha = draw.clip.w;
     return o;
 }
 
@@ -80,7 +82,7 @@ float4 ps_main(VsOut input) : SV_Target {
     }
 
     color *= clip_mask(world_px, (uint)p.params1.x, (uint)p.params1.w);
-    return apply_gamma(color);
+    return apply_gamma(color * input.alpha);
 }
 
 struct RunVsOut {
@@ -89,6 +91,7 @@ struct RunVsOut {
     float2 uv : TEXCOORD1;
     nointerpolation uint run : TEXCOORD2;
     nointerpolation uint quad_index : TEXCOORD3;
+    nointerpolation float alpha : TEXCOORD4;
 };
 
 RunVsOut vs_run(uint vertex_id : SV_VertexID) {
@@ -127,6 +130,7 @@ RunVsOut vs_run(uint vertex_id : SV_VertexID) {
     o.uv = lerp(quad.uv_lo, quad.uv_hi, uv_t);
     o.run = run_index;
     o.quad_index = quad_index;
+    o.alpha = draw.clip.w;
     return o;
 }
 
@@ -147,5 +151,5 @@ float4 ps_run(RunVsOut input) : SV_Target {
     }
 
     color *= clip_mask(world_px, run.meta.x & 0xFFFFu, (run.meta.x >> 16) & 0xFFu);
-    return apply_gamma(color);
+    return apply_gamma(color * input.alpha);
 }

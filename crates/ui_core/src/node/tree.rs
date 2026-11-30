@@ -811,6 +811,7 @@ pub struct NodeTree {
     dirty_bind: DirtySet,
     dirty_layout: DirtySet,
     dirty_paint: DirtySet,
+    dirty_effect: DirtySet,
     dirty_a11y: DirtySet,
     dirty_settle: DirtySet,
     moved_nodes: DirtySet,
@@ -847,6 +848,7 @@ pub struct NodeTree {
     paint_order_splice_roots: usize,
     paint_full_frames: u64,
     paint_incremental_frames: u64,
+    effect_repaints: u32,
     dirty_scratch: Vec<NodeId>,
     paint_tail: SmallVec<[NodeId; 2]>,
     order_dirty: bool,
@@ -1368,6 +1370,25 @@ impl NodeTree {
     }
     pub(crate) fn mark_paint(&mut self, node: NodeId) -> bool {
         dirty::mark_paint(self, node)
+    }
+    pub(crate) fn try_mark_effect_fx(&mut self, node: NodeId) -> bool {
+        content::try_mark_effect_fx(self, node)
+    }
+    pub(crate) fn clear_effect(&mut self, node: NodeId) -> bool {
+        dirty::clear_effect(self, node)
+    }
+    #[must_use]
+    pub(crate) fn has_effect_work(&self) -> bool {
+        dirty::has_effect_work(self)
+    }
+    pub(crate) fn take_effect_work(&mut self) -> Vec<NodeId> {
+        dirty::take_effect_work(self)
+    }
+    pub(crate) fn note_effect_repaint(&mut self) {
+        self.effect_repaints = self.effect_repaints.saturating_add(1);
+    }
+    pub(crate) fn take_effect_repaints(&mut self) -> usize {
+        usize::try_from(std::mem::take(&mut self.effect_repaints)).unwrap_or(usize::MAX)
     }
     pub(crate) fn mark_paint_without_damage(&mut self, node: NodeId) -> bool {
         dirty::mark_paint_without_damage(self, node)

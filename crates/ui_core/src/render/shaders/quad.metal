@@ -5,6 +5,7 @@ struct QuadVsOut {
     float2 local_px;
     float2 uv;
     uint   instance [[flat]];
+    float  alpha [[flat]];
 };
 
 vertex QuadVsOut vs_main(uint vertex_id [[vertex_id]],
@@ -40,6 +41,7 @@ vertex QuadVsOut vs_main(uint vertex_id [[vertex_id]],
     o.local_px = world_px - center;
     o.uv = mix(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance;
+    o.alpha = root.draw.clip.w;
     return o;
 }
 
@@ -88,7 +90,7 @@ fragment float4 ps_main(QuadVsOut in [[stage_in]],
     }
 
     color *= clip_mask(world_px, uint(p.params1.x), uint(p.params1.w), clips);
-    return apply_gamma(color);
+    return apply_gamma(color * in.alpha);
 }
 
 struct RunVsOut {
@@ -97,6 +99,7 @@ struct RunVsOut {
     float2 uv;
     uint   run [[flat]];
     uint   quad_index [[flat]];
+    float  alpha [[flat]];
 };
 
 vertex RunVsOut vs_run(uint vertex_id [[vertex_id]],
@@ -138,6 +141,7 @@ vertex RunVsOut vs_run(uint vertex_id [[vertex_id]],
     o.uv = mix(quad.uv_lo, quad.uv_hi, uv_t);
     o.run = run_index;
     o.quad_index = quad_index;
+    o.alpha = root.draw.clip.w;
     return o;
 }
 
@@ -164,5 +168,5 @@ fragment float4 ps_run(RunVsOut in [[stage_in]],
     }
 
     color *= clip_mask(world_px, run.meta.x & 0xFFFFu, (run.meta.x >> 16) & 0xFFu, clips);
-    return apply_gamma(color);
+    return apply_gamma(color * in.alpha);
 }

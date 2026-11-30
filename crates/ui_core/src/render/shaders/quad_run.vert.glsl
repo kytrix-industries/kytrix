@@ -7,6 +7,7 @@ layout(location = 0) out vec2 v_local_px;
 layout(location = 1) out vec2 v_uv;
 layout(location = 2) flat out uint v_run;
 layout(location = 3) flat out uint v_quad_index;
+layout(location = 4) flat out float v_alpha;
 
 void main() {
     uint run_index = uint(root.draw.clip.y);
@@ -44,4 +45,5 @@ void main() {
     v_uv = lerp(quad.uv_lo, quad.uv_hi, uv_t);
     v_run = run_index;
     v_quad_index = quad_index;
+    v_alpha = root.draw.clip.w;
 }

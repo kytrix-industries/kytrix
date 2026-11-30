@@ -15,6 +15,47 @@ pub(crate) fn mark_paint(tree: &mut NodeTree, node: NodeId) -> bool {
     tree.touch(node, DirtyFlags::PAINT)
 }
 
+pub(crate) fn mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
+    let NodeTree {
+        arena,
+        dirty_effect,
+        ..
+    } = tree;
+    let Some(target) = arena.get_mut(node) else {
+        return false;
+    };
+    target.dirty.insert(DirtyFlags::EFFECT_FX);
+    dirty_effect.insert(node);
+    true
+}
+
+pub(crate) fn clear_effect(tree: &mut NodeTree, node: NodeId) -> bool {
+    let present = match tree.arena.get_mut(node) {
+        Some(target) => {
+            target.dirty.remove(DirtyFlags::EFFECT_FX);
+            true
+        }
+        None => false,
+    };
+    tree.dirty_effect.remove(node);
+    present
+}
+
+pub(crate) fn has_effect_work(tree: &NodeTree) -> bool {
+    !tree.dirty_effect.is_empty()
+}
+
+pub(crate) fn take_effect_work(tree: &mut NodeTree) -> Vec<NodeId> {
+    let NodeTree {
+        dirty_scratch,
+        dirty_effect,
+        ..
+    } = tree;
+    let mut out = std::mem::take(dirty_scratch);
+    dirty_effect.take_into(&mut out);
+    out
+}
+
 pub(crate) fn mark_paint_without_damage(tree: &mut NodeTree, node: NodeId) -> bool {
     touch_without_damage(tree, node, DirtyFlags::PAINT)
 }

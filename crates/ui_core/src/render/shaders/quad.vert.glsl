@@ -6,6 +6,7 @@
 layout(location = 0) out vec2 v_local_px;
 layout(location = 1) out vec2 v_uv;
 layout(location = 2) flat out uint v_instance;
+layout(location = 3) flat out float v_alpha;
 
 void main() {
     uint base = uint(root.draw.clip.y);
@@ -37,4 +38,5 @@ void main() {
     v_local_px = world_px - center;
     v_uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     v_instance = instance;
+    v_alpha = root.draw.clip.w;
 }

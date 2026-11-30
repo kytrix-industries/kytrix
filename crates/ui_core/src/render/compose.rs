@@ -38,6 +38,8 @@ pub(crate) struct WindowComposer {
     scroll: ScrollTable,
     stats: ComposeStats,
     image_layers: u32,
+    #[cfg(windows)]
+    palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
 }
 
 impl WindowComposer {
@@ -50,6 +52,8 @@ impl WindowComposer {
             scroll: ScrollTable::new(),
             stats: ComposeStats::default(),
             image_layers: u32::MAX,
+            #[cfg(windows)]
+            palette: None,
         }
     }
 
@@ -120,13 +124,28 @@ impl WindowComposer {
         self.scroll.to_payload(scale, &mut scroll_payload);
         let mut scroll_clip = Vec::new();
         self.scroll.viewports_to_payload(&mut scroll_clip);
-        let payload = if full {
+        #[cfg(windows)]
+        let palette_changed = if let Some(update) = &delta.palette {
+            self.palette = Some(std::sync::Arc::clone(&update.values));
+            true
+        } else {
+            false
+        };
+        let mut payload = if full {
             let payload = FramePayload::full(self.encoder.buffer(), scroll_payload, scroll_clip);
             self.encoder.buffer_mut().clear_changes();
             payload
         } else {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
+        #[cfg(windows)]
+        {
+            if palette_changed || full {
+                payload.set_palette(self.palette.clone());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = &mut payload;
         if delta.full {
             self.geometry_uploads.clear();
         }

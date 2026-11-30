@@ -5,6 +5,7 @@ struct GeomVsOut {
     float2 world_px;
     float2 uv;
     float coverage;
+    float  alpha [[flat]];
 };
 
 struct GeomVsInUi {
@@ -25,6 +26,7 @@ inline GeomVsOut geometry_vertex(float2 local, float2 uv, float coverage,
     o.position = float4(to_ndc(o.world_px, root.frame), 0.0, 1.0);
     o.uv = uv;
     o.coverage = coverage * root.frame.params.x;
+    o.alpha = root.draw.clip.w;
     return o;
 }
 
@@ -44,7 +46,7 @@ fragment float4 ps_ui(GeomVsOut in [[stage_in]],
     float coverage = aa_coverage(in.coverage);
     return apply_gamma(root.draw.color0 * coverage *
                        clip_mask(in.world_px, uint(root.draw.clip.x),
-                                 uint(KYTRIX_MAX_CLIP_ITEMS), clips));
+                                 uint(KYTRIX_MAX_CLIP_ITEMS), clips) * in.alpha);
 }
 
 fragment float4 ps_textured_image(GeomVsOut in [[stage_in]],
@@ -55,7 +57,7 @@ fragment float4 ps_textured_image(GeomVsOut in [[stage_in]],
     float4 texel = image_atlas.sample(atlas_sampler, in.uv, 0u);
     float4 color = texel * root.draw.color0;
     return apply_gamma(color * clip_mask(in.world_px, uint(root.draw.clip.x),
-                                         uint(KYTRIX_MAX_CLIP_ITEMS), clips));
+                                         uint(KYTRIX_MAX_CLIP_ITEMS), clips) * in.alpha);
 }
 
 fragment float4 ps_textured_glyph(GeomVsOut in [[stage_in]],
@@ -66,5 +68,5 @@ fragment float4 ps_textured_glyph(GeomVsOut in [[stage_in]],
     float coverage = glyph_atlas.sample(atlas_sampler, in.uv, 0u).r;
     float4 color = root.draw.color0 * coverage;
     return apply_gamma(color * clip_mask(in.world_px, uint(root.draw.clip.x),
-                                         uint(KYTRIX_MAX_CLIP_ITEMS), clips));
+                                         uint(KYTRIX_MAX_CLIP_ITEMS), clips) * in.alpha);
 }

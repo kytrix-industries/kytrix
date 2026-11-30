@@ -351,7 +351,10 @@ fn apply_node_target(
     match target {
         AnimationTarget::Opacity(value) => {
             tree.set_animated_opacity(node, value);
-            let _ = tree.mark_subtree_paint(node);
+            if !tree.try_mark_effect_fx(node) {
+                tree.note_effect_repaint();
+                let _ = tree.mark_subtree_paint(node);
+            }
             true
         }
         AnimationTarget::Fill(color) => {
@@ -603,6 +606,21 @@ mod target_tests {
     }
 
     fn quad_alpha(app: &TestApp, node: crate::node::id::NodeId) -> f32 {
+        let window = app.window_id();
+        let tree = app.app().window(window).expect("window").tree();
+        let effect = tree
+            .chunk_of(node)
+            .map_or(crate::paint::scene::CHUNK_EFFECT_NONE, |chunk| {
+                tree.chunks.chunk_effect(chunk)
+            });
+        let palette = if effect == crate::paint::scene::CHUNK_EFFECT_NONE {
+            1.0
+        } else {
+            tree.chains().palettes().alpha(effect)
+        };
+        if effect != crate::paint::scene::CHUNK_EFFECT_NONE {
+            return palette;
+        }
         let frame = app.rendered().expect("rendered frame");
         let quad = frame
             .quads

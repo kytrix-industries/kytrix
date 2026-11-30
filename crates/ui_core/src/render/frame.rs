@@ -7,6 +7,8 @@ use std::{
 
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
+#[cfg(windows)]
+use crate::render::chain::Palettes;
 use crate::{
     paint::instance::{
         FrameOp, GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES, GeometryDrawGpu, GpuClipEntry, GpuPrimitive,
@@ -50,6 +52,8 @@ pub(crate) struct FramePayload {
     geometry: Vec<GeometryDrawGpu>,
     scroll: Vec<[f32; 2]>,
     scroll_clip: Vec<[i32; 4]>,
+    #[cfg(windows)]
+    palette: Option<Arc<Palettes>>,
 }
 
 impl FramePayload {
@@ -129,6 +133,8 @@ impl FramePayload {
             geometry: buffers.geometry,
             scroll: buffers.scroll,
             scroll_clip: buffers.scroll_clip,
+            #[cfg(windows)]
+            palette: None,
         }
     }
 
@@ -191,6 +197,8 @@ impl FramePayload {
             geometry: buffers.geometry,
             scroll: buffers.scroll,
             scroll_clip: buffers.scroll_clip,
+            #[cfg(windows)]
+            palette: None,
         }
     }
 
@@ -206,6 +214,22 @@ impl FramePayload {
             &mut dropped.quad_chunks,
             self.quad_count,
         );
+        #[cfg(windows)]
+        {
+            if self.palette.is_none() {
+                self.palette = dropped.palette.take();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
+        self.palette = palette;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn palette(&self) -> Option<&Arc<Palettes>> {
+        self.palette.as_ref()
     }
 
     pub(crate) fn chunks(&self) -> &[InstanceChunk] {
@@ -291,6 +315,8 @@ impl FramePayload {
             geometry: Vec::new(),
             scroll: Vec::new(),
             scroll_clip: Vec::new(),
+            #[cfg(windows)]
+            palette: None,
         }
     }
 }
@@ -1142,6 +1168,35 @@ mod tests {
         assert_eq!(frame.buffer_scale, 2, "buffer scale 与 buffer 必须同帧成对");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_dropped_frame_keeps_the_palette_of_the_older_one() {
+        let older_palette = Arc::new(crate::render::chain::Palettes::default());
+        let newer_palette = Arc::new(crate::render::chain::Palettes::default());
+        let mut older = FramePayload::empty();
+        older.set_palette(Some(Arc::clone(&older_palette)));
+        let mut newer = FramePayload::empty();
+        newer.absorb(older);
+        assert!(
+            newer
+                .palette()
+                .is_some_and(|palette| Arc::ptr_eq(palette, &older_palette)),
+            "被吸收帧的 palette 不得丢失"
+        );
+
+        let mut fresh = FramePayload::empty();
+        fresh.set_palette(Some(Arc::clone(&newer_palette)));
+        let mut dropped = FramePayload::empty();
+        dropped.set_palette(Some(Arc::clone(&older_palette)));
+        fresh.absorb(dropped);
+        assert!(
+            fresh
+                .palette()
+                .is_some_and(|palette| Arc::ptr_eq(palette, &newer_palette)),
+            "新帧自己的 palette 优先"
+        );
+    }
+
     fn manual_payload(chunks: &[(u32, &[u8])], count: u32) -> FramePayload {
         FramePayload {
             chunks: chunks
@@ -1165,6 +1220,8 @@ mod tests {
             geometry: Vec::new(),
             scroll: Vec::new(),
             scroll_clip: Vec::new(),
+            #[cfg(windows)]
+            palette: None,
         }
     }
 

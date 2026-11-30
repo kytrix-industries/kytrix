@@ -27,7 +27,7 @@ use crate::{
         style::{Clip, PaintSpec, StylePatch},
     },
     render::{
-        chain::{ChainOwn, Channel, EFFECT_FLAG_HAS_CANVAS, EffectId, EffectNode},
+        chain::{ChainOwn, Channel, EffectId, EffectNode},
         damage::{DamageAccumulator, DamageSummary},
     },
     resources::ResourceCache,
@@ -47,6 +47,7 @@ pub(crate) struct PaintPass<'a> {
     pub canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
     pub scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
     pub scroll_slot_nodes: &'a mut Vec<NodeId>,
+    pub effect_work: &'a [NodeId],
     #[cfg(feature = "test-support")]
     pub log: PaintLog,
 }
@@ -155,6 +156,15 @@ impl PaintPass<'_> {
             group_stack: Vec::new(),
             effect_cache: None,
         };
+        let effect_work = self.effect_work;
+        let effect_updates = if mode.is_full() {
+            for node in effect_work.iter().copied() {
+                context.tree.clear_effect(node);
+            }
+            0
+        } else {
+            apply_effect_updates(&mut context, effect_work)
+        };
         if mode.is_full() {
             context.tree.begin_full_paint();
             let mut clip = ClipContext::default();
@@ -221,6 +231,11 @@ impl PaintPass<'_> {
             .note_paint_frame(context.mode.is_full(), visited);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_paint_counts(visited, emitted);
+        let effect_repaints = context.tree.take_effect_repaints();
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_effect_work(effect_updates, effect_repaints);
+        #[cfg(not(feature = "perf-probe"))]
+        let _ = (effect_updates, effect_repaints);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_order_work(
             order_splices,
@@ -655,6 +670,7 @@ struct GroupFrame {
     self_overlap: bool,
     canvas: bool,
     overlap: bool,
+    baked: bool,
     complete: bool,
 }
 
@@ -796,25 +812,35 @@ fn paint_node_emit(
         .map_or(ChainId::NONE, |slot| slot.chain);
     let plain = state.opacity == 1.0 && previous_chain == ChainId::NONE;
     let mut group = false;
-    let (chain, effect, layer_pass, in_layer, alpha) = if plain {
+    let (chain, effect, palette, in_layer, alpha) = if plain {
         (ChainId::NONE, EffectId::NONE, false, false, 1.0)
     } else {
         let node = context.tree.id_of_slot(slot);
         let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        let chain = resolve_chain(context, node, input.chain, alpha_local);
+        let palette_candidate =
+            crate::render::chain::LAYER_PASS && !input.in_layer && !state.needs_screen_bake;
+        let chain = resolve_chain(context, node, input.chain, alpha_local, palette_candidate);
         let effect = context.tree.chains().chain_effect(chain);
-        let (effect_alpha, layer_pass) = context.effect_alpha(effect);
+        let (effect_alpha, palette) = context.effect_alpha(effect);
+        let palette = palette && !state.needs_screen_bake;
         let in_layer = input.in_layer || effect_alpha.channel.is_layer();
-        let alpha = if in_layer && !layer_pass {
+        let alpha = if palette {
+            1.0
+        } else if in_layer {
             state.opacity
         } else {
             effect_alpha.content()
         };
         group = alpha_local != 1.0 && context.mode.is_full();
-        (chain, effect, layer_pass, in_layer, alpha)
+        (chain, effect, palette, in_layer, alpha)
     };
     let stamp = state.opacity;
+    let effect_index = if palette {
+        context.tree.chains().chain_effect_index(chain)
+    } else {
+        crate::paint::scene::CHUNK_EFFECT_NONE
+    };
     if !hidden {
         if context.mode.is_full()
             && let Some(render) = context.tree.render_slots.get_mut(slot.index() as usize)
@@ -832,6 +858,10 @@ fn paint_node_emit(
                 .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
         if group {
             start_group(context, effect, total);
+        }
+        if state.needs_screen_bake {
+            note_baked_group_content(context);
+            clear_palette_ancestors(context, effect);
         }
         if let Some(geometry) = state.geometry {
             let node = context.tree.id_of_slot(slot);
@@ -856,11 +886,21 @@ fn paint_node_emit(
                 let node = context.tree.id_of_slot(slot);
                 note_reusable_chunk_ops(context, node, total);
             }
-            if context.mode.is_full()
-                && let Some(head) = state.chunk_head
-            {
-                for chunk in context.tree.chunks.chain(head) {
-                    context.order.push(chunk);
+            if let Some(head) = state.chunk_head {
+                if state.needs_screen_bake {
+                    if context.mode.is_full() {
+                        for chunk in context.tree.chunks.chain(head) {
+                            context.order.push(chunk);
+                        }
+                    }
+                } else {
+                    let chunks: SmallVec<[ChunkId; 4]> = context.tree.chunks.chain(head).collect();
+                    for chunk in chunks {
+                        if context.mode.is_full() {
+                            context.order.push(chunk);
+                        }
+                        set_chunk_effect(context, chunk, effect_index);
+                    }
                 }
             }
             #[cfg(feature = "test-support")]
@@ -893,6 +933,7 @@ fn paint_node_emit(
                 stamp,
                 chain,
                 popup_scale,
+                effect_index,
             )?;
         }
     }
@@ -929,7 +970,7 @@ fn paint_node_emit(
         child_slot_offset = own;
         child_boundary = clip.rects.len();
     }
-    let child_in_layer = in_layer && !layer_pass;
+    let child_in_layer = in_layer && !palette;
     Ok(Some(NodePaintOutput {
         children_range,
         child: NodePaintInput {
@@ -976,6 +1017,40 @@ fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), E
         }
     }
     Ok(())
+}
+
+fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usize {
+    let mut updates = 0usize;
+    for node in work.iter().copied() {
+        context.tree.clear_effect(node);
+        let ctx = ancestor_paint_ctx(context, node);
+        if ctx.display_none || ctx.hidden {
+            continue;
+        }
+        let chain = context
+            .tree
+            .render_slots
+            .get(node.index() as usize)
+            .map_or(ChainId::NONE, |slot| slot.chain);
+        let effect = context.tree.chains().chain_effect(chain);
+        let Some(bounds) = context
+            .tree
+            .chains()
+            .effect_node(effect)
+            .map(|effect| effect.content_bounds_local)
+        else {
+            continue;
+        };
+        if !bounds.is_empty() {
+            context.damage.push_logical(
+                bounds.translate(ctx.input.total),
+                physical_px(1.0),
+                ctx.clip.covering,
+            );
+        }
+        updates = updates.saturating_add(1);
+    }
+    updates
 }
 
 fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx {
@@ -1034,7 +1109,15 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         input.inherited_scale = scale;
         let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        input.chain = resolve_chain(context, current, input.chain, alpha_local);
+        let palette_candidate =
+            crate::render::chain::LAYER_PASS && !input.in_layer && !state.needs_screen_bake;
+        input.chain = resolve_chain(
+            context,
+            current,
+            input.chain,
+            alpha_local,
+            palette_candidate,
+        );
         input.in_layer |= context.tree.chains().chain_layer(input.chain);
         if let Some(own) = state.scroll {
             let viewport = clip.covering.unwrap_or_else(|| {
@@ -1092,6 +1175,7 @@ fn resolve_chain(
     node: NodeId,
     parent_chain: ChainId,
     alpha_local: f32,
+    palette_candidate: bool,
 ) -> ChainId {
     let previous = context
         .tree
@@ -1118,7 +1202,13 @@ fn resolve_chain(
             reset_cache = chains.set_effect_alpha(existing, alpha_local);
             (previous, false)
         } else if alpha_local != 1.0 {
-            let effect = chains.alloc_effect(EffectNode::new(parent_effect, alpha_local, 0));
+            let flags = if palette_candidate {
+                crate::render::chain::EFFECT_FLAG_LAYER_PASS
+                    | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE
+            } else {
+                0
+            };
+            let effect = chains.alloc_effect(EffectNode::new(parent_effect, alpha_local, flags));
             reset_cache = true;
             let chain = chains.extend_chain(
                 parent_chain,
@@ -1160,8 +1250,42 @@ fn start_group(context: &mut PaintContext<'_>, effect: EffectId, origin: Logical
         self_overlap: false,
         canvas: false,
         overlap: false,
+        baked: false,
         complete: context.mode.is_full(),
     });
+}
+
+fn note_baked_group_content(context: &mut PaintContext<'_>) {
+    for frame in context.group_stack.iter_mut() {
+        frame.baked = true;
+    }
+}
+
+fn clear_palette_ancestors(context: &mut PaintContext<'_>, effect: EffectId) {
+    let mut effects: SmallVec<[EffectId; 8]> = SmallVec::new();
+    {
+        let chains = context.tree.chains();
+        let mut cursor = effect;
+        let mut depth = 0u8;
+        while depth < crate::render::chain::MAX_CHAIN_DEPTH {
+            let Some(node) = chains.effect_node(cursor) else {
+                break;
+            };
+            effects.push(cursor);
+            cursor = node.parent;
+            depth = depth.saturating_add(1);
+        }
+    }
+    let chains = context.tree.chains_mut();
+    for id in effects {
+        chains.clear_palette_subtree(id);
+    }
+}
+
+fn set_chunk_effect(context: &mut PaintContext<'_>, id: ChunkId, effect: u32) {
+    if context.tree.chunks.set_chunk_effect(id, effect) {
+        context.tree.chunks.bump_version(id);
+    }
 }
 
 fn judge_channel(frame: &GroupFrame) -> Channel {
@@ -1182,11 +1306,23 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         return;
     }
     let channel = judge_channel(&frame);
-    let flags = if frame.canvas {
-        EFFECT_FLAG_HAS_CANVAS
+    let previous_flags = context
+        .tree
+        .chains()
+        .effect_node(frame.effect)
+        .map_or(0, |node| node.flags);
+    let layer_pass = previous_flags & crate::render::chain::EFFECT_FLAG_LAYER_PASS;
+    let palette_subtree = if layer_pass != 0 && !frame.baked {
+        crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE
     } else {
         0
     };
+    let flags = if frame.canvas {
+        crate::render::chain::EFFECT_FLAG_HAS_CANVAS
+    } else {
+        0
+    } | layer_pass
+        | palette_subtree;
     let switched = context
         .tree
         .chains_mut()
@@ -1453,6 +1589,7 @@ fn rebuild_chunk(
     stamp: f32,
     chain: ChainId,
     popup_scale: Option<PopupScale>,
+    effect: u32,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
     #[cfg(feature = "test-support")]
@@ -1668,6 +1805,7 @@ fn rebuild_chunk(
         });
         context.tree.chunks.set_flags(id, flags);
         context.tree.chunks.set_chain(id, chain);
+        set_chunk_effect(context, id, effect);
         context
             .tree
             .chunks
@@ -3270,6 +3408,7 @@ mod tests {
                 canvas_text: &self.canvas_text,
                 scroll_slots: &mut self.scroll_slots,
                 scroll_slot_nodes: &mut self.scroll_slot_nodes,
+                effect_work: &[],
                 #[cfg(feature = "test-support")]
                 log: crate::test_support::record::PaintLog::default(),
             };
@@ -3285,6 +3424,7 @@ mod tests {
         fn try_paint_incremental(
             &mut self,
             dirty: &[crate::node::id::NodeId],
+            effect_work: &[crate::node::id::NodeId],
         ) -> Result<super::PaintReport, crate::error::EngineError> {
             self.damage.reset(self.scale);
             let geometry = &self.geometry;
@@ -3304,6 +3444,7 @@ mod tests {
                 canvas_text: &self.canvas_text,
                 scroll_slots: &mut self.scroll_slots,
                 scroll_slot_nodes: &mut self.scroll_slot_nodes,
+                effect_work,
                 #[cfg(feature = "test-support")]
                 log: crate::test_support::record::PaintLog::default(),
             };
@@ -3313,7 +3454,7 @@ mod tests {
         }
 
         fn paint_incremental(&mut self, dirty: &[crate::node::id::NodeId]) -> super::PaintReport {
-            self.try_paint_incremental(dirty)
+            self.try_paint_incremental(dirty, &[])
                 .expect("incremental paint")
         }
 
@@ -3323,7 +3464,11 @@ mod tests {
             self.removed_chunks.extend(removed);
             let _ = self.tree.take_order_dirty();
             let dirty = self.tree.take_paint_work();
-            let report = self.paint_incremental(&dirty);
+            let effect_work = self.tree.take_effect_work();
+            let report = self
+                .try_paint_incremental(&dirty, &effect_work)
+                .expect("incremental paint");
+            self.tree.recycle(effect_work);
             self.tree.recycle(dirty);
             self.removed_chunks.clear();
             report
@@ -3388,6 +3533,38 @@ mod tests {
             .chunk_primitives(chunk)
             .expect("存在")
             .to_vec()
+    }
+
+    fn palette_alpha_of(harness: &Harness, node: crate::node::id::NodeId) -> f32 {
+        let effect = harness
+            .tree
+            .chunk_of(node)
+            .map_or(crate::paint::scene::CHUNK_EFFECT_NONE, |chunk| {
+                harness.scene().chunk_effect(chunk)
+            });
+        if effect == crate::paint::scene::CHUNK_EFFECT_NONE {
+            1.0
+        } else {
+            harness.tree.chains().palettes().alpha(effect)
+        }
+    }
+
+    fn group_faded(
+        harness: &Harness,
+        node: crate::node::id::NodeId,
+        color: Color,
+        alpha: f32,
+    ) -> Color {
+        if palette_alpha_of(harness, node) == 1.0 {
+            color.with_opacity(alpha)
+        } else {
+            color
+        }
+    }
+
+    fn group_alpha_total(harness: &Harness, node: crate::node::id::NodeId, alpha: f32) -> f32 {
+        let palette = palette_alpha_of(harness, node);
+        if palette == 1.0 { alpha } else { palette }
     }
 
     fn damage_covers(rects: &[DeviceRect], target: DeviceRect) -> bool {
@@ -5707,9 +5884,10 @@ mod tests {
         };
         assert_eq!(
             *fill,
-            background_fill.with_opacity(0.5),
+            group_faded(&h, node, background_fill, 0.5),
             "组 opacity 必须照乘到 run 背景色（背景不被 foreground 覆盖，但 opacity 是组级属性）"
         );
+        assert_eq!(group_alpha_total(&h, node, 0.5), 0.5);
         let glyph_colors: Vec<Color> = primitives
             .iter()
             .filter_map(|primitive| match primitive {
@@ -5719,7 +5897,7 @@ mod tests {
             .collect();
         assert_eq!(
             glyph_colors,
-            vec![Color::BLACK.with_opacity(0.5)],
+            vec![group_faded(&h, node, Color::BLACK, 0.5)],
             "组 opacity 同时照乘到字形色"
         );
     }
@@ -7014,7 +7192,7 @@ mod tests {
         let primitives = chunk_primitives(&h, group);
         assert_eq!(
             shadow_of(&primitives).color,
-            Color::BLACK.with_opacity(0.5),
+            group_faded(&h, group, Color::BLACK, 0.5),
             "阴影色乘父的有效不透明度"
         );
         let gradient = primitives
@@ -7027,8 +7205,8 @@ mod tests {
                 _ => None,
             })
             .expect("渐变 quad");
-        assert_eq!(gradient.from, Color::WHITE.with_opacity(0.5));
-        assert_eq!(gradient.to, Color::BLACK.with_opacity(0.5));
+        assert_eq!(gradient.from, group_faded(&h, group, Color::WHITE, 0.5));
+        assert_eq!(gradient.to, group_faded(&h, group, Color::BLACK, 0.5));
         let border = primitives
             .iter()
             .find_map(|primitive| match primitive {
@@ -7039,7 +7217,8 @@ mod tests {
                 _ => None,
             })
             .expect("边框 quad");
-        assert_eq!(border.color, Color::BLACK.with_opacity(0.5));
+        assert_eq!(border.color, group_faded(&h, group, Color::BLACK, 0.5));
+        assert_eq!(group_alpha_total(&h, group, 0.5), 0.5, "组 α 只施加一次");
 
         let child_primitives = chunk_primitives(&h, child);
         assert!(
@@ -7058,9 +7237,10 @@ mod tests {
                 _ => None,
             })
             .expect("子节点的背景 quad");
+        assert_eq!(fill, group_faded(&h, child, Color::WHITE, 0.25));
         assert_eq!(
-            fill,
-            Color::WHITE.with_opacity(0.25),
+            group_alpha_total(&h, child, 0.25),
+            0.25,
             "子图元 = 父 0.5 × 子 0.5 = 0.25"
         );
     }
@@ -7181,22 +7361,22 @@ mod tests {
 
         assert_eq!(
             text_color_of(&h),
-            Color::BLACK.with_opacity(0.5),
+            group_faded(&h, text, Color::BLACK, 0.5),
             "文本色级联"
         );
         assert_eq!(
             modulation_of(&h),
-            Color::WHITE.with_opacity(0.5),
+            group_faded(&h, image_node, Color::WHITE, 0.5),
             "图片调制色级联"
         );
         assert_eq!(
             geometry_color_of(&h),
-            Color::WHITE.with_opacity(0.5),
+            group_faded(&h, geometry, Color::WHITE, 0.5),
             "`GeometryDraw.color` 级联（与 Canvas 不同，几何色由引擎给定）"
         );
         assert_eq!(
             ring_border_of(&h).color,
-            Color::BLACK.with_opacity(0.5),
+            group_faded(&h, focus, Color::BLACK, 0.5),
             "焦点环边框色级联"
         );
 
@@ -7277,7 +7457,8 @@ mod tests {
                 _ => None,
             })
             .expect("group a quad");
-        assert_eq!(group_fill, Color::WHITE.with_opacity(0.25));
+        assert_eq!(group_fill, group_faded(&h, group_a, Color::WHITE, 0.25));
+        assert_eq!(group_alpha_total(&h, group_a, 0.25), 0.25);
         let child_fill = chunk_primitives(&h, child_a)
             .iter()
             .find_map(|primitive| match primitive {
@@ -7288,11 +7469,8 @@ mod tests {
                 _ => None,
             })
             .expect("child a quad");
-        assert_eq!(
-            child_fill,
-            Color::WHITE.with_opacity(0.25),
-            "子节点继承 0.25（父调光在增量路径上同样级联）"
-        );
+        assert_eq!(child_fill, group_faded(&h, child_a, Color::WHITE, 0.25));
+        assert_eq!(group_alpha_total(&h, child_a, 0.25), 0.25);
 
         let _ = h
             .tree
@@ -7392,20 +7570,31 @@ mod tests {
             damage_covers(&damage, overflow),
             "父盒外的子节点背景必须进 damage：{damage:?}"
         );
-        assert!(
-            h.tree
-                .chunk_of(group)
-                .and_then(|chunk| h.scene().chunk_primitives(chunk))
-                .is_some_and(<[Primitive]>::is_empty),
-            "组 chunk 必须保留分配但清空图元（空 chunk 留在绘制序）"
-        );
-        assert!(
-            h.tree
-                .chunk_of(child)
-                .and_then(|chunk| h.scene().chunk_primitives(chunk))
-                .is_some_and(<[Primitive]>::is_empty),
-            "子 chunk 必须保留分配但清空图元"
-        );
+        let group_palette = palette_alpha_of(&h, group);
+        let group_primitives_empty = h
+            .tree
+            .chunk_of(group)
+            .and_then(|chunk| h.scene().chunk_primitives(chunk))
+            .is_some_and(<[Primitive]>::is_empty);
+        let child_primitives_empty = h
+            .tree
+            .chunk_of(child)
+            .and_then(|chunk| h.scene().chunk_primitives(chunk))
+            .is_some_and(<[Primitive]>::is_empty);
+        if group_palette == 1.0 {
+            assert!(
+                group_primitives_empty,
+                "组 chunk 必须保留分配但清空图元（空 chunk 留在绘制序）"
+            );
+            assert!(child_primitives_empty, "子 chunk 必须保留分配但清空图元");
+        } else {
+            assert_eq!(group_palette, 0.0, "淡出到 0 ⇒ palette α = 0");
+            assert_eq!(palette_alpha_of(&h, child), 0.0, "子树同上");
+            assert!(
+                !group_primitives_empty && !child_primitives_empty,
+                "Linear 组 α=0 仍发射（INV-A6：颜色乘 0，不丢 chunk）"
+            );
+        }
     }
 
     #[test]
@@ -7687,15 +7876,27 @@ mod tests {
         }
 
         fn alpha_of(
+            app: &TestApp,
             record: &crate::test_support::record::FrameRecord,
             node: crate::node::id::NodeId,
         ) -> Option<f32> {
             let frame = record.frame.as_ref()?;
-            frame
+            let recorded = frame
                 .quads
                 .iter()
                 .find(|quad| quad.node == node)
-                .map(|quad| quad.fill.to_array()[3])
+                .map(|quad| quad.fill.to_array()[3])?;
+            let window = app.window_id();
+            let tree = app.app().window(window)?.tree();
+            let palette = tree.chunk_of(node).map_or(1.0, |chunk| {
+                let effect = tree.chunks.chunk_effect(chunk);
+                if effect == crate::paint::scene::CHUNK_EFFECT_NONE {
+                    1.0
+                } else {
+                    tree.chains().palettes().alpha(effect)
+                }
+            });
+            Some(recorded * palette)
         }
 
         #[test]
@@ -7733,9 +7934,9 @@ mod tests {
             };
 
             let first = app.drain().expect("首帧").clone();
-            assert_eq!(alpha_of(&first, group), Some(1.0), "初始不透明");
-            assert_eq!(alpha_of(&first, child), Some(1.0));
-            assert_eq!(alpha_of(&first, sibling), Some(1.0));
+            assert_eq!(alpha_of(&app, &first, group), Some(1.0), "初始不透明");
+            assert_eq!(alpha_of(&app, &first, child), Some(1.0));
+            assert_eq!(alpha_of(&app, &first, sibling), Some(1.0));
 
             app.app_mut()
                 .animate_values(
@@ -7753,8 +7954,8 @@ mod tests {
                 .expect("动画注册");
             app.advance(Duration::from_millis(50));
             let middle = app.drain().expect("淡出中帧").clone();
-            let group_alpha = alpha_of(&middle, group).expect("组 quad 仍在");
-            let child_alpha = alpha_of(&middle, child).expect("子 quad 仍在");
+            let group_alpha = alpha_of(&app, &middle, group).expect("组 quad 仍在");
+            let child_alpha = alpha_of(&app, &middle, child).expect("子 quad 仍在");
             assert!(
                 (group_alpha - 0.5).abs() < 0.01,
                 "50% 进度 ⇒ 组根 quad 半透明（实测 {group_alpha}）"
@@ -7763,13 +7964,25 @@ mod tests {
                 (child_alpha - 0.5).abs() < 0.01,
                 "子节点继承组的不透明度（实测 {child_alpha}）"
             );
-            assert_eq!(alpha_of(&middle, sibling), Some(1.0), "兄弟组不受影响");
+            assert_eq!(
+                alpha_of(&app, &middle, sibling),
+                Some(1.0),
+                "兄弟组不受影响"
+            );
 
             app.advance(Duration::from_millis(60));
             let done = app.drain().expect("淡出结束帧").clone();
-            assert_eq!(alpha_of(&done, group), None, "淡到 0 后组不再产生图元");
-            assert_eq!(alpha_of(&done, child), None, "子树同上");
-            assert_eq!(alpha_of(&done, sibling), Some(1.0), "兄弟组仍然不透明");
+            assert_eq!(
+                alpha_of(&app, &done, group),
+                Some(0.0),
+                "淡到 0 后组完全透明"
+            );
+            assert_eq!(alpha_of(&app, &done, child), Some(0.0), "子树同上");
+            assert_eq!(
+                alpha_of(&app, &done, sibling),
+                Some(1.0),
+                "兄弟组仍然不透明"
+            );
 
             let group_bounds = app
                 .app()
@@ -8096,10 +8309,11 @@ mod tests {
                     "所有后代 chunk 必须重发射"
                 );
             }
-            let alpha = quad_alpha(&chunk_primitives(&h, grandchild)).expect("grandchild quad");
+            let alpha = quad_alpha(&chunk_primitives(&h, grandchild)).expect("grandchild quad")
+                * palette_alpha_of(&h, grandchild);
             assert!(
                 (alpha - 0.5).abs() < 0.02,
-                "逐图元 α 必须继承容器 opacity（实测 {alpha}）"
+                "组 α 必须级联到后代（实测 {alpha}）"
             );
         }
 
@@ -8745,8 +8959,9 @@ mod tests {
             );
             assert_eq!(
                 solid_fill(&chunk_primitives(&h, group)),
-                Color::WHITE.with_opacity(0.5)
+                group_faded(&h, group, Color::WHITE, 0.5)
             );
+            assert_eq!(group_alpha_total(&h, group, 0.5), 0.5);
 
             let _ = h.tree.set_style_patch_for_test(
                 group,
@@ -8765,8 +8980,9 @@ mod tests {
             assert_eq!(alpha_of(&h, group).content(), 0.25);
             assert_eq!(
                 solid_fill(&chunk_primitives(&h, group)),
-                Color::WHITE.with_opacity(0.25)
+                group_faded(&h, group, Color::WHITE, 0.25)
             );
+            assert_eq!(group_alpha_total(&h, group, 0.25), 0.25);
         }
 
         #[test]
@@ -8803,9 +9019,10 @@ mod tests {
             assert_eq!(inner_alpha.content(), 0.25, "A16: 0.5 × 0.5 = 0.25");
             assert_eq!(
                 solid_fill(&chunk_primitives(&h, inner)),
-                Color::WHITE.with_opacity(0.25),
-                "Linear 组用 palette α_content 发射期乘一次（逐图元数学等价）"
+                group_faded(&h, inner, Color::WHITE, 0.25),
+                "组 α 只施加一次（发射期烘焙或 palette 通道）"
             );
+            assert_eq!(group_alpha_total(&h, inner, 0.25), 0.25, "A16: 0.25");
         }
 
         #[test]
@@ -8867,8 +9084,13 @@ mod tests {
             assert_eq!(layer_alpha.composite(), 0.25, "A11: 合成 α = 0.5 × 0.5");
             assert_eq!(
                 solid_fill(&chunk_primitives(&h, layer)),
-                Color::WHITE.with_opacity(0.25),
-                "P4b-1 layer_pass=false：Layer 组内容仍按现状逐图元 α 发射"
+                group_faded(&h, layer, Color::WHITE, 0.25),
+                "Layer 组内容按层 α 合成或被 palette 通道施加一次"
+            );
+            assert_eq!(
+                group_alpha_total(&h, layer, 0.25),
+                0.25,
+                "A11: 0.5 × 0.5 = 0.25"
             );
         }
 
@@ -8892,7 +9114,7 @@ mod tests {
                 .expect("effect");
             assert_eq!(effect.channel, Channel::Layer, "含 Canvas 的组强制 Layer");
             assert!(effect.has_canvas());
-            assert!(!effect.layer_pass(), "P4b-1 的层离屏通道未落地");
+            assert_eq!(effect.layer_pass(), crate::render::chain::LAYER_PASS);
             assert_eq!(
                 alpha_of(&h, group).content(),
                 1.0,
@@ -8900,9 +9122,10 @@ mod tests {
             );
             assert_eq!(
                 solid_fill(&chunk_primitives(&h, group)),
-                Color::WHITE.with_opacity(0.5),
-                "P4b-1 layer_pass=false：现状逐图元 α 保留（R-22 过渡）"
+                group_faded(&h, group, Color::WHITE, 0.5),
+                "组内 quad 的 α 只经唯一通道施加一次"
             );
+            assert_eq!(group_alpha_total(&h, group, 0.5), 0.5);
             let _ = node;
         }
 
@@ -9017,6 +9240,201 @@ mod tests {
         }
 
         #[test]
+        fn an_intermediate_group_alpha_change_only_touches_the_palette() {
+            let mut h = Harness::new();
+            let group = fade_group(&mut h, 0.5);
+            h.paint();
+            let chain = h.tree.render_slots[group.index() as usize].chain;
+            let effect = h.tree.chains().chain_effect(chain);
+            let chunk = h.tree.chunk_of(group).expect("chunk");
+            let version = chunk_version(&h, chunk);
+            let bounds = h
+                .tree
+                .chains()
+                .effect_node(effect)
+                .expect("effect")
+                .content_bounds_local;
+            assert!(!bounds.is_empty());
+
+            assert!(h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.25),
+                    ..StylePatch::default()
+                }
+            ));
+            assert!(h.tree.has_effect_work(), "α 数值变 ⇒ EFFECT_FX 工作");
+            assert!(!h.tree.has_paint_work(), "α 数值变不得标 PAINT");
+
+            let report = h.paint_incremental_work();
+            assert_eq!(report.rebuilt, 0, "EFFECT_FX 帧零重发射");
+            assert!(
+                report.damage.rects > 0,
+                "EFFECT_FX 帧必须产生组 bounds 的 damage"
+            );
+            assert_eq!(chunk_version(&h, chunk), version, "chunk 版本不变");
+            assert_eq!(
+                h.tree.chains().chain_effect(chain),
+                effect,
+                "effect id 与 chain 都稳定"
+            );
+            assert_eq!(
+                h.tree.chains().effect_alpha(effect).local,
+                0.25,
+                "EffectNode.alpha_local 原地更新"
+            );
+            assert_eq!(palette_alpha_of(&h, group), 0.25, "palette 条目重建");
+            assert!(!h.tree.has_effect_work(), "工作项排空");
+        }
+
+        #[test]
+        fn a_large_group_fast_alpha_frame_re_encodes_no_instance() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let group = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 200.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("group");
+            let mut children = Vec::new();
+            for index in 0..64 {
+                let child = NodeBuilder::boxed()
+                    .style(fixed_style(10.0, 10.0))
+                    .paint(with_white())
+                    .build(&mut h.tree, group)
+                    .expect("child");
+                let _ = h.tree.set_layout_for_test(
+                    child,
+                    crate::node::tree::LayoutBox {
+                        bounds: LogicalRect::new(
+                            px((index % 8) as f32 * 10.0),
+                            px((index / 8) as f32 * 10.0),
+                            px(10.0),
+                            px(10.0),
+                        ),
+                        border: crate::math::LogicalEdges::ZERO,
+                    },
+                );
+                children.push(child);
+            }
+            let _ = h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                },
+            );
+            layout_all(&mut h.tree);
+            h.paint();
+            let chain = h.tree.render_slots[group.index() as usize].chain;
+            let effect = h.tree.chains().chain_effect(chain);
+            assert!(
+                h.tree
+                    .chains()
+                    .effect_node(effect)
+                    .expect("effect")
+                    .palette_subtree(),
+                "纯 Quad 组必须整棵子树走 palette"
+            );
+
+            assert!(h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.25),
+                    ..StylePatch::default()
+                }
+            ));
+            assert!(!h.tree.has_paint_work(), "后代不得被标 PAINT");
+            let report = h.paint_incremental_work();
+            assert_eq!(report.rebuilt, 0, "快通道帧零重发射");
+            for child in &children {
+                assert!(
+                    !chunk_primitives(&h, *child).is_empty(),
+                    "子 chunk 保留（不重发射）"
+                );
+            }
+            assert_eq!(palette_alpha_of(&h, group), 0.25);
+            assert_eq!(
+                palette_alpha_of(&h, children[0]),
+                0.25,
+                "后代同一条 palette 值"
+            );
+        }
+
+        #[test]
+        fn alpha_crossing_one_stays_a_structure_change() {
+            let mut h = Harness::new();
+            let group = fade_group(&mut h, 0.5);
+            h.paint();
+            assert!(
+                h.tree
+                    .set_style_patch_for_test(group, StylePatch::default())
+            );
+            assert!(!h.tree.has_effect_work(), "α 回到 1.0 不走 EFFECT_FX");
+            assert!(h.tree.has_paint_work(), "α 跨 1.0 ⇒ PAINT 子树");
+            let report = h.paint_incremental_work();
+            assert!(report.rebuilt >= 1, "组拆解必须重发射");
+            assert_eq!(
+                h.tree.render_slots[group.index() as usize].chain,
+                ChainId::NONE,
+                "组消失后 chain 归零"
+            );
+        }
+
+        #[test]
+        fn a_group_with_screen_baked_content_never_takes_the_fast_path() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let group = NodeBuilder::boxed()
+                .style(fixed_style(100.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("group");
+            let geometry_id = h.geometry.insert(long_geometry(3)).expect("几何");
+            let geometry = NodeBuilder::geometry(geometry_id)
+                .style(fixed_style(30.0, 30.0))
+                .build(&mut h.tree, group)
+                .expect("geometry");
+            layout_all(&mut h.tree);
+            let _ = h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                },
+            );
+            for node in [group, geometry] {
+                let _ = h.tree.set_layout_for_test(
+                    node,
+                    crate::node::tree::LayoutBox {
+                        bounds: LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+                        border: crate::math::LogicalEdges::ZERO,
+                    },
+                );
+            }
+            let _ = h.paint();
+            let chain = h.tree.render_slots[group.index() as usize].chain;
+            let effect = h.tree.chains().chain_effect(chain);
+            assert!(
+                !h.tree
+                    .chains()
+                    .effect_node(effect)
+                    .expect("effect")
+                    .palette_subtree(),
+                "组内含 screen-baked chunk ⇒ palette 不在整棵子树生效"
+            );
+            let _ = h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.25),
+                    ..StylePatch::default()
+                },
+            );
+            assert!(!h.tree.has_effect_work(), "不得走 EFFECT_FX 快通道");
+            assert!(h.tree.has_paint_work(), "含烘焙内容的组 α 变化仍走 PAINT");
+        }
+
+        #[test]
         fn a_popup_opacity_multiplies_into_the_group_alpha() {
             let mut h = Harness::new();
             let root = h.tree.root();
@@ -9049,7 +9467,12 @@ mod tests {
             assert_eq!(alpha_of(&h, node).local, 0.25, "A15: 双 α 源相乘");
             assert_eq!(
                 solid_fill(&chunk_primitives(&h, node)),
-                Color::WHITE.with_opacity(0.25)
+                group_faded(&h, node, Color::WHITE, 0.25)
+            );
+            assert_eq!(
+                group_alpha_total(&h, node, 0.25),
+                0.25,
+                "A15: 0.25 只施加一次"
             );
         }
     }

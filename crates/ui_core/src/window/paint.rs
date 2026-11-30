@@ -90,6 +90,7 @@ pub(crate) fn paint_frame(
         && !epoch_full
         && !structure_changed
         && !window.needs_node_repaint()
+        && !window.tree.has_effect_work()
         && window.scroll_slots.len() > 1
     {
         refresh_scroll_offsets(window)
@@ -133,6 +134,7 @@ pub(crate) fn paint_frame(
                 full = true;
             }
             let dirty = window.tree.take_paint_work();
+            let effect_work = window.tree.take_effect_work();
             let focus = FocusPaint {
                 target: window.paint_target(),
                 visible: window.is_active() && window.focus_record().visible(),
@@ -151,6 +153,7 @@ pub(crate) fn paint_frame(
                 canvas_text,
                 scroll_slots: &mut window.scroll_slots,
                 scroll_slot_nodes: &mut window.scroll_slot_nodes,
+                effect_work: &effect_work,
                 #[cfg(feature = "test-support")]
                 log: PaintLog::default(),
             };
@@ -163,6 +166,7 @@ pub(crate) fn paint_frame(
                     pass.run_incremental(&dirty)?
                 }
             };
+            window.tree.recycle(effect_work);
             window.tree.recycle(dirty);
             full_paint = full;
             paint_report
@@ -336,7 +340,7 @@ fn compose_inline(
 }
 
 pub(crate) fn needs_node_repaint(window: &Window) -> bool {
-    window.tree.has_paint_work()
+    window.tree.has_paint_work() || window.tree.has_effect_work()
 }
 
 #[cfg(feature = "test-support")]

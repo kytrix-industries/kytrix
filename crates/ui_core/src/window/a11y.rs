@@ -123,6 +123,7 @@ pub(crate) fn a11y_only_frame(window: &Window) -> bool {
     a11y_pending(window)
         && !window.tree.has_layout_work()
         && !window.tree.has_paint_work()
+        && !window.tree.has_effect_work()
         && !window.tree.has_bind_work()
         && !window.full_damage_pending
         && window.pending_damage.is_none()

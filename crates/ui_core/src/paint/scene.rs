@@ -12,6 +12,8 @@ pub(crate) const MAX_CLIP_DEPTH: u8 = 8;
 
 pub(crate) const CHUNK_RETIRE_FRAMES: u32 = 3;
 
+pub(crate) const CHUNK_EFFECT_NONE: u32 = u32::MAX;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PrimitiveBuffer {
     primitives: Vec<Primitive>,
@@ -238,6 +240,7 @@ pub struct ChunkStore {
     slots: Vec<Chunk>,
     generations: Vec<u32>,
     live: Vec<bool>,
+    effects: Vec<u32>,
     free: Vec<u32>,
     pending_free: Vec<(u32, u32)>,
     frame: u32,
@@ -259,6 +262,7 @@ impl ChunkStore {
             slots: Vec::new(),
             generations: Vec::new(),
             live: Vec::new(),
+            effects: Vec::new(),
             free: Vec::new(),
             pending_free: Vec::new(),
             frame: 0,
@@ -318,6 +322,7 @@ impl ChunkStore {
                 self.slots.push(Chunk::default());
                 self.generations.push(1);
                 self.live.push(false);
+                self.effects.push(CHUNK_EFFECT_NONE);
                 (self.slots.len() - 1) as u32
             }
         };
@@ -325,6 +330,7 @@ impl ChunkStore {
         if self.generations[index] == 0 {
             self.generations[index] = 1;
         }
+        self.effects[index] = CHUNK_EFFECT_NONE;
         let generation = self.generations[index];
         let id = ChunkId::new(slot, generation);
         self.slots[index] = Chunk {
@@ -415,6 +421,7 @@ impl ChunkStore {
         let slot = id.slot() as usize;
         self.slots[slot] = Chunk::default();
         self.live[slot] = false;
+        self.effects[slot] = CHUNK_EFFECT_NONE;
         self.generations[slot] = generation.wrapping_add(1).max(1);
         self.live_count = self.live_count.saturating_sub(1);
         self.pending_free.push((self.frame, id.slot()));
@@ -429,6 +436,7 @@ impl ChunkStore {
         let generation = self.generations[slot];
         self.slots[slot] = Chunk::default();
         self.live[slot] = false;
+        self.effects[slot] = CHUNK_EFFECT_NONE;
         self.generations[slot] = generation.wrapping_add(1).max(1);
         self.live_count = self.live_count.saturating_sub(1);
         self.geometry_chunks.remove(&id);
@@ -440,6 +448,7 @@ impl ChunkStore {
             self.slots.resize_with(slot + 1, Chunk::default);
             self.generations.resize(slot + 1, 0);
             self.live.resize(slot + 1, false);
+            self.effects.resize(slot + 1, CHUNK_EFFECT_NONE);
         }
         chunk.generation = id.generation;
         let was_live = self.live[slot] && self.generations[slot] == id.generation;
@@ -457,6 +466,7 @@ impl ChunkStore {
                 self.live[index] = false;
                 self.generations[index] = self.generations[index].wrapping_add(1).max(1);
                 self.slots[index] = Chunk::default();
+                self.effects[index] = CHUNK_EFFECT_NONE;
             }
         }
         self.live_count = 0;
@@ -510,6 +520,40 @@ impl ChunkStore {
 
     pub(crate) fn chunk_scroll(&self, id: ChunkId) -> u32 {
         self.get(id).map_or(0, |chunk| chunk.scroll)
+    }
+
+    pub(crate) fn chunk_effect(&self, id: ChunkId) -> u32 {
+        if self.get(id).is_none() {
+            return CHUNK_EFFECT_NONE;
+        }
+        self.effects
+            .get(id.slot() as usize)
+            .copied()
+            .unwrap_or(CHUNK_EFFECT_NONE)
+    }
+
+    pub(crate) fn set_chunk_effect(&mut self, id: ChunkId, effect: u32) -> bool {
+        let slot = id.slot() as usize;
+        if self.get(id).is_none() {
+            return false;
+        }
+        if self.effects.get(slot).copied() == Some(effect) {
+            return false;
+        }
+        if self.effects.len() <= slot {
+            self.effects.resize(slot + 1, CHUNK_EFFECT_NONE);
+        }
+        self.effects[slot] = effect;
+        true
+    }
+
+    pub(crate) fn bump_version(&mut self, id: ChunkId) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        chunk.version = chunk.version.wrapping_add(1);
+        self.dirty.push(id);
+        true
     }
 
     #[cfg(test)]

@@ -15,6 +15,10 @@ pub(crate) const EFFECT_FLAG_HAS_CANVAS: u8 = 1 << 0;
 
 pub(crate) const EFFECT_FLAG_LAYER_PASS: u8 = 1 << 1;
 
+pub(crate) const EFFECT_FLAG_PALETTE_SUBTREE: u8 = 1 << 2;
+
+pub(crate) const LAYER_PASS: bool = cfg!(windows);
+
 const NONE: u32 = u32::MAX;
 
 macro_rules! chain_id {
@@ -131,6 +135,10 @@ impl EffectNode {
     pub(crate) const fn layer_pass(self) -> bool {
         self.flags & EFFECT_FLAG_LAYER_PASS != 0
     }
+
+    pub(crate) const fn palette_subtree(self) -> bool {
+        self.flags & EFFECT_FLAG_PALETTE_SUBTREE != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -227,6 +235,7 @@ pub(crate) struct Palettes {
     transforms: Vec<[f32; 2]>,
     clips: Vec<ClipItem>,
     effects: Vec<EffectAlpha>,
+    alpha: Vec<f32>,
 }
 
 impl Palettes {
@@ -266,6 +275,16 @@ impl Palettes {
     #[cfg(test)]
     pub(crate) fn effects(&self) -> &[EffectAlpha] {
         &self.effects
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn alpha(&self, index: u32) -> f32 {
+        self.alpha.get(index as usize).copied().unwrap_or(1.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alphas(&self) -> &[f32] {
+        &self.alpha
     }
 }
 
@@ -559,6 +578,17 @@ impl ChainStore {
         true
     }
 
+    pub(crate) fn clear_palette_subtree(&mut self, id: EffectId) -> bool {
+        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
+            return false;
+        };
+        if effect.flags & EFFECT_FLAG_PALETTE_SUBTREE == 0 {
+            return false;
+        }
+        effect.flags &= !EFFECT_FLAG_PALETTE_SUBTREE;
+        true
+    }
+
     pub(crate) fn set_effect_channel(&mut self, id: EffectId, channel: Channel, flags: u8) -> bool {
         let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
             return false;
@@ -644,6 +674,11 @@ impl ChainStore {
         &self.palettes
     }
 
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    pub(crate) fn palette_payload(&self) -> Arc<Palettes> {
+        Arc::new(self.palettes.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn epoch(&self) -> u32 {
         self.epoch
@@ -688,6 +723,28 @@ impl ChainStore {
             linear_up,
             channel: node.channel,
         }
+    }
+
+    fn alpha_accumulated(&self, index: u32) -> f32 {
+        let Some(node) = self.effects.live(index) else {
+            return 1.0;
+        };
+        let mut product = node.alpha_local;
+        let mut cursor = node.parent;
+        let mut depth = 0u8;
+        while depth < MAX_CHAIN_DEPTH {
+            let Some(parent) = self.effects.get(cursor.index(), cursor.generation()) else {
+                break;
+            };
+            product *= parent.alpha_local;
+            cursor = parent.parent;
+            depth = depth.saturating_add(1);
+        }
+        product
+    }
+
+    pub(crate) fn chain_effect_index(&self, id: ChainId) -> u32 {
+        self.chain_effect(id).index()
     }
 
     fn intern_transform_owned(&mut self, node: TransformNode) -> TransformId {
@@ -842,8 +899,13 @@ impl ChainStore {
         let effects = self.effects.live_count();
         self.palettes.effects.clear();
         self.palettes.effects.reserve(effects);
+        self.palettes.alpha.clear();
+        self.palettes.alpha.reserve(effects);
         for index in 0..self.effects.slots.len() {
             self.palettes.effects.push(self.alpha_at(index as u32));
+            self.palettes
+                .alpha
+                .push(self.alpha_accumulated(index as u32));
         }
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.dirty = false;
@@ -1517,6 +1579,39 @@ mod tests {
         assert_eq!(first_alpha.composite(), 0.5);
         assert_eq!(second_alpha.composite(), 0.25);
         assert_eq!(first_alpha.composite() * second_alpha.composite(), 0.125);
+    }
+
+    #[test]
+    fn the_palette_alpha_accumulates_every_local_once() {
+        let mut store = ChainStore::new();
+        let (wrapper, wrapper_chain) = group_chain(&mut store, ChainId::NONE, 0.5);
+        let (_inner, inner_chain) = group_chain(&mut store, wrapper_chain, 0.5);
+        let inner = store.chain_effect(inner_chain);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let alphas = store.palettes().alphas();
+        assert_eq!(alphas[wrapper.index() as usize], 0.5);
+        assert_eq!(alphas[inner.index() as usize], 0.25, "A16: 0.5 × 0.5");
+        assert_eq!(store.effect_alpha(inner).content(), 0.25);
+        assert_eq!(store.effect_alpha_content(EffectId::NONE), 1.0);
+    }
+
+    #[test]
+    fn a_layer_channel_keeps_the_accumulated_alpha_for_the_palette() {
+        let mut store = ChainStore::new();
+        let (_wrapper, wrapper_chain) = group_chain(&mut store, ChainId::NONE, 0.5);
+        let (layer, layer_chain) = group_chain(&mut store, wrapper_chain, 0.5);
+        assert!(store.set_effect_channel(layer, Channel::Layer, 0));
+        let (_inner, inner_chain) = group_chain(&mut store, layer_chain, 0.5);
+        let inner = store.chain_effect(inner_chain);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        assert_eq!(
+            store.effect_alpha(layer).content(),
+            1.0,
+            "Layer 组的 α_content 仍按设计恒 1"
+        );
+        let alphas = store.palettes().alphas();
+        assert_eq!(alphas[layer.index() as usize], 0.25, "A2: 0.5 × 0.5");
+        assert_eq!(alphas[inner.index() as usize], 0.125, "A3: 三层各乘一次");
     }
 
     #[test]

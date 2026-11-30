@@ -203,6 +203,27 @@ pub(crate) fn note_instance_reencoded(written_bytes: usize) {
     });
 }
 
+pub(crate) fn note_effect_work(updates: usize, repaints: usize) {
+    let updates = u32::try_from(updates).unwrap_or(u32::MAX);
+    let repaints = u32::try_from(repaints).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        profile.effect_updates = Some(profile.effect_updates.unwrap_or(0).saturating_add(updates));
+        profile.effect_repaints = Some(
+            profile
+                .effect_repaints
+                .unwrap_or(0)
+                .saturating_add(repaints),
+        );
+    });
+}
+
 pub(crate) fn note_paint_counts(scanned: usize, emitted: usize) {
     let scanned = u32::try_from(scanned).unwrap_or(u32::MAX);
     let emitted = u32::try_from(emitted).unwrap_or(u32::MAX);
@@ -496,9 +517,9 @@ mod tests {
 
     use super::{
         ATLAS_SAMPLE_FRAMES, IdleReason, StageGuard, apply_observation, apply_timings,
-        atlas_sample_due, attach_atlas, begin_frame, finish, forget_window, mark, note_elapsed,
-        note_idle_reason, note_instance_reencoded, note_paint_counts, note_stage, promote_class,
-        request_atlas_snapshot, tag_next_frame_class,
+        atlas_sample_due, attach_atlas, begin_frame, finish, forget_window, mark, note_effect_work,
+        note_elapsed, note_idle_reason, note_instance_reencoded, note_paint_counts, note_stage,
+        promote_class, request_atlas_snapshot, tag_next_frame_class,
     };
     use crate::{
         app::App,
@@ -596,6 +617,22 @@ mod tests {
         let profile = finish(true, None).expect("open frame");
         assert_eq!(profile.instance_reencoded, None);
         assert_eq!(profile.instance_bytes_patched, None);
+    }
+
+    #[test]
+    fn effect_updates_and_repaints_are_counted_separately() {
+        begin_frame(window(1));
+        let untouched = finish(true, None).expect("frame without effect work");
+        assert_eq!(untouched.effect_updates, None);
+        assert_eq!(untouched.effect_repaints, None);
+
+        begin_frame(window(1));
+        note_effect_work(3, 1);
+        note_effect_work(2, 0);
+        let profile = finish(true, None).expect("open frame");
+        assert_eq!(profile.effect_updates, Some(5));
+        assert_eq!(profile.effect_repaints, Some(1));
+        assert_eq!(profile.instance_reencoded, None);
     }
 
     #[test]

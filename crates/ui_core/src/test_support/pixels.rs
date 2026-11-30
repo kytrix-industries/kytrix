@@ -21,6 +21,14 @@ use crate::{
 
 pub type ScrollSlot = (LogicalPoint, DeviceRect);
 
+#[cfg(windows)]
+fn attach_palette(window: &Window, payload: &mut FramePayload) {
+    payload.set_palette(Some(window.tree().chains().palette_payload()));
+}
+
+#[cfg(not(windows))]
+fn attach_palette(_window: &Window, _payload: &mut FramePayload) {}
+
 pub fn render_offscreen(
     app: &App,
     window: &Window,
@@ -32,7 +40,8 @@ pub fn render_offscreen(
     let mut renderer = offscreen_gpu(size)?;
     upload_atlases(app, &mut renderer);
     let buffer = inline_buffer(window)?;
-    let payload = FramePayload::full(buffer, offsets, clip);
+    let mut payload = FramePayload::full(buffer, offsets, clip);
+    attach_palette(window, &mut payload);
     let mut frame = FramePlan::new(Plan::Full, true);
     let mut timings = FrameTimings::new();
     renderer.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
@@ -111,7 +120,8 @@ impl PersistentPixels {
         };
         upload_atlases(app, &mut self.renderer);
         let (offsets, clip) = scroll_payload(target.scroll_slots(), target.device_pixel_ratio());
-        let payload = FramePayload::full(buffer, offsets, clip);
+        let mut payload = FramePayload::full(buffer, offsets, clip);
+        attach_palette(target, &mut payload);
         let fresh = self.renderer.is_fresh();
         let mut frame = FramePlan::new(plan, fresh);
         let mut timings = FrameTimings::new();

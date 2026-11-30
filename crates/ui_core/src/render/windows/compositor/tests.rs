@@ -333,7 +333,7 @@ fn geometry_root_matches_common_hlsl_layout() {
         color: resolver().resolve(Color::WHITE).to_array(),
         snapshot: test_snapshot(),
     };
-    let uniform = geometry_root(frame, draw, 3, clip_rect);
+    let uniform = geometry_root(frame, draw.clone(), 3, clip_rect);
     let words = uniform.words();
     assert_eq!(
         &words[..8],
@@ -346,7 +346,15 @@ fn geometry_root_matches_common_hlsl_layout() {
     assert_eq!(&words[20..24], &[4.0, 5.0, 96.0, 115.0]);
     assert_eq!(words[24], 3.0);
     assert_eq!(words[25], 0.0);
-    assert_eq!(words[26..].iter().copied().sum::<f32>(), 0.0);
+    assert_eq!(words[26], 0.0);
+    assert_eq!(words[27], 1.0, "draw.clip.w 默认 α_content = 1");
+    assert_eq!(
+        geometry_root(frame, draw, 3, clip_rect)
+            .with_alpha(0.25)
+            .words()[27],
+        0.25,
+        "组 α 只经 draw.clip.w 进入几何绘制"
+    );
 }
 
 #[test]

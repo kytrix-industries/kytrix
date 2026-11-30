@@ -33,6 +33,10 @@ pub(crate) trait ChunkSource {
     fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
         None
     }
+
+    fn chunk_effect(&self, _id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::CHUNK_EFFECT_NONE
+    }
 }
 
 pub(crate) trait GeometryLookup {
@@ -64,6 +68,10 @@ impl ChunkSource for crate::paint::scene::ChunkStore {
 
     fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
         crate::paint::scene::ChunkStore::changed_chunks(self)
+    }
+
+    fn chunk_effect(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::ChunkStore::chunk_effect(self, id)
     }
 }
 
@@ -279,6 +287,7 @@ pub(crate) enum FrameOp {
         len: u32,
         bounds: DeviceRect,
         scroll: u32,
+        effect: u32,
     },
     GlyphRun {
         run: u32,
@@ -286,12 +295,14 @@ pub(crate) enum FrameOp {
         quads: u32,
         bounds: DeviceRect,
         scroll: u32,
+        effect: u32,
     },
     Geometry {
         index: u32,
         clip_index: u32,
         clip_rect: [u32; 4],
         bounds: DeviceRect,
+        effect: u32,
     },
 }
 
@@ -308,6 +319,15 @@ impl FrameOp {
         match self {
             Self::Instances { scroll, .. } | Self::GlyphRun { scroll, .. } => scroll,
             Self::Geometry { .. } => 0,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn effect(self) -> u32 {
+        match self {
+            Self::Instances { effect, .. }
+            | Self::GlyphRun { effect, .. }
+            | Self::Geometry { effect, .. } => effect,
         }
     }
 }
@@ -423,6 +443,7 @@ struct ChunkSegment {
     generation: u32,
     version: u32,
     scroll: u32,
+    effect: u32,
     start: u32,
     end: u32,
     run_start: u32,
@@ -462,6 +483,7 @@ enum SegmentPart {
     Instances {
         len: u32,
         bounds: DeviceRect,
+        effect: u32,
     },
     Glyphs {
         run_offset: u32,
@@ -469,6 +491,7 @@ enum SegmentPart {
         quad_offset: u32,
         quad_len: u32,
         bounds: DeviceRect,
+        effect: u32,
     },
     Geometry(Box<SegmentGeometry>),
 }
@@ -1305,13 +1328,16 @@ impl InstanceEncoder {
                     continue;
                 };
                 let scroll_slot = source.chunk_scroll(*chunk_id);
+                let chunk_effect = source.chunk_effect(*chunk_id);
                 let geometry_chunk = source.chunk_geometry(*chunk_id);
                 let reusable = buffer
                     .segments
                     .get(slot)
                     .and_then(Option::as_ref)
                     .is_some_and(|segment| {
-                        segment.version == version && segment.scroll == scroll_slot
+                        segment.version == version
+                            && segment.scroll == scroll_slot
+                            && segment.effect == chunk_effect
                     });
                 if reusable {
                     *reused_segments += 1;
@@ -1329,6 +1355,13 @@ impl InstanceEncoder {
                     }
                     continue;
                 }
+                let previous_effect = buffer
+                    .segments
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .map_or(crate::paint::scene::CHUNK_EFFECT_NONE, |segment| {
+                        segment.effect
+                    });
                 let previous_ranges =
                     buffer
                         .segments
@@ -1340,6 +1373,7 @@ impl InstanceEncoder {
                                 segment.run_range(),
                                 segment.quad_range(),
                                 segment.scroll,
+                                segment.effect,
                             )
                         });
                 scratch.clear();
@@ -1364,6 +1398,7 @@ impl InstanceEncoder {
                         emitted_geometry_chunks: 0,
                         run_start: 0,
                         image_layers: *image_layers,
+                        effect: chunk_effect,
                     };
                     encoder.encode_chunk(primitives, geometry_chunk)?;
                     *encoded_geometry_chunks += encoder.emitted_geometry_chunks;
@@ -1374,7 +1409,10 @@ impl InstanceEncoder {
                             .segments
                             .get(slot)
                             .and_then(Option::as_ref)
-                            .is_some_and(|segment| parts_equal(&segment.parts, scratch_parts));
+                            .is_some_and(|segment| {
+                                segment.effect == chunk_effect
+                                    && parts_equal(&segment.parts, scratch_parts)
+                            });
                     ops_stale |= !parts_unchanged;
                 }
                 let len = scratch.len() as u32;
@@ -1387,6 +1425,7 @@ impl InstanceEncoder {
                         generation: chunk_id.generation(),
                         version,
                         scroll: scroll_slot,
+                        effect: chunk_effect,
                         start: 0,
                         end: 0,
                         run_start: 0,
@@ -1426,6 +1465,7 @@ impl InstanceEncoder {
                 segment.generation = chunk_id.generation();
                 segment.version = version;
                 segment.scroll = scroll_slot;
+                segment.effect = chunk_effect;
                 segment.start = inst_range.start;
                 segment.end = inst_range.start + len;
                 segment.run_start = run_range.start;
@@ -1445,12 +1485,12 @@ impl InstanceEncoder {
                     + run_len as usize * GLYPH_RUN_BYTES
                     + quad_len as usize * GLYPH_QUAD_BYTES;
                 if !rebuild_ops {
-                    ops_stale |= previous_ranges.is_none_or(|(inst, runs, quads, scroll)| {
+                    ops_stale |= previous_ranges.is_none_or(|(inst, runs, quads, scroll, _)| {
                         inst != inst_range
                             || runs != run_range
                             || quads != quad_range
                             || scroll != scroll_slot
-                    });
+                    }) || previous_effect != chunk_effect;
                 }
                 if rebuild_ops
                     && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
@@ -1848,6 +1888,7 @@ struct OpGroup {
     members: u32,
     bounds: DeviceRect,
     scroll: u32,
+    effect: u32,
 }
 
 impl OpGroup {
@@ -1859,6 +1900,7 @@ impl OpGroup {
             members: 0,
             bounds: DeviceRect::default(),
             scroll: 0,
+            effect: crate::paint::scene::CHUNK_EFFECT_NONE,
         }
     }
 }
@@ -1874,14 +1916,19 @@ fn append_segment_ops(
     let mut chunk_counted = false;
     for part in &segment.parts {
         match part {
-            SegmentPart::Instances { len, bounds } => {
+            SegmentPart::Instances {
+                len,
+                bounds,
+                effect,
+            } => {
                 if *len == 0 {
                     continue;
                 }
                 let contiguous = group.active
                     && group.start + group.len == cursor
                     && group.members < MAX_SEGMENTS_PER_OP
-                    && group.scroll == segment.scroll;
+                    && group.scroll == segment.scroll
+                    && group.effect == *effect;
                 if group.active && !contiguous {
                     flush_group(ops, group);
                 }
@@ -1890,6 +1937,7 @@ fn append_segment_ops(
                         active: true,
                         start: cursor,
                         scroll: segment.scroll,
+                        effect: *effect,
                         ..OpGroup::new()
                     };
                 }
@@ -1906,6 +1954,7 @@ fn append_segment_ops(
                 run_len,
                 quad_offset,
                 bounds,
+                effect,
                 ..
             } => {
                 flush_group(ops, group);
@@ -1921,6 +1970,7 @@ fn append_segment_ops(
                         quads: count,
                         bounds: *bounds,
                         scroll: segment.scroll,
+                        effect: *effect,
                     });
                     quad += count;
                 }
@@ -1934,6 +1984,7 @@ fn append_segment_ops(
                     clip_index: part.clip_index,
                     clip_rect: part.clip_rect,
                     bounds: part.bounds,
+                    effect: segment.effect,
                 });
             }
         }
@@ -1971,12 +2022,14 @@ fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
                     SegmentPart::Instances {
                         len: old_len,
                         bounds: old_bounds,
+                        effect: old_effect,
                     },
                     SegmentPart::Instances {
                         len: new_len,
                         bounds: new_bounds,
+                        effect: new_effect,
                     },
-                ) => old_len == new_len && old_bounds == new_bounds,
+                ) => old_len == new_len && old_bounds == new_bounds && old_effect == new_effect,
                 (
                     SegmentPart::Glyphs {
                         run_offset: old_run_offset,
@@ -1984,6 +2037,7 @@ fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
                         quad_offset: old_quad_offset,
                         quad_len: old_quad_len,
                         bounds: old_bounds,
+                        effect: old_effect,
                     },
                     SegmentPart::Glyphs {
                         run_offset: new_run_offset,
@@ -1991,6 +2045,7 @@ fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
                         quad_offset: new_quad_offset,
                         quad_len: new_quad_len,
                         bounds: new_bounds,
+                        effect: new_effect,
                     },
                 ) => {
                     old_run_offset == new_run_offset
@@ -1998,6 +2053,7 @@ fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
                         && old_quad_offset == new_quad_offset
                         && old_quad_len == new_quad_len
                         && old_bounds == new_bounds
+                        && old_effect == new_effect
                 }
                 _ => false,
             })
@@ -2010,6 +2066,7 @@ fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
             len: group.len,
             bounds: group.bounds,
             scroll: group.scroll,
+            effect: group.effect,
         });
     }
     group.active = false;
@@ -2145,6 +2202,7 @@ struct SegmentEncoder<'a> {
     emitted_geometry_chunks: usize,
     run_start: usize,
     image_layers: u32,
+    effect: u32,
 }
 
 impl SegmentEncoder<'_> {
@@ -2391,6 +2449,7 @@ impl SegmentEncoder<'_> {
             self.parts.push(SegmentPart::Instances {
                 len: len as u32,
                 bounds,
+                effect: self.effect,
             });
             self.run_start = self.instances.len();
         }
@@ -2752,6 +2811,7 @@ impl SegmentEncoder<'_> {
             quad_offset: quad_base,
             quad_len: count,
             bounds,
+            effect: self.effect,
         });
     }
 }
@@ -4987,6 +5047,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn ops_split_where_the_effect_changes() {
+        let mut scene = ChunkStore::empty();
+        let first = scene.new_chunk();
+        assert!(scene.push(first, quad_primitive(solid())));
+        let second = scene.new_chunk();
+        assert!(scene.push(second, quad_primitive(solid())));
+        scene.set_order(&[first, second]);
+        let merged = encode(&scene);
+        assert_eq!(
+            merged.ops.len(),
+            1,
+            "同一 scroll/effect 的相邻 chunk 合并成一个 Instances op"
+        );
+        assert_eq!(
+            merged.ops[0].effect(),
+            crate::paint::scene::CHUNK_EFFECT_NONE
+        );
+
+        assert!(scene.set_chunk_effect(second, 7));
+        assert!(scene.bump_version(second));
+        let split = encode(&scene);
+        assert_eq!(split.ops.len(), 2, "effect 变化必须切断 op 合并");
+        assert_eq!(
+            split.ops[0].effect(),
+            crate::paint::scene::CHUNK_EFFECT_NONE
+        );
+        assert_eq!(split.ops[1].effect(), 7);
+        assert_eq!(split.instances.len(), merged.instances.len());
     }
 
     #[test]

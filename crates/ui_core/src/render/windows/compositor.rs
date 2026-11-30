@@ -95,6 +95,7 @@ pub(crate) struct GpuRenderer {
     target: TargetState,
     buffer_syncs: BufferSyncs,
     op_buckets: OpBuckets,
+    palette: Option<Arc<crate::render::chain::Palettes>>,
     last_sequence: u64,
     scale: f32,
     #[cfg(feature = "perf-probe")]
@@ -247,6 +248,7 @@ impl GpuRenderer {
             target: TargetState::Fresh,
             buffer_syncs: BufferSyncs::new(),
             op_buckets: OpBuckets::new(),
+            palette: None,
             last_sequence: 0,
             scale: 1.0,
             #[cfg(feature = "perf-probe")]
@@ -630,6 +632,7 @@ struct FrameRecorder<'a> {
     target: &'a mut TargetState,
     syncs: &'a mut BufferSyncs,
     buckets: &'a mut OpBuckets,
+    palette: &'a mut Option<Arc<crate::render::chain::Palettes>>,
     prime: bool,
 }
 

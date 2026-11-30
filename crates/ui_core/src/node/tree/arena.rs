@@ -80,6 +80,7 @@ pub(crate) fn new() -> NodeTree {
         dirty_bind: DirtySet::new(),
         dirty_layout,
         dirty_paint,
+        dirty_effect: DirtySet::new(),
         dirty_a11y,
         dirty_settle,
         moved_nodes: DirtySet::new(),
@@ -116,6 +117,7 @@ pub(crate) fn new() -> NodeTree {
         paint_order_splice_roots: 0,
         paint_full_frames: 0,
         paint_incremental_frames: 0,
+        effect_repaints: 0,
         dirty_scratch: Vec::new(),
         paint_tail: SmallVec::new(),
         order_dirty: false,
@@ -159,6 +161,7 @@ pub(crate) fn bind_window(tree: &mut NodeTree, window: crate::window::WindowId) 
     for set in [
         &mut tree.dirty_layout,
         &mut tree.dirty_paint,
+        &mut tree.dirty_effect,
         &mut tree.dirty_a11y,
         &mut tree.dirty_settle,
     ] {
@@ -767,6 +770,7 @@ pub(crate) fn remove(
         tree.dirty_bind.remove(*id);
         tree.dirty_layout.remove(*id);
         tree.dirty_paint.remove(*id);
+        tree.dirty_effect.remove(*id);
         tree.dirty_a11y.remove(*id);
         tree.dirty_settle.remove(*id);
         tree.moved_nodes.remove(*id);
@@ -838,6 +842,7 @@ pub(crate) fn remove(
     tree.dirty_bind.shrink_stale();
     tree.dirty_layout.shrink_stale();
     tree.dirty_paint.shrink_stale();
+    tree.dirty_effect.shrink_stale();
     tree.dirty_a11y.shrink_stale();
     tree.dirty_settle.shrink_stale();
     tree.moved_nodes.shrink_stale();

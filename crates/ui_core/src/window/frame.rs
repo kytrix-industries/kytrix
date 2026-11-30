@@ -83,6 +83,7 @@ pub(crate) fn needs_frame(window: &Window, wake: bool) -> bool {
         || window.tree.has_bind_work()
         || window.tree.has_layout_work()
         || window.tree.has_paint_work()
+        || window.tree.has_effect_work()
         || window.popups.dirty().any()
         || window.popups.animating()
 }

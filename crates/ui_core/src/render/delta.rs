@@ -23,6 +23,7 @@ pub(crate) struct ChunkDelta {
     pub version: u32,
     pub scroll: u32,
     pub chain: crate::paint::scene::ChainId,
+    pub effect: u32,
     pub geometry_chunk: Option<(GeometryId, u32)>,
     pub primitives: Arc<[Primitive]>,
 }
@@ -322,6 +323,7 @@ impl DeltaBuilder {
             version: chunk_state.version,
             scroll: chunk_state.scroll,
             chain: chunk_state.chain,
+            effect: store.chunk_effect(chunk),
             geometry_chunk: store.chunk_geometry(chunk),
             primitives: Arc::clone(&chunk_state.payload),
         });
@@ -431,6 +433,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
             );
             store.note_structural_change();
         }
+        store.set_chunk_effect(chunk.chunk, chunk.effect);
         store.set_chunk_geometry(chunk.chunk, chunk.geometry_chunk);
         store.mark_changed(chunk.chunk);
         changed = true;
@@ -664,6 +667,7 @@ mod tests {
             version,
             scroll: 0,
             chain: crate::paint::scene::ChainId::NONE,
+            effect: crate::paint::scene::CHUNK_EFFECT_NONE,
             geometry_chunk: None,
             primitives: Arc::from(vec![quad()]),
         }
@@ -1200,6 +1204,35 @@ mod tests {
         reset.full = true;
         assert!(store.apply(&reset));
         assert_eq!(store.len(), 0, "全量帧清空 chunk 表");
+    }
+
+    #[test]
+    fn the_effect_index_travels_with_the_chunk_delta() {
+        let mut scene = ChunkStore::empty();
+        let chunk_id = scene.new_chunk();
+        assert!(scene.push(chunk_id, quad()));
+        scene.set_order(&[chunk_id]);
+        assert!(scene.set_chunk_effect(chunk_id, 7));
+        let geometry = store();
+        let mut builder = DeltaBuilder::new();
+        let mut delta = SceneDelta::empty(header(1, Plan::Full));
+        let full = builder.full_for(DevicePixelRatio::ONE);
+        builder.collect(&mut scene, &geometry, &[], full, &mut delta);
+        assert_eq!(delta.chunks.len(), 1);
+        assert_eq!(delta.chunks[0].effect, 7);
+
+        let mut compositor = ChunkStore::new();
+        assert!(compositor.apply(&delta));
+        assert_eq!(compositor.chunk_effect(chunk_id), 7);
+
+        let mut fresh = ChunkStore::empty();
+        let other = fresh.new_chunk();
+        assert!(fresh.push(other, quad()));
+        assert_eq!(
+            fresh.chunk_effect(other),
+            crate::paint::scene::CHUNK_EFFECT_NONE,
+            "未设置 effect 的 chunk 读作 NONE"
+        );
     }
 
     #[test]

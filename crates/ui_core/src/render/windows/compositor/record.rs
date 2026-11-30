@@ -100,6 +100,7 @@ pub(super) fn prime_detached(
             target: &mut target,
             syncs: &mut syncs,
             buckets: &mut buckets,
+            palette: &mut renderer.palette,
             prime: true,
         };
         recorder.record(slot, &payload, &mut frame, &mut timings, Instant::now())?
@@ -253,6 +254,7 @@ fn record_and_submit(
             target: &mut renderer.target,
             syncs: &mut renderer.buffer_syncs,
             buckets: &mut renderer.op_buckets,
+            palette: &mut renderer.palette,
             prime: false,
         };
         recorder.record(slot, payload, frame, timings, frame_started)
@@ -305,6 +307,10 @@ pub(super) fn record(
         written
     };
     let srv_heap = recorder.shared.srv_heap();
+    if let Some(palette) = payload.palette() {
+        *recorder.palette = Some(Arc::clone(palette));
+    }
+    let palette = recorder.palette.as_deref();
     timings.push(GpuTimerSample {
         section: Section::Upload,
         cpu_ns: elapsed_ns(frame_started),
@@ -403,6 +409,7 @@ pub(super) fn record(
                     payload,
                     root,
                     scissor_whole,
+                    palette,
                 )?
                 .0;
                 transition(
@@ -450,6 +457,7 @@ pub(super) fn record(
                     payload,
                     root,
                     scissor_whole,
+                    palette,
                 )?
                 .0;
                 if let Some(swapchain) = recorder.swapchain {
@@ -504,6 +512,7 @@ pub(super) fn record(
                             payload,
                             root,
                             scissor,
+                            palette,
                         )?
                         .0,
                     );
@@ -668,6 +677,7 @@ pub(super) fn draw_ops(
     payload: &FramePayload,
     root: RootUniform,
     scissor: RECT,
+    palette: Option<&crate::render::chain::Palettes>,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
     let mut visited = 0u32;
@@ -693,6 +703,7 @@ pub(super) fn draw_ops(
             continue;
         }
         visited = visited.saturating_add(1);
+        let alpha = palette.map_or(1.0, |palette| palette.alpha(op.effect()));
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -705,7 +716,10 @@ pub(super) fn draw_ops(
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                let uniform = root.with_instance_base(start).with_scroll(scroll_offset);
+                let uniform = root
+                    .with_instance_base(start)
+                    .with_scroll(scroll_offset)
+                    .with_alpha(alpha);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
@@ -763,7 +777,8 @@ pub(super) fn draw_ops(
                 let uniform = root
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
-                    .with_scroll(scroll_offset);
+                    .with_scroll(scroll_offset)
+                    .with_alpha(alpha);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
@@ -827,7 +842,8 @@ pub(super) fn draw_ops(
                         ),
                     })?;
                 let args = draw.draw_indexed(entry.index_count())?;
-                let uniform = geometry_root(root, draw.clone(), clip_index, clip_rect);
+                let uniform =
+                    geometry_root(root, draw.clone(), clip_index, clip_rect).with_alpha(alpha);
                 unsafe {
                     if last_pipeline != Some(PsoTag::Geometry(entry.pipeline())) {
                         list.SetPipelineState(pipeline.geometry(entry.pipeline()));

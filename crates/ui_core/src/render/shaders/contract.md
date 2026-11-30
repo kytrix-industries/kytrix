@@ -209,7 +209,27 @@ Metal `buffer(2)` / Vulkan push constants `[0, 112)`）。
 | 48     | `draw.translation` | `(tx, ty, 0, 0)`                                                             |
 | 64     | `draw.color0`      | linear premultiplied（`Ui` 的填充色 / `Textured` 的调制色）                  |
 | 80     | `draw.clip_rect`   | 该 draw 的 clip 交集 AABB（物理浮点，`x,y,w,h`）                             |
-| 96     | `draw.clip`        | `.x = clip_index`（0 = 无裁剪）、`.y = instance_base`（uber-quad）/ `glyph_run_index`（glyph-run）、`.z = glyph_quad_base`（仅 glyph-run）、`.w` 保留恒 0 |
+| 96     | `draw.clip`        | `.x = clip_index`（0 = 无裁剪）、`.y = instance_base`（uber-quad）/ `glyph_run_index`（glyph-run）、`.z = glyph_quad_base`（仅 glyph-run）、`.w = α_content`（组 α；1.0 = 无组，见 §6 `draw.clip.w`） |
+
+**`draw.clip.w` = `α_content`（组 α 的唯一通道，P4b）**
+
+`FrameOp` 携带本 draw 的 effect 索引；`EffectPalette` 的 `alpha[effect]`（= 该 effect 及其全部 effect 祖先的
+`alpha_local` 连乘）由合成线程取值为 `α_content`，写进本 draw 的 `draw.clip.w`。shader 用**逐图元常量**
+（`nointerpolation` / `flat` 插值器）把它从顶点传到片元，在片元**最后一步**乘到 premultiplied 颜色上：
+
+```hlsl
+o.alpha = draw.clip.w;                                   // quad.hlsl / quad_run / geometry
+return apply_gamma(color * input.alpha);                  // 片元最后一步
+```
+
+| 项 | 约定 |
+|---|---|
+| 语义 | premultiplied 颜色的**全部 4 个通道**各乘一次；不得只乘 `color0`（边框/渐变/阴影/图片调制都在同一 premultiplied 颜色里） |
+| 施加点 | 顶点写入 + 片元最后一步（`clip_mask` 之后、`apply_gamma` 之内）；**位置不变**（不参与 `to_ndc`、不参与 `local_px`、不参与 clip 判定） |
+| 默认值 | `RootUniform::frame` 恒写 1.0 ⇒ 无组 / 非 Windows 端（逐图元烘焙 α）的像素与引入该通道前逐字节一致 |
+| 与烘焙的关系 | 同一 α 只施加一次：`layer_pass == true` 的 chunk 发射期不再把 α 乘进图元颜色，α 只经本通道；`layer_pass == false` 的端仍按现状烘焙，本通道恒 1.0 |
+| 模板 | 三端同一条链：`draw.clip.w` → flat 插值器 → 片元末尾乘一次；`flat`/`nointerpolation` 保证插值不改值 |
+
 
 **`frame.params.yz` = 合成端滚动偏移（B6-2）**
 

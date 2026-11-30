@@ -5,6 +5,7 @@ struct VsOut {
     float2 world_px : TEXCOORD0;
     float2 uv : TEXCOORD1;
     float coverage : TEXCOORD2;
+    nointerpolation float alpha : TEXCOORD3;
 };
 
 struct VsInUi {
@@ -24,6 +25,7 @@ VsOut geometry_vertex(float2 local, float2 uv, float coverage) {
     o.position = float4(to_ndc(o.world_px), 0.0, 1.0);
     o.uv = uv;
     o.coverage = coverage * frame.params.x;
+    o.alpha = draw.clip.w;
     return o;
 }
 
@@ -39,19 +41,19 @@ float4 ps_ui(VsOut input) : SV_Target {
     float coverage = aa_coverage(input.coverage);
     return apply_gamma(draw.color0 * coverage *
                        clip_mask(input.world_px, (uint)draw.clip.x,
-                                 (uint)KYTRIX_MAX_CLIP_ITEMS));
+                                 (uint)KYTRIX_MAX_CLIP_ITEMS) * input.alpha);
 }
 
 float4 ps_textured_image(VsOut input) : SV_Target {
     float4 texel = image_atlas.Sample(atlas_sampler, float3(input.uv, 0.0));
     float4 color = texel * draw.color0;
     return apply_gamma(color * clip_mask(input.world_px, (uint)draw.clip.x,
-                                         (uint)KYTRIX_MAX_CLIP_ITEMS));
+                                         (uint)KYTRIX_MAX_CLIP_ITEMS) * input.alpha);
 }
 
 float4 ps_textured_glyph(VsOut input) : SV_Target {
     float coverage = glyph_atlas.Sample(atlas_sampler, float3(input.uv, 0.0)).r;
     float4 color = draw.color0 * coverage;
     return apply_gamma(color * clip_mask(input.world_px, (uint)draw.clip.x,
-                                         (uint)KYTRIX_MAX_CLIP_ITEMS));
+                                         (uint)KYTRIX_MAX_CLIP_ITEMS) * input.alpha);
 }

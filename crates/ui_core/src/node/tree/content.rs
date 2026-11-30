@@ -3,7 +3,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{BakedGeometryChunk, NodeKind, NodeTree};
+use super::{BakedGeometryChunk, NodeKind, NodeTree, dirty};
 #[cfg(test)]
 use crate::paint::style::Style;
 use crate::{
@@ -1493,7 +1493,23 @@ pub(crate) fn set_popup_transform(
         (None, None) => false,
         _ => true,
     };
+    let opacity_only = matches!(
+        (previous, transform),
+        (Some(previous), Some(next))
+            if previous.offset == next.offset
+                && previous.scale == next.scale
+                && previous.pivot == next.pivot
+                && previous.opacity != next.opacity
+    );
     if repaint {
+        if opacity_only && try_mark_effect_fx(tree, node) {
+            return;
+        }
+        let previous_opacity = previous.map_or(1.0, |transform| transform.opacity);
+        let next_opacity = transform.map_or(1.0, |transform| transform.opacity);
+        if previous_opacity != next_opacity {
+            tree.note_effect_repaint();
+        }
         let previous_offset = previous.map_or(LogicalPoint::ZERO, |transform| transform.offset);
         let next_offset = transform.map_or(LogicalPoint::ZERO, |transform| transform.offset);
         let delta = LogicalPoint::new(
@@ -1592,6 +1608,51 @@ pub(crate) fn paint_state(
         opacity,
         alpha_local,
     })
+}
+
+pub(crate) fn local_alpha(tree: &NodeTree, node: NodeId) -> Option<f32> {
+    let target = tree.arena.get(node)?;
+    let style_alpha = match target.style_patch().opacity {
+        Some(value) if value.is_nan() => 0.0,
+        Some(value) => value.clamp(0.0, 1.0),
+        None => 1.0,
+    };
+    let animated = super::animation::opacity_at(tree, node.index() as usize);
+    let popup = tree
+        .popup_transforms
+        .get(node.index() as usize)
+        .copied()
+        .flatten()
+        .map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
+    Some(((style_alpha * animated).clamp(0.0, 1.0) * popup).clamp(0.0, 1.0))
+}
+
+pub(crate) fn try_mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
+    if !crate::render::chain::LAYER_PASS {
+        return false;
+    }
+    let chain = tree
+        .render_slots
+        .get(node.index() as usize)
+        .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
+    let effect = tree.chains.chain_effect(chain);
+    if effect.is_none() {
+        return false;
+    }
+    let Some(current) = tree.chains.effect_node(effect).copied() else {
+        return false;
+    };
+    if !current.layer_pass() || !current.palette_subtree() || current.alpha_local >= 1.0 {
+        return false;
+    }
+    let Some(next) = local_alpha(tree, node) else {
+        return false;
+    };
+    if next >= 1.0 {
+        return false;
+    }
+    tree.chains_mut().set_effect_alpha(effect, next);
+    dirty::mark_effect_fx(tree, node)
 }
 
 pub(crate) fn set_paint_opacity(tree: &mut NodeTree, node: NodeId, opacity: f32) {
@@ -1769,9 +1830,15 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     }
     super::style::set_value_mask(tree, node, value_mask);
     super::style::note_override_declaration_change(tree, node, previous_override);
-    if previous_opacity != next_opacity
-        || (previous_visible != next_visible && next_visible != Some(false))
-    {
+    let opacity_changed = previous_opacity != next_opacity;
+    let visibility_needs_repaint = previous_visible != next_visible && next_visible != Some(false);
+    if opacity_changed || visibility_needs_repaint {
+        if opacity_changed && !visibility_needs_repaint && try_mark_effect_fx(tree, node) {
+            return true;
+        }
+        if opacity_changed {
+            tree.note_effect_repaint();
+        }
         tree.invalidate_context(node, LogicalPoint::ZERO);
     } else if previous_visible != next_visible {
         tree.mark_paint(node);

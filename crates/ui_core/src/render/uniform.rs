@@ -6,6 +6,8 @@ const INSTANCE_BASE_DWORD: usize = 25;
 
 const QUAD_BASE_DWORD: usize = 26;
 
+const ALPHA_DWORD: usize = 27;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RootUniform {
     words: [f32; ROOT_UNIFORM_DWORDS],
@@ -25,6 +27,7 @@ impl RootUniform {
         words[17] = 1.0;
         words[18] = 1.0;
         words[19] = 1.0;
+        words[ALPHA_DWORD] = 1.0;
         Self { words }
     }
 
@@ -56,6 +59,12 @@ impl RootUniform {
         self
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn with_alpha(mut self, alpha: f32) -> Self {
+        self.words[ALPHA_DWORD] = alpha;
+        self
+    }
+
     pub(crate) fn with_scroll(mut self, offset: [f32; 2]) -> Self {
         self.words[5] = offset[0];
         self.words[6] = offset[1];
@@ -69,7 +78,9 @@ impl RootUniform {
 
 #[cfg(test)]
 mod tests {
-    use super::{INSTANCE_BASE_DWORD, QUAD_BASE_DWORD, ROOT_UNIFORM_DWORDS, RootUniform};
+    use super::{
+        ALPHA_DWORD, INSTANCE_BASE_DWORD, QUAD_BASE_DWORD, ROOT_UNIFORM_DWORDS, RootUniform,
+    };
     use crate::math::{Transform, px};
 
     #[test]
@@ -126,7 +137,24 @@ mod tests {
             0.0,
             "run 基址不受影响"
         );
-        assert_eq!(uniform.words()[27], 0.0, "draw.clip.w 保留恒 0");
+        assert_eq!(uniform.words()[ALPHA_DWORD], 1.0, "默认 α_content = 1");
+    }
+
+    #[test]
+    fn the_group_alpha_lands_in_draw_clip_w() {
+        let uniform = RootUniform::frame(64.0, 64.0, 1.0).with_alpha(0.25);
+        assert_eq!(uniform.words()[ALPHA_DWORD], 0.25);
+        assert_eq!(uniform.words()[2], 2.0 / 64.0, "α 不改变帧块（投影）");
+        let geometry = RootUniform::geometry(
+            RootUniform::frame(64.0, 64.0, 1.0),
+            Transform::translate(px(1.0), px(2.0)),
+            [1.0, 1.0, 1.0, 1.0],
+            0,
+            [0.0; 4],
+        )
+        .with_alpha(0.5);
+        assert_eq!(geometry.words()[ALPHA_DWORD], 0.5, "几何绘制同一通道");
+        assert_eq!(geometry.words()[24], 0.0, "clip_index 不受影响");
     }
 
     #[test]
