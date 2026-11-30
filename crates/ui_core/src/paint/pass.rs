@@ -12,7 +12,7 @@ use crate::{
         physical_px, px,
     },
     node::{
-        id::NodeId,
+        id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
         tree::{BakedGeometryChunk, NodeKind, NodeTree, PaintNodeState},
     },
@@ -164,7 +164,7 @@ impl PaintPass<'_> {
         };
         if mode.is_full() {
             let mut clip = ClipContext::default();
-            let root = context.tree.root();
+            let root = context.tree.root_slot();
             paint_node(
                 &mut context,
                 root,
@@ -621,7 +621,7 @@ struct NodePaintInput {
 }
 
 struct NodePaintOutput {
-    child_count: usize,
+    children_range: crate::node::tree::ChildRange,
     child: NodePaintInput,
     clip_pushed: bool,
 }
@@ -634,16 +634,20 @@ struct PaintCtx {
 
 fn paint_node(
     context: &mut PaintContext<'_>,
-    node: NodeId,
+    slot: NodeSlot,
     parent_hidden: bool,
     clip: &mut ClipContext,
     input: NodePaintInput,
 ) -> Result<(), EngineError> {
-    let Some(output) = paint_node_emit(context, node, parent_hidden, clip, input)? else {
+    let Some(output) = paint_node_emit(context, slot, parent_hidden, clip, input)? else {
         return Ok(());
     };
-    for index in 0..output.child_count {
-        let child = match context.tree.children(node).get(index) {
+    for index in 0..output.children_range.len() {
+        let child = match context
+            .tree
+            .child_range_slice(output.children_range)
+            .get(index)
+        {
             Some(child) => *child,
             None => break,
         };
@@ -657,13 +661,13 @@ fn paint_node(
 
 fn paint_node_emit(
     context: &mut PaintContext<'_>,
-    node: NodeId,
+    slot: NodeSlot,
     parent_hidden: bool,
     clip: &mut ClipContext,
     input: NodePaintInput,
 ) -> Result<Option<NodePaintOutput>, EngineError> {
     context.visited += 1;
-    let transform = context.tree.popup_transform(node);
+    let transform = context.tree.popup_transform_slot(slot);
     let (total, inherited_opacity) =
         transform.map_or((input.total, input.inherited_opacity), |transform| {
             (
@@ -683,7 +687,7 @@ fn paint_node_emit(
         .or(input.inherited_scale);
     let current_key = clip.key();
     let Some(state) = context.tree.paint_state(
-        node,
+        slot,
         total,
         offset_between(total, input.slot_offset),
         current_key,
@@ -695,6 +699,7 @@ fn paint_node_emit(
         return Ok(None);
     };
     if parent_hidden || state.hidden {
+        let node = context.tree.id_of_slot(slot);
         hide_subtree(context, node, clip, total);
         return Ok(None);
     }
@@ -708,6 +713,7 @@ fn paint_node_emit(
             .lane
             .is_none_or(|lane| context.scene.lane_scroll(lane) == node_slot);
     if let Some(geometry) = state.geometry {
+        let node = context.tree.id_of_slot(slot);
         context.emitted += 1;
         paint_geometry_node(
             context,
@@ -727,6 +733,7 @@ fn paint_node_emit(
         }
         #[cfg(feature = "test-support")]
         if let Some(lane) = state.lane {
+            let node = context.tree.id_of_slot(slot);
             let primitives = context
                 .scene
                 .lane_primitives(lane)
@@ -739,6 +746,7 @@ fn paint_node_emit(
             });
         }
     } else {
+        let node = context.tree.id_of_slot(slot);
         context.emitted += 1;
         rebuild_lane(
             context,
@@ -753,7 +761,7 @@ fn paint_node_emit(
         )?;
     }
 
-    let child_count = state.children;
+    let children_range = state.children_range;
     let clip_bounds = state.clip_bounds;
     if let Some(padding_box) = clip_bounds {
         clip.push(padding_box, context.scale);
@@ -770,6 +778,7 @@ fn paint_node_emit(
                 |rect| context.scale.to_covering_device_rect(rect),
             )
         });
+        let node = context.tree.id_of_slot(slot);
         let index = scroll_slot_for(context, node, own, viewport);
         child_total = LogicalPoint::new(total.x + own.x, total.y + own.y);
         child_slot = index;
@@ -777,7 +786,7 @@ fn paint_node_emit(
         child_boundary = clip.rects.len();
     }
     Ok(Some(NodePaintOutput {
-        child_count,
+        children_range,
         child: NodePaintInput {
             total: child_total,
             slot_offset: child_slot_offset,
@@ -789,7 +798,6 @@ fn paint_node_emit(
         clip_pushed: clip_bounds.is_some(),
     }))
 }
-
 fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), EngineError> {
     for node in dirty.iter().copied() {
         let ctx = ancestor_paint_ctx(context, node);
@@ -798,7 +806,7 @@ fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), E
             continue;
         }
         let mut clip = ctx.clip;
-        let _ = paint_node_emit(context, node, false, &mut clip, ctx.input)?;
+        let _ = paint_node_emit(context, node.into(), false, &mut clip, ctx.input)?;
     }
     Ok(())
 }
@@ -836,7 +844,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
             .filter(|scale| scale.factor != 1.0)
             .or(input.inherited_scale);
         let Some(state) = context.tree.paint_state(
-            current,
+            current.into(),
             total,
             offset_between(total, input.slot_offset),
             clip.key(),
@@ -1078,8 +1086,8 @@ fn collect_order_lanes(tree: &NodeTree, root: NodeId, out: &mut Vec<LaneId>) {
             continue;
         }
         out.extend(target.lanes().iter().copied());
-        for child in tree.children(node).iter().rev() {
-            stack.push(*child);
+        for child in tree.children_ids(node).rev() {
+            stack.push(child);
         }
     }
 }
@@ -1141,14 +1149,13 @@ fn pre_order_cmp(tree: &NodeTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
         return Ordering::Greater;
     }
     let parent = path_a[common - 1];
-    let children = tree.children(parent);
-    let index_a = children
-        .iter()
-        .position(|child| *child == path_a[common])
+    let index_a = tree
+        .children_ids(parent)
+        .position(|child| child == path_a[common])
         .unwrap_or(0);
-    let index_b = children
-        .iter()
-        .position(|child| *child == path_b[common])
+    let index_b = tree
+        .children_ids(parent)
+        .position(|child| child == path_b[common])
         .unwrap_or(0);
     index_a.cmp(&index_b)
 }
@@ -1160,11 +1167,14 @@ fn insertion_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> usize 
             return order.len();
         };
         let children = tree.children(parent);
-        let Some(index) = children.iter().position(|child| *child == cursor) else {
+        let Some(index) = children
+            .iter()
+            .position(|child| tree.id_of_slot(*child) == cursor)
+        else {
             return order.len();
         };
         for sibling in &children[index + 1..] {
-            if let Some(position) = first_lane_position(tree, order, *sibling) {
+            if let Some(position) = first_lane_position(tree, order, tree.id_of_slot(*sibling)) {
                 return position;
             }
         }
@@ -1184,8 +1194,8 @@ fn first_lane_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> Optio
                 return Some(position);
             }
         }
-        for child in tree.children(node).iter().rev() {
-            stack.push(*child);
+        for child in tree.children_ids(node).rev() {
+            stack.push(child);
         }
     }
     None
@@ -1241,7 +1251,7 @@ fn hide_subtree(
         let Ok(target) = context.tree.get(node) else {
             return;
         };
-        let children: SmallVec<[NodeId; 4]> = context.tree.children(node).iter().copied().collect();
+        let children: SmallVec<[NodeId; 4]> = context.tree.children_ids(node).collect();
         let mut damage_rect = target
             .damage()
             .union(target.layout().bounds)

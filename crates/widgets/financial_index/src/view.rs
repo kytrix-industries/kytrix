@@ -2336,7 +2336,7 @@ mod tests {
             if tree.debug_id(node).is_some_and(|debug| debug == id) {
                 found.push(node);
             }
-            stack.extend(tree.children(node).iter().rev().copied());
+            stack.extend(tree.children_ids(node).rev());
         }
         found
     }
@@ -2356,7 +2356,7 @@ mod tests {
             if matches!(target.kind(), ui_core::node::tree::NodeKind::Text(_)) {
                 texts.push(harness.text_of(node));
             }
-            stack.extend(tree.children(node).iter().copied());
+            stack.extend(tree.children_ids(node));
         }
         texts
     }

@@ -1521,12 +1521,11 @@ fn children_of(fixture: &Fixture, parent: &str) -> Vec<String> {
     while let Some(node) = stack.pop() {
         if tree.debug_id(node) == Some(parent) {
             return tree
-                .children(node)
-                .iter()
-                .map(|child| tree.debug_id(*child).unwrap_or_default().to_owned())
+                .children_ids(node)
+                .map(|child| tree.debug_id(child).unwrap_or_default().to_owned())
                 .collect();
         }
-        stack.extend(tree.children(node).iter().copied());
+        stack.extend(tree.children_ids(node));
     }
     panic!("no node with the debug id `{parent}`");
 }
@@ -1537,7 +1536,7 @@ fn node_under(cx: &mut widget::cx::WidgetCx<'_>, parent: NodeId, id: &str) -> bo
         if cx.tree().debug_id(node) == Some(id) {
             return true;
         }
-        stack.extend(cx.tree().children(node).iter().copied());
+        stack.extend(cx.tree().children_ids(node));
     }
     false
 }
@@ -1555,7 +1554,7 @@ fn texts(fixture: &Fixture, parent: NodeId) -> String {
             text.push(' ');
             continue;
         }
-        stack.extend(tree.children(node).iter().copied());
+        stack.extend(tree.children_ids(node));
     }
     text
 }

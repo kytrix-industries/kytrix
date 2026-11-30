@@ -832,11 +832,10 @@ impl List {
         };
         let tree = target.tree();
         let mut rows: Vec<(usize, NodeId)> = tree
-            .children(viewport)
-            .iter()
+            .children_ids(viewport)
             .filter_map(|row| {
-                let id = tree.debug_id(*row)?;
-                parse_row_index(&self.inner.key, id).map(|index| (index, *row))
+                let id = tree.debug_id(row)?;
+                parse_row_index(&self.inner.key, id).map(|index| (index, row))
             })
             .collect();
         rows.sort_unstable_by_key(|(index, _)| *index);
@@ -1003,7 +1002,7 @@ impl List {
                     if populated_now.contains(&index) {
                         continue;
                     }
-                    let Some(content) = tree.children(row).first().copied() else {
+                    let Some(content) = tree.child_at(row, 0) else {
                         continue;
                     };
                     if defer_text && subtree_contains_text(tree, content) {
@@ -1043,7 +1042,7 @@ impl List {
         for &(index, row) in &rows {
             let needs_content = app
                 .window(window)
-                .is_some_and(|target| target.tree().children(row).is_empty());
+                .is_some_and(|target| target.tree().child_count(row) == 0);
             if !needs_content {
                 continue;
             }
@@ -1113,7 +1112,7 @@ impl List {
         let row = self.row_node(app, index)?;
         let window = self.inner.geometry.borrow().window?;
         let tree = app.window(window)?.tree();
-        tree.children(row).first().copied()
+        tree.child_at(row, 0)
     }
 
     fn row_index_at_node(&self, app: &App, start: Option<NodeId>) -> Option<usize> {
@@ -1483,9 +1482,8 @@ fn subtree_contains_text(tree: &NodeTree, node: NodeId) -> bool {
     if matches!(target.kind(), NodeKind::Text(_)) {
         return true;
     }
-    tree.children(node)
-        .iter()
-        .any(|child| subtree_contains_text(tree, *child))
+    tree.children_ids(node)
+        .any(|child| subtree_contains_text(tree, child))
 }
 
 impl ListInner {
@@ -1813,7 +1811,7 @@ mod ui_tests {
                 .window_mut(window)
                 .expect("window")
                 .tree_mut();
-            let mut order = tree.children(root).to_vec();
+            let mut order = tree.children_ids(root).collect::<Vec<_>>();
             order.retain(|child| *child != before);
             order.insert(0, before);
             tree.reorder_children(root, &order).expect("reorder root");
@@ -1871,20 +1869,20 @@ mod ui_tests {
         if let ui_core::node::tree::NodeKind::Text(content) = target.kind() {
             out.push(content.text.clone());
         }
-        for child in tree.children(node) {
-            collect_texts(tree, *child, out);
+        for child in tree.children_ids(node) {
+            collect_texts(tree, child, out);
         }
     }
 
     fn first_text_node(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
-        for child in tree.children(node) {
-            let Ok(child_target) = tree.get(*child) else {
+        for child in tree.children_ids(node) {
+            let Ok(child_target) = tree.get(child) else {
                 continue;
             };
             if matches!(child_target.kind(), ui_core::node::tree::NodeKind::Text(_)) {
-                return Some(*child);
+                return Some(child);
             }
-            if let Some(found) = first_text_node(tree, *child) {
+            if let Some(found) = first_text_node(tree, child) {
                 return Some(found);
             }
         }
@@ -4070,8 +4068,8 @@ mod deque_tests {
             if let ui_core::node::tree::NodeKind::Text(content) = target.kind() {
                 out.push(content.text.clone());
             }
-            for child in tree.children(node) {
-                walk(tree, *child, out);
+            for child in tree.children_ids(node) {
+                walk(tree, child, out);
             }
         }
         walk(tree, node, &mut texts);
@@ -4157,7 +4155,7 @@ mod deque_tests {
         assert!(mounted.len() >= 2, "至少挂两行才能看到分隔线");
         for (index, row) in mounted {
             let tree = app.app().window(window).expect("window").tree();
-            let children = tree.children(row).to_vec();
+            let children = tree.children_ids(row).collect::<Vec<_>>();
             if index == 0 {
                 assert_eq!(children.len(), 1, "首行不画分隔线");
                 continue;
@@ -4168,8 +4166,8 @@ mod deque_tests {
                 "第 {index} 行 = 内容容器 + 分隔线（内容容器仍是首子）"
             );
             assert!(
-                tree.children(children[0]).iter().any(|child| matches!(
-                    tree.get(*child).expect("row text").kind(),
+                tree.children_ids(children[0]).any(|child| matches!(
+                    tree.get(child).expect("row text").kind(),
                     ui_core::node::tree::NodeKind::Text(_)
                 )),
                 "首子仍是行内容"
@@ -4236,7 +4234,7 @@ mod deque_tests {
         for (_, row) in plain_list.mounted_rows(plain.app()) {
             let tree = plain.app().window(window).expect("window").tree();
             assert_eq!(
-                tree.children(row).len(),
+                tree.child_count(row),
                 1,
                 "未开 separator 时行里只有内容容器"
             );

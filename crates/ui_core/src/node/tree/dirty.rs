@@ -138,7 +138,11 @@ fn touch_subtree(
                 touched += 1;
             }
         }
-        let child = tree.children(current).get(cursor).copied();
+        let child = tree
+            .children(current)
+            .get(cursor)
+            .copied()
+            .map(|slot| tree.id_of_slot(slot));
         match child {
             Some(child) => {
                 if let Some(entry) = stack.last_mut() {

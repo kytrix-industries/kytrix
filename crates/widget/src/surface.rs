@@ -225,7 +225,7 @@ impl WidgetSurface {
     }
 
     fn clear_placeholder(&mut self, cx: &mut WidgetCx<'_>) {
-        let children: Vec<NodeId> = cx.tree().children(self.placeholder).to_vec();
+        let children: Vec<NodeId> = cx.tree().children_ids(self.placeholder).collect::<Vec<_>>();
         let window = cx.window();
         for child in children {
             let _ = cx.app_mut().remove_node(window, child);
@@ -478,7 +478,7 @@ mod tests {
         harness.sync_surface(&mut surface, true);
         let banner = surface.banner.expect("the banner is mounted");
         assert_eq!(
-            harness.tree().children(surface.root())[0],
+            harness.tree().child_at(surface.root(), 0).expect("child"),
             banner,
             "the banner sits above the slot"
         );

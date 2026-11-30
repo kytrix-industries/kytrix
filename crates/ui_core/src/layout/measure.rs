@@ -5,10 +5,14 @@ use taffy::{LayoutInput, LayoutOutput, Size as TaffySize};
 use crate::{
     layout::Axis,
     math::{LogicalPx, LogicalSize},
-    node::{id::NodeId, tree::NodeTree},
+    node::{id::NodeSlot, tree::NodeTree},
 };
 
-pub(crate) fn compute_leaf(tree: &mut NodeTree, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
+pub(crate) fn compute_leaf(
+    tree: &mut NodeTree,
+    node: NodeSlot,
+    inputs: LayoutInput,
+) -> LayoutOutput {
     let violation: Cell<Option<(Axis, LogicalPx)>> = Cell::new(None);
 
     let output = {
@@ -152,7 +156,7 @@ mod tests {
             },
             vertical_margins_are_collapsible: taffy::geometry::Line::FALSE,
         };
-        let output = super::compute_leaf(&mut tree, node, inputs);
+        let output = super::compute_leaf(&mut tree, node.into(), inputs);
 
         assert_eq!(output.size.width, 20.0);
         assert_eq!(output.size.height, 20.0);
@@ -238,7 +242,7 @@ mod tests {
 
         let output = super::compute_leaf(
             &mut tree,
-            node,
+            node.into(),
             taffy::LayoutInput {
                 run_mode: taffy::RunMode::PerformLayout,
                 sizing_mode: taffy::SizingMode::ContentSize,

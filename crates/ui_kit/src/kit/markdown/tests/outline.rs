@@ -48,9 +48,9 @@ fn push_line(lines: &mut Vec<String>, depth: usize, line: String) {
 }
 
 fn marker_text(tree: &NodeTree, item: NodeId) -> Option<String> {
-    for child in tree.children(item) {
-        if tree.debug_id(*child) == Some("MARKDOWN_LIST_MARKER")
-            && let NodeKind::Text(content) = tree.get(*child).ok()?.kind()
+    for child in tree.children_ids(item) {
+        if tree.debug_id(child) == Some("MARKDOWN_LIST_MARKER")
+            && let NodeKind::Text(content) = tree.get(child).ok()?.kind()
         {
             return Some(content.text.to_string());
         }
@@ -59,24 +59,21 @@ fn marker_text(tree: &NodeTree, item: NodeId) -> Option<String> {
 }
 
 fn is_ordered(tree: &NodeTree, list: NodeId) -> bool {
-    tree.children(list)
-        .iter()
-        .find_map(|item| marker_text(tree, *item))
+    tree.children_ids(list)
+        .find_map(|item| marker_text(tree, item))
         .is_some_and(|marker| !marker.ends_with('•'))
 }
 
 fn ordered_start(tree: &NodeTree, list: NodeId) -> u32 {
-    tree.children(list)
-        .iter()
-        .find_map(|item| marker_text(tree, *item))
+    tree.children_ids(list)
+        .find_map(|item| marker_text(tree, item))
         .and_then(|marker| marker.trim_end_matches('.').parse().ok())
         .unwrap_or(1)
 }
 
 fn item_is_loose(tree: &NodeTree, item: NodeId) -> bool {
-    tree.children(item)
-        .iter()
-        .any(|child| tree.debug_id(*child) == Some("MARKDOWN_LIST_CONTENT"))
+    tree.children_ids(item)
+        .any(|child| tree.debug_id(child) == Some("MARKDOWN_LIST_CONTENT"))
 }
 
 fn push_text(lines: &mut Vec<String>, depth: usize, content: &TextContent) {
@@ -120,10 +117,10 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
         NodeKind::Box => match id {
             Some("MARKDOWN_QUOTE") => {
                 push_line(lines, depth, "quote[]".to_owned());
-                for child in tree.children(node) {
-                    if tree.debug_id(*child) == Some("MARKDOWN_QUOTE_BODY") {
-                        for block in tree.children(*child) {
-                            push_node(lines, depth + 1, app, *block);
+                for child in tree.children_ids(node) {
+                    if tree.debug_id(child) == Some("MARKDOWN_QUOTE_BODY") {
+                        for block in tree.children_ids(child) {
+                            push_node(lines, depth + 1, app, block);
                         }
                     }
                 }
@@ -138,54 +135,50 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
                 } else {
                     push_line(lines, depth, "list[bullet]".to_owned());
                 }
-                for item in tree.children(node) {
-                    if tree.debug_id(*item) != Some("MARKDOWN_LIST_ITEM") {
+                for item in tree.children_ids(node) {
+                    if tree.debug_id(item) != Some("MARKDOWN_LIST_ITEM") {
                         continue;
                     }
-                    let tightness = if item_is_loose(tree, *item) {
+                    let tightness = if item_is_loose(tree, item) {
                         "loose"
                     } else {
                         "tight"
                     };
                     push_line(lines, depth + 1, format!("item[{tightness}]"));
-                    for child in tree.children(*item) {
-                        match tree.debug_id(*child) {
+                    for child in tree.children_ids(item) {
+                        match tree.debug_id(child) {
                             Some("MARKDOWN_LIST_MARKER") => {}
                             Some("MARKDOWN_LIST_CONTENT") => {
-                                for block in tree.children(*child) {
-                                    push_node(lines, depth + 2, app, *block);
+                                for block in tree.children_ids(child) {
+                                    push_node(lines, depth + 2, app, block);
                                 }
                             }
-                            _ => push_node(lines, depth + 2, app, *child),
+                            _ => push_node(lines, depth + 2, app, child),
                         }
                     }
                 }
             }
             Some("MARKDOWN_TABLE") => {
                 let rows: Vec<NodeId> = tree
-                    .children(node)
-                    .iter()
-                    .copied()
+                    .children_ids(node)
                     .filter(|child| tree.debug_id(*child) == Some("MARKDOWN_TABLE_ROW"))
                     .collect();
                 let columns = rows
                     .first()
                     .map(|row| {
-                        tree.children(*row)
-                            .iter()
-                            .filter(|cell| tree.debug_id(**cell) == Some("MARKDOWN_TABLE_CELL"))
+                        tree.children_ids(*row)
+                            .filter(|cell| tree.debug_id(*cell) == Some("MARKDOWN_TABLE_CELL"))
                             .count()
                     })
                     .unwrap_or(0);
                 push_line(lines, depth, format!("table[cols={columns}]"));
                 for row in &rows {
                     let header = tree
-                        .children(*row)
-                        .iter()
-                        .filter(|cell| tree.debug_id(**cell) == Some("MARKDOWN_TABLE_CELL"))
+                        .children_ids(*row)
+                        .filter(|cell| tree.debug_id(*cell) == Some("MARKDOWN_TABLE_CELL"))
                         .filter_map(|cell| {
-                            tree.children(*cell).iter().find_map(|child| {
-                                match tree.get(*child).ok()?.kind() {
+                            tree.children_ids(cell).find_map(|child| {
+                                match tree.get(child).ok()?.kind() {
                                     NodeKind::Text(content) => Some(content.style.weight == 700),
                                     _ => None,
                                 }
@@ -202,23 +195,17 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
                             "row[body]".to_owned()
                         },
                     );
-                    for cell in tree.children(*row) {
-                        if tree.debug_id(*cell) != Some("MARKDOWN_TABLE_CELL") {
+                    for cell in tree.children_ids(*row) {
+                        if tree.debug_id(cell) != Some("MARKDOWN_TABLE_CELL") {
                             continue;
                         }
-                        let text = tree.children(*cell).iter().find_map(|child| {
-                            match tree.get(*child).ok()?.kind() {
+                        let text = tree.children_ids(cell).find_map(|child| {
+                            match tree.get(child).ok()?.kind() {
                                 NodeKind::Text(content) => Some(content.as_ref()),
                                 _ => None,
                             }
                         });
-                        let width = tree
-                            .get(*cell)
-                            .expect("the cell")
-                            .layout()
-                            .bounds
-                            .size
-                            .width;
+                        let width = tree.get(cell).expect("the cell").layout().bounds.size.width;
                         push_line(
                             lines,
                             depth + 2,
@@ -230,14 +217,14 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
                                 u8::from(text.is_some())
                             ),
                         );
-                        for block in tree.children(*cell) {
+                        for block in tree.children_ids(cell) {
                             if matches!(
-                                tree.get(*block).expect("the cell child").kind(),
+                                tree.get(block).expect("the cell child").kind(),
                                 NodeKind::Text(_)
                             ) {
                                 continue;
                             }
-                            push_node(lines, depth + 3, app, *block);
+                            push_node(lines, depth + 3, app, block);
                         }
                     }
                 }
@@ -251,8 +238,8 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
             }
             _ => {
                 push_line(lines, depth, format!("box[id={}]", id.unwrap_or("?")));
-                for child in tree.children(node) {
-                    push_node(lines, depth + 1, app, *child);
+                for child in tree.children_ids(node) {
+                    push_node(lines, depth + 1, app, child);
                 }
             }
         },

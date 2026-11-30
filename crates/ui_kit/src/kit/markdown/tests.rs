@@ -54,7 +54,7 @@ fn tree_of(app: &TestApp) -> &NodeTree {
 }
 
 fn children(app: &TestApp, node: NodeId) -> Vec<NodeId> {
-    tree_of(app).children(node).to_vec()
+    tree_of(app).children_ids(node).collect::<Vec<_>>()
 }
 
 fn texts(app: &TestApp, root: NodeId) -> Vec<TextContent> {
@@ -66,7 +66,7 @@ fn texts(app: &TestApp, root: NodeId) -> Vec<TextContent> {
         if let NodeKind::Text(content) = entry.kind() {
             found.push(content.as_ref().clone());
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     found
 }
@@ -77,7 +77,7 @@ fn node_count(app: &TestApp, root: NodeId) -> usize {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         count += 1;
-        stack.extend(tree.children(node));
+        stack.extend(tree.children_ids(node));
     }
     count
 }
@@ -531,7 +531,7 @@ fn first_text_color(app: &TestApp, root: NodeId) -> ui_core::paint::color::Color
         if let NodeKind::Text(content) = entry.kind() {
             return content.style.color;
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     panic!("the markdown subtree has no text node");
 }
@@ -623,7 +623,7 @@ fn nodes_with_id(app: &TestApp, root: NodeId, id: &str) -> Vec<NodeId> {
         if tree.debug_id(node) == Some(id) {
             found.push(node);
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     found
 }
@@ -1832,7 +1832,7 @@ fn the_markdown_tree_leaves_no_numbered_block_ids() {
             assert!(!id.starts_with("MARKDOWN_BLOCK"), "{id}");
             assert!(!id.starts_with("MARKDOWN_BLANK"), "{id}");
         }
-        stack.extend(tree.children(current));
+        stack.extend(tree.children_ids(current));
     }
 }
 

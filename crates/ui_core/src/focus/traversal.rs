@@ -58,8 +58,8 @@ fn collect(tree: &NodeTree, node: NodeId, out: &mut Vec<NodeId>) {
     if target.focus() == FocusBehavior::Tab {
         out.push(node);
     }
-    for child in tree.children(node) {
-        collect(tree, *child, out);
+    for child in tree.children_ids(node) {
+        collect(tree, child, out);
     }
 }
 
@@ -250,7 +250,7 @@ fn path(tree: &NodeTree, node: NodeId) -> Option<SmallVec<[usize; 16]>> {
         let index = tree
             .children(parent)
             .iter()
-            .position(|child| *child == cursor)?;
+            .position(|child| tree.id_of_slot(*child) == cursor)?;
         indices.push(index);
         cursor = parent;
     }
@@ -377,28 +377,28 @@ fn collect_entries(
     if window.tree().get(node).is_err() {
         return;
     }
-    for child in window.tree().children(node) {
-        let Ok(child_node) = window.tree().get(*child) else {
+    for child in window.tree().children_ids(node) {
+        let Ok(child_node) = window.tree().get(child) else {
             continue;
         };
         if child_node
             .focus_scope()
             .is_some_and(|state| state.spec.roving.is_some())
         {
-            let entry = roving_entry(window, *child, direction)
-                .or_else(|| focusable(window, *child).then_some(*child));
+            let entry = roving_entry(window, child, direction)
+                .or_else(|| focusable(window, child).then_some(child));
             if let Some(entry) = entry {
                 first.get_or_insert(entry);
                 *last = Some(entry);
             }
             continue;
         }
-        if focusable(window, *child) {
-            first.get_or_insert(*child);
-            *last = Some(*child);
+        if focusable(window, child) {
+            first.get_or_insert(child);
+            *last = Some(child);
             continue;
         }
-        collect_entries(window, *child, direction, first, last);
+        collect_entries(window, child, direction, first, last);
     }
 }
 

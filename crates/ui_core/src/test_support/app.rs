@@ -1351,9 +1351,7 @@ mod p11_tests {
             .window(window)
             .expect("window")
             .tree()
-            .children(parent)
-            .first()
-            .copied()
+            .child_at(parent, 0)
             .expect("parent has a child")
     }
 
@@ -1958,8 +1956,8 @@ mod p11_tests {
                 .window(window)
                 .expect("window")
                 .tree()
-                .children(tabs)
-                .to_vec()
+                .children_ids(tabs)
+                .collect()
         };
         let _ = app.drain().expect("seed");
         let seeded = snapshot(&app);

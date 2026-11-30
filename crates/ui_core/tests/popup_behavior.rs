@@ -314,7 +314,8 @@ fn a_scrolled_anchor_carries_the_popup_in_the_same_frame() {
         .window(window)
         .expect("window")
         .tree()
-        .children(container)[0];
+        .child_at(container, 0)
+        .expect("content node");
     let item = {
         let window = win(&app);
         NodeBuilder::boxed()
@@ -860,7 +861,7 @@ fn slide_animation_offsets_paint_and_hit_without_moving_the_settle_rect() {
     let painted_node = {
         let window = win(&app);
         let tree = app.app().window(window).expect("window").tree();
-        tree.children(content)[0]
+        tree.child_at(content, 0).expect("painted node")
     };
     let painted = app
         .rendered()
@@ -1312,7 +1313,8 @@ fn closing_a_modal_closes_owner_modal_descendants() {
         .window(window)
         .expect("window")
         .tree()
-        .children(content)[0];
+        .child_at(content, 0)
+        .expect("inside");
     let select = {
         let mut spec = base_spec(Anchor::NodeRect {
             node: inside,
@@ -1421,13 +1423,13 @@ fn default_button_wins_the_trap_initial_focus() {
         .expect("dialog");
     frame(&mut app);
     let content = popup_node(&app, first_button);
-    let children = app
+    let children: Vec<NodeId> = app
         .app()
         .window(window)
         .expect("window")
         .tree()
-        .children(content)
-        .to_vec();
+        .children_ids(content)
+        .collect();
     assert_eq!(
         app.app().focus(window).node,
         Some(children[0]),
@@ -1760,7 +1762,8 @@ fn closing_a_popup_ends_the_editable_composition() {
         .window(window)
         .expect("window")
         .tree()
-        .children(content)[0];
+        .child_at(content, 0)
+        .expect("inside");
     let _ = app.app_mut().set_focus(window, Some(editable));
     assert_eq!(app.app().focus(window).node, Some(editable));
     app.dispatch_event(Event::Ime(ImeEvent::Preedit {
@@ -2185,7 +2188,8 @@ fn a_non_transparent_popup_still_intercepts_the_pointer() {
         .window(window)
         .expect("window")
         .tree()
-        .children(content)[0];
+        .child_at(content, 0)
+        .expect("inside");
     let point = point(50.0, 20.0);
     assert_eq!(
         app.probe().hit(point).map(|hit| hit.node),
@@ -2224,7 +2228,8 @@ fn only_the_topmost_transparent_popup_passes_the_pointer_through() {
             .window(window)
             .expect("window")
             .tree()
-            .children(content)[0]
+            .child_at(content, 0)
+            .expect("lower child")
     };
     let upper = open_sized(&mut app, tooltip_spec(button), (300.0, 200.0), None);
     frame(&mut app);
@@ -2234,7 +2239,8 @@ fn only_the_topmost_transparent_popup_passes_the_pointer_through() {
             .window(window)
             .expect("window")
             .tree()
-            .children(content)[0]
+            .child_at(content, 0)
+            .expect("upper child")
     };
     assert_ne!(lower_child, upper_child);
     let point = point(50.0, 20.0);
@@ -2554,8 +2560,8 @@ fn closing_an_opening_popup_keeps_later_nodes_clean() {
                 .window(window)
                 .expect("window")
                 .tree()
-                .children(content)
-                .contains(&hit.expect("hit")),
+                .children_ids(content)
+                .any(|child| Some(child) == hit),
         "立即关闭 Opening 中的 popup 后，新 popup 必须可命中（槽位复用不继承 blocked）"
     );
 }
@@ -4256,7 +4262,8 @@ fn a_stale_focus_scope_node_is_repaired_when_the_next_tab_runs() {
         .window(window)
         .expect("window")
         .tree()
-        .children(content)[1];
+        .child_at(content, 1)
+        .expect("child");
     assert_eq!(app.app().focus(window).node, Some(child));
     app.app_mut()
         .window_mut(window)
@@ -4301,7 +4308,8 @@ fn removing_a_take_popups_content_node_restores_main_focus_and_tab() {
                 .window(window)
                 .expect("window")
                 .tree()
-                .children(content)[1]
+                .child_at(content, 1)
+                .expect("child")
         )
     );
     app.app_mut().remove_node(window, content).expect("remove");
@@ -5356,9 +5364,7 @@ fn popup_painted_child(app: &TestApp, id: PopupId) -> NodeId {
         .window(window)
         .expect("window")
         .tree()
-        .children(content)
-        .first()
-        .copied()
+        .child_at(content, 0)
         .expect("popup content child")
 }
 

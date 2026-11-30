@@ -485,15 +485,11 @@ impl Fixture {
             .expect("the row is mounted");
         let container = self
             .tree()
-            .children(content)
-            .first()
-            .copied()
+            .child_at(content, 0)
             .expect("the row builds a container");
         let cell = self
             .tree()
-            .children(container)
-            .get(column)
-            .copied()
+            .child_at(container, column)
             .expect("the row has its three cells");
         self.harness.text_of(cell)
     }
@@ -551,7 +547,7 @@ fn canvas_node(harness: &WidgetTestApp, parent: NodeId, selector: &str) -> NodeI
             }
             seen.push(id.to_owned());
         }
-        stack.extend(tree.children(current).iter().rev().copied());
+        stack.extend(tree.children_ids(current).rev());
     }
     panic!("`{selector}` is not drawn; debug ids: {seen:?}");
 }

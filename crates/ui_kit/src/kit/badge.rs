@@ -418,7 +418,7 @@ mod tests {
             .expect("build");
         let _ = app.drain().expect("frame");
         let tree = app.app().window(window).expect("window").tree();
-        let children = tree.children(node);
+        let children = tree.children_ids(node).collect::<Vec<_>>();
         assert_eq!(children.len(), 1);
         match tree.get(children[0]).expect("text").kind() {
             NodeKind::Text(content) => {
@@ -477,7 +477,7 @@ mod tests {
 
         let text_node = {
             let tree = app.app().window(window).expect("window").tree();
-            let children = tree.children(node);
+            let children = tree.children_ids(node).collect::<Vec<_>>();
             assert_eq!(children.len(), 1, "标签只有一段文字");
             children[0]
         };
@@ -497,7 +497,7 @@ mod tests {
         let _ = app.drain().expect("frame");
         let tree = app.app().window(window).expect("window").tree();
         assert_eq!(
-            tree.children(node).to_vec(),
+            tree.children_ids(node).collect::<Vec<_>>(),
             vec![text_node],
             "语言切换不得重建标签节点或文字叶子"
         );

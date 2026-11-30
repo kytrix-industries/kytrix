@@ -1225,9 +1225,9 @@ fn the_two_decorative_icons_should_keep_the_reference_size() {
     frame(&mut harness, &mut pane);
 
     let body = found(&harness, &pane, BODY_SELECTOR).expect("the body is built");
-    let card = harness.tree().children(body)[0];
-    let heading = harness.tree().children(card)[1];
-    let info_icon = harness.tree().children(heading)[1];
+    let card = harness.tree().child_at(body, 0).expect("child");
+    let heading = harness.tree().child_at(card, 1).expect("child");
+    let info_icon = harness.tree().child_at(heading, 1).expect("child");
     assert_eq!(
         node_bounds(&harness, info_icon).size.width,
         px(12.0),
@@ -1235,8 +1235,8 @@ fn the_two_decorative_icons_should_keep_the_reference_size() {
     );
 
     let control = found(&harness, &pane, REFRESH_SELECTOR).expect("the refresh control");
-    let button = harness.tree().children(control)[0];
-    let refresh_icon = harness.tree().children(button)[0];
+    let button = harness.tree().child_at(control, 0).expect("child");
+    let refresh_icon = harness.tree().child_at(button, 0).expect("child");
     assert_eq!(
         node_bounds(&harness, refresh_icon).size.width,
         px(12.0),

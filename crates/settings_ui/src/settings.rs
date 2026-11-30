@@ -635,7 +635,7 @@ impl SettingsPage {
     fn remove_children(&self, app: &mut App, parent: NodeId) {
         let children = app
             .window(self.window)
-            .map(|target| target.tree().children(parent).to_vec())
+            .map(|target| target.tree().children_ids(parent).collect::<Vec<_>>())
             .unwrap_or_default();
         for child in children {
             if let Err(error) = app.remove_node(self.window, child) {

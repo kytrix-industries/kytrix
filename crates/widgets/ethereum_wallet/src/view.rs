@@ -2537,7 +2537,7 @@ mod tests {
             "the stand-in says the feed holds nothing"
         );
         assert!(
-            !harness.tree().children(empty).is_empty(),
+            !harness.tree().child_count(empty) == 0,
             "the stand-in draws its sentence"
         );
         let list = pane.widget.list.as_ref().expect("the body built the list");

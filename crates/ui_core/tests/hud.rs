@@ -4,7 +4,7 @@ use ui_core::{
     error::EngineError,
     event::Action,
     math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, tree::NodeKind},
+    node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
     test_support::{app::TestApp, probe::Selector},
 };
 
@@ -378,13 +378,13 @@ fn the_hud_stays_above_the_fixed_popup_root() {
         .expect("弹层");
     let _ = test.drain().expect("布局帧");
 
-    let children = test
+    let children: Vec<NodeId> = test
         .app()
         .window(window)
         .expect("窗口")
         .tree()
-        .children(root)
-        .to_vec();
+        .children_ids(root)
+        .collect();
     let popup_root = test
         .probe()
         .by_selector(Selector::Id("popup-root"))

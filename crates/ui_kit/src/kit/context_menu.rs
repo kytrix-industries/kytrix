@@ -470,7 +470,7 @@ mod tests {
                 if tree.debug_id(node) == Some(debug_id) {
                     return Some(node);
                 }
-                stack.extend(tree.children(node).iter().rev().copied());
+                stack.extend(tree.children_ids(node).rev());
             }
             None
         }

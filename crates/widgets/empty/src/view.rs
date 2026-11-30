@@ -201,7 +201,7 @@ mod tests {
             "nothing is drawn in the content slot"
         );
         assert_eq!(
-            harness.tree().children(content).len(),
+            harness.tree().child_count(content),
             0,
             "the pane never builds a body"
         );

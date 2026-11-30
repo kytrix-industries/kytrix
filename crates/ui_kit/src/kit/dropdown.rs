@@ -1100,7 +1100,7 @@ mod tests {
                 if tree.debug_id(node) == Some(debug_id) {
                     return Some(node);
                 }
-                stack.extend(tree.children(node).iter().rev().copied());
+                stack.extend(tree.children_ids(node).rev());
             }
             None
         }
@@ -1123,7 +1123,7 @@ mod tests {
                     if let NodeKind::Text(content) = target.kind() {
                         return content.text.clone();
                     }
-                    stack.extend(tree.children(node).iter().rev().copied());
+                    stack.extend(tree.children_ids(node).rev());
                 }
             }
             panic!("触发器里没有文本节点")
@@ -1141,7 +1141,7 @@ mod tests {
                 {
                     rows += 1;
                 }
-                stack.extend(tree.children(node).iter().copied());
+                stack.extend(tree.children_ids(node));
             }
             rows
         }
@@ -1167,7 +1167,7 @@ mod tests {
                     {
                         count += 1;
                     }
-                    stack.extend(tree.children(current).iter().rev().copied());
+                    stack.extend(tree.children_ids(current).rev());
                 }
             }
             count

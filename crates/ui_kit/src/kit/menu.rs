@@ -3615,7 +3615,7 @@ mod tests {
                 if tree.debug_id(node) == Some(debug_id) {
                     return Some(node);
                 }
-                stack.extend(tree.children(node).iter().rev().copied());
+                stack.extend(tree.children_ids(node).rev());
             }
             None
         }
@@ -3670,7 +3670,7 @@ mod tests {
                     {
                         return true;
                     }
-                    stack.extend(tree.children(node).iter().rev().copied());
+                    stack.extend(tree.children_ids(node).rev());
                 }
             }
             false
@@ -4808,7 +4808,7 @@ mod tests {
             {
                 rows += 1;
             }
-            stack.extend(tree.children(node).iter().copied());
+            stack.extend(tree.children_ids(node));
         }
         rows
     }
@@ -6606,7 +6606,7 @@ mod tests {
             if tree.debug_id(node) == Some(id) {
                 return Some(node);
             }
-            stack.extend(tree.children(node).iter().copied());
+            stack.extend(tree.children_ids(node));
         }
         None
     }

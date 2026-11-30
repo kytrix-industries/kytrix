@@ -705,7 +705,7 @@ fn click_target_for_debug_id(
         if tree.debug_id(node) == Some(debug_id) {
             wrappers.push(node);
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     let area = |bounds: &LogicalRect| bounds.size.width.value() * bounds.size.height.value();
     wrappers
@@ -721,7 +721,7 @@ fn find_debug_id(app: &App, window: WindowId, debug_id: &str) -> Option<NodeId> 
         if tree.debug_id(node) == Some(debug_id) {
             return Some(node);
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     None
 }
@@ -746,7 +746,7 @@ fn click_target(app: &App, window: WindowId, wrapper: NodeId) -> Option<(NodeId,
                 best = Some((node, bounds));
             }
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     best.or_else(|| {
         node_bounds(app, window, wrapper).and_then(|bounds| {

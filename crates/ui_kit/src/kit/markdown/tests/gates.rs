@@ -202,7 +202,7 @@ fn assert_no_legacy_ids(app: &TestApp, root: NodeId) {
                 roots += 1;
             }
         }
-        stack.extend(tree.children(current));
+        stack.extend(tree.children_ids(current));
     }
     assert_eq!(roots, 1, "exactly one markdown root");
 }

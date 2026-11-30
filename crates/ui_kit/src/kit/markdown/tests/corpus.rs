@@ -210,9 +210,9 @@ fn emit_paragraph(content: &TextContent, out: &mut String) {
 }
 
 fn marker_text(tree: &NodeTree, item: NodeId) -> Option<SmolStr> {
-    for child in tree.children(item) {
-        if tree.debug_id(*child) == Some("MARKDOWN_LIST_MARKER")
-            && let NodeKind::Text(content) = tree.get(*child).ok()?.kind()
+    for child in tree.children_ids(item) {
+        if tree.debug_id(child) == Some("MARKDOWN_LIST_MARKER")
+            && let NodeKind::Text(content) = tree.get(child).ok()?.kind()
         {
             return Some(content.text.clone());
         }
@@ -221,11 +221,11 @@ fn marker_text(tree: &NodeTree, item: NodeId) -> Option<SmolStr> {
 }
 
 fn task_state(tree: &NodeTree, item: NodeId) -> Option<bool> {
-    for child in tree.children(item) {
-        if tree.debug_id(*child) == Some("MARKDOWN_LIST_MARKER")
-            && let NodeKind::Box = tree.get(*child).ok()?.kind()
+    for child in tree.children_ids(item) {
+        if tree.debug_id(child) == Some("MARKDOWN_LIST_MARKER")
+            && let NodeKind::Box = tree.get(child).ok()?.kind()
         {
-            let checked = !tree.children(*child).is_empty();
+            let checked = !tree.child_count(child) == 0;
             return Some(checked);
         }
     }
@@ -243,9 +243,8 @@ fn push_checkbox(checked: bool, out: &mut String) {
 fn emit_list(app: &TestApp, node: NodeId, out: &mut String) {
     let tree = tree_of(app);
     let first_marker = tree
-        .children(node)
-        .iter()
-        .find_map(|item| marker_text(tree, *item));
+        .children_ids(node)
+        .find_map(|item| marker_text(tree, item));
     let ordered = first_marker
         .as_ref()
         .is_some_and(|marker| !marker.ends_with('•'));
@@ -262,21 +261,21 @@ fn emit_list(app: &TestApp, node: NodeId, out: &mut String) {
     } else {
         out.push_str("<ul>");
     }
-    for item in tree.children(node) {
-        if tree.debug_id(*item) != Some("MARKDOWN_LIST_ITEM") {
+    for item in tree.children_ids(node) {
+        if tree.debug_id(item) != Some("MARKDOWN_LIST_ITEM") {
             continue;
         }
         out.push_str("<li>");
-        let task = task_state(tree, *item);
+        let task = task_state(tree, item);
         let mut checkbox_pending = task;
-        for child in tree.children(*item) {
-            match tree.debug_id(*child) {
+        for child in tree.children_ids(item) {
+            match tree.debug_id(child) {
                 Some("MARKDOWN_LIST_MARKER") => {}
                 Some("MARKDOWN_LIST_CONTENT" | "MARKDOWN_LIST_CONTENT_TIGHT") => {
-                    let tight = tree.debug_id(*child) == Some("MARKDOWN_LIST_CONTENT_TIGHT");
-                    for block in tree.children(*child) {
+                    let tight = tree.debug_id(child) == Some("MARKDOWN_LIST_CONTENT_TIGHT");
+                    for block in tree.children_ids(child) {
                         if let NodeKind::Text(content) =
-                            tree.get(*block).expect("the content block").kind()
+                            tree.get(block).expect("the content block").kind()
                         {
                             if tight {
                                 if let Some(checked) = checkbox_pending.take() {
@@ -294,17 +293,17 @@ fn emit_list(app: &TestApp, node: NodeId, out: &mut String) {
                                 continue;
                             }
                         }
-                        emit_block(app, *block, out);
+                        emit_block(app, block, out);
                     }
                 }
-                _ => match tree.get(*child).expect("the item child").kind() {
+                _ => match tree.get(child).expect("the item child").kind() {
                     NodeKind::Text(content) => {
                         if let Some(checked) = checkbox_pending.take() {
                             push_checkbox(checked, out);
                         }
                         emit_inline(content, out);
                     }
-                    _ => emit_block(app, *child, out),
+                    _ => emit_block(app, child, out),
                 },
             }
         }
@@ -326,9 +325,7 @@ fn text_of(app: &TestApp, node: NodeId) -> Option<TextContent> {
 fn emit_table(app: &TestApp, node: NodeId, out: &mut String) {
     let tree = tree_of(app);
     let rows: Vec<NodeId> = tree
-        .children(node)
-        .iter()
-        .copied()
+        .children_ids(node)
         .filter(|child| tree.debug_id(*child) == Some("MARKDOWN_TABLE_ROW"))
         .collect();
     out.push_str("<table>");
@@ -341,14 +338,13 @@ fn emit_table(app: &TestApp, node: NodeId, out: &mut String) {
         } else {
             out.push_str("<tr>");
         }
-        for cell in tree.children(*row) {
-            if tree.debug_id(*cell) != Some("MARKDOWN_TABLE_CELL") {
+        for cell in tree.children_ids(*row) {
+            if tree.debug_id(cell) != Some("MARKDOWN_TABLE_CELL") {
                 continue;
             }
             let content = tree
-                .children(*cell)
-                .iter()
-                .find_map(|child| text_of(app, *child));
+                .children_ids(cell)
+                .find_map(|child| text_of(app, child));
             let align = match content.as_ref().map(|value| value.style.alignment) {
                 Some(TextAlign::Center) => " align=\"center\"",
                 Some(TextAlign::Right) => " align=\"right\"",
@@ -391,10 +387,10 @@ fn emit_block(app: &TestApp, node: NodeId, out: &mut String) {
             Some("MARKDOWN_SPACER" | "MARKDOWN_TABLE_RULE" | "MARKDOWN_QUOTE_BAR") => {}
             Some("MARKDOWN_QUOTE") => {
                 out.push_str("<blockquote>");
-                for child in tree.children(node) {
-                    if tree.debug_id(*child) == Some("MARKDOWN_QUOTE_BODY") {
-                        for block in tree.children(*child) {
-                            emit_block(app, *block, out);
+                for child in tree.children_ids(node) {
+                    if tree.debug_id(child) == Some("MARKDOWN_QUOTE_BODY") {
+                        for block in tree.children_ids(child) {
+                            emit_block(app, block, out);
                         }
                     }
                 }
@@ -403,8 +399,8 @@ fn emit_block(app: &TestApp, node: NodeId, out: &mut String) {
             Some("MARKDOWN_LIST") => emit_list(app, node, out),
             Some("MARKDOWN_CODE") => {
                 out.push_str("<pre><code>");
-                for child in tree.children(node) {
-                    if let NodeKind::Text(content) = tree.get(*child).expect("the code text").kind()
+                for child in tree.children_ids(node) {
+                    if let NodeKind::Text(content) = tree.get(child).expect("the code text").kind()
                     {
                         escape_into(&content.text, out);
                     }
@@ -414,8 +410,8 @@ fn emit_block(app: &TestApp, node: NodeId, out: &mut String) {
             Some("MARKDOWN_TABLE") => emit_table(app, node, out),
             Some("MARKDOWN_RULE") => out.push_str("<hr>"),
             _ => {
-                for child in tree.children(node) {
-                    emit_block(app, *child, out);
+                for child in tree.children_ids(node) {
+                    emit_block(app, child, out);
                 }
             }
         },

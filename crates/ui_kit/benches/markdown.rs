@@ -207,7 +207,7 @@ impl Metrics {
                 spacer_min = spacer_min.min(height);
                 spacer_max = spacer_max.max(height);
             }
-            stack.extend(tree.children(node).iter().copied());
+            stack.extend(tree.children_ids(node));
         }
         let mut decoration_quads = 0;
         let mut background_quads = 0;

@@ -34,7 +34,7 @@ pub(crate) fn texts(app: &App, window: WindowId) -> Vec<SmolStr> {
         if let NodeKind::Text(content) = entry.kind() {
             texts.push(content.text.clone());
         }
-        stack.extend(tree.children(node).iter().rev().copied());
+        stack.extend(tree.children_ids(node).rev());
     }
     texts
 }

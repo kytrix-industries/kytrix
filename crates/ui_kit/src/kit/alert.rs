@@ -578,8 +578,7 @@ mod tests {
                 .window(window)
                 .expect("window")
                 .tree()
-                .children(harness.alert.root_node())
-                .len();
+                .child_count(harness.alert.root_node());
             assert!(buttons >= 3, "标题 + 消息 + 按钮行");
         }
     }

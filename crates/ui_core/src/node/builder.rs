@@ -429,7 +429,7 @@ mod tests {
         }
         assert!(target.kind_tag().is_leaf(), "图片是叶子节点");
         assert!(
-            tree.measure_of(node).is_none(),
+            tree.measure_of(node.into()).is_none(),
             "builder 不伪造与资源不一致的尺寸"
         );
     }
@@ -583,7 +583,10 @@ mod tests {
             .build(&mut tree, root)
             .expect("挂载成功");
 
-        assert!(tree.measure_of(node).is_some(), "measure 必须存进节点");
+        assert!(
+            tree.measure_of(node.into()).is_some(),
+            "measure 必须存进节点"
+        );
         let shape = tree
             .get(node)
             .expect("存在")
@@ -641,7 +644,7 @@ mod tests {
             other => panic!("expected Text, got {other:?}"),
         }
         assert!(
-            tree.measure_of(node).is_none(),
+            tree.measure_of(node.into()).is_none(),
             "text() 不伪造 measure：首次形状由 App::refresh_text 注入"
         );
         assert_eq!(

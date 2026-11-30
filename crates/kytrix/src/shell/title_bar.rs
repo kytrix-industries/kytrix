@@ -460,9 +460,7 @@ impl TitleBar {
             .collect();
         let tree = ui::tree(app, self.window)?;
         let mut order: Vec<NodeId> = tree
-            .children(self.right)
-            .iter()
-            .copied()
+            .children_ids(self.right)
             .filter(|child| !wrappers.contains(child) && Some(*child) != self.right_inset)
             .collect();
         order.extend(wrappers);
@@ -591,8 +589,8 @@ fn cluster_span(
 ) -> Option<(LogicalPx, LogicalPx)> {
     tree.get(parent).ok()?;
     let mut span: Option<(LogicalPx, LogicalPx)> = None;
-    for child in tree.children(parent) {
-        let Ok(child) = tree.get(*child) else {
+    for child in tree.children_ids(parent) {
+        let Ok(child) = tree.get(child) else {
             continue;
         };
         let bounds = child.layout().bounds;

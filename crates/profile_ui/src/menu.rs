@@ -448,8 +448,8 @@ fn find_debug(tree: &NodeTree, node: NodeId, id: &str) -> Option<NodeId> {
     if tree.debug_id(node) == Some(id) {
         return Some(node);
     }
-    for child in tree.children(node) {
-        if let Some(found) = find_debug(tree, *child, id) {
+    for child in tree.children_ids(node) {
+        if let Some(found) = find_debug(tree, child, id) {
             return Some(found);
         }
     }

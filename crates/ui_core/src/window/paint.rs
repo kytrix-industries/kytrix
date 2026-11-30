@@ -821,7 +821,7 @@ mod tests {
                 indices.insert(node, next);
                 next += 1;
                 if tree.get(node).is_ok() {
-                    stack.extend(tree.children(node).iter().rev().copied());
+                    stack.extend(tree.children_ids(node).rev());
                 }
             }
             indices
@@ -847,7 +847,7 @@ mod tests {
                         .map_or_else(Vec::new, <[Primitive]>::to_vec);
                     lanes.push((index, primitives, scene.lane_scroll(lane)));
                 }
-                stack.extend(tree.children(node).iter().rev().copied());
+                stack.extend(tree.children_ids(node).rev());
             }
             lanes.sort_by_key(|entry| entry.0);
             let drawn: Vec<usize> = scene
@@ -1027,12 +1027,14 @@ mod tests {
                                 .window(fixture.window)
                                 .expect("窗口")
                                 .tree()
-                                .children(root)[0];
+                                .child_at(root, 0)
+                                .expect("panel 存在");
                             let target = app
                                 .window(fixture.window)
                                 .expect("窗口")
                                 .tree()
-                                .children(panel)[index];
+                                .child_at(panel, index)
+                                .expect("目标存在");
                             let _ = app.request_node_repaint(fixture.window, target);
                         }
                     }

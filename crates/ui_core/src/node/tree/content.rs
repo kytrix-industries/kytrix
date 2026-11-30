@@ -10,7 +10,12 @@ use crate::{
     error::EngineError,
     interaction::{NodeInteraction, ScrollSlot, VirtualSlot},
     math::{DeviceRect, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
-    node::{dependency::ReadCtx, dirty::DirtyFlags, id::NodeId, signal::SignalId},
+    node::{
+        dependency::ReadCtx,
+        dirty::DirtyFlags,
+        id::{NodeId, NodeSlot},
+        signal::SignalId,
+    },
     paint::{extent::PaintedExtent, geometry::GeometryId, scene::LaneId, style::StylePatch},
     text::{TextContent, shape::ShapedText},
 };
@@ -1000,8 +1005,15 @@ pub(crate) fn set_painted_extent(tree: &mut NodeTree, node: NodeId, extent: Opti
 }
 
 pub(crate) fn popup_transform(tree: &NodeTree, node: NodeId) -> Option<super::PopupTransform> {
+    popup_transform_slot(tree, node.into())
+}
+
+pub(crate) fn popup_transform_slot(
+    tree: &NodeTree,
+    slot: NodeSlot,
+) -> Option<super::PopupTransform> {
     tree.popup_transforms
-        .get(node.index() as usize)
+        .get(slot.index() as usize)
         .copied()
         .flatten()
 }
@@ -1058,16 +1070,19 @@ pub(crate) fn set_popup_pointer_transparent(tree: &mut NodeTree, node: NodeId, t
 
 pub(crate) fn paint_state(
     tree: &NodeTree,
-    node: NodeId,
+    slot: NodeSlot,
     screen_offset: LogicalPoint,
     bake_offset: LogicalPoint,
     clip_key: (u8, Option<DeviceRect>),
     inherited_opacity: f32,
     paint_scale: (f32, LogicalPoint),
 ) -> Option<super::PaintNodeState> {
-    let target = tree.arena.get(node)?;
-    let hidden = matches!(target.style().inner().display, taffy::style::Display::None)
-        || target.style_patch().visible == Some(false);
+    let index = slot.index() as usize;
+    let target = tree.arena.get_at(slot.index())?;
+    let style = target.style();
+    let patch = target.style_patch();
+    let hidden = matches!(style.inner().display, taffy::style::Display::None)
+        || patch.visible == Some(false);
     let needs_screen_bake = matches!(
         target.kind_tag(),
         super::NodeKindTag::Geometry | super::NodeKindTag::Canvas
@@ -1083,24 +1098,20 @@ pub(crate) fn paint_state(
             .bounds
             .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
     });
-    let stored_screen_bounds = tree
-        .baked_screen_bounds
-        .get(node.index() as usize)
-        .copied()
-        .flatten();
+    let stored_screen_bounds = tree.baked_screen_bounds.get(index).copied().flatten();
     let opacity = inherited_opacity
-        * match target.style_patch().opacity {
+        * match patch.opacity {
             Some(value) if value.is_nan() => 0.0,
             Some(value) => value.clamp(0.0, 1.0),
             None => 1.0,
         };
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
-        && tree.clip_key(node) == Some(clip_key)
+        && tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
         && target.lane_offset() == effective_bake
         && target.paint_opacity() == opacity
-        && paint_scale_of(tree, node) == paint_scale
+        && paint_scale_at(tree, index) == paint_scale
         && stored_screen_bounds == current_screen_bounds;
-    let clip_bounds = (target.style().clip == crate::paint::style::Clip::Bounds).then(|| {
+    let clip_bounds = (style.clip == crate::paint::style::Clip::Bounds).then(|| {
         target
             .layout
             .bounds
@@ -1120,7 +1131,7 @@ pub(crate) fn paint_state(
         reusable,
         lane: target.lanes().first().copied(),
         geometry,
-        children: tree.children(node).len(),
+        children_range: target.children,
         clip_bounds,
         scroll,
         needs_screen_bake,
@@ -1143,13 +1154,14 @@ pub(crate) fn set_paint_scale(tree: &mut NodeTree, node: NodeId, scale: f32, piv
     tree.paint_scales[index] = (scale, pivot);
 }
 
-fn paint_scale_of(tree: &NodeTree, node: NodeId) -> (f32, LogicalPoint) {
+fn paint_scale_at(tree: &NodeTree, index: usize) -> (f32, LogicalPoint) {
     tree.paint_scales
-        .get(node.index() as usize)
+        .get(index)
         .copied()
         .unwrap_or((1.0, LogicalPoint::ZERO))
 }
 
+#[cfg(test)]
 pub(crate) fn clip_key(tree: &NodeTree, node: NodeId) -> Option<(u8, Option<DeviceRect>)> {
     tree.clip_keys.get(node.index() as usize).copied().flatten()
 }

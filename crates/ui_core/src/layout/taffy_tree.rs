@@ -11,28 +11,22 @@ use taffy::{
 use crate::{
     error::EngineError,
     layout::{LayoutReport, measure},
-    node::{id::NodeId, tree::NodeTree},
+    node::{
+        id::{NodeId, NodeSlot},
+        tree::NodeTree,
+    },
 };
 
-fn to_taffy(node: NodeId) -> TaffyNode {
-    TaffyNode::new(node.to_bits())
+fn to_taffy(slot: NodeSlot) -> TaffyNode {
+    TaffyNode::from(slot)
 }
 
-fn to_taffy_ref(node: &NodeId) -> TaffyNode {
-    TaffyNode::new(node.to_bits())
+fn to_taffy_ref(slot: &NodeSlot) -> TaffyNode {
+    TaffyNode::from(*slot)
 }
 
-fn to_engine(tree: &NodeTree, node: TaffyNode) -> NodeId {
-    let tag = tree.window_tag();
-    NodeId::from_bits(u64::from(node))
-        .map(|engine| engine.with_window_tag(tag))
-        .unwrap_or_else(|| {
-            debug_assert!(
-                false,
-                "taffy handed back a NodeId that the engine never issued"
-            );
-            tree.root()
-        })
+fn to_slot(node: TaffyNode) -> NodeSlot {
+    NodeSlot::from(node)
 }
 
 pub(crate) fn run(
@@ -40,7 +34,7 @@ pub(crate) fn run(
     available: taffy::Size<Option<f32>>,
 ) -> Result<LayoutReport, EngineError> {
     tree.begin_layout();
-    let root = to_taffy(tree.root());
+    let root = to_taffy(tree.root_slot());
     let available_space = TaffySize {
         width: available
             .width
@@ -76,16 +70,16 @@ fn dispatch_child_layout(
     }
 
     compute_cached_layout(tree, taffy_node, inputs, |tree, taffy_node, inputs| {
-        let node = to_engine(tree, taffy_node);
+        let slot = to_slot(taffy_node);
         if inputs.run_mode == taffy::RunMode::PerformLayout {
             tree.stats_mut().note_laid_out();
         }
-        let display = tree.taffy_style(node).display;
-        let has_children = !tree.taffy_children(node).is_empty();
+        let display = tree.taffy_style(slot).display;
+        let has_children = !tree.taffy_children(slot).is_empty();
 
         let mut output = if matches!(display, Display::None) {
             compute_hidden_layout(tree, taffy_node)
-        } else if let Some(overridden) = tree.layout_override_of(node) {
+        } else if let Some(overridden) = tree.layout_override_of(slot) {
             LayoutOutput::from_outer_size(TaffySize {
                 width: overridden.rect.size.width.value(),
                 height: overridden.rect.size.height.value(),
@@ -97,7 +91,7 @@ fn dispatch_child_layout(
                 (Display::Flex, true) => compute_flexbox_layout(tree, taffy_node, inputs),
                 (Display::Grid, true) => compute_grid_layout(tree, taffy_node, inputs),
                 (_, true) => compute_hidden_layout(tree, taffy_node),
-                (_, false) => measure::compute_leaf(tree, node, inputs),
+                (_, false) => measure::compute_leaf(tree, slot, inputs),
             }
         };
 
@@ -110,27 +104,29 @@ fn dispatch_child_layout(
 
 impl TraversePartialTree for NodeTree {
     type ChildIter<'a>
-        = std::iter::Map<std::slice::Iter<'a, NodeId>, fn(&NodeId) -> TaffyNode>
+        = std::iter::Map<std::slice::Iter<'a, NodeSlot>, fn(&NodeSlot) -> TaffyNode>
     where
         Self: 'a;
 
     fn child_ids(&self, parent_node_id: TaffyNode) -> Self::ChildIter<'_> {
-        self.taffy_children(to_engine(self, parent_node_id))
+        self.taffy_children(to_slot(parent_node_id))
             .iter()
             .map(to_taffy_ref)
     }
 
     fn child_count(&self, parent_node_id: TaffyNode) -> usize {
-        self.taffy_children(to_engine(self, parent_node_id)).len()
+        self.child_count_slot(to_slot(parent_node_id))
     }
 
     fn get_child_id(&self, parent_node_id: TaffyNode, child_index: usize) -> TaffyNode {
-        let parent = to_engine(self, parent_node_id);
-        match self.taffy_children(parent).get(child_index) {
+        match self
+            .taffy_children(to_slot(parent_node_id))
+            .get(child_index)
+        {
             Some(child) => to_taffy(*child),
             None => {
                 debug_assert!(false, "taffy asked for an out-of-range child index");
-                to_taffy(self.root())
+                to_taffy(self.root_slot())
             }
         }
     }
@@ -144,12 +140,11 @@ impl LayoutPartialTree for NodeTree {
     type CustomIdent = SmolStr;
 
     fn get_core_container_style(&self, node_id: TaffyNode) -> Self::CoreContainerStyle<'_> {
-        self.taffy_style(to_engine(self, node_id))
+        self.taffy_style(to_slot(node_id))
     }
 
     fn set_unrounded_layout(&mut self, node_id: TaffyNode, layout: &Layout) {
-        let node = to_engine(self, node_id);
-        self.set_local_layout(node, layout);
+        self.set_local_layout(to_slot(node_id), layout);
     }
 
     fn compute_child_layout(&mut self, node_id: TaffyNode, inputs: LayoutInput) -> LayoutOutput {
@@ -164,25 +159,27 @@ impl LayoutContainingBlock for NodeTree {
         Self: 'a;
 
     fn get_oof_item_style(&self, node_id: TaffyNode) -> Self::OofItemStyle<'_> {
-        self.taffy_style(to_engine(self, node_id))
+        self.taffy_style(to_slot(node_id))
     }
 
     fn clear_hoisted_children(&mut self, node_id: TaffyNode) {
-        let node = to_engine(self, node_id);
+        let node = self.id_of_slot(to_slot(node_id));
         self.hoisted_clear(node);
     }
 
     fn add_hoisted_children(&mut self, node_id: TaffyNode, hoisted: &[TaffyNode]) {
-        let node = to_engine(self, node_id);
-        let mapped: SmallVec<[NodeId; 2]> = hoisted.iter().map(|id| to_engine(self, *id)).collect();
+        let node = self.id_of_slot(to_slot(node_id));
+        let mapped: SmallVec<[NodeId; 2]> = hoisted
+            .iter()
+            .map(|id| self.id_of_slot(to_slot(*id)))
+            .collect();
         self.hoisted_push(node, &mapped);
     }
 }
 
 impl CacheTree for NodeTree {
     fn cache_get(&mut self, node_id: TaffyNode, input: &LayoutInput) -> Option<LayoutOutput> {
-        let node = to_engine(self, node_id);
-        let hit = self.taffy_cache(node).get(input);
+        let hit = self.taffy_cache(to_slot(node_id)).get(input);
         if hit.is_some() {
             self.stats_mut().note_cache_hit();
         } else {
@@ -197,13 +194,12 @@ impl CacheTree for NodeTree {
         input: &LayoutInput,
         layout_output: LayoutOutput,
     ) {
-        let node = to_engine(self, node_id);
-        self.taffy_cache(node).store(input, layout_output);
+        self.taffy_cache(to_slot(node_id))
+            .store(input, layout_output);
     }
 
     fn cache_clear(&mut self, node_id: TaffyNode) {
-        let node = to_engine(self, node_id);
-        self.taffy_cache(node).clear();
+        self.taffy_cache(to_slot(node_id)).clear();
     }
 }
 
@@ -218,11 +214,11 @@ impl LayoutFlexboxContainer for NodeTree {
         Self: 'a;
 
     fn get_flexbox_container_style(&self, node_id: TaffyNode) -> Self::FlexboxContainerStyle<'_> {
-        self.taffy_style(to_engine(self, node_id))
+        self.taffy_style(to_slot(node_id))
     }
 
     fn get_flexbox_child_style(&self, child_node_id: TaffyNode) -> Self::FlexboxItemStyle<'_> {
-        self.taffy_style(to_engine(self, child_node_id))
+        self.taffy_style(to_slot(child_node_id))
     }
 }
 
@@ -237,11 +233,11 @@ impl LayoutGridContainer for NodeTree {
         Self: 'a;
 
     fn get_grid_container_style(&self, node_id: TaffyNode) -> Self::GridContainerStyle<'_> {
-        self.taffy_style(to_engine(self, node_id))
+        self.taffy_style(to_slot(node_id))
     }
 
     fn get_grid_child_style(&self, child_node_id: TaffyNode) -> Self::GridItemStyle<'_> {
-        self.taffy_style(to_engine(self, child_node_id))
+        self.taffy_style(to_slot(child_node_id))
     }
 }
 
@@ -256,11 +252,11 @@ impl LayoutBlockContainer for NodeTree {
         Self: 'a;
 
     fn get_block_container_style(&self, node_id: TaffyNode) -> Self::BlockContainerStyle<'_> {
-        self.taffy_style(to_engine(self, node_id))
+        self.taffy_style(to_slot(node_id))
     }
 
     fn get_block_child_style(&self, child_node_id: TaffyNode) -> Self::BlockItemStyle<'_> {
-        self.taffy_style(to_engine(self, child_node_id))
+        self.taffy_style(to_slot(child_node_id))
     }
 
     fn compute_block_child_layout(
@@ -272,7 +268,6 @@ impl LayoutBlockContainer for NodeTree {
         dispatch_child_layout(self, node_id, inputs, block_ctx)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -316,15 +311,22 @@ mod tests {
     }
 
     #[test]
-    fn taffy_handles_round_trip_through_to_bits() {
+    fn taffy_keys_are_node_slots() {
         let mut tree = NodeTree::new();
         tree.bind_window(crate::window::WindowId::for_test(7));
         let root = tree.root();
         let child = add(&mut tree, root, fixed(10.0, 10.0));
 
-        assert_eq!(u64::from(super::to_taffy(child)), child.to_bits());
-        assert_eq!(super::to_engine(&tree, super::to_taffy(child)), child);
-        assert_eq!(super::to_engine(&tree, super::to_taffy(root)), root);
+        let child_slot = crate::node::id::NodeSlot::from(child);
+        assert_eq!(
+            u64::from(super::to_taffy(child_slot)),
+            u64::from(child.index())
+        );
+        assert_eq!(super::to_slot(super::to_taffy(child_slot)), child_slot);
+        assert_eq!(
+            super::to_slot(super::to_taffy(tree.root_slot())),
+            tree.root_slot()
+        );
         assert_eq!(child.window(), Some(crate::window::WindowId::for_test(7)));
     }
 

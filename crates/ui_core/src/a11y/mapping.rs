@@ -504,7 +504,7 @@ fn subtree_has_text_run(tree: &NodeTree, node: NodeId) -> bool {
             return true;
         }
         if tree.get(current).is_ok() {
-            stack.extend(tree.children(current).iter().copied());
+            stack.extend(tree.children_ids(current));
         }
     }
     false

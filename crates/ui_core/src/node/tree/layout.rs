@@ -11,7 +11,7 @@ use crate::{
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
         dirty::{DirtyFlags, affects_parent, depends_on_children},
-        id::NodeId,
+        id::{NodeId, NodeSlot},
     },
     paint::style::Style,
 };
@@ -184,8 +184,8 @@ pub(crate) fn set_absolute_inset(tree: &mut NodeTree, node: NodeId, origin: Logi
     tree.invalidate_layout(node)
 }
 
-pub(crate) fn taffy_style(tree: &NodeTree, node: NodeId) -> &taffy::Style<SmolStr> {
-    match tree.arena.get(node) {
+pub(crate) fn taffy_style(tree: &NodeTree, slot: NodeSlot) -> &taffy::Style<SmolStr> {
+    match tree.arena.get_at(slot.index()) {
         Some(target) => target.style().inner(),
         None => {
             debug_assert!(false, "taffy queried a stale node's style");
@@ -198,8 +198,8 @@ pub(crate) fn taffy_style(tree: &NodeTree, node: NodeId) -> &taffy::Style<SmolSt
     }
 }
 
-pub(crate) fn taffy_children(tree: &NodeTree, node: NodeId) -> &[NodeId] {
-    tree.children(node)
+pub(crate) fn taffy_children(tree: &NodeTree, slot: NodeSlot) -> &[NodeSlot] {
+    tree.children_slot(slot)
 }
 
 const LAYOUT_CACHE_GROWTH: usize = 1024;
@@ -216,8 +216,8 @@ fn grow_layout_cache(tree: &mut NodeTree, needed: usize) {
     tree.layout_cache.resize_with(needed, taffy::Cache::default);
 }
 
-pub(crate) fn taffy_cache(tree: &mut NodeTree, node: NodeId) -> &mut taffy::Cache {
-    let index = node.index() as usize;
+pub(crate) fn taffy_cache(tree: &mut NodeTree, slot: NodeSlot) -> &mut taffy::Cache {
+    let index = slot.index() as usize;
     grow_layout_cache(tree, index + 1);
     &mut tree.layout_cache[index]
 }
@@ -227,7 +227,7 @@ pub(crate) fn layout_cache(tree: &NodeTree, node: NodeId) -> Option<&taffy::Cach
     tree.layout_cache.get(node.index() as usize)
 }
 
-pub(crate) fn set_local_layout(tree: &mut NodeTree, node: NodeId, layout: &taffy::Layout) {
+pub(crate) fn set_local_layout(tree: &mut NodeTree, slot: NodeSlot, layout: &taffy::Layout) {
     let epoch = tree.layout_epoch;
     let local = LogicalRect::new(
         px(layout.location.x),
@@ -248,7 +248,7 @@ pub(crate) fn set_local_layout(tree: &mut NodeTree, node: NodeId, layout: &taffy
         - layout.padding.right)
         .max(0.0));
     let mut width_changed = false;
-    if let Some(target) = tree.arena.get_mut(node) {
+    if let Some(target) = tree.arena.get_at_mut(slot.index()) {
         let text = target.kind_tag().is_text();
         width_changed = text
             && target.text_content_width().value().to_bits() != content_width.value().to_bits();
@@ -264,23 +264,32 @@ pub(crate) fn set_local_layout(tree: &mut NodeTree, node: NodeId, layout: &taffy
         target.laid_out_epoch = epoch;
         target.dirty.remove(DirtyFlags::LAYOUT);
     }
+    let node = tree.id_of_slot(slot);
     tree.dirty_layout.remove(node);
     if width_changed {
         tree.mark_text_layout_dirty(node);
     }
 }
 
-pub(crate) fn measure_of(tree: &NodeTree, node: NodeId) -> Option<&MeasureFn> {
-    tree.arena.get(node).and_then(|target| target.measure())
+pub(crate) fn measure_of(tree: &NodeTree, slot: NodeSlot) -> Option<&MeasureFn> {
+    tree.arena
+        .get_at(slot.index())
+        .and_then(|target| target.measure())
 }
 
-pub(crate) fn layout_override_of(tree: &NodeTree, node: NodeId) -> Option<LayoutOverride> {
+pub(crate) fn layout_override_of(tree: &NodeTree, slot: NodeSlot) -> Option<LayoutOverride> {
+    tree.arena
+        .get_at(slot.index())
+        .and_then(|target| target.layout_override())
+}
+
+fn layout_override_of_node(tree: &NodeTree, node: NodeId) -> Option<LayoutOverride> {
     tree.arena
         .get(node)
         .and_then(|target| target.layout_override())
 }
 
-pub(crate) fn is_out_of_flow(tree: &NodeTree, node: NodeId) -> bool {
+pub(crate) fn is_out_of_flow_node(tree: &NodeTree, node: NodeId) -> bool {
     tree.arena.get(node).is_some_and(|target| {
         target.style().inner().position.is_out_of_flow()
             && !matches!(target.style().inner().display, taffy::style::Display::None)
@@ -302,11 +311,12 @@ pub(crate) fn stats_mut(tree: &mut NodeTree) -> &mut LayoutStats {
 
 pub(crate) fn note_invalid_measure(
     tree: &mut NodeTree,
-    node: NodeId,
+    slot: NodeSlot,
     axis: Axis,
     value: LogicalPx,
 ) {
     if tree.invalid_measure.is_none() {
+        let node = tree.id_of_slot(slot);
         tree.invalid_measure = Some(EngineError::InvalidMeasure { node, axis, value });
     }
 }
@@ -345,7 +355,7 @@ pub(crate) fn place_subtree(
     };
     let abs = LogicalRect::from_origin_size(reference + local.origin, local.size);
     let old = target.layout;
-    let child_count = tree.children(node).len();
+    let child_count = tree.child_count(node);
     let changed = abs != old.bounds;
     let fresh = target.laid_out_epoch == epoch;
     if hidden {
@@ -391,9 +401,11 @@ pub(crate) fn place_subtree(
         tree.hoisted.get(&node).cloned().unwrap_or_default()
     };
     for index in 0..child_count {
-        let child = tree.children(node)[index];
-        if tree.is_out_of_flow(child)
-            && tree.layout_override_of(child).is_none()
+        let child = tree
+            .child_at(node, index)
+            .expect("child 下标在 child_count 之内");
+        if is_out_of_flow_node(tree, child)
+            && layout_override_of_node(tree, child).is_none()
             && !children_hidden
         {
             continue;
@@ -401,7 +413,7 @@ pub(crate) fn place_subtree(
         tree.place_subtree(child, abs.origin, epoch, false, children_hidden);
     }
     for child in hoisted.iter().copied() {
-        if tree.layout_override_of(child).is_some() {
+        if layout_override_of_node(tree, child).is_some() {
             continue;
         }
         tree.place_subtree(child, abs.origin, epoch, false, layout_leaf);
@@ -409,7 +421,10 @@ pub(crate) fn place_subtree(
 
     let mut union = hit_envelope(tree, node, abs);
     for index in 0..child_count {
-        union = union.union(subtree_bounds(tree, tree.children(node)[index]));
+        let child = tree
+            .child_at(node, index)
+            .expect("child 下标在 child_count 之内");
+        union = union.union(subtree_bounds(tree, child));
     }
     for child in &hoisted {
         union = union.union(subtree_bounds(tree, *child));
@@ -437,7 +452,9 @@ fn expand_hoisted_ancestors(tree: &mut NodeTree) {
     let mut ancestors: Vec<(u32, NodeId)> = Vec::new();
     let mut seen: ahash::HashSet<NodeId> = ahash::HashSet::default();
     for &moved_node in &moved {
-        if !tree.is_out_of_flow(moved_node) || tree.layout_override_of(moved_node).is_some() {
+        if !is_out_of_flow_node(tree, moved_node)
+            || layout_override_of_node(tree, moved_node).is_some()
+        {
             continue;
         }
         let mut depth = 0;
@@ -466,8 +483,11 @@ fn expand_hoisted_ancestors(tree: &mut NodeTree) {
         };
         let base = target.layout.bounds;
         let mut union = base;
-        for index in 0..tree.children(current).len() {
-            union = union.union(subtree_bounds(tree, tree.children(current)[index]));
+        for index in 0..tree.child_count(current) {
+            let child = tree
+                .child_at(current, index)
+                .expect("child 下标在 child_count 之内");
+            union = union.union(subtree_bounds(tree, child));
         }
         let union = hit_envelope(tree, current, union);
         store_subtree_bounds(tree, current, union);
@@ -483,8 +503,8 @@ pub(crate) fn recompute_bounds_upwards(tree: &mut NodeTree, from: NodeId) {
         };
         let base = target.layout.bounds;
         let mut union = base;
-        for index in 0..tree.children(current).len() {
-            union = union.union(subtree_bounds(tree, tree.children(current)[index]));
+        for &child in tree.children(current) {
+            union = union.union(subtree_bounds_slot(tree, child));
         }
         let union = hit_envelope(tree, current, union);
         let cached = subtree_bounds(tree, current);
@@ -523,8 +543,8 @@ pub(crate) fn recompute_subtree_bounds(tree: &mut NodeTree) {
         }
         if !visited {
             stack.push((node, true));
-            for child in tree.children(node).iter().rev() {
-                stack.push((*child, false));
+            for child in tree.children_ids(node).rev() {
+                stack.push((child, false));
             }
             continue;
         }
@@ -532,7 +552,7 @@ pub(crate) fn recompute_subtree_bounds(tree: &mut NodeTree) {
             .arena
             .get(node)
             .map_or(LogicalRect::default(), |target| target.layout.bounds);
-        for child in tree.children(node) {
+        for child in tree.children_ids(node) {
             let index = child.index() as usize;
             if let Some(bounds) = tree.subtree_bounds.get(index) {
                 union = union.union(*bounds);
@@ -549,8 +569,12 @@ pub(crate) fn recompute_subtree_bounds(tree: &mut NodeTree) {
 }
 
 pub(crate) fn subtree_bounds(tree: &NodeTree, node: NodeId) -> LogicalRect {
+    subtree_bounds_slot(tree, node.into())
+}
+
+fn subtree_bounds_slot(tree: &NodeTree, slot: NodeSlot) -> LogicalRect {
     tree.subtree_bounds
-        .get(node.index() as usize)
+        .get(slot.index() as usize)
         .copied()
         .unwrap_or_default()
 }

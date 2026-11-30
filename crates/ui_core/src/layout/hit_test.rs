@@ -403,16 +403,16 @@ fn pick(
             tree.note_hit_test_skip();
             return None;
         }
-        for child in tree.children(node).iter().rev() {
-            let Ok(child_slot) = tree.get(*child) else {
+        for child in tree.children_ids(node).rev() {
+            let Ok(child_slot) = tree.get(child) else {
                 continue;
             };
-            let mut subtree = tree.subtree_bounds(*child).translate(negate(child_offset));
-            if let Some(transform) = tree.popup_transform(*child) {
+            let mut subtree = tree.subtree_bounds(child).translate(negate(child_offset));
+            if let Some(transform) = tree.popup_transform(child) {
                 subtree = subtree.translate(transform.offset);
             }
             if transforms && child_slot.kind_tag().is_geometry() {
-                let transform = tree.geometry_transform(*child);
+                let transform = tree.geometry_transform(child);
                 if transform != Transform::IDENTITY {
                     let child_bounds = child_slot.layout().bounds.translate(negate(child_offset));
                     if child_bounds.is_finite() {
@@ -420,12 +420,12 @@ fn pick(
                     }
                 }
             }
-            if !tree.is_popup_root(*child) && !subtree.contains(point) {
+            if !tree.is_popup_root(child) && !subtree.contains(point) {
                 continue;
             }
             if let Some(hit) = pick(
                 tree,
-                *child,
+                child,
                 point,
                 child_offset,
                 chain,

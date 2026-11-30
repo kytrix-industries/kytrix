@@ -114,7 +114,7 @@ mod tests {
         let (app, node) = build("No trades yet");
         let window = app.window_id();
         let tree = app.app().window(window).expect("window").tree();
-        let children = tree.children(node);
+        let children = tree.children_ids(node).collect::<Vec<_>>();
         assert_eq!(children.len(), 1);
         match tree.get(children[0]).expect("text").kind() {
             NodeKind::Text(content) => {
@@ -166,8 +166,8 @@ mod tests {
             .window(window)
             .expect("window")
             .tree()
-            .children(node)
-            .to_vec();
+            .children_ids(node)
+            .collect::<Vec<_>>();
         let snapshot = app.a11y().expect("a11y");
         let record = snapshot.node_for(children[0]).expect("text node in a11y");
         assert_eq!(record.role, ui_core::a11y::A11yRole::Label);
@@ -194,7 +194,7 @@ mod tests {
         let _ = app.drain().expect("frame");
         let text_node = {
             let tree = app.app().window(window).expect("window").tree();
-            let children = tree.children(node);
+            let children = tree.children_ids(node).collect::<Vec<_>>();
             assert_eq!(children.len(), 1);
             children[0]
         };
@@ -213,7 +213,7 @@ mod tests {
         let _ = app.drain().expect("frame");
         let tree = app.app().window(window).expect("window").tree();
         assert_eq!(
-            tree.children(node).to_vec(),
+            tree.children_ids(node).collect::<Vec<_>>(),
             vec![text_node],
             "语言切换不得重建空态节点或文字叶子"
         );

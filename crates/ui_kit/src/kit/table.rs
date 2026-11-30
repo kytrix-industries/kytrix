@@ -938,9 +938,7 @@ impl Table {
         drop(geometry);
         let target = format_smolstr!("{}:header:{}", self.inner.key, column);
         let tree = app.window(window)?.tree();
-        tree.children(row)
-            .iter()
-            .copied()
+        tree.children_ids(row)
             .find(|node| tree.debug_id(*node) == Some(target.as_str()))
     }
 
@@ -949,12 +947,10 @@ impl Table {
         let window = self.inner.geometry.borrow().window?;
         let content = self.inner.list.row_content_node(app, row)?;
         let tree = app.window(window)?.tree();
-        let column_container = tree.children(content).first().copied()?;
-        let cells_row = tree.children(column_container).first().copied()?;
+        let column_container = tree.child_at(content, 0)?;
+        let cells_row = tree.child_at(column_container, 0)?;
         let target = format_smolstr!("{}:cell:{row}:{column}", self.inner.key);
-        tree.children(cells_row)
-            .iter()
-            .copied()
+        tree.children_ids(cells_row)
             .find(|node| tree.debug_id(*node) == Some(target.as_str()))
     }
 
@@ -1393,8 +1389,8 @@ mod tests {
             if let NodeKind::Text(content) = target.kind() {
                 out.push(content.text.clone());
             }
-            for child in tree.children(node) {
-                walk(tree, *child, out);
+            for child in tree.children_ids(node) {
+                walk(tree, child, out);
             }
         }
         walk(tree, node, &mut out);

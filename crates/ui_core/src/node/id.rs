@@ -1,5 +1,7 @@
 use std::{fmt, num::NonZeroU64};
 
+use taffy::NodeId as TaffyNodeId;
+
 use crate::window::WindowId;
 
 const INDEX_BITS: u32 = 28;
@@ -61,6 +63,7 @@ impl NodeId {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(crate) const fn from_bits(bits: u64) -> Option<Self> {
         match NonZeroU64::new(bits) {
             Some(packed) if (packed.get() & (GENERATION_MASK << GENERATION_SHIFT)) != 0 => {
@@ -93,6 +96,51 @@ impl fmt::Debug for NodeId {
                 self.generation()
             )
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeSlot(u32);
+
+impl NodeSlot {
+    pub(crate) const NONE: Self = Self(u32::MAX);
+
+    pub(crate) const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub(crate) const fn index(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    pub(crate) const fn to_bits(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+}
+
+impl From<NodeId> for NodeSlot {
+    fn from(node: NodeId) -> Self {
+        Self::from_index(node.index())
+    }
+}
+
+impl From<NodeSlot> for TaffyNodeId {
+    fn from(slot: NodeSlot) -> Self {
+        Self::new(u64::from(slot.0))
+    }
+}
+
+impl From<TaffyNodeId> for NodeSlot {
+    fn from(node: TaffyNodeId) -> Self {
+        Self(u32::try_from(u64::from(node)).expect("taffy 节点键必须由 NodeSlot 签发"))
     }
 }
 
@@ -165,10 +213,6 @@ impl<T, K: ArenaKey> Arena<T, K> {
             scope: UNBOUND_SCOPE,
             _marker: std::marker::PhantomData,
         }
-    }
-
-    pub(crate) fn scope(&self) -> u32 {
-        self.scope
     }
 
     pub(crate) fn set_scope(&mut self, scope: u32) {
@@ -255,6 +299,14 @@ impl<T, K: ArenaKey> Arena<T, K> {
         Some(K::from_parts(index, slot.generation).with_scope(self.scope))
     }
 
+    pub(crate) fn get_at(&self, index: u32) -> Option<&T> {
+        self.slots.get(index as usize)?.value.as_ref()
+    }
+
+    pub(crate) fn get_at_mut(&mut self, index: u32) -> Option<&mut T> {
+        self.slots.get_mut(index as usize)?.value.as_mut()
+    }
+
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.slots.iter_mut().filter_map(|slot| slot.value.as_mut())
     }
@@ -281,7 +333,29 @@ impl<T, K: ArenaKey> Arena<T, K> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena, MAX_GENERATION, MAX_INDEX, NodeId, SCOPE_MASK, next_generation};
+    use super::{Arena, MAX_GENERATION, MAX_INDEX, NodeId, NodeSlot, SCOPE_MASK, next_generation};
+
+    #[test]
+    fn node_slot_is_a_four_byte_arena_index() {
+        assert_eq!(size_of::<NodeSlot>(), 4, "NodeSlot 是 u32 槽位下标");
+        assert_eq!(NodeSlot::NONE.to_bits(), u32::MAX);
+        assert!(NodeSlot::NONE.is_none());
+        assert_eq!(
+            NodeSlot::from(NodeId::for_test(7, 3)),
+            NodeSlot::from_index(7)
+        );
+        assert_eq!(NodeSlot::from_index(9).to_bits(), 9);
+        assert_eq!(NodeSlot::from_bits(9), NodeSlot::from_index(9));
+    }
+
+    #[test]
+    fn node_slot_roundtrips_the_taffy_node_key() {
+        let slot = NodeSlot::from_index(42);
+        let taffy: taffy::NodeId = slot.into();
+
+        assert_eq!(u64::from(taffy), 42);
+        assert_eq!(NodeSlot::from(taffy), slot);
+    }
 
     #[test]
     fn node_id_is_packed_into_eight_bytes() {
@@ -472,6 +546,19 @@ mod tests {
 
         arena.remove(first);
         assert_eq!(arena.key_at(first.index()), None, "释放后的槽位没有键");
+    }
+
+    #[test]
+    fn arena_get_at_reads_live_slots_only() {
+        let mut arena: Arena<u32, NodeId> = Arena::new();
+        let first = arena.insert_with(|_| 1);
+
+        assert_eq!(arena.get_at(first.index()), Some(&1));
+        assert_eq!(arena.get_at(9), None);
+
+        arena.remove(first);
+        assert_eq!(arena.get_at(first.index()), None, "释放后的槽位没有值");
+        assert_eq!(arena.get_at_mut(first.index()), None);
     }
 
     #[test]

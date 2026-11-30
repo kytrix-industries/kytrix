@@ -588,7 +588,7 @@ fn single_line_text(
 fn remove_children(app: &mut App, window: WindowId, parent: NodeId) {
     let children = app
         .window(window)
-        .map(|target| target.tree().children(parent).to_vec())
+        .map(|target| target.tree().children_ids(parent).collect::<Vec<_>>())
         .unwrap_or_default();
     for child in children {
         if let Err(error) = app.remove_node(window, child) {

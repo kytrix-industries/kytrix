@@ -86,7 +86,7 @@ impl Harness {
         let mut stack = vec![tree.root()];
         while let Some(node) = stack.pop() {
             nodes.push(node);
-            stack.extend(tree.children(node).iter().rev().copied());
+            stack.extend(tree.children_ids(node).rev());
         }
         nodes
     }
@@ -182,7 +182,7 @@ impl Harness {
                 return candidate;
             }
             if tree.get(candidate).is_ok() {
-                stack.extend(tree.children(candidate).iter().rev().copied());
+                stack.extend(tree.children_ids(candidate).rev());
             }
         }
         node
@@ -207,9 +207,8 @@ impl Harness {
             return Vec::new();
         };
         let tree = self.tree();
-        tree.children(node)
-            .iter()
-            .filter_map(|child| tree.get(*child).ok().map(|child| child.layout().bounds))
+        tree.children_ids(node)
+            .filter_map(|child| tree.get(child).ok().map(|child| child.layout().bounds))
             .collect()
     }
     pub(crate) fn texts_under(&self, debug_id: &str) -> Vec<SmolStr> {
@@ -224,7 +223,7 @@ impl Harness {
                 if let ui_core::node::tree::NodeKind::Text(content) = entry.kind() {
                     texts.push(content.text.clone());
                 }
-                stack.extend(tree.children(node).iter().rev().copied());
+                stack.extend(tree.children_ids(node).rev());
             }
         }
         texts
@@ -1506,9 +1505,8 @@ mod tests {
         let child_ids = |harness: &Harness| {
             let tree = harness.tree();
             let root = tree.root();
-            tree.children(root)
-                .iter()
-                .filter_map(|child| tree.debug_id(*child).map(SmolStr::from))
+            tree.children_ids(root)
+                .filter_map(|child| tree.debug_id(child).map(SmolStr::from))
                 .collect::<Vec<_>>()
         };
         let before = child_ids(&harness);

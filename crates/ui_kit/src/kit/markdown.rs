@@ -142,7 +142,7 @@ impl MarkdownNode {
         let tree = target.tree_mut();
         let Ok(children) = tree
             .get(self.root)
-            .map(|_| tree.children(self.root).to_vec())
+            .map(|_| tree.children_ids(self.root).collect::<Vec<_>>())
         else {
             return false;
         };

@@ -96,6 +96,8 @@ pub(crate) fn new() -> NodeTree {
         geometry_bindings: ahash::HashMap::default(),
         order_marks: vec![0],
         order_mark_epoch: 0,
+        permutation_marks: Vec::new(),
+        permutation_epoch: 0,
         scroll_slot_of: vec![0],
         structure_epoch: 0,
         painted_structure_epoch: 0,
@@ -118,10 +120,6 @@ pub(crate) fn new() -> NodeTree {
         scanned: std::cell::RefCell::new(ahash::HashSet::default()),
         bound_nodes: 0,
     }
-}
-
-pub(crate) fn window_tag(tree: &NodeTree) -> u32 {
-    tree.arena.scope()
 }
 
 pub(crate) fn root(tree: &NodeTree) -> NodeId {
@@ -437,16 +435,15 @@ pub(crate) fn append_child(
 }
 
 fn child_insert_position(tree: &NodeTree, parent: NodeId) -> usize {
-    let children = tree.children(parent);
+    let count = tree.child_count(parent);
     if parent != tree.root() || tree.paint_tail.is_empty() {
-        return children.len();
+        return count;
     }
-    let mut position = children.len();
+    let mut position = count;
     while position > 0
         && tree
-            .paint_tail
-            .iter()
-            .any(|tail| *tail == children[position - 1])
+            .child_at(parent, position - 1)
+            .is_some_and(|child| tree.paint_tail.contains(&child))
     {
         position -= 1;
     }
@@ -475,27 +472,16 @@ pub(crate) fn reorder_children(
     order: &[NodeId],
 ) -> Result<(), EngineError> {
     tree.get(parent)?;
-    let current = tree.children(parent).to_vec();
-    if order.len() != current.len() {
-        return Err(EngineError::NodeSpecInvalid {
-            parent,
-            detail: SmolStr::new_static(
-                "reorder_children requires a full permutation of the parent's children",
-            ),
-        });
+    let invalid = || EngineError::NodeSpecInvalid {
+        parent,
+        detail: SmolStr::new_static(
+            "reorder_children requires a full permutation of the parent's children",
+        ),
+    };
+    if order.len() != tree.child_count(parent) || !valid_permutation(tree, parent, order) {
+        return Err(invalid());
     }
-    let mut seen: Vec<NodeId> = Vec::with_capacity(order.len());
-    for child in order {
-        if !current.contains(child) || seen.contains(child) {
-            return Err(EngineError::NodeSpecInvalid {
-                parent,
-                detail: SmolStr::new_static(
-                    "reorder_children requires a full permutation of the parent's children",
-                ),
-            });
-        }
-        seen.push(*child);
-    }
+    let current: Vec<NodeId> = tree.children_ids(parent).collect();
     if current == order {
         return Ok(());
     }
@@ -515,7 +501,7 @@ pub(crate) fn reorder_children(
         node.set_damage(node.damage().union(damage));
     }
     tree.replace_children(parent, order);
-    if order.iter().any(|child| !tree.is_out_of_flow(*child)) {
+    if order.iter().any(|child| !tree.is_out_of_flow_node(*child)) {
         tree.invalidate_layout(parent);
     }
     tree.mark_order_dirty();
@@ -523,6 +509,43 @@ pub(crate) fn reorder_children(
     mark_order_a11y(tree, parent);
     let _ = tree.mark_paint_without_damage(parent);
     Ok(())
+}
+
+fn valid_permutation(tree: &mut NodeTree, parent: NodeId, order: &[NodeId]) -> bool {
+    let NodeTree {
+        arena,
+        child_arena,
+        permutation_marks,
+        permutation_epoch,
+        ..
+    } = tree;
+    *permutation_epoch = permutation_epoch.wrapping_add(1);
+    if *permutation_epoch == 0 {
+        permutation_marks.fill(0);
+        *permutation_epoch = 1;
+    }
+    let epoch = *permutation_epoch;
+    let Some(target) = arena.get_at(parent.index()) else {
+        return false;
+    };
+    for slot in child_arena.slice(target.children) {
+        let index = slot.index() as usize;
+        if permutation_marks.len() <= index {
+            permutation_marks.resize(index + 1, 0);
+        }
+        permutation_marks[index] = epoch;
+    }
+    for child in order {
+        let index = child.index() as usize;
+        if permutation_marks.get(index).copied() != Some(epoch) {
+            return false;
+        }
+        if arena.key_at(child.index()) != Some(*child) {
+            return false;
+        }
+        permutation_marks[index] = 0;
+    }
+    true
 }
 
 fn mark_order_a11y(tree: &mut NodeTree, parent: NodeId) {
@@ -568,8 +591,8 @@ pub(crate) fn remove(
                 + tree
                     .scroll_slot(current)
                     .map_or(LogicalPoint::ZERO, |slot| slot.offset);
-            for child in tree.children(current).iter().rev() {
-                stack.push((*child, child_extra));
+            for child in tree.children_ids(current).rev() {
+                stack.push((child, child_extra));
             }
         }
     }

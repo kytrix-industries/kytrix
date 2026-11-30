@@ -1166,8 +1166,8 @@ fn e16_fanout(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         .window(fixture.window)
         .expect("window")
         .tree()
-        .children(root)
-        .to_vec();
+        .children_ids(root)
+        .collect();
     for _ in 0..8 {
         fixture
             .app
@@ -2112,8 +2112,8 @@ fn g5_gallery(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
             .window(fixture.window)
             .expect("window")
             .tree()
-            .children(overlay)
-            .to_vec();
+            .children_ids(overlay)
+            .collect();
         for card in &cards {
             let _ = fixture.app.remove_node(fixture.window, *card);
         }
@@ -2280,8 +2280,8 @@ fn g6_notes(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
             .window(fixture.window)
             .expect("window")
             .tree()
-            .children(document)
-            .to_vec();
+            .children_ids(document)
+            .collect();
         for table in &tables {
             let _ = fixture.app.remove_node(fixture.window, *table);
         }

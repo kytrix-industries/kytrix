@@ -323,10 +323,7 @@ mod tests {
                 "品牌必须是 ImageFit::Contain 的 E7 图片节点：{:?}",
                 mounted.kind()
             );
-            assert!(
-                tree.children(node).is_empty(),
-                "品牌是图片叶子，不能挂子节点"
-            );
+            assert!(tree.child_count(node) == 0, "品牌是图片叶子，不能挂子节点");
         }
         let frame = bounds(&app, node).expect("品牌节点布局盒");
         (frame, assert_single_image(&app))

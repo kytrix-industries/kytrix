@@ -17,11 +17,9 @@ use std::{fmt, sync::Arc};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::{
-    children::{ChildRange, ChildrenArena},
-    content::TextSlot,
-    layout::LayoutStats,
-};
+pub(crate) use self::children::ChildRange;
+use self::{children::ChildrenArena, content::TextSlot, layout::LayoutStats};
+pub(crate) use crate::node::id::NodeSlot;
 #[cfg(test)]
 use crate::text::ShapedLine;
 use crate::{
@@ -155,25 +153,6 @@ impl NodeKindTag {
     #[must_use]
     pub(crate) fn is_image(self) -> bool {
         matches!(self, Self::Image)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct NodeSlot(u32);
-
-impl NodeSlot {
-    pub(crate) const NONE: Self = Self(u32::MAX);
-
-    pub(crate) const fn from_index(index: u32) -> Self {
-        Self(index)
-    }
-
-    pub(crate) const fn index(self) -> u32 {
-        self.0
-    }
-
-    pub(crate) const fn is_none(self) -> bool {
-        self.0 == u32::MAX
     }
 }
 
@@ -842,7 +821,7 @@ pub(crate) struct PaintNodeState {
     pub lane: Option<LaneId>,
 
     pub geometry: Option<GeometryId>,
-    pub children: usize,
+    pub children_range: ChildRange,
     pub clip_bounds: Option<LogicalRect>,
     pub scroll: Option<LogicalPoint>,
     pub needs_screen_bake: bool,
@@ -928,6 +907,8 @@ pub struct NodeTree {
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
     order_marks: Vec<u32>,
     order_mark_epoch: u32,
+    permutation_marks: Vec<u32>,
+    permutation_epoch: u32,
     scroll_slot_of: Vec<u32>,
     structure_epoch: u32,
     painted_structure_epoch: u32,
@@ -980,10 +961,6 @@ impl NodeTree {
     pub(crate) fn text_dirty_pending(&self, node: NodeId) -> bool {
         content::text_dirty_pending(self, node)
     }
-    #[must_use]
-    pub(crate) fn window_tag(&self) -> u32 {
-        arena::window_tag(self)
-    }
 
     pub fn get(&self, node: NodeId) -> Result<&Node, EngineError> {
         arena::get(self, node)
@@ -1004,10 +981,44 @@ impl NodeTree {
             .expect("NodeSlot 必须指向存活节点（arena 代际表）")
     }
     #[must_use]
-    pub fn children(&self, node: NodeId) -> &[NodeId] {
+    pub(crate) fn root_slot(&self) -> NodeSlot {
+        NodeSlot::from_index(self.root.index())
+    }
+    #[must_use]
+    pub(crate) fn children(&self, node: NodeId) -> &[NodeSlot] {
         self.arena
             .get(node)
             .map_or(&[], |target| self.child_arena.slice(target.children))
+    }
+    #[must_use]
+    pub(crate) fn children_slot(&self, slot: NodeSlot) -> &[NodeSlot] {
+        self.arena
+            .get_at(slot.index())
+            .map_or(&[], |target| self.child_arena.slice(target.children))
+    }
+    #[must_use]
+    pub fn child_count(&self, node: NodeId) -> usize {
+        self.children(node).len()
+    }
+    #[must_use]
+    pub(crate) fn child_count_slot(&self, slot: NodeSlot) -> usize {
+        self.children_slot(slot).len()
+    }
+    #[must_use]
+    pub(crate) fn child_range_slice(&self, range: ChildRange) -> &[NodeSlot] {
+        self.child_arena.slice(range)
+    }
+    #[must_use]
+    pub fn child_at(&self, node: NodeId, index: usize) -> Option<NodeId> {
+        self.children(node)
+            .get(index)
+            .copied()
+            .map(|slot| self.id_of_slot(slot))
+    }
+    pub fn children_ids(&self, node: NodeId) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
+        self.children(node)
+            .iter()
+            .map(|slot| self.id_of_slot(*slot))
     }
     #[must_use]
     pub(crate) fn parent_slot(&self, node: NodeId) -> Option<NodeSlot> {
@@ -1024,7 +1035,7 @@ impl NodeTree {
             arena, child_arena, ..
         } = self;
         if let Some(node) = arena.get_mut(parent) {
-            child_arena.push(&mut node.children, child);
+            child_arena.push(&mut node.children, child.into());
         }
     }
     pub(crate) fn insert_child_at(&mut self, parent: NodeId, index: usize, child: NodeId) {
@@ -1033,7 +1044,7 @@ impl NodeTree {
             arena, child_arena, ..
         } = self;
         if let Some(node) = arena.get_mut(parent) {
-            child_arena.insert(&mut node.children, index, child);
+            child_arena.insert(&mut node.children, index, child.into());
         }
     }
     pub(crate) fn detach_child(&mut self, parent: NodeId, child: NodeId) -> bool {
@@ -1043,15 +1054,16 @@ impl NodeTree {
         let Some(node) = arena.get_mut(parent) else {
             return false;
         };
-        child_arena.remove(&mut node.children, child)
+        child_arena.remove(&mut node.children, child.into())
     }
     pub(crate) fn replace_children(&mut self, parent: NodeId, order: &[NodeId]) {
         self.compact_children_if_needed();
+        let slots: Vec<NodeSlot> = order.iter().map(|child| NodeSlot::from(*child)).collect();
         let NodeTree {
             arena, child_arena, ..
         } = self;
         if let Some(node) = arena.get_mut(parent) {
-            child_arena.replace(&mut node.children, order);
+            child_arena.replace(&mut node.children, &slots);
         }
     }
     pub(crate) fn release_children(&mut self, node: NodeId) {
@@ -1286,26 +1298,26 @@ impl NodeTree {
     ) -> bool {
         layout::set_absolute_size(self, node, size)
     }
-    pub(crate) fn taffy_style(&self, node: NodeId) -> &taffy::Style<SmolStr> {
-        layout::taffy_style(self, node)
+    pub(crate) fn taffy_style(&self, slot: NodeSlot) -> &taffy::Style<SmolStr> {
+        layout::taffy_style(self, slot)
     }
-    pub(crate) fn taffy_children(&self, node: NodeId) -> &[NodeId] {
-        layout::taffy_children(self, node)
+    pub(crate) fn taffy_children(&self, slot: NodeSlot) -> &[NodeSlot] {
+        layout::taffy_children(self, slot)
     }
-    pub(crate) fn taffy_cache(&mut self, node: NodeId) -> &mut taffy::Cache {
-        layout::taffy_cache(self, node)
+    pub(crate) fn taffy_cache(&mut self, slot: NodeSlot) -> &mut taffy::Cache {
+        layout::taffy_cache(self, slot)
     }
-    pub(crate) fn set_local_layout(&mut self, node: NodeId, layout: &taffy::Layout) {
-        layout::set_local_layout(self, node, layout)
+    pub(crate) fn set_local_layout(&mut self, slot: NodeSlot, layout: &taffy::Layout) {
+        layout::set_local_layout(self, slot, layout)
     }
-    pub(crate) fn measure_of(&self, node: NodeId) -> Option<&MeasureFn> {
-        layout::measure_of(self, node)
+    pub(crate) fn measure_of(&self, slot: NodeSlot) -> Option<&MeasureFn> {
+        layout::measure_of(self, slot)
     }
-    pub(crate) fn layout_override_of(&self, node: NodeId) -> Option<LayoutOverride> {
-        layout::layout_override_of(self, node)
+    pub(crate) fn layout_override_of(&self, slot: NodeSlot) -> Option<LayoutOverride> {
+        layout::layout_override_of(self, slot)
     }
-    pub(crate) fn is_out_of_flow(&self, node: NodeId) -> bool {
-        layout::is_out_of_flow(self, node)
+    pub(crate) fn is_out_of_flow_node(&self, node: NodeId) -> bool {
+        layout::is_out_of_flow_node(self, node)
     }
     pub(crate) fn begin_layout(&mut self) {
         layout::begin_layout(self)
@@ -1316,8 +1328,8 @@ impl NodeTree {
     pub(crate) fn stats_mut(&mut self) -> &mut LayoutStats {
         layout::stats_mut(self)
     }
-    pub(crate) fn note_invalid_measure(&mut self, node: NodeId, axis: Axis, value: LogicalPx) {
-        layout::note_invalid_measure(self, node, axis, value)
+    pub(crate) fn note_invalid_measure(&mut self, slot: NodeSlot, axis: Axis, value: LogicalPx) {
+        layout::note_invalid_measure(self, slot, axis, value)
     }
     pub(crate) fn take_invalid_measure(&mut self) -> Option<EngineError> {
         layout::take_invalid_measure(self)
@@ -1927,6 +1939,10 @@ impl NodeTree {
     pub(crate) fn popup_transform(&self, node: NodeId) -> Option<PopupTransform> {
         content::popup_transform(self, node)
     }
+    #[must_use]
+    pub(crate) fn popup_transform_slot(&self, slot: NodeSlot) -> Option<PopupTransform> {
+        content::popup_transform_slot(self, slot)
+    }
     pub(crate) fn set_popup_transform(&mut self, node: NodeId, transform: Option<PopupTransform>) {
         content::set_popup_transform(self, node, transform)
     }
@@ -1952,6 +1968,7 @@ impl NodeTree {
         }
         false
     }
+    #[cfg(test)]
     pub(crate) fn clip_key(&self, node: NodeId) -> Option<(u8, Option<DeviceRect>)> {
         content::clip_key(self, node)
     }
@@ -1963,7 +1980,7 @@ impl NodeTree {
     }
     pub(crate) fn paint_state(
         &self,
-        node: NodeId,
+        slot: NodeSlot,
         screen_offset: LogicalPoint,
         bake_offset: LogicalPoint,
         clip_key: (u8, Option<DeviceRect>),
@@ -1972,7 +1989,7 @@ impl NodeTree {
     ) -> Option<PaintNodeState> {
         content::paint_state(
             self,
-            node,
+            slot,
             screen_offset,
             bake_offset,
             clip_key,

@@ -1,4 +1,4 @@
-use crate::node::id::NodeId;
+use crate::node::id::NodeSlot;
 
 const MIN_CAPACITY: u32 = 4;
 const COMPACTION_THRESHOLD_SLOTS: usize = 4096;
@@ -27,8 +27,7 @@ impl Default for ChildRange {
 }
 
 pub(crate) struct ChildrenArena {
-    slots: Vec<NodeId>,
-    caps: Vec<u32>,
+    slots: Vec<NodeSlot>,
     dead_slots: usize,
     #[cfg(test)]
     relocations: usize,
@@ -38,14 +37,13 @@ impl ChildrenArena {
     pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
-            caps: Vec::new(),
             dead_slots: 0,
             #[cfg(test)]
             relocations: 0,
         }
     }
 
-    pub(crate) fn slice(&self, range: ChildRange) -> &[NodeId] {
+    pub(crate) fn slice(&self, range: ChildRange) -> &[NodeSlot] {
         if range.len == 0 {
             return &[];
         }
@@ -53,7 +51,7 @@ impl ChildrenArena {
         &self.slots[start..start + range.len()]
     }
 
-    pub(crate) fn push(&mut self, range: &mut ChildRange, child: NodeId) {
+    pub(crate) fn push(&mut self, range: &mut ChildRange, child: NodeSlot) {
         if range.len == self.capacity(*range) {
             let capacity = growth_capacity(range.len, 1);
             self.relocate(range, capacity, child);
@@ -63,7 +61,7 @@ impl ChildrenArena {
         range.len += 1;
     }
 
-    pub(crate) fn insert(&mut self, range: &mut ChildRange, index: usize, child: NodeId) {
+    pub(crate) fn insert(&mut self, range: &mut ChildRange, index: usize, child: NodeSlot) {
         if range.len == self.capacity(*range) {
             let capacity = growth_capacity(range.len, 1);
             self.relocate(range, capacity, child);
@@ -75,7 +73,7 @@ impl ChildrenArena {
         range.len += 1;
     }
 
-    pub(crate) fn remove(&mut self, range: &mut ChildRange, child: NodeId) -> bool {
+    pub(crate) fn remove(&mut self, range: &mut ChildRange, child: NodeSlot) -> bool {
         if range.len == 0 {
             return false;
         }
@@ -93,7 +91,7 @@ impl ChildrenArena {
         true
     }
 
-    pub(crate) fn replace(&mut self, range: &mut ChildRange, items: &[NodeId]) {
+    pub(crate) fn replace(&mut self, range: &mut ChildRange, items: &[NodeSlot]) {
         let Some(first) = items.first().copied() else {
             self.release(range);
             return;
@@ -110,8 +108,8 @@ impl ChildrenArena {
     pub(crate) fn release(&mut self, range: &mut ChildRange) {
         if range.start != UNALLOCATED {
             let start = range.start as usize;
-            self.dead_slots += self.caps[start] as usize;
-            self.caps[start] = 0;
+            self.dead_slots += self.capacity(*range) as usize;
+            self.slots[start - 1] = NodeSlot::from_bits(0);
         }
         *range = ChildRange::default();
     }
@@ -122,23 +120,19 @@ impl ChildrenArena {
     }
 
     pub(crate) fn compact<'a>(&mut self, ranges: impl Iterator<Item = &'a mut ChildRange>) {
-        let live_slots = self.slots.len().saturating_sub(self.dead_slots);
-        let mut slots: Vec<NodeId> = Vec::with_capacity(live_slots);
-        let mut caps: Vec<u32> = Vec::with_capacity(live_slots);
+        let mut slots: Vec<NodeSlot> = Vec::with_capacity(self.slots.len());
         for range in ranges {
             if range.len == 0 {
                 *range = ChildRange::default();
                 continue;
             }
-            let start = u32::try_from(slots.len()).expect("children arena 槽位溢出 u32");
+            let start = u32::try_from(slots.len() + 1).expect("children arena 槽位溢出 u32");
             let old_start = range.start as usize;
+            slots.push(NodeSlot::from_bits(range.len));
             slots.extend_from_slice(&self.slots[old_start..old_start + range.len()]);
-            caps.resize(slots.len(), 0);
-            caps[start as usize] = range.len;
             range.start = start;
         }
         self.slots = slots;
-        self.caps = caps;
         self.dead_slots = 0;
     }
 
@@ -146,30 +140,35 @@ impl ChildrenArena {
         if range.start == UNALLOCATED {
             return 0;
         }
-        self.caps[range.start as usize]
+        self.slots[range.start as usize - 1].to_bits()
     }
 
-    fn relocate(&mut self, range: &mut ChildRange, capacity: u32, fill: NodeId) {
-        let old_cap = self.capacity(*range) as usize;
-        let old_start = range.start as usize;
-        if old_cap > 0 && old_start + old_cap == self.slots.len() {
-            self.slots.resize(old_start + capacity as usize, fill);
-            self.caps.resize(self.slots.len(), 0);
-            self.caps[old_start] = capacity;
+    fn allocate(&mut self, capacity: u32, fill: NodeSlot) -> u32 {
+        let start = u32::try_from(self.slots.len() + 1).expect("children arena 槽位溢出 u32");
+        self.slots.push(NodeSlot::from_bits(capacity));
+        self.slots.resize((start + capacity) as usize, fill);
+        start
+    }
+
+    fn relocate(&mut self, range: &mut ChildRange, capacity: u32, fill: NodeSlot) {
+        if range.start == UNALLOCATED {
+            range.start = self.allocate(capacity, fill);
             return;
         }
-        let start = u32::try_from(self.slots.len()).expect("children arena 槽位溢出 u32");
-        self.slots.resize((start + capacity) as usize, fill);
-        self.caps.resize(self.slots.len(), 0);
-        self.caps[start as usize] = capacity;
+        let old_cap = self.capacity(*range) as usize;
+        let old_start = range.start as usize;
+        if old_start + old_cap == self.slots.len() {
+            self.slots.resize(old_start + capacity as usize, fill);
+            self.slots[old_start - 1] = NodeSlot::from_bits(capacity);
+            return;
+        }
+        let start = self.allocate(capacity, fill);
         if range.len > 0 {
             self.slots
-                .copy_within(old_start..old_start + range.len(), start as usize);
+                .copy_within(old_start..old_start + range.len as usize, start as usize);
         }
-        if old_cap > 0 {
-            self.dead_slots += old_cap;
-            self.caps[old_start] = 0;
-        }
+        self.dead_slots += old_cap;
+        self.slots[old_start - 1] = NodeSlot::from_bits(0);
         #[cfg(test)]
         {
             if range.len > 0 {

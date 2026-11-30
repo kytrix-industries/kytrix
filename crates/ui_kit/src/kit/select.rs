@@ -1552,7 +1552,7 @@ mod tests {
                 if tree.debug_id(node) == Some(debug_id) {
                     return Some(node);
                 }
-                stack.extend(tree.children(node).iter().rev().copied());
+                stack.extend(tree.children_ids(node).rev());
             }
             None
         }
@@ -1579,7 +1579,7 @@ mod tests {
                     {
                         count += 1;
                     }
-                    stack.extend(tree.children(current).iter().rev().copied());
+                    stack.extend(tree.children_ids(current).rev());
                 }
             }
             count
@@ -1597,7 +1597,7 @@ mod tests {
                     if let NodeKind::Text(content) = target.kind() {
                         return Some(content.text.clone());
                     }
-                    stack.extend(tree.children(current).iter().rev().copied());
+                    stack.extend(tree.children_ids(current).rev());
                 }
             }
             None
@@ -1751,7 +1751,7 @@ mod tests {
                     if let NodeKind::Text(content) = target.kind() {
                         found.push(content.text.clone());
                     }
-                    stack.extend(tree.children(node).iter().rev().copied());
+                    stack.extend(tree.children_ids(node).rev());
                 }
             }
             found

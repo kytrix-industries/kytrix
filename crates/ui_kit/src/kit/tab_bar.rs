@@ -1065,9 +1065,8 @@ mod tests {
             .window(window)
             .expect("window")
             .tree()
-            .children(tab)
+            .children_ids(tab)
             .last()
-            .copied()
             .expect("close button");
         click(&mut multi.app, close);
         assert_eq!(multi.closed.get(), Some(1));
@@ -1081,8 +1080,7 @@ mod tests {
             .window(window)
             .expect("window")
             .tree()
-            .children(single.bar.tab_nodes()[0])
-            .len();
+            .child_count(single.bar.tab_nodes()[0]);
         assert_eq!(children, 1, "只剩一个标签时只画文字");
     }
 
@@ -1122,7 +1120,7 @@ mod tests {
         );
         let (text, text_style) = {
             let tree = app.app().window(window).expect("window").tree();
-            let text = tree.children(tab)[0];
+            let text = tree.child_at(tab, 0).expect("child");
             let style = match tree.get(text).expect("text").kind() {
                 NodeKind::Text(content) => content.style.clone(),
                 other => panic!("expected Text, got {other:?}"),
@@ -1148,8 +1146,8 @@ mod tests {
         let window = harness.app.window_id();
         let (close, icon_size) = {
             let tree = harness.app.app().window(window).expect("window").tree();
-            let close = *tree.children(tab).last().expect("close");
-            let icon = tree.children(close)[0];
+            let close = tree.children_ids(tab).last().expect("close");
+            let icon = tree.child_at(close, 0).expect("child");
             (
                 close,
                 tree.get(icon).expect("icon").style().inner().size.width,

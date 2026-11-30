@@ -2159,10 +2159,8 @@ mod tests {
     fn built_control_key(harness: &WidgetTestApp, parent: NodeId, before: &[NodeId]) -> SmolStr {
         let wrapper = harness
             .tree()
-            .children(parent)
-            .iter()
+            .children_ids(parent)
             .find(|child| !before.contains(child))
-            .copied()
             .expect("the header built a control");
         let debug = harness
             .find_by_debug_prefix(wrapper, "pentagon_pizza_index.refresh")
@@ -2176,7 +2174,7 @@ mod tests {
     }
 
     fn children_of(harness: &WidgetTestApp, parent: NodeId) -> Vec<NodeId> {
-        harness.tree().children(parent).to_vec()
+        harness.tree().children_ids(parent).collect::<Vec<_>>()
     }
 
     #[test]

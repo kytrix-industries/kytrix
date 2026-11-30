@@ -302,9 +302,8 @@ mod tests {
 
         let tree = harness.tree();
         let canvas = tree
-            .children(parent)
-            .iter()
-            .any(|child| matches!(tree.get(*child).expect("child").kind(), NodeKind::Canvas(_)));
+            .children_ids(parent)
+            .any(|child| matches!(tree.get(child).expect("child").kind(), NodeKind::Canvas(_)));
 
         assert!(
             canvas,

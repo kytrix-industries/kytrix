@@ -565,7 +565,7 @@ fn clear_children(app: &mut App, window: WindowId, root: NodeId) -> Result<(), G
     loop {
         let child = app
             .window(window)
-            .and_then(|view| view.tree().children(root).first().copied());
+            .and_then(|view| view.tree().child_at(root, 0));
         let Some(child) = child else {
             return Ok(());
         };

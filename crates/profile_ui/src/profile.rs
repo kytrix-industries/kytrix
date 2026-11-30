@@ -2443,9 +2443,7 @@ mod tests {
             .expect("the harness window")
             .tree();
         let child = tree
-            .children(face)
-            .first()
-            .copied()
+            .child_at(face, 0)
             .expect("the face box holds the picture");
         let source = match tree.get(child).expect("the picture exists").kind() {
             NodeKind::Image(content) => content.source(),

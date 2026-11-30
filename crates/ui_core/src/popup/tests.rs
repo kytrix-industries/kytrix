@@ -97,7 +97,10 @@ fn the_popup_root_is_the_last_root_child() {
         .build(&mut tree, root)
         .expect("content");
     let stack = PopupStack::install(test_window(), popup_root);
-    assert_eq!(tree.children(root), &[content, stack.root()]);
+    assert_eq!(
+        tree.children_ids(root).collect::<Vec<_>>(),
+        vec![content, stack.root()]
+    );
     assert!(stack.is_empty());
     assert_eq!(stack.window(), test_window());
     assert_eq!(tree.hit_focus_skip(stack.root()), HitFocusSkip::Container);
@@ -274,11 +277,17 @@ fn sync_order_mirrors_the_stack_order_in_the_popup_root() {
     stack.sync_order(&mut tree).expect("sync");
     let a_node = stack.entry(a).expect("a").node;
     let b_node = stack.entry(b).expect("b").node;
-    assert_eq!(tree.children(stack.root()), &[a_node, b_node]);
+    assert_eq!(
+        tree.children_ids(stack.root()).collect::<Vec<_>>(),
+        vec![a_node, b_node]
+    );
 
     stack.raise(a).expect("raise");
     stack.sync_order(&mut tree).expect("sync");
-    assert_eq!(tree.children(stack.root()), &[b_node, a_node]);
+    assert_eq!(
+        tree.children_ids(stack.root()).collect::<Vec<_>>(),
+        vec![b_node, a_node]
+    );
 }
 
 #[test]
@@ -496,13 +505,13 @@ fn opening_a_popup_does_not_change_the_main_tree_layout() {
 
     assert_eq!(app.probe().bounds(main).expect("bounds"), before);
     let window = app.window_id();
-    let children = app
+    let children: Vec<NodeId> = app
         .app()
         .window(window)
         .expect("window")
         .tree()
-        .children(window_root(&app))
-        .to_vec();
+        .children_ids(window_root(&app))
+        .collect();
     assert_eq!(children, vec![main, popup_root(&app)]);
     assert_eq!(
         app.app()
@@ -693,9 +702,9 @@ fn modal_tab_continues_from_a_programmatic_origin() {
         .find(|entry| entry.id == id)
         .expect("entry")
         .node;
-    let children = {
+    let children: Vec<NodeId> = {
         let tree = app.app().window(window).expect("window").tree();
-        tree.children(content).to_vec()
+        tree.children_ids(content).collect()
     };
     assert_eq!(children.len(), 3, "模态内容必须是 first/row/last 三行");
     let first = children[0];
@@ -803,13 +812,15 @@ fn raising_a_popup_reorders_paint_and_hit_without_a_full_repaint() {
         .window(window)
         .expect("window")
         .tree()
-        .children(first_node)[0];
+        .child_at(first_node, 0)
+        .expect("first leaf");
     let second_leaf = app
         .app()
         .window(window)
         .expect("window")
         .tree()
-        .children(second_node)[0];
+        .child_at(second_node, 0)
+        .expect("second leaf");
     let point = LogicalPoint::new(
         px(first_rect.hit.origin.x.value() + 10.0),
         px(first_rect.hit.origin.y.value() + 10.0),
@@ -905,13 +916,13 @@ fn closing_a_popup_damages_its_old_rect_without_a_full_repaint() {
             .entries
             .is_empty()
     );
-    let children = app
+    let children: Vec<NodeId> = app
         .app()
         .window(window)
         .expect("window")
         .tree()
-        .children(window_root(&app))
-        .to_vec();
+        .children_ids(window_root(&app))
+        .collect();
     assert_eq!(children, vec![popup_root(&app)]);
 }
 
@@ -1124,13 +1135,13 @@ fn close_popup_closes_children_before_the_parent() {
     let snapshot = app.app().popup_stack(window).expect("snapshot");
     assert!(snapshot.entries.is_empty());
     assert!(snapshot.entries.iter().all(|entry| entry.id != grandchild));
-    let children = app
+    let children: Vec<NodeId> = app
         .app()
         .window(window)
         .expect("window")
         .tree()
-        .children(window_root(&app))
-        .to_vec();
+        .children_ids(window_root(&app))
+        .collect();
     assert_eq!(children, vec![popup_root(&app)]);
 }
 
@@ -1560,7 +1571,7 @@ fn popup_content_does_not_clip_overflowing_children() {
         Clip::Bounds,
         "popup 内容根不得裁剪：阴影/外溢内容交给 kit 的 panel/body 裁剪"
     );
-    let overflowing = tree.children(content)[1];
+    let overflowing = tree.child_at(content, 1).expect("overflowing");
     assert_eq!(
         app.probe()
             .hit(LogicalPoint::new(px(330.0), px(360.0)))
@@ -1572,7 +1583,7 @@ fn popup_content_does_not_clip_overflowing_children() {
         app.probe()
             .hit(LogicalPoint::new(px(50.0), px(50.0)))
             .map(|hit| hit.node),
-        Some(tree.children(content)[0]),
+        Some(tree.child_at(content, 0).expect("first child")),
         "内容根内的子节点照常命中"
     );
 }
@@ -1624,7 +1635,7 @@ fn a_panel_shadow_is_painted_outside_the_popup_content_bounds() {
         .node;
     let panel = {
         let tree = app.app().window(window).expect("window").tree();
-        tree.children(content)[0]
+        tree.child_at(content, 0).expect("panel")
     };
     let lane = app.probe().lane_of(panel).expect("面板必须被绘制到 lane");
     let window_state = app.app().window(window).expect("window");
