@@ -31,8 +31,7 @@ pub(crate) fn new() -> NodeTree {
     let mut root_style = Style::default();
     root_style.size_percent(1.0, 1.0);
     let mut arena: Arena<Node> = Arena::new();
-    let root = arena.insert_with(|id| Node {
-        id,
+    let root = arena.insert_with(|_| Node {
         parent: NodeSlot::NONE,
         children: ChildRange::default(),
         kind: NodeKindTag::Box,
@@ -141,9 +140,6 @@ pub(crate) fn bind_window(tree: &mut NodeTree, window: crate::window::WindowId) 
     );
     tree.arena.set_scope(window.to_bits());
     let root = tree.root.with_window_tag(window.to_bits());
-    if let Some(node) = tree.arena.get_mut(tree.root) {
-        node.retag(root);
-    }
     tree.root = root;
     tree.window = Some(window);
     for set in [
@@ -261,8 +257,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
             ..NodeCold::default()
         }))
     };
-    let id = tree.arena.insert_with(move |id| Node {
-        id,
+    let id = tree.arena.insert_with(move |_| Node {
         parent: NodeSlot::NONE,
         children: ChildRange::default(),
         kind: kind_tag,

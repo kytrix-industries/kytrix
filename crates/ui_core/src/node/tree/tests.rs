@@ -16,7 +16,7 @@ use crate::{
     text_edit::EditableSpec,
 };
 
-const NODE_SIZE_MAX: usize = 92;
+const NODE_SIZE_MAX: usize = 80;
 
 fn boxed(tree: &mut NodeTree, parent: NodeId) -> NodeId {
     NodeBuilder::boxed().build(tree, parent).expect("挂载成功")
@@ -291,9 +291,9 @@ fn node_and_handle_sizes() {
         size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>()
     );
     assert!(
-        node_size <= 92,
-        "Node 必须 ≤92 B（id12 + parent4 + children8 + kind1 + dirty2 + epoch4 + layout32 + local16 + \
-         cold8 + 对齐）；当前 {node_size} B"
+        node_size <= NODE_SIZE_MAX,
+        "Node 必须 ≤{NODE_SIZE_MAX} B（parent4 + children8 + kind1 + dirty2 + epoch4 + layout32 + \
+         local16 + cold8 = 75，按 8 对齐 80；NodeId 只在 API 边界还原）；当前 {node_size} B"
     );
     assert_eq!(
         size_of::<super::NodeKindTag>(),
@@ -684,6 +684,56 @@ fn parent_ids_carry_the_window_tag() {
         tree.parent(child).and_then(NodeId::window),
         Some(window),
         "parent 返回的 NodeId 必须带窗口 tag"
+    );
+}
+
+#[test]
+fn id_roundtrips_through_the_arena_slot_table() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let child = boxed(&mut tree, root);
+    let slot = super::NodeSlot::from_index(child.index());
+
+    assert_eq!(tree.id(child), child);
+    assert_eq!(tree.id_of_slot(slot), child);
+    assert_eq!(tree.id_at(slot), Some(child));
+
+    tree.remove(child).expect("卸载");
+    assert_eq!(tree.id_at(slot), None, "释放后的槽位没有键");
+    assert_eq!(tree.id(child), child, "失效句柄不得被 arena 规范成其它节点");
+}
+
+#[test]
+fn id_restores_the_window_tag_from_the_arena_scope() {
+    let mut tree = NodeTree::new();
+    let window = crate::window::WindowId::for_test(7);
+    tree.bind_window(window);
+    let root = tree.root();
+    let unbound = NodeId::for_test(root.index(), root.generation());
+
+    assert_eq!(unbound.window(), None, "前置条件：该句柄未带窗口 tag");
+    assert_eq!(
+        tree.id(unbound),
+        root,
+        "绑定窗口后，同代句柄的规范 id 必须带 arena 作用域"
+    );
+    assert_eq!(tree.id(root), root);
+}
+
+#[test]
+fn id_rejects_a_stale_generation() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let child = boxed(&mut tree, root);
+    tree.remove(child).expect("卸载");
+    let reused = boxed(&mut tree, root);
+
+    assert_eq!(reused.index(), child.index(), "槽位复用");
+    assert_ne!(reused.generation(), child.generation(), "代际必须递增");
+    assert_eq!(
+        tree.id(child),
+        child,
+        "旧代际句柄不得被规范成复用槽位的新节点"
     );
 }
 
@@ -1170,7 +1220,7 @@ fn node_size_after_p06() {
     println!("size_of::<Node>() = {size}");
     assert!(
         size <= NODE_SIZE_MAX,
-        "Node 尺寸上限 92 B（NodeSlot parent + ChildRange 8 B + kind 标签 + local_border 冷化；当前 {size} B）"
+        "Node 尺寸上限 {NODE_SIZE_MAX} B（去 NodeId 后 88→80；当前 {size} B）"
     );
 }
 

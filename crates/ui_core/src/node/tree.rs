@@ -396,7 +396,6 @@ impl Default for NodeCold {
 }
 
 pub struct Node {
-    id: NodeId,
     parent: NodeSlot,
     children: ChildRange,
     kind: NodeKindTag,
@@ -410,7 +409,6 @@ pub struct Node {
 impl fmt::Debug for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Node")
-            .field("id", &self.id)
             .field("parent", &self.parent)
             .field("children", &self.children)
             .field("kind", self.kind())
@@ -548,15 +546,6 @@ impl Node {
     #[must_use]
     pub fn dirty(&self) -> DirtyFlags {
         self.dirty
-    }
-
-    #[must_use]
-    pub fn id(&self) -> NodeId {
-        self.id
-    }
-
-    pub(crate) fn retag(&mut self, id: NodeId) {
-        self.id = id;
     }
 
     #[must_use]
@@ -1000,6 +989,21 @@ impl NodeTree {
         arena::get(self, node)
     }
     #[must_use]
+    pub fn id(&self, node: NodeId) -> NodeId {
+        self.id_at(NodeSlot::from_index(node.index()))
+            .filter(|canonical| canonical.generation() == node.generation())
+            .unwrap_or(node)
+    }
+    #[must_use]
+    pub(crate) fn id_at(&self, slot: NodeSlot) -> Option<NodeId> {
+        self.arena.key_at(slot.index())
+    }
+    #[must_use]
+    pub(crate) fn id_of_slot(&self, slot: NodeSlot) -> NodeId {
+        self.id_at(slot)
+            .expect("NodeSlot 必须指向存活节点（arena 代际表）")
+    }
+    #[must_use]
     pub fn children(&self, node: NodeId) -> &[NodeId] {
         self.arena
             .get(node)
@@ -1012,7 +1016,7 @@ impl NodeTree {
     }
     #[must_use]
     pub fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.arena.key_at(self.parent_slot(node)?.index())
+        Some(self.id_of_slot(self.parent_slot(node)?))
     }
     pub(crate) fn push_child(&mut self, parent: NodeId, child: NodeId) {
         self.compact_children_if_needed();
