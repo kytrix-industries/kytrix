@@ -404,7 +404,6 @@ pub struct StylePatch {
     pub visible: Option<bool>,
     pub enabled: Option<bool>,
     pub pointer_events: Option<bool>,
-    pub interactive: Option<bool>,
     pub cursor: Option<Cursor>,
     pub focus_ring: Option<FocusRing>,
     pub text: TextStylePatch,
@@ -430,7 +429,6 @@ impl StylePatch {
             || self.visible.is_some()
             || self.enabled.is_some()
             || self.pointer_events.is_some()
-            || self.interactive == Some(false)
             || self.cursor.is_some()
             || self.text.family().is_some()
             || self.text.size.is_some()
@@ -913,7 +911,8 @@ mod tests {
         assert!(patch.border.is_none());
         assert!(patch.opacity.is_none());
         assert!(patch.visible.is_none());
-        assert!(patch.interactive.is_none());
+        assert!(patch.enabled.is_none());
+        assert!(patch.pointer_events.is_none());
         assert!(patch.cursor.is_none());
         assert!(patch.focus_ring.is_none());
         assert!(!patch.affects_layout, "affects_layout 默认必须是 false");

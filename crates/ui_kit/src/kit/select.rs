@@ -898,13 +898,11 @@ impl Select {
         };
         let a11y_labels = labels.clone();
         let a11y_chosen = chosen_snapshot;
-        let disabled: Vec<bool> = items.iter().map(|item| item.disabled).collect();
         let a11y: Rc<dyn Fn(usize) -> A11yPatch> =
             Rc::new(move |index| match a11y_labels.get(index) {
                 Some(label) => A11yPatch {
                     role: Some(A11yRole::ListBoxOption),
                     label: Some(label.clone()),
-                    disabled: disabled.get(index).copied(),
                     selected: Some(a11y_chosen.contains(&index)),
                     checked: Some(a11y_chosen.contains(&index)),
                     ..A11yPatch::default()

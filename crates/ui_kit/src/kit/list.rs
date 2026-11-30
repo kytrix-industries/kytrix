@@ -453,7 +453,6 @@ fn merge_a11y(base: &mut A11yPatch, over: A11yPatch) {
         label,
         value,
         description,
-        disabled,
         hidden,
         row_index,
         column_index,
@@ -1353,7 +1352,8 @@ impl List {
             }
             let row_theme = theme.clone();
             let a11y_inner = inner.clone();
-            let focus = if inner.disabled.borrow().contains(&index) {
+            let disabled = inner.disabled.borrow().contains(&index);
+            let focus = if disabled {
                 FocusBehavior::Never
             } else {
                 inner.rows_focus.get()
@@ -1376,6 +1376,8 @@ impl List {
                     StylePatch {
                         background,
                         focus_ring: Some(focus_ring(cx, &row_theme)),
+                        enabled: disabled.then_some(false),
+                        pointer_events: disabled.then_some(false),
                         ..StylePatch::default()
                     }
                 })
@@ -1384,7 +1386,6 @@ impl List {
                         selected: Some(cx.read(&selection).contains(index)),
                         pos_in_set: Some(index),
                         size_of_set: Some(*cx.read(&count)),
-                        disabled: Some(a11y_inner.disabled.borrow().contains(&index)),
                         ..A11yPatch::default()
                     };
                     let row_a11y = a11y_inner.row_a11y.borrow().clone();

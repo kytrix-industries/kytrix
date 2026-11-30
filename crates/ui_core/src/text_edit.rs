@@ -436,7 +436,6 @@ pub struct EditableSpec {
     pub multiline: bool,
     pub masked: bool,
     pub readonly: bool,
-    pub disabled: bool,
     pub max_length: Option<usize>,
     pub submit: Option<Action>,
     pub text_style: TextStylePatch,
@@ -1295,8 +1294,8 @@ impl EditableText {
         self.undo.clear()
     }
 
-    fn composition_start(&mut self) -> Option<bool> {
-        if self.composition.is_some() || self.spec.readonly || self.spec.disabled {
+    fn composition_start(&mut self, enabled: bool) -> Option<bool> {
+        if self.composition.is_some() || self.spec.readonly || !enabled {
             return None;
         }
         let selection_before = self.selection;
@@ -1313,8 +1312,9 @@ impl EditableText {
         caret: Option<u32>,
         clauses: &[Range<usize>],
         replace: Option<&Range<usize>>,
+        enabled: bool,
     ) -> Option<bool> {
-        if self.spec.readonly || self.spec.disabled {
+        if self.spec.readonly || !enabled {
             return None;
         }
         let started = if self.composition.is_none() {
@@ -1484,7 +1484,6 @@ impl EditableText {
             value: Some(self.a11y_value.clone()),
             selection,
             read_only: Some(self.spec.readonly),
-            disabled: Some(self.spec.disabled),
             invalid: Some(self.invalid),
             ..A11yPatch::default()
         }
@@ -2226,10 +2225,11 @@ pub(crate) fn undo(app: &mut App, window: WindowId, node: NodeId) -> Result<bool
             .ok_or(EngineError::UnknownWindow { window })?;
         let tree = target.tree_mut();
         validate_node(tree, window, node)?;
+        let enabled = tree.effective_enabled(node);
         let Some(editable) = tree.editable_mut(node) else {
             return Err(EngineError::TextEditNotAvailable { node });
         };
-        if editable.spec().readonly || editable.spec().disabled {
+        if editable.spec().readonly || !enabled {
             CommitResult::none()
         } else {
             match editable.undo() {
@@ -2252,10 +2252,11 @@ pub(crate) fn redo(app: &mut App, window: WindowId, node: NodeId) -> Result<bool
             .ok_or(EngineError::UnknownWindow { window })?;
         let tree = target.tree_mut();
         validate_node(tree, window, node)?;
+        let enabled = tree.effective_enabled(node);
         let Some(editable) = tree.editable_mut(node) else {
             return Err(EngineError::TextEditNotAvailable { node });
         };
-        if editable.spec().readonly || editable.spec().disabled {
+        if editable.spec().readonly || !enabled {
             CommitResult::none()
         } else {
             match editable.redo() {
@@ -2578,8 +2579,9 @@ pub(crate) fn insert_text(
     kind: EditKind,
 ) -> Result<bool, EngineError> {
     let _ = cancel_composition(app, window, node);
+    let enabled = editable_enabled(app, window, node)?;
     let prepared = with_editable_layout(app, window, node, |editable, _layout| {
-        if editable.spec().readonly || editable.spec().disabled {
+        if editable.spec().readonly || !enabled {
             return None;
         }
         let sanitized = sanitize(text, editable.spec().multiline);
@@ -2631,10 +2633,11 @@ pub(crate) fn replace_selected_text(
             .ok_or(EngineError::UnknownWindow { window })?
             .tree();
         validate_node(tree, window, node)?;
+        let enabled = tree.effective_enabled(node);
         let editable = tree
             .editable(node)
             .ok_or(EngineError::TextEditNotAvailable { node })?;
-        if editable.spec().readonly || editable.spec().disabled {
+        if editable.spec().readonly || !enabled {
             None
         } else {
             let sanitized = sanitize(text, editable.spec().multiline);
@@ -2727,12 +2730,13 @@ pub(crate) fn cut_selection(
             .ok_or(EngineError::UnknownWindow { window })?
             .tree();
         validate_node(tree, window, node)?;
+        let enabled = tree.effective_enabled(node);
         let editable = tree
             .editable(node)
             .ok_or(EngineError::TextEditNotAvailable { node })?;
         if editable.spec().masked
             || editable.spec().readonly
-            || editable.spec().disabled
+            || !enabled
             || editable.selection().is_collapsed()
         {
             None
@@ -2777,8 +2781,9 @@ fn delete_side(
     word: bool,
 ) -> Result<bool, EngineError> {
     let _ = cancel_composition(app, window, node);
+    let enabled = editable_enabled(app, window, node)?;
     let prepared = with_editable_layout(app, window, node, |editable, layout| {
-        if editable.spec().readonly || editable.spec().disabled {
+        if editable.spec().readonly || !enabled {
             return None;
         }
         let selection = editable.selection();
@@ -2852,10 +2857,11 @@ fn apply_raw_edit(
             .ok_or(EngineError::UnknownWindow { window })?;
         let tree = target.tree_mut();
         validate_node(tree, window, node)?;
+        let enabled = tree.effective_enabled(node);
         let Some(editable) = tree.editable_mut(node) else {
             return Err(EngineError::TextEditNotAvailable { node });
         };
-        if editable.spec().readonly || editable.spec().disabled {
+        if editable.spec().readonly || !enabled {
             CommitResult::none()
         } else {
             match editable.apply_edit(range, inserted, kind, after) {
@@ -2916,6 +2922,15 @@ fn selected_raw_range(editable: &EditableText) -> Option<Range<usize>> {
     }
     let range = selection.range();
     Some(editable.raw_byte_for_display(range.start)..editable.raw_byte_for_display(range.end))
+}
+
+fn editable_enabled(app: &App, window: WindowId, node: NodeId) -> Result<bool, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    Ok(tree.effective_enabled(node))
 }
 
 fn with_editable_layout<R>(
@@ -3175,17 +3190,18 @@ fn ime_edit(app: &mut App, window: WindowId, node: NodeId, event: &ImeEvent) -> 
         return false;
     };
     let tree = target.tree_mut();
+    let enabled = tree.effective_enabled(node);
     let Some(editable) = tree.editable_mut(node) else {
         return false;
     };
     let edit = match event {
-        ImeEvent::Start => editable.composition_start(),
+        ImeEvent::Start => editable.composition_start(enabled),
         ImeEvent::Preedit {
             text,
             caret,
             clauses,
             replace,
-        } => editable.composition_update(text, *caret, clauses, replace.as_ref()),
+        } => editable.composition_update(text, *caret, clauses, replace.as_ref(), enabled),
         ImeEvent::End => editable.cancel_composition(),
         ImeEvent::Commit { text, replace } => {
             if editable.composing() {
@@ -3326,7 +3342,7 @@ fn managed_ime_request(window: &Window) -> bool {
 fn ime_cursor_request(app: &App, window: WindowId, node: NodeId) -> Option<(NodeId, usize)> {
     let tree = app.window(window)?.tree();
     let editable = tree.editable(node)?;
-    if editable.spec().readonly || editable.spec().disabled {
+    if editable.spec().readonly || !tree.effective_enabled(node) {
         return None;
     }
     let byte_index = editable
@@ -3384,10 +3400,7 @@ pub(crate) fn pointer_press(
             return false;
         };
         let tree = target.tree();
-        let Some(editable) = tree.editable(node) else {
-            return false;
-        };
-        if editable.spec().disabled {
+        if tree.editable(node).is_none() || !tree.effective_enabled(node) {
             return false;
         }
         tree.content_offset(node)
@@ -3488,9 +3501,10 @@ pub(crate) fn cancel_pointer_press(app: &mut App, window: WindowId) -> bool {
 }
 
 fn editable_accepts_pointer(app: &App, window: WindowId, node: NodeId) -> bool {
-    app.window(window)
-        .and_then(|target| target.tree().editable(node))
-        .is_some_and(|editable| !editable.spec().disabled)
+    let Some(tree) = app.window(window).map(|target| target.tree()) else {
+        return false;
+    };
+    tree.editable(node).is_some() && tree.effective_enabled(node)
 }
 
 fn extend_pointer_selection(app: &mut App, window: WindowId, node: NodeId, position: LogicalPoint) {
@@ -3839,8 +3853,8 @@ struct KeyContext {
 pub(crate) fn focused_node(app: &App, window: WindowId) -> Option<NodeId> {
     let node = app.focus(window).node?;
     let tree = app.window(window)?.tree();
-    let editable = tree.editable(node)?;
-    (!editable.spec().disabled).then_some(node)
+    tree.editable(node)?;
+    tree.effective_enabled(node).then_some(node)
 }
 
 #[must_use]
@@ -4265,7 +4279,7 @@ fn focused_editable(app: &App, window: WindowId) -> Option<KeyContext> {
     let node = app.focus(window).node?;
     let tree = app.window(window)?.tree();
     let editable = tree.editable(node)?;
-    if editable.spec().disabled {
+    if !tree.effective_enabled(node) {
         return None;
     }
     Some(KeyContext {
@@ -4391,7 +4405,6 @@ mod tests {
             multiline: false,
             masked: false,
             readonly: false,
-            disabled: false,
             max_length: None,
             submit: None,
             text_style: TextStylePatch::new(px(14.0)),
@@ -4772,7 +4785,7 @@ mod tests {
     }
 
     fn start_composition(editable: &mut EditableText) {
-        assert!(editable.composition_start().is_some(), "组合必须启动");
+        assert!(editable.composition_start(true).is_some(), "组合必须启动");
     }
 
     #[test]
@@ -4782,7 +4795,7 @@ mod tests {
         start_composition(&mut editable);
         assert!(
             editable
-                .composition_update("ni", Some(2), &[], None)
+                .composition_update("ni", Some(2), &[], None, true)
                 .is_some()
         );
         assert_eq!(editable.display_text(), "abnicd");
@@ -4824,7 +4837,7 @@ mod tests {
         start_composition(&mut editable);
         assert!(
             editable
-                .composition_update("xy", Some(1), &[], None)
+                .composition_update("xy", Some(1), &[], None, true)
                 .is_some()
         );
         assert_eq!(editable.display_text(), "axyd");
@@ -4863,7 +4876,7 @@ mod tests {
         start_composition(&mut editable);
         assert!(
             editable
-                .composition_update("👨‍👩‍👧x", None, &[], None)
+                .composition_update("👨‍👩‍👧x", None, &[], None, true)
                 .is_some()
         );
         assert_eq!(editable.display_text(), "••••");
@@ -4889,7 +4902,11 @@ mod tests {
         assert_eq!(editable.display_byte_for_raw(2), 6);
         assert_eq!(editable.caret_display_byte_for_raw(2), 6);
 
-        assert!(editable.composition_update("👨‍👩‍👧", None, &[], None).is_some());
+        assert!(
+            editable
+                .composition_update("👨‍👩‍👧", None, &[], None, true)
+                .is_some()
+        );
         assert_eq!(editable.display_text(), "•••");
         assert_eq!(
             editable.raw_byte_for_display(7),
@@ -4904,7 +4921,7 @@ mod tests {
 
         assert!(
             editable
-                .composition_update("e\u{301}", None, &[], None)
+                .composition_update("e\u{301}", None, &[], None, true)
                 .is_some()
         );
         assert_eq!(
@@ -4924,7 +4941,7 @@ mod tests {
         start_composition(&mut editable);
         assert!(
             editable
-                .composition_update("ni", Some(2), &[], None)
+                .composition_update("ni", Some(2), &[], None, true)
                 .is_some()
         );
         assert!(editable.composition_commit("你", None).is_some());
@@ -4945,7 +4962,11 @@ mod tests {
         editable.assign_committed("a");
         editable.selection = TextSelection::collapsed(TextCursor::at(3, 3));
         start_composition(&mut editable);
-        assert!(editable.composition_update("👨‍👩‍👧", None, &[], None).is_some());
+        assert!(
+            editable
+                .composition_update("👨‍👩‍👧", None, &[], None, true)
+                .is_some()
+        );
         assert!(editable.composition_commit("🇨🇳x", None).is_some());
         assert_eq!(editable.committed(), "a🇨🇳");
         assert_eq!(editable.display_text(), "••");
@@ -4956,7 +4977,11 @@ mod tests {
         let mut editable = editable_with("abcd");
         select_at(&mut editable, 2, 2);
         start_composition(&mut editable);
-        assert!(editable.composition_update("ni", None, &[], None).is_some());
+        assert!(
+            editable
+                .composition_update("ni", None, &[], None, true)
+                .is_some()
+        );
         assert!(editable.cancel_composition().is_some());
         assert_eq!(editable.display_text(), "abcd");
         assert!(!editable.composing());

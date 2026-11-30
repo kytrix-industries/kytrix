@@ -2815,14 +2815,12 @@ impl Menu {
                         None => MENU_ROLES.row,
                     }),
                     label: Some(action.label.clone()),
-                    disabled: Some(action.disabled),
                     checked: action.check.map(|check| check.checked),
                     ..A11yPatch::default()
                 },
                 MenuEntry::Submenu(submenu) => A11yPatch {
                     role: Some(MENU_ROLES.row),
                     label: Some(submenu.label.clone()),
-                    disabled: Some(submenu.disabled),
                     has_popup: Some(HasPopup::Menu),
                     expanded: Some(false),
                     ..A11yPatch::default()

@@ -21,11 +21,7 @@ fn base_focusable(tree: &NodeTree, node: NodeId) -> bool {
 
 #[must_use]
 pub(crate) fn focusable_without_behavior(tree: &NodeTree, node: NodeId) -> bool {
-    tree.is_effectively_visible(node)
-        && tree.is_effectively_interactive(node)
-        && tree
-            .editable(node)
-            .is_none_or(|editable| !editable.spec().disabled)
+    tree.is_effectively_visible(node) && tree.is_effectively_interactive(node)
 }
 
 #[cfg(test)]
@@ -53,14 +49,13 @@ mod tests {
 
     fn editable(tree: &mut NodeTree, parent: NodeId, disabled: bool) -> NodeId {
         use crate::{a11y::A11yRole, math::px, paint::color::Color, text::TextStylePatch};
-        NodeBuilder::editable_text(crate::text_edit::EditableSpec {
+        let node = NodeBuilder::editable_text(crate::text_edit::EditableSpec {
             role: A11yRole::TextInput,
             label: smol_str::SmolStr::new_static(""),
             placeholder: smol_str::SmolStr::new_static(""),
             multiline: false,
             masked: false,
             readonly: false,
-            disabled,
             max_length: None,
             submit: None,
             text_style: TextStylePatch::new(px(16.0)),
@@ -70,7 +65,18 @@ mod tests {
             composition_color: Color::BLACK,
         })
         .build(tree, parent)
-        .expect("mount editable")
+        .expect("mount editable");
+        if disabled {
+            tree.set_style_patch_for_test(
+                node,
+                StylePatch {
+                    enabled: Some(false),
+                    pointer_events: Some(false),
+                    ..StylePatch::default()
+                },
+            );
+        }
+        node
     }
 
     #[test]
@@ -90,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_false_nodes_and_ancestors_are_not_focusable() {
+    fn enabled_false_nodes_and_ancestors_are_not_focusable() {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let disabled_parent = NodeBuilder::boxed().build(&mut tree, root).expect("mount");
@@ -99,14 +105,16 @@ mod tests {
         tree.set_style_patch_for_test(
             disabled_parent,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
         tree.set_style_patch_for_test(
             self_disabled,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );

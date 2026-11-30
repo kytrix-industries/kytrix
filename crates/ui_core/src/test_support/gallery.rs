@@ -102,7 +102,6 @@ fn editable(
         multiline: false,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0)),

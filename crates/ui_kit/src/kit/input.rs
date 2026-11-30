@@ -393,7 +393,6 @@ pub fn build(
         multiline,
         masked: spec.masked,
         readonly: spec.readonly,
-        disabled: spec.disabled,
         max_length: spec.max_length,
         submit: spec.submit.clone(),
         text_style: text_style(&spec, &size),
@@ -408,7 +407,8 @@ pub fn build(
         .bind_style(move |cx| {
             cx.read(&style_state);
             StylePatch {
-                interactive: disabled.then_some(false),
+                enabled: disabled.then_some(false),
+                pointer_events: disabled.then_some(false),
                 cursor: Some(if disabled {
                     ui_core::paint::style::Cursor::NotAllowed
                 } else {

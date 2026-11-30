@@ -46,7 +46,6 @@ fn editable_spec(role: A11yRole, multiline: bool, masked: bool) -> EditableSpec 
         multiline,
         masked,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0)),

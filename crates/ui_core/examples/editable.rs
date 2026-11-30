@@ -36,7 +36,6 @@ fn spec(multiline: bool, label: &'static str, placeholder: &'static str) -> Edit
         multiline,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0)),

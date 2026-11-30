@@ -544,7 +544,8 @@ mod tests {
         let _ = window.tree_mut().set_style_patch_for_test(
             middle,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -722,7 +723,6 @@ mod tests {
             multiline: false,
             masked: false,
             readonly: false,
-            disabled: false,
             max_length: None,
             submit: None,
             text_style: crate::text::TextStylePatch::new(crate::math::px(16.0)),

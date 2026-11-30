@@ -36,7 +36,6 @@ fn spec(multiline: bool) -> EditableSpec {
         multiline,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0)),
@@ -75,6 +74,19 @@ fn mount(app: &mut TestApp, editable: EditableSpec, width: Option<f32>, value: &
         .text_edit_set_value(id, node, value)
         .expect("写入文本");
     node
+}
+
+fn disable(app: &mut TestApp, node: NodeId) {
+    let id = app.window_id();
+    let target = app.app_mut().window_mut(id).expect("窗口存在");
+    let _ = target.tree_mut().set_style_patch_for_test(
+        node,
+        StylePatch {
+            enabled: Some(false),
+            pointer_events: Some(false),
+            ..StylePatch::default()
+        },
+    );
 }
 
 fn mount_in(
@@ -717,15 +729,15 @@ fn pointer_up_and_cancel_clear_the_drag_session() {
 #[test]
 fn disabled_editable_ignores_pointer_while_readonly_still_selects() {
     let mut app = TestApp::new();
-    let mut disabled = spec(false);
-    disabled.disabled = true;
+    let disabled = spec(false);
     let node = mount(&mut app, disabled, Some(220.0), "readonly text");
+    disable(&mut app, node);
     frame(&mut app);
 
     let point = point_at(&app, node, 2);
     let (down_consumed, up_consumed) = click(&mut app, point);
-    assert!(down_consumed, "disabled 可编辑节点也必须截断宿主事件");
-    assert!(up_consumed);
+    assert!(!down_consumed, "禁用节点不可命中，按下交还宿主");
+    assert!(!up_consumed, "禁用节点不可命中，抬起交还宿主");
     assert_eq!(focus_node(&app), None, "disabled 节点不可聚焦");
     let selection = selection_of(&app, node);
     assert_eq!(selection.focus().byte, text_of(&app, node).len());
@@ -1046,9 +1058,9 @@ fn hover_cursor_is_text_on_editable_and_default_when_disabled() {
     let mut app = TestApp::new();
     let id = app.window_id();
     let node = mount(&mut app, spec(false), Some(220.0), "hover me");
-    let mut disabled = spec(false);
-    disabled.disabled = true;
+    let disabled = spec(false);
     let disabled_node = mount(&mut app, disabled, Some(220.0), "disabled");
+    disable(&mut app, disabled_node);
     frame(&mut app);
     let _ = app.app_mut().take_cursor_change();
 
@@ -1134,7 +1146,6 @@ fn mount_editable_in_host(app: &mut TestApp, host: NodeId, width: f32) -> NodeId
     target.tree_mut().set_style_patch_for_test(
         editable,
         StylePatch {
-            interactive: Some(true),
             ..StylePatch::default()
         },
     );

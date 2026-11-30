@@ -591,7 +591,6 @@ impl Dropdown {
         let icons = Rc::new(self.inner.icons.borrow().clone());
         let has_icon = items.iter().any(|item| item.icon.is_some());
         let build: Rc<dyn Fn(&mut NodeTree, NodeId, usize) -> Result<(), EngineError>> = {
-            let items = items.clone();
             Rc::new(move |tree, parent, index| {
                 let Some(item) = items.get(index) else {
                     return Ok(());
@@ -613,13 +612,11 @@ impl Dropdown {
                 .map(|_| ())
             })
         };
-        let disabled: Vec<bool> = items.iter().map(|item| item.disabled).collect();
         let measure_labels = labels.clone();
         let a11y: Rc<dyn Fn(usize) -> A11yPatch> = Rc::new(move |index| match labels.get(index) {
             Some(label) => A11yPatch {
                 role: Some(A11yRole::MenuItem),
                 label: Some(label.clone()),
-                disabled: disabled.get(index).copied(),
                 ..A11yPatch::default()
             },
             None => A11yPatch {

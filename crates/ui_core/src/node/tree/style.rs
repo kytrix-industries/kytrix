@@ -567,14 +567,16 @@ mod tests {
         let disabled = mount(&mut tree, container);
         let grandchild = mount(&mut tree, disabled);
         let disabled_patch = StylePatch {
-            interactive: Some(false),
+            enabled: Some(false),
+            pointer_events: Some(false),
             ..StylePatch::default()
         };
         assert!(tree.set_style_patch(disabled, disabled_patch));
         assert!(tree.set_style_patch(
             container,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             }
         ));
@@ -584,13 +586,7 @@ mod tests {
             assert!(!tree.effective_pointer_events(node));
         }
 
-        assert!(tree.set_style_patch(
-            container,
-            StylePatch {
-                interactive: Some(true),
-                ..StylePatch::default()
-            }
-        ));
+        assert!(tree.set_style_patch(container, StylePatch::default()));
         tree.resolve_styles();
         assert!(tree.effective_enabled(container));
         assert!(tree.effective_enabled(plain));
@@ -600,6 +596,51 @@ mod tests {
         );
         assert!(!tree.effective_enabled(grandchild));
         assert!(!tree.effective_pointer_events(grandchild));
+    }
+
+    #[test]
+    fn an_explicitly_enabled_descendant_cannot_revive_a_disabled_ancestor() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = mount(&mut tree, root);
+        let child = mount(&mut tree, parent);
+        let grandchild = mount(&mut tree, child);
+        assert!(tree.set_style_patch(
+            parent,
+            StylePatch {
+                enabled: Some(false),
+                pointer_events: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(tree.set_style_patch(
+            child,
+            StylePatch {
+                enabled: Some(true),
+                pointer_events: Some(true),
+                ..StylePatch::default()
+            }
+        ));
+        tree.resolve_styles();
+        for node in [parent, child, grandchild] {
+            assert!(
+                !tree.effective_enabled(node),
+                "后代显式 enabled 不得复活祖先 disabled"
+            );
+        }
+        assert!(
+            tree.effective_pointer_events(child),
+            "pointer_events 允许显式恢复"
+        );
+
+        assert!(tree.set_style_patch(parent, StylePatch::default()));
+        tree.resolve_styles();
+        assert!(tree.effective_enabled(parent));
+        assert!(
+            tree.effective_enabled(child),
+            "祖先恢复后显式 enabled 声明照常生效"
+        );
+        assert!(tree.effective_enabled(grandchild));
     }
 
     #[test]
@@ -716,7 +757,8 @@ mod tests {
         assert!(tree.set_style_patch(
             container,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             }
         ));
@@ -724,7 +766,14 @@ mod tests {
             tree.get(container)
                 .expect("container")
                 .style_patch()
-                .interactive,
+                .enabled,
+            Some(false)
+        );
+        assert_eq!(
+            tree.get(container)
+                .expect("container")
+                .style_patch()
+                .pointer_events,
             Some(false)
         );
         assert!(!tree.effective_enabled(container));
@@ -969,7 +1018,10 @@ mod tests {
                     Some([Color::WHITE, Color::BLACK, Color::TRANSPARENT][rng.below(3)])
             }
             1 => patch.visible = Some(rng.below(2) == 0),
-            2 => patch.interactive = Some(rng.below(2) == 0),
+            2 => {
+                patch.enabled = Some(rng.below(2) == 0);
+                patch.pointer_events = Some(rng.below(2) == 0);
+            }
             3 => {
                 patch.text.size = Some(px(10.0 + rng.below(6) as f32));
                 patch.text.weight = Some(if rng.below(2) == 0 { 400 } else { 700 });

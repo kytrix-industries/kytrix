@@ -75,18 +75,15 @@ mod tests {
         tree.set_style_patch_for_test(
             inner,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
 
         assert!(structurally_focusable(&tree, outer));
         assert!(!structurally_focusable(&tree, inner));
-        assert_eq!(
-            action_target(&tree, inner),
-            None,
-            "interactive:false 处停止"
-        );
+        assert_eq!(action_target(&tree, inner), None, "enabled=false 处停止");
         assert_eq!(drag_target(&tree, inner), None);
     }
 

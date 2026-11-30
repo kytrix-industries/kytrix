@@ -212,7 +212,6 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     visible: None,
     enabled: None,
     pointer_events: None,
-    interactive: None,
     cursor: None,
     focus_ring: None,
     text: crate::text::TextStylePatch {

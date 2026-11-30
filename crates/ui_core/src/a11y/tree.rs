@@ -2814,7 +2814,8 @@ mod tests {
         tree.set_style_patch_for_test(
             wrapper,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -2827,7 +2828,8 @@ mod tests {
         tree.set_style_patch_for_test(
             outer,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -2929,8 +2931,15 @@ mod tests {
             sibling,
             crate::a11y::A11yPatch {
                 expanded: Some(false),
-                disabled: Some(true),
                 ..crate::a11y::A11yPatch::default()
+            },
+        );
+        tree.set_style_patch(
+            sibling,
+            StylePatch {
+                enabled: Some(false),
+                pointer_events: Some(false),
+                ..StylePatch::default()
             },
         );
 

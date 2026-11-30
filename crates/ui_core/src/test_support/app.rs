@@ -1582,12 +1582,12 @@ mod p11_tests {
     }
 
     #[test]
-    fn a11y_bind_a11y_disabled_is_not_layout() {
+    fn a11y_bind_a11y_label_change_is_not_layout() {
         let mut app = TestApp::new();
         app.enable_a11y_capture();
         let window = app.window_id();
-        let disabled = app.app_mut().signal(false);
-        let signal = disabled;
+        let flag = app.app_mut().signal(false);
+        let signal = flag;
         let button = mount(&mut app, move |tree, root| {
             NodeBuilder::boxed()
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
@@ -1595,7 +1595,11 @@ mod p11_tests {
                 .on_click(Action::custom("press"))
                 .focus(FocusBehavior::Tab)
                 .bind_a11y(move |cx| A11yPatch {
-                    disabled: Some(*cx.read(&signal)),
+                    label: Some(if *cx.read(&signal) {
+                        SmolStr::new_static("已禁用")
+                    } else {
+                        SmolStr::new_static("可用")
+                    }),
                     ..A11yPatch::default()
                 })
                 .id("press")
@@ -1603,12 +1607,21 @@ mod p11_tests {
                 .expect("button")
         });
         let _ = app.drain().expect("first");
-        assert!(!snapshot(&app).node_for(button).expect("button").disabled);
+        assert_eq!(
+            snapshot(&app)
+                .node_for(button)
+                .expect("button")
+                .label_text(),
+            Some("可用")
+        );
 
-        app.app_mut().write(&disabled, true);
+        app.app_mut().write(&flag, true);
         let _ = app.drain().expect("second");
         let snap = snapshot(&app);
-        assert!(snap.node_for(button).expect("button").disabled);
+        assert_eq!(
+            snap.node_for(button).expect("button").label_text(),
+            Some("已禁用")
+        );
         let flags = app
             .app()
             .window(window)
@@ -1619,7 +1632,7 @@ mod p11_tests {
             .dirty();
         assert!(
             !flags.contains(DirtyFlags::LAYOUT),
-            "`bind_a11y` 的禁用态不得触发重排（A11Y 不产生视觉 damage）"
+            "`bind_a11y` 的补丁不得触发重排（A11Y 不产生视觉 damage）"
         );
     }
 
@@ -1851,7 +1864,8 @@ mod p11_tests {
             let panel = NodeBuilder::boxed()
                 .style(fixed_size_style(px(120.0), px(40.0)))
                 .bind_style(move |cx| StylePatch {
-                    interactive: Some(*cx.read(&enabled)),
+                    enabled: (!*cx.read(&enabled)).then_some(false),
+                    pointer_events: (!*cx.read(&enabled)).then_some(false),
                     ..StylePatch::default()
                 })
                 .id("panel")
@@ -1875,10 +1889,7 @@ mod p11_tests {
         let _ = app.drain().expect("seed");
         let seeded = snapshot(&app);
         let record = seeded.node_for(button).expect("button");
-        assert!(
-            record.disabled,
-            "祖先 interactive=false ⇒ 后代继承 disabled"
-        );
+        assert!(record.disabled, "祖先 enabled=false ⇒ 后代继承 disabled");
         assert!(
             !record.actions.contains(&A11yAction::Click)
                 && !record.actions.contains(&A11yAction::Focus),
@@ -2416,7 +2427,6 @@ mod p11_tests {
             multiline: false,
             masked: false,
             readonly: false,
-            disabled: false,
             max_length: None,
             submit: None,
             text_style: TextStylePatch::new(px(16.0)),
@@ -2741,8 +2751,8 @@ mod p11_fix_tests {
         let mut app = TestApp::new();
         app.enable_a11y_capture();
         let window = app.window_id();
-        let disabled = app.app_mut().signal(false);
-        let signal = disabled;
+        let flag = app.app_mut().signal(false);
+        let signal = flag;
         let button = mount(&mut app, move |tree, root| {
             NodeBuilder::boxed()
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(24.0)))
@@ -2750,7 +2760,11 @@ mod p11_fix_tests {
                 .on_click(Action::custom("press"))
                 .focus(FocusBehavior::Tab)
                 .bind_a11y(move |cx| A11yPatch {
-                    disabled: Some(*cx.read(&signal)),
+                    label: Some(if *cx.read(&signal) {
+                        SmolStr::new_static("已禁用")
+                    } else {
+                        SmolStr::new_static("可用")
+                    }),
                     ..A11yPatch::default()
                 })
                 .id("press")
@@ -2759,15 +2773,16 @@ mod p11_fix_tests {
         });
         let first = app.drain().expect("first");
         assert!(first.rendered, "首帧必须提交（有背景要画）");
-        assert!(
-            !app.a11y()
+        assert_eq!(
+            app.a11y()
                 .expect("first a11y")
                 .node_for(button)
                 .expect("button")
-                .disabled
+                .label_text(),
+            Some("可用")
         );
 
-        app.app_mut().write(&disabled, true);
+        app.app_mut().write(&flag, true);
         let record = app.drain().expect("second");
         assert!(
             !record.rendered,
@@ -2787,12 +2802,13 @@ mod p11_fix_tests {
             !flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT),
             "`bind_a11y` 不得标 LAYOUT/PAINT：{flags:?}"
         );
-        assert!(
+        assert_eq!(
             app.a11y()
                 .expect("a11y 必须交付")
                 .node_for(button)
                 .expect("button")
-                .disabled,
+                .label_text(),
+            Some("已禁用"),
             "补丁照常生效"
         );
     }

@@ -326,16 +326,12 @@ impl ComputedStyle {
 
 #[must_use]
 pub fn pointer_events_declaration(patch: &StylePatch) -> Option<bool> {
-    patch
-        .pointer_events
-        .or_else(|| patch.interactive.filter(|interactive| !interactive))
+    patch.pointer_events
 }
 
 #[must_use]
 pub fn enabled_declaration(patch: &StylePatch) -> Option<bool> {
-    patch
-        .enabled
-        .or_else(|| patch.interactive.filter(|interactive| !interactive))
+    patch.enabled
 }
 
 #[must_use]
@@ -461,9 +457,10 @@ mod tests {
     }
 
     #[test]
-    fn interactive_false_declares_both_axes_but_interactive_true_declares_nothing() {
+    fn disabled_declares_both_axes_and_enabled_true_declares_nothing_for_descendants() {
         let disabled = StylePatch {
-            interactive: Some(false),
+            enabled: Some(false),
+            pointer_events: Some(false),
             ..StylePatch::default()
         };
         assert_eq!(enabled_declaration(&disabled), Some(false));
@@ -473,32 +470,34 @@ mod tests {
         );
 
         let enabled = StylePatch {
-            interactive: Some(true),
+            enabled: Some(true),
             ..StylePatch::default()
         };
-        assert_eq!(enabled_declaration(&enabled), None);
+        assert_eq!(enabled_declaration(&enabled), Some(true));
         assert_eq!(pointer_events_declaration(&enabled), None);
-        assert!(
-            overrides(&enabled).is_empty(),
-            "interactive=true 不构成覆盖"
-        );
     }
 
     #[test]
     fn enabled_never_revives_below_a_disabled_ancestor() {
         let mut parent = ComputedStyle::initial();
         parent.apply_patch(&StylePatch {
-            interactive: Some(false),
+            enabled: Some(false),
+            pointer_events: Some(false),
             ..StylePatch::default()
         });
         let mut child = parent.clone();
         child.apply_patch(&StylePatch {
             enabled: Some(true),
+            pointer_events: Some(true),
             ..StylePatch::default()
         });
         assert!(
             !child.enabled_value(),
             "enabled 不可恢复（祖先 disabled 不可复活）"
+        );
+        assert!(
+            child.pointer_events_value(),
+            "pointer_events 可被后代显式覆盖"
         );
     }
 

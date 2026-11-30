@@ -1284,7 +1284,6 @@ fn scenario_click_input_has_ring() -> ScenarioReport {
             multiline: false,
             masked: false,
             readonly: false,
-            disabled: false,
             max_length: None,
             submit: None,
             text_style: text_style(px(16.0)),
@@ -1303,7 +1302,6 @@ fn scenario_click_input_has_ring() -> ScenarioReport {
         .set_style_patch(
             editable,
             StylePatch {
-                interactive: Some(true),
                 ..StylePatch::default()
             },
         );

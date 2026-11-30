@@ -1168,7 +1168,8 @@ mod tests {
         tree.set_style_patch_for_test(
             container,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -1208,7 +1209,8 @@ mod tests {
         tree.set_style_patch_for_test(
             disabled,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -1227,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn hit_focus_and_a11y_agree_on_the_interactive_flag() {
+    fn hit_focus_and_a11y_agree_on_the_enabled_axis() {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let plain = add(&mut tree, root, fixed(px(10.0), px(10.0)));
@@ -1235,15 +1237,17 @@ mod tests {
         tree.set_style_patch_for_test(
             flagged,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
         layout(&mut tree);
 
-        let target = tree.get(flagged).expect("存在");
-        let a11y_disabled = crate::a11y::mapping::is_disabled(target, None, None);
-        assert!(a11y_disabled, "a11y 侧必须把它标成 disabled");
+        assert!(
+            crate::a11y::mapping::a11y_disabled(&tree, flagged),
+            "a11y 侧必须把它标成 disabled"
+        );
         assert!(
             !tree.is_effectively_interactive(flagged),
             "命中/焦点侧必须同样禁用"
@@ -1254,9 +1258,8 @@ mod tests {
             "命中侧跳过它"
         );
 
-        let plain_target = tree.get(plain).expect("存在");
         assert!(
-            !crate::a11y::mapping::is_disabled(plain_target, None, None),
+            !crate::a11y::mapping::a11y_disabled(&tree, plain),
             "未标记的节点在 a11y 侧不是 disabled"
         );
         assert!(tree.is_effectively_interactive(plain));
@@ -1541,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_criterion_is_shared_by_hit_focus_and_a11y() {
+    fn enabled_criterion_is_shared_by_hit_focus_and_a11y() {
         fn absolute_at(x: LogicalPx, y: LogicalPx, width: LogicalPx, height: LogicalPx) -> Style {
             StyleBuilder::new()
                 .absolute()
@@ -1561,7 +1564,8 @@ mod tests {
         tree.set_style_patch(
             disabled,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -1599,6 +1603,61 @@ mod tests {
             hit_node(&tree, px(125.0), px(5.0)),
             Some(enabled),
             "未禁用节点正常命中"
+        );
+    }
+
+    #[test]
+    fn a_disabled_control_is_never_hit_focused_or_actioned_and_enabled_descendants_cannot_revive_it()
+     {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = add(&mut tree, root, fixed(px(120.0), px(120.0)));
+        let button = NodeBuilder::boxed()
+            .style(fixed(px(60.0), px(60.0)))
+            .on_click(crate::event::Action::custom("buy"))
+            .focus(crate::focus::behavior::FocusBehavior::Tab)
+            .build(&mut tree, panel)
+            .expect("button");
+        tree.set_style_patch_for_test(
+            panel,
+            StylePatch {
+                enabled: Some(false),
+                pointer_events: Some(false),
+                ..StylePatch::default()
+            },
+        );
+        tree.set_style_patch_for_test(
+            button,
+            StylePatch {
+                enabled: Some(true),
+                pointer_events: Some(true),
+                ..StylePatch::default()
+            },
+        );
+        layout(&mut tree);
+
+        assert!(
+            !tree.effective_enabled(button),
+            "后代显式 enabled 不得复活祖先 disabled"
+        );
+        assert!(
+            tree.effective_pointer_events(button),
+            "pointer_events 是可被后代覆盖的轴"
+        );
+        assert!(!tree.is_effectively_interactive(button));
+        assert_eq!(
+            hit_node(&tree, px(30.0), px(30.0)),
+            Some(root),
+            "禁用控件不可命中"
+        );
+        assert!(
+            !crate::interaction::focus::structurally_focusable(&tree, button),
+            "禁用控件不可聚焦"
+        );
+        assert_eq!(
+            crate::interaction::target::action_target(&tree, button),
+            None,
+            "禁用控件不派发动作"
         );
     }
 }

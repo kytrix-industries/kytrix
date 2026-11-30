@@ -40,7 +40,6 @@ fn spec(style: TextStylePatch, multiline: bool) -> EditableSpec {
         multiline,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: style,
@@ -67,6 +66,18 @@ fn mount(app: &mut App, window: WindowId, spec: EditableSpec, width: Option<f32>
         .style(node_style(width))
         .build(w.tree_mut(), root)
         .expect("挂载可编辑文本")
+}
+
+fn disable(app: &mut App, window: WindowId, node: NodeId) {
+    let w = app.window_mut(window).expect("窗口存在");
+    let _ = w.tree_mut().set_style_patch_for_test(
+        node,
+        StylePatch {
+            enabled: Some(false),
+            pointer_events: Some(false),
+            ..StylePatch::default()
+        },
+    );
 }
 
 fn mount_with_style(app: &mut App, window: WindowId, spec: EditableSpec, style: Style) -> NodeId {
@@ -2195,9 +2206,9 @@ fn readonly_inputs_allow_navigation_and_copy_but_block_mutations() {
 #[test]
 fn disabled_editable_text_is_not_focusable_and_leaves_events_to_the_host() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
-    editable.disabled = true;
+    let editable = spec(TextStylePatch::new(px(16.0)), false);
     let node = mount(&mut app, window, editable, None);
+    disable(&mut app, window, node);
     app.text_edit_set_value(window, node, "locked")
         .expect("程序化写入");
     frame(&mut app, window);
@@ -3569,9 +3580,9 @@ fn ime_events_are_consumed_only_by_a_focused_editable() {
 #[test]
 fn disabled_editable_is_not_focusable_and_leaves_ime_to_the_host() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
-    editable.disabled = true;
+    let editable = spec(TextStylePatch::new(px(16.0)), false);
     let node = mount(&mut app, window, editable, None);
+    disable(&mut app, window, node);
     app.text_edit_set_value(window, node, "locked")
         .expect("程序化写入");
     frame(&mut app, window);
@@ -3976,10 +3987,10 @@ fn empty_editable_mounts_with_engine_a11y_patch_before_focus() {
 fn disabled_empty_editable_keeps_its_a11y_patch() {
     let (_rt, mut app, window) = new_app();
     let mut editable = spec(TextStylePatch::new(px(16.0)), false);
-    editable.disabled = true;
     editable.label = smol_str::SmolStr::new_static("锁定输入");
     editable.placeholder = smol_str::SmolStr::new_static("不可编辑");
     let node = mount(&mut app, window, editable, None);
+    disable(&mut app, window, node);
     assert!(!app.set_focus(window, Some(node)), "disabled 不可聚焦");
     assert_eq!(app.focus(window).node, None);
     let record = a11y_node(&mut app, window, node);
@@ -6526,9 +6537,9 @@ fn a11y_replace_selected_text_rejects_readonly_and_disabled_inputs() {
         app.a11y_diagnostics()
     );
 
-    let mut disabled = spec(TextStylePatch::new(px(16.0)), false);
-    disabled.disabled = true;
+    let disabled = spec(TextStylePatch::new(px(16.0)), false);
     let disabled_input = mount(&mut app, window, disabled, None);
+    disable(&mut app, window, disabled_input);
     app.text_edit_set_value(window, disabled_input, "abc")
         .expect("写入成功");
     crate::text_edit::set_selection(&mut app, window, disabled_input, 0, 1).expect("选中 a");

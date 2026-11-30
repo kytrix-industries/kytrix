@@ -5312,7 +5312,6 @@ mod tests {
                 multiline: false,
                 masked: false,
                 readonly: false,
-                disabled: false,
                 max_length: None,
                 submit: None,
                 text_style: text_style.clone(),

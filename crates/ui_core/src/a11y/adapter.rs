@@ -1515,7 +1515,6 @@ mod tests {
             A11yPatch {
                 label: Some(SmolStr::new_static("量")),
                 value: Some(SmolStr::new_static("42")),
-                disabled: Some(true),
                 hidden: Some(true),
                 checked: Some(true),
                 selected: Some(true),
@@ -1527,6 +1526,14 @@ mod tests {
                 level: Some(2),
                 modal: Some(true),
                 ..A11yPatch::default()
+            },
+        );
+        tree.set_style_patch(
+            node,
+            StylePatch {
+                enabled: Some(false),
+                pointer_events: Some(false),
+                ..StylePatch::default()
             },
         );
         tree.mark_a11y(node);
@@ -2101,7 +2108,6 @@ mod tests {
             multiline: false,
             masked: false,
             readonly: false,
-            disabled: false,
             max_length: None,
             submit: None,
             text_style: TextStylePatch::new(px(12.0)),

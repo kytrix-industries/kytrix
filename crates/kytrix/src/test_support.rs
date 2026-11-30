@@ -175,10 +175,9 @@ impl Harness {
         let tree = self.tree();
         let mut stack = vec![node];
         while let Some(candidate) = stack.pop() {
-            if tree
-                .get(candidate)
-                .is_ok_and(|entry| entry.style_patch().interactive == Some(true))
-            {
+            if tree.get(candidate).is_ok_and(|entry| {
+                entry.style_patch().cursor == Some(ui_core::paint::style::Cursor::Pointer)
+            }) {
                 return candidate;
             }
             if tree.get(candidate).is_ok() {

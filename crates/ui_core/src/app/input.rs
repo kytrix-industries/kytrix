@@ -516,12 +516,11 @@ pub(crate) fn on_pointer_up(
     let Some(press_node) = press.node else {
         return false;
     };
-    if let Some(editable) = app
-        .windows
-        .get(&window)
-        .and_then(|target| target.tree().editable(press_node))
-    {
-        return editable.spec().disabled;
+    if let Some(target) = app.windows.get(&window) {
+        let tree = target.tree();
+        if tree.editable(press_node).is_some() {
+            return !tree.effective_enabled(press_node);
+        }
     }
     let moved = LogicalPoint::new(position.x - press.position.x, position.y - press.position.y);
     if drag_util::crosses_threshold(moved, app.thresholds.drag_distance) {
@@ -1114,8 +1113,7 @@ fn update_cursor(app: &mut App, window: WindowId, hit: Option<HitResult>) {
         let tree = target.tree();
         let hit = hit.filter(|result| crate::app::focus::in_input_scope(app, window, result.node));
         let editable = hit.is_some_and(|result| {
-            tree.editable(result.node)
-                .is_some_and(|editable| !editable.spec().disabled)
+            tree.editable(result.node).is_some() && tree.effective_enabled(result.node)
         });
         if editable {
             Cursor::Text

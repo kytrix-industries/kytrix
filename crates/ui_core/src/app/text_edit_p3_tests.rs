@@ -42,7 +42,6 @@ fn spec(multiline: bool) -> EditableSpec {
         multiline,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0))

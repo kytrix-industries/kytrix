@@ -578,7 +578,8 @@ mod tests {
                 counter.set(counter.get() + 1);
             })
         });
-        assert_eq!(patch(&harness).interactive, Some(false));
+        assert_eq!(patch(&harness).enabled, Some(false));
+        assert_eq!(patch(&harness).pointer_events, Some(false));
         let point = LogicalPoint::new(
             harness
                 .app
@@ -611,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn a_loading_button_is_busy_and_not_interactive() {
+    fn a_loading_button_is_busy_and_disabled() {
         let mut app = TestApp::new();
         app.enable_a11y_capture();
         let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);

@@ -61,7 +61,6 @@ fn injected_input_should_take_the_platform_path() {
         .set_style_patch_for_test(
             node,
             StylePatch {
-                interactive: Some(true),
                 ..StylePatch::default()
             },
         );

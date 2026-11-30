@@ -525,16 +525,7 @@ fn custom_action_registered(tree: &NodeTree, node: NodeId, id: i32) -> bool {
 }
 
 pub(crate) fn a11y_disabled(tree: &NodeTree, node: NodeId) -> bool {
-    let Ok(target) = tree.get(node) else {
-        return false;
-    };
-    if !tree.is_effectively_interactive(node) {
-        return true;
-    }
-    let slot = tree.a11y_of(node);
-    let over = slot.and_then(|slot| slot.over.as_ref());
-    let patch = slot.map(|slot| &slot.patch);
-    is_disabled(target, over, patch)
+    !tree.effective_enabled(node)
 }
 
 pub(crate) fn effective_label(
@@ -632,23 +623,13 @@ pub(crate) fn is_decorative_image(target: &Node, over: Option<&A11yOverride>) ->
     over.is_some_and(|over| over.hidden) && matches!(target.kind(), NodeKind::Image(_))
 }
 
-pub(crate) fn is_disabled(
-    target: &Node,
-    over: Option<&A11yOverride>,
-    patch: Option<&A11yPatch>,
-) -> bool {
-    patch.and_then(|patch| patch.disabled).unwrap_or_else(|| {
-        over.is_some_and(|over| over.disabled) || target.style_patch().interactive == Some(false)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         a11y_disabled, a11y_read_only, action_allowed, action_from_accesskit, action_to_accesskit,
         bounds_of, default_actions, effective_actions, effective_actions_of, effective_role_of,
-        is_disabled, is_hidden, is_value_mutation, orientation_to_accesskit, role_by_kind,
-        role_to_accesskit, sort_to_accesskit,
+        is_hidden, is_value_mutation, orientation_to_accesskit, role_by_kind, role_to_accesskit,
+        sort_to_accesskit,
     };
     use crate::{
         a11y::{
@@ -683,7 +664,6 @@ mod tests {
             multiline: false,
             masked: false,
             readonly: false,
-            disabled: false,
             max_length: None,
             submit: None,
             text_style: TextStylePatch::new(px(12.0)),
@@ -1150,18 +1130,20 @@ mod tests {
     }
 
     #[test]
-    fn disabled_follows_interactive() {
+    fn disabled_follows_computed_enabled() {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let node = NodeBuilder::boxed().build(&mut tree, root).expect("mount");
+        assert!(!a11y_disabled(&tree, node));
         tree.set_style_patch_for_test(
             node,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
-        assert!(is_disabled(tree.get(node).expect("exists"), None, None));
+        assert!(a11y_disabled(&tree, node));
         assert!(!is_hidden(
             &tree,
             node,
@@ -1169,14 +1151,6 @@ mod tests {
             A11yRole::Button,
             None,
             None,
-            None
-        ));
-        assert!(is_disabled(
-            tree.get(node).expect("exists"),
-            Some(&A11yOverride {
-                disabled: true,
-                ..A11yOverride::default()
-            }),
             None
         ));
         let _ = (Style::default(), Clip::None);
@@ -1201,11 +1175,12 @@ mod tests {
         assert!(enabled.contains(&A11yAction::Click));
         assert!(enabled.contains(&A11yAction::Focus));
 
-        tree.set_a11y_patch(
+        tree.set_style_patch_for_test(
             button,
-            A11yPatch {
-                disabled: Some(true),
-                ..A11yPatch::default()
+            StylePatch {
+                enabled: Some(false),
+                pointer_events: Some(false),
+                ..StylePatch::default()
             },
         );
         assert!(
@@ -1253,7 +1228,8 @@ mod tests {
         tree.set_style_patch_for_test(
             panel,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );

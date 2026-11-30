@@ -1658,7 +1658,8 @@ mod ui_tests {
                     ..StylePatch::default()
                 }),
                 TargetState::Disabled => builder.bind_style(|_| StylePatch {
-                    interactive: Some(false),
+                    enabled: Some(false),
+                    pointer_events: Some(false),
                     ..StylePatch::default()
                 }),
             };

@@ -1753,7 +1753,8 @@ mod tests {
         tree.set_style_patch_for_test(
             panel,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -1809,11 +1810,12 @@ mod tests {
         app.window_mut(window)
             .expect("window")
             .tree_mut()
-            .set_a11y_patch(
+            .set_style_patch(
                 node,
-                A11yPatch {
-                    disabled: Some(true),
-                    ..A11yPatch::default()
+                StylePatch {
+                    enabled: Some(false),
+                    pointer_events: Some(false),
+                    ..StylePatch::default()
                 },
             );
         dispatch_request(&mut app, window, AkAction::Click, node, None);

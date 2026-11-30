@@ -323,7 +323,6 @@ fn click_dispatches_the_action_and_marks_only_the_target() {
     let _ = tree.set_style_patch_for_test(
         node,
         StylePatch {
-            interactive: Some(true),
             ..StylePatch::default()
         },
     );
@@ -6211,7 +6210,8 @@ fn latched_target_disabled_mid_sequence_is_retargeted() {
         .set_style_patch(
             inner,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );
@@ -6257,7 +6257,8 @@ fn end_with_dead_latched_target_clears_session_without_scrolling() {
         (
             "禁用",
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         ),
@@ -6331,7 +6332,8 @@ fn update_with_dead_latched_target_retargets_to_outer_in_current_event() {
         (
             "禁用",
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         ),

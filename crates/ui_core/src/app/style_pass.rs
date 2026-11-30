@@ -213,7 +213,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         if let Some(compute) = compute {
             let layout_changed = patch.affects_layout || old_patch.affects_layout;
             let a11y_changed =
-                patch.interactive != old_patch.interactive || patch.visible != old_patch.visible;
+                patch.enabled != old_patch.enabled || patch.visible != old_patch.visible;
             tree.set_style_patch(node, patch);
             tree.put_bind_style(node, compute);
             if layout_changed {

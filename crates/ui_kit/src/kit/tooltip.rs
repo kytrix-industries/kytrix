@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tooltip_is_not_interactive_and_declares_the_tooltip_role() {
+    fn a_tooltip_is_not_hittable_and_declares_the_tooltip_role() {
         let mut harness = Harness::new(TooltipOptions::default().immediate());
         harness.hover(harness.trigger_center());
         let _ = harness.sync();

@@ -430,7 +430,6 @@ impl Tree {
                 label: Some(row.label.clone()),
                 level: Some(row.depth),
                 expanded: row.folder.then_some(row.expanded),
-                disabled: Some(row.disabled),
                 ..A11yPatch::default()
             }
         });

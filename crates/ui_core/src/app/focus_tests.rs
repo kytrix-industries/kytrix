@@ -106,7 +106,6 @@ fn mount_editable(app: &mut App, window: WindowId, parent: NodeId, rect: Logical
         multiline: false,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0)),
@@ -125,7 +124,6 @@ fn mount_editable(app: &mut App, window: WindowId, parent: NodeId, rect: Logical
         .set_style_patch_for_test(
             node,
             StylePatch {
-                interactive: Some(true),
                 ..StylePatch::default()
             },
         );
@@ -3419,7 +3417,8 @@ fn a_bind_driven_disable_repairs_focus_in_the_same_frame() {
         root,
         LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
         move |cx| StylePatch {
-            interactive: (!*cx.read(&source)).then_some(false),
+            enabled: (!*cx.read(&source)).then_some(false),
+            pointer_events: (!*cx.read(&source)).then_some(false),
             focus_ring: Some(ring()),
             ..StylePatch::default()
         },
@@ -3437,7 +3436,7 @@ fn a_bind_driven_disable_repairs_focus_in_the_same_frame() {
     assert_eq!(
         app.focus(window).node,
         None,
-        "bind 驱动的 interactive:false 必须在同一帧失去焦点"
+        "bind 驱动的 enabled:false 必须在同一帧失去焦点"
     );
     assert!(
         ring_quads(&app, window).is_empty(),
@@ -3617,7 +3616,8 @@ fn a_pending_initial_focus_does_not_freeze_repair_of_a_disabled_fallback() {
         root,
         LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
         move |cx| StylePatch {
-            interactive: (!*cx.read(&source)).then_some(false),
+            enabled: (!*cx.read(&source)).then_some(false),
+            pointer_events: (!*cx.read(&source)).then_some(false),
             focus_ring: Some(ring()),
             ..StylePatch::default()
         },
@@ -3794,7 +3794,8 @@ fn a_focused_node_that_becomes_unfocusable_is_repaired_to_the_trap_target() {
         .set_style_patch_for_test(
             second,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );

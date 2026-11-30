@@ -946,7 +946,7 @@ impl ColorPicker {
                 ..A11yOverride::default()
             })
             .bind_style(|_cx| StylePatch {
-                interactive: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             })
             .build(
@@ -1503,7 +1503,7 @@ impl ColorPicker {
             .style(StyleBuilder::new().width_full().height(px(1.0)).build())
             .bind_style(move |cx| StylePatch {
                 background: Some(owner.role(cx, Role::LineDivider)),
-                interactive: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             })
             .a11y(A11yOverride {
@@ -1537,7 +1537,7 @@ impl ColorPicker {
                 ..A11yOverride::default()
             })
             .bind_style(|_cx| StylePatch {
-                interactive: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             })
             .build(tree, footer)?;
@@ -1734,7 +1734,7 @@ impl ColorPicker {
                 ..A11yOverride::default()
             })
             .bind_style(|_cx| StylePatch {
-                interactive: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             })
             .build(tree, root)?;
@@ -1896,7 +1896,7 @@ impl ColorPicker {
                     ..A11yOverride::default()
                 })
                 .bind_style(|_cx| StylePatch {
-                    interactive: Some(false),
+                    pointer_events: Some(false),
                     ..StylePatch::default()
                 })
                 .build(tree, track)?;

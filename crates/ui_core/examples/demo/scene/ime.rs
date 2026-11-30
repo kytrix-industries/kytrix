@@ -222,7 +222,6 @@ pub(crate) fn build(
         })
         .focus(FocusBehavior::Tab)
         .bind_style(|_cx| StylePatch {
-            interactive: Some(true),
             cursor: Some(Cursor::Text),
             focus_ring: Some(ring()),
             ..StylePatch::default()

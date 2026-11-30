@@ -45,7 +45,6 @@ fn mount_editable(app: &mut App, window: WindowId, parent: NodeId) -> NodeId {
         multiline: false,
         masked: false,
         readonly: false,
-        disabled: false,
         max_length: None,
         submit: None,
         text_style: TextStylePatch::new(px(16.0)),
@@ -63,7 +62,6 @@ fn mount_editable(app: &mut App, window: WindowId, parent: NodeId) -> NodeId {
         .set_style_patch_for_test(
             node,
             StylePatch {
-                interactive: Some(true),
                 ..StylePatch::default()
             },
         );
@@ -157,7 +155,8 @@ fn every_a11y_focus_target_is_accepted_by_the_focus_system() {
         .set_style_patch_for_test(
             disabled_parent,
             StylePatch {
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );

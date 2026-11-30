@@ -1079,7 +1079,8 @@ mod tests {
             inner,
             StylePatch {
                 visible: None,
-                interactive: Some(false),
+                enabled: Some(false),
+                pointer_events: Some(false),
                 ..StylePatch::default()
             },
         );

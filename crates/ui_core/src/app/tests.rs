@@ -902,12 +902,13 @@ fn close_window_detaches_dependencies() {
 }
 
 #[test]
-fn refresh_styles_marks_a11y_on_interactive_change() {
+fn refresh_styles_marks_a11y_on_enabled_change() {
     let (_rt, mut app) = new_app();
     let enabled: Signal<bool> = app.signal(false);
     let window = app.create_window(WindowOptions::default());
     let node = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        interactive: Some(*cx.read(&enabled)),
+        enabled: (!*cx.read(&enabled)).then_some(false),
+        pointer_events: (!*cx.read(&enabled)).then_some(false),
         ..StylePatch::default()
     });
     app.refresh_styles(window).expect("窗口存在");
@@ -918,7 +919,7 @@ fn refresh_styles_marks_a11y_on_interactive_change() {
 
     assert!(
         flags(&app, window, node).contains(DirtyFlags::A11Y),
-        "interactive 变化必须标 A11Y"
+        "enabled 变化必须标 A11Y"
     );
 }
 

@@ -449,7 +449,8 @@ impl Interactive {
                         width: base_border,
                         color: colors.border,
                     }),
-                    interactive: Some(enabled),
+                    enabled: (!enabled).then_some(false),
+                    pointer_events: (!enabled).then_some(false),
                     cursor: Some(if enabled {
                         Cursor::Pointer
                     } else {
@@ -466,7 +467,6 @@ impl Interactive {
                 },
                 expanded: a11y_expanded.map(|signal| *cx.read(&signal)),
                 has_popup: a11y_has_popup,
-                disabled: Some(*cx.read(&disabled) || *cx.read(&loading)),
                 busy: Some(*cx.read(&loading)),
                 selected: Some(*cx.read(&selected)),
                 checked: checked.map(|signal| *cx.read(&signal)),
@@ -994,7 +994,8 @@ mod tests {
         );
         let recipe = light_theme().components().interactive.filled.disabled;
         assert_color(patch(&harness).background, recipe.background, "背景配方");
-        assert_eq!(patch(&harness).interactive, Some(false));
+        assert_eq!(patch(&harness).enabled, Some(false));
+        assert_eq!(patch(&harness).pointer_events, Some(false));
         assert_eq!(patch(&harness).cursor, Some(Cursor::NotAllowed));
 
         let point = center(&harness.app, harness.node);
