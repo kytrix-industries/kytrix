@@ -248,6 +248,174 @@ mod tests {
         );
     }
 
+    fn rgb(r: f32, g: f32, b: f32) -> Color {
+        Color::Srgb {
+            r,
+            g,
+            b,
+            alpha: 1.0,
+        }
+    }
+
+    fn text_colors(app: &TestApp, window: crate::window::WindowId, text: NodeId) -> Vec<Color> {
+        chunk_colors(app.app().window(window).expect("window").tree(), text)
+    }
+
+    fn root_foreground(app: &mut TestApp, window: crate::window::WindowId, color: Option<Color>) {
+        app.app_mut()
+            .set_root_style(
+                window,
+                StylePatch {
+                    foreground: color,
+                    ..StylePatch::default()
+                },
+            )
+            .expect("root foreground");
+    }
+
+    #[test]
+    fn an_explicit_content_color_wins_over_the_inherited_foreground() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let declared = rgb(0.9, 0.1, 0.1);
+        let text = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            NodeBuilder::text(
+                "colored",
+                TextStylePatch::new(px(14.0)).with_color(declared),
+            )
+            .build(tree, root)
+            .expect("text")
+        };
+        app.drain().expect("warm frame");
+        root_foreground(&mut app, window, Some(Color::WHITE));
+        app.drain().expect("paint frame");
+        let colors = text_colors(&app, window, text);
+        assert!(!colors.is_empty(), "文本必须发射字形");
+        assert!(
+            colors.iter().all(|color| *color == declared),
+            "显式 content 色必须压过继承 foreground：{colors:?}"
+        );
+    }
+
+    #[test]
+    fn a_bold_run_without_explicit_color_inherits_the_foreground() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let text = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            NodeBuilder::text("bold text", TextStylePatch::new(px(14.0)))
+                .runs([crate::text::TextRun::new(
+                    0..4,
+                    TextStylePatch::new(px(14.0)).with_weight(700),
+                )])
+                .build(tree, root)
+                .expect("text")
+        };
+        app.drain().expect("warm frame");
+        root_foreground(&mut app, window, Some(Color::WHITE));
+        app.drain().expect("paint frame");
+        let colors = text_colors(&app, window, text);
+        assert!(!colors.is_empty(), "文本必须发射字形");
+        assert!(
+            colors.iter().all(|color| *color == Color::WHITE),
+            "只改字重的 run 没有显式色，必须继承 foreground：{colors:?}"
+        );
+    }
+
+    #[test]
+    fn clearing_an_explicit_content_color_falls_back_to_the_inherited_foreground() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let declared = rgb(0.9, 0.1, 0.1);
+        let text = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            NodeBuilder::text(
+                "colored",
+                TextStylePatch::new(px(14.0)).with_color(declared),
+            )
+            .build(tree, root)
+            .expect("text")
+        };
+        app.drain().expect("warm frame");
+        root_foreground(&mut app, window, Some(Color::WHITE));
+        app.drain().expect("paint frame");
+        assert!(
+            text_colors(&app, window, text)
+                .iter()
+                .all(|color| *color == declared),
+            "前置：显式色优先"
+        );
+
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_text_content(
+                text,
+                crate::text::TextContent::new("colored", TextStylePatch::new(px(14.0))),
+            );
+        app.app_mut()
+            .request_repaint(window)
+            .expect("repaint request");
+        app.drain().expect("recolor frame");
+        let colors = text_colors(&app, window, text);
+        assert!(!colors.is_empty(), "文本必须重新发射字形");
+        assert!(
+            colors.iter().all(|color| *color == Color::WHITE),
+            "清掉显式色后必须回落到继承 foreground：{colors:?}"
+        );
+    }
+
+    #[test]
+    fn a_foreground_change_refreshes_run_headers_without_freezing_the_text_color() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let text = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            NodeBuilder::text("plain", TextStylePatch::new(px(14.0)))
+                .build(tree, root)
+                .expect("text")
+        };
+        app.drain().expect("warm frame");
+        let initial = text_colors(&app, window, text);
+        assert!(
+            initial.iter().all(|color| *color == Color::BLACK),
+            "无显式色、无继承 foreground 时字形为黑：{initial:?}"
+        );
+
+        root_foreground(&mut app, window, Some(Color::WHITE));
+        app.drain().expect("white frame");
+        assert!(
+            text_colors(&app, window, text)
+                .iter()
+                .all(|color| *color == Color::WHITE),
+            "继承 foreground 必须染色字形"
+        );
+
+        root_foreground(&mut app, window, Some(rgb(0.1, 0.7, 0.2)));
+        app.drain().expect("green frame");
+        assert!(
+            text_colors(&app, window, text)
+                .iter()
+                .all(|color| *color == rgb(0.1, 0.7, 0.2)),
+            "foreground 再变化必须继续跟随（run_headers 不得冻结历史色）"
+        );
+
+        root_foreground(&mut app, window, None);
+        app.drain().expect("restore frame");
+        assert!(
+            text_colors(&app, window, text)
+                .iter()
+                .all(|color| *color == Color::BLACK),
+            "撤掉 foreground 后必须回到黑色默认"
+        );
+    }
+
     #[test]
     fn e14_style_resolve_marks_only_foreground_consumers() {
         let mut app = TestApp::new();

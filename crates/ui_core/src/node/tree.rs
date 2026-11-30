@@ -880,6 +880,8 @@ pub struct NodeTree {
     subtree_override_counts: Vec<style::SubtreeOverrideCounts>,
     style_epoch: u32,
     style_writes: Vec<style::StyleWrite>,
+    style_write_marks: Vec<u32>,
+    style_write_round: u32,
     style_resolve: style::StyleResolveStats,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,

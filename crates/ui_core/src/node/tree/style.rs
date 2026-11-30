@@ -46,10 +46,15 @@ pub(crate) fn note_write(tree: &mut NodeTree, node: NodeId) -> bool {
     if tree.get(node).is_err() {
         return false;
     }
-    if tree.style_writes.iter().any(|write| write.node == node) {
+    let index = node.index() as usize;
+    if tree.style_write_marks.len() <= index {
+        tree.style_write_marks.resize(index + 1, 0);
+    }
+    if tree.style_write_marks[index] == tree.style_write_round {
         bump_style_epoch(tree);
         return true;
     }
+    tree.style_write_marks[index] = tree.style_write_round;
     let previous = resolve_computed(tree, node);
     tree.style_writes.push(StyleWrite { node, previous });
     bump_style_epoch(tree);
@@ -59,6 +64,11 @@ pub(crate) fn note_write(tree: &mut NodeTree, node: NodeId) -> bool {
 pub(crate) fn resolve(tree: &mut NodeTree) -> StyleResolveStats {
     let mut stats = StyleResolveStats::default();
     let writes = std::mem::take(&mut tree.style_writes);
+    tree.style_write_round = tree.style_write_round.wrapping_add(1);
+    if tree.style_write_round == 0 {
+        tree.style_write_round = 1;
+        tree.style_write_marks.fill(0);
+    }
     for write in writes {
         if tree.get(write.node).is_err() {
             continue;
@@ -100,9 +110,9 @@ fn propagate(
     source: &ComputedStyle,
     stats: &mut StyleResolveStats,
 ) {
-    let mut stack: SmallVec<[(NodeId, FieldMask); 32]> = SmallVec::new();
-    stack.push((root, fields));
-    while let Some((node, requested)) = stack.pop() {
+    let mut stack: SmallVec<[(NodeId, FieldMask, bool, bool); 32]> = SmallVec::new();
+    stack.push((root, fields, true, source.visible_value()));
+    while let Some((node, requested, descend, inherited_visible)) = stack.pop() {
         let mut active = requested;
         if node != root {
             active.remove(style_value_mask(tree, node));
@@ -112,6 +122,11 @@ fn propagate(
         }
         let Ok(kind) = tree.get(node).map(Node::kind_tag) else {
             continue;
+        };
+        let visible = if node == root {
+            inherited_visible
+        } else {
+            declared_visible(tree, node).unwrap_or(inherited_visible)
         };
         let consumes_foreground =
             foreground_consumer(tree, node, kind) && active.contains(FieldMask::FOREGROUND);
@@ -134,11 +149,30 @@ fn propagate(
         }
         mark_propagated(tree, node, kind, active, stats);
         stats.propagated_nodes += 1;
+        if !descend {
+            continue;
+        }
         let children: SmallVec<[NodeId; 8]> = tree.children_ids(node).collect();
         for child in children {
-            stack.push((child, active));
+            let child_visible = declared_visible(tree, child).unwrap_or(visible);
+            if !child_visible && !subtree_visible_override(tree, child) {
+                if active.contains(FieldMask::VISIBLE) {
+                    stack.push((child, FieldMask::VISIBLE, false, false));
+                }
+                continue;
+            }
+            stack.push((child, active, true, child_visible));
         }
     }
+}
+
+fn declared_visible(tree: &NodeTree, node: NodeId) -> Option<bool> {
+    if !style_value_mask(tree, node).contains(FieldMask::VISIBLE) {
+        return None;
+    }
+    tree.get(node)
+        .ok()
+        .and_then(|target| crate::style::computed::visible_declaration(target.style_patch()))
 }
 
 fn propagate_enabled(
@@ -698,6 +732,137 @@ mod tests {
             Some(Color::BLACK),
             "祖先变化不得穿透显式覆盖"
         );
+    }
+
+    #[test]
+    fn propagation_skips_display_none_subtrees() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let hidden = mount(&mut tree, root);
+        let inner = mount(&mut tree, hidden);
+        let text = mount_text(&mut tree, inner, "x");
+        assert!(tree.set_style_patch(
+            hidden,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+        tree.resolve_styles();
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(root, foreground(Color::WHITE)));
+        let stats = tree.resolve_styles();
+        assert_eq!(
+            stats.propagated_nodes, 1,
+            "display:none 子树必须整段跳过（只解析 write 根）"
+        );
+        assert_eq!(stats.paint_marked, 0);
+        assert!(!is_fresh(&tree, inner), "隐藏子树的 computed 允许惰性重算");
+        assert!(!is_fresh(&tree, text));
+        assert_eq!(
+            tree.effective_foreground(text),
+            Some(Color::WHITE),
+            "跳过传播不影响惰性求值的正确性"
+        );
+    }
+
+    #[test]
+    fn visible_propagation_touches_only_the_hidden_child_itself() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let outer = mount(&mut tree, root);
+        let inner = mount(&mut tree, outer);
+        let text = mount_text(&mut tree, inner, "x");
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            root,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+        let stats = tree.resolve_styles();
+        assert_eq!(
+            stats.propagated_nodes, 2,
+            "VISIBLE 传播对隐藏子树只处理自身：root + outer"
+        );
+        assert_eq!(stats.a11y_marked, 2, "root 与隐藏子树的根都必须重投 a11y");
+        assert!(!is_fresh(&tree, inner), "隐藏子树的内部不入队");
+        assert!(!is_fresh(&tree, text));
+    }
+
+    #[test]
+    fn a_reviving_descendant_keeps_the_hidden_subtree_propagating() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let hidden = mount(&mut tree, root);
+        let skipped = mount_text(&mut tree, hidden, "s");
+        let revived_branch = mount(&mut tree, hidden);
+        let revived = mount(&mut tree, revived_branch);
+        let revived_text = mount_text(&mut tree, revived, "r");
+        assert!(tree.set_style_patch(
+            hidden,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(tree.set_style_patch(
+            revived,
+            StylePatch {
+                visible: Some(true),
+                ..StylePatch::default()
+            }
+        ));
+        tree.resolve_styles();
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(root, foreground(Color::WHITE)));
+        let stats = tree.resolve_styles();
+        assert_eq!(stats.paint_marked, 1, "只有复活的消费者重发射");
+        let painted = tree.take_paint_work();
+        assert!(painted.contains(&revived_text), "{painted:?}");
+        assert!(!painted.contains(&skipped));
+        assert_eq!(tree.effective_foreground(revived_text), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn repeated_writes_of_one_node_resolve_once() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let container = mount(&mut tree, root);
+        tree.clear_all_dirty_for_test();
+
+        let first = Color::WHITE.with_opacity(0.5);
+        assert!(tree.set_style_patch(container, foreground(Color::WHITE)));
+        assert!(tree.set_style_patch(container, foreground(Color::BLACK)));
+        assert!(tree.set_style_patch(container, foreground(first)));
+        let stats = tree.resolve_styles();
+        assert_eq!(stats.resolved_nodes, 1, "同一节点同一轮只记录一次 write");
+        assert_eq!(tree.effective_foreground(container), Some(first));
+    }
+
+    #[test]
+    fn a_reused_slot_starts_a_fresh_write_round() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let first = mount(&mut tree, root);
+        assert!(tree.set_style_patch(first, foreground(Color::WHITE)));
+        tree.resolve_styles();
+        tree.remove(first).expect("remove");
+        let reused = mount(&mut tree, root);
+        assert_eq!(reused.index(), first.index(), "前置：arena 槽位必须复用");
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(reused, foreground(Color::BLACK)));
+        let stats = tree.resolve_styles();
+        assert_eq!(
+            stats.resolved_nodes, 1,
+            "复用槽位的新节点必须重新记录 write"
+        );
+        assert_eq!(tree.effective_foreground(reused), Some(Color::BLACK));
     }
 
     #[test]

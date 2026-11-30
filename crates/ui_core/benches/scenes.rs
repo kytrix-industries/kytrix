@@ -455,6 +455,127 @@ fn e2b_bulk_style_fanout(handle: &tokio::runtime::Handle, reporter: &mut Reporte
         ),
     );
 }
+fn e14_design_shape(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    const TREE_NODES: usize = 10_000;
+    const CONSUMERS: usize = 800;
+    let mut fixture = Fixture::new(handle, VIEWPORT);
+    let root = fixture.root();
+    let value = fixture.app.signal(0u8);
+    let source = value;
+    let style = StyleBuilder::new()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size(VIEWPORT.width, VIEWPORT.height)
+        .build();
+    let container = NodeBuilder::boxed()
+        .style(style)
+        .bind_style(move |cx| {
+            let level = *cx.read(&source);
+            StylePatch {
+                foreground: Some(color([level, 0xC0, 0x40, 0xFF])),
+                ..StylePatch::default()
+            }
+        })
+        .build(fixture.tree_mut(), root)
+        .expect("design foreground container");
+    {
+        let tree = fixture.tree_mut();
+        for index in 0..TREE_NODES {
+            let x = (index % 8) as f32 * 96.0;
+            let y = (index / 8) as f32 * 12.0;
+            let builder = if index < CONSUMERS {
+                NodeBuilder::text(SmolStr::new_static("consumer"), text_style(9.0))
+            } else {
+                NodeBuilder::boxed()
+            };
+            builder
+                .layout_override(rect(x, y, 94.0, 11.0))
+                .build(tree, container)
+                .expect("design node");
+        }
+    }
+    fixture.frames(2);
+    let mut toggle = 0u8;
+    let mut frames = Samples::with_capacity(48);
+    let mut resolve = Samples::with_capacity(48);
+    let mut sampled_profile = String::new();
+    for index in 0..48usize {
+        toggle = toggle.wrapping_add(1);
+        fixture.app.write(&value, toggle);
+        let started = Instant::now();
+        fixture.frame();
+        let elapsed = nanos(started.elapsed());
+        if index >= 8 {
+            frames.add_ns(elapsed);
+            if let Some(profile) = window_profile(&fixture) {
+                resolve.add_ns(profile.styles_ns);
+                if sampled_profile.is_empty() {
+                    sampled_profile = format_profile(&profile);
+                }
+            }
+        }
+        black_box(toggle);
+    }
+    let stats = fixture.app.last_style_resolve(fixture.window);
+    reporter.add_frame(
+        "E14_design_foreground_10k_800",
+        &frames,
+        profile_metrics(&fixture),
+        &format!(
+            "设计形状：10k 树 / {CONSUMERS} 个文本消费者，容器 foreground 绑定改值（真传播）。整帧 = write+resolve+文本发射+encode；resolve 段见 E14_design_resolve_10k_800 与 SCENE styles_ns；last_style_resolve={stats:?}; {sampled_profile}"
+        ),
+    );
+    reporter.add_frame(
+        "E14_design_resolve_10k_800",
+        &resolve,
+        FrameMetrics::default(),
+        "设计形状的 resolve 段逐帧采样（FrameProfile.styles_ns = refresh_styles + inherit::resolve；n=40，丢弃 8 个 warmup 帧）；只记录，不设门禁",
+    );
+}
+fn e2c_bound_foreground_flip(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    for count in [1_000usize, 10_000] {
+        let mut fixture = Fixture::new(handle, VIEWPORT);
+        let value = fixture.app.signal(0u8);
+        let root = fixture.root();
+        {
+            let tree = fixture.tree_mut();
+            for index in 0..count {
+                let source = value;
+                let x = (index % 16) as f32 * 50.0;
+                let y = (index / 16) as f32 * 10.0;
+                NodeBuilder::boxed()
+                    .layout_override(rect(x, y, 48.0, 9.0))
+                    .bind_style(move |cx| {
+                        let level = *cx.read(&source);
+                        StylePatch {
+                            foreground: Some(color([level, 0xC0, 0x40, 0xFF])),
+                            ..StylePatch::default()
+                        }
+                    })
+                    .build(tree, root)
+                    .expect("bound foreground node");
+            }
+        }
+        fixture.frames(2);
+        let mut level = 0u8;
+        let (samples, metrics) = timed_frame(&mut fixture, |fixture| {
+            level = level.wrapping_add(1);
+            fixture.tag_bulk();
+            fixture.app.write(&value, level);
+            black_box(level);
+        });
+        reporter.add_frame(
+            &format!("E2c_bound_foreground_{count}"),
+            &samples,
+            metrics,
+            &format!(
+                "{count} 个节点绑定 foreground 改值 ⇒ {count} 次 style write（note_write 稠密 epoch 去重 O(1)；旧实现为线性扫描 O(n²)）；整帧口径；{}",
+                capture_profile(&fixture)
+            ),
+        );
+    }
+}
 fn e2_criterion_style_10k(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let _ = mount_boxes(&mut fixture, 10_000);
@@ -2584,10 +2705,11 @@ fn animation_batch(fixture: &mut Fixture) -> (u64, u64, Option<FrameProfile>) {
     }
     (elapsed, frames, last)
 }
-const SCENES: [&str; 35] = [
+const SCENES: [&str; 36] = [
     "e1",
     "e2",
     "e2_criterion",
+    "e2c",
     "e3",
     "e4a",
     "e4b",
@@ -2660,6 +2782,9 @@ fn main() {
         e2b_bulk_style_fanout(&handle, &mut reporter);
         e2_criterion_style_10k(&handle, &mut reporter);
     }
+    if selected("e2") || selected("e2c") {
+        e2c_bound_foreground_flip(&handle, &mut reporter);
+    }
     if selected("e3") {
         e3_resize(&handle, &mut reporter);
     }
@@ -2726,6 +2851,7 @@ fn main() {
     if selected("e14") {
         container_foreground(&handle, &mut reporter, 10_000);
         container_foreground(&handle, &mut reporter, 800);
+        e14_design_shape(&handle, &mut reporter);
     }
     if selected("e16") {
         e16_fanout(&handle, &mut reporter);

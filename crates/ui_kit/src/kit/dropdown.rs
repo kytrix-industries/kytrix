@@ -1404,6 +1404,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_items_project_as_a11y_disabled_rows() {
+        let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
+        let dropdown = harness.dropdown(DropdownOptions::default());
+        harness.mount(&dropdown, items());
+        let trigger = dropdown.trigger_node().expect("触发器");
+        harness.click(&dropdown, harness.center(trigger));
+        let _ = harness.app.drain().expect("a11y 帧");
+
+        let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
+        let enabled = snapshot.node_for(harness.row(1)).expect("可选行 a11y");
+        let disabled = snapshot.node_for(harness.row(2)).expect("禁用行 a11y");
+        assert!(!enabled.disabled, "可选行不得报 disabled");
+        assert!(
+            disabled.disabled,
+            "禁用行的 a11y disabled 必须由 computed.enabled 单源投影"
+        );
+        assert!(
+            !disabled.actions.contains(&A11yAction::Click),
+            "禁用行不得宣告 a11y Click：{:?}",
+            disabled.actions
+        );
+    }
+
+    #[test]
     fn the_panel_is_as_wide_as_its_trigger() {
         let mut harness = Harness::new();
         let dropdown = harness.dropdown(DropdownOptions::default());

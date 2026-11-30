@@ -522,7 +522,10 @@ pub(crate) fn text_line(tree: &NodeTree, node: NodeId) -> Option<crate::text::Sh
                     let header = runs.next()?;
                     items.push(crate::text::ShapedTextItem::GlyphRun(
                         crate::text::ShapedGlyphRun::new(
-                            header.color.unwrap_or(slot.explicit_style().color),
+                            header
+                                .color
+                                .or(slot.explicit_style().explicit_color)
+                                .unwrap_or(crate::paint::color::Color::BLACK),
                             run.text_range.clone(),
                             std::sync::Arc::clone(&header.quads),
                         ),
@@ -540,7 +543,7 @@ pub(crate) fn text_line(tree: &NodeTree, node: NodeId) -> Option<crate::text::Sh
             line_height: line.line_height,
             advance: line.advance,
             items,
-            decorations: line.decoration_quads(slot.explicit_style()),
+            decorations: line.decoration_quads(slot.explicit_style(), None),
             backgrounds: line.background_quads(slot.explicit_style()),
         });
     }
@@ -575,7 +578,7 @@ pub(crate) fn refresh_text_style(
     for line in &slot.layout.lines {
         for item in &line.items {
             if let crate::text::shape::LayoutItem::GlyphRun(run) = item {
-                colors.push(explicit_style.color_at(&run.text_range));
+                colors.push(explicit_style.explicit_run_color(&run.text_range));
             }
         }
     }
@@ -584,7 +587,7 @@ pub(crate) fn refresh_text_style(
     };
     slot.explicit_style = explicit_style;
     for (header, color) in slot.runs.iter_mut().zip(colors) {
-        header.color = Some(color);
+        header.color = color;
     }
     tree.mark_paint(node);
     true

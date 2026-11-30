@@ -659,13 +659,17 @@ fn paint_node(
     let Some(output) = paint_node_emit(context, slot, parent_hidden, clip, input)? else {
         return Ok(());
     };
-    paint_children(
-        context,
-        output.children_range,
-        output.child_hidden,
-        clip,
-        output.child,
-    )?;
+    for index in 0..output.children_range.len() {
+        let Some(child_slot) = context
+            .tree
+            .child_range_slice(output.children_range)
+            .get(index)
+            .copied()
+        else {
+            break;
+        };
+        paint_node(context, child_slot, output.child_hidden, clip, output.child)?;
+    }
     if output.clip_pushed {
         clip.pop(context.scale);
     }
@@ -711,13 +715,14 @@ fn paint_node_emit(
     ) else {
         return Ok(None);
     };
-    let node = context.tree.id_of_slot(slot);
     if state.display_none {
+        let node = context.tree.id_of_slot(slot);
         hide_subtree(context, node, clip, total);
         return Ok(None);
     }
     let hidden = state.visible.map_or(parent_hidden, |visible| !visible);
     if hidden {
+        let node = context.tree.id_of_slot(slot);
         if !context.tree.subtree_visible_override(node) {
             hide_subtree(context, node, clip, total);
             return Ok(None);
@@ -740,6 +745,7 @@ fn paint_node_emit(
                 .chunk_head
                 .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
         if let Some(geometry) = state.geometry {
+            let node = context.tree.id_of_slot(slot);
             context.emitted += 1;
             paint_geometry_node(
                 context,
@@ -761,6 +767,7 @@ fn paint_node_emit(
             }
             #[cfg(feature = "test-support")]
             if let Some(chunk) = state.chunk_head {
+                let node = context.tree.id_of_slot(slot);
                 let primitives = context
                     .tree
                     .chunks
@@ -774,6 +781,7 @@ fn paint_node_emit(
                 });
             }
         } else {
+            let node = context.tree.id_of_slot(slot);
             context.emitted += 1;
             rebuild_chunk(
                 context,
@@ -808,6 +816,7 @@ fn paint_node_emit(
     };
     let mut child_boundary = input.boundary;
     if let Some(own) = state.scroll {
+        let node = context.tree.id_of_slot(slot);
         let viewport = clip.covering.unwrap_or_else(|| {
             state.clip_bounds.map_or_else(
                 || DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
@@ -2480,7 +2489,7 @@ impl PrimitiveEmitter {
         for line in &layout.lines {
             for item in &line.items {
                 match item {
-                    crate::text::shape::LayoutItem::GlyphRun(run) => {
+                    crate::text::shape::LayoutItem::GlyphRun(_) => {
                         let Some(header) = runs.next() else {
                             break;
                         };
@@ -2503,9 +2512,9 @@ impl PrimitiveEmitter {
                         }
                         let color = header
                             .color
-                            .or(self.patch.foreground)
+                            .or(style.explicit_color)
                             .or(self.foreground)
-                            .unwrap_or_else(|| style.color_at(&run.text_range))
+                            .unwrap_or(Color::BLACK)
                             .with_opacity(opacity);
                         if color.is_transparent() {
                             continue;
@@ -2529,21 +2538,16 @@ impl PrimitiveEmitter {
                     }
                 }
             }
-            let mut decorations = line.decoration_quads(style);
+            let mut decorations = line.decoration_quads(style, self.foreground);
             if line.clipped {
                 crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
             }
             for decoration in decorations {
-                let color = self
-                    .patch
-                    .foreground
-                    .or(self.foreground)
-                    .unwrap_or(decoration.color);
                 self.emit_solid_quad(
                     context,
                     decoration.rect.translate(origin),
                     decoration.corner_radius,
-                    color,
+                    decoration.color,
                     opacity,
                 );
             }
@@ -5124,7 +5128,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_overrides_decorations_but_not_explicit_run_colors() {
+    fn explicit_run_and_decoration_colors_beat_the_node_foreground() {
         let text_color = Color::Srgb {
             r: 0.1,
             g: 0.1,
@@ -5200,8 +5204,8 @@ mod tests {
         let _ = h.paint();
         assert_eq!(
             decoration_fills(&h),
-            vec![foreground, foreground],
-            "foreground 必须覆盖装饰线色（含显式线色）"
+            vec![text_color, explicit_line],
+            "显式装饰线色不得被节点 foreground 覆盖"
         );
         assert_eq!(
             glyph_colors(&h),
@@ -5218,7 +5222,7 @@ mod tests {
         ));
         h.mark_paint(node);
         let _ = h.paint();
-        assert_eq!(decoration_fills(&h), vec![text_color, text_color]);
+        assert_eq!(decoration_fills(&h), vec![text_color, explicit_line]);
         assert_eq!(glyph_colors(&h), vec![text_color]);
     }
 

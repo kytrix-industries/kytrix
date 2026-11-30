@@ -540,7 +540,7 @@ pub(crate) struct ResolvedTextStyle {
     pub slant: TextSlant,
     pub line_height: Option<f32>,
     pub letter_spacing: LogicalPx,
-    pub color: Color,
+    pub explicit_color: Option<Color>,
     pub alignment: TextAlign,
     pub wrap: TextWrap,
     pub direction: TextDirection,
@@ -558,7 +558,7 @@ impl ResolvedTextStyle {
             slant: TextSlant::Normal,
             line_height: None,
             letter_spacing: LogicalPx::ZERO,
-            color: Color::BLACK,
+            explicit_color: None,
             alignment: TextAlign::Start,
             wrap: TextWrap::Wrap,
             direction: TextDirection::Auto,
@@ -582,6 +582,7 @@ impl ResolvedTextStyle {
     pub(crate) fn resolve_run(&self, patch: &TextStylePatch) -> Self {
         let mut style = self.clone();
         style.runs = Box::new([]);
+        style.explicit_color = None;
         style.apply(patch);
         style
     }
@@ -615,7 +616,7 @@ impl ResolvedTextStyle {
             self.letter_spacing = letter_spacing;
         }
         if let Some(color) = patch.color {
-            self.color = color;
+            self.explicit_color = Some(color);
         }
         if let Some(alignment) = patch.alignment {
             self.alignment = alignment;
@@ -855,10 +856,13 @@ impl ResolvedTextStyle {
     }
 
     pub(crate) fn color_at(&self, range: &Range<usize>) -> Color {
-        self.runs
-            .iter()
-            .find(|run| run.range.start <= range.start && range.start < run.range.end)
-            .map_or(self.color, |run| run.style.color)
+        self.explicit_run_color(range)
+            .or(self.explicit_color)
+            .unwrap_or(Color::BLACK)
+    }
+
+    pub(crate) fn color(&self) -> Color {
+        self.explicit_color.unwrap_or(Color::BLACK)
     }
 
     pub(crate) fn decorations_at(
@@ -874,13 +878,23 @@ impl ResolvedTextStyle {
         }
     }
 
-    pub(crate) fn color_for(&self, source: crate::text::shape::StyleSource) -> Color {
+    pub(crate) fn explicit_run_color(&self, range: &Range<usize>) -> Option<Color> {
+        self.runs
+            .iter()
+            .find(|run| run.range.start <= range.start && range.start < run.range.end)
+            .and_then(|run| run.style.explicit_color)
+    }
+
+    pub(crate) fn source_explicit_color(
+        &self,
+        source: crate::text::shape::StyleSource,
+    ) -> Option<Color> {
         match source {
-            crate::text::shape::StyleSource::Base => self.color,
+            crate::text::shape::StyleSource::Base => self.explicit_color,
             crate::text::shape::StyleSource::Run(index) => self
                 .runs
                 .get(usize::from(index))
-                .map_or(self.color, |run| run.style.color),
+                .and_then(|run| run.style.explicit_color),
         }
     }
 
@@ -1436,7 +1450,8 @@ mod tests {
         assert_eq!(style.alignment, super::TextAlign::Start);
         assert_eq!(style.wrap, TextWrap::Wrap);
         assert!(style.family().is_none());
-        assert_eq!(style.color, Color::BLACK);
+        assert_eq!(style.color(), Color::BLACK);
+        assert_eq!(style.explicit_color, None);
         assert_eq!(style.letter_spacing, px(0.0));
     }
 

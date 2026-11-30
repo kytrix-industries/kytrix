@@ -197,6 +197,7 @@ pub struct FrameMetrics {
     pub glyph_quads: Option<u32>,
     pub glyph_quad_bytes: Option<u64>,
     pub geometry_bytes: Option<u64>,
+    pub styles_ns: Option<u64>,
 }
 
 impl FrameMetrics {
@@ -219,6 +220,7 @@ impl FrameMetrics {
             glyph_quads: profile.glyph_quads,
             glyph_quad_bytes: profile.glyph_quad_bytes_uploaded,
             geometry_bytes: profile.geometry_uploaded_bytes,
+            styles_ns: Some(profile.styles_ns),
             ..Self::default()
         }
     }
@@ -283,7 +285,7 @@ impl Reporter {
             "# profile: frame_profile() 为 None 时 frame_class/uploaded_bytes 输出 null（无帧/首帧前），reencoded=null 表示 feedback 未回填；atlas 是最近一次采样（默认每 16 帧或 generation 变化），精确当帧需 ui_core::perf::probe::request_atlas_snapshot()"
         );
         println!(
-            "# SCENE 机器字段：fanout/epochs 是场景窗口内的图集换代扇出与 epoch bump（E17 传最坏值），pending/complete 是文本未完成节点数与完整度百分比（E4b 传最坏值），无生产者时为 null；uploaded_bytes 仅在有 renderer 的上传探针行非 null，无 renderer 的计时行恒 null 而不是 0"
+            "# SCENE 机器字段：fanout/epochs 是场景窗口内的图集换代扇出与 epoch bump（E17 传最坏值），pending/complete 是文本未完成节点数与完整度百分比（E4b 传最坏值），styles_ns 是被计时帧的 resolve 段（refresh_styles + inherit::resolve，来自 FrameProfile.styles_ns），无生产者时为 null；uploaded_bytes 仅在有 renderer 的上传探针行非 null，无 renderer 的计时行恒 null 而不是 0"
         );
         println!(
             "# 无生产者字段（P1/P4b 前恒 null，见 perf::profile::DEFERRED_FIELDS）：{}",
@@ -315,7 +317,7 @@ impl Reporter {
                 },
             );
             println!(
-                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} samples={}",
+                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} styles_ns={} samples={}",
                 row.label,
                 row.summary.p50_ns,
                 row.summary.p95_ns,
@@ -334,6 +336,7 @@ impl Reporter {
                 format_machine_option(row.metrics.glyph_quads.map(u64::from)),
                 format_machine_option(row.metrics.glyph_quad_bytes),
                 format_machine_option(row.metrics.geometry_bytes),
+                format_machine_option(row.metrics.styles_ns),
                 row.summary.samples,
             );
         }

@@ -1847,6 +1847,33 @@ mod tests {
     }
 
     #[test]
+    fn disabled_items_project_as_a11y_disabled_options() {
+        let mut harness = Harness::new();
+        harness.app.enable_a11y_capture();
+        let select = harness.select(SelectOptions::default());
+        harness.mount(&select, items());
+        let trigger = select.trigger_node().expect("触发器");
+        harness.click(&select, harness.center(trigger));
+
+        let enabled = harness.find("select:panel:list:row:1").expect("可选行节点");
+        let disabled = harness.find("select:panel:list:row:2").expect("禁用行节点");
+        let snapshot = a11y_snapshot_without_oracle(&mut harness.app);
+        let enabled = snapshot.node_for(enabled).expect("可选行 a11y");
+        let disabled = snapshot.node_for(disabled).expect("禁用行 a11y");
+        assert_eq!(disabled.role, A11yRole::ListBoxOption);
+        assert!(!enabled.disabled, "可选行不得报 disabled");
+        assert!(
+            disabled.disabled,
+            "禁用行的 a11y disabled 必须由 computed.enabled 单源投影"
+        );
+        assert!(
+            !disabled.actions.contains(&A11yAction::Click),
+            "禁用行不得宣告 a11y Click：{:?}",
+            disabled.actions
+        );
+    }
+
+    #[test]
     fn escape_and_outside_presses_close_the_panel_and_return_focus() {
         let mut harness = Harness::new();
         let select = harness.select(SelectOptions::default());

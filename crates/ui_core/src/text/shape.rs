@@ -123,7 +123,11 @@ pub(crate) struct LayoutGlyph {
 }
 
 impl LayoutLine {
-    pub(crate) fn decoration_quads(&self, style: &super::ResolvedTextStyle) -> Vec<ShapedQuad> {
+    pub(crate) fn decoration_quads(
+        &self,
+        style: &super::ResolvedTextStyle,
+        foreground: Option<Color>,
+    ) -> Vec<ShapedQuad> {
         self.decorations
             .iter()
             .map(|decoration| ShapedQuad {
@@ -132,7 +136,9 @@ impl LayoutLine {
                     .decorations_at(decoration.source)
                     .get(decoration.kind)
                     .and_then(|line| line.color)
-                    .unwrap_or_else(|| style.color_for(decoration.source)),
+                    .or_else(|| style.source_explicit_color(decoration.source))
+                    .or(foreground)
+                    .unwrap_or(Color::BLACK),
                 corner_radius: LogicalPx::ZERO,
             })
             .collect()
@@ -480,7 +486,7 @@ impl GlyphLayout {
                 line_height: line.line_height,
                 advance: line.advance,
                 items,
-                decorations: line.decoration_quads(style),
+                decorations: line.decoration_quads(style, None),
                 backgrounds: line.background_quads(style),
             });
         }
@@ -614,12 +620,8 @@ pub(crate) fn run_headers(
             let Some(quads) = quads.next() else {
                 break;
             };
-            let explicit = style.runs.iter().any(|explicit| {
-                explicit.range.start <= run.text_range.start
-                    && run.text_range.start < explicit.range.end
-            });
             runs.push(super::RunHeader::new(
-                explicit.then(|| style.color_at(&run.text_range)),
+                style.explicit_run_color(&run.text_range),
                 std::sync::Arc::clone(quads),
             ));
         }
@@ -1280,7 +1282,9 @@ pub(super) fn push_shaping_defaults<'a>(
     builder: &mut parley::RangedBuilder<'a, ColorBrush>,
     style: &ResolvedTextStyle,
 ) {
-    builder.push_default(StyleProperty::Brush(ColorBrush { color: style.color }));
+    builder.push_default(StyleProperty::Brush(ColorBrush {
+        color: style.color(),
+    }));
     builder.push_default(StyleProperty::FontSize(style.size.value()));
     builder.push_default(StyleProperty::FontWeight(ParleyFontWeight::new(f32::from(
         style.weight,
@@ -1363,7 +1367,9 @@ fn push_run_style<'a>(
 ) {
     builder.push(StyleProperty::FontFamily(family), range.clone());
     builder.push(
-        StyleProperty::Brush(ColorBrush { color: style.color }),
+        StyleProperty::Brush(ColorBrush {
+            color: style.color(),
+        }),
         range.clone(),
     );
     builder.push(StyleProperty::FontSize(style.size.value()), range.clone());
@@ -1981,7 +1987,7 @@ fn apply_overflow_to_line(
             line,
             ellipsis,
             content_width,
-            style.color,
+            style.color(),
             style.size,
             line_offset,
             ctx,
@@ -2595,7 +2601,7 @@ mod tests {
     ) -> crate::text::ShapedLine {
         let mut style = shaped.style().clone().with_runs(shaped.runs());
         if let Some(color) = base_color {
-            style.color = color;
+            style.explicit_color = Some(color);
         }
         let layout = std::sync::Arc::new(shaped.layout(width, alignment));
         let mut resolved = layout.resolve(ctx).expect("resolve");

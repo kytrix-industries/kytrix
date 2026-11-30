@@ -125,6 +125,8 @@ pub(crate) fn new() -> NodeTree {
         subtree_override_counts: vec![super::style::SubtreeOverrideCounts::default()],
         style_epoch: super::style::INITIAL_STYLE_EPOCH,
         style_writes: Vec::new(),
+        style_write_marks: vec![0],
+        style_write_round: 1,
         style_resolve: super::style::StyleResolveStats::default(),
         #[cfg(feature = "test-support")]
         scanned: std::cell::RefCell::new(ahash::HashSet::default()),
@@ -428,6 +430,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(counts) = tree.subtree_override_counts.get_mut(index) {
         *counts = super::style::SubtreeOverrideCounts::default();
+    }
+    if let Some(mark) = tree.style_write_marks.get_mut(index) {
+        *mark = 0;
     }
     if let Some(cache) = tree.layout_cache.get_mut(index)
         && !cache.is_empty()

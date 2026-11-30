@@ -287,6 +287,7 @@ struct SceneCounters {
     glyph_quads: Option<u64>,
     glyph_quad_bytes: Option<u64>,
     geometry_bytes: Option<u64>,
+    styles_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -577,6 +578,7 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             "quads" => counters.glyph_quads = scene_optional_u64(value, target, "quads")?,
             "quadB" => counters.glyph_quad_bytes = scene_optional_u64(value, target, "quadB")?,
             "geometry" => counters.geometry_bytes = scene_optional_u64(value, target, "geometry")?,
+            "styles_ns" => counters.styles_ns = scene_optional_u64(value, target, "styles_ns")?,
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
                 return Err(GateError::BenchLine {
@@ -1741,6 +1743,19 @@ fn compare(
         ..ComparisonReport::default()
     };
     absolute_gates(measured, &mut report);
+    for observation in &measured.observations {
+        if !observation.name.starts_with("E14") {
+            continue;
+        }
+        let Some(styles_ns) = observation.counters.styles_ns else {
+            continue;
+        };
+        report.stage_notes.push(format!(
+            "{}: resolve 段 styles_ns={:.2} µs（SCENE p50 是整帧口径；E14 设计 ≤0.6 ms 的口径待 AD 裁决，这里只记录、不设门禁）",
+            observation.name,
+            styles_ns as f64 / 1e3
+        ));
+    }
     for record in &baseline.criterion.benchmarks {
         compare_benchmark(&mut report, "criterion", record, &measured.criterion);
     }
@@ -2602,6 +2617,11 @@ fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
                             .iter()
                             .map(|observation| observation.counters.geometry_bytes),
                     ),
+                    styles_ns: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.styles_ns),
+                    ),
                 },
             }
         })
@@ -2832,7 +2852,7 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                 if lines.is_empty() {
                     return Err(GateError::BenchNoOutput {
                         target: target.name(),
-                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> samples=<n>",
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> styles_ns=<null|n> samples=<n>",
                     });
                 }
                 for line in lines {
@@ -3131,6 +3151,7 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         format!("bench: text memory is measured by the memory bench as the per-node text objects of N repeated text nodes minus N plain cells minus the glyph-atlas capacity, for N = 1k and 5k ({TEXT_MEMORY_1K_SCENARIO}/{TEXT_MEMORY_5K_SCENARIO}); repeated text keeps the layout shared, so the intended value is the node-owned text object cost the 0.6 KiB budget names. The current global counting allocator also attributes the per-App text pipeline and shared caches to the nodes, so the step records the measured value as an observation NOTE instead of hard-failing a metric it cannot isolate; unique text ({TEXT_MEMORY_UNIQUE_1K_SCENARIO}/{TEXT_MEMORY_UNIQUE_5K_SCENARIO}) is recorded the same way. A hard text-memory gate needs a per-category allocation or text-cache-bytes exit (P2a observability gap). The measured `text_slot_bytes` is gated hard at <= {TEXT_SLOT_LIMIT_BYTES:.0} B (design §3.4.2)"),
         format!("bench: frame upload is gated <= {:.1} MB (decimal) from the SCENE `uploaded_bytes` of renderer-backed rows, and the two WARP offscreen probes `E8b_upload_warp` (1k text / 19k glyphs) and `E8b_upload_warp_2k` (2k text / 36k glyphs) also gate integer identities: instances == runs, runs == 1000/2000, quads == 19000/36000, quad stride == 20 B, and uploaded_bytes == runs x 40 + quads x 20 + geometry; the timing scenes run without a renderer so their upload stays null, and an absent probe row or field is a failure rather than a fake zero", UPLOAD_LIMIT_BYTES / 1e6),
         format!("bench: {E10_STAGE_NOTE}"),
+        "bench: E14 exports the design shape (`E14_design_foreground_10k_800`: 10k tree / 800 consumers) plus a per-frame resolve-segment row (`E14_design_resolve_10k_800`) and the SCENE `styles_ns` field (refresh_styles + inherit::resolve). The design <=0.6 ms target is a whole-frame measurement while the recorded resolve segment is the AD-033 candidate measurement, so these rows and fields are recorded as NOTES and only hard-gated after that measurement decision lands".to_owned(),
         "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating".to_owned(),
         "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only".to_owned(),
         "bench: a11y_only_update_10k is the a11y placeholder row: P0 has no a11y producer, so the a11y part of the frame profile is not measured and the row covers the engine CPU path only".to_owned(),
