@@ -85,6 +85,43 @@ float4 ps_main(VsOut input) : SV_Target {
     return apply_gamma(color * input.alpha);
 }
 
+struct SolidVsOut {
+    float4 position : SV_Position;
+    float2 local_px : TEXCOORD0;
+    nointerpolation float2 half_size : TEXCOORD1;
+    nointerpolation float4 color : TEXCOORD2;
+    nointerpolation float alpha : TEXCOORD3;
+};
+
+SolidVsOut vs_quad_solid(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
+    uint base = (uint)draw.clip.y;
+    GpuPrimitive p = instances[instance_id + base];
+
+    float2 corner = float2((float)(vertex_id & 1u), (float)(vertex_id >> 1));
+    float2 origin = p.bounds.xy;
+    float2 size = max(p.bounds.zw, 0.0);
+    float pad = p.params0.w;
+
+    float2 lo = origin - pad;
+    float2 hi = origin + size + pad;
+    float2 world_px = lerp(lo, hi, corner);
+    float2 center = origin + size * 0.5;
+
+    SolidVsOut o;
+    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.local_px = world_px - center;
+    o.half_size = size * 0.5;
+    o.color = p.color0;
+    o.alpha = draw.clip.w;
+    return o;
+}
+
+float4 ps_quad_solid(SolidVsOut input) : SV_Target {
+    float d_outer = sd_rounded_rect(input.local_px, input.half_size, float4(0.0, 0.0, 0.0, 0.0));
+    float coverage = aa_coverage(d_outer);
+    return apply_gamma(input.color * coverage * input.alpha);
+}
+
 struct RunVsOut {
     float4 position : SV_Position;
     float2 local_px : TEXCOORD0;

@@ -87,7 +87,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 12] = [
+const CONTRACT_ANCHORS: [&str; 18] = [
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -100,6 +100,12 @@ const CONTRACT_ANCHORS: [&str; 12] = [
     "draw.clip.w",
     "layer_target : register(t7)",
     "layer.params.x",
+    "solid 快路径 PSO",
+    "bytes_px(solid) = 8",
+    "bytes_px(rounded) = 8 + 24 = 32",
+    "bytes_px(shadow) = 8 + 40 = 48",
+    "bytes_px(clip) = 8 + 56 = 64",
+    "任一 PSO 变体 ≤ 68 B/px",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [
@@ -134,9 +140,11 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 11] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 13] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
+    ("quad.hlsl", "vs_6_2", "vs_quad_solid", "quad_solid.vs.dxil"),
+    ("quad.hlsl", "ps_6_2", "ps_quad_solid", "quad_solid.ps.dxil"),
     ("quad.hlsl", "vs_6_2", "vs_run", "quad_run.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_run", "quad_run.ps.dxil"),
     ("layer.hlsl", "vs_6_2", "vs_layer", "layer.vs.dxil"),

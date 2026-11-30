@@ -541,6 +541,135 @@ struct PixelLoadBaseline {
 const UNIFORM_READ_BYTES: u32 = 16;
 
 #[cfg(test)]
+const INTERPOLATED_BASE_BYTES: u32 = 8;
+
+#[cfg(test)]
+const ROUNDED_CHANNEL_BYTES: u32 = 24;
+
+#[cfg(test)]
+const SHADOW_CHANNEL_BYTES: u32 = 40;
+
+#[cfg(test)]
+const CLIP_CHANNEL_BYTES: u32 = 56;
+
+#[cfg(test)]
+const PSO_VARIANT_BUDGET_BYTES: u32 = 68;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PsoVariant {
+    Solid,
+    Rounded,
+    Shadow,
+    Clip,
+}
+
+#[cfg(test)]
+impl PsoVariant {
+    const ALL: [Self; 4] = [Self::Solid, Self::Rounded, Self::Shadow, Self::Clip];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Rounded => "rounded",
+            Self::Shadow => "shadow",
+            Self::Clip => "clip",
+        }
+    }
+
+    const fn entry(self) -> &'static str {
+        match self {
+            Self::Solid => "ps_quad_solid",
+            Self::Rounded | Self::Shadow | Self::Clip => "ps_main",
+        }
+    }
+
+    const fn channel_bytes(self) -> u32 {
+        match self {
+            Self::Solid => 0,
+            Self::Rounded => ROUNDED_CHANNEL_BYTES,
+            Self::Shadow => SHADOW_CHANNEL_BYTES,
+            Self::Clip => CLIP_CHANNEL_BYTES,
+        }
+    }
+
+    const fn target_bytes_px(self) -> u32 {
+        match self {
+            Self::Solid => 8,
+            Self::Rounded => 32,
+            Self::Shadow => 48,
+            Self::Clip => 64,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PsoVariantBudget {
+    variant: PsoVariant,
+    storage_bytes_px: u32,
+    base_bytes_px: u32,
+    bytes_px: u32,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VariantEntryLoads {
+    instance_reads_per_px: u32,
+    clip_reads_per_px: u32,
+    uniform_reads_per_px: u32,
+    texture_samples_per_px: u32,
+    interpolant_bytes: u32,
+}
+
+#[cfg(test)]
+fn pso_variant_budget(variant: PsoVariant, solid_storage_bytes_px: u32) -> PsoVariantBudget {
+    let storage_bytes_px = match variant {
+        PsoVariant::Solid => solid_storage_bytes_px,
+        PsoVariant::Rounded | PsoVariant::Shadow | PsoVariant::Clip => variant.channel_bytes(),
+    };
+    PsoVariantBudget {
+        variant,
+        storage_bytes_px,
+        base_bytes_px: INTERPOLATED_BASE_BYTES,
+        bytes_px: INTERPOLATED_BASE_BYTES.saturating_add(storage_bytes_px),
+    }
+}
+
+#[cfg(test)]
+fn variant_entry_loads(
+    source: &ShaderSource,
+    variant: PsoVariant,
+) -> Result<VariantEntryLoads, String> {
+    let entry = variant.entry();
+    let entry_text = function_text(source, entry)?;
+    let clip_text = function_text(source, "clip_mask")?;
+    let texture_samples = match source.language {
+        Language::Glsl => entry_text.matches("texture(").count(),
+        Language::Hlsl | Language::Metal => entry_text.matches("sample(").count(),
+    };
+    let uniform_reads = entry_text.matches("frame.").count() + entry_text.matches("draw.").count();
+    let clip_reads = if entry_text.contains("clip_mask(") {
+        clip_text.matches("clips[").count()
+    } else {
+        0
+    };
+    let interpolant_bytes = match variant {
+        PsoVariant::Solid => {
+            struct_interpolants_in(source, "SolidVsOut", "sv_position", "nointerpolation")?
+        }
+        PsoVariant::Rounded | PsoVariant::Shadow | PsoVariant::Clip => interpolant_bytes(source)?,
+    };
+    Ok(VariantEntryLoads {
+        instance_reads_per_px: entry_text.matches("instances[").count() as u32,
+        clip_reads_per_px: clip_reads as u32,
+        uniform_reads_per_px: uniform_reads as u32,
+        texture_samples_per_px: texture_samples as u32,
+        interpolant_bytes,
+    })
+}
+
+#[cfg(test)]
 const PIXEL_LOAD_BASELINE: [PixelLoadBaseline; 4] = [
     PixelLoadBaseline {
         variant: PixelLoadVariant::Quad,
@@ -864,6 +993,45 @@ fn struct_interpolants(
     }
     Err(format!(
         "{}: 找不到带 `{position_attribute}` 的顶点输出结构体",
+        source.language.name()
+    ))
+}
+
+#[cfg(test)]
+fn struct_interpolants_in(
+    source: &ShaderSource,
+    struct_name: &str,
+    position_attribute: &str,
+    flat_attribute: &str,
+) -> Result<u32, String> {
+    let wanted = struct_name.to_ascii_lowercase();
+    for (_, contents) in &source.files {
+        let tokens = strip_tokens(contents);
+        for (name, body) in struct_bodies(&tokens) {
+            if name != wanted {
+                continue;
+            }
+            if !has_ident(body, position_attribute) {
+                return Err(format!(
+                    "{}: 结构体 `{struct_name}` 缺少 `{position_attribute}`",
+                    source.language.name()
+                ));
+            }
+            let mut total = 0u32;
+            for field in field_slices(body) {
+                if has_ident(field, position_attribute) || has_ident(field, flat_attribute) {
+                    continue;
+                }
+                let Some(Token::Ident(word)) = field.first().map(|located| &located.token) else {
+                    continue;
+                };
+                total = total.saturating_add(field_bytes(word).unwrap_or(0));
+            }
+            return Ok(total);
+        }
+    }
+    Err(format!(
+        "{}: 找不到顶点输出结构体 `{struct_name}`",
         source.language.name()
     ))
 }
@@ -1311,10 +1479,12 @@ fn current_shader_sources() -> Vec<ShaderSource> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Language, PIXEL_LOAD_BASELINE, PixelLoadVariant, ShaderPixelLoads, ShaderSource,
-        check_anchors, check_forbidden, compare_function, compare_math_functions,
-        current_shader_sources, normalized_body, registered_baseline, shader_pixel_loads,
-        strip_line_comments, validate_baseline,
+        CLIP_CHANNEL_BYTES, INTERPOLATED_BASE_BYTES, Language, PIXEL_LOAD_BASELINE,
+        PSO_VARIANT_BUDGET_BYTES, PixelLoadVariant, PsoVariant, PsoVariantBudget,
+        ROUNDED_CHANNEL_BYTES, SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, check_anchors,
+        check_forbidden, compare_function, compare_math_functions, current_shader_sources,
+        normalized_body, pso_variant_budget, registered_baseline, shader_pixel_loads,
+        strip_line_comments, validate_baseline, variant_entry_loads,
     };
 
     fn hlsl(body: &str) -> ShaderSource {
@@ -1596,6 +1766,139 @@ mod tests {
     }
 
     #[test]
+    fn the_p3c_pso_variants_state_the_design_channel_budgets() {
+        assert_eq!(INTERPOLATED_BASE_BYTES, 8, "插值化后的 per-pixel 基价");
+        assert_eq!(ROUNDED_CHANNEL_BYTES, 24);
+        assert_eq!(SHADOW_CHANNEL_BYTES, 40);
+        assert_eq!(CLIP_CHANNEL_BYTES, 56, "ClipEntry 48 B + 8 B 余量");
+        assert_eq!(PSO_VARIANT_BUDGET_BYTES, 68, "任一 PSO 变体的硬上界");
+        assert_eq!(
+            PsoVariant::ALL.len(),
+            4,
+            "P3c-1a 的有限变体清单：solid / rounded / shadow / clip"
+        );
+    }
+
+    #[test]
+    fn the_solid_ps_reads_no_storage_bytes_per_pixel() {
+        let source = current_shader_sources()
+            .into_iter()
+            .find(|source| source.language == Language::Hlsl)
+            .expect("HLSL 源码必须在清单里");
+        let loads = variant_entry_loads(&source, PsoVariant::Solid).expect("solid 片元必须可解析");
+        assert_eq!(loads.instance_reads_per_px, 0, "solid 片元不得读实例 SRV");
+        assert_eq!(loads.clip_reads_per_px, 0, "solid 片元不得读 clip 链");
+        assert_eq!(loads.texture_samples_per_px, 0, "solid 片元不采样纹理");
+        assert_eq!(
+            loads.uniform_reads_per_px, 0,
+            "solid 片元不读 cbuffer（base draw 常量为 0）"
+        );
+        assert_eq!(
+            loads.interpolant_bytes, INTERPOLATED_BASE_BYTES,
+            "只有 local_px 是插值属性（8 B）；half_size/color/alpha 全 nointerpolation"
+        );
+    }
+
+    #[test]
+    fn the_p3c_variant_budgets_are_within_the_design_targets() {
+        let source = current_shader_sources()
+            .into_iter()
+            .find(|source| source.language == Language::Hlsl)
+            .expect("HLSL 源码必须在清单里");
+        let model = pixel_loads(Language::Hlsl);
+        let solid = variant_entry_loads(&source, PsoVariant::Solid).expect("solid 片元必须可解析");
+        let solid_storage = solid
+            .instance_reads_per_px
+            .saturating_mul(model.gpu_primitive_bytes)
+            .saturating_add(
+                solid
+                    .clip_reads_per_px
+                    .saturating_mul(model.clip_entry_bytes),
+            );
+        assert_eq!(solid_storage, 0, "solid 的 storage 取数必须为 0");
+        let budgets: Vec<PsoVariantBudget> = PsoVariant::ALL
+            .iter()
+            .map(|variant| pso_variant_budget(*variant, solid_storage))
+            .collect();
+        for budget in &budgets {
+            assert_eq!(budget.base_bytes_px, INTERPOLATED_BASE_BYTES);
+            assert!(
+                budget.bytes_px <= budget.variant.target_bytes_px(),
+                "变体 {} 的 bytes/px = {} 超过目标 {}",
+                budget.variant.name(),
+                budget.bytes_px,
+                budget.variant.target_bytes_px()
+            );
+            assert!(
+                budget.bytes_px <= PSO_VARIANT_BUDGET_BYTES,
+                "变体 {} 的 bytes/px = {} 超过任一变体上界 {}",
+                budget.variant.name(),
+                budget.bytes_px,
+                PSO_VARIANT_BUDGET_BYTES
+            );
+        }
+        let budget_of = |variant: PsoVariant| {
+            budgets
+                .iter()
+                .find(|budget| budget.variant == variant)
+                .map(|budget| budget.bytes_px)
+                .expect("变体必须登记")
+        };
+        assert_eq!(budget_of(PsoVariant::Solid), 8, "solid = base 8 + 0");
+        assert_eq!(budget_of(PsoVariant::Rounded), 32, "rounded = base 8 + 24");
+        assert_eq!(budget_of(PsoVariant::Shadow), 48, "shadow = base 8 + 40");
+        assert_eq!(budget_of(PsoVariant::Clip), 64, "clip = base 8 + 56");
+        assert_eq!(
+            budgets.iter().map(|budget| budget.bytes_px).max(),
+            Some(64),
+            "任一变体 ≤ 68"
+        );
+    }
+
+    #[test]
+    fn a_solid_ps_that_reads_the_instance_srv_breaks_the_bytes_px_budget() {
+        let quad = include_str!("shaders/quad.hlsl")
+            .replace("\r\n", "\n")
+            .replace(
+                "    float coverage = aa_coverage(d_outer);\n    return apply_gamma",
+                "    float coverage = aa_coverage(d_outer) + instances[0].bounds.x;\n    return apply_gamma",
+            );
+        assert_ne!(
+            include_str!("shaders/quad.hlsl").replace("\r\n", "\n"),
+            quad,
+            "变异必须命中 solid 片元"
+        );
+        let source = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                (
+                    "common.hlsl".to_owned(),
+                    include_str!("shaders/common.hlsl").to_owned(),
+                ),
+                ("quad.hlsl".to_owned(), quad),
+            ],
+        );
+        let model = pixel_loads(Language::Hlsl);
+        let loads =
+            variant_entry_loads(&source, PsoVariant::Solid).expect("变异后的源码必须可解析");
+        assert_eq!(loads.instance_reads_per_px, 1);
+        let storage = loads
+            .instance_reads_per_px
+            .saturating_mul(model.gpu_primitive_bytes)
+            .saturating_add(
+                loads
+                    .clip_reads_per_px
+                    .saturating_mul(model.clip_entry_bytes),
+            );
+        assert_eq!(storage, 128);
+        let budget = pso_variant_budget(PsoVariant::Solid, storage);
+        assert!(
+            budget.bytes_px > PsoVariant::Solid.target_bytes_px(),
+            "solid 片元读实例 SRV 必须让 bytes/px 断言失败"
+        );
+    }
+
+    #[test]
     fn an_unregistered_variant_fails_the_baseline_check() {
         let loads = pixel_loads(Language::Hlsl);
         let partial = [
@@ -1746,6 +2049,11 @@ mod tests {
                 variant.name()
             );
         }
+        assert_eq!(
+            gpu_gate_constant(gate, "SOLID_BYTES_PX"),
+            pso_variant_budget(PsoVariant::Solid, 0).bytes_px,
+            "gpu_gate 的 solid bytes/px 必须等于 P3c 预算账本"
+        );
     }
 
     #[test]

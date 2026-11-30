@@ -461,6 +461,7 @@ pub(crate) fn apply_observation(
     }
     profile.draw_calls = Some(stats.draw_calls);
     profile.instances = Some(stats.instances);
+    profile.solid_draws = Some(stats.solid_draws);
     profile.glyph_runs = Some(stats.glyph_runs);
     profile.glyph_quads = Some(stats.glyph_quads);
     profile.glyph_run_bytes_uploaded =
@@ -1025,6 +1026,7 @@ mod tests {
             RenderStats {
                 draw_calls: 7,
                 instances: 9,
+                solid_draws: 1,
                 glyph_runs: 4,
                 glyph_quads: 40,
                 glyph_run_bytes_uploaded: 160,
@@ -1133,6 +1135,7 @@ mod tests {
         let stats = RenderStats {
             draw_calls: 7,
             instances: 9,
+            solid_draws: 1,
             glyph_runs: 4,
             glyph_quads: 40,
             glyph_run_bytes_uploaded: 160,

@@ -1,3 +1,4 @@
+pub mod gate;
 pub mod memory;
 pub mod probe;
 pub mod profile;

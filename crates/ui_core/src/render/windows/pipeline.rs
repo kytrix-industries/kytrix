@@ -41,6 +41,10 @@ pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 16;
 
 const QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.dxil"));
 const QUAD_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.dxil"));
+const QUAD_SOLID_VS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.vs.dxil"));
+const QUAD_SOLID_PS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.dxil"));
 const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
 const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
 const LAYER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.dxil"));
@@ -76,6 +80,7 @@ fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], Eng
 pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
     quad: ID3D12PipelineState,
+    quad_solid: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
     layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
@@ -87,6 +92,8 @@ impl Pipeline {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Self, EngineError> {
         let quad_vs = shader(QUAD_VS, "quad.vs.dxil")?;
         let quad_ps = shader(QUAD_PS, "quad.ps.dxil")?;
+        let quad_solid_vs = shader(QUAD_SOLID_VS, "quad_solid.vs.dxil")?;
+        let quad_solid_ps = shader(QUAD_SOLID_PS, "quad_solid.ps.dxil")?;
         let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
         let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
         let layer_vs = shader(LAYER_VS, "layer.vs.dxil")?;
@@ -115,6 +122,16 @@ impl Pipeline {
                 &root_signature,
                 quad_run_vs,
                 quad_run_ps,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                None,
+            )
+        }?;
+        let quad_solid = unsafe {
+            create_pipeline_state(
+                device,
+                &root_signature,
+                quad_solid_vs,
+                quad_solid_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -171,6 +188,7 @@ impl Pipeline {
         Ok(Self {
             root_signature,
             quad,
+            quad_solid,
             quad_run,
             layer,
             geometry_ui,
@@ -185,6 +203,10 @@ impl Pipeline {
 
     pub(crate) fn quad(&self) -> &ID3D12PipelineState {
         &self.quad
+    }
+
+    pub(crate) fn quad_solid(&self) -> &ID3D12PipelineState {
+        &self.quad_solid
     }
 
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
@@ -1051,6 +1073,7 @@ mod tests {
         let pipeline = Pipeline::new(device.raw()).expect("pipeline");
         let _ = pipeline.root_signature();
         let _ = pipeline.quad();
+        let _ = pipeline.quad_solid();
         let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
     }

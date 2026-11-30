@@ -450,6 +450,36 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 * **transform 只施加一次**：目的矩形 = `rect + params.yz`，`params.yz` = `TransformPalette[layer.transform] × dpr`（层链自身累积平移，不含层内 chunk 的量）。
 * 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；`bucket` 是**层组绝对设备 bounds** 的 64 px 逻辑桶，目的矩形直接等于该物理区（1:1 采样，无额外缩放）。
 
+### solid 快路径 PSO（P3c，`quad.hlsl`）
+
+`solid / borderless / unrounded / unclipped` 的 `kind = 0` Quad 批次走**独立 PSO**（入口 `vs_quad_solid` /
+`ps_quad_solid`，D3D12 产物 `quad_solid.vs.dxil` / `quad_solid.ps.dxil`）。与 uber-quad 的差别**只在片元取数**：
+
+| 项 | uber-quad（`vs_main`/`ps_main`） | solid 快路径（`vs_quad_solid`/`ps_quad_solid`） |
+|---|---|---|
+| bounds | VS 从 `instances[i]` 读（顶点率，每 quad 1 次） | 同（顶点率，不是逐像素） |
+| 片元读实例 SRV | 每像素 1 次 `instances[flat instance]`（128 B） | **0 次**：`local_px` 插值、`half_size`/`color`/`alpha` 全 `nointerpolation` |
+| 片元读 clip 链 | `clip_mask` 最多 9 × 48 B | **不做**（批次要求 `params1.x == 0`） |
+| 数学 | `kind==0` 分支：`sd_rounded_rect`（radii=0）+ `aa_coverage` + `gradient_eval`（NONE）+ 可选边框环 | 同一份 `sd_rounded_rect`（radii 恒 0）+ `aa_coverage`；**无**边框/渐变分支 |
+| 输出 | `apply_gamma(fill × coverage × clip_mask × alpha)` | `apply_gamma(color × coverage × alpha)`（clip_mask ≡ 1 已省） |
+
+* **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 的每个实例都满足
+  `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.x <= 0`（无边框）、`params0.z == GRADIENT_NONE`、
+  `corner_radius == (0,0,0,0)`。不满足则整段回退 uber-quad（**不拆条**，draw 数不变）。
+* **平台轴**：P3c-1a 只在 Windows/D3D12 启用这套 PSO（mac/Linux 仍走 uber-quad，`P3c` 三端同批在 P6a 的 shader 阶段）；
+  片元取数模型对三端的 `ps_main` 仍按本文件 §6 的 128/560 B/px 基线断言，solid 变体的静态断言只针对 HLSL 源码。
+* **像素等价**：两套 PSO 的 `SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5` 与 `aa_coverage`
+  的梯度输入逐位相同，因此 solid 批次与 uber-quad 的 solid 分支**逐字节一致**（WARP 逐像素门禁）。
+* **bytes/px 预算（§3.5.3）**：`bytes_px(变体) = 插值基价 8 + Σ 该变体启用的通道`；`基础 8` 就是唯一插值属性
+  `local_px`（float2 = 8 B，`half_size`/`color`/`alpha` 全 `nointerpolation`，不计入插值带宽），实例 SRV、clip 通道
+  的逐像素取数计入 storage，纹理采样**不计入 storage**：
+  `bytes_px(solid) = 8`、`bytes_px(rounded) = 8 + 24 = 32`、`bytes_px(shadow) = 8 + 40 = 48`、
+  `bytes_px(clip) = 8 + 56 = 64`（`ClipEntry` 48 B + 8 B 余量）；**任一 PSO 变体 ≤ 68 B/px**。
+  P3c-1a 只落地 solid 变体（源码静态统计：片元 0 次实例 SRV 读、0 次 clip 读）；`rounded`/`shadow` 的通道预算由
+  P5 插值器化消费，`clip` 的 56 B 由 P3c-1b 的 `ClipPalette` 单条预合成消费。
+* **门禁**：`shader_contract` 的 `PsoVariant` 预算断言（solid ≤8 / rounded ≤32 / shadow ≤48 / clip ≤64 / 任一 ≤68）
+  + solid 片元 0 storage 读的源码静态断言；`gpu_gate` 的 `solid` 4K 场景在 WARP 上 ≤1.1× 同覆盖 `quad` 场景。
+
 ## 8. 图集采样
 
 | 项         | 约定                                                                                                                                           |

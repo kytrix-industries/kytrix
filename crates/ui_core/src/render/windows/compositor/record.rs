@@ -25,7 +25,9 @@ use crate::{
     paint::{
         atlas::AtlasKind,
         geometry::GeometryPipeline,
-        instance::{FrameOp, GeometryDrawGpu, scroll_offset},
+        instance::{
+            FrameOp, GRADIENT_NONE, GeometryDrawGpu, GpuPrimitive, KIND_QUAD, scroll_offset,
+        },
     },
     render::{
         RenderStats,
@@ -391,6 +393,13 @@ pub(super) fn record(
         recorder.geometry.begin_frame();
     }
     let mut geometry_uploaded_bytes = 0usize;
+    let solid_enabled = solid_fast_path();
+    let instance_bytes: &[u8] = if recorder.prime || !solid_enabled {
+        &[]
+    } else {
+        recorder.mirror.instances().bytes()
+    };
+    let mut solid_draws = 0u32;
     let present;
     {
         let list = recorder.stream.list(slot);
@@ -431,6 +440,8 @@ pub(super) fn record(
                     palette,
                     scale: recorder.scale,
                     slot: slot.index,
+                    solid_bytes: instance_bytes,
+                    solid_draws: &mut solid_draws,
                 },
                 payload,
                 layers,
@@ -486,6 +497,8 @@ pub(super) fn record(
                     root,
                     palette,
                     recorder.scale,
+                    instance_bytes,
+                    &mut solid_draws,
                 )?;
                 transition(
                     list,
@@ -538,6 +551,8 @@ pub(super) fn record(
                     root,
                     palette,
                     recorder.scale,
+                    instance_bytes,
+                    &mut solid_draws,
                 )?;
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
@@ -596,6 +611,8 @@ pub(super) fn record(
                         root,
                         palette,
                         recorder.scale,
+                        instance_bytes,
+                        &mut solid_draws,
                     )?);
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
@@ -633,26 +650,29 @@ pub(super) fn record(
     #[cfg(not(feature = "perf-probe"))]
     let _ = upload;
 
-    Ok(RecordedFrame {
-        stats: RenderStats {
-            draw_calls,
-            instances: payload.drawn_instances() + payload.drawn_runs(),
-            glyph_runs: payload.drawn_runs(),
-            glyph_quads: payload.drawn_quads(),
-            #[cfg(feature = "perf-probe")]
-            instance_bytes_uploaded: upload.instance_bytes,
-            #[cfg(feature = "perf-probe")]
-            glyph_run_bytes_uploaded: upload.glyph_run_bytes,
-            #[cfg(feature = "perf-probe")]
-            glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
-            geometry_uploaded_bytes,
-            #[cfg(feature = "perf-probe")]
-            clip_ops: upload.clips,
-            #[cfg(feature = "perf-probe")]
-            frame: None,
-        },
-        present,
-    })
+    let stats = RenderStats {
+        draw_calls,
+        instances: payload.drawn_instances() + payload.drawn_runs(),
+        glyph_runs: payload.drawn_runs(),
+        glyph_quads: payload.drawn_quads(),
+        solid_draws,
+        #[cfg(feature = "perf-probe")]
+        instance_bytes_uploaded: upload.instance_bytes,
+        #[cfg(feature = "perf-probe")]
+        glyph_run_bytes_uploaded: upload.glyph_run_bytes,
+        #[cfg(feature = "perf-probe")]
+        glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
+        geometry_uploaded_bytes,
+        #[cfg(feature = "perf-probe")]
+        clip_ops: upload.clips,
+        #[cfg(feature = "perf-probe")]
+        frame: None,
+    };
+    debug_assert!(
+        stats.solid_draws <= stats.draw_calls,
+        "solid 快路径的 draw 数不得超过总 draw 数"
+    );
+    Ok(RecordedFrame { stats, present })
 }
 
 pub(super) fn bind_frame(
@@ -693,8 +713,50 @@ pub(super) fn bind_frame(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PsoTag {
     Quad,
+    QuadSolid,
     QuadRun,
     Geometry(GeometryPipeline),
+}
+
+fn solid_fast_path() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::solid_fast_path()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
+}
+
+fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
+    primitive.params1[2] == KIND_QUAD
+        && primitive.params1[0] == 0.0
+        && primitive.params0[0] <= 0.0
+        && primitive.params0[2] == GRADIENT_NONE
+        && primitive.corner_radius == [0.0; 4]
+}
+
+fn batch_is_solid(bytes: &[u8], start: u32, len: u32) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let stride = core::mem::size_of::<GpuPrimitive>();
+    let Some(begin) = (start as usize).checked_mul(stride) else {
+        return false;
+    };
+    let Some(span) = (len as usize).checked_mul(stride) else {
+        return false;
+    };
+    let Some(end) = begin.checked_add(span) else {
+        return false;
+    };
+    let Some(entries) = bytes.get(begin..end) else {
+        return false;
+    };
+    entries
+        .chunks_exact(stride)
+        .all(|entry| instance_is_solid(&bytemuck::pod_read_unaligned::<GpuPrimitive>(entry)))
 }
 
 #[derive(Default)]
@@ -764,9 +826,12 @@ pub(super) fn draw_ops(
     scissor: RECT,
     palette: Option<&crate::render::chain::Palettes>,
     view: DrawView,
+    solid_bytes: &[u8],
+    solid_draws: &mut u32,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
     let mut visited = 0u32;
+    let solid_enabled = solid_fast_path();
     let mut last_pipeline: Option<PsoTag> = None;
     let mut last_topology: Option<i32> = None;
     let hits = buckets.and_then(|buckets| buckets.hits(scissor));
@@ -866,10 +931,20 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
+                let solid = solid_enabled && batch_is_solid(solid_bytes, start, len);
+                let tag = if solid {
+                    PsoTag::QuadSolid
+                } else {
+                    PsoTag::Quad
+                };
                 unsafe {
-                    if last_pipeline != Some(PsoTag::Quad) {
-                        list.SetPipelineState(pipeline.quad());
-                        last_pipeline = Some(PsoTag::Quad);
+                    if last_pipeline != Some(tag) {
+                        if solid {
+                            list.SetPipelineState(pipeline.quad_solid());
+                        } else {
+                            list.SetPipelineState(pipeline.quad());
+                        }
+                        last_pipeline = Some(tag);
                     }
                     list.SetGraphicsRoot32BitConstants(
                         0,
@@ -885,6 +960,9 @@ pub(super) fn draw_ops(
                 unsafe { list.DrawInstanced(4, len, 0, 0) };
                 if narrowed.is_some() {
                     unsafe { list.RSSetScissorRects(&[scissor]) };
+                }
+                if solid {
+                    *solid_draws = solid_draws.saturating_add(1);
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
@@ -1095,6 +1173,8 @@ pub(super) struct LayerContentPass<'a> {
     pub palette: Option<&'a Palettes>,
     pub scale: f32,
     pub slot: usize,
+    pub solid_bytes: &'a [u8],
+    pub solid_draws: &'a mut u32,
 }
 
 pub(super) fn draw_layer_contents(
@@ -1179,6 +1259,8 @@ pub(super) fn draw_layer_contents(
                         scissor,
                         pass.palette,
                         view.range(cursor, boundary),
+                        pass.solid_bytes,
+                        &mut *pass.solid_draws,
                     )
                     .ok()?
                     .0,
@@ -1207,6 +1289,8 @@ pub(super) fn draw_layer_contents(
                     scissor,
                     pass.palette,
                     view.range(cursor, ops.len()),
+                    pass.solid_bytes,
+                    &mut *pass.solid_draws,
                 )
                 .ok()?
                 .0,
@@ -1306,6 +1390,8 @@ pub(super) fn draw_scene_pass(
     root: RootUniform,
     palette: Option<&Palettes>,
     scale: f32,
+    solid_bytes: &[u8],
+    solid_draws: &mut u32,
 ) -> Result<u32, EngineError> {
     let view = if layer_pass {
         DrawView::unlayered()
@@ -1331,6 +1417,8 @@ pub(super) fn draw_scene_pass(
                         scissor,
                         palette,
                         view.range(cursor, boundary),
+                        solid_bytes,
+                        &mut *solid_draws,
                     )?
                     .0,
                 );
@@ -1364,6 +1452,8 @@ pub(super) fn draw_scene_pass(
                 scissor,
                 palette,
                 view.range(cursor, ops.len()),
+                solid_bytes,
+                &mut *solid_draws,
             )?
             .0,
         );
@@ -1404,4 +1494,79 @@ pub(super) fn draw_root_composite(
     let words = layer_composite_words(layer, palette, [0, 0], scale);
     submit_layer_composite(list, pipeline, srv, words, scissor);
     1
+}
+#[cfg(test)]
+mod tests {
+    use super::{batch_is_solid, instance_is_solid};
+    use crate::paint::instance::{GRADIENT_NONE, GpuPrimitive, KIND_QUAD, KIND_SHADOW};
+
+    fn solid_primitive() -> GpuPrimitive {
+        GpuPrimitive {
+            bounds: [8.0, 8.0, 32.0, 24.0],
+            corner_radius: [0.0; 4],
+            color0: [1.0, 0.5, 0.25, 1.0],
+            color1: [0.0; 4],
+            params0: [0.0, 0.0, GRADIENT_NONE, 1.0],
+            params1: [0.0, 0.0, KIND_QUAD, 0.0],
+            uv: [0.0; 4],
+            clip_rect: [0.0, 0.0, 1.0e30, 1.0e30],
+        }
+    }
+
+    fn bytes(primitives: &[GpuPrimitive]) -> Vec<u8> {
+        bytemuck::cast_slice(primitives).to_vec()
+    }
+
+    #[test]
+    fn a_plain_unrounded_unclipped_quad_is_a_solid_instance() {
+        assert!(instance_is_solid(&solid_primitive()));
+        assert!(batch_is_solid(&bytes(&[solid_primitive()]), 0, 1));
+    }
+
+    #[test]
+    fn rounded_bordered_gradient_clipped_and_shadow_instances_are_not_solid() {
+        let mut rounded = solid_primitive();
+        rounded.corner_radius = [4.0, 0.0, 0.0, 0.0];
+        assert!(!instance_is_solid(&rounded));
+
+        let mut bordered = solid_primitive();
+        bordered.params0[0] = 2.0;
+        assert!(!instance_is_solid(&bordered));
+
+        let mut gradient = solid_primitive();
+        gradient.params0[2] = 1.0;
+        assert!(!instance_is_solid(&gradient));
+
+        let mut clipped = solid_primitive();
+        clipped.params1[0] = 3.0;
+        assert!(!instance_is_solid(&clipped));
+
+        let mut shadow = solid_primitive();
+        shadow.params1[2] = KIND_SHADOW;
+        assert!(!instance_is_solid(&shadow));
+    }
+
+    #[test]
+    fn a_batch_is_solid_only_when_every_instance_in_the_range_is() {
+        let mut rounded = solid_primitive();
+        rounded.corner_radius = [4.0; 4];
+        let entries = [solid_primitive(), rounded, solid_primitive()];
+        let all = bytes(&entries);
+        assert!(
+            !batch_is_solid(&all, 0, 3),
+            "混入一个圆角实例就必须整体回退"
+        );
+        assert!(batch_is_solid(&all, 0, 1));
+        assert!(!batch_is_solid(&all, 1, 1));
+        assert!(batch_is_solid(&all, 2, 1));
+    }
+
+    #[test]
+    fn a_batch_outside_the_cpu_mirror_image_is_never_solid() {
+        let all = bytes(&[solid_primitive()]);
+        assert!(!batch_is_solid(&[], 0, 1), "空镜像必须回退 uber-quad");
+        assert!(!batch_is_solid(&all, 1, 1), "越界实例不得被当作 solid");
+        assert!(!batch_is_solid(&all, 0, 2), "越界长度不得被当作 solid");
+        assert!(!batch_is_solid(&all, 0, 0), "零长度批次不产生 solid draw");
+    }
 }

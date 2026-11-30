@@ -30,6 +30,8 @@ const INSTANCE_BYTES: u32 = 128;
 const CLIP_ENTRY_BYTES: u32 = 48;
 const MAX_CLIP_ITEMS: u32 = 9;
 const CLIP_SENTINEL_ENTRIES: u32 = 1;
+const SOLID_BYTES_PX: u32 = 8;
+const SOLID_REGRESSION_PERMILLE: u64 = 1100;
 const ROUND_RADIUS: f32 = 24.0;
 const SHADOW_BLUR: f32 = 24.0;
 
@@ -74,6 +76,7 @@ struct Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GateVariant {
+    Solid,
     Quad,
     Rounded,
     Shadow,
@@ -81,10 +84,17 @@ enum GateVariant {
 }
 
 impl GateVariant {
-    const ALL: [Self; 4] = [Self::Quad, Self::Rounded, Self::Shadow, Self::Clip];
+    const ALL: [Self; 5] = [
+        Self::Solid,
+        Self::Quad,
+        Self::Rounded,
+        Self::Shadow,
+        Self::Clip,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
+            Self::Solid => "solid",
             Self::Quad => "quad",
             Self::Rounded => "rounded",
             Self::Shadow => "shadow",
@@ -95,12 +105,21 @@ impl GateVariant {
     const fn clip_items(self) -> u32 {
         match self {
             Self::Clip => MAX_CLIP_ITEMS,
-            Self::Quad | Self::Rounded | Self::Shadow => 0,
+            Self::Solid | Self::Quad | Self::Rounded | Self::Shadow => 0,
         }
     }
 
+    const fn uses_solid_fast_path(self) -> bool {
+        !matches!(self, Self::Quad)
+    }
+
     const fn bytes_px(self) -> u32 {
-        INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
+        match self {
+            Self::Solid => SOLID_BYTES_PX,
+            Self::Quad | Self::Rounded | Self::Shadow | Self::Clip => {
+                INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
+            }
+        }
     }
 }
 
@@ -109,6 +128,7 @@ struct Observation {
     gpu_ns: Option<u64>,
     draw_calls: Option<u32>,
     instances: Option<u32>,
+    solid_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
     clip_entries: Option<u32>,
 }
@@ -125,6 +145,7 @@ struct GateRecord {
     gpu_ns_p95: u64,
     draw_calls: Option<u32>,
     instances: Option<u32>,
+    solid_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
     bytes_px: u32,
     samples: u32,
@@ -200,6 +221,24 @@ enum GateError {
     ClipObservationUnavailable { expected: u32 },
     #[error("Canvas 拒绝了第 {depth} 层圆角 clip")]
     ClipPushRejected { depth: u32 },
+    #[error(
+        "场景 `{scenario}` 的 solid_draws={observed:?} 必须是 {expected}（solid 快路径命中证据）"
+    )]
+    SolidDrawsMismatch {
+        scenario: SmolStr,
+        observed: Option<u32>,
+        expected: u32,
+    },
+    #[error(
+        "WARP 相对回归：solid overdraw={overdraw} 的 p50={solid_ns}ns 超过 quad（现有 uber-quad 路径）p50={quad_ns}ns 的 1.1×"
+    )]
+    SolidRegression {
+        overdraw: u32,
+        solid_ns: u64,
+        quad_ns: u64,
+    },
+    #[error("gpu_gate 记录里缺少 `{name}`：solid 变体的 WARP 相对回归无法判定")]
+    MissingRecord { name: SmolStr },
     #[error("未知参数 `{argument}`（只支持 --warp 与 --frames <n>）")]
     UnknownArgument { argument: String },
     #[error("--frames 需要 1..={MAX_MEASURED_FRAMES} 的整数，收到 `{value}`")]
@@ -274,6 +313,7 @@ fn execute(config: Config) -> Result<GateReport, GateError> {
             )?);
         }
     }
+    check_solid_regression(&config, &records)?;
     Ok(GateReport {
         schema: SCHEMA,
         adapter: config.adapter.name(),
@@ -288,11 +328,47 @@ fn execute(config: Config) -> Result<GateReport, GateError> {
     })
 }
 
+fn check_solid_regression(config: &Config, records: &[GateRecord]) -> Result<(), GateError> {
+    if config.adapter != Adapter::Warp {
+        return Ok(());
+    }
+    for overdraw in OVERDRAWS {
+        let find = |variant: &str| {
+            records
+                .iter()
+                .find(|record| record.variant == variant && record.overdraw == overdraw)
+                .map(|record| record.gpu_ns_p50)
+                .ok_or_else(|| GateError::MissingRecord {
+                    name: format_smolstr!("{variant}_overdraw_{overdraw}"),
+                })
+        };
+        let solid_ns = find("solid")?;
+        let quad_ns = find("quad")?;
+        if u128::from(solid_ns) * 1000 > u128::from(quad_ns) * u128::from(SOLID_REGRESSION_PERMILLE)
+        {
+            return Err(GateError::SolidRegression {
+                overdraw,
+                solid_ns,
+                quad_ns,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn notes() -> Vec<String> {
     vec![
         "uploaded_bytes 是稳态帧的增量上传：warmup 之后通常为 0；0 只表示稳态没有新上传，不冒充上传门禁（P0 未建持久实例镜像口径）"
             .to_owned(),
-        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量并逐变体比对基线，两处漂移会红"
+        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量并逐变体比对基线，两处漂移会红"
+            .to_owned(),
+        "solid 变体启用 P3c solid 快路径 PSO（片元 0 次实例 SRV 读、0 次 clip 读，bytes_px=8）；quad 变体用 perf-probe 的 set_solid_fast_path(false) 强制回退 uber-quad（bytes_px=128）。两者是同一场景、同一覆盖面积下的「新 PSO vs 现有 PSO」对照"
+            .to_owned(),
+        "solid_draws 断言：solid 变体每格恰好 1 条 solid draw，其余变体 0——这是快路径真的命中/未命中的实测证据，不只看时间"
+            .to_owned(),
+        "E15 WARP 相对门禁：每个 overdraw 档 solid 的 gpu_ns_p50 必须 ≤1.1× quad（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
+            .to_owned(),
+        "fill sweep 变体集新增 solid（5 变体 × 4 overdraw = 20 组），P0 基线 JSON 的 gpu 段需要重录后才能由 --step bench 逐记录比较"
             .to_owned(),
         "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
             .to_owned(),
@@ -302,7 +378,7 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "instances 断言 == overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：三者都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
             .to_owned(),
-        "--frames 默认 30；WARP 上 16 组 4K sweep 会比硬件慢一个量级，P0-9 录制时才跑满 30 帧"
+        "--frames 默认 30；WARP 上 20 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
             .to_owned(),
         "adapter=warp 的 gpu_ns 只作同一 WARP 适配器/同一机器上的相对自比：跨机器、跨驱动不可比，P0 不对 WARP 绝对值设 ±10% 门禁（绝对值只对 hardware 适配器有意义）"
             .to_owned(),
@@ -345,6 +421,7 @@ fn measure(
     coverage_px: u64,
     measured_frames: u32,
 ) -> Result<GateRecord, GateError> {
+    ui_core::perf::gate::set_solid_fast_path(variant.uses_solid_fast_path());
     build_scene(app, window, variant, overdraw)?;
     for _ in 0..WARMUP_FRAMES {
         commit_frame(app, window)?;
@@ -382,6 +459,14 @@ fn measure(
             expected: overdraw,
         });
     }
+    let expected_solid_draws = u32::from(variant == GateVariant::Solid);
+    if last.solid_draws != Some(expected_solid_draws) {
+        return Err(GateError::SolidDrawsMismatch {
+            scenario: name,
+            observed: last.solid_draws,
+            expected: expected_solid_draws,
+        });
+    }
     if last.draw_calls.is_none_or(|calls| calls == 0) {
         return Err(GateError::MissingDrawCalls {
             scenario: name,
@@ -414,6 +499,7 @@ fn measure(
         gpu_ns_p95,
         draw_calls: last.draw_calls,
         instances: last.instances,
+        solid_draws: last.solid_draws,
         uploaded_bytes: last.uploaded_bytes,
         bytes_px: variant.bytes_px(),
         samples,
@@ -451,6 +537,7 @@ fn observe(app: &App, window: WindowId) -> Observation {
         gpu_ns: profile.gpu_ns,
         draw_calls: profile.draw_calls,
         instances: profile.instances,
+        solid_draws: profile.solid_draws,
         uploaded_bytes: profile
             .instance_bytes_uploaded
             .zip(profile.geometry_uploaded_bytes)
@@ -477,7 +564,7 @@ fn build_scene(
         .ok_or(GateError::WindowMissing)?
         .tree_mut();
     match variant {
-        GateVariant::Quad => {
+        GateVariant::Solid | GateVariant::Quad => {
             for _ in 0..overdraw {
                 NodeBuilder::boxed()
                     .layout_override(full)

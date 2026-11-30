@@ -760,6 +760,7 @@ impl GpuRenderer {
                 instances: payload.drawn_instances() + payload.drawn_runs(),
                 glyph_runs: payload.drawn_runs(),
                 glyph_quads: payload.drawn_quads(),
+                solid_draws: 0,
                 #[cfg(feature = "perf-probe")]
                 instance_bytes_uploaded: upload.instance_bytes,
                 #[cfg(feature = "perf-probe")]

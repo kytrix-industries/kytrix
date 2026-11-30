@@ -1824,6 +1824,8 @@ fn render_layer_composite(
                     layer_scissor,
                     None,
                     DrawView::ALL,
+                    &[],
+                    &mut 0u32,
                 )
                 .expect("layer content ops");
             }
@@ -3669,4 +3671,201 @@ fn a_later_parent_content_is_drawn_after_the_child_composite() {
         "父层自己在子层之后的内容必须画在子层合成之上（红在上），实际 {center:?}"
     );
     assert_alpha_between(center, 128, 1, "父层 0.5 × 不透明内容");
+}
+fn solid_quad_scene() -> ChunkStore {
+    one_chunk_scene(quad(
+        LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
+        Color::srgb(1.0, 0.5, 0.25, 1.0),
+    ))
+}
+
+#[cfg(feature = "perf-probe")]
+fn fractional_solid_quad_scene() -> ChunkStore {
+    one_chunk_scene(quad(
+        LogicalRect::new(px(8.5), px(8.25), px(20.75), px(13.5)),
+        Color::srgb(0.2, 0.4, 0.8, 0.75),
+    ))
+}
+
+fn rounded_quad_scene() -> ChunkStore {
+    one_chunk_scene(Primitive::Quad(Quad {
+        bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
+        corner_radius: [px(6.0); 4],
+        paint: QuadPaint::Solid {
+            fill: Color::srgb(1.0, 0.5, 0.25, 1.0),
+            border: None,
+        },
+    }))
+}
+
+#[test]
+fn a_solid_batch_takes_the_solid_fast_path_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let scene = solid_quad_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    assert_eq!(stats.draw_calls, 1, "一个全 solid 的实例 op 仍是一条 draw");
+    assert_eq!(stats.instances, 1);
+    assert_eq!(
+        stats.solid_draws, 1,
+        "solid/borderless/unrounded/unclipped 的批次必须走 solid 快路径 PSO"
+    );
+    let image = renderer.readback().expect("readback");
+    assert_eq!(pixel(&image, 64, 24, 20), [255, 127, 64, 255]);
+    assert_eq!(pixel(&image, 64, 4, 4), [0, 0, 0, 0]);
+}
+
+#[test]
+fn a_rounded_batch_stays_on_the_uber_quad_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let scene = rounded_quad_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(stats.solid_draws, 0, "圆角批次不得走 solid 快路径");
+}
+
+#[test]
+fn a_mixed_instance_batch_falls_back_to_the_uber_quad_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let solid = scene.new_chunk();
+    assert!(scene.push(
+        solid,
+        quad(
+            LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
+            Color::srgb(1.0, 0.5, 0.25, 1.0),
+        ),
+    ));
+    let rounded = scene.new_chunk();
+    assert!(scene.push(
+        rounded,
+        Primitive::Quad(Quad {
+            bounds: LogicalRect::new(px(4.0), px(4.0), px(8.0), px(8.0)),
+            corner_radius: [px(4.0); 4],
+            paint: QuadPaint::Solid {
+                fill: Color::srgb(0.0, 0.5, 0.0, 1.0),
+                border: None,
+            },
+        }),
+    ));
+    scene.set_order(&[solid, rounded]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    assert!(
+        matches!(buffer.ops(), [FrameOp::Instances { len: 2, .. }]),
+        "本用例的前提：两个 chunk 合并成一个实例 op（实际 {:?}）",
+        buffer.ops()
+    );
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    assert_eq!(stats.draw_calls, 1, "合并后的单个实例 op 只画一次");
+    assert_eq!(
+        stats.solid_draws, 0,
+        "混批（含圆角实例）必须整体回退 uber-quad，不得拆条改变 draw 数"
+    );
+}
+
+#[cfg(feature = "perf-probe")]
+struct SolidFastPathReset;
+
+#[cfg(feature = "perf-probe")]
+impl Drop for SolidFastPathReset {
+    fn drop(&mut self) {
+        crate::perf::gate::set_solid_fast_path(true);
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+fn submit_solid_pixels(
+    renderer: &mut GpuRenderer,
+    scene: &ChunkStore,
+    frame: u32,
+    solid: bool,
+) -> (u32, Vec<u8>) {
+    crate::perf::gate::set_solid_fast_path(solid);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame_plan = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(
+            FrameIndex::from_raw(frame),
+            buffer,
+            &mut frame_plan,
+            &mut timings,
+        )
+        .expect("submit");
+    let image = renderer.readback().expect("readback");
+    (stats.solid_draws, image.rgba8)
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_solid_fast_path_is_pixel_identical_to_the_uber_quad() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = SolidFastPathReset;
+    for scene in [solid_quad_scene(), fractional_solid_quad_scene()] {
+        let (uber_solid_draws, uber) = submit_solid_pixels(&mut renderer, &scene, 1, false);
+        assert_eq!(uber_solid_draws, 0);
+        let (solid_solid_draws, solid) = submit_solid_pixels(&mut renderer, &scene, 2, true);
+        assert_eq!(solid_solid_draws, 1);
+        assert_eq!(
+            solid, uber,
+            "solid 快路径与 uber-quad 的像素必须逐字节一致（含分数位置的 AA 边缘）"
+        );
+    }
 }

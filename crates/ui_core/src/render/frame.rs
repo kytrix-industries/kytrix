@@ -686,7 +686,6 @@ impl ArenaMirror {
         &self.writes
     }
 
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
