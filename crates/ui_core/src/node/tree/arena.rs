@@ -2,7 +2,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    HitFocusSkip, LayoutBox, Node, NodeCold, NodeKind, NodeSpec, NodeTree,
+    HitFocusSkip, LayoutBox, Node, NodeAux, NodeCold, NodeKind, NodeSpec, NodeTree, StyleRef,
     children::{ChildRange, ChildrenArena},
     layout::LayoutStats,
 };
@@ -29,10 +29,6 @@ use crate::{
 pub(crate) fn new() -> NodeTree {
     let mut root_style = Style::default();
     root_style.size_percent(1.0, 1.0);
-    let cold = NodeCold {
-        style: root_style,
-        ..NodeCold::default()
-    };
     let mut arena: Arena<Node> = Arena::new();
     let root = arena.insert_with(|id| Node {
         id,
@@ -44,7 +40,10 @@ pub(crate) fn new() -> NodeTree {
         local_border: LogicalEdges::ZERO,
         laid_out_epoch: 0,
         dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
-        cold: Box::new(cold),
+        cold: Some(Box::new(NodeCold {
+            style: StyleRef::new(root_style),
+            aux: None,
+        })),
     });
     let mut dirty_layout = DirtySet::new();
     dirty_layout.insert(root);
@@ -184,7 +183,7 @@ pub(crate) fn insert_child(
 
 pub(crate) fn install_popup_root(tree: &mut NodeTree) -> NodeId {
     let parent = tree.root;
-    let spec = NodeSpec::new(NodeKind::Box, super::popup_root_style(), None)
+    let spec = NodeSpec::new(NodeKind::Box, Some(super::popup_root_style()), None)
         .with_hit_focus_skip(HitFocusSkip::Container)
         .with_debug_id("popup-root");
     let id = insert_prepared(tree, parent, spec);
@@ -229,17 +228,32 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
             slot.hit_focus_skip = hit_focus_skip;
             Box::new(slot)
         });
-    let cold = NodeCold {
-        style,
-        bind_style,
-        measure,
-        hit_shape: hit_shape.map(Box::new),
-        layout_override,
-        focus,
-        paint,
-        text_bind: bind_text,
-        interaction,
-        ..NodeCold::default()
+    let style = style.map_or(StyleRef::Default, StyleRef::new);
+    let aux = (bind_style.is_some()
+        || measure.is_some()
+        || hit_shape.is_some()
+        || layout_override.is_some()
+        || focus != FocusBehavior::Never
+        || paint.is_some()
+        || bind_text.is_some()
+        || interaction.is_some())
+    .then(|| {
+        Box::new(NodeAux {
+            bind_style,
+            measure,
+            hit_shape: hit_shape.map(Box::new),
+            layout_override,
+            focus,
+            paint,
+            text_bind: bind_text,
+            interaction,
+            ..NodeAux::default()
+        })
+    });
+    let cold = if style.is_default() && aux.is_none() {
+        None
+    } else {
+        Some(Box::new(NodeCold { style, aux }))
     };
     let id = tree.arena.insert_with(move |id| Node {
         id,
@@ -251,7 +265,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         local_border: LogicalEdges::ZERO,
         laid_out_epoch: 0,
         dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
-        cold: Box::new(cold),
+        cold,
     });
     if tree
         .arena
@@ -729,7 +743,7 @@ pub(crate) fn debug_id(tree: &NodeTree, node: NodeId) -> Option<&str> {
 impl NodeSpec {
     pub(crate) fn new(
         kind: NodeKind,
-        style: Style,
+        style: Option<Style>,
         bind_style: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>>,
     ) -> Self {
         Self {
@@ -792,7 +806,7 @@ impl NodeSpec {
     }
 
     pub(crate) fn with_paint(mut self, paint: PaintSpec) -> Self {
-        self.paint = Some(Box::new(paint));
+        self.paint = Some(paint);
         self
     }
 
@@ -832,6 +846,6 @@ impl NodeSpec {
 
 impl Default for NodeSpec {
     fn default() -> Self {
-        Self::new(NodeKind::Box, Style::default(), None)
+        Self::new(NodeKind::Box, None, None)
     }
 }

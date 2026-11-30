@@ -233,11 +233,14 @@ pub(crate) fn set_local_layout(tree: &mut NodeTree, node: NodeId, layout: &taffy
         .max(0.0));
     let mut width_changed = false;
     if let Some(target) = tree.arena.get_mut(node) {
-        width_changed = target.kind.text().is_some()
+        let text = target.kind.text().is_some();
+        width_changed = text
             && target.text_content_width().value().to_bits() != content_width.value().to_bits();
         target.local = local;
         target.local_border = border;
-        target.set_text_content_width(content_width);
+        if text {
+            target.set_text_content_width(content_width);
+        }
         target.set_content_offset(LogicalPoint::new(
             px(layout.border.left + layout.padding.left),
             px(layout.border.top + layout.padding.top),

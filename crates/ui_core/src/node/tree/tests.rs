@@ -1,7 +1,7 @@
 use smallvec::smallvec;
 use smol_str::SmolStr;
 
-use super::{LayoutBox, Node, NodeKind, NodeSpec, NodeTree};
+use super::{LayoutBox, MaxSize, Node, NodeKind, NodeSpec, NodeTree};
 use crate::{
     a11y::A11yRole,
     error::EngineError,
@@ -229,7 +229,7 @@ fn insert_child_and_bind_style_roundtrip() {
             root,
             NodeSpec::new(
                 NodeKind::Box,
-                Style::default(),
+                Some(Style::default()),
                 Some(Box::new(|_cx| StylePatch::default())),
             ),
         )
@@ -250,7 +250,9 @@ fn insert_child_and_bind_style_roundtrip() {
 fn node_and_handle_sizes() {
     let node_size = size_of::<Node>();
     println!("size_of::<Node>() = {node_size}");
+    println!("size_of::<StyleRef>() = {}", size_of::<super::StyleRef>());
     println!("size_of::<NodeCold>() = {}", size_of::<super::NodeCold>());
+    println!("size_of::<NodeAux>() = {}", size_of::<super::NodeAux>());
     println!("size_of::<LayoutBox>() = {}", size_of::<LayoutBox>());
     println!("size_of::<NodeKind>() = {}", size_of::<NodeKind>());
     println!(
@@ -283,9 +285,14 @@ fn node_and_handle_sizes() {
         "size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>() = {}",
         size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>()
     );
+    assert_eq!(
+        node_size, 136,
+        "Node 保持 136 B：StyleRef/NodeAux 全部外移进 cold 分配；当前 {node_size} B"
+    );
     assert!(
-        node_size <= NODE_SIZE_MAX,
-        "Node 必须 ≤160 B：冷字段全部并入一次分配的 NodeCold 后 328 → 136 B；当前 {node_size} B"
+        size_of::<super::NodeCold>() <= 32,
+        "NodeCold 必须 ≤32 B（StyleRef 默认/自有 + aux 指针）；当前 {} B",
+        size_of::<super::NodeCold>()
     );
     assert_eq!(
         size_of::<crate::text::TextContent>(),
@@ -418,10 +425,39 @@ fn node_clip_reads_style() {
     let mut style = Style::default();
     style.clip = Clip::Bounds;
     let node = tree
-        .insert_child(root, NodeSpec::new(NodeKind::Box, style, None))
+        .insert_child(root, NodeSpec::new(NodeKind::Box, Some(style), None))
         .expect("插入成功");
 
     assert_eq!(tree.get(node).expect("存在").clip(), Clip::Bounds);
+}
+
+#[test]
+fn default_style_is_shared_and_copies_on_write() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let first = boxed(&mut tree, root);
+    let second = boxed(&mut tree, root);
+    assert_eq!(tree.get(first).expect("存在").style(), &Style::default());
+    assert_eq!(tree.get(second).expect("存在").style(), &Style::default());
+
+    tree.set_max_size(second, MaxSize::width(px(24.0)))
+        .expect("节点存活");
+
+    assert_eq!(
+        tree.get(first).expect("存在").style(),
+        &Style::default(),
+        "写一个节点的样式不得改动共享默认样式"
+    );
+    assert_eq!(
+        tree.get(second)
+            .expect("存在")
+            .style()
+            .inner()
+            .max_size
+            .width,
+        taffy::style::LengthPercentageAuto::length(24.0),
+        "写后读必须看到自有样式"
+    );
 }
 
 #[test]

@@ -153,14 +153,14 @@ pub(crate) fn popup_root_style() -> crate::paint::style::Style {
 
 pub(crate) struct NodeSpec {
     kind: NodeKind,
-    style: Style,
+    style: Option<Style>,
     bind_style: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>>,
     measure: Option<MeasureFn>,
     hit_shape: Option<HitShape>,
     layout_override: Option<LayoutOverride>,
     bind_text: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
     editable: Option<EditableSpec>,
-    paint: Option<Box<PaintSpec>>,
+    paint: Option<PaintSpec>,
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
@@ -187,15 +187,58 @@ pub(crate) const READS_FOCUS: u8 = 0b0000_0001;
 pub(crate) const READS_HOVER: u8 = 0b0000_0010;
 pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
 
-struct NodeCold {
-    style: Style,
+std::thread_local! {
+    static DEFAULT_STYLE: &'static Style = Box::leak(Box::new(Style::default()));
+}
+
+fn default_style() -> &'static Style {
+    DEFAULT_STYLE.with(|style| *style)
+}
+
+enum StyleRef {
+    Default,
+    Owned(Box<Style>),
+}
+
+impl StyleRef {
+    fn new(style: Style) -> Self {
+        if style == *default_style() {
+            Self::Default
+        } else {
+            Self::Owned(Box::new(style))
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    fn get(&self) -> &Style {
+        match self {
+            Self::Default => default_style(),
+            Self::Owned(style) => style,
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut Style {
+        if self.is_default() {
+            *self = Self::Owned(Box::new(default_style().clone()));
+        }
+        let Self::Owned(style) = self else {
+            unreachable!("copy-on-write always leaves an owned style")
+        };
+        style
+    }
+}
+
+struct NodeAux {
     style_patch: Option<Box<StylePatch>>,
     bind_style: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>>,
     measure: Option<MeasureFn>,
     hit_shape: Option<Box<HitShape>>,
     layout_override: Option<LayoutOverride>,
     focus: FocusBehavior,
-    paint: Option<Box<PaintSpec>>,
+    paint: Option<PaintSpec>,
     content_offset: LogicalPoint,
     text_bind: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
     text_measured_size: LogicalSize,
@@ -210,10 +253,9 @@ struct NodeCold {
     paint_opacity: f32,
 }
 
-impl Default for NodeCold {
+impl Default for NodeAux {
     fn default() -> Self {
         Self {
-            style: Style::default(),
             style_patch: None,
             bind_style: None,
             measure: None,
@@ -237,6 +279,60 @@ impl Default for NodeCold {
     }
 }
 
+impl NodeAux {
+    fn is_default(&self) -> bool {
+        self.style_patch.is_none()
+            && self.bind_style.is_none()
+            && self.measure.is_none()
+            && self.hit_shape.is_none()
+            && self.layout_override.is_none()
+            && self.focus == FocusBehavior::Never
+            && self.paint.is_none()
+            && self.content_offset == LogicalPoint::ZERO
+            && self.text_bind.is_none()
+            && self.text_measured_size == LogicalSize::ZERO
+            && self.text_content_width == LogicalPx::ZERO
+            && self.canvas_generation == 0
+            && self.damage == LogicalRect::default()
+            && self.lanes.is_empty()
+            && self.deps.is_none()
+            && self.reads == 0
+            && self.interaction.is_none()
+            && self.lane_offset == LogicalPoint::ZERO
+            && self.paint_opacity == 1.0
+    }
+}
+
+struct NodeCold {
+    style: StyleRef,
+    aux: Option<Box<NodeAux>>,
+}
+
+impl NodeCold {
+    fn style(&self) -> &Style {
+        self.style.get()
+    }
+
+    fn style_mut(&mut self) -> &mut Style {
+        self.style.get_mut()
+    }
+
+    fn aux_mut(&mut self) -> &mut NodeAux {
+        self.aux
+            .get_or_insert_with(|| Box::new(NodeAux::default()))
+            .as_mut()
+    }
+}
+
+impl Default for NodeCold {
+    fn default() -> Self {
+        Self {
+            style: StyleRef::Default,
+            aux: None,
+        }
+    }
+}
+
 pub struct Node {
     id: NodeId,
     parent: Option<NodeId>,
@@ -247,7 +343,7 @@ pub struct Node {
     local_border: LogicalEdges,
     laid_out_epoch: u32,
     dirty: DirtyFlags,
-    cold: Box<NodeCold>,
+    cold: Option<Box<NodeCold>>,
 }
 
 impl fmt::Debug for Node {
@@ -284,6 +380,28 @@ impl fmt::Debug for Node {
 }
 
 impl Node {
+    fn cold(&self) -> Option<&NodeCold> {
+        self.cold.as_deref()
+    }
+
+    fn cold_mut(&mut self) -> &mut NodeCold {
+        self.cold
+            .get_or_insert_with(|| Box::new(NodeCold::default()))
+            .as_mut()
+    }
+
+    fn aux(&self) -> Option<&NodeAux> {
+        self.cold().and_then(|cold| cold.aux.as_deref())
+    }
+
+    fn aux_mut(&mut self) -> &mut NodeAux {
+        self.cold_mut().aux_mut()
+    }
+
+    fn aux_update(&mut self) -> Option<&mut NodeAux> {
+        self.cold.as_mut().and_then(|cold| cold.aux.as_deref_mut())
+    }
+
     #[must_use]
     pub fn kind(&self) -> &NodeKind {
         &self.kind
@@ -299,26 +417,30 @@ impl Node {
 
     #[must_use]
     pub(crate) fn canvas_generation(&self) -> u32 {
-        self.cold.canvas_generation
+        self.aux().map_or(0, |aux| aux.canvas_generation)
     }
 
     pub(crate) fn bump_canvas_generation(&mut self) {
-        self.cold.canvas_generation = self.cold.canvas_generation.saturating_add(1);
+        let aux = self.aux_mut();
+        aux.canvas_generation = aux.canvas_generation.saturating_add(1);
     }
 
     #[must_use]
     pub fn style(&self) -> &Style {
-        &self.cold.style
+        match self.cold() {
+            Some(cold) => cold.style(),
+            None => default_style(),
+        }
     }
 
     #[must_use]
     pub(crate) fn style_mut(&mut self) -> &mut Style {
-        &mut self.cold.style
+        self.cold_mut().style_mut()
     }
 
     #[must_use]
     pub(crate) fn focus(&self) -> FocusBehavior {
-        self.cold.focus
+        self.aux().map_or(FocusBehavior::Never, |aux| aux.focus)
     }
 
     #[must_use]
@@ -333,16 +455,16 @@ impl Node {
 
     #[must_use]
     pub fn style_patch(&self) -> &StylePatch {
-        self.cold
-            .style_patch
-            .as_deref()
+        self.aux()
+            .and_then(|aux| aux.style_patch.as_deref())
             .unwrap_or(&EMPTY_STYLE_PATCH)
     }
 
     pub(crate) fn set_style_patch(&mut self, patch: StylePatch) {
-        match &mut self.cold.style_patch {
+        let aux = self.aux_mut();
+        match &mut aux.style_patch {
             Some(existing) => **existing = patch,
-            None => self.cold.style_patch = Some(Box::new(patch)),
+            None => aux.style_patch = Some(Box::new(patch)),
         }
     }
 
@@ -367,11 +489,15 @@ impl Node {
 
     #[must_use]
     pub fn damage(&self) -> LogicalRect {
-        self.cold.damage
+        self.aux()
+            .map_or_else(LogicalRect::default, |aux| aux.damage)
     }
 
     pub(crate) fn set_damage(&mut self, damage: LogicalRect) {
-        self.cold.damage = damage;
+        if damage == LogicalRect::default() && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().damage = damage;
     }
 
     #[must_use]
@@ -381,163 +507,218 @@ impl Node {
 
     #[must_use]
     pub fn lane(&self) -> Option<LaneId> {
-        self.cold.lanes.first().copied()
+        self.aux().and_then(|aux| aux.lanes.first().copied())
     }
 
     #[must_use]
     pub fn lanes(&self) -> &[LaneId] {
-        &self.cold.lanes
+        self.aux()
+            .map(|aux| aux.lanes.as_slice())
+            .unwrap_or_default()
     }
 
     #[must_use]
     pub(crate) fn lanes_mut(&mut self) -> &mut SmallVec<[LaneId; 2]> {
-        &mut self.cold.lanes
+        &mut self.aux_mut().lanes
+    }
+
+    pub(crate) fn clear_lane(&mut self) {
+        if let Some(aux) = self.aux_update() {
+            aux.lanes.clear();
+        }
+        self.prune_cold();
+    }
+
+    pub(crate) fn truncate_lanes(&mut self, len: usize) {
+        if len == 0 {
+            self.clear_lane();
+            return;
+        }
+        self.lanes_mut().truncate(len);
+    }
+
+    fn prune_cold(&mut self) {
+        let Some(cold) = self.cold.as_mut() else {
+            return;
+        };
+        if !cold.aux.as_deref().is_some_and(NodeAux::is_default) {
+            return;
+        }
+        cold.aux = None;
+        if cold.style.is_default() {
+            self.cold = None;
+        }
     }
 
     #[must_use]
     pub fn clip(&self) -> Clip {
-        self.cold.style.clip
+        self.style().clip
     }
 
     #[must_use]
     pub fn hit_shape(&self) -> Option<&HitShape> {
-        self.cold.hit_shape.as_deref()
+        self.aux().and_then(|aux| aux.hit_shape.as_deref())
     }
 
     #[must_use]
     pub fn layout_override(&self) -> Option<LayoutOverride> {
-        self.cold.layout_override
+        self.aux().and_then(|aux| aux.layout_override)
     }
 
     pub(crate) fn set_layout_override(&mut self, layout_override: Option<LayoutOverride>) {
-        self.cold.layout_override = layout_override;
+        if layout_override.is_none() && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().layout_override = layout_override;
     }
 
     #[must_use]
     pub(crate) fn paint_spec(&self) -> Option<&PaintSpec> {
-        self.cold.paint.as_deref()
+        self.aux().and_then(|aux| aux.paint.as_ref())
     }
 
     #[must_use]
     pub(crate) fn measure(&self) -> Option<&MeasureFn> {
-        self.cold.measure.as_ref()
+        self.aux().and_then(|aux| aux.measure.as_ref())
     }
 
     pub(crate) fn set_measure(&mut self, measure: MeasureFn) {
-        self.cold.measure = Some(measure);
+        self.aux_mut().measure = Some(measure);
     }
 
     #[must_use]
     pub(crate) fn bind_style(&self) -> Option<&dyn Fn(&mut ReadCtx<'_>) -> StylePatch> {
-        self.cold.bind_style.as_deref()
+        self.aux().and_then(|aux| aux.bind_style.as_deref())
     }
 
     pub(crate) fn take_bind_style(
         &mut self,
     ) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>> {
-        self.cold.bind_style.take()
+        self.aux_update().and_then(|aux| aux.bind_style.take())
     }
 
     pub(crate) fn set_bind_style(
         &mut self,
         bind_style: Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>,
     ) {
-        self.cold.bind_style = Some(bind_style);
+        self.aux_mut().bind_style = Some(bind_style);
     }
 
     #[must_use]
     pub(crate) fn text_bind(&self) -> Option<&dyn Fn(&mut ReadCtx<'_>) -> SmolStr> {
-        self.cold.text_bind.as_deref()
+        self.aux().and_then(|aux| aux.text_bind.as_deref())
     }
 
     pub(crate) fn take_text_bind(&mut self) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>> {
-        self.cold.text_bind.take()
+        self.aux_update().and_then(|aux| aux.text_bind.take())
     }
 
     pub(crate) fn set_text_bind(&mut self, text_bind: Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>) {
-        self.cold.text_bind = Some(text_bind);
+        self.aux_mut().text_bind = Some(text_bind);
     }
 
     #[must_use]
     pub(crate) fn content_offset(&self) -> LogicalPoint {
-        self.cold.content_offset
+        self.aux()
+            .map_or(LogicalPoint::ZERO, |aux| aux.content_offset)
     }
 
     pub(crate) fn set_content_offset(&mut self, offset: LogicalPoint) {
-        self.cold.content_offset = offset;
+        if offset == LogicalPoint::ZERO && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().content_offset = offset;
     }
 
     #[must_use]
     pub(crate) fn text_measured_size(&self) -> LogicalSize {
-        self.cold.text_measured_size
+        self.aux()
+            .map_or(LogicalSize::ZERO, |aux| aux.text_measured_size)
     }
 
     pub(crate) fn set_text_measured_size(&mut self, size: LogicalSize) {
-        self.cold.text_measured_size = size;
+        if size == LogicalSize::ZERO && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().text_measured_size = size;
     }
 
     #[must_use]
     pub(crate) fn text_content_width(&self) -> LogicalPx {
-        self.cold.text_content_width
+        self.aux()
+            .map_or(LogicalPx::ZERO, |aux| aux.text_content_width)
     }
 
     pub(crate) fn set_text_content_width(&mut self, width: LogicalPx) {
-        self.cold.text_content_width = width;
+        if width == LogicalPx::ZERO && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().text_content_width = width;
     }
 
     #[must_use]
     pub(crate) fn deps(&self) -> Option<&[SignalId]> {
-        self.cold.deps.as_deref().map(SmallVec::as_slice)
+        self.aux()
+            .and_then(|aux| aux.deps.as_deref())
+            .map(SmallVec::as_slice)
     }
 
     pub(crate) fn set_deps(&mut self, deps: SmallVec<[SignalId; 8]>) {
-        match &mut self.cold.deps {
+        if deps.is_empty() && self.aux().is_none() {
+            return;
+        }
+        let aux = self.aux_mut();
+        match &mut aux.deps {
             Some(existing) => {
                 existing.clear();
                 existing.extend_from_slice(&deps);
             }
-            None => self.cold.deps = Some(Box::new(deps)),
+            None => aux.deps = Some(Box::new(deps)),
         }
     }
 
     pub(crate) fn take_deps(self) -> Option<SmallVec<[SignalId; 8]>> {
-        self.cold.deps.map(|deps| *deps)
+        self.cold
+            .and_then(|cold| cold.aux)
+            .and_then(|aux| aux.deps)
+            .map(|deps| *deps)
     }
 
     #[must_use]
     pub(crate) fn reads_focus(&self) -> bool {
-        self.cold.reads & READS_FOCUS != 0
+        self.aux().is_some_and(|aux| aux.reads & READS_FOCUS != 0)
     }
 
     #[must_use]
     pub(crate) fn reads_hover(&self) -> bool {
-        self.cold.reads & READS_HOVER != 0
+        self.aux().is_some_and(|aux| aux.reads & READS_HOVER != 0)
     }
 
     #[must_use]
     pub(crate) fn reads_pressed(&self) -> bool {
-        self.cold.reads & READS_PRESSED != 0
+        self.aux().is_some_and(|aux| aux.reads & READS_PRESSED != 0)
     }
 
     pub(crate) fn set_read_flag(&mut self, flag: u8, value: bool) {
         if value {
-            self.cold.reads |= flag;
-        } else {
-            self.cold.reads &= !flag;
+            self.aux_mut().reads |= flag;
+        } else if let Some(aux) = self.aux_update() {
+            aux.reads &= !flag;
         }
     }
 
     #[must_use]
     pub(crate) fn interaction(&self) -> Option<&NodeInteraction> {
-        self.cold.interaction.as_deref()
+        self.aux().and_then(|aux| aux.interaction.as_deref())
     }
 
     pub(crate) fn interaction_mut(&mut self) -> Option<&mut NodeInteraction> {
-        self.cold.interaction.as_deref_mut()
+        self.aux_update()
+            .and_then(|aux| aux.interaction.as_deref_mut())
     }
 
     pub(crate) fn ensure_interaction(&mut self) -> &mut NodeInteraction {
-        self.cold
+        self.aux_mut()
             .interaction
             .get_or_insert_with(|| Box::new(NodeInteraction::new()))
             .as_mut()
@@ -545,20 +726,26 @@ impl Node {
 
     #[must_use]
     pub(crate) fn lane_offset(&self) -> LogicalPoint {
-        self.cold.lane_offset
+        self.aux().map_or(LogicalPoint::ZERO, |aux| aux.lane_offset)
     }
 
     pub(crate) fn set_lane_offset(&mut self, offset: LogicalPoint) {
-        self.cold.lane_offset = offset;
+        if offset == LogicalPoint::ZERO && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().lane_offset = offset;
     }
 
     #[must_use]
     pub(crate) fn paint_opacity(&self) -> f32 {
-        self.cold.paint_opacity
+        self.aux().map_or(1.0, |aux| aux.paint_opacity)
     }
 
     pub(crate) fn set_paint_opacity(&mut self, opacity: f32) {
-        self.cold.paint_opacity = opacity;
+        if opacity == 1.0 && self.aux().is_none() {
+            return;
+        }
+        self.aux_mut().paint_opacity = opacity;
     }
 
     fn accumulate_damage(&mut self) {

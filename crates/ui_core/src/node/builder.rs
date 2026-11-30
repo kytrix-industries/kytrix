@@ -24,7 +24,7 @@ use crate::{
 
 pub struct NodeBuilder {
     kind: NodeKind,
-    style: Style,
+    style: Option<Style>,
     bind_style: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> StylePatch>>,
     measure: Option<MeasureFn>,
     hit_shape: Option<HitShape>,
@@ -53,7 +53,7 @@ impl NodeBuilder {
     pub fn boxed() -> Self {
         Self {
             kind: NodeKind::Box,
-            style: Style::default(),
+            style: None,
             bind_style: None,
             measure: None,
             hit_shape: None,
@@ -225,7 +225,7 @@ impl NodeBuilder {
 
     #[must_use]
     pub fn style(mut self, style: Style) -> Self {
-        self.style = style;
+        self.style = Some(style);
         self
     }
 
@@ -251,7 +251,9 @@ impl NodeBuilder {
 
     #[must_use]
     pub fn layout_override(mut self, rect: LogicalRect) -> Self {
-        self.style.position(taffy::style::Position::Absolute);
+        self.style
+            .get_or_insert_with(Style::default)
+            .position(taffy::style::Position::Absolute);
         self.layout_override = Some(LayoutOverride::new(rect));
         self
     }

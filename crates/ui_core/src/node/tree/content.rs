@@ -884,7 +884,7 @@ pub(crate) fn push_lane(tree: &mut NodeTree, node: NodeId, lane: LaneId) {
 
 pub(crate) fn truncate_lanes(tree: &mut NodeTree, node: NodeId, len: usize) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes_mut().truncate(len);
+        target.truncate_lanes(len);
     }
 }
 
@@ -1190,7 +1190,7 @@ pub(crate) fn force_repaint_all(tree: &mut NodeTree) {
 
 pub(crate) fn clear_lane(tree: &mut NodeTree, node: NodeId) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes_mut().clear();
+        target.clear_lane();
     }
 }
 
