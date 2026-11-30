@@ -10,7 +10,10 @@ use crate::{
         primitive::Primitive,
         scene::{Chunk, ChunkId, ChunkStore},
     },
-    render::compositor::{DamageRects, Plan},
+    render::{
+        chain::PaletteUpdate,
+        compositor::{DamageRects, Plan},
+    },
     window::{FrameIndex, WindowId},
 };
 
@@ -19,6 +22,7 @@ pub(crate) struct ChunkDelta {
     pub chunk: ChunkId,
     pub version: u32,
     pub scroll: u32,
+    pub chain: crate::paint::scene::ChainId,
     pub geometry_chunk: Option<(GeometryId, u32)>,
     pub primitives: Arc<[Primitive]>,
 }
@@ -50,6 +54,7 @@ pub(crate) struct SceneDelta {
     pub removed: Vec<ChunkId>,
     pub order: Option<Arc<[ChunkId]>>,
     pub scroll: Vec<ScrollDelta>,
+    pub palette: Option<PaletteUpdate>,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
     pub full: bool,
     pub image_layers: u32,
@@ -63,6 +68,7 @@ impl SceneDelta {
             removed: Vec::with_capacity(0),
             order: None,
             scroll: Vec::with_capacity(0),
+            palette: None,
             geometries: Vec::with_capacity(0),
             full: false,
             image_layers: u32::MAX,
@@ -77,6 +83,7 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         removed,
         order,
         scroll,
+        palette,
         geometries,
         full,
         ..
@@ -87,6 +94,18 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     if new.order.is_none() {
         new.order = order;
     }
+    new.palette = match (new.palette.take(), palette) {
+        (Some(mut fresh), Some(older)) => {
+            if older.delta.base_epoch > fresh.delta.base_epoch {
+                fresh.values = older.values;
+            }
+            fresh.delta.full |= older.delta.full
+                || fresh.delta.base_epoch != older.delta.base_epoch.wrapping_add(1);
+            Some(fresh)
+        }
+        (Some(fresh), None) => Some(fresh),
+        (None, older) => older,
+    };
     if !new_was_full && !chunks.is_empty() {
         let mut covered: ahash::HashSet<u32> = {
             let mut set = ahash::HashSet::default();
@@ -302,6 +321,7 @@ impl DeltaBuilder {
             chunk,
             version: chunk_state.version,
             scroll: chunk_state.scroll,
+            chain: chunk_state.chain,
             geometry_chunk: store.chunk_geometry(chunk),
             primitives: Arc::clone(&chunk_state.payload),
         });
@@ -396,6 +416,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
                 stored.payload = Arc::clone(&chunk.primitives);
                 stored.version = chunk.version;
                 stored.scroll = chunk.scroll;
+                stored.chain = chunk.chain;
             }
         } else {
             store.install(
@@ -404,6 +425,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
                     payload: Arc::clone(&chunk.primitives),
                     version: chunk.version,
                     scroll: chunk.scroll,
+                    chain: chunk.chain,
                     ..Chunk::default()
                 },
             );
@@ -641,6 +663,7 @@ mod tests {
             chunk,
             version,
             scroll: 0,
+            chain: crate::paint::scene::ChainId::NONE,
             geometry_chunk: None,
             primitives: Arc::from(vec![quad()]),
         }

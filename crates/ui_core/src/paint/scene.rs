@@ -124,6 +124,18 @@ impl ChainId {
         index: u32::MAX,
         generation: 0,
     };
+
+    pub(crate) const fn new(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+
+    pub(crate) const fn index(self) -> u32 {
+        self.index
+    }
+
+    pub(crate) const fn generation(self) -> u32 {
+        self.generation
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -374,6 +386,12 @@ impl ChunkStore {
     pub(crate) fn set_flags(&mut self, id: ChunkId, flags: u32) {
         if let Some(chunk) = self.get_mut(id) {
             chunk.flags = flags;
+        }
+    }
+
+    pub(crate) fn set_chain(&mut self, id: ChunkId, chain: ChainId) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.chain = chain;
         }
     }
 

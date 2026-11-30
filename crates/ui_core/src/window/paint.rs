@@ -204,6 +204,7 @@ pub(crate) fn paint_frame(
         }
         delta
     };
+    delta.palette = window.tree.chains_mut().take_palette();
     {
         perf_guard!(Absorb);
         if let Some(previous) = window.pending_delta.take() {

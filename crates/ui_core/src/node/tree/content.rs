@@ -1550,13 +1550,14 @@ pub(crate) fn paint_state(
             .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
     });
     let stored_screen_bounds = tree.baked_screen_bounds.get(index).copied().flatten();
-    let opacity = inherited_opacity
-        * match patch.opacity {
-            Some(value) if value.is_nan() => 0.0,
-            Some(value) => value.clamp(0.0, 1.0),
-            None => 1.0,
-        }
-        * super::animation::opacity_at(tree, index);
+    let style_alpha = match patch.opacity {
+        Some(value) if value.is_nan() => 0.0,
+        Some(value) => value.clamp(0.0, 1.0),
+        None => 1.0,
+    };
+    let animated_alpha = super::animation::opacity_at(tree, index);
+    let opacity = inherited_opacity * style_alpha * animated_alpha;
+    let alpha_local = (style_alpha * animated_alpha).clamp(0.0, 1.0);
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
         && tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
         && target.chunk_offset() == effective_bake
@@ -1589,6 +1590,7 @@ pub(crate) fn paint_state(
         scroll,
         needs_screen_bake,
         opacity,
+        alpha_local,
     })
 }
 

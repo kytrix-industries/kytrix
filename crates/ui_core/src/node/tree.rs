@@ -745,6 +745,7 @@ pub(crate) struct PaintNodeState {
     pub scroll: Option<LogicalPoint>,
     pub needs_screen_bake: bool,
     pub opacity: f32,
+    pub alpha_local: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -787,6 +788,7 @@ pub struct NodeTree {
     root: NodeId,
     pub render_slots: Vec<RenderSlot>,
     pub chunks: ChunkStore,
+    chains: crate::render::chain::ChainStore,
     child_arena: ChildrenArena,
     window: Option<crate::window::WindowId>,
     hit_test_skips: std::cell::Cell<u64>,
@@ -876,6 +878,13 @@ impl NodeTree {
     #[must_use]
     pub fn new() -> Self {
         arena::new()
+    }
+    #[must_use]
+    pub(crate) fn chains(&self) -> &crate::render::chain::ChainStore {
+        &self.chains
+    }
+    pub(crate) fn chains_mut(&mut self) -> &mut crate::render::chain::ChainStore {
+        &mut self.chains
     }
     pub(crate) fn install_popup_root(&mut self) -> NodeId {
         arena::install_popup_root(self)

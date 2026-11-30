@@ -23,10 +23,13 @@ use crate::{
             CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphQuad, GlyphRun, Gradient, Image,
             PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
         },
-        scene::ChunkId,
+        scene::{ChainId, ChunkId},
         style::{Clip, PaintSpec, StylePatch},
     },
-    render::damage::{DamageAccumulator, DamageSummary},
+    render::{
+        chain::{ChainOwn, Channel, EFFECT_FLAG_HAS_CANVAS, EffectId, EffectNode},
+        damage::{DamageAccumulator, DamageSummary},
+    },
     resources::ResourceCache,
     text::{InlineBoxPaint, ShapedLine, ShapedTextItem},
 };
@@ -149,6 +152,8 @@ impl PaintPass<'_> {
             chunk_scratch: Vec::new(),
             baked_scratch: SmallVec::new(),
             rebuild_scratch: SmallVec::new(),
+            group_stack: Vec::new(),
+            effect_cache: None,
         };
         if mode.is_full() {
             context.tree.begin_full_paint();
@@ -166,12 +171,15 @@ impl PaintPass<'_> {
                     boundary: 0,
                     inherited_opacity: 1.0,
                     inherited_scale: None,
+                    chain: ChainId::NONE,
+                    in_layer: false,
                 },
             )?;
         } else {
             context.tree.begin_order_frame();
             paint_dirty(&mut context, dirty)?;
         }
+        context.tree.chains_mut().rebuild_palettes(scale);
         let mut order_splices = context.tree.take_order_splices();
         let order_rebuilt = match context.mode {
             PaintMode::Full => {
@@ -282,6 +290,8 @@ struct PaintContext<'a> {
     chunk_scratch: Vec<Primitive>,
     baked_scratch: SmallVec<[crate::node::tree::BakedGeometryChunk; 2]>,
     rebuild_scratch: SmallVec<[bool; 8]>,
+    group_stack: Vec<GroupFrame>,
+    effect_cache: Option<(EffectId, crate::render::chain::EffectAlpha, bool)>,
 }
 
 fn offset_between(total: LogicalPoint, slot_offset: LogicalPoint) -> LogicalPoint {
@@ -617,6 +627,8 @@ struct NodePaintInput {
     boundary: usize,
     inherited_opacity: f32,
     inherited_scale: Option<PopupScale>,
+    chain: ChainId,
+    in_layer: bool,
 }
 
 struct NodePaintOutput {
@@ -624,6 +636,7 @@ struct NodePaintOutput {
     child: NodePaintInput,
     child_hidden: bool,
     clip_pushed: bool,
+    group: bool,
 }
 
 struct PaintCtx {
@@ -631,6 +644,50 @@ struct PaintCtx {
     clip: ClipContext,
     hidden: bool,
     display_none: bool,
+}
+
+struct GroupFrame {
+    effect: EffectId,
+    origin: LogicalPoint,
+    bounds: LogicalRect,
+    ops: u16,
+    subtree_ops: u16,
+    self_overlap: bool,
+    canvas: bool,
+    overlap: bool,
+    complete: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OpKind {
+    canvas: bool,
+    self_overlap: bool,
+    is_op: bool,
+}
+
+fn classify_op(primitive: &Primitive) -> OpKind {
+    match primitive {
+        Primitive::Quad(_) | Primitive::Image(_) | Primitive::Shadow(_) => OpKind {
+            canvas: false,
+            self_overlap: false,
+            is_op: true,
+        },
+        Primitive::GlyphRun(_) | Primitive::Path(_) | Primitive::Geometry(_) => OpKind {
+            canvas: false,
+            self_overlap: true,
+            is_op: true,
+        },
+        Primitive::Canvas(_) | Primitive::Text(_) => OpKind {
+            canvas: true,
+            self_overlap: true,
+            is_op: true,
+        },
+        Primitive::Clip(_) => OpKind {
+            canvas: false,
+            self_overlap: false,
+            is_op: false,
+        },
+    }
 }
 
 fn paint_children(
@@ -669,6 +726,9 @@ fn paint_node(
             break;
         };
         paint_node(context, child_slot, output.child_hidden, clip, output.child)?;
+    }
+    if output.group {
+        finalize_group(context);
     }
     if output.clip_pushed {
         clip.pop(context.scale);
@@ -729,6 +789,32 @@ fn paint_node_emit(
         }
         hide_node_content(context, node, clip, total);
     }
+    let previous_chain = context
+        .tree
+        .render_slots
+        .get(slot.index() as usize)
+        .map_or(ChainId::NONE, |slot| slot.chain);
+    let plain = state.opacity == 1.0 && previous_chain == ChainId::NONE;
+    let mut group = false;
+    let (chain, effect, layer_pass, in_layer, alpha) = if plain {
+        (ChainId::NONE, EffectId::NONE, false, false, 1.0)
+    } else {
+        let node = context.tree.id_of_slot(slot);
+        let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
+        let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
+        let chain = resolve_chain(context, node, input.chain, alpha_local);
+        let effect = context.tree.chains().chain_effect(chain);
+        let (effect_alpha, layer_pass) = context.effect_alpha(effect);
+        let in_layer = input.in_layer || effect_alpha.channel.is_layer();
+        let alpha = if in_layer && !layer_pass {
+            state.opacity
+        } else {
+            effect_alpha.content()
+        };
+        group = alpha_local != 1.0 && context.mode.is_full();
+        (chain, effect, layer_pass, in_layer, alpha)
+    };
+    let stamp = state.opacity;
     if !hidden {
         if context.mode.is_full()
             && let Some(render) = context.tree.render_slots.get_mut(slot.index() as usize)
@@ -744,8 +830,14 @@ fn paint_node_emit(
             && state
                 .chunk_head
                 .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
+        if group {
+            start_group(context, effect, total);
+        }
         if let Some(geometry) = state.geometry {
             let node = context.tree.id_of_slot(slot);
+            if reusable && !context.group_stack.is_empty() {
+                note_reusable_chunk_ops(context, node, total);
+            }
             context.emitted += 1;
             paint_geometry_node(
                 context,
@@ -754,10 +846,16 @@ fn paint_node_emit(
                 geometry,
                 clip,
                 total,
-                state.opacity,
+                alpha,
+                stamp,
+                chain,
                 popup_scale,
             )?;
         } else if reusable {
+            if !context.group_stack.is_empty() {
+                let node = context.tree.id_of_slot(slot);
+                note_reusable_chunk_ops(context, node, total);
+            }
             if context.mode.is_full()
                 && let Some(head) = state.chunk_head
             {
@@ -791,7 +889,9 @@ fn paint_node_emit(
                 node_slot,
                 node_slot_offset,
                 input.boundary,
-                state.opacity,
+                alpha,
+                stamp,
+                chain,
                 popup_scale,
             )?;
         }
@@ -829,6 +929,7 @@ fn paint_node_emit(
         child_slot_offset = own;
         child_boundary = clip.rects.len();
     }
+    let child_in_layer = in_layer && !layer_pass;
     Ok(Some(NodePaintOutput {
         children_range,
         child: NodePaintInput {
@@ -838,9 +939,12 @@ fn paint_node_emit(
             boundary: child_boundary,
             inherited_opacity: state.opacity,
             inherited_scale: popup_scale,
+            chain,
+            in_layer: child_in_layer,
         },
         child_hidden: hidden,
         clip_pushed: clip_bounds.is_some(),
+        group,
     }))
 }
 fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), EngineError> {
@@ -864,6 +968,9 @@ fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), E
                 output.child,
             )?;
         }
+        if output.group {
+            finalize_group(context);
+        }
         if output.clip_pushed {
             clip.pop(context.scale);
         }
@@ -885,6 +992,8 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         boundary: 0,
         inherited_opacity: 1.0,
         inherited_scale: None,
+        chain: ChainId::NONE,
+        in_layer: false,
     };
     let mut clip = ClipContext::default();
     let mut hidden = false;
@@ -923,6 +1032,10 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         input.total = total;
         input.inherited_opacity = state.opacity;
         input.inherited_scale = scale;
+        let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
+        let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
+        input.chain = resolve_chain(context, current, input.chain, alpha_local);
+        input.in_layer |= context.tree.chains().chain_layer(input.chain);
         if let Some(own) = state.scroll {
             let viewport = clip.covering.unwrap_or_else(|| {
                 state.clip_bounds.map_or_else(
@@ -946,6 +1059,22 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
 }
 
 impl PaintContext<'_> {
+    fn effect_alpha(&mut self, effect: EffectId) -> (crate::render::chain::EffectAlpha, bool) {
+        if let Some((cached, alpha, layer_pass)) = self.effect_cache
+            && cached == effect
+        {
+            return (alpha, layer_pass);
+        }
+        let alpha = self.tree.chains().effect_alpha(effect);
+        let layer_pass = self
+            .tree
+            .chains()
+            .effect_node(effect)
+            .is_some_and(|node| node.layer_pass());
+        self.effect_cache = Some((effect, alpha, layer_pass));
+        (alpha, layer_pass)
+    }
+
     fn release_chunk(&mut self, node: NodeId, id: ChunkId, published: bool) {
         let _ = self.tree.detach_chunk(node, id);
         self.tree.chunks.release_chunk(id);
@@ -955,6 +1084,225 @@ impl PaintContext<'_> {
                 self.removed_chunks.push(id);
             }
         }
+    }
+}
+
+fn resolve_chain(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    parent_chain: ChainId,
+    alpha_local: f32,
+) -> ChainId {
+    let previous = context
+        .tree
+        .render_slots
+        .get(node.index() as usize)
+        .map_or(ChainId::NONE, |slot| slot.chain);
+    if alpha_local == 1.0 && previous == ChainId::NONE && parent_chain == ChainId::NONE {
+        return ChainId::NONE;
+    }
+    if alpha_local == 1.0 && previous == parent_chain {
+        return parent_chain;
+    }
+    let mut reset_cache = false;
+    let (chain, created) = {
+        let chains = context.tree.chains_mut();
+        let parent_effect = chains.chain_effect(parent_chain);
+        let existing = chains.chain_effect(previous);
+        let reuse = alpha_local != 1.0
+            && existing != EffectId::NONE
+            && chains
+                .effect_node(existing)
+                .is_some_and(|effect| effect.parent == parent_effect);
+        if reuse {
+            reset_cache = chains.set_effect_alpha(existing, alpha_local);
+            (previous, false)
+        } else if alpha_local != 1.0 {
+            let effect = chains.alloc_effect(EffectNode::new(parent_effect, alpha_local, 0));
+            reset_cache = true;
+            let chain = chains.extend_chain(
+                parent_chain,
+                ChainOwn {
+                    effect: Some(effect),
+                    ..ChainOwn::default()
+                },
+            );
+            (chain, true)
+        } else {
+            (parent_chain, false)
+        }
+    };
+    if reset_cache {
+        context.effect_cache = None;
+    }
+    if chain != previous {
+        let chains = context.tree.chains_mut();
+        if !created {
+            chains.retain_chain(chain);
+        }
+        chains.release_chain(previous);
+    } else if created {
+        context.tree.chains_mut().release_chain(chain);
+    }
+    if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
+        slot.chain = chain;
+    }
+    chain
+}
+
+fn start_group(context: &mut PaintContext<'_>, effect: EffectId, origin: LogicalPoint) {
+    context.group_stack.push(GroupFrame {
+        effect,
+        origin,
+        bounds: LogicalRect::default(),
+        ops: 0,
+        subtree_ops: 0,
+        self_overlap: false,
+        canvas: false,
+        overlap: false,
+        complete: context.mode.is_full(),
+    });
+}
+
+fn judge_channel(frame: &GroupFrame) -> Channel {
+    if frame.canvas || frame.self_overlap {
+        return Channel::Layer;
+    }
+    if frame.ops >= 2 && frame.overlap {
+        return Channel::Layer;
+    }
+    Channel::Linear
+}
+
+fn finalize_group(context: &mut PaintContext<'_>) {
+    let Some(frame) = context.group_stack.pop() else {
+        return;
+    };
+    if frame.effect.is_none() || !frame.complete {
+        return;
+    }
+    let channel = judge_channel(&frame);
+    let flags = if frame.canvas {
+        EFFECT_FLAG_HAS_CANVAS
+    } else {
+        0
+    };
+    let switched = context
+        .tree
+        .chains_mut()
+        .set_effect_channel(frame.effect, channel, flags);
+    if switched {
+        context.effect_cache = None;
+    }
+    let Some(parent) = context.group_stack.last_mut() else {
+        context.tree.chains_mut().set_effect_content(
+            frame.effect,
+            frame.bounds,
+            frame.ops,
+            frame.subtree_ops,
+        );
+        return;
+    };
+    parent.ops = parent.ops.saturating_add(1);
+    parent.subtree_ops = parent.subtree_ops.saturating_add(frame.subtree_ops);
+    let child_bounds = frame.bounds;
+    context.tree.chains_mut().set_effect_content(
+        frame.effect,
+        child_bounds,
+        frame.ops,
+        frame.subtree_ops,
+    );
+    if child_bounds.is_empty() {
+        return;
+    }
+    let local = child_bounds.translate(LogicalPoint::new(
+        frame.origin.x - parent.origin.x,
+        frame.origin.y - parent.origin.y,
+    ));
+    if !parent.bounds.is_empty() && parent.bounds.intersects(local) {
+        parent.overlap = true;
+    }
+    parent.bounds = parent.bounds.union(local);
+}
+
+fn note_group_op(context: &mut PaintContext<'_>, total: LogicalPoint, primitive: &Primitive) {
+    if context.group_stack.is_empty() {
+        return;
+    }
+    let kind = classify_op(primitive);
+    if !kind.is_op {
+        return;
+    }
+    let scale = context.scale;
+    let geometry = context.geometry;
+    for frame in context.group_stack.iter_mut() {
+        if kind.canvas {
+            frame.canvas = true;
+        }
+        frame.subtree_ops = frame.subtree_ops.saturating_add(1);
+    }
+    let Some(frame) = context.group_stack.last_mut() else {
+        return;
+    };
+    frame.ops = frame.ops.saturating_add(1);
+    frame.self_overlap |= kind.self_overlap;
+    if frame.overlap {
+        return;
+    }
+    let extent = primitive_extent(primitive, scale, geometry);
+    if extent.is_empty() {
+        return;
+    }
+    let local = extent.translate(LogicalPoint::new(
+        total.x - frame.origin.x,
+        total.y - frame.origin.y,
+    ));
+    if !frame.bounds.is_empty() && frame.bounds.intersects(local) {
+        frame.overlap = true;
+    }
+    frame.bounds = frame.bounds.union(local);
+}
+
+fn note_reusable_chunk_ops(context: &mut PaintContext<'_>, node: NodeId, total: LogicalPoint) {
+    if !context.mode.is_full() || context.group_stack.is_empty() {
+        return;
+    }
+    for index in 0..context.tree.chunk_count(node) {
+        let Some(chunk) = context.tree.chunk_at(node, index) else {
+            continue;
+        };
+        let Some(stored) = context.tree.chunks.get(chunk) else {
+            continue;
+        };
+        let ops = u16::try_from(stored.payload.len()).unwrap_or(u16::MAX);
+        let kind = OpKind {
+            canvas: stored.flags & crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED != 0,
+            self_overlap: stored.flags & crate::paint::scene::CHUNK_FLAG_HAS_GLYPHS != 0,
+            is_op: true,
+        };
+        let bounds = stored.painted_bounds_local;
+        for frame in context.group_stack.iter_mut() {
+            if kind.canvas {
+                frame.canvas = true;
+            }
+            frame.subtree_ops = frame.subtree_ops.saturating_add(ops);
+        }
+        let Some(frame) = context.group_stack.last_mut() else {
+            return;
+        };
+        frame.ops = frame.ops.saturating_add(ops);
+        frame.self_overlap |= kind.self_overlap;
+        if bounds.is_empty() {
+            continue;
+        }
+        let local = bounds.translate(LogicalPoint::new(
+            total.x - frame.origin.x,
+            total.y - frame.origin.y,
+        ));
+        if !frame.bounds.is_empty() && frame.bounds.intersects(local) {
+            frame.overlap = true;
+        }
+        frame.bounds = frame.bounds.union(local);
     }
 }
 
@@ -1101,7 +1449,9 @@ fn rebuild_chunk(
     slot: u32,
     slot_offset: LogicalPoint,
     boundary: usize,
-    opacity: f32,
+    alpha: f32,
+    stamp: f32,
+    chain: ChainId,
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
@@ -1206,7 +1556,7 @@ fn rebuild_chunk(
         focused,
         content_clip,
         geometry_transform,
-        opacity,
+        opacity: alpha,
         painted: LogicalRect::default(),
         layout_extent_shift: total + negate(slot_offset),
         popup_scale: chunk_scale,
@@ -1239,7 +1589,7 @@ fn rebuild_chunk(
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
     context.tree.set_chunk_offset(node, bake);
-    context.tree.set_paint_opacity(node, opacity);
+    context.tree.set_paint_opacity(node, stamp);
     context.tree.set_paint_scale(
         node,
         popup_scale.map_or(1.0, |scale| scale.factor),
@@ -1317,6 +1667,7 @@ fn rebuild_chunk(
             0
         });
         context.tree.chunks.set_flags(id, flags);
+        context.tree.chunks.set_chain(id, chain);
         context
             .tree
             .chunks
@@ -1493,7 +1844,9 @@ fn paint_geometry_node(
     geometry_id: crate::paint::geometry::GeometryId,
     clip: &ClipContext,
     total: LogicalPoint,
-    opacity: f32,
+    alpha: f32,
+    stamp: f32,
+    chain: ChainId,
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
     let snapshot = context.geometry.snapshot_arc(geometry_id);
@@ -1540,7 +1893,7 @@ fn paint_geometry_node(
             geometry_transform,
             bake,
         );
-        context.tree.set_paint_opacity(node, opacity);
+        context.tree.set_paint_opacity(node, stamp);
         context.tree.set_paint_scale(
             node,
             popup_scale.map_or(1.0, |scale| scale.factor),
@@ -1614,7 +1967,7 @@ fn paint_geometry_node(
             focused: chunk == 0 && focused,
             geometry_transform,
             content_clip,
-            opacity,
+            opacity: alpha,
             painted: LogicalRect::default(),
             layout_extent_shift: total,
             popup_scale,
@@ -1623,16 +1976,16 @@ fn paint_geometry_node(
             emitter.push_clip(context, *clip_rect);
         }
         if chunk == 0 {
-            emitter.emit_decorations(context, opacity);
+            emitter.emit_decorations(context, alpha);
         }
         emitter.emit_geometry_chunk(
             context,
             geometry_id,
             geometry_chunk_draw_range(snapshot.as_ref(), chunk),
-            opacity,
+            alpha,
         );
         if chunk == 0 {
-            emitter.emit_focus_ring(context, opacity);
+            emitter.emit_focus_ring(context, alpha);
             emitter.emit_node_damage(context);
             painted = emitter.painted;
         }
@@ -1668,6 +2021,7 @@ fn paint_geometry_node(
             .tree
             .chunks
             .set_chunk_geometry(id, Some((geometry_id, chunk as u32)));
+        context.tree.chunks.set_chain(id, chain);
         context
             .tree
             .chunks
@@ -1760,7 +2114,7 @@ fn paint_geometry_node(
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
     context.tree.set_chunk_offset(node, bake);
-    context.tree.set_paint_opacity(node, opacity);
+    context.tree.set_paint_opacity(node, stamp);
     context.tree.set_paint_scale(
         node,
         popup_scale.map_or(1.0, |scale| scale.factor),
@@ -2115,6 +2469,7 @@ impl PrimitiveEmitter {
             Some(scale) => scale.primitive(primitive),
             None => primitive,
         };
+        note_group_op(context, self.offset, &primitive);
         context.chunk_scratch.push(primitive);
         self.emitted += 1;
     }
@@ -2823,10 +3178,10 @@ mod tests {
             geometry_store::GeometryStore,
             instance::InstanceEncoder,
             primitive::{
-                Border, CanvasDraw, ClipOp, ClipRect, GeometryDraw, Gradient, GradientKind, Path,
-                Primitive, Quad, QuadPaint,
+                Border, CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Gradient,
+                GradientKind, Path, Primitive, Quad, QuadPaint,
             },
-            scene::{ChunkId, ChunkStore},
+            scene::{ChainId, ChunkId, ChunkStore},
             style::{Clip, FocusRing, PaintSpec, ShadowSpec, Shadows, Style, StylePatch},
             style_builder::StyleBuilder,
         },
@@ -8288,6 +8643,414 @@ mod tests {
                 "超过 splice 阈值必须回退一次整序重建"
             );
             assert!(h.tree.order_matches_tree());
+        }
+    }
+
+    mod effect {
+        use super::*;
+        use crate::render::chain::{Channel, EffectAlpha};
+
+        fn alpha_of(harness: &Harness, node: NodeId) -> EffectAlpha {
+            let chain = harness.tree.render_slots[node.index() as usize].chain;
+            harness
+                .tree
+                .chains()
+                .effect_alpha(harness.tree.chains().chain_effect(chain))
+        }
+
+        fn channel_of(harness: &Harness, node: NodeId) -> Option<Channel> {
+            let chain = harness.tree.render_slots[node.index() as usize].chain;
+            harness
+                .tree
+                .chains()
+                .effect_channel(harness.tree.chains().chain_effect(chain))
+        }
+
+        fn set_bounds(harness: &mut Harness, node: NodeId, rect: LogicalRect) {
+            let _ = harness.tree.set_layout_for_test(
+                node,
+                crate::node::tree::LayoutBox {
+                    bounds: rect,
+                    border: crate::math::LogicalEdges::ZERO,
+                },
+            );
+        }
+
+        fn solid_fill(primitives: &[Primitive]) -> Color {
+            primitives
+                .iter()
+                .find_map(|primitive| match primitive {
+                    Primitive::Quad(quad) => match quad.paint {
+                        QuadPaint::Solid { fill, .. } => Some(fill),
+                        QuadPaint::Gradient(_) => None,
+                    },
+                    _ => None,
+                })
+                .expect("solid quad")
+        }
+
+        fn fade_group(harness: &mut Harness, opacity: f32) -> NodeId {
+            let root = harness.tree.root();
+            let group = NodeBuilder::boxed()
+                .style(fixed_style(120.0, 80.0))
+                .paint(with_white())
+                .build(&mut harness.tree, root)
+                .expect("group");
+            let _ = harness.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(opacity),
+                    ..StylePatch::default()
+                },
+            );
+            layout_all(&mut harness.tree);
+            group
+        }
+
+        fn pad_group(harness: &mut Harness, opacity: f32) -> NodeId {
+            let root = harness.tree.root();
+            let group = NodeBuilder::boxed()
+                .style(fixed_style(120.0, 80.0))
+                .build(&mut harness.tree, root)
+                .expect("wrapper");
+            let _ = harness.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(opacity),
+                    ..StylePatch::default()
+                },
+            );
+            layout_all(&mut harness.tree);
+            group
+        }
+
+        #[test]
+        fn a_group_root_interns_one_chain_that_survives_alpha_changes() {
+            let mut h = Harness::new();
+            let group = fade_group(&mut h, 0.5);
+            h.paint();
+            let first = h.tree.render_slots[group.index() as usize].chain;
+            assert_ne!(first, ChainId::NONE, "组根必须写 RenderSlot.chain");
+            assert_eq!(
+                channel_of(&h, group),
+                Some(Channel::Linear),
+                "单 op 组是 Linear"
+            );
+            assert_eq!(alpha_of(&h, group).content(), 0.5);
+            let chunk = h.tree.chunk_of(group).expect("chunk");
+            assert_eq!(
+                h.tree.chunks.get(chunk).expect("chunk").chain,
+                first,
+                "chunk 必须带同一条 chain"
+            );
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, group)),
+                Color::WHITE.with_opacity(0.5)
+            );
+
+            let _ = h.tree.set_style_patch_for_test(
+                group,
+                StylePatch {
+                    opacity: Some(0.25),
+                    ..StylePatch::default()
+                },
+            );
+            let report = h.paint_incremental_work();
+            assert!(!report.order_rebuilt, "组 α 变化不改绘制序");
+            assert_eq!(
+                h.tree.render_slots[group.index() as usize].chain,
+                first,
+                "α 数值变化必须复用同一个 chain / effect id"
+            );
+            assert_eq!(alpha_of(&h, group).content(), 0.25);
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, group)),
+                Color::WHITE.with_opacity(0.25)
+            );
+        }
+
+        #[test]
+        fn a16_linear_inside_linear_multiplies_both_locals_once() {
+            let mut h = Harness::new();
+            let wrapper = pad_group(&mut h, 0.5);
+            let inner = NodeBuilder::boxed()
+                .style(fixed_style(100.0, 60.0))
+                .paint(with_white())
+                .build(&mut h.tree, wrapper)
+                .expect("inner");
+            let _ = h.tree.set_style_patch_for_test(
+                inner,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                },
+            );
+            layout_all(&mut h.tree);
+            h.paint();
+
+            assert_eq!(
+                channel_of(&h, wrapper),
+                Some(Channel::Linear),
+                "wrapper 只有 1 个 op"
+            );
+            assert_eq!(channel_of(&h, inner), Some(Channel::Linear));
+            let wrapper_alpha = alpha_of(&h, wrapper);
+            let inner_alpha = alpha_of(&h, inner);
+            assert_eq!(wrapper_alpha.local, 0.5);
+            assert_eq!(wrapper_alpha.linear_up, 1.0);
+            assert_eq!(inner_alpha.local, 0.5);
+            assert_eq!(inner_alpha.linear_up, 0.5);
+            assert_eq!(inner_alpha.content(), 0.25, "A16: 0.5 × 0.5 = 0.25");
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, inner)),
+                Color::WHITE.with_opacity(0.25),
+                "Linear 组用 palette α_content 发射期乘一次（逐图元数学等价）"
+            );
+        }
+
+        #[test]
+        fn a11_linear_wrapper_over_a_layer_keeps_the_content_alpha_flat() {
+            let mut h = Harness::new();
+            let wrapper = pad_group(&mut h, 0.5);
+            let layer = NodeBuilder::boxed()
+                .style(fixed_style(100.0, 80.0))
+                .paint(with_white())
+                .build(&mut h.tree, wrapper)
+                .expect("layer");
+            let _ = h.tree.set_style_patch_for_test(
+                layer,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                },
+            );
+            let first = NodeBuilder::boxed()
+                .paint(with_white())
+                .build(&mut h.tree, layer)
+                .expect("first");
+            let second = NodeBuilder::boxed()
+                .paint(with_white())
+                .build(&mut h.tree, layer)
+                .expect("second");
+            layout_all(&mut h.tree);
+            set_bounds(
+                &mut h,
+                first,
+                LogicalRect::new(px(4.0), px(4.0), px(40.0), px(30.0)),
+            );
+            set_bounds(
+                &mut h,
+                second,
+                LogicalRect::new(px(20.0), px(16.0), px(40.0), px(30.0)),
+            );
+            set_bounds(
+                &mut h,
+                layer,
+                LogicalRect::new(px(0.0), px(0.0), px(100.0), px(80.0)),
+            );
+            h.paint();
+
+            assert_eq!(
+                channel_of(&h, wrapper),
+                Some(Channel::Linear),
+                "wrapper 只有 1 个 layer op"
+            );
+            assert_eq!(
+                channel_of(&h, layer),
+                Some(Channel::Layer),
+                "重叠内容 ⇒ Layer"
+            );
+            let layer_alpha = alpha_of(&h, layer);
+            assert_eq!(layer_alpha.local, 0.5);
+            assert_eq!(layer_alpha.linear_up, 0.5);
+            assert_eq!(layer_alpha.content(), 1.0, "A11: 层内容 α_content ≡ 1");
+            assert_eq!(layer_alpha.composite(), 0.25, "A11: 合成 α = 0.5 × 0.5");
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, layer)),
+                Color::WHITE.with_opacity(0.25),
+                "P4b-1 layer_pass=false：Layer 组内容仍按现状逐图元 α 发射"
+            );
+        }
+
+        #[test]
+        fn a_canvas_group_is_forced_to_layer_and_keeps_the_flat_content_alpha() {
+            let mut h = Harness::new();
+            let group = fade_group(&mut h, 0.5);
+            let canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(20.0)));
+            let node = NodeBuilder::canvas(canvas)
+                .style(fixed_style(40.0, 20.0))
+                .build(&mut h.tree, group)
+                .expect("canvas");
+            layout_all(&mut h.tree);
+            h.paint();
+
+            let chain = h.tree.render_slots[group.index() as usize].chain;
+            let effect = h
+                .tree
+                .chains()
+                .effect_node(h.tree.chains().chain_effect(chain))
+                .expect("effect");
+            assert_eq!(effect.channel, Channel::Layer, "含 Canvas 的组强制 Layer");
+            assert!(effect.has_canvas());
+            assert!(!effect.layer_pass(), "P4b-1 的层离屏通道未落地");
+            assert_eq!(
+                alpha_of(&h, group).content(),
+                1.0,
+                "Layer 组内容 α_content ≡ 1"
+            );
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, group)),
+                Color::WHITE.with_opacity(0.5),
+                "P4b-1 layer_pass=false：现状逐图元 α 保留（R-22 过渡）"
+            );
+            let _ = node;
+        }
+
+        #[test]
+        fn a_two_op_group_without_overlap_is_linear_and_with_overlap_is_layer() {
+            for overlap in [false, true] {
+                let mut h = Harness::new();
+                let group = pad_group(&mut h, 0.5);
+                let first = NodeBuilder::boxed()
+                    .paint(with_white())
+                    .build(&mut h.tree, group)
+                    .expect("first");
+                let second = NodeBuilder::boxed()
+                    .paint(with_white())
+                    .build(&mut h.tree, group)
+                    .expect("second");
+                layout_all(&mut h.tree);
+                set_bounds(
+                    &mut h,
+                    first,
+                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
+                );
+                let second_x = if overlap { 10.0 } else { 400.0 };
+                set_bounds(
+                    &mut h,
+                    second,
+                    LogicalRect::new(px(second_x), px(0.0), px(20.0), px(20.0)),
+                );
+                h.paint();
+                let expected = if overlap {
+                    Channel::Layer
+                } else {
+                    Channel::Linear
+                };
+                assert_eq!(
+                    channel_of(&h, group),
+                    Some(expected),
+                    "overlap={overlap}: 2 op 的组必须按相交判定通道"
+                );
+            }
+        }
+
+        #[test]
+        fn a_self_overlapping_primitive_kind_keeps_the_group_opaque() {
+            assert!(
+                super::super::classify_op(&Primitive::GlyphRun(GlyphRun {
+                    color: Color::WHITE,
+                    glyphs: Vec::new(),
+                }))
+                .self_overlap
+            );
+            let surface = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)));
+            assert!(
+                super::super::classify_op(&Primitive::Canvas(CanvasDraw {
+                    canvas: Arc::new(surface),
+                    offset: LogicalPoint::ZERO,
+                }))
+                .canvas
+            );
+            assert!(
+                !super::super::classify_op(&Primitive::Clip(ClipOp::Pop)).is_op,
+                "Clip 不是 op"
+            );
+        }
+
+        #[test]
+        fn restoring_the_group_alpha_to_one_releases_the_effect() {
+            let mut h = Harness::new();
+            let group = fade_group(&mut h, 0.5);
+            h.paint();
+            assert_eq!(h.tree.chains().effect_count(), 1, "只有一个组根");
+            let _ = h
+                .tree
+                .set_style_patch_for_test(group, StylePatch::default());
+            let _ = h.paint_incremental_work();
+            assert_eq!(
+                h.tree.render_slots[group.index() as usize].chain,
+                ChainId::NONE,
+                "回到 α=1 ⇒ 组根消失，chain 回到 NONE"
+            );
+            assert_eq!(h.tree.chains().effect_count(), 0, "effect 槽必须释放");
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, group)),
+                Color::WHITE,
+                "恢复后不再乘 α"
+            );
+        }
+
+        #[test]
+        fn the_palette_is_published_as_a_full_snapshot_once_per_change() {
+            let mut h = Harness::new();
+            let group = fade_group(&mut h, 0.5);
+            h.paint();
+            let update = h.tree.chains_mut().take_palette().expect("palette");
+            assert!(update.delta.full, "P4b-1 只发全量");
+            assert_eq!(update.delta.base_epoch, 1);
+            assert_eq!(update.delta.effects.len(), 1);
+            assert_eq!(update.delta.effects[0], 0..1);
+            assert_eq!(update.values.effects().len(), 1);
+            assert!(
+                h.tree.chains_mut().take_palette().is_none(),
+                "同一帧只发一次"
+            );
+
+            let settled = h.paint();
+            assert_eq!(settled.rebuilt, 0, "稳定帧零重建");
+            assert!(
+                h.tree.chains_mut().take_palette().is_none(),
+                "无变化 ⇒ 不发 palette"
+            );
+            let _ = group;
+        }
+
+        #[test]
+        fn a_popup_opacity_multiplies_into_the_group_alpha() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let node = NodeBuilder::boxed()
+                .style(fixed_style(60.0, 40.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("popup root");
+            let _ = h.tree.set_style_patch_for_test(
+                node,
+                StylePatch {
+                    opacity: Some(0.5),
+                    ..StylePatch::default()
+                },
+            );
+            h.tree.set_popup_transform(
+                node,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: 0.5,
+                    scale: 1.0,
+                    pivot: LogicalPoint::ZERO,
+                    blocked: false,
+                }),
+            );
+            layout_all(&mut h.tree);
+            h.paint();
+
+            assert_eq!(channel_of(&h, node), Some(Channel::Linear));
+            assert_eq!(alpha_of(&h, node).local, 0.25, "A15: 双 α 源相乘");
+            assert_eq!(
+                solid_fill(&chunk_primitives(&h, node)),
+                Color::WHITE.with_opacity(0.25)
+            );
         }
     }
 }

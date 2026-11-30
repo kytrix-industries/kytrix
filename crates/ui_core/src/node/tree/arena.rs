@@ -57,6 +57,7 @@ pub(crate) fn new() -> NodeTree {
         root,
         render_slots: vec![crate::paint::scene::RenderSlot::default()],
         chunks: crate::paint::scene::ChunkStore::new(),
+        chains: crate::render::chain::ChainStore::new(),
         child_arena: ChildrenArena::new(),
         window: None,
         hit_test_skips: std::cell::Cell::new(0),
@@ -430,7 +431,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
         *slot = 0;
     }
     if let Some(slot) = tree.render_slots.get_mut(index) {
+        let chain = slot.chain;
         slot.reset();
+        tree.chains.release_chain(chain);
     }
     if let Some(slot) = tree.computed.get_mut(index) {
         *slot = None;
