@@ -26,7 +26,8 @@ use crate::{
         atlas::AtlasKind,
         geometry::GeometryPipeline,
         instance::{
-            FrameOp, GRADIENT_NONE, GeometryDrawGpu, GpuPrimitive, KIND_QUAD, scroll_offset,
+            CLIP_SINGLE_ITEM_DEPTH, FrameOp, GRADIENT_NONE, GeometryDrawGpu, GpuPrimitive,
+            KIND_QUAD, scroll_offset,
         },
     },
     render::{
@@ -400,6 +401,8 @@ pub(super) fn record(
         recorder.mirror.instances().bytes()
     };
     let mut solid_draws = 0u32;
+    #[cfg(feature = "perf-probe")]
+    let clip_stats = clip_frame_stats(payload, instance_bytes);
     let present;
     {
         let list = recorder.stream.list(slot);
@@ -657,6 +660,14 @@ pub(super) fn record(
         glyph_quads: payload.drawn_quads(),
         solid_draws,
         #[cfg(feature = "perf-probe")]
+        clip_draws: clip_stats.0,
+        #[cfg(feature = "perf-probe")]
+        clip_baked_draws: clip_stats.1,
+        #[cfg(feature = "perf-probe")]
+        clipped_px: clip_stats.2,
+        #[cfg(feature = "perf-probe")]
+        approximate_clips: clip_stats.3,
+        #[cfg(feature = "perf-probe")]
         instance_bytes_uploaded: upload.instance_bytes,
         #[cfg(feature = "perf-probe")]
         glyph_run_bytes_uploaded: upload.glyph_run_bytes,
@@ -714,8 +725,20 @@ pub(super) fn bind_frame(
 enum PsoTag {
     Quad,
     QuadSolid,
+    QuadClip,
     QuadRun,
     Geometry(GeometryPipeline),
+}
+
+fn clip_single_item() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::clip_single_item()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
 }
 
 fn solid_fast_path() -> bool {
@@ -738,25 +761,92 @@ fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
 }
 
 fn batch_is_solid(bytes: &[u8], start: u32, len: u32) -> bool {
+    batch_entries(bytes, start, len).is_some_and(|entries| {
+        entries
+            .into_iter()
+            .all(|primitive| instance_is_solid(&primitive))
+    })
+}
+
+fn batch_single_clip(bytes: &[u8], start: u32, len: u32) -> bool {
+    batch_entries(bytes, start, len).is_some_and(|entries| {
+        entries
+            .into_iter()
+            .all(|primitive| primitive.params1[3] <= CLIP_SINGLE_ITEM_DEPTH as f32)
+    })
+}
+
+fn batch_clip_state(bytes: &[u8], start: u32, len: u32) -> ClipBatchState {
+    let Some(entries) = batch_entries(bytes, start, len) else {
+        return ClipBatchState::default();
+    };
+    let mut state = ClipBatchState::default();
+    for primitive in entries {
+        if primitive.params1[0] != 0.0 {
+            state.clipped = true;
+        }
+        if primitive.params1[3] > CLIP_SINGLE_ITEM_DEPTH as f32 {
+            state.baked = true;
+        }
+    }
+    state
+}
+
+fn batch_entries(
+    bytes: &[u8],
+    start: u32,
+    len: u32,
+) -> Option<impl Iterator<Item = GpuPrimitive> + '_> {
     if len == 0 {
-        return false;
+        return None;
     }
     let stride = core::mem::size_of::<GpuPrimitive>();
-    let Some(begin) = (start as usize).checked_mul(stride) else {
-        return false;
-    };
-    let Some(span) = (len as usize).checked_mul(stride) else {
-        return false;
-    };
-    let Some(end) = begin.checked_add(span) else {
-        return false;
-    };
-    let Some(entries) = bytes.get(begin..end) else {
-        return false;
-    };
-    entries
-        .chunks_exact(stride)
-        .all(|entry| instance_is_solid(&bytemuck::pod_read_unaligned::<GpuPrimitive>(entry)))
+    let begin = (start as usize).checked_mul(stride)?;
+    let span = (len as usize).checked_mul(stride)?;
+    let end = begin.checked_add(span)?;
+    Some(
+        bytes
+            .get(begin..end)?
+            .chunks_exact(stride)
+            .map(bytemuck::pod_read_unaligned::<GpuPrimitive>),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ClipBatchState {
+    clipped: bool,
+    baked: bool,
+}
+
+#[cfg(feature = "perf-probe")]
+fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32) {
+    let mut clip_draws = 0u32;
+    let mut clip_baked_draws = 0u32;
+    let mut clipped_px = 0u64;
+    for op in payload.ops() {
+        let FrameOp::Instances { start, len, .. } = *op else {
+            continue;
+        };
+        let clip = batch_clip_state(bytes, start, len);
+        if !clip.clipped {
+            continue;
+        }
+        let bounds = scrolled_bounds(*op, payload.scroll());
+        let area = u64::from(bounds.width().value().max(0) as u32)
+            .saturating_mul(u64::from(bounds.height().value().max(0) as u32));
+        clipped_px = clipped_px.saturating_add(area);
+        if clip.baked {
+            clip_baked_draws = clip_baked_draws.saturating_add(1);
+        } else {
+            clip_draws = clip_draws.saturating_add(1);
+        }
+    }
+    let approximate_clips = payload
+        .clips()
+        .iter()
+        .filter(|entry| entry.meta[2] & crate::paint::instance::CLIP_FLAG_ROUNDED_APPROXIMATE != 0)
+        .count() as u32;
+    (clip_draws, clip_baked_draws, clipped_px, approximate_clips)
 }
 
 #[derive(Default)]
@@ -932,17 +1022,25 @@ pub(super) fn draw_ops(
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
                 let solid = solid_enabled && batch_is_solid(solid_bytes, start, len);
+                let clip = batch_clip_state(solid_bytes, start, len);
+                let single = solid_enabled
+                    && clip_single_item()
+                    && !solid
+                    && !clip.baked
+                    && batch_single_clip(solid_bytes, start, len);
                 let tag = if solid {
                     PsoTag::QuadSolid
+                } else if single {
+                    PsoTag::QuadClip
                 } else {
                     PsoTag::Quad
                 };
                 unsafe {
                     if last_pipeline != Some(tag) {
-                        if solid {
-                            list.SetPipelineState(pipeline.quad_solid());
-                        } else {
-                            list.SetPipelineState(pipeline.quad());
+                        match tag {
+                            PsoTag::QuadSolid => list.SetPipelineState(pipeline.quad_solid()),
+                            PsoTag::QuadClip => list.SetPipelineState(pipeline.quad_clip()),
+                            _ => list.SetPipelineState(pipeline.quad()),
                         }
                         last_pipeline = Some(tag);
                     }

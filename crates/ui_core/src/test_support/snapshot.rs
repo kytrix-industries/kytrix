@@ -1804,7 +1804,10 @@ mod tests {
                     );
                 }
                 AbClipScene::Rounded => {
-                    assert_eq!(clip_depth, 2, "rect 容器 + 圆角项 = 两层 clip");
+                    assert_eq!(
+                        clip_depth, 1,
+                        "矩形容器被圆角项包含/直边切割时预合成为单条 ClipItem"
+                    );
                     assert_eq!(
                         header.clip_rect,
                         [24.0, 24.0, 120.0, 64.0],

@@ -207,6 +207,29 @@ float clip_mask(float2 world_px, uint clip_index, uint clip_depth) {
 }
 
 
+float clip_item_mask(float2 world_px, uint clip_index) {
+    if (clip_index == 0u) {
+        return 1.0;
+    }
+    ClipEntry e = clips[clip_index];
+    if (e.rect.z <= 0.0 || e.rect.w <= 0.0) {
+        return 0.0;
+    }
+    if (e.meta.y != KYTRIX_CLIP_KIND_ROUNDED) {
+        float2 pixel = floor(world_px);
+        float2 lo = e.rect.xy;
+        float2 hi = e.rect.xy + e.rect.zw;
+        if (pixel.x < lo.x || pixel.y < lo.y || pixel.x >= hi.x || pixel.y >= hi.y) {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    float2 half_size = e.rect.zw * 0.5;
+    float2 center = e.rect.xy + half_size;
+    return aa_coverage(sd_rounded_rect(world_px - center, half_size, e.corner_radius));
+}
+
+
 float4 apply_gamma(float4 premultiplied_linear) {
     return premultiplied_linear;
 }

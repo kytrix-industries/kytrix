@@ -462,6 +462,10 @@ pub(crate) fn apply_observation(
     profile.draw_calls = Some(stats.draw_calls);
     profile.instances = Some(stats.instances);
     profile.solid_draws = Some(stats.solid_draws);
+    profile.clip_draws = Some(stats.clip_draws);
+    profile.clip_baked_draws = Some(stats.clip_baked_draws);
+    profile.clipped_px = Some(stats.clipped_px);
+    profile.approximate_clips = Some(stats.approximate_clips);
     profile.glyph_runs = Some(stats.glyph_runs);
     profile.glyph_quads = Some(stats.glyph_quads);
     profile.glyph_run_bytes_uploaded =
@@ -1027,6 +1031,10 @@ mod tests {
                 draw_calls: 7,
                 instances: 9,
                 solid_draws: 1,
+                clip_draws: 1,
+                clip_baked_draws: 0,
+                clipped_px: 64,
+                approximate_clips: 0,
                 glyph_runs: 4,
                 glyph_quads: 40,
                 glyph_run_bytes_uploaded: 160,
@@ -1136,6 +1144,10 @@ mod tests {
             draw_calls: 7,
             instances: 9,
             solid_draws: 1,
+            clip_draws: 1,
+            clip_baked_draws: 0,
+            clipped_px: 64,
+            approximate_clips: 0,
             glyph_runs: 4,
             glyph_quads: 40,
             glyph_run_bytes_uploaded: 160,

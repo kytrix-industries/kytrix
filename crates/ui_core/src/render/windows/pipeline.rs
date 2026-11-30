@@ -45,6 +45,7 @@ const QUAD_SOLID_VS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.vs.dxil"));
 const QUAD_SOLID_PS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.dxil"));
+const QUAD_CLIP_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip.ps.dxil"));
 const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
 const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
 const LAYER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.dxil"));
@@ -81,6 +82,7 @@ pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
     quad: ID3D12PipelineState,
     quad_solid: ID3D12PipelineState,
+    quad_clip: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
     layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
@@ -94,6 +96,7 @@ impl Pipeline {
         let quad_ps = shader(QUAD_PS, "quad.ps.dxil")?;
         let quad_solid_vs = shader(QUAD_SOLID_VS, "quad_solid.vs.dxil")?;
         let quad_solid_ps = shader(QUAD_SOLID_PS, "quad_solid.ps.dxil")?;
+        let quad_clip_ps = shader(QUAD_CLIP_PS, "quad_clip.ps.dxil")?;
         let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
         let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
         let layer_vs = shader(LAYER_VS, "layer.vs.dxil")?;
@@ -132,6 +135,16 @@ impl Pipeline {
                 &root_signature,
                 quad_solid_vs,
                 quad_solid_ps,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                None,
+            )
+        }?;
+        let quad_clip = unsafe {
+            create_pipeline_state(
+                device,
+                &root_signature,
+                quad_vs,
+                quad_clip_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -189,6 +202,7 @@ impl Pipeline {
             root_signature,
             quad,
             quad_solid,
+            quad_clip,
             quad_run,
             layer,
             geometry_ui,
@@ -207,6 +221,10 @@ impl Pipeline {
 
     pub(crate) fn quad_solid(&self) -> &ID3D12PipelineState {
         &self.quad_solid
+    }
+
+    pub(crate) fn quad_clip(&self) -> &ID3D12PipelineState {
+        &self.quad_clip
     }
 
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {

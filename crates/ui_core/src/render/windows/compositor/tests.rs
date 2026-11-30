@@ -17,7 +17,8 @@ use crate::{
         geometry::{GeometryId, GeometryPipeline, IndexType, Topology},
         instance::{FrameOp, GeometryDrawGpu, InstanceEncoder},
         primitive::{
-            CanvasDraw, GeometryDraw, GlyphRun, Image, PositionedGlyph, Primitive, Quad, QuadPaint,
+            CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Image, PositionedGlyph,
+            Primitive, Quad, QuadPaint,
         },
         scene::ChunkStore,
     },
@@ -3866,6 +3867,172 @@ fn the_solid_fast_path_is_pixel_identical_to_the_uber_quad() {
         assert_eq!(
             solid, uber,
             "solid 快路径与 uber-quad 的像素必须逐字节一致（含分数位置的 AA 边缘）"
+        );
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+struct ClipSingleItemReset;
+
+#[cfg(feature = "perf-probe")]
+impl Drop for ClipSingleItemReset {
+    fn drop(&mut self) {
+        crate::perf::gate::set_clip_single_item(true);
+    }
+}
+
+fn clipped_scene(clip: ClipRect, primitive: Primitive) -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Push(clip))));
+    assert!(scene.push(chunk, primitive));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    scene.set_order(&[chunk]);
+    scene
+}
+
+fn clipped_rounded_scene() -> ChunkStore {
+    clipped_scene(
+        ClipRect {
+            rect: LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
+            corner_radius: [px(0.0); 4],
+        },
+        Primitive::Quad(Quad {
+            bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
+            corner_radius: [px(6.0); 4],
+            paint: QuadPaint::Solid {
+                fill: Color::srgb(1.0, 0.5, 0.25, 1.0),
+                border: None,
+            },
+        }),
+    )
+}
+
+fn rounded_clip_scene() -> ChunkStore {
+    clipped_scene(
+        ClipRect {
+            rect: LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
+            corner_radius: [px(8.0); 4],
+        },
+        Primitive::Quad(Quad {
+            bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
+            corner_radius: [px(6.0); 4],
+            paint: QuadPaint::Solid {
+                fill: Color::srgb(1.0, 0.5, 0.25, 1.0),
+                border: None,
+            },
+        }),
+    )
+}
+
+fn axis_cut_rounded_clip_scene() -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        Primitive::Clip(ClipOp::Push(ClipRect {
+            rect: LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)),
+            corner_radius: [px(10.0); 4],
+        }))
+    ));
+    assert!(scene.push(
+        chunk,
+        Primitive::Clip(ClipOp::Push(ClipRect {
+            rect: LogicalRect::new(px(10.0), px(10.0), px(50.0), px(100.0)),
+            corner_radius: [px(0.0); 4],
+        }))
+    ));
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)),
+            Color::srgb(0.2, 0.7, 0.4, 1.0),
+        )
+    ));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    scene.set_order(&[chunk]);
+    scene
+}
+
+fn nested_rect_clip_scene() -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    for rect in [
+        LogicalRect::new(px(2.0), px(2.0), px(56.0), px(56.0)),
+        LogicalRect::new(px(6.5), px(6.25), px(48.0), px(40.0)),
+    ] {
+        assert!(scene.push(
+            chunk,
+            Primitive::Clip(ClipOp::Push(ClipRect {
+                rect,
+                corner_radius: [px(0.0); 4],
+            }))
+        ));
+    }
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(4.0), px(4.0), px(52.0), px(52.0)),
+            Color::srgb(0.2, 0.4, 0.8, 0.75),
+        )
+    ));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    scene.set_order(&[chunk]);
+    scene
+}
+
+#[cfg(feature = "perf-probe")]
+fn submit_clip_pixels(
+    renderer: &mut GpuRenderer,
+    scene: &ChunkStore,
+    frame: u32,
+    single: bool,
+) -> Vec<u8> {
+    crate::perf::gate::set_clip_precompose(single);
+    crate::perf::gate::set_clip_single_item(single);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame_plan = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    renderer
+        .submit_buffer(
+            FrameIndex::from_raw(frame),
+            buffer,
+            &mut frame_plan,
+            &mut timings,
+        )
+        .expect("submit");
+    renderer.readback().expect("readback").rgba8
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_single_clip_pso_is_pixel_identical_to_the_chain_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = ClipSingleItemReset;
+    for scene in [
+        clipped_rounded_scene(),
+        rounded_clip_scene(),
+        axis_cut_rounded_clip_scene(),
+        nested_rect_clip_scene(),
+    ] {
+        let chained = submit_clip_pixels(&mut renderer, &scene, 1, false);
+        let single = submit_clip_pixels(&mut renderer, &scene, 2, true);
+        assert_eq!(
+            single, chained,
+            "单条预合成 clip（新 PSO）与逐条链（旧 PSO）的像素必须逐字节一致"
         );
     }
 }

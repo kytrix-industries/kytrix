@@ -372,7 +372,7 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
             .to_owned(),
-        "clip 变体断言上传 clip 条目 = sentinel 1 + 真实链 9（container clip 1 + canvas clip 8）；真实 clip 深度精确 9，不用 >=9 的宽松阈值"
+        "clip 变体断言上传 clip 条目 >= sentinel 1 + 真实链 9（container clip 1 + canvas clip 8）；P3c-1b 起可预合成的 clip 状态会额外驻留单条条目，因此只对下界断言，链深仍由编码器 self_check 精确看守"
             .to_owned(),
         "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
             .to_owned(),
@@ -479,7 +479,7 @@ fn measure(
         let observed = last
             .clip_entries
             .ok_or(GateError::ClipObservationUnavailable { expected })?;
-        if observed != total {
+        if observed < total {
             return Err(GateError::ClipChainMismatch {
                 observed,
                 expected,

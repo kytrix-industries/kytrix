@@ -580,7 +580,8 @@ impl PsoVariant {
     const fn entry(self) -> &'static str {
         match self {
             Self::Solid => "ps_quad_solid",
-            Self::Rounded | Self::Shadow | Self::Clip => "ps_main",
+            Self::Clip => "ps_quad_clip",
+            Self::Rounded | Self::Shadow => "ps_main",
         }
     }
 
@@ -617,6 +618,7 @@ struct PsoVariantBudget {
 struct VariantEntryLoads {
     instance_reads_per_px: u32,
     clip_reads_per_px: u32,
+    clip_items_per_px: u32,
     uniform_reads_per_px: u32,
     texture_samples_per_px: u32,
     interpolant_bytes: u32,
@@ -643,16 +645,30 @@ fn variant_entry_loads(
 ) -> Result<VariantEntryLoads, String> {
     let entry = variant.entry();
     let entry_text = function_text(source, entry)?;
-    let clip_text = function_text(source, "clip_mask")?;
+    let clip_name = if entry_text.contains("clip_item_mask(") {
+        "clip_item_mask"
+    } else if entry_text.contains("clip_mask(") {
+        "clip_mask"
+    } else {
+        ""
+    };
+    let clip_text = if clip_name.is_empty() {
+        String::new()
+    } else {
+        function_text(source, clip_name)?
+    };
     let texture_samples = match source.language {
         Language::Glsl => entry_text.matches("texture(").count(),
         Language::Hlsl | Language::Metal => entry_text.matches("sample(").count(),
     };
     let uniform_reads = entry_text.matches("frame.").count() + entry_text.matches("draw.").count();
-    let clip_reads = if entry_text.contains("clip_mask(") {
-        clip_text.matches("clips[").count()
-    } else {
+    let clip_reads = clip_text.matches("clips[").count() as u32;
+    let clip_items = if clip_reads == 0 {
         0
+    } else if clip_text.contains("for(") || clip_text.contains("for (") {
+        max_clip_items(source)?
+    } else {
+        1
     };
     let interpolant_bytes = match variant {
         PsoVariant::Solid => {
@@ -662,11 +678,17 @@ fn variant_entry_loads(
     };
     Ok(VariantEntryLoads {
         instance_reads_per_px: entry_text.matches("instances[").count() as u32,
-        clip_reads_per_px: clip_reads as u32,
+        clip_reads_per_px: clip_reads,
+        clip_items_per_px: clip_items,
         uniform_reads_per_px: uniform_reads as u32,
         texture_samples_per_px: texture_samples as u32,
         interpolant_bytes,
     })
+}
+
+#[cfg(test)]
+fn max_clip_items(source: &ShaderSource) -> Result<u32, String> {
+    define_u32(source, "KYTRIX_MAX_CLIP_ITEMS")
 }
 
 #[cfg(test)]
@@ -1357,6 +1379,16 @@ fn shader_pixel_loads(source: &ShaderSource) -> Result<ShaderPixelLoads, String>
         Language::Glsl => entry_text.matches("texture(").count(),
         Language::Hlsl | Language::Metal => entry_text.matches("sample(").count(),
     };
+    let shading_samples = if entry_text.contains("shade_primitive(") {
+        let shading = function_text(source, "shade_primitive")?;
+        match source.language {
+            Language::Glsl => shading.matches("texture(").count(),
+            Language::Hlsl | Language::Metal => shading.matches("sample(").count(),
+        }
+    } else {
+        0
+    };
+    let texture_samples_per_px = texture_samples_per_px.saturating_add(shading_samples);
     let uniform_reads = entry_text.matches("frame.").count() + entry_text.matches("draw.").count();
     Ok(ShaderPixelLoads {
         gpu_primitive_bytes,
@@ -1852,6 +1884,57 @@ mod tests {
             budgets.iter().map(|budget| budget.bytes_px).max(),
             Some(64),
             "任一变体 ≤ 68"
+        );
+    }
+
+    #[test]
+    fn the_clip_variant_ps_reads_exactly_one_clip_entry() {
+        let source = current_shader_sources()
+            .into_iter()
+            .find(|source| source.language == Language::Hlsl)
+            .expect("HLSL 源码必须在清单里");
+        let model = pixel_loads(Language::Hlsl);
+        let loads = variant_entry_loads(&source, PsoVariant::Clip).expect("clip 片元必须可解析");
+        assert_eq!(loads.instance_reads_per_px, 1, "clip 变体仍读一次实例");
+        assert_eq!(loads.clip_reads_per_px, 1, "每像素只读一条 ClipEntry");
+        assert_eq!(loads.clip_items_per_px, 1, "预合成单条，不逐层循环");
+        let channel = loads
+            .clip_reads_per_px
+            .saturating_mul(loads.clip_items_per_px)
+            .saturating_mul(model.clip_entry_bytes);
+        assert_eq!(channel, 48, "clip 通道 = 1 × ClipEntry 48 B");
+        assert!(
+            channel <= CLIP_CHANNEL_BYTES,
+            "clip 通道 {channel} B/px 超过预算 {CLIP_CHANNEL_BYTES}"
+        );
+        let mutated = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                (
+                    "common.hlsl".to_owned(),
+                    include_str!("shaders/common.hlsl").to_owned(),
+                ),
+                (
+                    "quad.hlsl".to_owned(),
+                    include_str!("shaders/quad.hlsl").replace(
+                        "clip_item_mask(quad_world_px(p, input), (uint)p.params1.x)",
+                        "clip_mask(quad_world_px(p, input), (uint)p.params1.x, (uint)p.params1.w)",
+                    ),
+                ),
+            ],
+        );
+        let regressed =
+            variant_entry_loads(&mutated, PsoVariant::Clip).expect("变异后的源码必须可解析");
+        assert_eq!(
+            regressed.clip_items_per_px, model.max_clip_items,
+            "回到逐层链必须让 clip 项数变成 KYTRIX_MAX_CLIP_ITEMS"
+        );
+        let regressed_channel = regressed
+            .clip_items_per_px
+            .saturating_mul(model.clip_entry_bytes);
+        assert!(
+            regressed_channel > CLIP_CHANNEL_BYTES,
+            "反向门禁：逐层读 {regressed_channel} B/px 必须超预算"
         );
     }
 

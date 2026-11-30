@@ -87,7 +87,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 18] = [
+const CONTRACT_ANCHORS: [&str; 20] = [
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -106,6 +106,8 @@ const CONTRACT_ANCHORS: [&str; 18] = [
     "bytes_px(shadow) = 8 + 40 = 48",
     "bytes_px(clip) = 8 + 56 = 64",
     "任一 PSO 变体 ≤ 68 B/px",
+    "clip 变体 PSO",
+    "clip_item_mask",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [
@@ -140,9 +142,10 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 13] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 14] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
+    ("quad.hlsl", "ps_6_2", "ps_quad_clip", "quad_clip.ps.dxil"),
     ("quad.hlsl", "vs_6_2", "vs_quad_solid", "quad_solid.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_quad_solid", "quad_solid.ps.dxil"),
     ("quad.hlsl", "vs_6_2", "vs_run", "quad_run.vs.dxil"),

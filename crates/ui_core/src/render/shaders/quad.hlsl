@@ -42,12 +42,15 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     return o;
 }
 
-float4 ps_main(VsOut input) : SV_Target {
-    GpuPrimitive p = instances[input.instance];
+float2 quad_world_px(GpuPrimitive p, VsOut input) {
+    float2 half_size = max(p.bounds.zw, 0.0) * 0.5;
+    return input.local_px + p.bounds.xy + half_size;
+}
+
+float4 shade_primitive(GpuPrimitive p, VsOut input) {
     uint kind = (uint)p.params1.z;
 
     float2 half_size = max(p.bounds.zw, 0.0) * 0.5;
-    float2 world_px = input.local_px + p.bounds.xy + half_size;
 
     float4 color;
     if (kind == KYTRIX_KIND_GLYPH) {
@@ -80,8 +83,20 @@ float4 ps_main(VsOut input) : SV_Target {
             color += (p.color1 - fill * p.color1.a) * ring;
         }
     }
+    return color;
+}
 
-    color *= clip_mask(world_px, (uint)p.params1.x, (uint)p.params1.w);
+float4 ps_main(VsOut input) : SV_Target {
+    GpuPrimitive p = instances[input.instance];
+    float4 color = shade_primitive(p, input);
+    color *= clip_mask(quad_world_px(p, input), (uint)p.params1.x, (uint)p.params1.w);
+    return apply_gamma(color * input.alpha);
+}
+
+float4 ps_quad_clip(VsOut input) : SV_Target {
+    GpuPrimitive p = instances[input.instance];
+    float4 color = shade_primitive(p, input);
+    color *= clip_item_mask(quad_world_px(p, input), (uint)p.params1.x);
     return apply_gamma(color * input.alpha);
 }
 

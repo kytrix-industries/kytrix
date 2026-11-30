@@ -201,6 +201,10 @@ pub(crate) const CLIP_KIND_RECT: f32 = 1.0;
 
 pub(crate) const CLIP_KIND_ROUNDED: f32 = 2.0;
 
+pub(crate) const CLIP_FLAG_ROUNDED_APPROXIMATE: u32 = 1;
+
+pub(crate) const CLIP_SINGLE_ITEM_DEPTH: u32 = 1;
+
 #[cfg(any(debug_assertions, test))]
 pub(crate) const MAX_CLIP_ITEMS: f32 = 9.0;
 
@@ -249,6 +253,7 @@ pub(crate) struct ClipChain {
     kind: ClipKind,
     rect: [f32; 4],
     corner_radius: [f32; 4],
+    approximate: bool,
 }
 
 #[repr(C, align(16))]
@@ -273,10 +278,15 @@ impl ClipChain {
             meta: [
                 self.parent.map_or(0, |parent| parent.0),
                 self.kind.gpu(),
-                0,
+                u32::from(self.approximate) * CLIP_FLAG_ROUNDED_APPROXIMATE,
                 0,
             ],
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_approximate(self) -> bool {
+        self.approximate
     }
 }
 
@@ -354,6 +364,17 @@ pub(crate) fn scrolled_scissor(
         scissor[2].min(clip[2]),
         scissor[3].min(clip[3]),
     ])
+}
+
+fn clip_precompose() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::clip_precompose()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
 }
 
 fn run_bounds(instances: &[GpuPrimitive]) -> DeviceRect {
@@ -993,12 +1014,22 @@ struct RoundedClip {
     entry: ClipChainId,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ComposedClip {
+    kind: ClipKind,
+    rect: [f32; 4],
+    corner_radius: [f32; 4],
+    approximate: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ClipState {
     rect_aabb: [f32; 4],
     has_rect: bool,
     rect_entry: Option<ClipChainId>,
     rounded: SmallVec<[RoundedClip; 8]>,
+    composed: Option<ClipChainId>,
+    pending: bool,
 }
 
 impl ClipState {
@@ -1008,6 +1039,8 @@ impl ClipState {
             has_rect: false,
             rect_entry: None,
             rounded: SmallVec::new(),
+            composed: None,
+            pending: true,
         }
     }
 
@@ -1020,6 +1053,18 @@ impl ClipState {
             .last()
             .map(|clip| clip.entry)
             .or(self.rect_entry)
+    }
+
+    fn chain_head(&self) -> Option<ClipChainId> {
+        self.composed.or_else(|| self.top())
+    }
+
+    fn chain_depth(&self) -> usize {
+        if self.composed.is_some() {
+            usize::from(CLIP_SINGLE_ITEM_DEPTH as u8)
+        } else {
+            self.depth()
+        }
     }
 
     fn duplicate_rounded(&self, rect: [f32; 4], corner_radius: [f32; 4]) -> bool {
@@ -1036,6 +1081,104 @@ impl ClipState {
         }
         aabb
     }
+
+    fn composed_reference(&self) -> Option<ComposedClip> {
+        let mut aabb = self.rect_aabb;
+        let mut rect_bounded = self.has_rect;
+        for clip in &self.rounded {
+            aabb = intersect_aabb(aabb, rect_to_aabb(clip.rect));
+            rect_bounded = true;
+        }
+        if !rect_bounded {
+            return None;
+        }
+        let width = aabb[2] - aabb[0];
+        let height = aabb[3] - aabb[1];
+        if !(width > 0.0 && height > 0.0) {
+            return Some(ComposedClip {
+                kind: ClipKind::Rect,
+                rect: [aabb[0], aabb[1], width.max(0.0), height.max(0.0)],
+                corner_radius: [0.0; 4],
+                approximate: false,
+            });
+        }
+        let Some(innermost) = self.rounded.last() else {
+            return Some(ComposedClip {
+                kind: ClipKind::Rect,
+                rect: aabb_to_rect(aabb),
+                corner_radius: [0.0; 4],
+                approximate: false,
+            });
+        };
+        if self.rounded.len() > 1 {
+            return None;
+        }
+        let cover = aabb_to_rect(aabb);
+        compose_rounded_reference(cover, innermost.rect, innermost.corner_radius)
+    }
+}
+
+fn compose_rounded_reference(
+    cover: [f32; 4],
+    rect: [f32; 4],
+    radii: [f32; 4],
+) -> Option<ComposedClip> {
+    let rect_aabb = rect_to_aabb(rect);
+    let cover_aabb = rect_to_aabb(cover);
+    let width = cover_aabb[2] - cover_aabb[0];
+    let height = cover_aabb[3] - cover_aabb[1];
+    if !(width > 0.0 && height > 0.0) {
+        return Some(ComposedClip {
+            kind: ClipKind::Rect,
+            rect: [
+                cover_aabb[0],
+                cover_aabb[1],
+                width.max(0.0),
+                height.max(0.0),
+            ],
+            corner_radius: [0.0; 4],
+            approximate: false,
+        });
+    }
+    let left = cover_aabb[0] - rect_aabb[0];
+    let top = cover_aabb[1] - rect_aabb[1];
+    let right = rect_aabb[2] - cover_aabb[2];
+    let bottom = rect_aabb[3] - cover_aabb[3];
+    let edges = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    let limit = width.min(height) * 0.5;
+    let mut corner_radius = [0.0f32; 4];
+    let mut approximate = false;
+    for (corner, (along_x, along_y)) in edges.into_iter().enumerate() {
+        let radius = radii[corner];
+        if radius <= 0.0 {
+            continue;
+        }
+        if along_x == 0.0 && along_y == 0.0 {
+            if radius > limit {
+                return None;
+            }
+            corner_radius[corner] = radius;
+        } else if along_x >= radius || along_y >= radius {
+            continue;
+        } else {
+            let deviation = radius - along_x.min(along_y);
+            if deviation > 1.0 {
+                return None;
+            }
+            approximate = true;
+        }
+    }
+    let kind = if corner_radius.iter().all(|radius| *radius == 0.0) {
+        ClipKind::Rect
+    } else {
+        ClipKind::Rounded
+    };
+    Some(ComposedClip {
+        kind,
+        rect: [cover_aabb[0], cover_aabb[1], width, height],
+        corner_radius,
+        approximate,
+    })
 }
 
 fn intersect_aabb(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -1105,6 +1248,7 @@ const CLIP_SENTINEL: ClipChain = ClipChain {
     kind: ClipKind::Rect,
     rect: [0.0; 4],
     corner_radius: [0.0; 4],
+    approximate: false,
 };
 
 struct ChunkSet<'a> {
@@ -1117,7 +1261,7 @@ pub(crate) struct InstanceEncoder {
     buffer: InstanceBuffer,
     state: ClipState,
     saved: SmallVec<[ClipState; 8]>,
-    chains: ahash::HashMap<(u32, u32, [u32; 4], [u32; 4]), ClipChainId>,
+    chains: ahash::HashMap<(u32, u32, [u32; 4], [u32; 4], u32), ClipChainId>,
     colors: crate::paint::color::ResolveCache,
     scale: Option<DevicePixelRatio>,
     scratch: Vec<GpuPrimitive>,
@@ -1845,8 +1989,12 @@ impl InstanceEncoder {
                 entry.meta[1], expected,
                 "GpuClipEntry.meta.y 必须与覆盖率语义一致（1 = 矩形 scissor、2 = 圆角 AA）"
             );
-            debug_assert_eq!(entry.meta[2], 0, "ClipEntry.meta.zw 保留恒 0");
-            debug_assert_eq!(entry.meta[3], 0, "ClipEntry.meta.zw 保留恒 0");
+            debug_assert_eq!(
+                entry.meta[2] & !CLIP_FLAG_ROUNDED_APPROXIMATE,
+                0,
+                "ClipEntry.meta.z 只使用 rounded_approximate 位"
+            );
+            debug_assert_eq!(entry.meta[3], 0, "ClipEntry.meta.w 保留恒 0");
         }
         for segment in buffer.segments.iter().flatten() {
             for primitive in &buffer.instances[segment.start as usize..segment.end as usize] {
@@ -2193,7 +2341,7 @@ struct SegmentEncoder<'a> {
     clips: &'a mut Vec<ClipChain>,
     state: &'a mut ClipState,
     saved: &'a mut SmallVec<[ClipState; 8]>,
-    chains: &'a mut ahash::HashMap<(u32, u32, [u32; 4], [u32; 4]), ClipChainId>,
+    chains: &'a mut ahash::HashMap<(u32, u32, [u32; 4], [u32; 4], u32), ClipChainId>,
     scale: DevicePixelRatio,
     resolver: ColorResolver,
     colors: &'a mut crate::paint::color::ResolveCache,
@@ -2344,16 +2492,16 @@ impl SegmentEncoder<'_> {
                 aabb
             };
             self.state.has_rect = true;
-            self.rebuild_rect_chain();
         } else if !self.state.duplicate_rounded(rect, radii) {
             let parent = self.state.top();
-            let entry = self.chain_entry(parent, ClipKind::Rounded, rect, radii);
+            let entry = self.chain_entry(parent, ClipKind::Rounded, rect, radii, false);
             self.state.rounded.push(RoundedClip {
                 rect,
                 corner_radius: radii,
                 entry,
             });
         }
+        self.state.pending = true;
         let rounded_depth = self.state.rounded.len();
         if rounded_depth > usize::from(MAX_CLIP_DEPTH) {
             return Err(EngineError::ClipDepthExceeded {
@@ -2366,16 +2514,39 @@ impl SegmentEncoder<'_> {
 
     fn pop_clip(&mut self) {
         *self.state = self.saved.pop().unwrap_or_else(ClipState::unbounded);
+        self.state.pending = true;
     }
 
-    fn rebuild_rect_chain(&mut self) {
+    fn ensure_clip(&mut self) {
+        if !self.state.pending {
+            return;
+        }
+        self.state.pending = false;
+        self.rebuild_chain();
+    }
+
+    fn rebuild_chain(&mut self) {
+        if let Some(composed) = clip_precompose()
+            .then(|| self.state.composed_reference())
+            .flatten()
+        {
+            let entry = self.chain_entry(
+                None,
+                composed.kind,
+                composed.rect,
+                composed.corner_radius,
+                composed.approximate,
+            );
+            self.state.composed = Some(entry);
+            return;
+        }
         let rect_entry = if self.state.has_rect {
             let rect = aabb_to_rect(self.state.rect_aabb);
             debug_assert!(
                 rect.iter().all(|value| value.fract() == 0.0),
                 "矩形 clip 链的每条边必须是整数物理像素：{rect:?}"
             );
-            Some(self.chain_entry(None, ClipKind::Rect, rect, [0.0; 4]))
+            Some(self.chain_entry(None, ClipKind::Rect, rect, [0.0; 4], false))
         } else {
             None
         };
@@ -2386,10 +2557,11 @@ impl SegmentEncoder<'_> {
                 let clip = &self.state.rounded[index];
                 (clip.rect, clip.corner_radius)
             };
-            let entry = self.chain_entry(parent, ClipKind::Rounded, rect, radii);
+            let entry = self.chain_entry(parent, ClipKind::Rounded, rect, radii, false);
             self.state.rounded[index].entry = entry;
             parent = Some(entry);
         }
+        self.state.composed = None;
     }
 
     fn chain_entry(
@@ -2398,6 +2570,7 @@ impl SegmentEncoder<'_> {
         kind: ClipKind,
         rect: [f32; 4],
         corner_radius: [f32; 4],
+        approximate: bool,
     ) -> ClipChainId {
         debug_assert!(
             rect.iter().all(|value| value.fract() == 0.0),
@@ -2408,6 +2581,7 @@ impl SegmentEncoder<'_> {
             kind.gpu(),
             rect.map(f32::to_bits),
             corner_radius.map(f32::to_bits),
+            u32::from(approximate),
         );
         if let Some(existing) = self.chains.get(&key) {
             return *existing;
@@ -2418,17 +2592,18 @@ impl SegmentEncoder<'_> {
             kind,
             rect,
             corner_radius,
+            approximate,
         });
         self.chains.insert(key, id);
         id
     }
 
     fn clip_index(&self) -> f32 {
-        self.state.top().map_or(0, |id| id.0) as f32
+        self.state.chain_head().map_or(0, |id| id.0) as f32
     }
 
     fn clip_depth(&self) -> f32 {
-        self.state.depth() as f32
+        self.state.chain_depth() as f32
     }
 
     fn clip_aabb(&self) -> [f32; 4] {
@@ -2436,7 +2611,7 @@ impl SegmentEncoder<'_> {
     }
 
     fn clip_rect(&self) -> [f32; 4] {
-        if self.state.top().is_none() {
+        if self.state.chain_head().is_none() {
             return [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
         }
         aabb_to_rect(self.clip_aabb())
@@ -2472,6 +2647,7 @@ impl SegmentEncoder<'_> {
     ) {
         let registered = self.geometry_snapshot(id);
         let clip_aabb = self.clip_aabb();
+        self.ensure_clip();
         let clip_index = self.clip_index() as u32;
         let clip_rect = clip_aabb.map(f32::to_bits);
         let scope = self.chunk_scope.filter(|(scoped, _)| *scoped == id);
@@ -2560,6 +2736,7 @@ impl SegmentEncoder<'_> {
     }
 
     fn emit_quad(&mut self, quad: &crate::paint::primitive::Quad, offset: LogicalPoint) {
+        self.ensure_clip();
         let bounds = device_bounds(self.scale.to_device_rect(quad.bounds.translate(offset)));
         if bounds[2] <= 0.0 || bounds[3] <= 0.0 {
             return;
@@ -2610,6 +2787,7 @@ impl SegmentEncoder<'_> {
     }
 
     fn emit_shadow(&mut self, shadow: &crate::paint::primitive::Shadow, offset: LogicalPoint) {
+        self.ensure_clip();
         let bounds = self
             .scale
             .to_physical_rect(shadow.rect.translate(shadow.offset).translate(offset))
@@ -2639,6 +2817,7 @@ impl SegmentEncoder<'_> {
     }
 
     fn emit_image(&mut self, image: &crate::paint::primitive::Image, offset: LogicalPoint) {
+        self.ensure_clip();
         if image.bounds.is_empty() {
             return;
         }
@@ -2678,6 +2857,7 @@ impl SegmentEncoder<'_> {
         glyph: &crate::paint::primitive::PositionedGlyph,
         offset: LogicalPoint,
     ) {
+        self.ensure_clip();
         debug_assert!(
             u32::from(glyph.tile.page) < u32::from(crate::paint::atlas::MAX_GLYPH_PAGES),
             "glyph atlas tile page {} out of range (MAX_GLYPH_PAGES={})",
@@ -2725,6 +2905,7 @@ impl SegmentEncoder<'_> {
         glyphs: &[crate::paint::primitive::PositionedGlyph],
         offset: LogicalPoint,
     ) {
+        self.ensure_clip();
         let clip_rect = self.clip_rect();
         let quad_base = self.quads.len() as u32;
         let mut bounds = DeviceRect::default();
@@ -2869,6 +3050,121 @@ mod tests {
 
     fn scale() -> DevicePixelRatio {
         DevicePixelRatio::new(2.0).expect("合法 scale")
+    }
+
+    fn clipped_round_rect(rect: LogicalRect, radius: [f32; 4]) -> Encoded {
+        let scene = scene_with(move |scene, chunk| {
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect,
+                    corner_radius: radius.map(px),
+                },
+            );
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+        });
+        encode(&scene)
+    }
+
+    #[test]
+    fn an_axis_cut_through_the_straight_edge_precomposes_into_one_exact_item() {
+        let scene = scene_with(|scene, chunk| {
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(10.0, 10.0, 100.0, 100.0),
+                    corner_radius: [px(10.0); 4],
+                },
+            );
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(10.0, 10.0, 50.0, 100.0),
+                    corner_radius: [px(0.0); 4],
+                },
+            );
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+        });
+        let buffer = encode(&scene);
+        let instance = buffer.instances[0];
+        assert_eq!(instance.params1[3], 1.0, "预合成后链长为 1");
+        let entry = buffer.clips[instance.params1[0] as usize];
+        assert_eq!(entry.kind, ClipKind::Rounded);
+        assert_eq!(entry.parent, None);
+        assert_eq!(entry.rect, [20.0, 20.0, 100.0, 200.0]);
+        assert_eq!(entry.corner_radius, [20.0, 0.0, 0.0, 20.0]);
+        assert!(!entry.is_approximate(), "直边切割是可精确表达的");
+    }
+
+    #[test]
+    fn nested_rounded_clips_fall_back_to_the_clip_baked_chain() {
+        let scene = scene_with(|scene, chunk| {
+            for index in 0..2 {
+                push_clip(
+                    scene,
+                    chunk,
+                    ClipRect {
+                        rect: rect(index as f32, 1.0, 60.0, 40.0),
+                        corner_radius: [px(8.0); 4],
+                    },
+                );
+            }
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            for _ in 0..2 {
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            }
+        });
+        let buffer = encode(&scene);
+        let instance = buffer.instances[0];
+        assert_eq!(instance.params1[3], 2.0, "多层圆角走 ClipBaked 逐条链");
+        let head = buffer.clips[instance.params1[0] as usize];
+        assert!(head.parent.is_some(), "ClipBaked 链必须保留父项");
+    }
+
+    #[test]
+    fn a_cut_through_a_corner_square_falls_back_to_the_clip_baked_chain() {
+        let scene = scene_with(|scene, chunk| {
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(10.0, 10.0, 100.0, 100.0),
+                    corner_radius: [px(10.0); 4],
+                },
+            );
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(10.0, 12.5, 100.0, 97.5),
+                    corner_radius: [px(0.0); 4],
+                },
+            );
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+        });
+        let buffer = encode(&scene);
+        let instance = buffer.instances[0];
+        assert_eq!(
+            instance.params1[3], 2.0,
+            "切进圆角方块的矩形无法精确预合成 ⇒ ClipBaked"
+        );
+    }
+
+    #[test]
+    fn a_rect_clip_deeper_than_a_single_corner_radius_stays_exact() {
+        let outer = clipped_round_rect(rect(10.0, 10.0, 100.0, 100.0), [10.0; 4]);
+        let outer_entry = outer.clips[outer.instances[0].params1[0] as usize];
+        assert_eq!(outer.instances[0].params1[3], 1.0);
+        assert_eq!(outer_entry.corner_radius, [20.0; 4]);
+        assert!(!outer_entry.is_approximate());
     }
 
     #[test]
@@ -3368,21 +3664,15 @@ mod tests {
         let rounded_instance = rounded_buffer.instances[0];
         let rounded_head = ClipChainId(rounded_instance.params1[0] as u32);
         assert_eq!(
-            rounded_instance.params1[3], 2.0,
-            "矩形 + 圆角两层都要参与 AA"
+            rounded_instance.params1[3], 1.0,
+            "矩形被圆角覆盖时预合成为单条，AA 只乘一次"
         );
         let rect_root = rect_buffer.clips[rect_head.index()];
         let rounded_root = rounded_buffer.clips[rounded_head.index()];
         assert_eq!(rounded_root.kind, ClipKind::Rounded);
-        let rounded_scissor = rounded_root.parent.expect("圆角项挂在矩形项下面");
-        assert_eq!(
-            rounded_buffer.clips[rounded_scissor.index()].kind,
-            ClipKind::Rect
-        );
-        assert_eq!(
-            rect_root.rect,
-            rounded_buffer.clips[rounded_scissor.index()].rect
-        );
+        assert_eq!(rounded_root.parent, None, "预合成单条是链根");
+        assert_eq!(rounded_root.corner_radius, [4.0; 4]);
+        assert_eq!(rect_root.rect, rounded_root.rect);
 
         for pixel in [(59.5f32, 30.5f32), (30.5, 59.5), (0.5, 30.5), (30.5, 0.5)] {
             let straight = clip_coverage(&rect_buffer.clips, rect_head, pixel);
@@ -3652,25 +3942,24 @@ mod tests {
         let head_id = ClipChainId(instance.params1[0] as u32);
         let head = buffer.clips[head_id.index()];
         assert_eq!(head.kind, ClipKind::Rounded);
-        let root_id = head.parent.expect("圆角项挂在矩形项下面");
-        assert_eq!(buffer.clips[root_id.index()].kind, ClipKind::Rect);
+        assert_eq!(head.parent, None, "预合成单条不挂父项");
+        assert_eq!(instance.params1[3], 1.0, "预合成后链长为 1");
         let mut uploaded = Vec::new();
         buffer.write_clips_gpu(&mut uploaded);
-        assert_eq!(uploaded.len(), 3, "哨兵 + 矩形 + 圆角");
+        assert_eq!(
+            uploaded.len(),
+            2,
+            "哨兵 + 预合成单条（可预合成时不建旧逐条链）"
+        );
         assert_eq!(
             uploaded[0].meta,
             [0, CLIP_KIND_RECT as u32, 0, 0],
             "哨兵项 meta"
         );
         assert_eq!(
-            uploaded[root_id.index()].meta,
-            [0, CLIP_KIND_RECT as u32, 0, 0],
-            "矩形项（链根）的 meta：parent = 0、kind = RECT"
-        );
-        assert_eq!(
             uploaded[head_id.index()].meta,
-            [root_id.index() as u32, CLIP_KIND_ROUNDED as u32, 0, 0],
-            "圆角项的 meta：parent = 矩形项、kind = ROUNDED"
+            [0, CLIP_KIND_ROUNDED as u32, 0, 0],
+            "预合成圆角项的 meta：parent = 0、kind = ROUNDED、无近似位"
         );
     }
 

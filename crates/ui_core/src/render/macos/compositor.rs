@@ -568,6 +568,14 @@ impl GpuRenderer {
                 glyph_quads: payload.drawn_quads(),
                 solid_draws: 0,
                 #[cfg(feature = "perf-probe")]
+                clip_draws: 0,
+                #[cfg(feature = "perf-probe")]
+                clip_baked_draws: 0,
+                #[cfg(feature = "perf-probe")]
+                clipped_px: 0,
+                #[cfg(feature = "perf-probe")]
+                approximate_clips: 0,
+                #[cfg(feature = "perf-probe")]
                 instance_bytes_uploaded: upload.instance_bytes,
                 #[cfg(feature = "perf-probe")]
                 glyph_run_bytes_uploaded: upload.glyph_run_bytes,

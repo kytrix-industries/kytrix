@@ -480,6 +480,21 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 * **门禁**：`shader_contract` 的 `PsoVariant` 预算断言（solid ≤8 / rounded ≤32 / shadow ≤48 / clip ≤64 / 任一 ≤68）
   + solid 片元 0 storage 读的源码静态断言；`gpu_gate` 的 `solid` 4K 场景在 WARP 上 ≤1.1× 同覆盖 `quad` 场景。
 
+### clip 变体 PSO（P3c-1b，`quad.hlsl`）
+
+CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`（纯矩形取交是精确的；单条圆角项按「保守矩形 + 逐角半径」吸附，
+不可能安全表达的链回退 `ClipBaked` 走 `ps_main` 的逐条链）。预合成后需要一个只读**一条** `ClipEntry` 的片元变体：
+
+| 项 | 约定 |
+|---|---|
+| 入口 | `vs_main` + `ps_quad_clip`（先 `shade_primitive` 出颜色，再乘 `clip_item_mask(world_px, clip_index)`），独立 `quad_clip` PSO |
+| 选择条件 | 该 `FrameOp::Instances` 批次的**每个实例** `params1.w <= 1`（`0` = 无裁剪、`1` = 单条预合成）；任一实例 `params1.w > 1`（`ClipBaked`）整段回退 `ps_main` 的逐条链 |
+| 取数 | `clip_item_mask` **只读 1 条** `ClipEntry`（48 B）：矩形项 = 像素精确 scissor，圆角项 = 一次 `aa_coverage(sd_rounded_rect)`；**不循环、不读 `meta.x`（parent）** |
+| 预合成标记 | `ClipEntry.meta.z` 的 bit0 = `rounded_approximate`（触发时该条条目与旧逐条链的像素差 ≤1 px）；`meta.z` 其它位恒 0，`meta.w` 恒 0 |
+| 像素等价 | `params1.w <= 1` 的实例在 `ps_main`（逐条链，链长 ≤1）与 `ps_quad_clip` 下**逐字节相同**；`ClipBaked` 批次仍走 `ps_main`，像素与 P3c-1a 逐字节一致 |
+| 平台轴 | Windows D3D12 启用 `quad_clip` PSO；mac/Linux 仍用 `ps_main` 的逐条链（预合成后的链长多为 1，语义等价） |
+| bytes/px | clip 通道 = **1 × `ClipEntry` = 48 B**（≤ 通道预算 56）；变体 = `base 8 + 56 = 64`（P3c 目标口径）；实例 SRV 的 128 B 由 P5 插值器化收敛 |
+
 ## 8. 图集采样
 
 | 项         | 约定                                                                                                                                           |
