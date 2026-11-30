@@ -403,7 +403,7 @@ fn pick(
             tree.note_hit_test_skip();
             return None;
         }
-        for child in slot.children().iter().rev() {
+        for child in tree.children(node).iter().rev() {
             let Ok(child_slot) = tree.get(*child) else {
                 continue;
             };

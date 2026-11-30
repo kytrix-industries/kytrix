@@ -41,11 +41,7 @@ impl<'a> Probe<'a> {
             Selector::Path(segments) => {
                 let mut current = self.tree.root();
                 for segment in segments {
-                    let children = self
-                        .tree
-                        .get(current)
-                        .map(|target| target.children().to_vec())
-                        .unwrap_or_default();
+                    let children = self.tree.children(current).to_vec();
                     current = children
                         .into_iter()
                         .find(|child| self.tree.debug_id(*child) == Some(*segment))?;

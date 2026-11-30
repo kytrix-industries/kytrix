@@ -637,7 +637,7 @@ impl Fixture {
                     .foreground
                     .expect("the cell text binds a foreground colour");
             }
-            stack.extend(target.children().iter().copied());
+            stack.extend(tree.children(node).iter().copied());
         }
         panic!("row {row} column {column} has a text node");
     }

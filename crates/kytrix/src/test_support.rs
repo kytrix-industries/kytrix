@@ -86,9 +86,7 @@ impl Harness {
         let mut stack = vec![tree.root()];
         while let Some(node) = stack.pop() {
             nodes.push(node);
-            if let Ok(entry) = tree.get(node) {
-                stack.extend(entry.children().iter().rev().copied());
-            }
+            stack.extend(tree.children(node).iter().rev().copied());
         }
         nodes
     }
@@ -183,8 +181,8 @@ impl Harness {
             {
                 return candidate;
             }
-            if let Ok(entry) = tree.get(candidate) {
-                stack.extend(entry.children().iter().rev().copied());
+            if tree.get(candidate).is_ok() {
+                stack.extend(tree.children(candidate).iter().rev().copied());
             }
         }
         node
@@ -209,14 +207,10 @@ impl Harness {
             return Vec::new();
         };
         let tree = self.tree();
-        tree.get(node)
-            .map(|node| {
-                node.children()
-                    .iter()
-                    .filter_map(|child| tree.get(*child).ok().map(|child| child.layout().bounds))
-                    .collect()
-            })
-            .unwrap_or_default()
+        tree.children(node)
+            .iter()
+            .filter_map(|child| tree.get(*child).ok().map(|child| child.layout().bounds))
+            .collect()
     }
     pub(crate) fn texts_under(&self, debug_id: &str) -> Vec<SmolStr> {
         let Some(root) = self.node(debug_id) else {
@@ -230,7 +224,7 @@ impl Harness {
                 if let ui_core::node::tree::NodeKind::Text(content) = entry.kind() {
                     texts.push(content.text.clone());
                 }
-                stack.extend(entry.children().iter().rev().copied());
+                stack.extend(tree.children(node).iter().rev().copied());
             }
         }
         texts
@@ -1512,9 +1506,7 @@ mod tests {
         let child_ids = |harness: &Harness| {
             let tree = harness.tree();
             let root = tree.root();
-            tree.get(root)
-                .expect("the window has a root")
-                .children()
+            tree.children(root)
                 .iter()
                 .filter_map(|child| tree.debug_id(*child).map(SmolStr::from))
                 .collect::<Vec<_>>()

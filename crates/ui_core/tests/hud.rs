@@ -383,9 +383,7 @@ fn the_hud_stays_above_the_fixed_popup_root() {
         .window(window)
         .expect("窗口")
         .tree()
-        .get(root)
-        .expect("根")
-        .children()
+        .children(root)
         .to_vec();
     let popup_root = test
         .probe()

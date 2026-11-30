@@ -199,9 +199,7 @@ pub(crate) fn taffy_style(tree: &NodeTree, node: NodeId) -> &taffy::Style<SmolSt
 }
 
 pub(crate) fn taffy_children(tree: &NodeTree, node: NodeId) -> &[NodeId] {
-    tree.arena
-        .get(node)
-        .map_or(&[], |target| target.children.as_slice())
+    tree.children(node)
 }
 
 pub(crate) fn taffy_cache(tree: &mut NodeTree, node: NodeId) -> &mut taffy::Cache {
@@ -330,7 +328,7 @@ pub(crate) fn place_subtree(
     };
     let abs = LogicalRect::from_origin_size(reference + local.origin, local.size);
     let old = target.layout;
-    let children = target.children.clone();
+    let child_count = tree.children(node).len();
     let changed = abs != old.bounds;
     let fresh = target.laid_out_epoch == epoch;
     if hidden {
@@ -374,7 +372,8 @@ pub(crate) fn place_subtree(
     } else {
         tree.hoisted.get(&node).cloned().unwrap_or_default()
     };
-    for child in children.iter().copied() {
+    for index in 0..child_count {
+        let child = tree.children(node)[index];
         if tree.is_out_of_flow(child)
             && tree.layout_override_of(child).is_none()
             && !children_hidden
@@ -391,8 +390,8 @@ pub(crate) fn place_subtree(
     }
 
     let mut union = hit_envelope(tree, node, abs);
-    for child in children.iter().copied() {
-        union = union.union(subtree_bounds(tree, child));
+    for index in 0..child_count {
+        union = union.union(subtree_bounds(tree, tree.children(node)[index]));
     }
     for child in &hoisted {
         union = union.union(subtree_bounds(tree, *child));
@@ -448,10 +447,9 @@ fn expand_hoisted_ancestors(tree: &mut NodeTree) {
             continue;
         };
         let base = target.layout.bounds;
-        let children = target.children.clone();
         let mut union = base;
-        for child in children {
-            union = union.union(subtree_bounds(tree, child));
+        for index in 0..tree.children(current).len() {
+            union = union.union(subtree_bounds(tree, tree.children(current)[index]));
         }
         let union = hit_envelope(tree, current, union);
         store_subtree_bounds(tree, current, union);
@@ -466,10 +464,9 @@ pub(crate) fn recompute_bounds_upwards(tree: &mut NodeTree, from: NodeId) {
             return;
         };
         let base = target.layout.bounds;
-        let children = target.children.clone();
         let mut union = base;
-        for child in children {
-            union = union.union(subtree_bounds(tree, child));
+        for index in 0..tree.children(current).len() {
+            union = union.union(subtree_bounds(tree, tree.children(current)[index]));
         }
         let union = hit_envelope(tree, current, union);
         let cached = subtree_bounds(tree, current);
@@ -503,12 +500,12 @@ pub(crate) fn recompute_subtree_bounds(tree: &mut NodeTree) {
     let root = tree.root;
     let mut stack: Vec<(NodeId, bool)> = vec![(root, false)];
     while let Some((node, visited)) = stack.pop() {
-        let Some(target) = tree.arena.get(node) else {
+        if tree.arena.get(node).is_none() {
             continue;
-        };
+        }
         if !visited {
             stack.push((node, true));
-            for child in target.children().iter().rev() {
+            for child in tree.children(node).iter().rev() {
                 stack.push((*child, false));
             }
             continue;
@@ -517,8 +514,7 @@ pub(crate) fn recompute_subtree_bounds(tree: &mut NodeTree) {
             .arena
             .get(node)
             .map_or(LogicalRect::default(), |target| target.layout.bounds);
-        let children = tree.arena.get(node).map(|target| target.children());
-        for child in children.unwrap_or_default() {
+        for child in tree.children(node) {
             let index = child.index() as usize;
             if let Some(bounds) = tree.subtree_bounds.get(index) {
                 union = union.union(*bounds);

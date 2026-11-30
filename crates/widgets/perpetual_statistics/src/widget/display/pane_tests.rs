@@ -1519,17 +1519,14 @@ fn children_of(fixture: &Fixture, parent: &str) -> Vec<String> {
     let tree = fixture.harness.tree();
     let mut stack = vec![tree.root()];
     while let Some(node) = stack.pop() {
-        let Ok(target) = tree.get(node) else {
-            continue;
-        };
         if tree.debug_id(node) == Some(parent) {
-            return target
-                .children()
+            return tree
+                .children(node)
                 .iter()
                 .map(|child| tree.debug_id(*child).unwrap_or_default().to_owned())
                 .collect();
         }
-        stack.extend(target.children().iter().copied());
+        stack.extend(tree.children(node).iter().copied());
     }
     panic!("no node with the debug id `{parent}`");
 }
@@ -1537,13 +1534,10 @@ fn children_of(fixture: &Fixture, parent: &str) -> Vec<String> {
 fn node_under(cx: &mut widget::cx::WidgetCx<'_>, parent: NodeId, id: &str) -> bool {
     let mut stack = vec![parent];
     while let Some(node) = stack.pop() {
-        let Ok(target) = cx.tree().get(node) else {
-            continue;
-        };
         if cx.tree().debug_id(node) == Some(id) {
             return true;
         }
-        stack.extend(target.children().iter().copied());
+        stack.extend(cx.tree().children(node).iter().copied());
     }
     false
 }
@@ -1561,7 +1555,7 @@ fn texts(fixture: &Fixture, parent: NodeId) -> String {
             text.push(' ');
             continue;
         }
-        stack.extend(target.children().iter().copied());
+        stack.extend(tree.children(node).iter().copied());
     }
     text
 }

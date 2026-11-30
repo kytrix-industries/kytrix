@@ -397,7 +397,7 @@ impl IndicatorPanel {
             return Ok(());
         };
         let window = cx.window();
-        let children: Vec<NodeId> = cx.tree().get(content)?.children().to_vec();
+        let children: Vec<NodeId> = cx.tree().children(content).to_vec();
         for child in children {
             let _ = cx.app_mut().remove_node(window, child);
         }

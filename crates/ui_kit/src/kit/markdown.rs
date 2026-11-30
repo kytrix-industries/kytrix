@@ -140,7 +140,10 @@ impl MarkdownNode {
             return false;
         };
         let tree = target.tree_mut();
-        let Ok(children) = tree.get(self.root).map(|node| node.children().to_vec()) else {
+        let Ok(children) = tree
+            .get(self.root)
+            .map(|_| tree.children(self.root).to_vec())
+        else {
             return false;
         };
         for child in children {

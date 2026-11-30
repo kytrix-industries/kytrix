@@ -683,8 +683,7 @@ fn choose_directory(
 
 fn child_nodes(app: &App, window: WindowId, parent: NodeId) -> Vec<NodeId> {
     app.window(window)
-        .and_then(|target| target.tree().get(parent).ok())
-        .map(|entry| entry.children().to_vec())
+        .map(|target| target.tree().children(parent).to_vec())
         .unwrap_or_default()
 }
 

@@ -2443,9 +2443,7 @@ mod tests {
             .expect("the harness window")
             .tree();
         let child = tree
-            .get(face)
-            .expect("the face box exists")
-            .children()
+            .children(face)
             .first()
             .copied()
             .expect("the face box holds the picture");

@@ -2983,7 +2983,7 @@ mod ui_tests {
                 .window_mut(self.window)
                 .expect("窗口")
                 .tree_mut();
-            let mut order = tree.get(root).expect("根").children().to_vec();
+            let mut order = tree.children(root).to_vec();
             order.retain(|child| *child != node);
             order.insert(0, node);
             tree.reorder_children(root, &order).expect("重排主树");
@@ -3285,8 +3285,7 @@ mod ui_tests {
                 if matches!(target.kind(), NodeKind::Text(_)) {
                     return Some(node);
                 }
-                target
-                    .children()
+                tree.children(node)
                     .iter()
                     .find_map(|child| walk(tree, *child))
             }
@@ -3812,9 +3811,7 @@ mod ui_tests {
             if tree.debug_id(node).is_some_and(|id| id.ends_with(suffix)) {
                 return tree.get(node).expect("节点").style().clip;
             }
-            if let Ok(entry) = tree.get(node) {
-                stack.extend(entry.children().iter().copied());
-            }
+            stack.extend(tree.children(node).iter().copied());
         }
         panic!("找不到节点 {suffix}");
     }

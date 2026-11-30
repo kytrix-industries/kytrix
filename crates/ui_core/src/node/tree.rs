@@ -1,4 +1,5 @@
 mod arena;
+mod children;
 mod content;
 mod dirty;
 mod image;
@@ -16,7 +17,11 @@ use std::{fmt, sync::Arc};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use self::{content::TextSlot, layout::LayoutStats};
+use self::{
+    children::{ChildRange, ChildrenArena},
+    content::TextSlot,
+    layout::LayoutStats,
+};
 #[cfg(test)]
 use crate::text::ShapedLine;
 use crate::{
@@ -185,7 +190,7 @@ pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
 pub struct Node {
     id: NodeId,
     parent: Option<NodeId>,
-    children: Vec<NodeId>,
+    children: ChildRange,
     kind: NodeKind,
     canvas_generation: u32,
     style: Box<Style>,
@@ -313,11 +318,6 @@ impl Node {
     }
 
     #[must_use]
-    pub fn children(&self) -> &[NodeId] {
-        &self.children
-    }
-
-    #[must_use]
     pub fn damage(&self) -> LogicalRect {
         self.damage
     }
@@ -433,6 +433,7 @@ pub struct PaintCounters {
 pub struct NodeTree {
     arena: Arena<Node>,
     root: NodeId,
+    child_arena: ChildrenArena,
     window: Option<crate::window::WindowId>,
     hit_test_skips: std::cell::Cell<u64>,
     layout_cache: ahash::HashMap<NodeId, taffy::Cache>,
@@ -532,6 +533,65 @@ impl NodeTree {
 
     pub fn get(&self, node: NodeId) -> Result<&Node, EngineError> {
         arena::get(self, node)
+    }
+    #[must_use]
+    pub fn children(&self, node: NodeId) -> &[NodeId] {
+        self.arena
+            .get(node)
+            .map_or(&[], |target| self.child_arena.slice(target.children))
+    }
+    pub(crate) fn push_child(&mut self, parent: NodeId, child: NodeId) {
+        self.compact_children_if_needed();
+        let NodeTree {
+            arena, child_arena, ..
+        } = self;
+        if let Some(node) = arena.get_mut(parent) {
+            child_arena.push(&mut node.children, child);
+        }
+    }
+    pub(crate) fn insert_child_at(&mut self, parent: NodeId, index: usize, child: NodeId) {
+        self.compact_children_if_needed();
+        let NodeTree {
+            arena, child_arena, ..
+        } = self;
+        if let Some(node) = arena.get_mut(parent) {
+            child_arena.insert(&mut node.children, index, child);
+        }
+    }
+    pub(crate) fn detach_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        let NodeTree {
+            arena, child_arena, ..
+        } = self;
+        let Some(node) = arena.get_mut(parent) else {
+            return false;
+        };
+        child_arena.remove(&mut node.children, child)
+    }
+    pub(crate) fn replace_children(&mut self, parent: NodeId, order: &[NodeId]) {
+        self.compact_children_if_needed();
+        let NodeTree {
+            arena, child_arena, ..
+        } = self;
+        if let Some(node) = arena.get_mut(parent) {
+            child_arena.replace(&mut node.children, order);
+        }
+    }
+    pub(crate) fn release_children(&mut self, node: NodeId) {
+        let NodeTree {
+            arena, child_arena, ..
+        } = self;
+        if let Some(target) = arena.get_mut(node) {
+            child_arena.release(&mut target.children);
+        }
+    }
+    pub(crate) fn compact_children_if_needed(&mut self) {
+        if !self.child_arena.needs_compaction() {
+            return;
+        }
+        let NodeTree {
+            arena, child_arena, ..
+        } = self;
+        child_arena.compact(arena.values_mut().map(|node| &mut node.children));
     }
     pub(crate) fn insert_child(
         &mut self,

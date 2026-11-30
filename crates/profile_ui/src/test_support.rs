@@ -737,9 +737,7 @@ impl Harness {
             if tree.debug_id(node).is_some_and(|id| id.starts_with(prefix)) {
                 found.push(node);
             }
-            if let Ok(entry) = tree.get(node) {
-                stack.extend(entry.children().iter().rev().copied());
-            }
+            stack.extend(tree.children(node).iter().rev().copied());
         }
         found
     }
@@ -755,9 +753,7 @@ impl Harness {
             if let Some(id) = tree.debug_id(node) {
                 ids.push(SmolStr::new(id));
             }
-            if let Ok(entry) = tree.get(node) {
-                stack.extend(entry.children().iter().rev().copied());
-            }
+            stack.extend(tree.children(node).iter().rev().copied());
         }
 
         ids
@@ -777,7 +773,7 @@ impl Harness {
             if let NodeKind::Text(content) = entry.kind() {
                 lines.push(content.text.clone());
             }
-            stack.extend(entry.children().iter().rev().copied());
+            stack.extend(tree.children(current).iter().rev().copied());
         }
 
         lines.join("\n")

@@ -861,7 +861,7 @@ impl CollectionSemanticsCache {
 fn build_table_index(tree: &NodeTree, table: NodeId) -> TableIndex {
     let mut index = TableIndex::default();
     let mut next_row = 0usize;
-    let mut stack: Vec<NodeId> = children_of(tree, table).iter().rev().copied().collect();
+    let mut stack: Vec<NodeId> = tree.children(table).iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
         if let Some(slot) = tree.virtual_slot(node) {
             let row_window = slot
@@ -903,7 +903,7 @@ fn build_table_index(tree: &NodeTree, table: NodeId) -> TableIndex {
         if logical_a11y_parent(tree, node) == Some(table) {
             index.children.push(node);
         }
-        stack.extend(children_of(tree, node).iter().rev().copied());
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     index.row_count = (next_row > 0).then_some(next_row);
     index.column_count = index
@@ -921,7 +921,7 @@ fn build_row_entry(tree: &NodeTree, row: NodeId, index: usize) -> RowEntry {
         children: Vec::new(),
         column_of: ahash::HashMap::default(),
     };
-    let mut stack: Vec<NodeId> = children_of(tree, row).iter().rev().copied().collect();
+    let mut stack: Vec<NodeId> = tree.children(row).iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
         match declared_role(tree, node) {
             Some(A11yRole::Cell | A11yRole::ColumnHeader | A11yRole::RowHeader) => {
@@ -936,14 +936,15 @@ fn build_row_entry(tree: &NodeTree, row: NodeId, index: usize) -> RowEntry {
         if logical_a11y_parent(tree, node) == Some(row) {
             entry.children.push(node);
         }
-        stack.extend(children_of(tree, node).iter().rev().copied());
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     entry
 }
 
 fn build_tree_index(tree: &NodeTree, root: NodeId) -> TreeIndex {
     let mut index = TreeIndex::default();
-    let mut stack: Vec<(NodeId, NodeId)> = children_of(tree, root)
+    let mut stack: Vec<(NodeId, NodeId)> = tree
+        .children(root)
         .iter()
         .rev()
         .map(|child| (*child, root))
@@ -967,7 +968,7 @@ fn build_tree_index(tree: &NodeTree, root: NodeId) -> TreeIndex {
                 logical_parent
             }
         };
-        for child in children_of(tree, node).iter().rev() {
+        for child in tree.children(node).iter().rev() {
             stack.push((*child, next_parent));
         }
     }
@@ -1366,11 +1367,11 @@ fn logical_physical_children(
     node: NodeId,
     context: &A11yBuildContext<'_>,
 ) -> Vec<NodeId> {
-    let mut children = Vec::with_capacity(children_of(tree, node).len());
-    let mut stack: Vec<NodeId> = children_of(tree, node).iter().rev().copied().collect();
+    let mut children = Vec::with_capacity(tree.children(node).len());
+    let mut stack: Vec<NodeId> = tree.children(node).iter().rev().copied().collect();
     while let Some(child) = stack.pop() {
         if tree.hit_focus_skip(child) == crate::node::tree::HitFocusSkip::Container {
-            stack.extend(children_of(tree, child).iter().rev().copied());
+            stack.extend(tree.children(child).iter().rev().copied());
             continue;
         }
         if effective_a11y_parent(tree, child, patch_child(tree, child), context) == Some(node) {
@@ -1407,10 +1408,6 @@ fn hidden_by_skipped_ancestors(tree: &NodeTree, node: NodeId, a11y_parent: Optio
         cursor = target.parent();
     }
     false
-}
-
-fn children_of(tree: &NodeTree, node: NodeId) -> &[NodeId] {
-    tree.get(node).map_or(&[], |target| target.children())
 }
 
 fn hidden_outside_modal_scope(tree: &NodeTree, node: NodeId, context: &A11yPopupContext) -> bool {
@@ -1551,7 +1548,7 @@ fn derive_table_semantics(
 fn cell_sibling_index(tree: &NodeTree, node: NodeId) -> Option<usize> {
     let parent = tree.get(node).ok()?.parent()?;
     let mut index = 0usize;
-    for child in children_of(tree, parent) {
+    for child in tree.children(parent) {
         if *child == node {
             return Some(index);
         }
@@ -1587,10 +1584,8 @@ pub(crate) fn collect_subtree(tree: &NodeTree, root: NodeId, out: &mut SmallVec<
             continue;
         }
         out.push(current);
-        if let Ok(target) = tree.get(current) {
-            for child in target.children().iter().rev() {
-                stack.push(*child);
-            }
+        for child in tree.children(current).iter().rev() {
+            stack.push(*child);
         }
     }
 }

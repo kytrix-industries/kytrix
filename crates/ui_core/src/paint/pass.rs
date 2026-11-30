@@ -643,9 +643,9 @@ fn paint_node(
         return Ok(());
     };
     for index in 0..output.child_count {
-        let child = match context.tree.get(node) {
-            Ok(target) => target.children()[index],
-            Err(_) => break,
+        let child = match context.tree.children(node).get(index) {
+            Some(child) => *child,
+            None => break,
         };
         paint_node(context, child, false, clip, output.child)?;
     }
@@ -1086,7 +1086,7 @@ fn collect_order_lanes(tree: &NodeTree, root: NodeId, out: &mut Vec<LaneId>) {
             continue;
         }
         out.extend(target.lanes().iter().copied());
-        for child in target.children().iter().rev() {
+        for child in tree.children(node).iter().rev() {
             stack.push(*child);
         }
     }
@@ -1149,7 +1149,7 @@ fn pre_order_cmp(tree: &NodeTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
         return Ordering::Greater;
     }
     let parent = path_a[common - 1];
-    let children = tree.get(parent).map_or(&[][..], |target| target.children());
+    let children = tree.children(parent);
     let index_a = children
         .iter()
         .position(|child| *child == path_a[common])
@@ -1167,7 +1167,7 @@ fn insertion_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> usize 
         let Some(parent) = tree.get(cursor).ok().and_then(|target| target.parent()) else {
             return order.len();
         };
-        let children = tree.get(parent).map_or(&[][..], |target| target.children());
+        let children = tree.children(parent);
         let Some(index) = children.iter().position(|child| *child == cursor) else {
             return order.len();
         };
@@ -1192,7 +1192,7 @@ fn first_lane_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> Optio
                 return Some(position);
             }
         }
-        for child in target.children().iter().rev() {
+        for child in tree.children(node).iter().rev() {
             stack.push(*child);
         }
     }
@@ -1249,7 +1249,7 @@ fn hide_subtree(
         let Ok(target) = context.tree.get(node) else {
             return;
         };
-        let children: SmallVec<[NodeId; 4]> = target.children().iter().copied().collect();
+        let children: SmallVec<[NodeId; 4]> = context.tree.children(node).iter().copied().collect();
         let mut damage_rect = target
             .damage()
             .union(target.layout().bounds)

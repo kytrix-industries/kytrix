@@ -709,7 +709,7 @@ mod tests {
         tree.set_layout_for_test(container, layout_box(0.0, 0.0, 300.0, 200.0));
         for (index, child) in children.iter().enumerate() {
             tree.set_layout_for_test(*child, layout_box(0.0, index as f32 * 40.0, 100.0, 40.0));
-            let grandchild = tree.get(*child).expect("子节点存在").children()[0];
+            let grandchild = tree.children(*child)[0];
             tree.set_layout_for_test(grandchild, layout_box(10.0, 10.0, 20.0, 20.0));
         }
         tree.recompute_subtree_bounds();

@@ -138,11 +138,7 @@ fn touch_subtree(
                 touched += 1;
             }
         }
-        let child = tree
-            .arena
-            .get(current)
-            .and_then(|target| target.children().get(cursor))
-            .copied();
+        let child = tree.children(current).get(cursor).copied();
         match child {
             Some(child) => {
                 if let Some(entry) = stack.last_mut() {

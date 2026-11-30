@@ -54,11 +54,7 @@ fn tree_of(app: &TestApp) -> &NodeTree {
 }
 
 fn children(app: &TestApp, node: NodeId) -> Vec<NodeId> {
-    tree_of(app)
-        .get(node)
-        .expect("node alive")
-        .children()
-        .to_vec()
+    tree_of(app).children(node).to_vec()
 }
 
 fn texts(app: &TestApp, root: NodeId) -> Vec<TextContent> {
@@ -70,7 +66,7 @@ fn texts(app: &TestApp, root: NodeId) -> Vec<TextContent> {
         if let NodeKind::Text(content) = entry.kind() {
             found.push(content.as_ref().clone());
         }
-        stack.extend(entry.children().iter().rev().copied());
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     found
 }
@@ -81,7 +77,7 @@ fn node_count(app: &TestApp, root: NodeId) -> usize {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         count += 1;
-        stack.extend(tree.get(node).expect("node alive").children());
+        stack.extend(tree.children(node));
     }
     count
 }
@@ -535,7 +531,7 @@ fn first_text_color(app: &TestApp, root: NodeId) -> ui_core::paint::color::Color
         if let NodeKind::Text(content) = entry.kind() {
             return content.style.color;
         }
-        stack.extend(entry.children().iter().rev().copied());
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     panic!("the markdown subtree has no text node");
 }
@@ -627,14 +623,7 @@ fn nodes_with_id(app: &TestApp, root: NodeId, id: &str) -> Vec<NodeId> {
         if tree.debug_id(node) == Some(id) {
             found.push(node);
         }
-        stack.extend(
-            tree.get(node)
-                .expect("node alive")
-                .children()
-                .iter()
-                .rev()
-                .copied(),
-        );
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     found
 }
@@ -1839,12 +1828,11 @@ fn the_markdown_tree_leaves_no_numbered_block_ids() {
     let tree = tree_of(&app);
     let mut stack = vec![node.root()];
     while let Some(current) = stack.pop() {
-        let entry = tree.get(current).expect("node alive");
         if let Some(id) = tree.debug_id(current) {
             assert!(!id.starts_with("MARKDOWN_BLOCK"), "{id}");
             assert!(!id.starts_with("MARKDOWN_BLANK"), "{id}");
         }
-        stack.extend(entry.children());
+        stack.extend(tree.children(current));
     }
 }
 

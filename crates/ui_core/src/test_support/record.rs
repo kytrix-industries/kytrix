@@ -182,7 +182,7 @@ pub(crate) fn capture(
             if let Some(lane) = target.lane() {
                 lane_nodes.insert(lane, node);
             }
-            stack.extend(target.children().iter().rev().copied());
+            stack.extend(tree.children(node).iter().rev().copied());
         }
     }
     let mut reused_lanes = Vec::new();

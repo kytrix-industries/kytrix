@@ -302,9 +302,7 @@ mod tests {
 
         let tree = harness.tree();
         let canvas = tree
-            .get(parent)
-            .expect("the placeholder container exists")
-            .children()
+            .children(parent)
             .iter()
             .any(|child| matches!(tree.get(*child).expect("child").kind(), NodeKind::Canvas(_)));
 

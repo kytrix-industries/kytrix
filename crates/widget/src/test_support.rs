@@ -431,7 +431,7 @@ impl WidgetTestApp {
             if matches!(tree.get(current).expect("node").kind(), NodeKind::Canvas(_)) {
                 return true;
             }
-            stack.extend(tree.get(current).expect("node").children().iter().copied());
+            stack.extend(tree.children(current).iter().copied());
         }
         false
     }
@@ -509,14 +509,7 @@ impl WidgetTestApp {
             {
                 return Some(current);
             }
-            stack.extend(
-                tree.get(current)
-                    .expect("node")
-                    .children()
-                    .iter()
-                    .rev()
-                    .copied(),
-            );
+            stack.extend(tree.children(current).iter().rev().copied());
         }
         None
     }
@@ -565,7 +558,7 @@ impl WidgetTestApp {
             {
                 return true;
             }
-            stack.extend(target.children().iter().copied());
+            stack.extend(tree.children(current).iter().copied());
         }
         false
     }
@@ -577,7 +570,7 @@ impl WidgetTestApp {
         let mut stack = vec![tree.root()];
         while let Some(current) = stack.pop() {
             count += 1;
-            stack.extend(tree.get(current).expect("node").children().iter().copied());
+            stack.extend(tree.children(current).iter().copied());
         }
         count
     }
@@ -590,7 +583,7 @@ impl WidgetTestApp {
             if let NodeKind::Text(content) = target.kind() {
                 texts.push(content.text.to_string());
             }
-            stack.extend(target.children().iter().rev().copied());
+            stack.extend(tree.children(current).iter().rev().copied());
         }
     }
 }

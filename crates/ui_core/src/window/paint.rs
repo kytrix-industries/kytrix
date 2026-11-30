@@ -820,8 +820,8 @@ mod tests {
             while let Some(node) = stack.pop() {
                 indices.insert(node, next);
                 next += 1;
-                if let Ok(target) = tree.get(node) {
-                    stack.extend(target.children().iter().rev().copied());
+                if tree.get(node).is_ok() {
+                    stack.extend(tree.children(node).iter().rev().copied());
                 }
             }
             indices
@@ -837,17 +837,17 @@ mod tests {
             let mut lanes = Vec::new();
             let mut stack = vec![tree.root()];
             while let Some(node) = stack.pop() {
-                if let Ok(target) = tree.get(node) {
-                    if let Some(lane) = target.lane() {
-                        let index = indices[&node];
-                        lane_nodes.insert(lane, index);
-                        let primitives = scene
-                            .lane_primitives(lane)
-                            .map_or_else(Vec::new, <[Primitive]>::to_vec);
-                        lanes.push((index, primitives, scene.lane_scroll(lane)));
-                    }
-                    stack.extend(target.children().iter().rev().copied());
+                if let Ok(target) = tree.get(node)
+                    && let Some(lane) = target.lane()
+                {
+                    let index = indices[&node];
+                    lane_nodes.insert(lane, index);
+                    let primitives = scene
+                        .lane_primitives(lane)
+                        .map_or_else(Vec::new, <[Primitive]>::to_vec);
+                    lanes.push((index, primitives, scene.lane_scroll(lane)));
                 }
+                stack.extend(tree.children(node).iter().rev().copied());
             }
             lanes.sort_by_key(|entry| entry.0);
             let drawn: Vec<usize> = scene
@@ -1027,16 +1027,12 @@ mod tests {
                                 .window(fixture.window)
                                 .expect("窗口")
                                 .tree()
-                                .get(root)
-                                .expect("根")
-                                .children()[0];
+                                .children(root)[0];
                             let target = app
                                 .window(fixture.window)
                                 .expect("窗口")
                                 .tree()
-                                .get(panel)
-                                .expect("panel")
-                                .children()[index];
+                                .children(panel)[index];
                             let _ = app.request_node_repaint(fixture.window, target);
                         }
                     }

@@ -812,7 +812,7 @@ mod tests {
         if let ui_core::node::tree::NodeKind::Text(content) = target.kind() {
             out.insert(content.text.to_string());
         }
-        for child in target.children() {
+        for child in tree.children(node) {
             collect_texts(tree, *child, out);
         }
     }

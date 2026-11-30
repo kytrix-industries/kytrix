@@ -1386,12 +1386,7 @@ fn reordering_a_subtree_stays_incremental_and_damages_its_extent() {
         .expect("top");
     frame_once(&mut app, window);
     assert_eq!(
-        app.window(window)
-            .expect("window")
-            .tree()
-            .get(root)
-            .expect("root")
-            .children()[1],
+        app.window(window).expect("window").tree().children(root)[1],
         top,
         "前置条件：top 在绘制序末尾"
     );
@@ -1414,12 +1409,7 @@ fn reordering_a_subtree_stays_incremental_and_damages_its_extent() {
     let record = latest_record(&app, window);
     assert!(!record.damage_full, "重排子树不得整帧");
     assert_eq!(
-        app.window(window)
-            .expect("window")
-            .tree()
-            .get(root)
-            .expect("root")
-            .children()[1],
+        app.window(window).expect("window").tree().children(root)[1],
         bottom,
         "重排后 bottom 必须在绘制序末尾"
     );

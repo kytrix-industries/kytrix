@@ -1740,7 +1740,7 @@ mod tests {
                     .foreground
                     .expect("the text binds a foreground colour");
             }
-            stack.extend(target.children().iter().copied());
+            stack.extend(tree.children(current).iter().copied());
         }
         panic!("the cell has a text node");
     }
@@ -1756,7 +1756,7 @@ mod tests {
             {
                 found.push(foreground);
             }
-            stack.extend(target.children().iter().copied());
+            stack.extend(tree.children(current).iter().copied());
         }
         found
     }
@@ -1770,7 +1770,7 @@ mod tests {
             if let Some(background) = target.style_patch().background {
                 found.push(background);
             }
-            stack.extend(target.children().iter().copied());
+            stack.extend(tree.children(current).iter().copied());
         }
         found
     }
@@ -3067,9 +3067,7 @@ mod tests {
 
         let order = harness
             .tree()
-            .get(left)
-            .expect("the left group exists")
-            .children()
+            .children(left)
             .iter()
             .filter_map(|child| harness.tree().debug_id(*child))
             .collect::<Vec<_>>();

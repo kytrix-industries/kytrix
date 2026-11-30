@@ -696,7 +696,7 @@ fn text_colors(app: &App, window: WindowId, root: NodeId) -> Vec<(Color, Option<
         if let NodeKind::Text(content) = entry.kind() {
             colors.push((content.style.color, entry.style_patch().foreground));
         }
-        stack.extend(entry.children().iter().rev().copied());
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     colors
 }
@@ -4096,9 +4096,7 @@ fn find_debug_id(app: &App, window: WindowId, debug_id: &str) -> Option<NodeId> 
         if tree.debug_id(node) == Some(debug_id) {
             return Some(node);
         }
-        if let Ok(entry) = tree.get(node) {
-            stack.extend(entry.children().iter().rev().copied());
-        }
+        stack.extend(tree.children(node).iter().rev().copied());
     }
     None
 }
@@ -4107,7 +4105,7 @@ fn menu_metrics(app: &App, window: WindowId) -> Option<(usize, f32, f32)> {
     let viewport = find_debug_id(app, window, "gallery.menu:panel:list:viewport")?;
     let children = {
         let tree = app.window(window)?.tree();
-        tree.get(viewport).ok()?.children().len()
+        tree.children(viewport).len()
     };
     let handle = app.scroll_handle(window, viewport)?;
     let content = app.scroll_state(&handle)?.content.height;
@@ -4124,7 +4122,7 @@ fn picker_metrics(app: &App, window: WindowId, picker: &ColorPicker) -> (bool, O
     let children =
         find_debug_id(app, window, "gallery.color-picker:panel.content").and_then(|node| {
             let tree = app.window(window)?.tree();
-            Some(tree.get(node).ok()?.children().len())
+            Some(tree.children(node).len())
         });
     (open, children)
 }

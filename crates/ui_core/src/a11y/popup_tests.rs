@@ -299,9 +299,7 @@ fn a_popup_chain_nests_the_a11y_tree_and_keeps_the_physical_tree_flat() {
         .window(window)
         .expect("window")
         .tree()
-        .get(popup_root)
-        .expect("popup root")
-        .children()
+        .children(popup_root)
         .to_vec();
     assert_eq!(
         physical,
@@ -967,9 +965,7 @@ fn a_modal_dialog_and_its_inner_popup_accept_at_actions() {
         .window(window)
         .expect("window")
         .tree()
-        .get(select_node)
-        .expect("select content")
-        .children()[0];
+        .children(select_node)[0];
     let item_id = a11y_id(&snapshot, item);
     action::dispatch(
         app.app_mut(),
@@ -1217,9 +1213,7 @@ fn a_cross_channel_a11y_parent_cycle_falls_back_to_the_physical_parent() {
         .window(window)
         .expect("window")
         .tree()
-        .get(second_node)
-        .expect("second content")
-        .children()[0];
+        .children(second_node)[0];
     app.app_mut()
         .set_popup_a11y(
             first,
@@ -1336,9 +1330,7 @@ fn at_dismiss_closes_the_popup_that_owns_the_target() {
         .window(window)
         .expect("window")
         .tree()
-        .get(first_node)
-        .expect("first content")
-        .children()[0];
+        .children(first_node)[0];
     let mut second_spec = spec(item, A11yRole::Menu, "二级");
     second_spec.parent = Some(first);
     second_spec.a11y.expanded_of = Some(item);
@@ -1792,9 +1784,7 @@ fn a_declared_active_descendant_is_projected_updated_and_cleared() {
         .window(window)
         .expect("window")
         .tree()
-        .get(content)
-        .expect("content")
-        .children()
+        .children(content)
         .to_vec();
     let (first, second) = (children[0], children[1]);
     let base = PopupA11y {

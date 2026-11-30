@@ -1340,7 +1340,7 @@ mod tests {
             "前置条件：焦点节点不在本批 nodes 里"
         );
         assert_eq!(
-            tree.get(focus).expect("focus row").children().len(),
+            tree.children(focus).len(),
             1,
             "前置条件：焦点节点必须带一个未交付子节点"
         );

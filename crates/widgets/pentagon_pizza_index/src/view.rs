@@ -2159,9 +2159,7 @@ mod tests {
     fn built_control_key(harness: &WidgetTestApp, parent: NodeId, before: &[NodeId]) -> SmolStr {
         let wrapper = harness
             .tree()
-            .get(parent)
-            .expect("the header row exists")
-            .children()
+            .children(parent)
             .iter()
             .find(|child| !before.contains(child))
             .copied()
@@ -2178,12 +2176,7 @@ mod tests {
     }
 
     fn children_of(harness: &WidgetTestApp, parent: NodeId) -> Vec<NodeId> {
-        harness
-            .tree()
-            .get(parent)
-            .expect("the header row exists")
-            .children()
-            .to_vec()
+        harness.tree().children(parent).to_vec()
     }
 
     #[test]

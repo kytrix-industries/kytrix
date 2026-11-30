@@ -324,7 +324,7 @@ mod tests {
                 mounted.kind()
             );
             assert!(
-                mounted.children().is_empty(),
+                tree.children(node).is_empty(),
                 "品牌是图片叶子，不能挂子节点"
             );
         }

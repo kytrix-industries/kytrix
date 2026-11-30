@@ -1,7 +1,11 @@
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{HitFocusSkip, LayoutBox, Node, NodeKind, NodeSpec, NodeTree, layout::LayoutStats};
+use super::{
+    HitFocusSkip, LayoutBox, Node, NodeKind, NodeSpec, NodeTree,
+    children::{ChildRange, ChildrenArena},
+    layout::LayoutStats,
+};
 use crate::{
     error::EngineError,
     event::Action,
@@ -29,7 +33,7 @@ pub(crate) fn new() -> NodeTree {
     let root = arena.insert_with(|id| Node {
         id,
         parent: None,
-        children: Vec::new(),
+        children: ChildRange::default(),
         kind: NodeKind::Box,
         canvas_generation: 0,
         style: Box::new(root_style),
@@ -68,6 +72,7 @@ pub(crate) fn new() -> NodeTree {
     NodeTree {
         arena,
         root,
+        child_arena: ChildrenArena::new(),
         window: None,
         hit_test_skips: std::cell::Cell::new(0),
         layout_cache: ahash::HashMap::default(),
@@ -242,7 +247,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     let id = tree.arena.insert_with(move |id| Node {
         id,
         parent: None,
-        children: Vec::new(),
+        children: ChildRange::default(),
         kind,
         canvas_generation: 0,
         style: Box::new(style),
@@ -359,9 +364,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         node.parent = Some(parent);
     }
     let position = child_insert_position(tree, parent);
-    if let Some(node) = tree.arena.get_mut(parent) {
-        node.children.insert(position, id);
-    }
+    tree.insert_child_at(parent, position, id);
     match tree.arena.get(id).map(Node::kind) {
         Some(NodeKind::Geometry(geometry)) => tree.bind_geometry_node(*geometry, id),
         Some(NodeKind::Canvas(canvas)) => {
@@ -391,9 +394,7 @@ pub(crate) fn append_child(
     }
 
     if let Some(old_parent) = tree.get(child)?.parent {
-        if let Some(p) = tree.arena.get_mut(old_parent) {
-            p.children.retain(|existing| *existing != child);
-        }
+        tree.detach_child(old_parent, child);
         tree.mark_structure(old_parent);
         tree.mark_subtree_paint(child);
     }
@@ -402,9 +403,7 @@ pub(crate) fn append_child(
         node.parent = Some(parent);
     }
     let position = child_insert_position(tree, parent);
-    if let Some(node) = tree.arena.get_mut(parent) {
-        node.children.insert(position, child);
-    }
+    tree.insert_child_at(parent, position, child);
     if !tree.scroll_containers.is_empty()
         && tree
             .scroll_containers
@@ -418,18 +417,16 @@ pub(crate) fn append_child(
 }
 
 fn child_insert_position(tree: &NodeTree, parent: NodeId) -> usize {
-    let Some(parent_node) = tree.arena.get(parent) else {
-        return 0;
-    };
+    let children = tree.children(parent);
     if parent != tree.root() || tree.paint_tail.is_empty() {
-        return parent_node.children.len();
+        return children.len();
     }
-    let mut position = parent_node.children.len();
+    let mut position = children.len();
     while position > 0
         && tree
             .paint_tail
             .iter()
-            .any(|tail| *tail == parent_node.children[position - 1])
+            .any(|tail| *tail == children[position - 1])
     {
         position -= 1;
     }
@@ -445,10 +442,8 @@ pub(crate) fn pin_tail_child(tree: &mut NodeTree, node: NodeId) {
     if !tree.paint_tail.contains(&node) {
         tree.paint_tail.push(node);
     }
-    if let Some(root) = tree.arena.get_mut(tree.root) {
-        root.children.retain(|existing| *existing != node);
-        root.children.push(node);
-    }
+    tree.detach_child(tree.root, node);
+    tree.push_child(tree.root, node);
     tree.mark_structure(tree.root);
     tree.mark_order_dirty();
     tree.mark_a11y(tree.root);
@@ -460,7 +455,8 @@ pub(crate) fn reorder_children(
     parent: NodeId,
     order: &[NodeId],
 ) -> Result<(), EngineError> {
-    let current = tree.get(parent)?.children().to_vec();
+    tree.get(parent)?;
+    let current = tree.children(parent).to_vec();
     if order.len() != current.len() {
         return Err(EngineError::NodeSpecInvalid {
             parent,
@@ -498,9 +494,8 @@ pub(crate) fn reorder_children(
     }
     if let Some(node) = tree.arena.get_mut(parent) {
         node.damage = node.damage.union(damage);
-        node.children.clear();
-        node.children.extend_from_slice(order);
     }
+    tree.replace_children(parent, order);
     if order.iter().any(|child| !tree.is_out_of_flow(*child)) {
         tree.invalidate_layout(parent);
     }
@@ -537,9 +532,7 @@ pub(crate) fn remove(
         .get(node)?
         .parent
         .expect("non-root node always has a parent");
-    if let Some(p) = tree.arena.get_mut(parent) {
-        p.children.retain(|existing| *existing != node);
-    }
+    tree.detach_child(parent, node);
     let parent_own = tree
         .scroll_slot(parent)
         .map_or(LogicalPoint::ZERO, |slot| slot.offset);
@@ -552,12 +545,12 @@ pub(crate) fn remove(
         scroll_extras.push(extra);
         #[cfg(feature = "test-support")]
         tree.note_scanned(current);
-        if let Some(target) = tree.arena.get(current) {
+        if tree.arena.get(current).is_some() {
             let child_extra = extra
                 + tree
                     .scroll_slot(current)
                     .map_or(LogicalPoint::ZERO, |slot| slot.offset);
-            for child in target.children.iter().rev() {
+            for child in tree.children(current).iter().rev() {
                 stack.push((*child, child_extra));
             }
         }
@@ -672,6 +665,7 @@ pub(crate) fn remove(
         if let Some(scope) = retired_scope {
             tree.retired_scopes.push((*id, scope));
         }
+        tree.release_children(*id);
         if let Some(target) = tree.arena.remove(*id)
             && let Some(deps) = target.deps
             && !deps.is_empty()
@@ -709,6 +703,7 @@ pub(crate) fn remove(
     tree.dirty_a11y.shrink_stale();
     tree.dirty_settle.shrink_stale();
     tree.moved_nodes.shrink_stale();
+    tree.compact_children_if_needed();
     tree.mark_structure(parent);
     super::layout::recompute_bounds_upwards(tree, parent);
     Ok(detached)

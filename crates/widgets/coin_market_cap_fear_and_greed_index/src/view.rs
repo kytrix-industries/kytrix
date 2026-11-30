@@ -1213,11 +1213,7 @@ fn date_text(row: Option<&CoinMarketCapFearAndGreedIndexRow>) -> SmolStr {
 }
 
 fn replace_children(cx: &mut WidgetCx<'_>, parent: NodeId) -> Result<(), EngineError> {
-    let children = cx
-        .tree()
-        .get(parent)
-        .map(|target| target.children().to_vec())
-        .unwrap_or_default();
+    let children = cx.tree().children(parent).to_vec();
     for child in children {
         remove_own_node(cx, child)?;
     }

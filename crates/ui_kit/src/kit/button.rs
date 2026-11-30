@@ -467,7 +467,7 @@ mod tests {
         let harness = harness(|button| button.icon(IconKind::Check).large());
         let window = harness.app.window_id();
         let tree = harness.app.app().window(window).expect("window").tree();
-        let children = tree.get(harness.node).expect("node").children();
+        let children = tree.children(harness.node);
         assert_eq!(children.len(), 2, "图标 + 文字");
         assert!(matches!(
             tree.get(children[0]).expect("icon").kind(),
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(bounds.size.height, px(40.0), "大号按钮高 40");
         let window = harness.app.window_id();
         let tree = harness.app.app().window(window).expect("window").tree();
-        let children = tree.get(harness.node).expect("node").children();
+        let children = tree.children(harness.node);
         let icon_style = tree.get(children[0]).expect("icon").style();
         assert_eq!(
             icon_style.inner().size.width,
@@ -513,7 +513,7 @@ mod tests {
             let harness = harness(configure);
             let window = harness.app.window_id();
             let tree = harness.app.app().window(window).expect("window").tree();
-            let children = tree.get(harness.node).expect("node").children();
+            let children = tree.children(harness.node);
             tree.get(children[0])
                 .expect("icon")
                 .style()

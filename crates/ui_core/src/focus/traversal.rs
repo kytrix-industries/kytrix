@@ -58,7 +58,7 @@ fn collect(tree: &NodeTree, node: NodeId, out: &mut Vec<NodeId>) {
     if target.focus() == FocusBehavior::Tab {
         out.push(node);
     }
-    for child in target.children() {
+    for child in tree.children(node) {
         collect(tree, *child, out);
     }
 }
@@ -247,9 +247,8 @@ fn path(tree: &NodeTree, node: NodeId) -> Option<SmallVec<[usize; 16]>> {
         let Some(parent) = target.parent() else {
             break;
         };
-        let parent_node = tree.get(parent).ok()?;
-        let index = parent_node
-            .children()
+        let index = tree
+            .children(parent)
             .iter()
             .position(|child| *child == cursor)?;
         indices.push(index);
@@ -375,10 +374,10 @@ fn collect_entries(
     first: &mut Option<NodeId>,
     last: &mut Option<NodeId>,
 ) {
-    let Ok(target) = window.tree().get(node) else {
+    if window.tree().get(node).is_err() {
         return;
-    };
-    for child in target.children() {
+    }
+    for child in window.tree().children(node) {
         let Ok(child_node) = window.tree().get(*child) else {
             continue;
         };

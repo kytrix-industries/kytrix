@@ -2897,20 +2897,12 @@ fn closing_a_popup_with_a_roving_list_restores_the_trigger_focus() {
         .entry(id)
         .expect("entry")
         .node;
-    let list = app
-        .window(window)
-        .expect("window")
-        .tree()
-        .get(content)
-        .expect("content")
-        .children()[0];
+    let list = app.window(window).expect("window").tree().children(content)[0];
     let rows = app
         .window(window)
         .expect("window")
         .tree()
-        .get(list)
-        .expect("roving list")
-        .children()
+        .children(list)
         .to_vec();
     assert_eq!(
         app.focus(window).node,

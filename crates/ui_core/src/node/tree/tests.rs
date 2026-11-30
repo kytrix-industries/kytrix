@@ -17,9 +17,9 @@ use crate::{
 };
 
 #[cfg(target_os = "linux")]
-const NODE_SIZE_BASELINE: usize = 328;
+const NODE_SIZE_BASELINE: usize = 320;
 #[cfg(not(target_os = "linux"))]
-const NODE_SIZE_BASELINE: usize = 336;
+const NODE_SIZE_BASELINE: usize = 328;
 
 fn boxed(tree: &mut NodeTree, parent: NodeId) -> NodeId {
     NodeBuilder::boxed().build(tree, parent).expect("挂载成功")
@@ -287,15 +287,15 @@ fn node_and_handle_sizes() {
     );
     assert_eq!(
         node_size, NODE_SIZE_BASELINE,
-        "Node 尺寸基线: {node_size} B（上限 336 B：冷字段必须装箱，见 R03-3；X5 起多 lane 集合占 24 B；\
-         E13 的组不透明度戳 `paint_opacity` +4 B ⇒ 补齐到 336 B，**已无余量**，后续加字段须先装箱搬走冷字段；\
-         Linux 的 wayland-backend 启用 smallvec/union ⇒ 少 8 B 为 328 B）"
+        "Node 尺寸基线: {node_size} B（children 改为 12 B 的 ChildRange 取代 24 B 的 Vec 后 336 → 328 B；\
+         上限 328 B：冷字段必须装箱，后续加字段须先装箱搬走冷字段；\
+         Linux 的 wayland-backend 启用 smallvec/union ⇒ 少 8 B 为 320 B）"
     );
     assert_eq!(
         size_of::<crate::text::TextContent>(),
         112,
         "TextContent 的尺寸基线（v2.1 E2 的 `runs: Option<Box<ThinSlice>>` +8；E2b 的归一化诊断 \
-         计数 +8。`NodeKind::Text` 装箱持有 TextContent ⇒ Node 336 B（Linux 328 B），上限 336 B）"
+         计数 +8。`NodeKind::Text` 装箱持有 TextContent ⇒ Node 328 B（Linux 320 B），上限 328 B）"
     );
     assert_eq!(
         size_of::<Option<NodeId>>(),
@@ -501,7 +501,7 @@ fn remove_marks_parent_structure() {
         "父是 auto 链 → 必须冒泡到根"
     );
     assert!(
-        tree.get(parent).expect("存在").children().is_empty(),
+        tree.children(parent).is_empty(),
         "被移除的子树必须从父的 children 里摘掉"
     );
 }
@@ -1137,7 +1137,7 @@ fn reorder_children_rejects_a_non_permutation() {
             "{bad:?}"
         );
     }
-    assert_eq!(tree.get(parent).expect("parent").children(), &[a, b]);
+    assert_eq!(tree.children(parent), &[a, b]);
 }
 
 #[test]
@@ -1153,7 +1153,7 @@ fn reorder_children_updates_order_without_a_structure_epoch() {
 
     tree.reorder_children(parent, &[c, a, b]).expect("reorder");
 
-    assert_eq!(tree.get(parent).expect("parent").children(), &[c, a, b]);
+    assert_eq!(tree.children(parent), &[c, a, b]);
     assert_eq!(tree.structure_epoch, epoch, "reorder 不触发结构 epoch");
     assert!(tree.take_order_dirty(), "reorder 必须请求仅顺序重建");
     assert!(!tree.take_order_dirty(), "顺序重建标志只消费一次");
@@ -1441,4 +1441,300 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
         )
         .expect("paint state");
     assert!(!state.reusable, "scale 变化必须破坏复用键");
+}
+
+#[test]
+fn child_range_costs_twelve_bytes_per_node() {
+    assert_eq!(
+        size_of::<super::children::ChildRange>(),
+        12,
+        "ChildRange = start/len/cap 三个 u32（capacity 随节点走；段头 capacity 需要 NodeSlot 的 4 B 边，属 P3a-2）"
+    );
+}
+
+#[test]
+fn ten_thousand_appends_grow_the_arena_geometrically() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let mut ids = Vec::with_capacity(10_000);
+    for _ in 0..10_000 {
+        ids.push(boxed(&mut tree, root));
+    }
+
+    assert_eq!(tree.children(root), ids.as_slice(), "追加顺序 = 段内顺序");
+    let (slots, dead, relocations) = tree.child_arena.arena_stats();
+    assert_eq!(dead, 0, "纯追加不产生空洞（尾部段原位扩容）");
+    assert!(
+        slots <= 2 * ids.len(),
+        "几何增长：10k 追加的槽位数 {slots} 必须是 O(n)"
+    );
+    assert_eq!(
+        relocations, 0,
+        "尾部段的追加不拷贝、不重定位 ⇒ 单次追加摊还 O(1)"
+    );
+}
+
+#[test]
+fn inserting_a_middle_child_leaves_other_segments_untouched() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let mut parents = Vec::with_capacity(64);
+    let mut kids: Vec<Vec<NodeId>> = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let parent = boxed(&mut tree, root);
+        parents.push(parent);
+        kids.push((0..32).map(|_| boxed(&mut tree, parent)).collect());
+    }
+    let (slots_before, _, relocations_before) = tree.child_arena.arena_stats();
+
+    let moved = kids[7][3];
+    tree.detach_child(parents[7], moved);
+    tree.insert_child_at(parents[7], 1, moved);
+
+    let (slots_after, _, relocations_after) = tree.child_arena.arena_stats();
+    assert_eq!(
+        relocations_after, relocations_before,
+        "段内中插只做 memmove，不申请新段"
+    );
+    assert_eq!(slots_after, slots_before);
+    assert_eq!(tree.children(parents[7]).len(), 32);
+    assert_eq!(tree.children(parents[7])[1], moved);
+    assert_eq!(tree.children(parents[7])[0], kids[7][0]);
+    assert_eq!(tree.children(parents[7])[2], kids[7][1]);
+    for (index, parent) in parents.iter().enumerate() {
+        if index != 7 {
+            assert_eq!(
+                tree.children(*parent),
+                kids[index].as_slice(),
+                "其它父的段不得变化"
+            );
+        }
+    }
+}
+
+#[test]
+fn removing_a_subtree_frees_its_segment_and_compaction_reclaims_the_holes() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let victim = boxed(&mut tree, root);
+    let kept = boxed(&mut tree, root);
+    for _ in 0..8_000 {
+        boxed(&mut tree, victim);
+    }
+    let kept_kids: Vec<NodeId> = (0..8).map(|_| boxed(&mut tree, kept)).collect();
+
+    tree.remove(victim).expect("卸载子树");
+
+    assert!(tree.children(victim).is_empty(), "被移除节点不得留下子段");
+    assert_eq!(tree.children(kept), kept_kids.as_slice());
+    let (slots_after_remove, dead_after_remove, _) = tree.child_arena.arena_stats();
+    assert_eq!(
+        dead_after_remove, 0,
+        "释放 8k 边超过抖动阈值 ⇒ 必须在结构帧内压缩，空洞清零"
+    );
+    assert!(
+        slots_after_remove <= 16,
+        "压缩后槽位数必须回落到存活边数（实际 {slots_after_remove}）"
+    );
+
+    let appended = boxed(&mut tree, root);
+    let (slots, dead, _) = tree.child_arena.arena_stats();
+    assert!(dead <= 8, "压缩后的唯一空洞来自本次重新分配（实际 {dead}）");
+    assert!(slots <= 24, "槽位数保持 O(存活边数)（实际 {slots}）");
+    assert_eq!(tree.children(root), &[kept, appended]);
+    assert_eq!(tree.children(kept), kept_kids.as_slice());
+}
+
+#[test]
+fn reordering_children_rewrites_the_segment_in_place() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let parent = boxed(&mut tree, root);
+    let a = boxed(&mut tree, parent);
+    let b = boxed(&mut tree, parent);
+    let c = boxed(&mut tree, parent);
+    let (slots_before, _, relocations_before) = tree.child_arena.arena_stats();
+
+    tree.reorder_children(parent, &[c, a, b]).expect("重排");
+
+    let (slots_after, _, relocations_after) = tree.child_arena.arena_stats();
+    assert_eq!(relocations_after, relocations_before, "重排必须原位写入");
+    assert_eq!(slots_after, slots_before);
+    assert_eq!(tree.children(parent), &[c, a, b]);
+    assert_eq!(tree.dfs_ids(), vec![root, parent, c, a, b]);
+}
+
+#[test]
+fn pinned_tail_children_stay_last_and_new_children_insert_before_them() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let a = boxed(&mut tree, root);
+    let b = boxed(&mut tree, root);
+
+    super::arena::pin_tail_child(&mut tree, a);
+
+    assert_eq!(tree.children(root), &[b, a], "尾部固定项必须移到末尾");
+    let c = boxed(&mut tree, root);
+    assert_eq!(
+        tree.children(root),
+        &[b, c, a],
+        "新子节点必须插到尾部固定项之前（popup 依赖该语义）"
+    );
+
+    super::arena::pin_tail_child(&mut tree, a);
+    assert_eq!(tree.children(root), &[b, c, a], "重复固定不得产生重复项");
+    let moved = boxed(&mut tree, root);
+    tree.append_child(root, moved).expect("重挂");
+    assert_eq!(
+        tree.children(root),
+        &[b, c, moved, a],
+        "尾部固定项之后的追加仍然插到它之前"
+    );
+}
+
+#[test]
+fn cross_parent_moves_splice_children_without_reordering_the_rest() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let a = boxed(&mut tree, root);
+    let b = boxed(&mut tree, root);
+    let c = boxed(&mut tree, root);
+    let a1 = boxed(&mut tree, a);
+    let a2 = boxed(&mut tree, a);
+    let b1 = boxed(&mut tree, b);
+
+    tree.append_child(a, b).expect("把 b 移到 a 下");
+
+    assert_eq!(tree.children(root), &[a, c]);
+    assert_eq!(tree.children(a), &[a1, a2, b]);
+    assert_eq!(tree.children(b), &[b1]);
+    assert_eq!(tree.dfs_ids(), vec![root, a, a1, a2, b, b1, c]);
+
+    tree.append_child(root, b).expect("把 b 移回 root");
+
+    assert_eq!(tree.children(root), &[a, c, b]);
+    assert_eq!(tree.children(a), &[a1, a2]);
+    assert_eq!(tree.dfs_ids(), vec![root, a, a1, a2, c, b, b1]);
+}
+
+#[test]
+fn hidden_and_absolute_children_keep_their_children_order() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let parent = boxed(&mut tree, root);
+    let mut hidden_style = Style::default();
+    hidden_style.display(taffy::style::Display::None);
+    let hidden = NodeBuilder::boxed()
+        .style(hidden_style)
+        .build(&mut tree, parent)
+        .expect("隐藏子节点");
+    let absolute = absolute_child(
+        &mut tree,
+        parent,
+        LogicalRect::new(px(0.0), px(0.0), px(4.0), px(4.0)),
+    );
+    let flow = boxed(&mut tree, parent);
+
+    assert_eq!(tree.children(parent), &[hidden, absolute, flow]);
+    assert_eq!(
+        tree.get(hidden).expect("存在").style().display_mode(),
+        taffy::style::Display::None
+    );
+
+    tree.reorder_children(parent, &[flow, hidden, absolute])
+        .expect("隐藏/绝对子节点同样可重排");
+
+    assert_eq!(tree.children(parent), &[flow, hidden, absolute]);
+    assert_eq!(tree.dfs_ids(), vec![root, parent, flow, hidden, absolute]);
+}
+
+#[test]
+fn e16_fanout_append_insert_remove_and_dfs_smoke() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let mut ids = Vec::with_capacity(10_000);
+    for _ in 0..10_000 {
+        ids.push(boxed(&mut tree, root));
+    }
+
+    let appended = boxed(&mut tree, root);
+    assert_eq!(tree.children(root).len(), 10_001, "10k 父上的尾部追加");
+
+    let mut order = tree.children(root).to_vec();
+    let last = order.pop().expect("末项");
+    order.insert(5_000, last);
+    tree.reorder_children(root, &order).expect("10k 父上中插");
+    assert_eq!(tree.children(root), order.as_slice());
+
+    tree.remove(appended).expect("10k 父上删除 1 子");
+    assert_eq!(tree.children(root).len(), 10_000);
+    assert_eq!(tree.children(root), ids.as_slice());
+
+    let dfs = tree.dfs_ids();
+    assert_eq!(dfs.len(), 10_001);
+    assert_eq!(dfs[0], root);
+    assert_eq!(&dfs[1..], ids.as_slice(), "DFS 前序 = 根 + 段内顺序");
+}
+
+#[test]
+fn every_child_id_in_every_segment_is_live_and_points_back_to_its_parent() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let mut kept = Vec::new();
+    for _ in 0..32 {
+        let parent = boxed(&mut tree, root);
+        let children: Vec<NodeId> = (0..4).map(|_| boxed(&mut tree, parent)).collect();
+        kept.push((parent, children));
+    }
+    let doomed = boxed(&mut tree, root);
+    let doomed_kid = boxed(&mut tree, doomed);
+    tree.remove(doomed_kid).expect("卸载叶子");
+    tree.remove(doomed).expect("卸载父");
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        for child in tree.children(node) {
+            let target = tree.get(*child).expect("段内不得出现陈旧 id");
+            assert_eq!(
+                target.parent(),
+                Some(node),
+                "子节点的 parent 必须指回本节点"
+            );
+            stack.push(*child);
+        }
+    }
+    assert_eq!(tree.children(doomed), &[] as &[NodeId]);
+}
+
+#[test]
+fn dfs_preorder_follows_the_children_segments() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let a = boxed(&mut tree, root);
+    let a1 = boxed(&mut tree, a);
+    let a1x = boxed(&mut tree, a1);
+    let b = boxed(&mut tree, root);
+
+    assert_eq!(tree.dfs_ids(), vec![root, a, a1, a1x, b]);
+
+    tree.remove(a1).expect("卸载中间子树");
+
+    assert_eq!(tree.dfs_ids(), vec![root, a, b]);
+    assert_eq!(tree.children(a), &[] as &[NodeId]);
+}
+
+#[test]
+fn reorder_children_reports_a_stale_parent() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let parent = boxed(&mut tree, root);
+    let child = boxed(&mut tree, parent);
+
+    tree.remove(parent).expect("卸载父");
+
+    assert!(matches!(
+        tree.reorder_children(parent, &[child]),
+        Err(EngineError::StaleNode { node }) if node == parent
+    ));
+    assert!(tree.children(parent).is_empty(), "陈旧父没有子段");
 }

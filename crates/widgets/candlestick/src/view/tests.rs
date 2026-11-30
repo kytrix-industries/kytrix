@@ -2723,13 +2723,7 @@ fn releasing_the_pane_should_remove_its_own_nodes_and_stop_its_timer() {
     let panel = harness
         .find_by_debug_prefix(pane.chart_page, PANEL_PARENT_SELECTOR)
         .expect("the body built the panel's column");
-    let panel_child = harness
-        .tree()
-        .get(panel)
-        .expect("the column is alive")
-        .children()
-        .first()
-        .copied();
+    let panel_child = harness.tree().children(panel).first().copied();
     assert!(panel_child.is_some(), "the open panel built its rows");
     assert!(pane.widget.countdown_timer.is_some());
     assert!(harness.app().geometry().len() > baseline);

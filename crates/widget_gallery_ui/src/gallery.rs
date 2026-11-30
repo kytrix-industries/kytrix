@@ -968,8 +968,7 @@ fn build_container(
 fn clear_children(app: &mut App, window: WindowId, node: NodeId) {
     let children = app
         .window(window)
-        .and_then(|window| window.tree().get(node).ok())
-        .map(|node| node.children().to_vec())
+        .map(|window| window.tree().children(node).to_vec())
         .unwrap_or_default();
     for child in children {
         let _ = app.remove_node(window, child);
@@ -1678,9 +1677,7 @@ mod tests {
             if tree.debug_id(current) == Some(debug) {
                 return Some(current);
             }
-            if let Ok(node) = tree.get(current) {
-                stack.extend(node.children().iter().rev().copied());
-            }
+            stack.extend(tree.children(current).iter().rev().copied());
         }
         None
     }
@@ -1885,7 +1882,7 @@ mod tests {
                     if let NodeKind::Text(content) = current.kind() {
                         texts.push(content.text.to_string());
                     }
-                    stack.extend(current.children().iter().rev().copied());
+                    stack.extend(tree.children(node).iter().rev().copied());
                 }
             }
             texts
@@ -1906,7 +1903,7 @@ mod tests {
                     if matches!(current.kind(), NodeKind::Image(_)) {
                         return true;
                     }
-                    stack.extend(current.children().iter().copied());
+                    stack.extend(tree.children(node).iter().copied());
                 }
             }
             false

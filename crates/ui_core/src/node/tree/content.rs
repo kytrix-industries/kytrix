@@ -1117,7 +1117,7 @@ pub(crate) fn paint_state(
         reusable,
         lane: target.lanes.first().copied(),
         geometry,
-        children: target.children.len(),
+        children: tree.children(node).len(),
         clip_bounds,
         scroll,
         needs_screen_bake,

@@ -4,14 +4,24 @@ use super::NodeTree;
 use crate::node::id::NodeId;
 
 pub(crate) fn for_each_dfs(tree: &NodeTree, mut visit: impl FnMut(NodeId)) {
-    let mut stack: SmallVec<[NodeId; 32]> = SmallVec::new();
-    stack.push(tree.root);
-    while let Some(current) = stack.pop() {
-        visit(current);
-        #[cfg(feature = "test-support")]
-        tree.note_scanned(current);
-        if let Some(target) = tree.arena.get(current) {
-            stack.extend(target.children.iter().rev().copied());
+    let mut stack: SmallVec<[(NodeId, usize); 32]> = SmallVec::new();
+    visit(tree.root);
+    #[cfg(feature = "test-support")]
+    tree.note_scanned(tree.root);
+    stack.push((tree.root, 0));
+    while let Some((node, cursor)) = stack.last_mut() {
+        let child = tree.children(*node).get(*cursor).copied();
+        match child {
+            Some(child) => {
+                *cursor += 1;
+                visit(child);
+                #[cfg(feature = "test-support")]
+                tree.note_scanned(child);
+                stack.push((child, 0));
+            }
+            None => {
+                stack.pop();
+            }
         }
     }
 }
@@ -23,14 +33,24 @@ pub(crate) fn dfs_ids(tree: &NodeTree) -> Vec<NodeId> {
 }
 
 pub(crate) fn for_each_subtree(tree: &NodeTree, root: NodeId, mut visit: impl FnMut(NodeId)) {
-    let mut stack: SmallVec<[NodeId; 16]> = SmallVec::new();
-    stack.push(root);
-    while let Some(current) = stack.pop() {
-        visit(current);
-        #[cfg(feature = "test-support")]
-        tree.note_scanned(current);
-        if let Some(target) = tree.arena.get(current) {
-            stack.extend(target.children.iter().rev().copied());
+    let mut stack: SmallVec<[(NodeId, usize); 16]> = SmallVec::new();
+    visit(root);
+    #[cfg(feature = "test-support")]
+    tree.note_scanned(root);
+    stack.push((root, 0));
+    while let Some((node, cursor)) = stack.last_mut() {
+        let child = tree.children(*node).get(*cursor).copied();
+        match child {
+            Some(child) => {
+                *cursor += 1;
+                visit(child);
+                #[cfg(feature = "test-support")]
+                tree.note_scanned(child);
+                stack.push((child, 0));
+            }
+            None => {
+                stack.pop();
+            }
         }
     }
 }

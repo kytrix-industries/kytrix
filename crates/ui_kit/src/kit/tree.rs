@@ -1163,7 +1163,7 @@ mod ui_tests {
             if let NodeKind::Text(content) = target.kind() {
                 out.push(content.text.clone());
             }
-            for child in target.children() {
+            for child in tree.children(node) {
                 walk(tree, *child, out);
             }
         }
@@ -1947,7 +1947,7 @@ mod ui_tests {
             if matches!(entry.kind(), NodeKind::Text(_)) {
                 out.push(entry.style_patch().foreground);
             }
-            stack.extend(entry.children().iter().rev().copied());
+            stack.extend(tree.children(current).iter().rev().copied());
         }
         out
     }

@@ -590,7 +590,7 @@ mod tests {
                 }
                 other => panic!("图标必须是 E7 图片节点，实际 {other:?}"),
             }
-            assert!(icon.children().is_empty(), "图标是叶子，不能挂子节点");
+            assert!(tree.children(node).is_empty(), "图标是叶子，不能挂子节点");
         }
         let images = image_primitives(&app);
         assert_eq!(
@@ -762,7 +762,7 @@ mod tests {
             if matches!(node.kind(), NodeKind::Text(_)) {
                 text_nodes += 1;
             }
-            stack.extend(node.children().iter().copied());
+            stack.extend(tree.children(id).iter().copied());
         }
         assert_eq!(text_nodes, 0, "图标树里不得残留占位空格文本节点");
     }

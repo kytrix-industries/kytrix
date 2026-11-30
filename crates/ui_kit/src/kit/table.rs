@@ -938,9 +938,7 @@ impl Table {
         drop(geometry);
         let target = format_smolstr!("{}:header:{}", self.inner.key, column);
         let tree = app.window(window)?.tree();
-        tree.get(row)
-            .ok()?
-            .children()
+        tree.children(row)
             .iter()
             .copied()
             .find(|node| tree.debug_id(*node) == Some(target.as_str()))
@@ -951,17 +949,10 @@ impl Table {
         let window = self.inner.geometry.borrow().window?;
         let content = self.inner.list.row_content_node(app, row)?;
         let tree = app.window(window)?.tree();
-        let column_container = tree.get(content).ok()?.children().first().copied()?;
-        let cells_row = tree
-            .get(column_container)
-            .ok()?
-            .children()
-            .first()
-            .copied()?;
+        let column_container = tree.children(content).first().copied()?;
+        let cells_row = tree.children(column_container).first().copied()?;
         let target = format_smolstr!("{}:cell:{row}:{column}", self.inner.key);
-        tree.get(cells_row)
-            .ok()?
-            .children()
+        tree.children(cells_row)
             .iter()
             .copied()
             .find(|node| tree.debug_id(*node) == Some(target.as_str()))
@@ -1402,7 +1393,7 @@ mod tests {
             if let NodeKind::Text(content) = target.kind() {
                 out.push(content.text.clone());
             }
-            for child in target.children() {
+            for child in tree.children(node) {
                 walk(tree, *child, out);
             }
         }

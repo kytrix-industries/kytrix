@@ -338,7 +338,7 @@ fn has_image_node(harness: &WidgetTestApp, root: NodeId) -> bool {
         if matches!(target.kind(), NodeKind::Image(_)) {
             return true;
         }
-        stack.extend(target.children().iter().copied());
+        stack.extend(tree.children(node).iter().copied());
     }
     false
 }
@@ -355,7 +355,7 @@ fn largest_image_node(harness: &WidgetTestApp, root: NodeId) -> Option<NodeId> {
                 best = Some((node, width));
             }
         }
-        stack.extend(target.children().iter().copied());
+        stack.extend(tree.children(node).iter().copied());
     }
     best.map(|(node, _)| node)
 }

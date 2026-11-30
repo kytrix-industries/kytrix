@@ -249,7 +249,7 @@ impl Harness {
             if let ui_core::node::tree::NodeKind::Text(content) = target.kind() {
                 texts.push(content.text.to_string());
             }
-            stack.extend(target.children().iter().rev().copied());
+            stack.extend(tree.children(current).iter().rev().copied());
         }
         texts.join("\n")
     }
@@ -264,14 +264,7 @@ impl Harness {
             {
                 return Some(current);
             }
-            stack.extend(
-                tree.get(current)
-                    .expect("node")
-                    .children()
-                    .iter()
-                    .rev()
-                    .copied(),
-            );
+            stack.extend(tree.children(current).iter().rev().copied());
         }
         None
     }

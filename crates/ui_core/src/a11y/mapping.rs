@@ -505,8 +505,8 @@ fn subtree_has_text_run(tree: &NodeTree, node: NodeId) -> bool {
         if effective_role_of(tree, current) == A11yRole::TextRun {
             return true;
         }
-        if let Ok(target) = tree.get(current) {
-            stack.extend(target.children().iter().copied());
+        if tree.get(current).is_ok() {
+            stack.extend(tree.children(current).iter().copied());
         }
     }
     false

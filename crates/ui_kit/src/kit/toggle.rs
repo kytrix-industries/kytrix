@@ -1221,7 +1221,7 @@ mod tests {
         });
         let window = harness.app.window_id();
         let tree = harness.app.app().window(window).expect("window").tree();
-        let children = tree.get(harness.node).expect("node").children();
+        let children = tree.children(harness.node);
         assert_eq!(children.len(), 2, "控制 + 标签");
         let label = *children.last().expect("label");
         match tree.get(label).expect("label").kind() {

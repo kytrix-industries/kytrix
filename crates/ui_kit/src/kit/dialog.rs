@@ -1238,9 +1238,7 @@ mod tests {
                 if tree.debug_id(node) == Some(debug_id) {
                     return Some(node);
                 }
-                if let Ok(target) = tree.get(node) {
-                    stack.extend(target.children().iter().rev().copied());
-                }
+                stack.extend(tree.children(node).iter().rev().copied());
             }
             None
         }

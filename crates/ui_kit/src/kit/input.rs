@@ -2575,19 +2575,14 @@ mod tests {
             if matches!(entry.kind(), NodeKind::Text(_)) {
                 text_nodes.push(node);
             }
-            stack.extend(entry.children().iter().copied());
+            stack.extend(tree.children(node).iter().copied());
         }
         assert_eq!(
             text_nodes,
             vec![harness.node.editable],
             "placeholder/caret 不再是独立节点（BUG① 结构性修复）"
         );
-        assert!(
-            tree.get(harness.node.editable)
-                .expect("editable")
-                .children()
-                .is_empty()
-        );
+        assert!(tree.children(harness.node.editable).is_empty());
     }
 
     #[test]
@@ -3337,7 +3332,7 @@ mod tests {
         assert_eq!(state.axes, ScrollAxes::Horizontal);
         let tree = harness.app.app().window(window).expect("窗口").tree();
         assert_eq!(
-            tree.get(harness.node.root).expect("root").children().len(),
+            tree.children(harness.node.root).len(),
             1,
             "单行 root 只有 viewport，不新增 overlay 结构"
         );
@@ -3911,9 +3906,7 @@ mod tests {
                 .window(window)
                 .expect("window")
                 .tree()
-                .get(root)
-                .expect("root")
-                .children()
+                .children(root)
                 .len()
         };
         let children_before = root_children(&app);
