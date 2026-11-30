@@ -1,3 +1,4 @@
+mod animation;
 mod arena;
 mod children;
 mod content;
@@ -5,6 +6,7 @@ mod dirty;
 mod image;
 mod layout;
 pub mod style;
+mod subscribers;
 #[cfg(test)]
 mod tests;
 mod traverse;
@@ -30,7 +32,9 @@ use crate::{
         behavior::{FocusBehavior, FocusDelegate},
         scope::{FocusScopeSpec, ScopeSlot, ScopeState},
     },
-    interaction::{NodeInteraction, ScrollSlot, VirtualSlot},
+    interaction::{
+        InteractionState, InteractionSubscription, NodeInteraction, ScrollSlot, VirtualSlot,
+    },
     layout::{
         Axis, LayoutOverride, LayoutReport, MeasureFn,
         hit_test::{HitResult, HitShape},
@@ -232,10 +236,6 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     affects_layout: false,
 };
 
-pub(crate) const READS_FOCUS: u8 = 0b0000_0001;
-pub(crate) const READS_HOVER: u8 = 0b0000_0010;
-pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
-
 std::thread_local! {
     static DEFAULT_STYLE: &'static Style = Box::leak(Box::new(Style::default()));
     static BOX_KIND: &'static NodeKind = Box::leak(Box::new(NodeKind::Box));
@@ -300,7 +300,6 @@ struct NodeAux {
     canvas_generation: u32,
     damage: LogicalRect,
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
-    reads: u8,
     interaction: Option<Box<NodeInteraction>>,
     chunk_offset: LogicalPoint,
     paint_opacity: f32,
@@ -323,7 +322,6 @@ impl Default for NodeAux {
             canvas_generation: 0,
             damage: LogicalRect::default(),
             deps: None,
-            reads: 0,
             interaction: None,
             chunk_offset: LogicalPoint::ZERO,
             paint_opacity: 1.0,
@@ -688,29 +686,6 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn reads_focus(&self) -> bool {
-        self.aux().is_some_and(|aux| aux.reads & READS_FOCUS != 0)
-    }
-
-    #[must_use]
-    pub(crate) fn reads_hover(&self) -> bool {
-        self.aux().is_some_and(|aux| aux.reads & READS_HOVER != 0)
-    }
-
-    #[must_use]
-    pub(crate) fn reads_pressed(&self) -> bool {
-        self.aux().is_some_and(|aux| aux.reads & READS_PRESSED != 0)
-    }
-
-    pub(crate) fn set_read_flag(&mut self, flag: u8, value: bool) {
-        if value {
-            self.aux_mut().reads |= flag;
-        } else if let Some(aux) = self.aux_update() {
-            aux.reads &= !flag;
-        }
-    }
-
-    #[must_use]
     pub(crate) fn interaction(&self) -> Option<&NodeInteraction> {
         self.aux().and_then(|aux| aux.interaction.as_deref())
     }
@@ -837,6 +812,9 @@ pub struct NodeTree {
     dirty_a11y: DirtySet,
     dirty_settle: DirtySet,
     moved_nodes: DirtySet,
+    interaction_subscribers: ahash::HashMap<InteractionState, SmallVec<[NodeSlot; 4]>>,
+    interaction_subscription: Vec<InteractionSubscription>,
+    animated_paint: Vec<animation::AnimatedPaint>,
     scroll_containers: Vec<NodeId>,
     virtual_containers: Vec<NodeId>,
     text_dirty: content::TextDirtyQueue,
@@ -939,6 +917,54 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn root_slot(&self) -> NodeSlot {
         NodeSlot::from_index(self.root.index())
+    }
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn interaction_subscription(&self, node: NodeId) -> InteractionSubscription {
+        subscribers::subscription(self, node)
+    }
+    #[must_use]
+    pub(crate) fn subscribed_to(&self, node: NodeId, state: InteractionState) -> bool {
+        subscribers::subscribed_to(self, node, state)
+    }
+    pub(crate) fn set_interaction_subscription(
+        &mut self,
+        node: NodeId,
+        subscription: InteractionSubscription,
+    ) {
+        subscribers::note(self, node, subscription);
+    }
+    #[must_use]
+    pub(crate) fn interaction_subscribers(&self, state: InteractionState) -> &[NodeSlot] {
+        subscribers::subscribers(self, state)
+    }
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn interaction_subscriber_count(&self, state: InteractionState) -> usize {
+        subscribers::subscriber_count(self, state)
+    }
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn interaction_subscriber_total(&self) -> usize {
+        subscribers::total_subscribers(self)
+    }
+    #[must_use]
+    pub(crate) fn animated_opacity_at(&self, index: usize) -> f32 {
+        animation::opacity_at(self, index)
+    }
+    #[must_use]
+    pub(crate) fn animated_fill_at(&self, index: usize) -> Option<crate::paint::color::Color> {
+        animation::fill_at(self, index)
+    }
+    pub(crate) fn set_animated_opacity(&mut self, node: NodeId, opacity: f32) {
+        animation::set_opacity(self, node, opacity);
+    }
+    pub(crate) fn set_animated_fill(
+        &mut self,
+        node: NodeId,
+        fill: Option<crate::paint::color::Color>,
+    ) {
+        animation::set_fill(self, node, fill);
     }
     #[must_use]
     pub(crate) fn children(&self, node: NodeId) -> &[NodeSlot] {
@@ -1413,8 +1439,8 @@ impl NodeTree {
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)
     }
-    pub(crate) fn mark_reads_focus(&mut self) {
-        dirty::mark_reads_focus(self)
+    pub(crate) fn mark_interaction_subscribers(&mut self, state: InteractionState) -> usize {
+        dirty::mark_interaction_subscribers(self, state)
     }
     pub(crate) fn clear_bind(&mut self, node: NodeId) -> bool {
         dirty::clear_bind(self, node)
@@ -2123,17 +2149,6 @@ impl NodeTree {
     }
     pub(crate) fn set_deps(&mut self, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
         content::set_deps(self, node, deps)
-    }
-    pub(crate) fn set_reads_focus(&mut self, node: NodeId, reads_focus: bool) -> bool {
-        content::set_reads_focus(self, node, reads_focus)
-    }
-
-    pub(crate) fn set_reads_hover(&mut self, node: NodeId, reads_hover: bool) -> bool {
-        content::set_reads_hover(self, node, reads_hover)
-    }
-
-    pub(crate) fn set_reads_pressed(&mut self, node: NodeId, reads_pressed: bool) -> bool {
-        content::set_reads_pressed(self, node, reads_pressed)
     }
     pub(crate) fn set_style_patch(&mut self, node: NodeId, patch: StylePatch) -> bool {
         content::set_style_patch(self, node, patch)

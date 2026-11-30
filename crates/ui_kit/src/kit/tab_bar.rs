@@ -543,7 +543,7 @@ impl TabBar {
                         to: height,
                     },
                 ] {
-                    app.animate(window, value, &nodes, spec)?;
+                    app.animate_values(window, value, &nodes, spec)?;
                 }
             } else {
                 app.write_transient(&self.inner.indicator_left, left);

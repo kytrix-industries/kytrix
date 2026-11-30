@@ -1102,7 +1102,7 @@ mod p10_tests {
         let window = app.window_id();
         let transient = app.app_mut().transient(0.0_f32);
         app.app_mut()
-            .animate(
+            .animate_values(
                 window,
                 crate::interaction::AnimatedValue::Scalar {
                     target: transient,

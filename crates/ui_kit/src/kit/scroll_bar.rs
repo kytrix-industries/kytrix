@@ -404,7 +404,7 @@ impl ScrollBar {
         let current_opacity = *app.read_transient(&self.inner.fade);
         if self.inner.fade_target.get() != Some(target_opacity) {
             if (current_opacity - target_opacity).abs() > 1.0e-4 {
-                app.animate(
+                app.animate_values(
                     window,
                     AnimatedValue::Scalar {
                         target: self.inner.fade,

@@ -4,7 +4,7 @@ use super::{App, StylePassReport};
 use crate::{
     event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::visible,
-    interaction::{ActionCtx, style},
+    interaction::{ActionCtx, InteractionSubscription, style},
     node::{
         dependency::{Owner, ReadCtx, ReadTracker},
         dirty::DirtyFlags,
@@ -154,9 +154,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
             let ghost_deps = tree.deps(node).unwrap_or(&[]);
             graph.replace_deps(Owner::Node { window, node }, ghost_deps, &[]);
             tree.set_deps(node, SmallVec::new());
-            tree.set_reads_focus(node, false);
-            tree.set_reads_hover(node, false);
-            tree.set_reads_pressed(node, false);
+            tree.set_interaction_subscription(node, InteractionSubscription::EMPTY);
             tree.clear_bind(node);
             continue;
         }
@@ -198,9 +196,14 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
 
         let old_deps = tree.deps(node).unwrap_or(&[]);
         graph.replace_deps(owner, old_deps, tracker.as_slice());
-        tree.set_reads_focus(node, tracker.reads_focus());
-        tree.set_reads_hover(node, tracker.reads_hover());
-        tree.set_reads_pressed(node, tracker.reads_pressed());
+        tree.set_interaction_subscription(
+            node,
+            InteractionSubscription::new(
+                tracker.reads_focus(),
+                tracker.reads_hover(),
+                tracker.reads_pressed(),
+            ),
+        );
         follow_up |= tracker.wake_requested();
         for ancestor in tracker.hover_ancestors() {
             debug_assert!(
@@ -278,6 +281,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
 }
 
 pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
+    app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
     let App {
         store,
         graph,

@@ -99,6 +99,15 @@ pub enum EngineError {
     #[error("the application frame hook is already installed")]
     FrameHookInstalled,
 
+    #[error(
+        "layout property animation on {node:?} must go through animate_layout (the explicit \
+         layout opt-in), not animate"
+    )]
+    AnimationLayoutRequiresOptIn { node: NodeId },
+
+    #[error("invalid animation target for {node:?}: {detail}")]
+    AnimationTargetInvalid { node: NodeId, detail: SmolStr },
+
     #[error("invalid DPI scale factor {factor}: must be finite and greater than zero")]
     InvalidDpiScale { factor: f32 },
 

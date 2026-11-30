@@ -17,14 +17,11 @@ use crate::{
 
 pub(crate) fn on_frame(app: &mut App, hook: impl FnMut(&mut App) + 'static) {
     app.frame_hook = Some(Box::new(hook));
+    app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::Explicit);
 }
 
 pub(crate) fn run_frame_hook(app: &mut App) {
     poll_resources(app);
-    if let Some(mut hook) = app.frame_hook.take() {
-        hook(app);
-        app.frame_hook = Some(hook);
-    }
 }
 
 pub(crate) fn poll_resources(app: &mut App) {
@@ -32,6 +29,7 @@ pub(crate) fn poll_resources(app: &mut App) {
     if results.is_empty() {
         return;
     }
+    app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::Resource);
     apply_resource_results(app, &results);
     app.pending_resource_results.extend(results);
     app.request_frame();

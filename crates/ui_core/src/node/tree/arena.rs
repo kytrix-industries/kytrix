@@ -82,6 +82,9 @@ pub(crate) fn new() -> NodeTree {
         dirty_a11y,
         dirty_settle,
         moved_nodes: DirtySet::new(),
+        interaction_subscribers: ahash::HashMap::default(),
+        interaction_subscription: vec![crate::interaction::InteractionSubscription::EMPTY],
+        animated_paint: vec![super::animation::AnimatedPaint::default()],
         scroll_containers: Vec::new(),
         virtual_containers: Vec::new(),
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
@@ -357,6 +360,14 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.a11y_slots.len() < len {
         tree.a11y_slots.resize_with(len, || None);
     }
+    if tree.interaction_subscription.len() < len {
+        tree.interaction_subscription
+            .resize(len, crate::interaction::InteractionSubscription::EMPTY);
+    }
+    if tree.animated_paint.len() < len {
+        tree.animated_paint
+            .resize_with(len, super::animation::AnimatedPaint::default);
+    }
     if tree.scroll_slot_of.len() < len {
         tree.scroll_slot_of.resize(len, 0);
     }
@@ -380,6 +391,8 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
 }
 
 fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
+    super::subscribers::clear_at(tree, index);
+    super::animation::reset_at(tree, index);
     if let Some(slot) = tree.text_slots.get_mut(index) {
         *slot = None;
     }

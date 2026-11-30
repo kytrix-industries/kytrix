@@ -46,7 +46,7 @@ mod tests {
             easing: Easing::Linear,
         };
         app.app_mut()
-            .animate(
+            .animate_values(
                 window,
                 AnimatedValue::Scalar {
                     target: opacity,

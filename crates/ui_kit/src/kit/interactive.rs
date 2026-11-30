@@ -551,7 +551,7 @@ impl Interactive {
             app.write(&self.inner.state, next);
             app.write_transient(&self.inner.mix, 0.0);
             let nodes = self.animation_nodes();
-            app.animate(
+            app.animate_values(
                 window,
                 AnimatedValue::Scalar {
                     target: self.inner.mix,

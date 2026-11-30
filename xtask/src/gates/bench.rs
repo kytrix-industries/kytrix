@@ -70,6 +70,10 @@ const E8B_P50_LIMIT_NS: f64 = 2_500_000.0;
 const E4B_SCENE_NAME: &str = "E4b_dpr_500_text_5frames";
 const E4B_P50_LIMIT_NS: f64 = 10_000_000.0;
 const E4B_MIN_COMPLETE_PERCENT: f64 = 90.0;
+const E4C_SCENE_NAME: &str = "E4c_dpr_a11y_2k";
+const E4C_P50_LIMIT_NS: f64 = 10_000_000.0;
+const S4_SCENE_NAME: &str = "S4_g1_pump_round";
+const S4_P95_LIMIT_NS: f64 = 100_000.0;
 const E17A_SCENE_NAME: &str = "E17a_atlas_inplace_rebuild";
 const E17B_SCENE_NAME: &str = "E17b_atlas_page_evict";
 const E17_P50_FACTOR: f64 = 1.5;
@@ -1306,6 +1310,14 @@ fn absolute_scene_p50(measured: &MeasuredData, name: &str) -> Option<f64> {
         .and_then(|record| record.p50_ns)
 }
 
+fn absolute_scene_p95(measured: &MeasuredData, name: &str) -> Option<f64> {
+    measured
+        .scenes
+        .iter()
+        .find(|record| record.name == name)
+        .and_then(|record| record.p95_ns)
+}
+
 fn absolute_observation<'a>(
     measured: &'a MeasuredData,
     name: &str,
@@ -1488,6 +1500,18 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             absolute_at_least(complete, E4B_MIN_COMPLETE_PERCENT),
         ),
         None => report.absolute_missing.push("E4b text completeness"),
+    }
+    push_absolute_p50(report, measured, E4C_SCENE_NAME, E4C_P50_LIMIT_NS);
+    match absolute_scene_p95(measured, S4_SCENE_NAME) {
+        Some(p95) => push_absolute(
+            report,
+            S4_SCENE_NAME,
+            "p95",
+            p95,
+            S4_P95_LIMIT_NS,
+            absolute_verdict(p95, S4_P95_LIMIT_NS),
+        ),
+        None => report.absolute_missing.push(S4_SCENE_NAME),
     }
     let e17_limit = absolute_scene_p50(measured, E8B_SCENE_NAME).map(|p50| p50 * E17_P50_FACTOR);
     for (scene, p50_row, fanout_row, epochs_row, scanned_row) in E17_GATE_ROWS {
@@ -3148,6 +3172,8 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         format!("bench: the P2a text budgets are gated absolutely from the SCENE rows: E7 p50 <= {:.1} ms, E8a <= {:.1} ms, E8b <= {:.1} ms, E4b <= {:.1} ms with the SCENE `complete` field >= {E4B_MIN_COMPLETE_PERCENT:.0}%, and the E17 fanout rows at p50 <= the measured E8b x {E17_P50_FACTOR:.1} with fanout == {E17_FANOUT:.0}, epochs == {E17_EPOCHS:.0} and scanned == {E17_SCANNED:.0}; a missing row or field fails this step", E7_P50_LIMIT_NS / 1e6, E8A_P50_LIMIT_NS / 1e6, E8B_P50_LIMIT_NS / 1e6, E4B_P50_LIMIT_NS / 1e6),
         format!("bench: E17 covers both atlas-epoch fanout paths (AD-016): `{E17A_SCENE_NAME}` rebuilds the glyph atlas in place without moving tiles, `{E17B_SCENE_NAME}` evicts a real atlas page so the rows that reference that page fall back; the gate takes the worse of the two rows against E8b x {E17_P50_FACTOR:.1} and the fanout/epochs/scanned counters of both rows, so a synthetic in-place rebuild alone can never pass the E17 gate"),
         format!("bench: E4b is the DPR 1.0<->1.5 switch with 500 unique text nodes: the timed frame is the first frame after the switch (p50 <= {:.1} ms) and `complete` is the worst text completeness over the following five frames (>= {E4B_MIN_COMPLETE_PERCENT:.0}%); the row also exports the timed frame's allocations and profile counters", E4B_P50_LIMIT_NS / 1e6),
+        format!("bench: E4c is the DPR 1.0<->2.0 switch with a11y activation on 2k nodes: the timed sample is the first frame after the switch plus the first full a11y snapshot (p50 <= {:.1} ms); the bench also asserts the first complete snapshot arrives within 3 frames and covers every mounted node, and fails the run when it does not", E4C_P50_LIMIT_NS / 1e6),
+        format!("bench: S4 is the G1 pump round without a frame: p95 <= {:.1} us and the bench also asserts the animation rounds invoke the frame hook zero times; a missing row fails this step", S4_P95_LIMIT_NS / 1e3),
         format!("bench: text memory is measured by the memory bench as the per-node text objects of N repeated text nodes minus N plain cells minus the glyph-atlas capacity, for N = 1k and 5k ({TEXT_MEMORY_1K_SCENARIO}/{TEXT_MEMORY_5K_SCENARIO}); repeated text keeps the layout shared, so the intended value is the node-owned text object cost the 0.6 KiB budget names. The current global counting allocator also attributes the per-App text pipeline and shared caches to the nodes, so the step records the measured value as an observation NOTE instead of hard-failing a metric it cannot isolate; unique text ({TEXT_MEMORY_UNIQUE_1K_SCENARIO}/{TEXT_MEMORY_UNIQUE_5K_SCENARIO}) is recorded the same way. A hard text-memory gate needs a per-category allocation or text-cache-bytes exit (P2a observability gap). The measured `text_slot_bytes` is gated hard at <= {TEXT_SLOT_LIMIT_BYTES:.0} B (design §3.4.2)"),
         format!("bench: frame upload is gated <= {:.1} MB (decimal) from the SCENE `uploaded_bytes` of renderer-backed rows, and the two WARP offscreen probes `E8b_upload_warp` (1k text / 19k glyphs) and `E8b_upload_warp_2k` (2k text / 36k glyphs) also gate integer identities: instances == runs, runs == 1000/2000, quads == 19000/36000, quad stride == 20 B, and uploaded_bytes == runs x 40 + quads x 20 + geometry; the timing scenes run without a renderer so their upload stays null, and an absent probe row or field is a failure rather than a fake zero", UPLOAD_LIMIT_BYTES / 1e6),
         format!("bench: {E10_STAGE_NOTE}"),
@@ -3672,6 +3698,8 @@ mod tests {
             scene(E8A_SCENE_NAME, 3_000_000.0, 3_600_000.0, 3_900_000.0, 40),
             scene(E8B_SCENE_NAME, 2_200_000.0, 2_500_000.0, 2_700_000.0, 40),
             scene(E4B_SCENE_NAME, 8_000_000.0, 9_000_000.0, 9_500_000.0, 40),
+            scene(E4C_SCENE_NAME, 1_500_000.0, 2_200_000.0, 2_500_000.0, 40),
+            scene(S4_SCENE_NAME, 2_000.0, 4_000.0, 5_000.0, 40),
             scene(E10_SCENE_NAME, 2_960_000.0, 3_100_000.0, 3_300_000.0, 40),
             scene(E17A_SCENE_NAME, 3_000_000.0, 3_300_000.0, 3_500_000.0, 40),
             scene(E17B_SCENE_NAME, 3_200_000.0, 3_500_000.0, 3_700_000.0, 40),
@@ -4871,7 +4899,15 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            34
+            36
+        );
+        assert_eq!(
+            absolute_row(&report, E4C_SCENE_NAME, "p50").limit,
+            E4C_P50_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S4_SCENE_NAME, "p95").limit,
+            S4_P95_LIMIT_NS
         );
         assert_eq!(
             absolute_row(&report, "E1 slope (1k->50k)", "slope").verdict,

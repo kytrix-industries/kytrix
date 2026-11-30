@@ -80,6 +80,12 @@ impl Color {
         alpha <= 0.0 || alpha.is_nan()
     }
 
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        let (_, components) = self.dynamic_parts();
+        components.iter().all(|component| component.is_finite())
+    }
+
     const fn alpha(self) -> f32 {
         match self {
             Self::Srgb { alpha, .. }

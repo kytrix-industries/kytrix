@@ -420,6 +420,7 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     app.wake_for_a11y_backlog(state.dispatcher.as_ref());
     for task in state.dispatcher.drain_tasks() {
         task.run(app);
+        app.note_task_wake();
     }
 
     if let Some(native) = state.windows.first() {

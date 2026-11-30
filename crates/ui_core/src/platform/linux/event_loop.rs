@@ -242,6 +242,7 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
             }
             for task in dispatcher.drain_tasks() {
                 task.run(&mut app);
+                app.note_task_wake();
             }
             state.sync_ime_policy(&app);
 

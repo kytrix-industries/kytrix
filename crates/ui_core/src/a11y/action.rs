@@ -415,6 +415,7 @@ fn run_handler(
     let Some(handler) = app.a11y_take_handler(action) else {
         return false;
     };
+    app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::Input);
     let mut guard = HandlerGuard {
         app,
         action,

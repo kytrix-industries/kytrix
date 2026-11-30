@@ -1,6 +1,9 @@
 use smallvec::SmallVec;
 
-use crate::node::{id::NodeId, tree::NodeTree};
+use crate::{
+    interaction::InteractionState,
+    node::{id::NodeId, tree::NodeTree},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HoverStyle {
@@ -56,13 +59,13 @@ pub(crate) fn invalidate_hover(tree: &mut NodeTree, previous: &[NodeId], next: &
     let mut readers: SmallVec<[NodeId; 16]> = SmallVec::new();
     for anchor in changed {
         tree.for_each_subtree(anchor, |node| {
-            if tree.get(node).is_ok_and(|slot| slot.reads_hover()) && !readers.contains(&node) {
+            if tree.subscribed_to(node, InteractionState::Hover) && !readers.contains(&node) {
                 readers.push(node);
             }
         });
     }
     for target in [previous.first(), next.first()].into_iter().flatten() {
-        if tree.get(*target).is_ok_and(|slot| slot.reads_hover()) && !readers.contains(target) {
+        if tree.subscribed_to(*target, InteractionState::Hover) && !readers.contains(target) {
             readers.push(*target);
         }
     }
@@ -72,7 +75,7 @@ pub(crate) fn invalidate_hover(tree: &mut NodeTree, previous: &[NodeId], next: &
 pub(crate) fn invalidate_press(tree: &mut NodeTree, previous: &[NodeId], next: &[NodeId]) -> usize {
     let mut readers: SmallVec<[NodeId; 8]> = SmallVec::new();
     for node in previous.iter().chain(next) {
-        if tree.get(*node).is_ok_and(|slot| slot.reads_pressed()) && !readers.contains(node) {
+        if tree.subscribed_to(*node, InteractionState::Press) && !readers.contains(node) {
             readers.push(*node);
         }
     }

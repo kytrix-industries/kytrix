@@ -169,7 +169,7 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
         apply::mark_reads_focus_chain(tree, previous_painted);
         apply::mark_reads_focus_chain(tree, painted);
         if visible_changed {
-            tree.mark_reads_focus();
+            tree.mark_interaction_subscribers(crate::interaction::InteractionState::Focus);
         }
         let mut damage = LogicalRect::default();
         for target in [previous_painted, painted] {

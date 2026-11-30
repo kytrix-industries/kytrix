@@ -499,7 +499,7 @@ fn releasing_a_scope_reclaims_scoped_transients_and_cancels_their_animations() {
     assert!((*app.read_transient(&fade) - 0.25).abs() < f32::EPSILON);
 
     let _root_animation = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: root_transient,
@@ -509,7 +509,7 @@ fn releasing_a_scope_reclaims_scoped_transients_and_cancels_their_animations() {
             animation(Duration::from_millis(100)),
         )
         .expect("root animation");
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: fade,
@@ -519,7 +519,7 @@ fn releasing_a_scope_reclaims_scoped_transients_and_cancels_their_animations() {
         animation(Duration::from_millis(100)),
     )
     .expect("fade animation");
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Color {
             target: tint,

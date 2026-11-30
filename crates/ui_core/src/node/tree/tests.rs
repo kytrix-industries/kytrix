@@ -295,7 +295,17 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
     for round in 0..101usize {
         if !live.is_empty() && rng() % 3 == 0 {
             let victim = live.swap_remove(rng() as usize % live.len());
+            let victim_index = victim.index();
             tree.remove(victim).expect("卸载成功");
+            for state in crate::interaction::InteractionState::ALL {
+                assert!(
+                    !tree
+                        .interaction_subscribers(state)
+                        .iter()
+                        .any(|slot| slot.index() == victim_index),
+                    "卸载后订阅桶不得留下槽位 {victim_index} 的幽灵条目（{state:?}）"
+                );
+            }
             live.retain(|node| tree.get(*node).is_ok());
             continue;
         }
@@ -327,6 +337,14 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         tree.set_paint_scale(node, 0.95, LogicalPoint::new(px(3.0), px(4.0)));
         tree.set_clip_key(node, (1, None));
         tree.set_scroll_slot(node, 3);
+        tree.set_interaction_subscription(
+            node,
+            crate::interaction::InteractionSubscription::new(
+                round % 2 == 0,
+                round % 3 != 0,
+                round % 5 == 0,
+            ),
+        );
         peak_slots = peak_slots.max(node.index() as usize + 1);
         live.push(node);
         if round % 8 == 0 {
@@ -341,6 +359,21 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
     }
 
     assert_eq!(tree.len(), 1, "101 次随机分配/释放后必须只剩根节点");
+    assert_eq!(
+        tree.interaction_subscriber_total(),
+        0,
+        "interaction_subscribers 是 HashMap 型索引，全部释放后必须归零"
+    );
+    assert!(
+        tree.interaction_subscription
+            .iter()
+            .all(|subscription| subscription.is_empty()),
+        "槽位反查表必须全部回到空订阅"
+    );
+    assert!(
+        (0..tree.animated_paint.len()).all(|index| super::animation::is_default_at(&tree, index)),
+        "动画覆盖侧表必须全部回到默认值"
+    );
     let sparse_entries = tree.text_slots.iter().flatten().count()
         + tree.editable_slots.iter().flatten().count()
         + tree.debug_ids.iter().flatten().count()
@@ -409,6 +442,10 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         ),
         ("scroll_slot_of", tree.scroll_slot_of.capacity()),
         ("render_slots", tree.render_slots.capacity()),
+        (
+            "interaction_subscription",
+            tree.interaction_subscription.capacity(),
+        ),
     ] {
         assert!(
             capacity <= dense_capacity_bound,
@@ -426,6 +463,10 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         let index = node.index() as usize;
         assert!(tree.debug_ids.get(index).is_none_or(Option::is_none));
         assert!(tree.a11y_slots.get(index).is_none_or(Option::is_none));
+        assert!(
+            tree.interaction_subscription(node).is_empty(),
+            "复用槽位不得继承上一代交互订阅"
+        );
         assert_eq!(
             tree.paint_scales
                 .get(index)

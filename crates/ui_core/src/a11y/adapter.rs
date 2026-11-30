@@ -77,7 +77,7 @@ pub(crate) struct A11yBridge {
     #[cfg(test)]
     refresh_deferred: u64,
     tree_info_pending: bool,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     capture: bool,
 }
 
@@ -107,7 +107,7 @@ impl A11yBridge {
             #[cfg(test)]
             refresh_deferred: 0,
             tree_info_pending: false,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             capture: false,
         }
     }
@@ -214,7 +214,7 @@ impl A11yBridge {
         self.ids.stable_of(node)
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_capture(&mut self, on: bool) {
         if on && !self.capture {
             self.full_pending = true;

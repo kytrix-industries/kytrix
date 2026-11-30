@@ -203,9 +203,14 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         };
         let old_deps = tree.deps(node).unwrap_or(&[]);
         graph.replace_deps(owner, old_deps, tracker.as_slice());
-        tree.set_reads_focus(node, tracker.reads_focus());
-        tree.set_reads_hover(node, tracker.reads_hover());
-        tree.set_reads_pressed(node, tracker.reads_pressed());
+        tree.set_interaction_subscription(
+            node,
+            crate::interaction::InteractionSubscription::new(
+                tracker.reads_focus(),
+                tracker.reads_hover(),
+                tracker.reads_pressed(),
+            ),
+        );
         follow_up |= tracker.wake_requested();
         for ancestor in tracker.hover_ancestors() {
             debug_assert!(
@@ -219,11 +224,12 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
     }
     target.a11y_recycle_bindings(nodes);
     if follow_up {
+        app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
         app.request_frame();
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn set_a11y_capture(app: &mut App, window: WindowId, on: bool) {
     if let Some(target) = app.windows.get_mut(&window) {
         target.set_a11y_capture(on);

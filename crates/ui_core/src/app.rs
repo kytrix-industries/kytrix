@@ -8,6 +8,7 @@ mod debug;
 mod event_queue;
 pub(crate) mod focus;
 mod frame;
+pub mod frame_hook;
 mod geometry;
 mod inherit;
 mod input;
@@ -28,6 +29,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use frame_hook::{FrameHookTrigger, FrameHookTriggers};
 pub(crate) use input::refresh_hover_under_pointer;
 
 #[cfg(feature = "hud")]
@@ -40,8 +42,8 @@ use crate::{
     },
     focus::FocusState,
     interaction::{
-        ActionCtx, AnimatedValue, AnimationId, AnimationSpec, DragInfo, DragState, Easing,
-        InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
+        ActionCtx, AnimatedValue, AnimationId, AnimationSpec, AnimationTarget, DragInfo, DragState,
+        Easing, InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
         VirtualListConfig, VirtualListState,
     },
     layout::hit_test::HitResult,
@@ -69,7 +71,6 @@ use crate::{
 };
 
 const A11Y_DIAGNOSTIC_CAPACITY: usize = 64;
-
 const A11Y_THROTTLE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -129,6 +130,10 @@ pub struct App {
     held_keys: ahash::HashMap<WindowId, ahash::HashSet<KeyCode>>,
     consumed_keys: ahash::HashMap<WindowId, ahash::HashSet<KeyCode>>,
     frame_hook: Option<Box<dyn FnMut(&mut App)>>,
+    frame_hook_triggers: FrameHookTriggers,
+    frame_hook_active: FrameHookTriggers,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    frame_hook_invocations: u64,
     handlers: ahash::HashMap<Action, ActionHandler>,
     close_handlers: ahash::HashMap<WindowId, CloseHandler>,
     bindings: Vec<KeyBinding>,
@@ -185,14 +190,32 @@ struct ScopedKeyBinding {
 struct AnimationSlot {
     id: u32,
     window: WindowId,
-    target: AnimationTarget,
+    track: AnimationTrack,
     start: Instant,
     duration: Duration,
     easing: Easing,
-    nodes: Vec<NodeId>,
 }
 
-enum AnimationTarget {
+enum AnimationTrack {
+    Transient {
+        target: TransientTrack,
+        nodes: Vec<NodeId>,
+    },
+    Node {
+        node: NodeId,
+        target: AnimationTarget,
+        from: AnimatedFrom,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AnimatedFrom {
+    Opacity(f32),
+    Fill(Option<Color>),
+    Length(LogicalPx),
+}
+
+enum TransientTrack {
     Scalar {
         transient: Transient<f32>,
         from: f32,
@@ -205,7 +228,7 @@ enum AnimationTarget {
     },
 }
 
-impl AnimationTarget {
+impl TransientTrack {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (
@@ -232,6 +255,36 @@ impl AnimationTarget {
         match self {
             Self::Scalar { transient, .. } => ids.contains(&transient.id()),
             Self::Color { transient, .. } => ids.contains(&transient.id()),
+        }
+    }
+}
+
+impl AnimationTrack {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Transient { target: left, .. }, Self::Transient { target: right, .. }) => {
+                left.same_target(right)
+            }
+            (
+                Self::Node {
+                    node: left_node,
+                    target: left_target,
+                    ..
+                },
+                Self::Node {
+                    node: right_node,
+                    target: right_target,
+                    ..
+                },
+            ) => left_node == right_node && left_target.property() == right_target.property(),
+            _ => false,
+        }
+    }
+
+    fn targets_any(&self, ids: &[SignalId]) -> bool {
+        match self {
+            Self::Transient { target, .. } => target.targets_any(ids),
+            Self::Node { .. } => false,
         }
     }
 }
@@ -371,6 +424,10 @@ impl App {
             held_keys: ahash::HashMap::default(),
             consumed_keys: ahash::HashMap::default(),
             frame_hook: None,
+            frame_hook_triggers: FrameHookTriggers::NONE,
+            frame_hook_active: FrameHookTriggers::NONE,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            frame_hook_invocations: 0,
             handlers: ahash::HashMap::default(),
             close_handlers: ahash::HashMap::default(),
             bindings: default_bindings(),
@@ -415,10 +472,82 @@ impl App {
         self.frame_hook.is_some()
     }
 
+    #[must_use]
+    pub fn frame_hook_triggers(&self) -> FrameHookTriggers {
+        if self.frame_hook_active.is_empty() {
+            self.frame_hook_triggers
+        } else {
+            self.frame_hook_active
+        }
+    }
+
+    pub fn request_frame_hook(&mut self) {
+        self.note_frame_hook_trigger(FrameHookTrigger::Explicit);
+        self.request_frame();
+    }
+
+    pub(crate) fn note_frame_hook_trigger(&mut self, trigger: FrameHookTrigger) {
+        self.frame_hook_triggers.insert(trigger);
+    }
+
+    pub(crate) fn note_task_wake(&mut self) {
+        self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[must_use]
+    pub fn frame_hook_invocations(&self) -> u64 {
+        self.frame_hook_invocations
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn note_frame_hook_trigger_for_test(&mut self, trigger: FrameHookTrigger) {
+        self.note_frame_hook_trigger(trigger);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn run_frame_hook_for_test(&mut self) {
+        self.run_frame_hook();
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn a11y_snapshot_for_probe(
+        &mut self,
+        window: WindowId,
+    ) -> Option<crate::a11y::A11yTreeSnapshot> {
+        self.a11y_take(window)
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub fn set_a11y_capture_for_probe(&mut self, window: WindowId, on: bool) {
+        a11y::set_a11y_capture(self, window, on);
+    }
+
     pub(crate) fn run_frame_hook(&mut self) {
         timer::run_due(self);
         animation::dispatch_completions(self);
-        resources::run_frame_hook(self)
+        resources::run_frame_hook(self);
+        let triggers = self.frame_hook_triggers.take();
+        if triggers.is_empty() {
+            return;
+        }
+        self.frame_hook_active = triggers;
+        self.invoke_frame_hook();
+        self.frame_hook_active = FrameHookTriggers::NONE;
+    }
+
+    fn invoke_frame_hook(&mut self) {
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        {
+            self.frame_hook_invocations += 1;
+        }
+        if let Some(mut hook) = self.frame_hook.take() {
+            hook(self);
+            if self.frame_hook.is_none() {
+                self.frame_hook = Some(hook);
+            }
+        }
     }
 
     #[cfg(feature = "perf-probe")]
@@ -907,10 +1036,14 @@ impl App {
     }
 
     pub(crate) fn push_event(&mut self, window: WindowId, event: crate::event::Event) {
+        self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
         self.events.push(window, event);
     }
 
     pub(crate) fn request_frame(&mut self) {
+        if !self.frame_hook_active.is_empty() {
+            self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
+        }
         if self.batch_depth > 0 {
             self.batch_wake = true;
             return;
@@ -1043,6 +1176,7 @@ impl App {
 
     #[cfg(any(test, feature = "test-support", feature = "automation"))]
     pub(crate) fn dispatch_input(&mut self, window: WindowId, event: InputEvent) -> InputOutcome {
+        self.note_frame_hook_trigger(FrameHookTrigger::Input);
         input::dispatch_input(self, window, event)
     }
 
@@ -1051,6 +1185,7 @@ impl App {
         window: WindowId,
         event: InputEvent,
     ) -> (InputOutcome, bool) {
+        self.note_frame_hook_trigger(FrameHookTrigger::Input);
         input::dispatch_input_tracked(self, window, event)
     }
 
@@ -1481,10 +1616,12 @@ impl App {
     }
 
     pub fn window_focus_lost(&mut self, window: WindowId) {
+        self.note_frame_hook_trigger(FrameHookTrigger::Input);
         self.apply_window_focus(window, false);
     }
 
     pub fn window_focus_gained(&mut self, window: WindowId) {
+        self.note_frame_hook_trigger(FrameHookTrigger::Input);
         self.apply_window_focus(window, true);
     }
 
@@ -1520,14 +1657,34 @@ impl App {
         input::cancel_drag(self, state)
     }
 
-    pub fn animate(
+    pub fn animate_values(
         &mut self,
         window: WindowId,
         value: AnimatedValue,
         nodes: &[NodeId],
         spec: AnimationSpec,
     ) -> Result<AnimationId, EngineError> {
-        animation::animate(self, window, value, nodes, spec)
+        animation::animate_values(self, window, value, nodes, spec)
+    }
+
+    pub fn animate(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        target: AnimationTarget,
+        spec: AnimationSpec,
+    ) -> Result<AnimationId, EngineError> {
+        animation::animate_node(self, window, node, target, spec, false)
+    }
+
+    pub fn animate_layout(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        target: AnimationTarget,
+        spec: AnimationSpec,
+    ) -> Result<AnimationId, EngineError> {
+        animation::animate_node(self, window, node, target, spec, true)
     }
 
     pub fn on_animation_complete(
@@ -1641,10 +1798,6 @@ impl App {
     pub(crate) fn has_deferred_frames(&self) -> bool {
         self.windows()
             .any(|(_, window)| window.frame_budget_deferred())
-    }
-
-    fn mark_nodes_paint(&mut self, window: WindowId, nodes: &[NodeId]) {
-        animation::mark_nodes_paint(self, window, nodes)
     }
 
     fn tick_animations(&mut self, window: WindowId) {
@@ -1793,6 +1946,7 @@ impl App {
             self.refresh_a11y_bindings(window);
         }
         if report.is_some_and(|report| report.follow_up) {
+            self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
             self.request_frame();
         }
         report

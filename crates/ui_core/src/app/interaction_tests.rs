@@ -2043,7 +2043,7 @@ fn animation_ticks_write_the_transient_and_end_in_idle() {
     frame(&mut app, window);
     let progress = app.transient(0.0_f32);
     let id = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: progress,
@@ -2105,7 +2105,7 @@ fn closed_window_returns_unknown_window() {
     ));
 
     let error = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: transient,
@@ -2341,7 +2341,7 @@ fn animation_retarget_replaces_the_previous_slot() {
         duration: std::time::Duration::from_millis(100),
         easing: Easing::Linear,
     };
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -2355,7 +2355,7 @@ fn animation_retarget_replaces_the_previous_slot() {
     frame(&mut app, window);
     assert!((*app.read_transient(&value) - 0.5).abs() < 1e-3);
 
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -2383,7 +2383,7 @@ fn animation_retarget_replaces_the_previous_slot() {
 fn zero_duration_animation_cancels_the_previous_slot_on_the_same_target() {
     let (_rt, mut app, window) = setup();
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -2403,7 +2403,7 @@ fn zero_duration_animation_cancels_the_previous_slot_on_the_same_target() {
         "先走到中点"
     );
 
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -6612,6 +6612,14 @@ fn hover_rebinds_only_the_nodes_that_read_hover() {
         },
     );
     frame(&mut app, window);
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .interaction_subscriber_count(crate::interaction::InteractionState::Hover),
+        1,
+        "只有读 hover 的节点进订阅表"
+    );
     clear_dirty(&mut app, window);
 
     app.dispatch_input(
@@ -6649,6 +6657,72 @@ fn hover_rebinds_only_the_nodes_that_read_hover() {
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
     frame(&mut app, window);
     assert_eq!(style_patch_of(&app, window, reader).background, None);
+}
+
+#[test]
+fn unmounting_a_hover_subscriber_leaves_no_ghost_mark() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let reader = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        drag_interaction_reader,
+    );
+    let subscribed_index = reader.index();
+    frame(&mut app, window);
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .interaction_subscriber_count(crate::interaction::InteractionState::Hover),
+        1
+    );
+    app.remove_node(window, reader).expect("unmount");
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .interaction_subscriber_count(crate::interaction::InteractionState::Hover),
+        0,
+        "卸载必须把 hover 订阅从桶里摘除"
+    );
+    let reused = mount_style_probe(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+        |_| StylePatch {
+            background: Some(Color::BLACK),
+            ..StylePatch::default()
+        },
+    );
+    assert_eq!(
+        reused.index(),
+        subscribed_index,
+        "前置：新节点必须复用被卸载订阅者的槽位"
+    );
+    frame(&mut app, window);
+    clear_dirty(&mut app, window);
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_move(hover_point(), Modifiers::empty()),
+    );
+    let tree = app.window(window).expect("window").tree();
+    assert!(
+        !tree.subscribed_to(reused, crate::interaction::InteractionState::Hover),
+        "复用槽位不得继承上一代 hover 订阅"
+    );
+    assert!(
+        !tree
+            .get(reused)
+            .expect("reused")
+            .dirty()
+            .contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "幽灵订阅会让 hover 变化标到复用槽位（反向门禁）"
+    );
 }
 
 #[test]
@@ -7115,9 +7189,7 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
         app.window(window)
             .expect("window")
             .tree()
-            .get(node)
-            .expect("node")
-            .reads_hover(),
+            .subscribed_to(node, crate::interaction::InteractionState::Hover),
         "derived 里读 hover 必须传播到读它的节点"
     );
     clear_dirty(&mut app, window);
@@ -7171,9 +7243,7 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
         app.window(window)
             .expect("window")
             .tree()
-            .get(node)
-            .expect("node")
-            .reads_pressed(),
+            .subscribed_to(node, crate::interaction::InteractionState::Press),
         "derived 里读 press 必须传播到读它的节点"
     );
     clear_dirty(&mut app, window);

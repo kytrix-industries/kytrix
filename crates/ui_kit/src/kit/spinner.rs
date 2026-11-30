@@ -259,7 +259,7 @@ impl Spinner {
         let start = *app.read_transient(&self.inner.angle);
         let target = start + TAU * ROTATIONS_PER_ANIMATION;
         self.inner.target.set(target);
-        app.animate(
+        app.animate_values(
             window,
             AnimatedValue::Scalar {
                 target: self.inner.angle,

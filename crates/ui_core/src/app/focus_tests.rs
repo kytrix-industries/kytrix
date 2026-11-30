@@ -1259,9 +1259,7 @@ fn reads_focus_nodes_are_rebound_on_focus_change() {
         app.window(window)
             .expect("window")
             .tree()
-            .get(reader)
-            .expect("reader")
-            .reads_focus(),
+            .subscribed_to(reader, crate::interaction::InteractionState::Focus),
         "bind 读过 cx.focus() 的节点必须被登记"
     );
     app.window_mut(window)
@@ -1708,9 +1706,7 @@ fn derived_focus_reads_are_rebound_on_focus_change() {
         app.window(window)
             .expect("window")
             .tree()
-            .get(button)
-            .expect("button")
-            .reads_focus(),
+            .subscribed_to(button, crate::interaction::InteractionState::Focus),
         "derived 里读焦点必须传播到读它的节点"
     );
     app.window_mut(window)
@@ -1741,6 +1737,166 @@ fn a11y_label(app: &App, window: WindowId, node: NodeId) -> Option<String> {
         .label
         .as_ref()
         .map(ToString::to_string)
+}
+
+#[test]
+fn focus_change_marks_only_focus_subscribers() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let subscriber = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size(px(200.0), px(64.0))
+                .build(),
+        )
+        .bind_style(|cx| {
+            let _ = cx.focus();
+            StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("subscriber");
+    let button = mount_button(
+        &mut app,
+        window,
+        subscriber,
+        LogicalRect::new(px(8.0), px(8.0), px(120.0), px(40.0)),
+    );
+    let plain = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(220.0), px(0.0), px(80.0), px(40.0)))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("plain");
+    frame(&mut app, window);
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .interaction_subscriber_count(crate::interaction::InteractionState::Focus),
+        1,
+        "订阅表必须只登记读过焦点的绑定节点"
+    );
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.set_focus(window, Some(button)));
+
+    let tree = app.window(window).expect("window").tree();
+    let subscriber_dirty = tree.get(subscriber).expect("subscriber").dirty();
+    assert!(
+        subscriber_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "订阅者必须 BIND+PAINT：{subscriber_dirty:?}"
+    );
+    assert!(
+        !tree
+            .get(subscriber)
+            .expect("subscriber")
+            .damage()
+            .is_empty(),
+        "订阅者的 damage 必须非空"
+    );
+    let plain_dirty = tree.get(plain).expect("plain").dirty();
+    assert!(
+        !plain_dirty.intersects(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "非订阅者不得被焦点变化打搅：{plain_dirty:?}"
+    );
+    assert!(
+        tree.get(plain).expect("plain").damage().is_empty(),
+        "非订阅者不得被记入 damage"
+    );
+}
+
+#[test]
+fn unmounting_a_focus_subscriber_leaves_no_ghost_mark() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let subscriber = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size(px(200.0), px(64.0))
+                .build(),
+        )
+        .bind_style(|cx| {
+            let _ = cx.focus();
+            StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("subscriber");
+    let subscribed_index = subscriber.index();
+    let _ = mount_button(
+        &mut app,
+        window,
+        subscriber,
+        LogicalRect::new(px(8.0), px(8.0), px(120.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .interaction_subscriber_count(crate::interaction::InteractionState::Focus),
+        1
+    );
+
+    app.remove_node(window, subscriber).expect("unmount");
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .tree()
+            .interaction_subscriber_count(crate::interaction::InteractionState::Focus),
+        0,
+        "卸载必须把订阅从桶里摘除"
+    );
+
+    let reused = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size(px(200.0), px(64.0))
+                .build(),
+        )
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("reused");
+    assert_eq!(
+        reused.index(),
+        subscribed_index,
+        "前置：新节点必须复用被卸载订阅者的槽位"
+    );
+    let button = mount_button(
+        &mut app,
+        window,
+        reused,
+        LogicalRect::new(px(8.0), px(8.0), px(120.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.set_focus(window, Some(button)));
+
+    let tree = app.window(window).expect("window").tree();
+    assert!(
+        !tree.subscribed_to(reused, crate::interaction::InteractionState::Focus),
+        "复用槽位不得继承上一代订阅"
+    );
+    assert!(
+        !tree
+            .get(reused)
+            .expect("reused")
+            .dirty()
+            .contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        "幽灵订阅会让焦点变化标到复用槽位（反向门禁）"
+    );
 }
 
 #[test]
@@ -1782,9 +1938,7 @@ fn a11y_bind_focus_reads_are_rebound_on_focus_change() {
         !app.window(window)
             .expect("window")
             .tree()
-            .get(shell)
-            .expect("shell")
-            .reads_focus(),
+            .subscribed_to(shell, crate::interaction::InteractionState::Focus),
         "未读焦点的 a11y bind 不得登记 reads_focus"
     );
 
@@ -1796,9 +1950,7 @@ fn a11y_bind_focus_reads_are_rebound_on_focus_change() {
         app.window(window)
             .expect("window")
             .tree()
-            .get(shell)
-            .expect("shell")
-            .reads_focus(),
+            .subscribed_to(shell, crate::interaction::InteractionState::Focus),
         "a11y 绑定求值路径读焦点必须登记 reads_focus"
     );
 

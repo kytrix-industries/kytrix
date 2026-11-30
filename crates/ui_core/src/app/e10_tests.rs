@@ -48,7 +48,7 @@ fn animate_scalar(
 ) -> crate::interaction::AnimationId {
     let window = app.window_id();
     app.app_mut()
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar { target, to },
             nodes,
@@ -125,8 +125,8 @@ fn a_finished_animation_notifies_in_the_same_frame_and_the_next_hook_sees_the_fi
     );
     assert_eq!(
         *hook_values.borrow(),
-        vec![0.0, 0.5, 1.0],
-        "最后一 tick 之后必须再跑一轮钩子，且看到终值"
+        vec![0.0, 1.0],
+        "动画帧不跑 hook；最后一 tick 之后的收尾钩子轮必须看到终值（R-1）"
     );
     assert_eq!(
         kinds(&log),
@@ -338,7 +338,7 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
             sink.borrow_mut().push(event);
             if event.kind == AnimationEndKind::Finished && event.id == first {
                 let id = app
-                    .animate(
+                    .animate_values(
                         window,
                         AnimatedValue::Scalar {
                             target: second_value,
@@ -880,7 +880,7 @@ fn a_delayed_timer_then_a_transient_fade_drives_a_tooltip_like_sequence() {
     app.app_mut()
         .after(window, Duration::from_millis(500), move |app| {
             fade_started.set(true);
-            app.animate(
+            app.animate_values(
                 window,
                 AnimatedValue::Scalar { target, to: 1.0 },
                 &[node],

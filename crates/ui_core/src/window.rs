@@ -625,7 +625,7 @@ impl Window {
     pub(crate) fn a11y_only_frames(&self) -> usize {
         a11y::a11y_only_frames(self)
     }
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_a11y_capture(&mut self, on: bool) {
         a11y::set_a11y_capture(self, on)
     }

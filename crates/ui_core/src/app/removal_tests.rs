@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use super::{AnimationEndKind, App};
+use super::{AnimationEndKind, AnimationTrack, App};
 use crate::{
     error::EngineError,
     event::{Action, Event, InputEvent, KeyBinding, KeyCode, Modifiers, PointerButton},
@@ -157,7 +157,7 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
     let tint = app.transient(0.0_f32);
     let shared = app.transient(0.0_f32);
     let cancelled = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: fade,
@@ -168,7 +168,7 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
         )
         .expect("inside animation");
     let _kept = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: tint,
@@ -179,7 +179,7 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
         )
         .expect("outside animation");
     let shared_id = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: shared,
@@ -231,9 +231,12 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
         .iter()
         .find(|slot| slot.id == shared_id.generation())
         .expect("共享动画必须保留（部分重绘节点存活）");
+    let AnimationTrack::Transient { nodes, .. } = &shared_slot.track else {
+        panic!("共享动画必须是 transient 轨道");
+    };
     assert_eq!(
-        shared_slot.nodes,
-        vec![outside],
+        nodes,
+        &vec![outside],
         "死节点必须从共享动画的重绘列表里剔除"
     );
 
@@ -258,7 +261,7 @@ fn animations_that_only_drive_surviving_nodes_are_untouched() {
     let kept = mount_box(&mut app, window, root);
     let value = app.transient(0.0_f32);
     let id = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: value,
@@ -273,9 +276,13 @@ fn animations_that_only_drive_surviving_nodes_are_untouched() {
     assert_eq!(outcome.animations, 0);
     assert_eq!(animation_count(&app), 1);
     assert!(
-        app.animations
-            .iter()
-            .any(|slot| slot.id == id.generation() && slot.nodes == vec![kept]),
+        app.animations.iter().any(|slot| {
+            slot.id == id.generation()
+                && matches!(
+                    &slot.track,
+                    AnimationTrack::Transient { nodes, .. } if nodes == &vec![kept]
+                )
+        }),
         "无关动画保持原样"
     );
 }
@@ -334,7 +341,7 @@ fn virtual_list_row_recycling_cleans_scoped_state_of_recycled_rows() {
     app.after_scoped(window, row, Duration::from_secs(60), |_app| {})
         .expect("row timer");
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -378,7 +385,7 @@ fn removing_an_ancestor_cleans_descendants_and_repeat_removal_is_stale() {
     app.after_scoped(window, inner, Duration::from_secs(60), |_app| {})
         .expect("timer");
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -407,7 +414,7 @@ fn removing_an_ancestor_cleans_descendants_and_repeat_removal_is_stale() {
     assert_eq!(animation_count(&app), 0);
 
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -449,7 +456,7 @@ fn removal_errors_are_strongly_typed_and_side_effect_free() {
     app.after_scoped(window, node, Duration::from_secs(60), |_app| {})
         .expect("timer");
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -506,7 +513,7 @@ fn remove_node_with_scope_releases_values_after_unloading() {
     assert_eq!(app.dependency_edge_count_for_test(), 1);
 
     let id = app
-        .animate(
+        .animate_values(
             window,
             AnimatedValue::Scalar {
                 target: fade,
@@ -630,7 +637,7 @@ fn thousand_node_lifecycles_keep_every_table_flat() {
         .expect("bind");
         app.after_scoped(window, node, Duration::from_secs(60), |_app| {})
             .expect("timer");
-        app.animate(
+        app.animate_values(
             window,
             AnimatedValue::Scalar {
                 target: fade,
@@ -693,7 +700,7 @@ fn close_window_path_is_unchanged() {
     app.after_scoped(window, node, Duration::from_secs(60), |_app| {})
         .expect("timer");
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,
@@ -738,7 +745,7 @@ fn cleanup_leaves_no_frame_sources_behind() {
     app.after_scoped(window, leaf, Duration::from_secs(60), |_app| {})
         .expect("timer");
     let value = app.transient(0.0_f32);
-    app.animate(
+    app.animate_values(
         window,
         AnimatedValue::Scalar {
             target: value,

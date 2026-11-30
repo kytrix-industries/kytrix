@@ -286,7 +286,7 @@ impl Toggle {
                 return Ok(changed);
             };
             let nodes = self.inner.interactive.animation_nodes();
-            app.animate(
+            app.animate_values(
                 window,
                 ui_core::interaction::AnimatedValue::Scalar {
                     target: self.inner.mix,

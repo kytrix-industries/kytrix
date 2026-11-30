@@ -141,7 +141,7 @@ pub(crate) fn record_a11y_only_frame(window: &mut Window) {
     window.record = Some(crate::window::record::a11y_only_record(window));
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn set_a11y_capture(window: &mut Window, on: bool) {
     window.a11y.set_capture(on);
 }

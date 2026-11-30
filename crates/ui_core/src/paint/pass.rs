@@ -2207,9 +2207,10 @@ impl PrimitiveEmitter {
             );
         }
 
-        let background = self
-            .patch
-            .background
+        let background = context
+            .tree
+            .animated_fill_at(self.node.index() as usize)
+            .or(self.patch.background)
             .or(if spec.background.is_transparent() {
                 None
             } else {
@@ -7382,7 +7383,7 @@ mod tests {
             assert_eq!(alpha_of(&first, sibling), Some(1.0));
 
             app.app_mut()
-                .animate(
+                .animate_values(
                     window,
                     AnimatedValue::Scalar {
                         target: fade,

@@ -693,6 +693,7 @@ pub(super) fn pump_loop(
         for task in dispatcher.drain_tasks() {
             let mut app = app_cell.borrow_mut();
             task.run(&mut app);
+            app.note_task_wake();
         }
 
         {

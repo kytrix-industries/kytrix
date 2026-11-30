@@ -13,7 +13,9 @@ use common::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    interaction::{ScrollConfig, VirtualList, VirtualListConfig},
+    interaction::{
+        AnimationSpec, AnimationTarget, Easing, ScrollConfig, VirtualList, VirtualListConfig,
+    },
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{
@@ -660,6 +662,122 @@ fn e4a_dpr(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         ),
     );
 }
+fn mount_a11y_boxes(fixture: &mut Fixture, count: usize) -> Vec<NodeId> {
+    let root = fixture.root();
+    let tree = fixture.tree_mut();
+    let mut nodes = Vec::with_capacity(count);
+    for index in 0..count {
+        let x = (index % 8) as f32 * 96.0;
+        let y = (index / 8) as f32 * 32.0;
+        nodes.push(
+            NodeBuilder::boxed()
+                .layout_override(rect(x, y, 90.0, 28.0))
+                .paint(PaintSpec {
+                    background: color([0x00, 0x91, 0xFF, 0xFF]),
+                    ..PaintSpec::default()
+                })
+                .a11y(ui_core::a11y::A11yOverride {
+                    role: Some(ui_core::a11y::A11yRole::Label),
+                    label: Some(format_smolstr!("a11y bench row {index}")),
+                    ..ui_core::a11y::A11yOverride::default()
+                })
+                .build(tree, root)
+                .expect("a11y bench box"),
+        );
+    }
+    nodes
+}
+
+fn e4c_dpr_a11y(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut fixture = Fixture::new(handle, VIEWPORT);
+    let mounted = mount_a11y_boxes(&mut fixture, 2_000);
+    fixture.frames(2);
+    fixture.app.set_a11y_capture_for_probe(fixture.window, true);
+    let one = ui_core::math::DevicePixelRatio::ONE;
+    let two = ui_core::math::DevicePixelRatio::new(2.0).expect("dpr");
+    let mut samples = Samples::with_capacity(40);
+    let mut worst_frames = 0usize;
+    let mut worst_nodes = 0usize;
+    let mut worst_switch = 0u64;
+    let mut toggles = 0usize;
+    let mut metrics;
+    loop {
+        toggles += 1;
+        fixture
+            .app
+            .window_mut(fixture.window)
+            .expect("window")
+            .set_device_pixel_ratio(if toggles % 2 == 1 { two } else { one });
+        fixture
+            .app
+            .set_a11y_capture_for_probe(fixture.window, false);
+        fixture.app.set_a11y_capture_for_probe(fixture.window, true);
+        fixture.tag_bulk();
+        let started = Instant::now();
+        fixture.frame();
+        let first_snapshot = fixture
+            .app
+            .a11y_snapshot_for_probe(fixture.window)
+            .expect("a11y activation must deliver a snapshot");
+        let switch_ns = nanos(started.elapsed());
+        metrics = Some(profile_metrics(&fixture));
+        samples.add_ns(switch_ns);
+        worst_switch = worst_switch.max(switch_ns);
+        let mut frames = 1usize;
+        let mut nodes = first_snapshot.nodes().len();
+        if !first_snapshot.full || nodes < 2_000 {
+            frames = 1;
+            while frames < 3 {
+                fixture.frame();
+                frames += 1;
+                let delivered = fixture
+                    .app
+                    .a11y_snapshot_for_probe(fixture.window)
+                    .map(|snapshot| (snapshot.full, snapshot.nodes().len()));
+                if let Some((full, count)) = delivered {
+                    nodes = count;
+                    if full && count >= 2_000 {
+                        break;
+                    }
+                }
+            }
+        }
+        worst_frames = worst_frames.max(frames);
+        worst_nodes = worst_nodes.max(nodes);
+        for _ in 0..3 {
+            fixture.frame();
+        }
+        if samples.summary().samples >= 40 {
+            break;
+        }
+    }
+    let metrics = metrics.expect("至少一帧");
+    assert!(
+        worst_switch <= 10_000_000,
+        "DPR + a11y 激活首帧必须 ≤10ms（最坏 {:.2} ms）",
+        worst_switch as f64 / 1_000_000.0
+    );
+    assert!(
+        worst_frames <= 3,
+        "首个完整 a11y 快照必须在 ≤3 帧内交付（最坏 {worst_frames} 帧）"
+    );
+    assert!(
+        worst_nodes >= mounted.len(),
+        "完整 a11y 快照必须覆盖全部挂载节点（{worst_nodes}/{}）",
+        mounted.len()
+    );
+    reporter.add_frame(
+        "E4c_dpr_a11y_2k",
+        &samples,
+        metrics,
+        &format!(
+            "DPR 1.0<->2.0 + a11y 激活 + 2k 节点；计时 = 切换后首帧 + 首个完整 a11y 快照物化；最坏首帧 {:.2} ms，首个完整快照最坏 {worst_frames} 帧、{worst_nodes} 节点（断言 ≤10ms 且 ≤3 帧）；{}",
+            worst_switch as f64 / 1_000_000.0,
+            capture_profile(&fixture)
+        ),
+    );
+}
+
 fn e5_scroll_1px(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let mut fixture = Fixture::new(handle, VIEWPORT);
     let root = fixture.root();
@@ -1753,6 +1871,53 @@ fn g1_multi_pane(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         profile_metrics(&fixture),
         &format!("4 pane（3204 节点）单点重绘; {}", capture_profile(&fixture)),
     );
+    fixture.app.on_frame(|_| {});
+    fixture.app.run_frame_hook_for_probe();
+    let hook_baseline = fixture.app.frame_hook_invocations();
+    let animated = children[0];
+    let animation = fixture
+        .app
+        .animate(
+            fixture.window,
+            animated,
+            AnimationTarget::Opacity(0.5),
+            AnimationSpec {
+                duration: std::time::Duration::from_secs(5),
+                easing: Easing::Linear,
+            },
+        )
+        .expect("opacity animation");
+    for _ in 0..12 {
+        fixture.frame();
+        fixture.app.run_frame_hook_for_probe();
+    }
+    assert!(
+        fixture.app.animations_running(fixture.window),
+        "前置：G1 动画必须在测量窗口内持续"
+    );
+    assert_eq!(
+        fixture.app.frame_hook_invocations(),
+        hook_baseline,
+        "G1 动画帧不得调用 run_frame_hook 的 hook（R-1；S4 的 hook 调用次数 = 0）"
+    );
+    fixture.app.cancel_animation(&animation);
+    let pump = Meter::new().measure(|| fixture.app.run_frame_hook_for_probe());
+    let pump_summary = pump.summary();
+    assert!(
+        pump_summary.p95_ns <= 100_000,
+        "S4：每轮泵无出帧 run_frame_hook 必须 ≤0.1 ms p95（实测 {} ns，{} 样本）",
+        pump_summary.p95_ns,
+        pump_summary.samples
+    );
+    reporter.add_frame(
+        "S4_g1_pump_round",
+        &pump,
+        FrameMetrics::default(),
+        &format!(
+            "4 pane（{} 节点）每轮泵无出帧 run_frame_hook（无触发源 ⇒ 不派发 hook；动画期间 hook 调用 = 0）；p95 绝对门禁 ≤100 µs",
+            fixture.app.window(fixture.window).expect("window").tree().len()
+        ),
+    );
     let mut switch = Samples::with_capacity(40);
     for index in 0..48usize {
         for child in &children {
@@ -2563,7 +2728,7 @@ fn g8_settings(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
             "G8_settings_pump_round",
             &pump,
             FrameMetrics::default(),
-            "每轮泵 run_frame_hook（不出帧；含 timer+completions+空 hook 派发）",
+            "每轮泵 run_frame_hook（不出帧；无触发源 ⇒ 不派发 hook，只跑 timer/completions/poll_resources）",
         );
     }
     let mut switch = Samples::with_capacity(40);
@@ -2628,12 +2793,13 @@ fn frame_hook(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     let _ = mount_boxes(&mut idle, 1_000);
     idle.app.on_frame(|_app| {});
     idle.frames(2);
+    idle.app.run_frame_hook_for_probe();
     let empty = Meter::new().measure(|| idle.app.run_frame_hook_for_probe());
     reporter.add_frame(
         "frame_hook_idle_1k",
         &empty,
         FrameMetrics::default(),
-        "run_frame_hook 本体（1k 节点 + 空 hook，不出帧）",
+        "run_frame_hook 本体（1k 节点 + 空 hook + 无触发源；动画/空闲帧不派发 hook）",
     );
     let mut worked = Fixture::new(handle, VIEWPORT);
     let _ = mount_boxes(&mut worked, 1_000);
@@ -2643,13 +2809,16 @@ fn frame_hook(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         app.write_transient(&counter, value.wrapping_add(1));
     });
     worked.frames(2);
-    let fixed_work = Meter::new().measure(|| worked.app.run_frame_hook_for_probe());
+    let fixed_work = Meter::new().measure(|| {
+        worked.app.request_frame_hook();
+        worked.app.run_frame_hook_for_probe();
+    });
     let round = Meter::new().measure(|| worked.frame());
     reporter.add_frame(
         "frame_hook_work_1k",
         &fixed_work,
         FrameMetrics::default(),
-        "run_frame_hook 本体（1k 节点 + 固定工作量 hook：transient 读写，不出帧）",
+        "run_frame_hook 本体（1k 节点 + 显式 request_frame_hook + 固定工作量 hook：transient 读写，不出帧）",
     );
     reporter.add_frame(
         "frame_idle_round_1k",
@@ -2705,7 +2874,7 @@ fn animation_batch(fixture: &mut Fixture) -> (u64, u64, Option<FrameProfile>) {
     }
     (elapsed, frames, last)
 }
-const SCENES: [&str; 36] = [
+const SCENES: [&str; 37] = [
     "e1",
     "e2",
     "e2_criterion",
@@ -2713,6 +2882,7 @@ const SCENES: [&str; 36] = [
     "e3",
     "e4a",
     "e4b",
+    "e4c",
     "e5",
     "e6",
     "e7",
@@ -2795,6 +2965,10 @@ fn main() {
     #[cfg(feature = "perf-probe")]
     if selected("e4b") {
         e4b_dpr_text(&handle, &mut reporter);
+    }
+    #[cfg(feature = "perf-probe")]
+    if selected("e4c") {
+        e4c_dpr_a11y(&handle, &mut reporter);
     }
     if selected("e5") {
         e5_scroll_1px(&handle, &mut reporter);

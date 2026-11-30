@@ -12,11 +12,69 @@ use crate::{
     app::App,
     event::{Action, ActionSource, Modifiers, PointerButton},
     layout::hit_test::HitResult,
-    math::{LogicalPoint, LogicalPx, LogicalSize, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{color::Color, style::Cursor},
     window::WindowId,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InteractionState {
+    Focus,
+    Hover,
+    Press,
+}
+
+impl InteractionState {
+    pub(crate) const ALL: [Self; 3] = [Self::Focus, Self::Hover, Self::Press];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Focus => 1,
+            Self::Hover => 2,
+            Self::Press => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InteractionSubscription(u8);
+
+impl InteractionSubscription {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    pub(crate) fn new(reads_focus: bool, reads_hover: bool, reads_pressed: bool) -> Self {
+        Self(
+            (if reads_focus {
+                InteractionState::Focus.bit()
+            } else {
+                0
+            }) | (if reads_hover {
+                InteractionState::Hover.bit()
+            } else {
+                0
+            }) | (if reads_pressed {
+                InteractionState::Press.bit()
+            } else {
+                0
+            }),
+        )
+    }
+
+    pub(crate) fn contains(self, state: InteractionState) -> bool {
+        self.0 & state.bit() != 0
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn states(self) -> impl Iterator<Item = InteractionState> {
+        InteractionState::ALL
+            .into_iter()
+            .filter(move |state| self.contains(*state))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PressRecord {
@@ -393,6 +451,114 @@ pub enum AnimatedValue {
         target: crate::node::signal::Transient<Color>,
         to: Color,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnimationTarget {
+    Opacity(f32),
+    Translate(LogicalPoint),
+    Scale(LogicalPoint),
+    Rotate(f32),
+    Fill(Color),
+    Clip(LogicalRect),
+    Width(LogicalPx),
+    Height(LogicalPx),
+    Padding(LogicalPx),
+    Gap(LogicalPx),
+}
+
+impl AnimationTarget {
+    #[must_use]
+    pub fn is_layout(self) -> bool {
+        matches!(
+            self,
+            Self::Width(_) | Self::Height(_) | Self::Padding(_) | Self::Gap(_)
+        )
+    }
+
+    pub(crate) fn validate(
+        self,
+        node: crate::node::id::NodeId,
+    ) -> Result<Self, crate::error::EngineError> {
+        let invalid = |detail: smol_str::SmolStr| {
+            crate::error::EngineError::AnimationTargetInvalid { node, detail }
+        };
+        match self {
+            Self::Opacity(value) => {
+                if value.is_finite() && (0.0..=1.0).contains(&value) {
+                    Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "opacity must be finite and within 0..=1",
+                    )))
+                }
+            }
+            Self::Translate(point) | Self::Scale(point) => {
+                if point.x.value().is_finite() && point.y.value().is_finite() {
+                    Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "transform components must be finite",
+                    )))
+                }
+            }
+            Self::Rotate(radians) => {
+                if radians.is_finite() {
+                    Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "rotation must be finite",
+                    )))
+                }
+            }
+            Self::Fill(color) => {
+                if color.is_finite() {
+                    Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "fill color components must be finite",
+                    )))
+                }
+            }
+            Self::Clip(rect) => {
+                if rect.origin.x.value().is_finite()
+                    && rect.origin.y.value().is_finite()
+                    && rect.size.width.value().is_finite()
+                    && rect.size.height.value().is_finite()
+                {
+                    Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "clip rectangle must be finite",
+                    )))
+                }
+            }
+            Self::Width(value) | Self::Height(value) | Self::Padding(value) | Self::Gap(value) => {
+                if value.value().is_finite() && value.value() >= 0.0 {
+                    Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "layout lengths must be finite and non-negative",
+                    )))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn property(self) -> u8 {
+        match self {
+            Self::Opacity(_) => 0,
+            Self::Translate(_) => 1,
+            Self::Scale(_) => 2,
+            Self::Rotate(_) => 3,
+            Self::Fill(_) => 4,
+            Self::Clip(_) => 5,
+            Self::Width(_) => 6,
+            Self::Height(_) => 7,
+            Self::Padding(_) => 8,
+            Self::Gap(_) => 9,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

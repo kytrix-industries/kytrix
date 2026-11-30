@@ -4,9 +4,37 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use ui_core::{app::App, error::EngineError};
+use ui_core::{
+    app::{
+        App,
+        frame_hook::{FrameHookTrigger, FrameHookTriggers},
+    },
+    error::EngineError,
+};
 
 pub type RouteResult = Result<(), EngineError>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trigger {
+    #[default]
+    Any,
+    Input,
+    Resource,
+    AppDirty,
+    Explicit,
+}
+
+impl Trigger {
+    fn matches(self, triggers: FrameHookTriggers) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Input => triggers.contains(FrameHookTrigger::Input),
+            Self::Resource => triggers.contains(FrameHookTrigger::Resource),
+            Self::AppDirty => triggers.contains(FrameHookTrigger::AppDirty),
+            Self::Explicit => triggers.contains(FrameHookTrigger::Explicit),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RouteId(u64);
@@ -20,6 +48,7 @@ impl RouteId {
 
 struct Route {
     id: RouteId,
+    trigger: Trigger,
     sync: Rc<dyn Fn(&mut App) -> RouteResult>,
 }
 
@@ -31,10 +60,10 @@ struct RouterState {
 }
 
 impl RouterState {
-    fn register(&mut self, sync: Rc<dyn Fn(&mut App) -> RouteResult>) -> RouteId {
+    fn register(&mut self, trigger: Trigger, sync: Rc<dyn Fn(&mut App) -> RouteResult>) -> RouteId {
         let id = RouteId(self.next_id);
         self.next_id += 1;
-        self.routes.push(Route { id, sync });
+        self.routes.push(Route { id, trigger, sync });
         id
     }
 
@@ -77,7 +106,15 @@ impl FrameRouter {
     }
 
     pub fn register(&self, sync: impl Fn(&mut App) -> RouteResult + 'static) -> RouteId {
-        self.state.borrow_mut().register(Rc::new(sync))
+        self.register_triggered(Trigger::Any, sync)
+    }
+
+    pub fn register_triggered(
+        &self,
+        trigger: Trigger,
+        sync: impl Fn(&mut App) -> RouteResult + 'static,
+    ) -> RouteId {
+        self.state.borrow_mut().register(trigger, Rc::new(sync))
     }
 
     pub fn unregister(&self, id: RouteId) -> bool {
@@ -85,11 +122,13 @@ impl FrameRouter {
     }
 
     pub fn tick(&self, app: &mut App) -> RouteResult {
+        let triggers = app.frame_hook_triggers();
         let routes: Vec<Rc<dyn Fn(&mut App) -> RouteResult>> = {
             let state = self.state.borrow();
             state
                 .routes
                 .iter()
+                .filter(|route| route.trigger.matches(triggers))
                 .map(|route| route.sync.clone())
                 .collect()
         };
@@ -165,7 +204,7 @@ mod tests {
     use smol_str::SmolStr;
     use ui_core::{app::App, error::EngineError};
 
-    use super::{FrameRouter, RouteId};
+    use super::{FrameRouter, RouteId, Trigger};
 
     fn app() -> App {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -180,6 +219,44 @@ mod tests {
             calls.set(calls.get() + 1);
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_declared_trigger_gates_the_route_and_any_never_gates() {
+        use ui_core::app::frame_hook::FrameHookTrigger;
+
+        let mut app = app();
+        let router = FrameRouter::new(&mut app).expect("the slot is free");
+        let explicit = Rc::new(Cell::new(0));
+        let input = Rc::new(Cell::new(0));
+        let any = Rc::new(Cell::new(0));
+        router.register_triggered(Trigger::Explicit, counted(&explicit));
+        router.register_triggered(Trigger::Input, counted(&input));
+        router.register(counted(&any));
+
+        app.run_frame_hook_for_test();
+        assert_eq!(explicit.get(), 1, "首次安装 hook 必须跑一次");
+        assert_eq!(input.get(), 0, "没有输入 ⇒ Input 路由不跑");
+        assert_eq!(any.get(), 1, "Any 路由在 hook 运行时总是跑");
+
+        app.run_frame_hook_for_test();
+        assert_eq!(explicit.get(), 1, "空闲轮不得跑 hook");
+        assert_eq!(any.get(), 1, "空闲轮不得跑 hook");
+
+        app.request_frame_hook();
+        app.run_frame_hook_for_test();
+        assert_eq!(
+            explicit.get(),
+            2,
+            "request_frame_hook 必须唤醒 Explicit 路由"
+        );
+        assert_eq!(input.get(), 0);
+
+        app.note_frame_hook_trigger_for_test(FrameHookTrigger::Input);
+        app.run_frame_hook_for_test();
+        assert_eq!(input.get(), 1, "输入脏源必须唤醒 Input 路由");
+        assert_eq!(explicit.get(), 2, "显式触发源不得被后续轮次重复消费");
+        assert_eq!(any.get(), 3);
     }
 
     #[test]

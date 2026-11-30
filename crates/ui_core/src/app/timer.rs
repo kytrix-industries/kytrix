@@ -73,6 +73,7 @@ pub(crate) fn run_due(app: &mut App) {
     if due.is_empty() {
         return;
     }
+    app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
     due.sort_unstable();
     for (_, id) in due {
         let Some(index) = app.timers.iter().position(|timer| timer.id == id) else {

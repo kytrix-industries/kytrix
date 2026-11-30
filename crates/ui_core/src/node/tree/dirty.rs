@@ -2,6 +2,7 @@ use smallvec::SmallVec;
 
 use super::{Node, NodeTree};
 use crate::{
+    interaction::InteractionState,
     math::LogicalPoint,
     node::{dirty::DirtyFlags, id::NodeId},
 };
@@ -169,17 +170,22 @@ pub(crate) fn mark_subtree_a11y(tree: &mut NodeTree, node: NodeId) -> usize {
     touched
 }
 
-pub(crate) fn mark_reads_focus(tree: &mut NodeTree) {
-    let mut nodes: Vec<NodeId> = Vec::new();
-    tree.for_each_dfs(|node| {
-        if tree.get(node).is_ok_and(|target| target.reads_focus()) {
-            nodes.push(node);
+pub(crate) fn mark_interaction_subscribers(tree: &mut NodeTree, state: InteractionState) -> usize {
+    let slots: SmallVec<[crate::node::id::NodeSlot; 8]> = tree
+        .interaction_subscribers(state)
+        .iter()
+        .copied()
+        .collect();
+    let mut marked = 0;
+    for slot in slots {
+        let Some(node) = tree.id_at(slot) else {
+            continue;
+        };
+        if tree.touch(node, DirtyFlags::BIND | DirtyFlags::PAINT) {
+            marked += 1;
         }
-    });
-    for node in nodes.iter().copied() {
-        tree.touch(node, DirtyFlags::BIND | DirtyFlags::PAINT);
     }
-    tree.recycle(nodes);
+    marked
 }
 
 pub(crate) fn clear_bind(tree: &mut NodeTree, node: NodeId) -> bool {

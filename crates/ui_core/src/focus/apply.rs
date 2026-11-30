@@ -147,7 +147,7 @@ fn write_state(app: &mut App, window: WindowId, change: &StateChange) {
         scope::note_focused_child(tree, change.next);
     }
     if change.visible_changed {
-        tree.mark_reads_focus();
+        tree.mark_interaction_subscribers(crate::interaction::InteractionState::Focus);
     }
     let mut damage = LogicalRect::default();
     for target in [change.previous_painted, next_painted] {
@@ -190,12 +190,11 @@ fn emit_focus_changed(app: &mut App, window: WindowId, change: &StateChange, ori
 pub(crate) fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) {
     let mut cursor = node;
     while let Some(current) = cursor {
-        let Ok(slot) = tree.get(current) else {
+        if tree.get(current).is_err() {
             return;
-        };
-        let reads_focus = slot.reads_focus();
+        }
         let parent = tree.parent(current);
-        if reads_focus {
+        if tree.subscribed_to(current, crate::interaction::InteractionState::Focus) {
             tree.mark_bind(current);
             tree.mark_paint(current);
         }
