@@ -298,15 +298,6 @@ impl Palettes {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn composite_alpha(&self, index: u32) -> f32 {
-        self.effects
-            .get(index as usize)
-            .copied()
-            .unwrap_or(EffectAlpha::IDENTITY)
-            .composite()
-    }
-
-    #[cfg(any(windows, test))]
     pub(crate) fn layer_of(&self, index: u32) -> u32 {
         self.layers.get(index as usize).copied().unwrap_or(0)
     }
@@ -1696,11 +1687,7 @@ mod tests {
             0.5,
             "层内容只乘层内 α"
         );
-        assert_eq!(
-            palettes.composite_alpha(layer.index()),
-            0.25,
-            "wrapper × layer"
-        );
+        assert_eq!(palettes.effect(layer).composite(), 0.25, "wrapper × layer");
     }
 
     #[test]

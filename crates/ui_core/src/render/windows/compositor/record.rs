@@ -41,7 +41,7 @@ use crate::{
             device::{AtlasRebuildOutcome, SharedGpu},
             diagnostics,
             hresult::PresentOutcome,
-            layer::{LayerContentKey, LayerTargets, single_layer_draw},
+            layer::{LayerPlan, LayerTargetKey, LayerTargets, layer_slot},
             pipeline::{GeometryRegistry, LAYER_UNIFORM_DWORDS, Pipeline, SrvHeap},
             swapchain::Swapchain,
         },
@@ -351,8 +351,16 @@ pub(super) fn record(
     };
     let completed = recorder.stream.completed_value();
     let signal = slot.signal_value;
-    let layer_draw = single_layer_draw(layers, palette, payload.ops());
-    let mut layer_pass = match layer_draw {
+    let layer_plan = palette.and_then(|palette| {
+        LayerPlan::new(
+            layers,
+            palette,
+            payload.ops(),
+            payload.scroll(),
+            recorder.scale,
+        )
+    });
+    let mut layer_pass = match &layer_plan {
         Some(_) => recorder
             .layer_targets
             .sync(recorder.shared, completed, signal, layers),
@@ -361,23 +369,11 @@ pub(super) fn record(
             false
         }
     };
-    let layer_content_key = match (layer_pass, layer_draw) {
-        (true, Some(layer)) => Some(LayerContentKey::of(
-            layer,
-            recorder.scale,
-            layer_scroll_signature(layer, palette, payload),
-        )),
-        _ => None,
-    };
-    let layer_content_redraw = match (layer_draw, layer_content_key) {
-        (Some(layer), Some(key)) => Some((layer.target, key)),
-        _ => None,
-    };
-    if let Some((target, key)) = layer_content_redraw
+    if layer_pass
         && matches!(draw, FrameDraw::Incremental)
-        && recorder
-            .layer_targets
-            .content_needs_full_damage(target, key)
+        && layer_plan
+            .as_ref()
+            .is_some_and(|plan| plan.needs_full_damage(recorder.layer_targets))
     {
         draw = plan::frame_draw(*recorder.target, Plan::Full, recorder.swapchain.is_some());
     }
@@ -421,33 +417,30 @@ pub(super) fn record(
                 &mut geometry_retired,
             )?;
         }
-        if let (Some(layer), Some((target, key))) = (layer_draw, layer_content_redraw) {
-            let needs_content = recorder.layer_targets.needs_content(target, key);
-            if needs_content {
-                let draws = draw_layer_content(
-                    LayerContentPass {
-                        list,
-                        pipeline: recorder.pipeline,
-                        srv_heap,
-                        descriptors: recorder.descriptors.base(),
-                        atlas_generation: recorder.shared.atlas_generation(),
-                        shared: recorder.shared,
-                        layer_targets: recorder.layer_targets,
-                        geometry: recorder.geometry,
-                        palette,
-                        scale: recorder.scale,
-                        slot: slot.index,
-                    },
-                    payload,
-                    layer,
-                );
-                layer_pass = draws.is_some();
-                layer_content_draws = draws.unwrap_or(0);
-                if layer_pass {
-                    recorder.layer_targets.note_content_drawn(target, key);
+        if let (true, Some(plan)) = (layer_pass, layer_plan.as_ref()) {
+            match draw_layer_contents(
+                LayerContentPass {
+                    list,
+                    pipeline: recorder.pipeline,
+                    srv_heap,
+                    descriptors: recorder.descriptors.base(),
+                    atlas_generation: recorder.shared.atlas_generation(),
+                    shared: recorder.shared,
+                    layer_targets: recorder.layer_targets,
+                    geometry: recorder.geometry,
+                    palette,
+                    scale: recorder.scale,
+                    slot: slot.index,
+                },
+                payload,
+                layers,
+                plan,
+            ) {
+                Some(draws) => layer_content_draws = draws,
+                None => {
+                    layer_pass = false;
+                    recorder.layer_targets.release_all(recorder.shared, signal);
                 }
-            } else {
-                recorder.layer_targets.note_content_reused();
             }
         }
         let main_view = if layer_pass {
@@ -499,7 +492,6 @@ pub(super) fn record(
                 draw_calls = draw_calls.saturating_add(draw_layer_composites(
                     list,
                     recorder.pipeline,
-                    srv_heap,
                     recorder.layer_targets,
                     recorder.shared,
                     layers,
@@ -560,7 +552,6 @@ pub(super) fn record(
                 draw_calls = draw_calls.saturating_add(draw_layer_composites(
                     list,
                     recorder.pipeline,
-                    srv_heap,
                     recorder.layer_targets,
                     recorder.shared,
                     layers,
@@ -629,7 +620,6 @@ pub(super) fn record(
                     draw_calls = draw_calls.saturating_add(draw_layer_composites(
                         list,
                         recorder.pipeline,
-                        srv_heap,
                         recorder.layer_targets,
                         recorder.shared,
                         layers,
@@ -830,6 +820,9 @@ pub(super) fn draw_ops(
         let Some(op) = ops.get(index as usize) else {
             continue;
         };
+        if (index as usize) < view.start || (index as usize) >= view.end {
+            continue;
+        }
         let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
         match view.scope {
             DrawScope::All => {}
@@ -1079,18 +1072,24 @@ pub(super) enum DrawScope {
 pub(super) struct DrawView {
     scope: DrawScope,
     offset: [f32; 2],
+    start: usize,
+    end: usize,
 }
 
 impl DrawView {
     pub(super) const ALL: Self = Self {
         scope: DrawScope::All,
         offset: [0.0; 2],
+        start: 0,
+        end: usize::MAX,
     };
 
     pub(super) const fn unlayered() -> Self {
         Self {
             scope: DrawScope::Unlayered,
             offset: [0.0; 2],
+            start: 0,
+            end: usize::MAX,
         }
     }
 
@@ -1098,7 +1097,13 @@ impl DrawView {
         Self {
             scope: DrawScope::Layer(index),
             offset,
+            start: 0,
+            end: usize::MAX,
         }
+    }
+
+    pub(super) const fn range(self, start: usize, end: usize) -> Self {
+        Self { start, end, ..self }
     }
 
     fn shift(self) -> [i32; 2] {
@@ -1120,108 +1125,214 @@ pub(super) struct LayerContentPass<'a> {
     pub slot: usize,
 }
 
-pub(super) fn draw_layer_content(
+pub(super) fn draw_layer_contents(
     pass: LayerContentPass<'_>,
     payload: &FramePayload,
-    layer: &LayerOp,
+    layers: &[LayerOp],
+    plan: &LayerPlan,
 ) -> Option<u32> {
     if !pass.layer_targets.active() {
         return None;
     }
-    let size = layer.target.physical_size();
-    if size[0] == 0 || size[1] == 0 {
-        return None;
-    }
-    let rtv = pass.layer_targets.rtv(pass.shared, layer.target)?;
-    pass.layer_targets.prepare_render(pass.list);
-    let origin = layer.target.physical_origin();
-    let offset = [-(origin[0] as f32), -(origin[1] as f32)];
-    let scissor = RECT {
-        left: 0,
-        top: 0,
-        right: size[0] as i32,
-        bottom: size[1] as i32,
-    };
-    let root = root_uniform(size[0] as f32, size[1] as f32, pass.scale);
-    unsafe {
-        pass.list.OMSetRenderTargets(1, Some(&rtv), false, None);
-        pass.list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        }]);
-        pass.list.RSSetScissorRects(&[scissor]);
-        pass.list
-            .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
-    }
-    bind_frame(
-        pass.list,
-        pass.pipeline,
-        pass.srv_heap,
-        pass.descriptors,
-        pass.atlas_generation,
-        rtv,
-        pass.slot,
-        root,
-        (size[0], size[1]),
-    );
-    unsafe { pass.list.RSSetScissorRects(&[scissor]) };
-    let index = layer.effect.index().saturating_add(1);
-    let view = DrawView::layer(index, offset);
-    draw_ops(
-        pass.list,
-        pass.pipeline,
-        payload.ops(),
-        None,
-        pass.geometry,
-        payload,
-        root,
-        scissor,
-        pass.palette,
-        view,
-    )
-    .ok()
-    .map(|(draws, _)| draws)
-}
-
-fn layer_scroll_signature(
-    layer: &LayerOp,
-    palette: Option<&Palettes>,
-    payload: &FramePayload,
-) -> u64 {
-    let Some(palette) = palette else {
-        return 0;
-    };
-    let id = layer.effect.index().saturating_add(1);
-    let scroll = payload.scroll();
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut hashed = false;
-    for op in payload.ops() {
-        if palette.layer_of(op.effect()) != id {
+    let mut draws = 0u32;
+    let mut forced = vec![false; plan.len()];
+    for entry in plan.draw_order() {
+        let needs_content = forced[entry.layer]
+            || pass
+                .layer_targets
+                .needs_content(entry.target, entry.content);
+        if !needs_content {
+            pass.layer_targets.note_content_reused();
             continue;
         }
-        hashed = true;
-        hash ^= u64::from(op.scroll());
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        let offset = scroll
-            .get(op.scroll() as usize)
-            .copied()
-            .unwrap_or([0.0, 0.0]);
-        for value in offset {
-            hash ^= u64::from(value.to_bits());
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let layer = layers.get(entry.layer)?;
+        let size = layer.target.physical_size();
+        if size[0] == 0 || size[1] == 0 {
+            return None;
+        }
+        let origin = layer.target.physical_origin();
+        let offset = [-(origin[0] as f32), -(origin[1] as f32)];
+        let scissor = RECT {
+            left: 0,
+            top: 0,
+            right: size[0] as i32,
+            bottom: size[1] as i32,
+        };
+        let root = root_uniform(size[0] as f32, size[1] as f32, pass.scale);
+        let rtv = pass
+            .layer_targets
+            .use_render(pass.list, pass.shared, entry.target)?;
+        unsafe {
+            pass.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            pass.list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size[0] as f32,
+                Height: size[1] as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+        }
+        bind_frame(
+            pass.list,
+            pass.pipeline,
+            pass.srv_heap,
+            pass.descriptors,
+            pass.atlas_generation,
+            rtv,
+            pass.slot,
+            root,
+            (size[0], size[1]),
+        );
+        unsafe {
+            pass.list.RSSetScissorRects(&[scissor]);
+            pass.list
+                .ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+        }
+        let index = layer.effect.index().saturating_add(1);
+        let view = DrawView::layer(index, offset);
+        let ops = payload.ops();
+        let mut cursor = 0usize;
+        let mut composite_bound = false;
+        for &(boundary, child) in &entry.insertions {
+            if cursor < boundary {
+                draws = draws.saturating_add(
+                    draw_ops(
+                        pass.list,
+                        pass.pipeline,
+                        ops,
+                        None,
+                        pass.geometry,
+                        payload,
+                        root,
+                        scissor,
+                        pass.palette,
+                        view.range(cursor, boundary),
+                    )
+                    .ok()?
+                    .0,
+                );
+            }
+            let child_entry = plan.entry(child)?;
+            let child_layer = layers.get(child_entry.layer)?;
+            let srv = pass
+                .layer_targets
+                .use_sample(pass.list, pass.shared, child_entry.target)?;
+            let words = layer_composite_words(child_layer, pass.palette, origin, pass.scale);
+            submit_layer_composite(
+                pass.list,
+                pass.pipeline,
+                &mut composite_bound,
+                srv,
+                words,
+                scissor,
+            );
+            draws = draws.saturating_add(1);
+            cursor = boundary;
+        }
+        if cursor < ops.len() {
+            draws = draws.saturating_add(
+                draw_ops(
+                    pass.list,
+                    pass.pipeline,
+                    ops,
+                    None,
+                    pass.geometry,
+                    payload,
+                    root,
+                    scissor,
+                    pass.palette,
+                    view.range(cursor, ops.len()),
+                )
+                .ok()?
+                .0,
+            );
+        }
+        pass.layer_targets
+            .note_content_drawn(entry.target, entry.content);
+        if let Some(parent) = entry.parent {
+            forced[parent] = true;
         }
     }
-    if hashed { hash } else { 0 }
+    Some(draws)
+}
+
+fn layer_composite_words(
+    layer: &LayerOp,
+    palette: Option<&Palettes>,
+    shift: [i32; 2],
+    scale: f32,
+) -> [f32; LAYER_UNIFORM_DWORDS as usize] {
+    let origin = layer.target.physical_origin();
+    let size = layer.target.physical_size();
+    let x0 = (origin[0] - shift[0]) as f32;
+    let y0 = (origin[1] - shift[1]) as f32;
+    let [tx, ty] = palette.map_or([0.0, 0.0], |palette| palette.transform(layer.transform));
+    let clip = palette.map(|palette| palette.clip(layer.clip));
+    let (kind, clip_rect, clip_radius) = match clip {
+        Some(item) if !item.is_unbounded() => {
+            let rounded = item.kind() != 0;
+            (
+                if rounded { 2.0 } else { 1.0 },
+                [
+                    item.rect[0] - shift[0] as f32,
+                    item.rect[1] - shift[1] as f32,
+                    item.rect[2],
+                    item.rect[3],
+                ],
+                if rounded {
+                    item.corner_radius
+                } else {
+                    [0.0; 4]
+                },
+            )
+        }
+        _ => (0.0, [0.0; 4], [0.0; 4]),
+    };
+    [
+        x0,
+        y0,
+        x0 + size[0] as f32,
+        y0 + size[1] as f32,
+        layer.composite,
+        tx * scale,
+        ty * scale,
+        kind,
+        clip_rect[0],
+        clip_rect[1],
+        clip_rect[2],
+        clip_rect[3],
+        clip_radius[0],
+        clip_radius[1],
+        clip_radius[2],
+        clip_radius[3],
+    ]
+}
+
+fn submit_layer_composite(
+    list: &ID3D12GraphicsCommandList,
+    pipeline: &Pipeline,
+    bound: &mut bool,
+    srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    words: [f32; LAYER_UNIFORM_DWORDS as usize],
+    scissor: RECT,
+) {
+    unsafe {
+        if !*bound {
+            list.SetPipelineState(pipeline.layer());
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            list.RSSetScissorRects(&[scissor]);
+            *bound = true;
+        }
+        list.SetGraphicsRoot32BitConstants(3, LAYER_UNIFORM_DWORDS, words.as_ptr().cast(), 0);
+        list.SetGraphicsRootDescriptorTable(4, srv);
+        list.DrawInstanced(4, 1, 0, 0);
+    }
 }
 
 pub(super) fn draw_layer_composites(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
-    srv_heap: &SrvHeap,
     layer_targets: &mut LayerTargets,
     shared: &SharedGpu,
     layers: &[LayerOp],
@@ -1233,19 +1344,13 @@ pub(super) fn draw_layer_composites(
     if !active || !layer_targets.active() || layers.is_empty() {
         return 0;
     }
-    layer_targets.prepare_sample(list);
     let mut draws = 0u32;
     let mut bound = false;
     for layer in layers {
-        if layer.composite <= 0.0 || !layer.composite.is_finite() {
+        if layer.depth > 0 || layer.composite <= 0.0 || !layer.composite.is_finite() {
             continue;
         }
-        let origin = layer.target.physical_origin();
-        let size = layer.target.physical_size();
-        if size[0] == 0 || size[1] == 0 {
-            continue;
-        }
-        let Some(srv) = layer_targets.srv(shared, layer.target) else {
+        let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
             continue;
         };
         let bounds = layer.absolute_bounds();
@@ -1262,56 +1367,11 @@ pub(super) fn draw_layer_composites(
         {
             continue;
         }
-        let x0 = origin[0] as f32;
-        let y0 = origin[1] as f32;
-        let [tx, ty] = palette.map_or([0.0, 0.0], |palette| palette.transform(layer.transform));
-        let clip = palette.map(|palette| palette.clip(layer.clip));
-        let (kind, clip_rect, clip_radius) = match clip {
-            Some(item) if !item.is_unbounded() => {
-                let rounded = item.kind() != 0;
-                (
-                    if rounded { 2.0 } else { 1.0 },
-                    item.rect,
-                    if rounded {
-                        item.corner_radius
-                    } else {
-                        [0.0; 4]
-                    },
-                )
-            }
-            _ => (0.0, [0.0; 4], [0.0; 4]),
+        let Some(srv) = layer_targets.use_sample(list, shared, key) else {
+            continue;
         };
-        let words: [f32; LAYER_UNIFORM_DWORDS as usize] = [
-            x0,
-            y0,
-            x0 + size[0] as f32,
-            y0 + size[1] as f32,
-            layer.composite,
-            tx * scale,
-            ty * scale,
-            kind,
-            clip_rect[0],
-            clip_rect[1],
-            clip_rect[2],
-            clip_rect[3],
-            clip_radius[0],
-            clip_radius[1],
-            clip_radius[2],
-            clip_radius[3],
-        ];
-        unsafe {
-            if !bound {
-                list.SetDescriptorHeaps(&[Some(srv_heap.heap().clone())]);
-                list.SetGraphicsRootSignature(pipeline.root_signature());
-                list.SetPipelineState(pipeline.layer());
-                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-                list.RSSetScissorRects(&[scissor]);
-                bound = true;
-            }
-            list.SetGraphicsRoot32BitConstants(3, LAYER_UNIFORM_DWORDS, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootDescriptorTable(4, srv);
-            list.DrawInstanced(4, 1, 0, 0);
-        }
+        let words = layer_composite_words(layer, palette, [0, 0], scale);
+        submit_layer_composite(list, pipeline, &mut bound, srv, words, scissor);
         draws = draws.saturating_add(1);
     }
     draws

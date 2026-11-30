@@ -1044,6 +1044,7 @@ mod tests {
             composite: 0.5,
             depth: 0,
             nested: 0,
+            parent: 0,
             bounds,
             origin: [0.0, 0.0],
             content_epoch: 0,

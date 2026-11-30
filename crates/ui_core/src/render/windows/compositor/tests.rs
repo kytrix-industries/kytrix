@@ -28,6 +28,7 @@ use crate::{
         frame::FramePayload,
         layer::{LayerOp, LayerTarget},
         timer::FrameTimings,
+        windows::layer::{LayerTargetKey, layer_slot},
     },
     window::FrameIndex,
 };
@@ -1675,6 +1676,7 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         composite: alpha,
         depth: 0,
         nested: 0,
+        parent: 0,
         bounds,
         origin: [0.0, 0.0],
         content_epoch: 0,
@@ -1691,6 +1693,10 @@ enum LayerFill<'a> {
     ClearOpaque,
     Reuse,
     Instances(&'a crate::paint::instance::InstanceBuffer),
+}
+
+fn target_key(layer: &LayerOp) -> LayerTargetKey {
+    LayerTargetKey::of(layer.target, layer_slot(layer)).expect("layer target key")
 }
 
 fn render_layer_composite(
@@ -1759,9 +1765,10 @@ fn render_layer_composite(
     };
     {
         let list = renderer.stream.list(slot);
+        let layer_key = target_key(op);
         let layer_rtv = renderer
             .layer_targets
-            .rtv(&shared, op.target)
+            .use_render(list, shared.as_ref(), layer_key)
             .expect("layer rtv");
         unsafe {
             list.OMSetRenderTargets(1, Some(&layer_rtv), false, None);
@@ -1830,7 +1837,6 @@ fn render_layer_composite(
         let draws = draw_layer_composites(
             list,
             shared.pipeline(),
-            shared.srv_heap(),
             &mut renderer.layer_targets,
             shared.as_ref(),
             std::slice::from_ref(op),
@@ -2025,6 +2031,7 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         composite: 0.5,
         depth: 0,
         nested: 0,
+        parent: 0,
         bounds,
         origin: [0.0, 0.0],
         content_epoch: 0,
@@ -2133,7 +2140,6 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
         let draws = draw_layer_composites(
             list,
             shared.pipeline(),
-            shared.srv_heap(),
             &mut renderer.layer_targets,
             shared.as_ref(),
             std::slice::from_ref(&op),
@@ -2210,6 +2216,7 @@ fn production_layer(
         composite: alpha,
         depth: 0,
         nested: 0,
+        parent: 0,
         bounds,
         origin,
         content_epoch: epoch,
@@ -2712,4 +2719,760 @@ fn a_layer_origin_change_escalates_an_incremental_frame_to_full_damage() {
         "原点变化后内容必须出现在新位置"
     );
     assert_eq!(renderer.layer_targets.content_draws(), 2);
+}
+
+fn layer_rect(x: f32, y: f32, width: f32, height: f32) -> LogicalRect {
+    LogicalRect::new(px(x), px(y), px(width), px(height))
+}
+
+fn layer_target(bounds: LogicalRect) -> LayerTarget {
+    LayerTarget::bucket(bounds, DevicePixelRatio::ONE)
+}
+
+struct NestedEffect {
+    effect: EffectId,
+    chain: ChainId,
+}
+
+fn nested_effect(
+    store: &mut crate::render::chain::ChainStore,
+    parent: Option<&NestedEffect>,
+    alpha: f32,
+    layer: Option<LayerTarget>,
+) -> NestedEffect {
+    use crate::render::chain::{ChainOwn, Channel, EffectNode};
+    let (parent_effect, parent_chain) = parent.map_or((EffectId::NONE, ChainId::NONE), |parent| {
+        (parent.effect, parent.chain)
+    });
+    let effect = store.alloc_effect(EffectNode::new(parent_effect, alpha, 0));
+    let chain = store.extend_chain(
+        parent_chain,
+        ChainOwn {
+            effect: Some(effect),
+            ..ChainOwn::default()
+        },
+    );
+    if let Some(target) = layer {
+        assert!(store.set_effect_layer(effect, Channel::Layer, 0, target));
+    }
+    NestedEffect { effect, chain }
+}
+
+fn nested_layer(
+    effect: EffectId,
+    target: LayerTarget,
+    composite: f32,
+    depth: u8,
+    parent: u32,
+    bounds: LogicalRect,
+    origin: [f32; 2],
+    chunks: &[crate::paint::scene::ChunkId],
+) -> LayerOp {
+    LayerOp {
+        effect,
+        base: ChainId::NONE,
+        transform: TransformId::NONE,
+        clip: ClipId::NONE,
+        target,
+        composite,
+        depth,
+        nested: 0,
+        parent,
+        bounds,
+        origin,
+        content_epoch: 0,
+        complete: true,
+        content: chunks
+            .iter()
+            .map(|chunk| crate::render::layer::LayerContent {
+                chunk: *chunk,
+                translate: [0.0, 0.0],
+                clips: smallvec::SmallVec::new(),
+            })
+            .collect(),
+    }
+}
+
+fn nested_payload(
+    buffer: &crate::paint::instance::InstanceBuffer,
+    palette: std::sync::Arc<Palettes>,
+    layers: Vec<LayerOp>,
+) -> FramePayload {
+    let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+    payload.set_palette(Some(palette));
+    payload.set_layers(Some(std::sync::Arc::from(layers.as_slice())));
+    payload
+}
+
+fn assert_alpha_between(pixel: [u8; 4], expected: u8, tolerance: u8, label: &str) {
+    let actual = pixel[3];
+    assert!(
+        actual.abs_diff(expected) <= tolerance,
+        "{label}: α 期望 {expected}±{tolerance}，实际 {pixel:?}"
+    );
+}
+
+#[test]
+fn a2_a_linear_wrapper_multiplies_the_child_layer_composite_once() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let bounds = layer_rect(0.0, 0.0, 16.0, 16.0);
+    let target = layer_target(bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let wrapper = nested_effect(&mut chains, None, 0.5, None);
+    let child = nested_effect(&mut chains, Some(&wrapper), 0.5, Some(target));
+    let composited = chains.effect_alpha(child.effect).composite();
+    assert_eq!(composited, 0.25, "A2: wrapper 0.5 × layer 0.5 = 0.25");
+    assert_eq!(
+        chains.effect_alpha(child.effect).content(),
+        1.0,
+        "INV-A2: 层内容 α_content ≡ 1（不含本层与层之上的 Linear α）"
+    );
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    assert_eq!(
+        palette.layer_of(child.effect.index()),
+        child.effect.index() + 1,
+        "层内的 effect 必须归到该层"
+    );
+    assert_eq!(
+        palette.layer_of(wrapper.effect.index()),
+        0,
+        "层之上的 Linear wrapper 不属于任何层"
+    );
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(chunk, quad(bounds, Color::WHITE)));
+    scene.set_order(&[chunk]);
+    assert!(scene.set_chunk_effect(chunk, child.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = nested_layer(
+        child.effect,
+        target,
+        composited,
+        0,
+        0,
+        bounds,
+        [0.0, 0.0],
+        &[chunk],
+    );
+    let payload = nested_payload(buffer, palette, vec![layer]);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    let center = pixel(&image, 64, 8, 8);
+    assert!(
+        (135..=139).contains(&center[0]),
+        "A2 颜色必须 ≈0.25（sRGB ≈137），实际 {center:?}"
+    );
+    assert_alpha_between(center, 64, 1, "A2 合成 α 必须只乘一次");
+}
+
+#[test]
+fn a3_mixed_nesting_multiplies_three_composite_alphas_and_keeps_content_flat() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let outer_bounds = layer_rect(0.0, 0.0, 16.0, 16.0);
+    let inner_bounds = layer_rect(32.0, 0.0, 16.0, 16.0);
+    let outer_target = layer_target(outer_bounds);
+    let inner_target = layer_target(inner_bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let outer = nested_effect(&mut chains, None, 0.5, Some(outer_target));
+    let linear = nested_effect(&mut chains, Some(&outer), 0.5, None);
+    let inner = nested_effect(&mut chains, Some(&linear), 0.5, Some(inner_target));
+    let outer_composite = chains.effect_alpha(outer.effect).composite();
+    let inner_composite = chains.effect_alpha(inner.effect).composite();
+    assert_eq!(outer_composite, 0.5);
+    assert_eq!(inner_composite, 0.25, "A3: 0.5 × 0.5 = 0.25");
+    assert_eq!(chains.effect_alpha(inner.effect).content(), 1.0);
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let outer_chunk = scene.new_chunk();
+    assert!(scene.push(outer_chunk, quad(outer_bounds, Color::WHITE)));
+    let inner_chunk = scene.new_chunk();
+    assert!(scene.push(inner_chunk, quad(inner_bounds, Color::WHITE)));
+    scene.set_order(&[outer_chunk, inner_chunk]);
+    assert!(scene.set_chunk_effect(outer_chunk, outer.effect.index()));
+    assert!(scene.set_chunk_effect(inner_chunk, inner.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let inner_op = nested_layer(
+        inner.effect,
+        inner_target,
+        inner_composite,
+        1,
+        outer.effect.index() + 1,
+        layer_rect(0.0, 0.0, 16.0, 16.0),
+        [32.0, 0.0],
+        &[inner_chunk],
+    );
+    let mut outer_op = nested_layer(
+        outer.effect,
+        outer_target,
+        outer_composite,
+        0,
+        0,
+        outer_bounds,
+        [0.0, 0.0],
+        &[outer_chunk],
+    );
+    outer_op.nested = 1;
+    let payload = nested_payload(
+        buffer,
+        std::sync::Arc::clone(&palette),
+        vec![inner_op, outer_op],
+    );
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    let outer_pixel = pixel(&image, 64, 8, 8);
+    let inner_pixel = pixel(&image, 64, 40, 8);
+    assert_alpha_between(outer_pixel, 128, 1, "A3 外层 0.5");
+    assert_alpha_between(inner_pixel, 32, 1, "A3 三层 0.5³ = 0.125");
+    assert!(
+        (99..=103).contains(&inner_pixel[0]),
+        "A3 内层颜色 ≈0.125，实际 {inner_pixel:?}"
+    );
+    assert_eq!(
+        renderer.layer_targets.content_draws(),
+        2,
+        "子层必须先在它自己的 target 里画，父层再合成"
+    );
+}
+
+#[test]
+fn a4_a_nested_parent_layer_multiplies_its_own_alpha_again() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let outer_bounds = layer_rect(0.0, 0.0, 16.0, 16.0);
+    let inner_bounds = layer_rect(32.0, 0.0, 16.0, 16.0);
+    let outer_target = layer_target(outer_bounds);
+    let inner_target = layer_target(inner_bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let outer = nested_effect(&mut chains, None, 0.5, Some(outer_target));
+    let inner = nested_effect(&mut chains, Some(&outer), 0.5, Some(inner_target));
+    let outer_composite = chains.effect_alpha(outer.effect).composite();
+    let inner_composite = chains.effect_alpha(inner.effect).composite();
+    assert_eq!(outer_composite, 0.5);
+    assert_eq!(inner_composite, 0.5);
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let outer_chunk = scene.new_chunk();
+    assert!(scene.push(outer_chunk, quad(outer_bounds, Color::WHITE)));
+    let inner_chunk = scene.new_chunk();
+    assert!(scene.push(inner_chunk, quad(inner_bounds, Color::WHITE)));
+    scene.set_order(&[outer_chunk, inner_chunk]);
+    assert!(scene.set_chunk_effect(outer_chunk, outer.effect.index()));
+    assert!(scene.set_chunk_effect(inner_chunk, inner.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let inner_op = nested_layer(
+        inner.effect,
+        inner_target,
+        inner_composite,
+        1,
+        outer.effect.index() + 1,
+        layer_rect(0.0, 0.0, 16.0, 16.0),
+        [32.0, 0.0],
+        &[inner_chunk],
+    );
+    let mut outer_op = nested_layer(
+        outer.effect,
+        outer_target,
+        outer_composite,
+        0,
+        0,
+        outer_bounds,
+        [0.0, 0.0],
+        &[outer_chunk],
+    );
+    outer_op.nested = 1;
+    let payload = nested_payload(buffer, palette, vec![inner_op, outer_op]);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    assert_alpha_between(pixel(&image, 64, 8, 8), 128, 1, "A4 父层 0.5");
+    assert_alpha_between(
+        pixel(&image, 64, 40, 8),
+        64,
+        1,
+        "A4 父层 α 必须在父 composite 再乘一次（0.25，不是 0.5）",
+    );
+}
+
+#[test]
+fn nested_sibling_layers_composite_into_the_parent_target_in_op_order() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let parent_bounds = layer_rect(0.0, 0.0, 32.0, 32.0);
+    let child_bounds = layer_rect(0.0, 0.0, 32.0, 32.0);
+    let parent_target = layer_target(parent_bounds);
+    let first_target = layer_target(child_bounds);
+    let second_target = layer_target(child_bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let parent = nested_effect(&mut chains, None, 0.5, Some(parent_target));
+    let first = nested_effect(&mut chains, Some(&parent), 0.5, Some(first_target));
+    let second = nested_effect(&mut chains, Some(&parent), 0.5, Some(second_target));
+    let parent_composite = chains.effect_alpha(parent.effect).composite();
+    let first_composite = chains.effect_alpha(first.effect).composite();
+    let second_composite = chains.effect_alpha(second.effect).composite();
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let first_chunk = scene.new_chunk();
+    assert!(scene.push(
+        first_chunk,
+        quad(child_bounds, Color::srgb(1.0, 0.0, 0.0, 1.0))
+    ));
+    let second_chunk = scene.new_chunk();
+    assert!(scene.push(
+        second_chunk,
+        quad(child_bounds, Color::srgb(0.0, 1.0, 0.0, 1.0))
+    ));
+    scene.set_order(&[first_chunk, second_chunk]);
+    assert!(scene.set_chunk_effect(first_chunk, first.effect.index()));
+    assert!(scene.set_chunk_effect(second_chunk, second.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let first_op = nested_layer(
+        first.effect,
+        first_target,
+        first_composite,
+        1,
+        parent.effect.index() + 1,
+        child_bounds,
+        [0.0, 0.0],
+        &[first_chunk],
+    );
+    let second_op = nested_layer(
+        second.effect,
+        second_target,
+        second_composite,
+        1,
+        parent.effect.index() + 1,
+        child_bounds,
+        [0.0, 0.0],
+        &[second_chunk],
+    );
+    let mut parent_op = nested_layer(
+        parent.effect,
+        parent_target,
+        parent_composite,
+        0,
+        0,
+        parent_bounds,
+        [0.0, 0.0],
+        &[],
+    );
+    parent_op.nested = 2;
+    let payload = nested_payload(buffer, palette, vec![first_op, second_op, parent_op]);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    let center = pixel(&image, 64, 8, 8);
+    assert!(
+        center[1] > center[0],
+        "后画的兄弟子层必须覆盖先画的（绿在上），实际 {center:?}"
+    );
+    assert_alpha_between(center, 96, 2, "父层 0.5 × 两层合成 0.75");
+}
+
+#[test]
+fn overlapping_top_level_layers_composite_in_layer_order() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let bounds = layer_rect(0.0, 0.0, 32.0, 32.0);
+    let first_target = layer_target(bounds);
+    let second_target = layer_target(bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let first = nested_effect(&mut chains, None, 0.5, Some(first_target));
+    let second = nested_effect(&mut chains, None, 0.5, Some(second_target));
+    let first_composite = chains.effect_alpha(first.effect).composite();
+    let second_composite = chains.effect_alpha(second.effect).composite();
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let first_chunk = scene.new_chunk();
+    assert!(scene.push(first_chunk, quad(bounds, Color::srgb(1.0, 0.0, 0.0, 1.0))));
+    let second_chunk = scene.new_chunk();
+    assert!(scene.push(second_chunk, quad(bounds, Color::srgb(0.0, 1.0, 0.0, 1.0))));
+    scene.set_order(&[first_chunk, second_chunk]);
+    assert!(scene.set_chunk_effect(first_chunk, first.effect.index()));
+    assert!(scene.set_chunk_effect(second_chunk, second.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let first_op = nested_layer(
+        first.effect,
+        first_target,
+        first_composite,
+        0,
+        0,
+        bounds,
+        [0.0, 0.0],
+        &[first_chunk],
+    );
+    let second_op = nested_layer(
+        second.effect,
+        second_target,
+        second_composite,
+        0,
+        0,
+        bounds,
+        [0.0, 0.0],
+        &[second_chunk],
+    );
+    let payload = nested_payload(buffer, palette, vec![first_op, second_op]);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    let center = pixel(&image, 64, 8, 8);
+    assert!(
+        center[1] > center[0],
+        "后画的顶层层必须覆盖先画的（绿在上），实际 {center:?}"
+    );
+    assert_alpha_between(center, 191, 2, "0.5 over 0.5 = 0.75");
+}
+
+#[test]
+fn nested_layers_fall_back_to_baked_per_primitive_alpha_with_the_same_pixels() {
+    let _guard = lock();
+    let Some(mut layered) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let outer_bounds = layer_rect(0.0, 0.0, 16.0, 16.0);
+    let inner_bounds = layer_rect(32.0, 0.0, 16.0, 16.0);
+    let outer_target = layer_target(outer_bounds);
+    let inner_target = layer_target(inner_bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let outer = nested_effect(&mut chains, None, 0.5, Some(outer_target));
+    let inner = nested_effect(&mut chains, Some(&outer), 0.5, Some(inner_target));
+    let outer_composite = chains.effect_alpha(outer.effect).composite();
+    let inner_composite = chains.effect_alpha(inner.effect).composite();
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let outer_chunk = scene.new_chunk();
+    assert!(scene.push(outer_chunk, quad(outer_bounds, Color::WHITE)));
+    let inner_chunk = scene.new_chunk();
+    assert!(scene.push(inner_chunk, quad(inner_bounds, Color::WHITE)));
+    scene.set_order(&[outer_chunk, inner_chunk]);
+    assert!(scene.set_chunk_effect(outer_chunk, outer.effect.index()));
+    assert!(scene.set_chunk_effect(inner_chunk, inner.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let inner_op = nested_layer(
+        inner.effect,
+        inner_target,
+        inner_composite,
+        1,
+        outer.effect.index() + 1,
+        layer_rect(0.0, 0.0, 16.0, 16.0),
+        [32.0, 0.0],
+        &[inner_chunk],
+    );
+    let mut outer_op = nested_layer(
+        outer.effect,
+        outer_target,
+        outer_composite,
+        0,
+        0,
+        outer_bounds,
+        [0.0, 0.0],
+        &[outer_chunk],
+    );
+    outer_op.nested = 1;
+    let payload = nested_payload(
+        buffer,
+        std::sync::Arc::clone(&palette),
+        vec![inner_op.clone(), outer_op.clone()],
+    );
+    let layered_image = submit_frame(&mut layered, 1, &payload, full_plan((64, 64)));
+    assert!(
+        layered.layer_targets.active(),
+        "嵌套层图必须真的走离屏合成（否则回退比较没有意义）"
+    );
+    assert_eq!(layered.layer_targets.content_draws(), 2);
+
+    let Some(mut baked) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut broken_inner = inner_op;
+    broken_inner.complete = false;
+    let payload = nested_payload(buffer, palette, vec![broken_inner, outer_op]);
+    let baked_image = submit_frame(&mut baked, 1, &payload, full_plan((64, 64)));
+    assert!(
+        !baked.layer_targets.active(),
+        "任一子层不完整 ⇒ 整张层图必须回退烘焙"
+    );
+    assert_eq!(baked.layer_targets.content_draws(), 0);
+    for (x, y) in [(8, 8), (40, 8), (60, 60)] {
+        let layered_pixel = pixel(&layered_image, 64, x, y);
+        let baked_pixel = pixel(&baked_image, 64, x, y);
+        for channel in 0..4 {
+            assert!(
+                layered_pixel[channel].abs_diff(baked_pixel[channel]) <= 1,
+                "回退路径必须与嵌套合成逐通道一致（{x},{y}）：{layered_pixel:?} vs {baked_pixel:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_nested_alpha_change_recomposites_only_the_parent_target() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let outer_bounds = layer_rect(0.0, 0.0, 16.0, 16.0);
+    let inner_bounds = layer_rect(32.0, 0.0, 16.0, 16.0);
+    let outer_target = layer_target(outer_bounds);
+    let inner_target = layer_target(inner_bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let outer = nested_effect(&mut chains, None, 0.5, Some(outer_target));
+    let inner = nested_effect(&mut chains, Some(&outer), 0.5, Some(inner_target));
+    let outer_composite = chains.effect_alpha(outer.effect).composite();
+    let inner_composite = chains.effect_alpha(inner.effect).composite();
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let outer_chunk = scene.new_chunk();
+    assert!(scene.push(outer_chunk, quad(outer_bounds, Color::WHITE)));
+    let inner_chunk = scene.new_chunk();
+    assert!(scene.push(inner_chunk, quad(inner_bounds, Color::WHITE)));
+    scene.set_order(&[outer_chunk, inner_chunk]);
+    assert!(scene.set_chunk_effect(outer_chunk, outer.effect.index()));
+    assert!(scene.set_chunk_effect(inner_chunk, inner.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let inner_op = nested_layer(
+        inner.effect,
+        inner_target,
+        inner_composite,
+        1,
+        outer.effect.index() + 1,
+        layer_rect(0.0, 0.0, 16.0, 16.0),
+        [32.0, 0.0],
+        &[inner_chunk],
+    );
+    let mut outer_op = nested_layer(
+        outer.effect,
+        outer_target,
+        outer_composite,
+        0,
+        0,
+        outer_bounds,
+        [0.0, 0.0],
+        &[outer_chunk],
+    );
+    outer_op.nested = 1;
+    let payload = nested_payload(
+        buffer,
+        std::sync::Arc::clone(&palette),
+        vec![inner_op.clone(), outer_op.clone()],
+    );
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    assert_alpha_between(pixel(&image, 64, 40, 8), 64, 1, "首帧 0.25");
+    assert_eq!(renderer.layer_targets.content_draws(), 2);
+
+    let mut brighter = inner_op;
+    brighter.composite = 1.0;
+    let payload = nested_payload(
+        buffer,
+        std::sync::Arc::clone(&palette),
+        vec![brighter.clone(), outer_op.clone()],
+    );
+    let image = submit_frame(&mut renderer, 2, &payload, full_plan((64, 64)));
+    assert_alpha_between(
+        pixel(&image, 64, 40, 8),
+        128,
+        1,
+        "子层 α 变只改它自己的合成 quad（0.5）",
+    );
+    assert_eq!(
+        renderer.layer_targets.content_draws(),
+        3,
+        "子层 α 变 ⇒ 只重合成父层 target（3 = 首帧 2 + 父层 1）"
+    );
+    assert_eq!(
+        renderer.layer_targets.content_reuses(),
+        1,
+        "子层 target 内容不变，必须复用"
+    );
+
+    let mut dimmer = outer_op;
+    dimmer.composite = 0.25;
+    let payload = nested_payload(buffer, palette, vec![brighter, dimmer]);
+    let image = submit_frame(&mut renderer, 3, &payload, full_plan((64, 64)));
+    assert_alpha_between(
+        pixel(&image, 64, 40, 8),
+        64,
+        1,
+        "顶层 α 变只改顶层合成 quad（0.25 × 0.5）",
+    );
+    assert_eq!(
+        renderer.layer_targets.content_draws(),
+        3,
+        "顶层 α 动画不得重画任何层内容"
+    );
+    assert_eq!(renderer.layer_targets.content_reuses(), 3);
+}
+
+#[test]
+fn a_nested_composite_is_shifted_into_the_parent_target_space() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((256, 64)) else {
+        return;
+    };
+    let parent_bounds = layer_rect(64.0, 0.0, 80.0, 32.0);
+    let child_content = layer_rect(128.0, 0.0, 32.0, 32.0);
+    let parent_target = layer_target(parent_bounds);
+    let child_target = layer_target(child_content);
+    assert_eq!(parent_target.physical_origin(), [64, 0], "父层桶原点");
+    assert_eq!(child_target.physical_origin(), [128, 0], "子层桶原点");
+    assert_eq!(parent_target.physical_size(), [128, 64]);
+    assert_eq!(child_target.physical_size(), [64, 64]);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let parent = nested_effect(&mut chains, None, 0.5, Some(parent_target));
+    let child = nested_effect(&mut chains, Some(&parent), 0.5, Some(child_target));
+    let clip_chain = chains.extend_chain(
+        ChainId::NONE,
+        crate::render::chain::ChainOwn {
+            clip: Some(crate::render::chain::ClipNode {
+                parent: ClipId::NONE,
+                rect: layer_rect(136.0, 0.0, 8.0, 8.0),
+                corner_radius: [0.0; 4],
+                flags: 0,
+            }),
+            ..crate::render::chain::ChainOwn::default()
+        },
+    );
+    let clip = chains.chain_value(clip_chain).expect("clip chain").clip;
+    let parent_composite = chains.effect_alpha(parent.effect).composite();
+    let child_composite = chains.effect_alpha(child.effect).composite();
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let parent_chunk = scene.new_chunk();
+    assert!(scene.push(
+        parent_chunk,
+        quad(layer_rect(64.0, 0.0, 16.0, 16.0), Color::WHITE)
+    ));
+    let child_chunk = scene.new_chunk();
+    assert!(scene.push(child_chunk, quad(child_content, Color::WHITE)));
+    scene.set_order(&[parent_chunk, child_chunk]);
+    assert!(scene.set_chunk_effect(parent_chunk, parent.effect.index()));
+    assert!(scene.set_chunk_effect(child_chunk, child.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let mut child_op = nested_layer(
+        child.effect,
+        child_target,
+        child_composite,
+        1,
+        parent.effect.index() + 1,
+        layer_rect(0.0, 0.0, 32.0, 32.0),
+        [128.0, 0.0],
+        &[child_chunk],
+    );
+    child_op.clip = clip;
+    let mut parent_op = nested_layer(
+        parent.effect,
+        parent_target,
+        parent_composite,
+        0,
+        0,
+        layer_rect(0.0, 0.0, 80.0, 32.0),
+        [64.0, 0.0],
+        &[parent_chunk],
+    );
+    parent_op.nested = 1;
+    let payload = nested_payload(buffer, palette, vec![child_op, parent_op]);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((256, 64)));
+    assert!(
+        renderer.layer_targets.active(),
+        "带 clip 的嵌套层图必须走离屏合成"
+    );
+    assert_alpha_between(
+        pixel(&image, 256, 70, 8),
+        128,
+        1,
+        "父层自己的内容按父层合成 α 落在绝对位置 64..80",
+    );
+    assert_alpha_between(
+        pixel(&image, 256, 140, 4),
+        64,
+        1,
+        "子层 clip 必须随 target 原点一起平移到父层 target 空间",
+    );
+    assert_eq!(
+        pixel(&image, 256, 130, 4)[3],
+        0,
+        "子层 clip 之外的像素不得出现（clip 只在合成施加一次）"
+    );
+    assert_eq!(
+        pixel(&image, 256, 200, 4)[3],
+        0,
+        "父层 target 之外不得被合成 quad 触碰"
+    );
+}
+
+#[test]
+fn a_later_parent_content_is_drawn_after_the_child_composite() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let bounds = layer_rect(0.0, 0.0, 32.0, 32.0);
+    let parent_target = layer_target(bounds);
+    let child_target = layer_target(bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let parent = nested_effect(&mut chains, None, 0.5, Some(parent_target));
+    let child = nested_effect(&mut chains, Some(&parent), 1.0, Some(child_target));
+    let parent_composite = chains.effect_alpha(parent.effect).composite();
+    let child_composite = chains.effect_alpha(child.effect).composite();
+    assert_eq!(child_composite, 1.0);
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let child_chunk = scene.new_chunk();
+    assert!(scene.push(child_chunk, quad(bounds, Color::srgb(0.0, 1.0, 0.0, 1.0))));
+    let parent_chunk = scene.new_chunk();
+    assert!(scene.push(parent_chunk, quad(bounds, Color::srgb(1.0, 0.0, 0.0, 1.0))));
+    scene.set_order(&[child_chunk, parent_chunk]);
+    assert!(scene.set_chunk_effect(child_chunk, child.effect.index()));
+    assert!(scene.set_chunk_effect(parent_chunk, parent.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let child_op = nested_layer(
+        child.effect,
+        child_target,
+        child_composite,
+        1,
+        parent.effect.index() + 1,
+        bounds,
+        [0.0, 0.0],
+        &[child_chunk],
+    );
+    let mut parent_op = nested_layer(
+        parent.effect,
+        parent_target,
+        parent_composite,
+        0,
+        0,
+        bounds,
+        [0.0, 0.0],
+        &[parent_chunk],
+    );
+    parent_op.nested = 1;
+    let payload = nested_payload(buffer, palette, vec![child_op, parent_op]);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    let center = pixel(&image, 64, 8, 8);
+    assert!(
+        center[0] > center[1],
+        "父层自己在子层之后的内容必须画在子层合成之上（红在上），实际 {center:?}"
+    );
+    assert_alpha_between(center, 128, 1, "父层 0.5 × 不透明内容");
 }

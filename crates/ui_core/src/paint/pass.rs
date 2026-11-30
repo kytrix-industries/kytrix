@@ -1437,6 +1437,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
     }
     let mut depth = vec![0u8; records.len()];
     let mut nested = vec![0u16; records.len()];
+    let mut parent_slots = vec![0u32; records.len()];
     for (index, record) in records.iter().enumerate() {
         let mut cursor = record.effect;
         let mut steps = 0u8;
@@ -1459,6 +1460,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
                 levels = levels.saturating_add(1);
                 if nearest.is_none() {
                     nearest = Some(parent);
+                    parent_slots[index] = records[parent].effect.index().saturating_add(1);
                 }
             }
         }
@@ -1512,6 +1514,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             composite: record.composite,
             depth: depth[index],
             nested: nested[index],
+            parent: parent_slots[index],
             bounds: record.bounds,
             origin: [record.origin.x.value(), record.origin.y.value()],
             content_epoch,
@@ -9759,6 +9762,13 @@ mod tests {
         assert_eq!(layers[1].depth, 1);
         assert_eq!(layers[2].depth, 0, "父层是最外层");
         assert_eq!(layers[2].nested, 2, "子层各折叠为父层的 1 个 op");
+        assert_eq!(layers[2].parent, 0, "父层是最外层（没有层祖先）");
+        assert_eq!(
+            layers[0].parent,
+            layers[2].effect.index() + 1,
+            "子层必须指向父层的层槽"
+        );
+        assert_eq!(layers[1].parent, layers[2].effect.index() + 1);
         assert!(layers[2].content.is_empty(), "父层没有直接内容 chunk");
         assert_eq!(layers[0].content.len(), 1);
         assert_eq!(layers[1].content.len(), 1);

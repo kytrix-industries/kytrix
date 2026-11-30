@@ -25,10 +25,11 @@ pub(crate) const LAYER_POOL_MAX_TARGETS: usize = LAYER_SRVS as usize;
 pub(crate) struct LayerTargetKey {
     physical: [u32; 2],
     format: LayerFormat,
+    layer: u32,
 }
 
 impl LayerTargetKey {
-    fn of(target: LayerTarget) -> Option<Self> {
+    pub(crate) fn of(target: LayerTarget, layer: u32) -> Option<Self> {
         if target.is_none() {
             return None;
         }
@@ -39,6 +40,7 @@ impl LayerTargetKey {
         Some(Self {
             physical,
             format: target.format(),
+            layer,
         })
     }
 
@@ -75,7 +77,7 @@ impl LayerTargetPool {
             if layer.composite <= 0.0 || !layer.composite.is_finite() {
                 continue;
             }
-            if let Some(key) = LayerTargetKey::of(layer.target)
+            if let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer))
                 && !wanted.contains(&key)
             {
                 wanted.push(key);
@@ -124,6 +126,10 @@ impl LayerTargetPool {
     }
 }
 
+pub(crate) fn layer_slot(layer: &LayerOp) -> u32 {
+    layer.effect.index().saturating_add(1)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LayerPassPlan {
     pub enabled: bool,
@@ -131,17 +137,15 @@ pub(crate) struct LayerPassPlan {
 
 impl LayerPassPlan {
     pub(crate) fn evaluate(layers: &[LayerOp], pool: &LayerPoolPlan) -> Self {
-        let mut blocked = pool.over_budget || layers.len() != 1;
+        let mut blocked = pool.over_budget || layers.is_empty();
         let mut keys: Vec<LayerTargetKey> = Vec::with_capacity(layers.len());
         for layer in layers {
-            let nested = layer.depth > 0 || layer.nested > 0;
-            let targetless = layer.composite > 0.0 && layer.target.is_none();
-            let contentless =
-                layer.composite > 0.0 && (layer.content.is_empty() || !layer.complete);
             let alpha_invalid =
-                !(0.0..=1.0).contains(&layer.composite) || !layer.composite.is_finite();
-            blocked |= nested || targetless || contentless || alpha_invalid;
-            if let Some(key) = LayerTargetKey::of(layer.target) {
+                !layer.composite.is_finite() || layer.composite <= 0.0 || layer.composite > 1.0;
+            let targetless = layer.target.is_none();
+            let contentless = layer.content.is_empty() && layer.nested == 0;
+            blocked |= !layer.complete || alpha_invalid || targetless || contentless;
+            if let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) {
                 blocked |= keys.contains(&key);
                 keys.push(key);
             }
@@ -150,12 +154,21 @@ impl LayerPassPlan {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(FNV_PRIME)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayerContentKey {
     epoch: u32,
     origin: [i32; 2],
     dpr: u32,
     scroll: u64,
+    nested: u64,
 }
 
 impl LayerContentKey {
@@ -165,41 +178,178 @@ impl LayerContentKey {
             origin: layer.target.physical_origin(),
             dpr: dpr.to_bits(),
             scroll,
+            nested: 0,
         }
+    }
+
+    fn absorb(&mut self, value: u64) {
+        self.nested = mix(self.nested, value);
+    }
+
+    fn fingerprint(self) -> u64 {
+        let mut hash = FNV_OFFSET;
+        hash = mix(hash, u64::from(self.epoch));
+        hash = mix(hash, u64::from(self.origin[0] as u32));
+        hash = mix(hash, u64::from(self.origin[1] as u32));
+        hash = mix(hash, u64::from(self.dpr));
+        hash = mix(hash, self.scroll);
+        mix(hash, self.nested)
     }
 }
 
-pub(crate) fn single_layer_draw<'a>(
-    layers: &'a [LayerOp],
-    palette: Option<&Palettes>,
-    ops: &[FrameOp],
-) -> Option<&'a LayerOp> {
-    let [layer] = layers else {
-        return None;
-    };
-    if layer.effect.is_none() || layer.depth > 0 || layer.nested > 0 || !layer.complete {
-        return None;
+fn composite_signature(layer: &LayerOp, palette: &Palettes) -> u64 {
+    let mut hash = mix(FNV_OFFSET, u64::from(layer.composite.to_bits()));
+    let [translate_x, translate_y] = palette.transform(layer.transform);
+    hash = mix(hash, u64::from(translate_x.to_bits()));
+    hash = mix(hash, u64::from(translate_y.to_bits()));
+    let clip = palette.clip(layer.clip);
+    for value in clip.rect {
+        hash = mix(hash, u64::from(value.to_bits()));
     }
-    if layer.composite <= 0.0 || !(0.0..=1.0).contains(&layer.composite) {
-        return None;
+    for value in clip.corner_radius {
+        hash = mix(hash, u64::from(value.to_bits()));
     }
-    let palette = palette?;
-    let composite = palette.composite_alpha(layer.effect.index());
-    if composite <= 0.0 || !(0.0..=1.0).contains(&composite) {
-        return None;
+    for value in &clip.meta[..2] {
+        hash = mix(hash, u64::from(*value));
     }
-    let id = layer.effect.index().saturating_add(1);
-    let mut content = 0usize;
-    for op in ops {
-        if palette.layer_of(op.effect()) != id {
-            continue;
-        }
-        if matches!(op, FrameOp::Geometry { .. }) {
+    hash
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LayerPlanEntry {
+    pub layer: usize,
+    pub target: LayerTargetKey,
+    pub content: LayerContentKey,
+    pub depth: u8,
+    pub parent: Option<usize>,
+    pub insertions: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerPlan {
+    entries: Vec<LayerPlanEntry>,
+    order: Vec<usize>,
+}
+
+impl LayerPlan {
+    pub(crate) fn new(
+        layers: &[LayerOp],
+        palette: &Palettes,
+        ops: &[FrameOp],
+        scroll: &[[f32; 2]],
+        dpr: f32,
+    ) -> Option<Self> {
+        if layers.is_empty() {
             return None;
         }
-        content = content.saturating_add(1);
+        let mut index_of: ahash::HashMap<u32, usize> = ahash::HashMap::default();
+        index_of.reserve(layers.len());
+        for (index, layer) in layers.iter().enumerate() {
+            if layer.effect.is_none() {
+                return None;
+            }
+            if index_of.insert(layer_slot(layer), index).is_some() {
+                return None;
+            }
+        }
+        let mut entries: Vec<LayerPlanEntry> = Vec::with_capacity(layers.len());
+        for (index, layer) in layers.iter().enumerate() {
+            entries.push(LayerPlanEntry {
+                layer: index,
+                target: LayerTargetKey::of(layer.target, layer_slot(layer))?,
+                content: LayerContentKey::of(layer, dpr, 0),
+                depth: layer.depth,
+                parent: None,
+                insertions: Vec::new(),
+            });
+        }
+        let mut first_op: Vec<Option<usize>> = vec![None; layers.len()];
+        let mut scroll_hashes: Vec<u64> = vec![FNV_OFFSET; layers.len()];
+        for (position, op) in ops.iter().enumerate() {
+            let slot = palette.layer_of(op.effect());
+            if slot == 0 {
+                continue;
+            }
+            let &index = index_of.get(&slot)?;
+            if matches!(op, FrameOp::Geometry { .. }) {
+                return None;
+            }
+            first_op[index].get_or_insert(position);
+            let offset = scroll
+                .get(op.scroll() as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0]);
+            let mut hash = mix(scroll_hashes[index], u64::from(op.scroll()));
+            hash = mix(hash, u64::from(offset[0].to_bits()));
+            scroll_hashes[index] = mix(hash, u64::from(offset[1].to_bits()));
+            let mut cursor = layers[index].parent;
+            let mut depth = 0u8;
+            while cursor != 0 && depth < crate::render::chain::MAX_CHAIN_DEPTH {
+                let &ancestor = index_of.get(&cursor)?;
+                first_op[ancestor].get_or_insert(position);
+                cursor = layers[ancestor].parent;
+                depth = depth.saturating_add(1);
+            }
+        }
+        for (index, layer) in layers.iter().enumerate() {
+            first_op[index]?;
+            entries[index].content = LayerContentKey::of(layer, dpr, scroll_hashes[index]);
+            if let Some(&parent) = index_of.get(&layer.parent) {
+                if parent == index || entries[parent].depth.saturating_add(1) != layer.depth {
+                    return None;
+                }
+                entries[index].parent = Some(parent);
+            } else if layer.depth != 0 {
+                return None;
+            }
+        }
+        for index in 0..layers.len() {
+            let Some(parent) = entries[index].parent else {
+                continue;
+            };
+            let position = first_op[index]?;
+            entries[parent].insertions.push((position, index));
+        }
+        for entry in &mut entries {
+            entry
+                .insertions
+                .sort_unstable_by_key(|(position, _)| *position);
+        }
+        let mut order: Vec<usize> = (0..layers.len()).collect();
+        order.sort_by_key(|index| std::cmp::Reverse(entries[*index].depth));
+        for &index in &order {
+            let Some(parent) = entries[index].parent else {
+                continue;
+            };
+            let fingerprint = entries[index].content.fingerprint();
+            entries[parent].content.absorb(fingerprint);
+            entries[parent]
+                .content
+                .absorb(composite_signature(&layers[index], palette));
+        }
+        Some(Self { entries, order })
     }
-    (content != 0).then_some(layer)
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn entry(&self, index: usize) -> Option<&LayerPlanEntry> {
+        self.entries.get(index)
+    }
+
+    pub(crate) fn draw_order(&self) -> impl Iterator<Item = &LayerPlanEntry> {
+        self.order
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
+    }
+
+    pub(crate) fn needs_full_damage(&self, targets: &LayerTargets) -> bool {
+        self.entries.iter().any(|entry| {
+            targets.needs_content(entry.target, entry.content)
+                && targets.content_needs_full_damage(entry.target, entry.content)
+        })
+    }
 }
 
 pub(crate) struct LayerTargets {
@@ -326,36 +476,32 @@ impl LayerTargets {
         self.pool.reset();
     }
 
-    fn resident_of(&self, target: LayerTarget) -> Option<&LayerResident> {
-        let key = LayerTargetKey::of(target)?;
+    fn resident_of(&self, key: LayerTargetKey) -> Option<&LayerResident> {
         self.resident.iter().find(|entry| entry.key == key)
     }
 
-    pub(crate) fn needs_content(&self, target: LayerTarget, key: LayerContentKey) -> bool {
-        self.resident_of(target)
-            .is_none_or(|entry| entry.drawn != Some(key))
+    pub(crate) fn needs_content(&self, key: LayerTargetKey, content: LayerContentKey) -> bool {
+        self.resident_of(key)
+            .is_none_or(|entry| entry.drawn != Some(content))
     }
 
     pub(crate) fn content_needs_full_damage(
         &self,
-        target: LayerTarget,
-        key: LayerContentKey,
+        key: LayerTargetKey,
+        content: LayerContentKey,
     ) -> bool {
-        self.resident_of(target).is_none_or(|entry| {
+        self.resident_of(key).is_none_or(|entry| {
             entry
                 .drawn
-                .is_none_or(|drawn| drawn.origin != key.origin || drawn.dpr != key.dpr)
+                .is_none_or(|drawn| drawn.origin != content.origin || drawn.dpr != content.dpr)
         })
     }
 
-    pub(crate) fn note_content_drawn(&mut self, target: LayerTarget, key: LayerContentKey) {
-        let Some(key_of) = LayerTargetKey::of(target) else {
+    pub(crate) fn note_content_drawn(&mut self, key: LayerTargetKey, content: LayerContentKey) {
+        let Some(entry) = self.resident.iter_mut().find(|entry| entry.key == key) else {
             return;
         };
-        let Some(entry) = self.resident.iter_mut().find(|entry| entry.key == key_of) else {
-            return;
-        };
-        entry.drawn = Some(key);
+        entry.drawn = Some(content);
         self.content_draws = self.content_draws.saturating_add(1);
     }
 
@@ -366,49 +512,55 @@ impl LayerTargets {
     pub(crate) fn rtv(
         &self,
         shared: &SharedGpu,
-        target: LayerTarget,
+        key: LayerTargetKey,
     ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let entry = self.resident_of(target)?;
+        let entry = self.resident_of(key)?;
         Some(rtv_handle(shared.raw(), &self.heap, entry.slot))
     }
 
     pub(crate) fn srv(
         &self,
         shared: &SharedGpu,
-        target: LayerTarget,
+        key: LayerTargetKey,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let entry = self.resident_of(target)?;
+        let entry = self.resident_of(key)?;
         Some(shared.srv_heap().layer_table(self.srv_base, entry.slot))
     }
 
-    pub(crate) fn prepare_sample(&mut self, list: &ID3D12GraphicsCommandList) {
-        for entry in &mut self.resident {
-            if entry.state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                continue;
-            }
-            transition_texture(
-                list,
-                &entry.texture,
-                entry.state,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            );
-            entry.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    fn transition(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        key: LayerTargetKey,
+        state: D3D12_RESOURCE_STATES,
+    ) {
+        let Some(entry) = self.resident.iter_mut().find(|entry| entry.key == key) else {
+            return;
+        };
+        if entry.state == state {
+            return;
         }
+        transition_texture(list, &entry.texture, entry.state, state);
+        entry.state = state;
     }
 
-    pub(crate) fn prepare_render(&mut self, list: &ID3D12GraphicsCommandList) {
-        for entry in &mut self.resident {
-            if entry.state == D3D12_RESOURCE_STATE_RENDER_TARGET {
-                continue;
-            }
-            transition_texture(
-                list,
-                &entry.texture,
-                entry.state,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            );
-            entry.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        }
+    pub(crate) fn use_render(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        shared: &SharedGpu,
+        key: LayerTargetKey,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.transition(list, key, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        self.rtv(shared, key)
+    }
+
+    pub(crate) fn use_sample(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        shared: &SharedGpu,
+        key: LayerTargetKey,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        self.transition(list, key, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        self.srv(shared, key)
     }
 
     fn create(&mut self, shared: &SharedGpu, key: LayerTargetKey) -> bool {
@@ -574,8 +726,9 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerPassPlan,
-        LayerPoolPlan, LayerTargetKey, LayerTargetPool, LayerTargets, single_layer_draw,
+        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerFormat,
+        LayerPassPlan, LayerPlan, LayerPoolPlan, LayerTargetKey, LayerTargetPool, LayerTargets,
+        layer_slot,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalRect, dp, px},
@@ -597,6 +750,7 @@ mod tests {
             composite,
             depth,
             nested,
+            parent: 0,
             bounds: target.logical_rect(),
             origin: [0.0, 0.0],
             content_epoch: 0,
@@ -720,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_pass_gate_requires_flat_unnested_targets() {
+    fn the_layer_pass_gate_accepts_flat_and_nested_graphs() {
         let mut pool = LayerTargetPool::default();
         let flat = [op(bucket(64.0, 0.0), 0.5, 0, 0)];
         assert!(LayerPassPlan::evaluate(&flat, &pool.plan_frame(&flat)).enabled);
@@ -730,32 +884,32 @@ mod tests {
         );
         let deep = [op(bucket(64.0, 0.0), 0.5, 1, 0)];
         assert!(
-            !LayerPassPlan::evaluate(&deep, &pool.plan_frame(&deep)).enabled,
-            "嵌套层本阶段必须回退烘焙"
+            LayerPassPlan::evaluate(&deep, &pool.plan_frame(&deep)).enabled,
+            "嵌套层必须走离屏（子层先合成到父层 target）"
         );
         let nesting = [op(bucket(64.0, 0.0), 0.5, 0, 2)];
-        assert!(!LayerPassPlan::evaluate(&nesting, &pool.plan_frame(&nesting)).enabled);
+        assert!(LayerPassPlan::evaluate(&nesting, &pool.plan_frame(&nesting)).enabled);
         let targetless = [op(LayerTarget::NONE, 0.5, 0, 0)];
         assert!(!LayerPassPlan::evaluate(&targetless, &pool.plan_frame(&targetless)).enabled);
         let invalid = [op(bucket(64.0, 0.0), 1.5, 0, 0)];
         assert!(!LayerPassPlan::evaluate(&invalid, &pool.plan_frame(&invalid)).enabled);
         let zero = [op(LayerTarget::NONE, 0.0, 0, 0)];
         assert!(
-            LayerPassPlan::evaluate(&zero, &pool.plan_frame(&zero)).enabled,
-            "α=0 的层不发合成 op，也不需要 target"
+            !LayerPassPlan::evaluate(&zero, &pool.plan_frame(&zero)).enabled,
+            "α=0 的层不允许参与（整体回退烘焙，不做半启用）"
         );
         let over = [
             op(big_bucket(4096.0, 0.0), 0.5, 0, 0),
             op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
         ];
         assert!(!LayerPassPlan::evaluate(&over, &pool.plan_frame(&over)).enabled);
-        let collision = [
-            op(bucket(64.0, 0.0), 0.5, 0, 0),
-            op(bucket(64.0, 128.0), 0.5, 0, 0),
+        let duplicate = [
+            filled(EffectId::new(0, 1), 0.5),
+            filled(EffectId::new(0, 1), 0.5),
         ];
         assert!(
-            !LayerPassPlan::evaluate(&collision, &pool.plan_frame(&collision)).enabled,
-            "本阶段只允许单层，多层必须回退烘焙"
+            !LayerPassPlan::evaluate(&duplicate, &pool.plan_frame(&duplicate)).enabled,
+            "同一层重复出现（target key 冲突）必须回退"
         );
         let mut contentless = op(bucket(64.0, 0.0), 0.5, 0, 0);
         contentless.content.clear();
@@ -772,27 +926,42 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_flat_layer_with_drawable_content_ops_is_composited() {
-        let layer = filled(EffectId::new(0, 1), 0.5);
+    fn two_layers_with_the_same_bucket_get_distinct_targets() {
+        let mut pool = LayerTargetPool::default();
+        let mut first = op(bucket(64.0, 0.0), 0.5, 0, 0);
+        first.effect = EffectId::new(0, 1);
+        let mut second = op(bucket(64.0, 0.0), 0.5, 0, 0);
+        second.effect = EffectId::new(1, 1);
+        let plan = pool.plan_frame(&[first, second]);
+        assert_eq!(plan.create.len(), 2, "同一桶的两个层必须各自拥有 target");
+        assert_eq!(pool.live_bytes(), 2 * 64 * 64 * 4);
+    }
+
+    #[test]
+    fn the_layer_plan_requires_complete_targeted_content_without_geometry() {
         let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
+        let layer = filled(EffectId::new(0, 1), 0.5);
         let inside = instances(1);
-        let outside = instances(0);
-        assert_eq!(
-            single_layer_draw(std::slice::from_ref(&layer), Some(&palette), &[inside])
-                .map(|op| op.effect),
-            Some(layer.effect),
+        assert!(
+            LayerPlan::new(std::slice::from_ref(&layer), &palette, &[inside], &[], 1.0).is_some(),
             "单层 + 层内实例 op ⇒ 走离屏 pass"
         );
         assert!(
-            single_layer_draw(
+            LayerPlan::new(
                 std::slice::from_ref(&layer),
-                Some(&palette),
-                &[inside, outside]
+                &palette,
+                &[inside, instances(0)],
+                &[],
+                1.0
             )
             .is_some(),
             "层外 op 不影响层内内容判定"
         );
-        let geometry = FrameOp::Geometry {
+        assert!(
+            LayerPlan::new(std::slice::from_ref(&layer), &palette, &[], &[], 1.0).is_none(),
+            "层内没有任何 op ⇒ 内容不完整，回退"
+        );
+        let gear = FrameOp::Geometry {
             index: 0,
             clip_index: 0,
             clip_rect: [0; 4],
@@ -800,48 +969,101 @@ mod tests {
             effect: 1,
         };
         assert!(
-            single_layer_draw(std::slice::from_ref(&layer), Some(&palette), &[geometry]).is_none(),
+            LayerPlan::new(std::slice::from_ref(&layer), &palette, &[gear], &[], 1.0).is_none(),
             "几何内容 op 尚未接线 ⇒ 该层必须回退烘焙"
         );
         assert!(
-            single_layer_draw(std::slice::from_ref(&layer), Some(&palette), &[outside]).is_none(),
-            "层内没有任何 op ⇒ 内容不完整，回退"
-        );
-        assert!(
-            single_layer_draw(std::slice::from_ref(&layer), None, &[inside]).is_none(),
-            "没有 palette 就无法把 op 归到层"
-        );
-        assert!(
-            single_layer_draw(
-                &[layer.clone(), filled(EffectId::new(4, 1), 0.5)],
-                Some(&palette),
-                &[inside]
+            LayerPlan::new(
+                std::slice::from_ref(&layer),
+                &palette,
+                &[instances(0)],
+                &[],
+                1.0
             )
             .is_none(),
-            "多层本阶段必须回退"
+            "层内 op 全属于层外 ⇒ 回退"
         );
-        let mut nested = layer.clone();
-        nested.nested = 1;
-        assert!(single_layer_draw(&[nested], Some(&palette), &[inside]).is_none());
-        let mut deep = layer.clone();
-        deep.depth = 1;
-        assert!(single_layer_draw(&[deep], Some(&palette), &[inside]).is_none());
-        let mut invalid = layer.clone();
-        invalid.composite = 1.5;
-        assert!(single_layer_draw(&[invalid], Some(&palette), &[inside]).is_none());
-        let mut transparent = layer;
-        transparent.composite = 0.0;
-        assert!(single_layer_draw(&[transparent], Some(&palette), &[inside]).is_none());
     }
 
     #[test]
-    fn the_target_key_is_derived_from_the_physical_bucket_and_format() {
-        let key = LayerTargetKey::of(bucket(64.0, 0.0)).expect("target");
-        assert_eq!(key.physical(), [64, 64]);
-        assert_eq!(key.bytes(), 64 * 64 * 4);
-        assert_eq!(LayerTargetKey::of(LayerTarget::NONE), None);
+    fn a_nested_plan_orders_children_before_parents_and_keys_the_parent_on_child_content() {
+        let palette = Palettes::for_test(&[1.0, 1.0, 1.0, 1.0], &[1, 2, 3, 3]);
+        let parent = filled(EffectId::new(0, 1), 0.5);
+        let mut child = filled(EffectId::new(1, 1), 0.5);
+        child.depth = 1;
+        child.parent = 1;
+        let mut sibling = filled(EffectId::new(2, 1), 0.5);
+        sibling.depth = 1;
+        sibling.parent = 1;
+        let layers = [child, sibling, parent];
+        let ops = [instances(1), instances(0), instances(2)];
+        let plan = LayerPlan::new(&layers, &palette, &ops, &[], 1.0).expect("嵌套层图");
         assert_eq!(
-            LayerTargetKey::of(bucket(128.0, 0.0))
+            plan.draw_order()
+                .map(|entry| entry.layer)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "层序必须是后序：两个子层先于父层"
+        );
+        assert_eq!(
+            plan.entry(2).expect("父层").insertions,
+            vec![(0, 0), (2, 1)],
+            "父层内容 pass 必须按 op 顺序插入子层合成 quad"
+        );
+        let key = plan.entry(2).expect("父层").content;
+        let mut epoch_changed = layers.clone();
+        epoch_changed[0].content_epoch = 3;
+        assert_ne!(
+            LayerPlan::new(&epoch_changed, &palette, &ops, &[], 1.0)
+                .expect("层图")
+                .entry(2)
+                .expect("父层")
+                .content,
+            key,
+            "子层内容脏必须让父层重合成"
+        );
+        let mut alpha_changed = layers.clone();
+        alpha_changed[0].composite = 0.25;
+        assert_ne!(
+            LayerPlan::new(&alpha_changed, &palette, &ops, &[], 1.0)
+                .expect("层图")
+                .entry(2)
+                .expect("父层")
+                .content,
+            key,
+            "子层 α 变必须让父层重合成"
+        );
+        assert_eq!(
+            LayerPlan::new(&layers, &palette, &ops, &[], 1.0)
+                .expect("层图")
+                .entry(2)
+                .expect("父层")
+                .content,
+            key,
+            "层图不变时父层内容版本必须稳定（α 动画只改合成）"
+        );
+        let mut broken = layers;
+        broken[0].depth = 0;
+        assert!(
+            LayerPlan::new(&broken, &palette, &ops, &[], 1.0).is_none(),
+            "父链/depth 不一致必须整体回退"
+        );
+    }
+
+    #[test]
+    fn the_target_key_is_derived_from_the_physical_bucket_format_and_layer() {
+        let key = LayerTargetKey::of(bucket(64.0, 0.0), 3).expect("target");
+        assert_eq!(key.physical(), [64, 64]);
+        assert_eq!(key.format(), LayerFormat::Bgra8);
+        assert_eq!(key.bytes(), 64 * 64 * 4);
+        assert_eq!(LayerTargetKey::of(LayerTarget::NONE, 1), None);
+        assert_ne!(
+            key,
+            LayerTargetKey::of(bucket(64.0, 0.0), 4).expect("target"),
+            "同一桶的不同层必须拿到不同 target（嵌套层不得互相采样）"
+        );
+        assert_eq!(
+            LayerTargetKey::of(bucket(128.0, 0.0), 3)
                 .expect("target")
                 .physical(),
             [128, 128]
@@ -852,8 +1074,17 @@ mod tests {
     fn gpu_ops(targets: &[LayerTarget], composite: f32) -> Vec<LayerOp> {
         targets
             .iter()
-            .map(|target| op(*target, composite, 0, 0))
+            .enumerate()
+            .map(|(index, target)| {
+                let mut layer = op(*target, composite, 0, 0);
+                layer.effect = EffectId::new(u32::try_from(index).unwrap_or(0), 1);
+                layer
+            })
             .collect()
+    }
+
+    fn key_of(layer: &LayerOp) -> LayerTargetKey {
+        LayerTargetKey::of(layer.target, layer_slot(layer)).expect("target key")
     }
 
     #[test]
@@ -878,15 +1109,17 @@ mod tests {
             baseline + 1,
             "纹理必须登记进资源表"
         );
-        let target = first[0].target;
-        assert!(
-            targets.rtv(&shared, target).is_some(),
-            "合成的 RTV 必须可绑定"
-        );
-        let srv = targets.srv(&shared, target).expect("合成的层 SRV");
+        let key = key_of(&first[0]);
+        assert!(targets.rtv(&shared, key).is_some(), "合成的 RTV 必须可绑定");
+        let srv = targets.srv(&shared, key).expect("合成的层 SRV");
         assert_ne!(srv.ptr, 0, "层 target 必须写进 SRV 堆的 layer 段");
         assert!(
-            targets.srv(&shared, bucket(128.0, 0.0)).is_none(),
+            targets
+                .srv(
+                    &shared,
+                    LayerTargetKey::of(bucket(128.0, 0.0), 1).expect("未驻留 target")
+                )
+                .is_none(),
             "未驻留的桶没有 SRV"
         );
 
@@ -913,8 +1146,19 @@ mod tests {
             "evict 必须释放旧纹理"
         );
 
-        let nested = [op(bucket(128.0, 0.0), 0.25, 1, 0)];
-        assert!(!targets.sync(&shared, u64::MAX, 1, &nested));
+        let mut nested = resized.clone();
+        nested[0].depth = 1;
+        assert!(
+            targets.sync(&shared, u64::MAX, 1, &nested),
+            "嵌套层必须能激活离屏 pass（子层先合成到父层 target）"
+        );
+        assert_eq!(targets.resident(), 1);
+        let mut baked = resized.clone();
+        baked[0].complete = false;
+        assert!(
+            !targets.sync(&shared, u64::MAX, 1, &baked),
+            "内容不完整必须回退烘焙"
+        );
         assert!(!targets.active(), "门禁拒绝时必须停用离屏 pass");
         assert_eq!(targets.resident(), 0, "门禁拒绝时必须回退并释放");
         assert_eq!(shared.live_resources(), baseline);
@@ -939,13 +1183,36 @@ mod tests {
     }
 
     #[test]
+    fn two_layers_of_the_same_bucket_are_not_aliased_on_the_device() {
+        let _guard = gpu_test_lock();
+        let shared = SharedGpu::new_warp().expect("WARP shared gpu");
+        let baseline = shared.live_resources();
+        let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
+        let mut first = op(bucket(64.0, 0.0), 0.5, 0, 0);
+        first.effect = EffectId::new(0, 1);
+        let mut second = op(bucket(64.0, 0.0), 0.5, 0, 0);
+        second.effect = EffectId::new(1, 1);
+        assert!(targets.sync(&shared, u64::MAX, 1, &[first.clone(), second.clone()]));
+        assert_eq!(targets.resident(), 2, "同桶的父层与子层必须各有 target");
+        let parent = targets.rtv(&shared, key_of(&first)).expect("父层 RTV");
+        let child = targets.rtv(&shared, key_of(&second)).expect("子层 RTV");
+        assert_ne!(parent.ptr, child.ptr, "嵌套层不得共用同一张纹理");
+        assert_ne!(
+            targets.srv(&shared, key_of(&first)).expect("父层 SRV").ptr,
+            targets.srv(&shared, key_of(&second)).expect("子层 SRV").ptr
+        );
+        targets.release_idle(&shared);
+        assert_eq!(shared.live_resources(), baseline);
+    }
+
+    #[test]
     fn the_content_key_tracks_alpha_free_content_versions() {
         let _guard = gpu_test_lock();
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
         let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
         assert!(targets.sync(&shared, u64::MAX, 1, &first));
-        let target = first[0].target;
+        let target = key_of(&first[0]);
         let key = LayerContentKey::of(&first[0], 1.0, 7);
         assert!(
             targets.needs_content(target, key),
