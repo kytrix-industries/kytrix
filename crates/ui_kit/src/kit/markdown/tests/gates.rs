@@ -71,7 +71,7 @@ fn gate_two_a_repaint_only_frame_shapes_and_lays_out_nothing() {
         .expect("the mount text layout report");
     assert_eq!(first_text.shaped, 5, "the mount frame shapes five texts");
     assert_eq!(first_layout.laid, 6, "the mount frame lays out six texts");
-    app.invalidate_all_lanes();
+    app.invalidate_all_chunks();
     let record = app.drain().expect("the repaint frame");
     assert!(record.rendered, "the repaint frame must commit");
     let text = record.stats.text.expect("the text pass report");

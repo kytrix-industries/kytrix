@@ -163,7 +163,7 @@ pub(crate) fn debug_hud_metrics(window: &Window) -> crate::debug_hud::DebugHudMe
         latency: window.last_frame_latency,
         draw_calls: window.render_stats.draw_calls,
         instances: window.render_stats.instances,
-        primitives: window.scene.primitive_count(),
+        primitives: window.tree.chunks.primitive_count(),
         physical_width,
         physical_height,
         scale: window.scale.factor(),
@@ -173,7 +173,7 @@ pub(crate) fn debug_hud_metrics(window: &Window) -> crate::debug_hud::DebugHudMe
 #[cfg(feature = "test-support")]
 pub(crate) fn force_full_repaint(window: &mut Window) {
     window.tree.force_repaint_all();
-    window.scene.clear_frame();
+    window.tree.chunks.clear_frame();
 }
 
 #[cfg(all(test, feature = "hud"))]

@@ -18,7 +18,7 @@ enum FrameAction {
     Advance(Duration),
     Resize(LogicalSize),
     Scale(DevicePixelRatio),
-    InvalidateLanes,
+    InvalidateChunks,
 }
 
 pub struct ScriptFrame {
@@ -74,8 +74,8 @@ impl ScriptFrame {
     }
 
     #[must_use]
-    pub fn invalidate_lanes(mut self) -> Self {
-        self.actions.push(FrameAction::InvalidateLanes);
+    pub fn invalidate_chunks(mut self) -> Self {
+        self.actions.push(FrameAction::InvalidateChunks);
         self
     }
 }
@@ -340,7 +340,7 @@ impl FrameScript {
                 FrameAction::Advance(by) => self.app.advance(by),
                 FrameAction::Resize(size) => self.set_window_size(size),
                 FrameAction::Scale(scale) => self.app.set_dpr(scale),
-                FrameAction::InvalidateLanes => self.app.invalidate_all_lanes(),
+                FrameAction::InvalidateChunks => self.app.invalidate_all_chunks(),
             }
         }
         let window = self.app.window_id();
@@ -488,7 +488,7 @@ mod tests {
         )));
         script.push(ScriptFrame::new("改尺寸").resize(LogicalSize::new(px(400.0), px(300.0))));
         script.push(ScriptFrame::new("改 DPI").scale(DevicePixelRatio::new(2.0).expect("scale")));
-        script.push(ScriptFrame::new("全量重绘").invalidate_lanes());
+        script.push(ScriptFrame::new("全量重绘").invalidate_chunks());
         script.run().expect("帧脚本");
         let report = script.report();
 

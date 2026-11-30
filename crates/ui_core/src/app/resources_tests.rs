@@ -1480,16 +1480,16 @@ fn set_canvas_replaces_canvas_content_and_marks_subtree_paint() {
         .dirty();
     assert!(
         dirty.contains(DirtyFlags::PAINT),
-        "替换画布必须标 PAINT（重建 lane）：{dirty:?}"
+        "替换画布必须标 PAINT（重建 chunk）：{dirty:?}"
     );
 
     let _ = app.frame(window).expect("帧").expect("次帧不报错");
     let target = app.window(window).expect("窗口存在");
-    let lane = target.tree().lane_of(node).expect("lane");
+    let chunk = target.tree().chunk_of(node).expect("chunk");
     let primitives = target
         .scene()
-        .lane_primitives(lane)
-        .expect("lane primitives");
+        .chunk_primitives(chunk)
+        .expect("chunk primitives");
     assert!(
         primitives.iter().any(|primitive| matches!(
             primitive,
@@ -1600,8 +1600,8 @@ fn async_ready_tile_can_be_applied_to_an_existing_node() {
     );
     let _ = app.frame(window).expect("帧").expect("次帧不报错");
     let target = app.window(window).expect("窗口存在");
-    let lane = target.tree().lane_of(node).expect("lane");
-    let primitives = target.scene().lane_primitives(lane).expect("prims");
+    let chunk = target.tree().chunk_of(node).expect("chunk");
+    let primitives = target.scene().chunk_primitives(chunk).expect("prims");
     assert!(
         primitives.iter().any(|primitive| match primitive {
             Primitive::Canvas(canvas) => canvas

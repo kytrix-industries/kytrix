@@ -7,17 +7,16 @@ use crate::{
     paint::{
         geometry::GeometryId,
         geometry_store::GeometryStore,
-        instance::{GeometryLookup, LaneSource},
         primitive::Primitive,
-        scene::{LaneId, Scene},
+        scene::{Chunk, ChunkId, ChunkStore},
     },
     render::compositor::{DamageRects, Plan},
     window::{FrameIndex, WindowId},
 };
 
 #[derive(Clone)]
-pub(crate) struct LaneDelta {
-    pub lane: LaneId,
+pub(crate) struct ChunkDelta {
+    pub chunk: ChunkId,
     pub version: u32,
     pub scroll: u32,
     pub geometry_chunk: Option<(GeometryId, u32)>,
@@ -47,9 +46,9 @@ pub(crate) struct FrameHeader {
 
 pub(crate) struct SceneDelta {
     pub header: FrameHeader,
-    pub lanes: Vec<LaneDelta>,
-    pub removed: Vec<LaneId>,
-    pub order: Option<Arc<[LaneId]>>,
+    pub chunks: Vec<ChunkDelta>,
+    pub removed: Vec<ChunkId>,
+    pub order: Option<Arc<[ChunkId]>>,
     pub scroll: Vec<ScrollDelta>,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
     pub full: bool,
@@ -60,7 +59,7 @@ impl SceneDelta {
     pub(crate) fn empty(header: FrameHeader) -> Self {
         Self {
             header,
-            lanes: Vec::with_capacity(0),
+            chunks: Vec::with_capacity(0),
             removed: Vec::with_capacity(0),
             order: None,
             scroll: Vec::with_capacity(0),
@@ -74,7 +73,7 @@ impl SceneDelta {
 pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     let SceneDelta {
         header,
-        lanes,
+        chunks,
         removed,
         order,
         scroll,
@@ -83,32 +82,50 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         ..
     } = old;
     new.header.plan = header.plan.merge(new.header.plan);
+    let new_was_full = new.full;
     new.full |= full;
     if new.order.is_none() {
         new.order = order;
     }
-    if !lanes.is_empty() {
-        let mut kept: Vec<LaneDelta> = Vec::with_capacity(lanes.len());
-        for old in lanes {
-            let slot = old.lane.slot();
-            if !new.lanes.iter().any(|lane| lane.lane.slot() == slot)
-                && !new.removed.iter().any(|removed| removed.slot() == slot)
-            {
-                kept.push(old);
+    if !new_was_full && !chunks.is_empty() {
+        let mut covered: ahash::HashSet<u32> = {
+            let mut set = ahash::HashSet::default();
+            set.reserve(new.chunks.len() + new.removed.len());
+            set
+        };
+        for chunk in &new.chunks {
+            covered.insert(chunk.chunk.slot());
+        }
+        for removed in &new.removed {
+            covered.insert(removed.slot());
+        }
+        let mut kept: Vec<ChunkDelta> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if !covered.contains(&chunk.chunk.slot()) {
+                kept.push(chunk);
             }
         }
-        new.lanes.reserve(kept.len());
-        new.lanes.extend(kept);
+        new.chunks.extend(kept);
     }
-    if !removed.is_empty() {
-        for lane in removed {
-            let slot = lane.slot();
-            if !new.removed.iter().any(|removed| removed.slot() == slot)
-                && !new.lanes.iter().any(|fresh| fresh.lane.slot() == slot)
-            {
-                new.removed.push(lane);
+    if !new_was_full && !removed.is_empty() {
+        let mut covered: ahash::HashSet<u32> = {
+            let mut set = ahash::HashSet::default();
+            set.reserve(new.chunks.len() + new.removed.len());
+            set
+        };
+        for chunk in &new.chunks {
+            covered.insert(chunk.chunk.slot());
+        }
+        for removed in &new.removed {
+            covered.insert(removed.slot());
+        }
+        let mut kept: Vec<ChunkId> = Vec::with_capacity(removed.len());
+        for chunk in removed {
+            if !covered.contains(&chunk.slot()) {
+                kept.push(chunk);
             }
         }
+        new.removed.extend(kept);
     }
     if !scroll.is_empty() {
         let mut kept: Vec<ScrollDelta> = Vec::with_capacity(scroll.len());
@@ -141,11 +158,11 @@ pub(crate) struct DeltaBuilder {
     geometries: ahash::HashMap<GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>>,
     scale: Option<DevicePixelRatio>,
     force_full: bool,
-    dirty: Vec<LaneId>,
+    dirty: Vec<ChunkId>,
     #[cfg(test)]
     full_scans: u32,
     #[cfg(test)]
-    visited_lanes: usize,
+    visited_chunks: usize,
 }
 
 impl DeltaBuilder {
@@ -162,7 +179,7 @@ impl DeltaBuilder {
             #[cfg(test)]
             full_scans: 0,
             #[cfg(test)]
-            visited_lanes: 0,
+            visited_chunks: 0,
         }
     }
 
@@ -172,8 +189,8 @@ impl DeltaBuilder {
     }
 
     #[cfg(test)]
-    pub(crate) fn visited_lanes(&self) -> usize {
-        self.visited_lanes
+    pub(crate) fn visited_chunks(&self) -> usize {
+        self.visited_chunks
     }
 
     pub(crate) fn full_for(&mut self, scale: DevicePixelRatio) -> bool {
@@ -194,8 +211,8 @@ impl DeltaBuilder {
 
     pub(crate) fn collect(
         &mut self,
-        scene: &mut Scene,
-        store: &GeometryStore,
+        store: &mut ChunkStore,
+        geometry: &GeometryStore,
         scroll: &[(LogicalPoint, DeviceRect)],
         full: bool,
         delta: &mut SceneDelta,
@@ -209,31 +226,31 @@ impl DeltaBuilder {
             self.geometries.clear();
         }
         let mut dirty = std::mem::take(&mut self.dirty);
-        let complete = scene.take_dirty_lanes(&mut dirty);
-        let order = scene.order();
-        let order_epoch = scene.order_epoch();
+        let complete = store.take_dirty_chunks(&mut dirty);
+        let order = store.order();
+        let order_epoch = store.order_epoch();
         if full || self.order_epoch != Some(order_epoch) {
             delta.order = Some(Arc::from(order));
             self.order_epoch = Some(order_epoch);
         }
-        if self.versions.len() < scene.lane_count() {
-            self.versions.resize(scene.lane_count(), (0, 0));
+        if self.versions.len() < store.slot_count() {
+            self.versions.resize(store.slot_count(), (0, 0));
         }
         #[cfg(test)]
         {
-            self.visited_lanes = 0;
+            self.visited_chunks = 0;
         }
         if full || !complete {
             #[cfg(test)]
             {
                 self.full_scans += 1;
             }
-            for lane in order.iter().copied() {
-                self.collect_lane(scene, store, delta, lane, full);
+            for chunk in order.iter().copied() {
+                self.collect_chunk(store, geometry, delta, chunk, full);
             }
         } else if !dirty.is_empty() {
-            for lane in dirty.iter().copied() {
-                self.collect_lane(scene, store, delta, lane, false);
+            for chunk in dirty.iter().copied() {
+                self.collect_chunk(store, geometry, delta, chunk, false);
             }
         }
         self.dirty = dirty;
@@ -258,40 +275,40 @@ impl DeltaBuilder {
         }
     }
 
-    fn collect_lane(
+    fn collect_chunk(
         &mut self,
-        scene: &Scene,
-        store: &GeometryStore,
+        store: &ChunkStore,
+        geometry: &GeometryStore,
         delta: &mut SceneDelta,
-        lane: LaneId,
+        chunk: ChunkId,
         full: bool,
     ) {
-        let slot = lane.slot() as usize;
+        let slot = chunk.slot() as usize;
         #[cfg(test)]
         {
-            self.visited_lanes += 1;
+            self.visited_chunks += 1;
         }
-        let Some((version, primitives)) = scene.lane_state(lane) else {
+        let Some(chunk_state) = store.get(chunk) else {
             return;
         };
         if !full
             && slot < self.versions.len()
-            && self.versions[slot] == (lane.generation(), version)
+            && self.versions[slot] == (chunk.generation(), chunk_state.version)
         {
             return;
         }
-        self.collect_geometries(primitives, store, delta);
-        delta.lanes.push(LaneDelta {
-            lane,
-            version,
-            scroll: scene.lane_scroll(lane),
-            geometry_chunk: scene.lane_geometry_chunk(lane),
-            primitives: Arc::from(primitives.to_vec()),
+        self.collect_geometries(&chunk_state.payload, geometry, delta);
+        delta.chunks.push(ChunkDelta {
+            chunk,
+            version: chunk_state.version,
+            scroll: u32::from(chunk_state.scroll),
+            geometry_chunk: store.chunk_geometry(chunk),
+            primitives: Arc::clone(&chunk_state.payload),
         });
         if slot >= self.versions.len() {
             self.versions.resize(slot + 1, (0, 0));
         }
-        self.versions[slot] = (lane.generation(), version);
+        self.versions[slot] = (chunk.generation(), chunk_state.version);
     }
 
     fn collect_geometries(
@@ -337,166 +354,66 @@ impl DeltaBuilder {
         delta.geometries.push((id, snapshot));
     }
 
-    pub(crate) fn note_removed(&mut self, lane: LaneId, delta: &mut SceneDelta) {
-        let slot = lane.slot() as usize;
-        if slot < self.versions.len() && self.versions[slot].0 == lane.generation() {
+    pub(crate) fn note_removed(&mut self, chunk: ChunkId, delta: &mut SceneDelta) {
+        let slot = chunk.slot() as usize;
+        if slot < self.versions.len() && self.versions[slot].0 == chunk.generation() {
             self.versions[slot] = (0, 0);
         }
-        delta.removed.push(lane);
+        delta.removed.push(chunk);
     }
 }
 
-fn same_order(previous: &[LaneId], current: &[LaneId]) -> bool {
-    previous.len() == current.len() && previous.iter().zip(current).all(|(a, b)| a == b)
-}
-
-#[derive(Default)]
-pub(crate) struct LaneStore {
-    lanes: Vec<Option<StoredLane>>,
-    order: Vec<LaneId>,
-    changed: Vec<LaneId>,
-    live: usize,
-    fast: bool,
-}
-
-struct StoredLane {
-    generation: u32,
-    version: u32,
-    scroll: u32,
-    geometry_chunk: Option<(GeometryId, u32)>,
-    primitives: Arc<[Primitive]>,
-}
-
-impl LaneStore {
-    pub(crate) fn new() -> Self {
-        Self {
-            lanes: Vec::new(),
-            order: Vec::new(),
-            changed: Vec::new(),
-            live: 0,
-            fast: false,
+pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
+    store.begin_apply(delta.full);
+    let mut changed = delta.full;
+    if delta.full {
+        store.clear_live();
+        store.clear_order();
+    }
+    if let Some(order) = &delta.order
+        && store.order() != order.as_ref()
+    {
+        store.set_order(order);
+        changed = true;
+        store.note_structural_change();
+    }
+    for removed in &delta.removed {
+        if store.get(*removed).is_none() {
+            continue;
         }
+        store.remove_now(*removed);
+        store.mark_changed(*removed);
+        store.note_structural_change();
+        changed = true;
     }
-
-    pub(crate) fn apply(&mut self, delta: &SceneDelta) -> bool {
-        self.changed.clear();
-        self.fast = !delta.full;
-        let mut changed = delta.full;
-        if delta.full {
-            self.lanes.clear();
-            self.order.clear();
-            self.live = 0;
+    for chunk in &delta.chunks {
+        let existing = store.get(chunk.chunk).map(|stored| stored.version);
+        if existing == Some(chunk.version) {
+            continue;
         }
-        if let Some(order) = &delta.order
-            && !same_order(&self.order, order)
-        {
-            self.order.clear();
-            self.order.extend_from_slice(order);
-            changed = true;
-            self.fast = false;
+        if existing.is_some() {
+            if let Some(stored) = store.get_mut(chunk.chunk) {
+                stored.payload = Arc::clone(&chunk.primitives);
+                stored.version = chunk.version;
+                stored.scroll = u16::try_from(chunk.scroll).unwrap_or(u16::MAX);
+            }
+        } else {
+            store.install(
+                chunk.chunk,
+                Chunk {
+                    payload: Arc::clone(&chunk.primitives),
+                    version: chunk.version,
+                    scroll: u16::try_from(chunk.scroll).unwrap_or(u16::MAX),
+                    ..Chunk::default()
+                },
+            );
+            store.note_structural_change();
         }
-        for removed in &delta.removed {
-            let slot = removed.slot() as usize;
-            let matches = self
-                .lanes
-                .get(slot)
-                .and_then(Option::as_ref)
-                .is_some_and(|stored| stored.generation == removed.generation());
-            if !matches {
-                continue;
-            }
-            self.lanes[slot] = None;
-            self.live = self.live.saturating_sub(1);
-            changed = true;
-            self.fast = false;
-            self.order.retain(|lane| *lane != *removed);
-        }
-        for lane in &delta.lanes {
-            let slot = lane.lane.slot() as usize;
-            if self.lanes.len() <= slot {
-                self.lanes.resize_with(slot + 1, || None);
-            }
-            let stale = self.lanes[slot].as_ref().is_some_and(|stored| {
-                stored.generation == lane.lane.generation() && stored.version == lane.version
-            });
-            if stale {
-                continue;
-            }
-            if self.lanes[slot]
-                .as_ref()
-                .is_some_and(|stored| stored.generation != lane.lane.generation())
-            {
-                self.fast = false;
-            }
-            let existed = self.lanes[slot].is_some();
-            self.lanes[slot] = Some(StoredLane {
-                generation: lane.lane.generation(),
-                version: lane.version,
-                scroll: lane.scroll,
-                geometry_chunk: lane.geometry_chunk,
-                primitives: Arc::clone(&lane.primitives),
-            });
-            if !existed {
-                self.live += 1;
-            }
-            self.changed.push(lane.lane);
-            changed = true;
-        }
-        changed
+        store.set_chunk_geometry(chunk.chunk, chunk.geometry_chunk);
+        store.mark_changed(chunk.chunk);
+        changed = true;
     }
-
-    pub(crate) fn len(&self) -> usize {
-        self.live
-    }
-}
-
-impl LaneSource for LaneStore {
-    fn lane_state(&self, id: LaneId) -> Option<(u32, &[Primitive])> {
-        let stored = self.lanes.get(id.slot() as usize)?.as_ref()?;
-        (stored.generation == id.generation()).then_some((stored.version, &stored.primitives))
-    }
-
-    fn lane_scroll(&self, id: LaneId) -> u32 {
-        self.lanes
-            .get(id.slot() as usize)
-            .and_then(Option::as_ref)
-            .filter(|stored| stored.generation == id.generation())
-            .map_or(0, |stored| stored.scroll)
-    }
-
-    fn lane_geometry_chunk(&self, id: LaneId) -> Option<(GeometryId, u32)> {
-        self.lanes
-            .get(id.slot() as usize)
-            .and_then(Option::as_ref)
-            .filter(|stored| stored.generation == id.generation())
-            .and_then(|stored| stored.geometry_chunk)
-    }
-
-    fn order(&self) -> &[LaneId] {
-        &self.order
-    }
-
-    fn changed_lanes(&self) -> Option<&[LaneId]> {
-        self.fast.then_some(self.changed.as_slice())
-    }
-}
-
-impl LaneSource for Scene {
-    fn lane_state(&self, id: LaneId) -> Option<(u32, &[Primitive])> {
-        Scene::lane_state(self, id)
-    }
-
-    fn lane_scroll(&self, id: LaneId) -> u32 {
-        Scene::lane_scroll(self, id)
-    }
-
-    fn lane_geometry_chunk(&self, id: LaneId) -> Option<(GeometryId, u32)> {
-        Scene::lane_geometry_chunk(self, id)
-    }
-
-    fn order(&self) -> &[LaneId] {
-        Scene::order(self)
-    }
+    changed
 }
 
 #[derive(Default)]
@@ -521,7 +438,7 @@ impl GeometryCatalog {
     }
 }
 
-impl GeometryLookup for GeometryCatalog {
+impl crate::paint::instance::GeometryLookup for GeometryCatalog {
     fn snapshot_arc(
         &self,
         id: GeometryId,
@@ -622,21 +539,72 @@ pub(crate) fn push_scroll_damage(plan: Plan, viewports: &[DeviceRect]) -> Plan {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
 
     use super::{
-        DeltaBuilder, FrameHeader, GeometryCatalog, LaneStore, SceneDelta, ScrollDelta,
-        ScrollTable, absorb, push_scroll_damage, scroll_damage,
+        DeltaBuilder, FrameHeader, GeometryCatalog, SceneDelta, ScrollDelta, ScrollTable, absorb,
+        push_scroll_damage, scroll_damage,
     };
+
+    struct DeltaAllocator;
+
+    static DELTA_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+    static DELTA_MEASURING: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static DELTA_COUNTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe impl GlobalAlloc for DeltaAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if DELTA_COUNTING.with(Cell::get) {
+                DELTA_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if DELTA_COUNTING.with(Cell::get) {
+                DELTA_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            unsafe { System.realloc(pointer, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(pointer, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static DELTA_ALLOCATOR: DeltaAllocator = DeltaAllocator;
+
+    fn allocations_during(measure: impl FnOnce()) -> u64 {
+        let _measuring = DELTA_MEASURING
+            .lock()
+            .expect("the measuring lock is never poisoned");
+        let before = DELTA_ALLOCATIONS.load(Ordering::Relaxed);
+        DELTA_COUNTING.set(true);
+        measure();
+        DELTA_COUNTING.set(false);
+        DELTA_ALLOCATIONS.load(Ordering::Relaxed) - before
+    }
     #[cfg(target_os = "linux")]
     use crate::math::LogicalSize;
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
         paint::{
             color::Color,
-            instance::{GeometryLookup, LaneSource},
+            instance::GeometryLookup,
             primitive::{CanvasDraw, Primitive, Quad, QuadPaint},
-            scene::Scene,
+            scene::ChunkStore,
         },
         render::compositor::{DamageRects, Plan},
         window::{FrameIndex, WindowId},
@@ -668,9 +636,9 @@ mod tests {
         })
     }
 
-    fn lane(lane: crate::paint::scene::LaneId, version: u32) -> super::LaneDelta {
-        super::LaneDelta {
-            lane,
+    fn chunk(chunk: crate::paint::scene::ChunkId, version: u32) -> super::ChunkDelta {
+        super::ChunkDelta {
+            chunk,
             version,
             scroll: 0,
             geometry_chunk: None,
@@ -700,10 +668,10 @@ mod tests {
     }
 
     #[test]
-    fn only_changed_lanes_enter_the_delta() {
-        let mut scene = Scene::empty();
-        let first = scene.new_lane();
-        let second = scene.new_lane();
+    fn only_changed_chunks_enter_the_delta() {
+        let mut scene = ChunkStore::empty();
+        let first = scene.new_chunk();
+        let second = scene.new_chunk();
         assert!(scene.push(first, quad()));
         assert!(scene.push(second, quad()));
         scene.set_order(&[first, second]);
@@ -711,22 +679,22 @@ mod tests {
         let mut builder = DeltaBuilder::new();
         let mut delta = SceneDelta::empty(header(1, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], true, &mut delta);
-        assert_eq!(delta.lanes.len(), 2, "全量帧必须带全部 lane");
+        assert_eq!(delta.chunks.len(), 2, "全量帧必须带全部 chunk");
 
         assert!(scene.push(second, quad()));
         let mut delta = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
         builder.collect(&mut scene, &geometry, &[], false, &mut delta);
-        assert_eq!(delta.lanes.len(), 1);
-        assert_eq!(delta.lanes[0].lane, second);
+        assert_eq!(delta.chunks.len(), 1);
+        assert_eq!(delta.chunks[0].chunk, second);
         assert!(delta.order.is_none(), "绘制序没变 ⇒ 不携带");
     }
 
     #[test]
-    fn a_scroll_only_delta_carries_no_lane() {
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
-        assert!(scene.push(lane, quad()));
-        scene.set_order(&[lane]);
+    fn a_scroll_only_delta_carries_no_chunk() {
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(chunk, quad()));
+        scene.set_order(&[chunk]);
         let geometry = store();
         let mut builder = DeltaBuilder::new();
         let viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
@@ -746,22 +714,22 @@ mod tests {
             false,
             &mut scrolled,
         );
-        assert!(scrolled.lanes.is_empty(), "滚动帧不得重编码任何 lane");
+        assert!(scrolled.chunks.is_empty(), "滚动帧不得重编码任何 chunk");
         assert!(scrolled.order.is_none());
         assert_eq!(scrolled.scroll.len(), 1);
         assert_eq!(scrolled.scroll[0].offset.y, px(-12.0));
-        assert!(scrolled.lanes.is_empty() && scrolled.order.is_none());
+        assert!(scrolled.chunks.is_empty() && scrolled.order.is_none());
     }
 
     #[test]
-    fn a_one_lane_change_visits_only_the_dirty_lane() {
-        const LANES: usize = 10_000;
-        let mut scene = Scene::empty();
-        let mut order = Vec::with_capacity(LANES);
-        for _ in 0..LANES {
-            let lane = scene.new_lane();
-            assert!(scene.push(lane, quad()));
-            order.push(lane);
+    fn a_one_chunk_change_visits_only_the_dirty_chunk() {
+        const CHUNKS: usize = 10_000;
+        let mut scene = ChunkStore::empty();
+        let mut order = Vec::with_capacity(CHUNKS);
+        for _ in 0..CHUNKS {
+            let chunk = scene.new_chunk();
+            assert!(scene.push(chunk, quad()));
+            order.push(chunk);
         }
         scene.set_order(&order);
         let geometry = store();
@@ -771,18 +739,18 @@ mod tests {
         assert_eq!(
             builder.full_scans(),
             1,
-            "首帧必须回退全量扫描（合成侧还没有任何 lane）"
+            "首帧必须回退全量扫描（合成侧还没有任何 chunk）"
         );
-        assert_eq!(builder.visited_lanes(), LANES);
+        assert_eq!(builder.visited_chunks(), CHUNKS);
 
-        assert!(scene.push(order[LANES / 2], quad()));
+        assert!(scene.push(order[CHUNKS / 2], quad()));
         let mut delta = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
         builder.collect(&mut scene, &geometry, &[], false, &mut delta);
-        assert_eq!(delta.lanes.len(), 1);
+        assert_eq!(delta.chunks.len(), 1);
         assert_eq!(
-            builder.visited_lanes(),
+            builder.visited_chunks(),
             1,
-            "脏 1 条 lane ⇒ 只查 1 条（不得扫全部 {LANES} 条）"
+            "脏 1 条 chunk ⇒ 只查 1 条（不得扫全部 {CHUNKS} 条）"
         );
         assert_eq!(builder.full_scans(), 1, "稳态增量帧不得回退全量扫描");
         assert!(delta.order.is_none(), "绘制序没变 ⇒ 不携带");
@@ -791,49 +759,77 @@ mod tests {
         let mut after_reset = SceneDelta::empty(header(3, Plan::Partial(DamageRects::new())));
         builder.collect(&mut scene, &geometry, &[], false, &mut after_reset);
         assert_eq!(builder.full_scans(), 2, "脏表不完整必须回退全量扫描");
-        assert_eq!(builder.visited_lanes(), LANES);
+        assert_eq!(builder.visited_chunks(), CHUNKS);
         assert_eq!(
-            after_reset.lanes.len(),
-            LANES,
-            "全表复位后每条 lane 的版本都变了，必须全部重新发布"
+            after_reset.chunks.len(),
+            CHUNKS,
+            "全表复位后每条 chunk 的版本都变了，必须全部重新发布"
         );
     }
 
     #[test]
-    fn a_one_lane_change_does_not_snapshot_the_whole_scene() {
-        const LANES: usize = 10_000;
-        let mut scene = Scene::empty();
-        let mut order = Vec::with_capacity(LANES);
-        for _ in 0..LANES {
-            let lane = scene.new_lane();
-            assert!(scene.push(lane, quad()));
-            order.push(lane);
+    fn a_one_chunk_change_does_not_snapshot_the_whole_scene() {
+        const CHUNKS: usize = 10_000;
+        let mut scene = ChunkStore::empty();
+        let mut order = Vec::with_capacity(CHUNKS);
+        for _ in 0..CHUNKS {
+            let chunk = scene.new_chunk();
+            assert!(scene.push(chunk, quad()));
+            order.push(chunk);
         }
         scene.set_order(&order);
         let geometry = store();
         let mut builder = DeltaBuilder::new();
         let mut first = SceneDelta::empty(header(1, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], true, &mut first);
-        assert_eq!(first.lanes.len(), LANES, "全量帧带全部 lane 快照");
+        assert_eq!(first.chunks.len(), CHUNKS, "全量帧带全部 chunk 快照");
 
-        assert!(scene.push(order[LANES - 1], quad()));
+        assert!(scene.push(order[CHUNKS - 1], quad()));
         let mut delta = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
         builder.collect(&mut scene, &geometry, &[], false, &mut delta);
-        assert_eq!(delta.lanes.len(), 1, "只有变化的 lane 才重建快照");
-        assert_eq!(delta.lanes[0].lane, order[LANES - 1]);
+        assert_eq!(delta.chunks.len(), 1, "只有变化的 chunk 才重建快照");
+        assert_eq!(delta.chunks[0].chunk, order[CHUNKS - 1]);
         assert_eq!(
-            Arc::strong_count(&delta.lanes[0].primitives),
-            1,
-            "快照只被 delta 持有（没有额外复制）"
+            Arc::strong_count(&delta.chunks[0].primitives),
+            2,
+            "快照与场景共享同一个 Arc（0 字节拷贝）"
         );
         assert!(delta.order.is_none(), "绘制序没变 ⇒ 不携带");
     }
 
     #[test]
-    fn absorbing_a_covered_delta_keeps_every_lane() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
+    fn delta_collection_allocates_at_most_dirty_chunks_plus_eight() {
+        let mut scene = ChunkStore::empty();
+        let mut order = Vec::new();
+        for _ in 0..1_000 {
+            let chunk = scene.new_chunk();
+            assert!(scene.push(chunk, quad()));
+            order.push(chunk);
+        }
+        scene.set_order(&order);
+        let geometry = store();
+        let mut builder = DeltaBuilder::new();
+        let mut warm = SceneDelta::empty(header(1, Plan::Full));
+        builder.collect(&mut scene, &geometry, &[], true, &mut warm);
+        drop(warm);
+        for chunk in order.iter().take(100) {
+            assert!(scene.push(*chunk, quad()));
+        }
+        let mut delta = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
+        let mut collect = || builder.collect(&mut scene, &geometry, &[], false, &mut delta);
+        let allocated = allocations_during(&mut collect);
+        assert_eq!(delta.chunks.len(), 100);
+        assert!(
+            allocated <= delta.chunks.len() as u64 + 8,
+            "delta 分配次数 {allocated} 超过 dirty_chunks+8"
+        );
+    }
+
+    #[test]
+    fn absorbing_a_covered_delta_keeps_every_chunk() {
+        let mut scene = ChunkStore::empty();
+        let a = scene.new_chunk();
+        let b = scene.new_chunk();
         let mut older = SceneDelta::empty(header(
             1,
             Plan::Partial({
@@ -842,7 +838,7 @@ mod tests {
                 rects
             }),
         ));
-        older.lanes.push(lane(a, 1));
+        older.chunks.push(chunk(a, 1));
         let mut newer = SceneDelta::empty(header(
             2,
             Plan::Partial({
@@ -851,9 +847,9 @@ mod tests {
                 rects
             }),
         ));
-        newer.lanes.push(lane(b, 1));
+        newer.chunks.push(chunk(b, 1));
         absorb(older, &mut newer);
-        assert_eq!(newer.lanes.len(), 2, "旧帧的 lane 变化不能丢");
+        assert_eq!(newer.chunks.len(), 2, "旧帧的 chunk 变化不能丢");
         assert!(matches!(newer.header.plan, Plan::Partial(_)));
         let Plan::Partial(rects) = newer.header.plan else {
             panic!("应保持 Partial");
@@ -862,41 +858,44 @@ mod tests {
     }
 
     #[test]
-    fn absorb_drops_an_old_generation_lane_when_the_slot_is_reused() {
-        let mut scene = Scene::empty();
-        let old = scene.new_lane();
-        scene.release_lane(old);
-        let fresh = scene.new_lane();
+    fn absorb_drops_an_old_generation_chunk_when_the_slot_is_reused() {
+        let mut scene = ChunkStore::empty();
+        let old = scene.new_chunk();
+        scene.release_chunk(old);
+        for _ in 0..3 {
+            scene.begin_frame();
+        }
+        let fresh = scene.new_chunk();
         assert_eq!(old.slot(), fresh.slot());
         assert_ne!(old.generation(), fresh.generation());
 
         let mut older = SceneDelta::empty(header(1, Plan::Idle));
-        older.lanes.push(lane(old, 1));
+        older.chunks.push(chunk(old, 1));
         let mut newer = SceneDelta::empty(header(2, Plan::Idle));
-        newer.lanes.push(lane(fresh, 7));
+        newer.chunks.push(chunk(fresh, 7));
         absorb(older, &mut newer);
-        assert_eq!(newer.lanes.len(), 1, "同槽只保留新代际 lane");
-        assert_eq!(newer.lanes[0].lane, fresh);
+        assert_eq!(newer.chunks.len(), 1, "同槽只保留新代际 chunk");
+        assert_eq!(newer.chunks[0].chunk, fresh);
 
-        let mut store = LaneStore::new();
+        let mut store = ChunkStore::new();
         assert!(store.apply(&newer));
         assert!(
-            store.lane_state(fresh).is_some(),
-            "新代际 lane 必须能在 LaneStore 中查到，不能被旧代际覆盖"
+            store.chunk_state(fresh).is_some(),
+            "新代际 chunk 必须能在 ChunkStore 中查到，不能被旧代际覆盖"
         );
     }
 
     #[test]
-    fn a_newer_lane_supersedes_the_covered_one() {
-        let mut scene = Scene::empty();
-        let lane_id = scene.new_lane();
+    fn a_newer_chunk_supersedes_the_covered_one() {
+        let mut scene = ChunkStore::empty();
+        let chunk_id = scene.new_chunk();
         let mut older = SceneDelta::empty(header(1, Plan::Idle));
-        older.lanes.push(lane(lane_id, 3));
+        older.chunks.push(chunk(chunk_id, 3));
         let mut newer = SceneDelta::empty(header(2, Plan::Idle));
-        newer.lanes.push(lane(lane_id, 4));
+        newer.chunks.push(chunk(chunk_id, 4));
         absorb(older, &mut newer);
-        assert_eq!(newer.lanes.len(), 1);
-        assert_eq!(newer.lanes[0].version, 4);
+        assert_eq!(newer.chunks.len(), 1);
+        assert_eq!(newer.chunks[0].version, 4);
     }
 
     fn scroll_delta(slot: u32, y: f32) -> ScrollDelta {
@@ -967,27 +966,27 @@ mod tests {
     }
 
     #[test]
-    fn a_released_lane_is_not_resurrected_by_the_covered_delta() {
-        let mut scene = Scene::empty();
-        let released = scene.new_lane();
+    fn a_released_chunk_is_not_resurrected_by_the_covered_delta() {
+        let mut scene = ChunkStore::empty();
+        let released = scene.new_chunk();
         let mut older = SceneDelta::empty(header(1, Plan::Idle));
-        older.lanes.push(lane(released, 2));
+        older.chunks.push(chunk(released, 2));
         let mut newer = SceneDelta::empty(header(2, Plan::Idle));
         newer.removed.push(released);
         absorb(older, &mut newer);
         assert!(
-            newer.lanes.is_empty(),
-            "被新帧释放的 lane 不得把旧内容并回来：{:?}",
-            newer.lanes.len()
+            newer.chunks.is_empty(),
+            "被新帧释放的 chunk 不得把旧内容并回来：{:?}",
+            newer.chunks.len()
         );
         assert_eq!(newer.removed, vec![released]);
     }
 
     #[test]
     fn order_follows_the_newer_delta_and_survives_without_one() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let a = scene.new_chunk();
+        let b = scene.new_chunk();
         let mut older = SceneDelta::empty(header(1, Plan::Idle));
         older.order = Some(Arc::from(vec![a, b]));
         let mut newer = SceneDelta::empty(header(2, Plan::Idle));
@@ -1079,9 +1078,9 @@ mod tests {
 
     #[test]
     fn a_forced_full_frame_is_published_once_with_the_full_flag() {
-        let mut scene = Scene::empty();
-        let first = scene.new_lane();
-        let second = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let first = scene.new_chunk();
+        let second = scene.new_chunk();
         assert!(scene.push(first, quad()));
         assert!(scene.push(second, quad()));
         scene.set_order(&[first, second]);
@@ -1091,14 +1090,14 @@ mod tests {
         let full = builder.full_for(DevicePixelRatio::ONE);
         builder.collect(&mut scene, &geometry, &[], full, &mut delta);
         assert!(delta.full, "首帧必须 full");
-        assert_eq!(delta.lanes.len(), 2);
+        assert_eq!(delta.chunks.len(), 2);
 
         assert!(scene.push(first, quad()));
         let mut delta = SceneDelta::empty(header(2, Plan::Idle));
         let full = builder.full_for(DevicePixelRatio::ONE);
         builder.collect(&mut scene, &geometry, &[], full, &mut delta);
         assert!(!delta.full);
-        assert_eq!(delta.lanes.len(), 1, "只有变化的 lane");
+        assert_eq!(delta.chunks.len(), 1, "只有变化的 chunk");
 
         builder.force_full();
         assert!(builder.forced_full());
@@ -1107,81 +1106,84 @@ mod tests {
         assert!(full, "force_full 必须让 full_for 返回 true");
         builder.collect(&mut scene, &geometry, &[], full, &mut delta);
         assert!(delta.full, "重置后的第一帧必须是 full");
-        assert_eq!(delta.lanes.len(), 2, "full 帧必须带全部 lane 内容");
+        assert_eq!(delta.chunks.len(), 2, "full 帧必须带全部 chunk 内容");
         let mut delta = SceneDelta::empty(header(4, Plan::Idle));
         let full = builder.full_for(DevicePixelRatio::ONE);
         builder.collect(&mut scene, &geometry, &[], full, &mut delta);
         assert!(!delta.full);
-        assert!(delta.lanes.is_empty(), "无变化帧不带 lane");
+        assert!(delta.chunks.is_empty(), "无变化帧不带 chunk");
     }
 
     #[test]
     fn applying_the_same_delta_twice_is_idempotent() {
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
-        assert!(scene.push(lane, quad()));
-        scene.set_order(&[lane]);
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(chunk, quad()));
+        scene.set_order(&[chunk]);
         let geometry = store();
         let mut builder = DeltaBuilder::new();
         let mut delta = SceneDelta::empty(header(1, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], true, &mut delta);
         let mut applied = SceneDelta::empty(header(2, Plan::Idle));
-        applied.lanes = delta.lanes.clone();
+        applied.chunks = delta.chunks.clone();
         applied.order = delta.order.clone();
         applied.full = false;
-        let mut store = LaneStore::new();
+        let mut store = ChunkStore::new();
         assert!(store.apply(&delta));
-        assert!(!store.apply(&applied), "版本一致 ⇒ 不改变 lane 表");
+        assert!(!store.apply(&applied), "版本一致 ⇒ 不改变 chunk 表");
         assert_eq!(store.len(), 1);
     }
 
     #[test]
-    fn the_lane_store_tracks_live_lanes_without_scanning() {
-        let mut scene = Scene::empty();
-        let first = scene.new_lane();
-        let second = scene.new_lane();
-        let third = scene.new_lane();
+    fn the_chunk_store_tracks_live_chunks_without_scanning() {
+        let mut scene = ChunkStore::empty();
+        let first = scene.new_chunk();
+        let second = scene.new_chunk();
+        let third = scene.new_chunk();
         let mut full = SceneDelta::empty(header(1, Plan::Full));
         full.full = true;
-        for lane_id in [first, second, third] {
-            full.lanes.push(lane(lane_id, 1));
+        for chunk_id in [first, second, third] {
+            full.chunks.push(chunk(chunk_id, 1));
         }
-        let mut store = LaneStore::new();
+        let mut store = ChunkStore::new();
         assert!(store.apply(&full));
-        assert_eq!(store.len(), 3, "整帧的 lane 全部存活");
+        assert_eq!(store.len(), 3, "整帧的 chunk 全部存活");
 
         let mut update = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
-        update.lanes.push(lane(second, 2));
+        update.chunks.push(chunk(second, 2));
         assert!(store.apply(&update));
-        assert_eq!(store.len(), 3, "内容更新不得改变存活 lane 数");
+        assert_eq!(store.len(), 3, "内容更新不得改变存活 chunk 数");
 
         let mut removed = SceneDelta::empty(header(3, Plan::Partial(DamageRects::new())));
         removed.removed.push(first);
         assert!(store.apply(&removed));
         assert_eq!(store.len(), 2, "移除必须同步减少存活计数");
 
-        scene.release_lane(second);
-        let fresh = scene.new_lane();
+        scene.release_chunk(second);
+        for _ in 0..3 {
+            scene.begin_frame();
+        }
+        let fresh = scene.new_chunk();
         assert_eq!(fresh.slot(), second.slot());
         let mut reused = SceneDelta::empty(header(4, Plan::Partial(DamageRects::new())));
         reused.removed.push(second);
-        reused.lanes.push(lane(fresh, 1));
+        reused.chunks.push(chunk(fresh, 1));
         assert!(store.apply(&reused));
         assert_eq!(store.len(), 2, "同槽换代际：一进一出，存活数不变");
-        assert!(store.lane_state(fresh).is_some());
-        assert!(store.lane_state(second).is_none());
+        assert!(store.chunk_state(fresh).is_some());
+        assert!(store.chunk_state(second).is_none());
 
         let mut reset = SceneDelta::empty(header(5, Plan::Full));
         reset.full = true;
         assert!(store.apply(&reset));
-        assert_eq!(store.len(), 0, "全量帧清空 lane 表");
+        assert_eq!(store.len(), 0, "全量帧清空 chunk 表");
     }
 
     #[test]
     fn an_order_change_is_published_without_comparing_the_previous_order() {
-        let mut scene = Scene::empty();
-        let first = scene.new_lane();
-        let second = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let first = scene.new_chunk();
+        let second = scene.new_chunk();
         assert!(scene.push(first, quad()));
         assert!(scene.push(second, quad()));
         scene.set_order(&[first, second]);
@@ -1259,10 +1261,10 @@ mod tests {
 
     #[test]
     fn a_viewport_change_alone_is_published() {
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
-        assert!(scene.push(lane, quad()));
-        scene.set_order(&[lane]);
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(chunk, quad()));
+        scene.set_order(&[chunk]);
         let geometry = store();
         let mut builder = DeltaBuilder::new();
         let first_viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
@@ -1338,7 +1340,7 @@ mod tests {
                 primitive::GeometryDraw,
             },
         };
-        let mut scene = Scene::empty();
+        let mut scene = ChunkStore::empty();
         let mut geometry = store();
         let id = geometry
             .insert(GeometryDesc {
@@ -1351,18 +1353,18 @@ mod tests {
                 pipeline: GeometryPipeline::Ui,
             })
             .expect("注册几何");
-        let lane = scene.new_lane();
+        let chunk = scene.new_chunk();
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Geometry(GeometryDraw::full(id, Transform::IDENTITY, Color::WHITE))
         ));
-        scene.set_order(&[lane]);
+        scene.set_order(&[chunk]);
         let mut builder = DeltaBuilder::new();
         let mut delta = SceneDelta::empty(header(1, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], true, &mut delta);
         assert_eq!(delta.geometries.len(), 1);
         assert_eq!(delta.geometries[0].0, id);
-        assert!(scene.push(lane, quad()));
+        assert!(scene.push(chunk, quad()));
         let mut again = SceneDelta::empty(header(2, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], false, &mut again);
         assert!(again.geometries.is_empty(), "描述已缓存 ⇒ 不重复过线");
@@ -1381,7 +1383,7 @@ mod tests {
                 primitive::{GeometryDraw, Path},
             },
         };
-        let mut scene = Scene::empty();
+        let mut scene = ChunkStore::empty();
         let mut geometry = store();
         let through_geometry = register(&mut geometry);
         let through_path = register(&mut geometry);
@@ -1396,9 +1398,9 @@ mod tests {
             geometry: through_path,
             fill: Color::WHITE,
         });
-        let lane = scene.new_lane();
-        assert!(scene.push(lane, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
-        scene.set_order(&[lane]);
+        let chunk = scene.new_chunk();
+        assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
+        scene.set_order(&[chunk]);
 
         let mut builder = DeltaBuilder::new();
         let mut delta = SceneDelta::empty(header(1, Plan::Full));
@@ -1414,29 +1416,29 @@ mod tests {
         );
         assert_eq!(delta.geometries.len(), 2, "两个不同 id 各携带一次");
 
-        assert!(scene.push(lane, quad()));
+        assert!(scene.push(chunk, quad()));
         let mut again = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
         builder.collect(&mut scene, &geometry, &[], false, &mut again);
-        assert_eq!(again.lanes.len(), 1, "lane 内容确实变了");
+        assert_eq!(again.chunks.len(), 1, "chunk 内容确实变了");
         assert!(again.geometries.is_empty(), "描述已缓存 ⇒ 不重复过线");
     }
 
     #[test]
     fn top_level_paths_are_already_collected() {
         use crate::paint::primitive::Path;
-        let mut scene = Scene::empty();
+        let mut scene = ChunkStore::empty();
         let mut geometry = store();
         let id = register(&mut geometry);
-        let lane = scene.new_lane();
+        let chunk = scene.new_chunk();
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Path(Path {
                 bounds: LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
                 geometry: id,
                 fill: Color::WHITE,
             })
         ));
-        scene.set_order(&[lane]);
+        scene.set_order(&[chunk]);
         let mut builder = DeltaBuilder::new();
         let mut delta = SceneDelta::empty(header(1, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], true, &mut delta);
@@ -1456,7 +1458,7 @@ mod tests {
             math::Transform,
             paint::{canvas::Canvas, primitive::GeometryDraw},
         };
-        let mut scene = Scene::empty();
+        let mut scene = ChunkStore::empty();
         let mut geometry = store();
         let first = register(&mut geometry);
         let second = register(&mut geometry);
@@ -1467,17 +1469,17 @@ mod tests {
             Transform::IDENTITY,
             Color::WHITE,
         ));
-        let lane = scene.new_lane();
-        assert!(scene.push(lane, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
-        scene.set_order(&[lane]);
+        let chunk = scene.new_chunk();
+        assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
+        scene.set_order(&[chunk]);
         let mut builder = DeltaBuilder::new();
         let mut first_delta = SceneDelta::empty(header(1, Plan::Full));
         builder.collect(&mut scene, &geometry, &[], true, &mut first_delta);
         assert_eq!(first_delta.geometries.len(), 2);
 
-        assert!(scene.clear_lane(lane));
+        assert!(scene.clear_chunk(chunk));
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Canvas(CanvasDraw::new(Arc::new(Canvas::new(LogicalRect::new(
                 px(0.0),
                 px(0.0),
@@ -1487,7 +1489,7 @@ mod tests {
         ));
         let mut changed = SceneDelta::empty(header(2, Plan::Partial(DamageRects::new())));
         builder.collect(&mut scene, &geometry, &[], false, &mut changed);
-        assert_eq!(changed.lanes.len(), 1, "lane 版本必须变化");
+        assert_eq!(changed.chunks.len(), 1, "chunk 版本必须变化");
         assert!(
             changed.geometries.is_empty(),
             "新内容不引用几何 ⇒ 变化帧不得携带旧描述：{:?}",

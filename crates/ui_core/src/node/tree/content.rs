@@ -16,7 +16,7 @@ use crate::{
         id::{NodeId, NodeSlot},
         signal::SignalId,
     },
-    paint::{extent::PaintedExtent, geometry::GeometryId, scene::LaneId, style::StylePatch},
+    paint::{extent::PaintedExtent, geometry::GeometryId, scene::ChunkId, style::StylePatch},
     text::{TextContent, shape::ShapedText},
 };
 
@@ -856,41 +856,206 @@ pub(crate) fn content_offset(tree: &NodeTree, node: NodeId) -> LogicalPoint {
         .map_or(LogicalPoint::ZERO, |target| target.content_offset())
 }
 
-pub(crate) fn lane_of(tree: &NodeTree, node: NodeId) -> Option<LaneId> {
-    tree.arena
-        .get(node)
-        .and_then(|target| target.lanes().first().copied())
+pub(crate) fn chunk_of(tree: &NodeTree, node: NodeId) -> Option<ChunkId> {
+    tree.render_slots
+        .get(node.index() as usize)
+        .map(|slot| slot.chunk_head)
+        .filter(|id| !id.is_none())
 }
 
-pub(crate) fn lane_count(tree: &NodeTree, node: NodeId) -> usize {
-    tree.arena
-        .get(node)
-        .map_or(0, |target| target.lanes().len())
+pub(crate) fn chunk_count(tree: &NodeTree, node: NodeId) -> usize {
+    tree.render_slots
+        .get(node.index() as usize)
+        .map_or(0, |slot| usize::from(slot.own_chunks))
 }
 
-pub(crate) fn lane_at(tree: &NodeTree, node: NodeId, index: usize) -> Option<LaneId> {
-    tree.arena
-        .get(node)
-        .and_then(|target| target.lanes().get(index).copied())
+pub(crate) fn chunk_at(tree: &NodeTree, node: NodeId, index: usize) -> Option<ChunkId> {
+    let slot = tree.render_slots.get(node.index() as usize)?;
+    tree.chunks.chain(slot.chunk_head).nth(index)
 }
 
-pub(crate) fn set_lane(tree: &mut NodeTree, node: NodeId, lane: LaneId) {
-    if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes_mut().clear();
-        target.lanes_mut().push(lane);
+pub(crate) fn set_chunk_head(tree: &mut NodeTree, node: NodeId, head: ChunkId) {
+    let index = node.index() as usize;
+    let Some(slot) = tree.render_slots.get_mut(index) else {
+        return;
+    };
+    let previous = slot.own_chunks;
+    if head.is_none() {
+        slot.chunk_head = ChunkId::NONE;
+        slot.own_chunks = 0;
+        adjust_subtree_chunks(tree, node, -i64::from(previous));
+        return;
+    }
+    if slot.chunk_head.is_none() {
+        slot.chunk_head = head;
+        slot.own_chunks = 1;
+        adjust_subtree_chunks(tree, node, 1);
+        return;
+    }
+    slot.chunk_head = head;
+}
+
+pub(crate) fn append_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) {
+    let index = node.index() as usize;
+    let Some(slot) = tree.render_slots.get(index) else {
+        return;
+    };
+    let head = slot.chunk_head;
+    if head.is_none() {
+        set_chunk_head(tree, node, id);
+        return;
+    }
+    let tail = tree.chunks.chain(head).last().unwrap_or(head);
+    if !tree.chunks.set_next(tail, id) {
+        return;
+    }
+    if let Some(slot) = tree.render_slots.get_mut(index) {
+        slot.own_chunks = slot.own_chunks.saturating_add(1);
+    }
+    adjust_subtree_chunks(tree, node, 1);
+}
+
+pub(crate) fn detach_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) -> bool {
+    let index = node.index() as usize;
+    let Some(slot) = tree.render_slots.get(index) else {
+        return false;
+    };
+    let head = slot.chunk_head;
+    if head == id {
+        let next = tree
+            .chunks
+            .get(id)
+            .map_or(ChunkId::NONE, |chunk| chunk.next);
+        if let Some(slot) = tree.render_slots.get_mut(index) {
+            slot.chunk_head = next;
+            slot.own_chunks = slot.own_chunks.saturating_sub(1);
+        }
+        adjust_subtree_chunks(tree, node, -1);
+        return true;
+    }
+    let mut cursor = head;
+    while !cursor.is_none() {
+        let Some(chunk) = tree.chunks.get(cursor) else {
+            return false;
+        };
+        if chunk.next == id {
+            let next = tree
+                .chunks
+                .get(id)
+                .map_or(ChunkId::NONE, |chunk| chunk.next);
+            let _ = tree.chunks.set_next(cursor, next);
+            if let Some(slot) = tree.render_slots.get_mut(index) {
+                slot.own_chunks = slot.own_chunks.saturating_sub(1);
+            }
+            adjust_subtree_chunks(tree, node, -1);
+            return true;
+        }
+        cursor = chunk.next;
+    }
+    false
+}
+
+pub(crate) fn clear_render_slot(tree: &mut NodeTree, node: NodeId) {
+    let index = node.index() as usize;
+    let Some(slot) = tree.render_slots.get_mut(index) else {
+        return;
+    };
+    let previous = slot.own_chunks;
+    slot.chunk_head = ChunkId::NONE;
+    slot.own_chunks = 0;
+    slot.bounds_local = LogicalRect::default();
+    if previous > 0 {
+        adjust_subtree_chunks(tree, node, -i64::from(previous));
     }
 }
 
-pub(crate) fn push_lane(tree: &mut NodeTree, node: NodeId, lane: LaneId) {
-    if let Some(target) = tree.arena.get_mut(node) {
-        target.lanes_mut().push(lane);
+pub(crate) fn release_node_chunks(tree: &mut NodeTree, node: NodeId) -> usize {
+    let index = node.index() as usize;
+    let Some(slot) = tree.render_slots.get(index) else {
+        return 0;
+    };
+    let head = slot.chunk_head;
+    let ids: SmallVec<[ChunkId; 2]> = tree.chunks.chain(head).collect();
+    for id in ids.iter().copied() {
+        tree.chunks.release_chunk(id);
+        tree.removed_chunks.push(id);
+    }
+    if let Some(slot) = tree.render_slots.get_mut(index) {
+        slot.chunk_head = ChunkId::NONE;
+        slot.own_chunks = 0;
+        slot.bounds_local = LogicalRect::default();
+    }
+    if !ids.is_empty() {
+        adjust_subtree_chunks(tree, node, -(ids.len() as i64));
+    }
+    ids.len()
+}
+
+fn adjust_subtree_chunks(tree: &mut NodeTree, node: NodeId, delta: i64) {
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        if let Some(slot) = tree.render_slots.get_mut(current.index() as usize) {
+            slot.subtree_chunks = if delta >= 0 {
+                slot.subtree_chunks
+                    .saturating_add(u32::try_from(delta).unwrap_or(u32::MAX))
+            } else {
+                slot.subtree_chunks
+                    .saturating_sub(u32::try_from(-delta).unwrap_or(u32::MAX))
+            };
+        }
+        cursor = tree.parent(current);
     }
 }
 
-pub(crate) fn truncate_lanes(tree: &mut NodeTree, node: NodeId, len: usize) {
-    if let Some(target) = tree.arena.get_mut(node) {
-        target.truncate_lanes(len);
+pub(crate) fn rebuild_render_order(tree: &mut NodeTree) -> Vec<ChunkId> {
+    let mut order = Vec::new();
+    rebuild_slot_order(tree, tree.root_slot(), &mut order);
+    order
+}
+
+fn rebuild_slot_order(
+    tree: &mut NodeTree,
+    slot: crate::node::id::NodeSlot,
+    order: &mut Vec<ChunkId>,
+) -> u32 {
+    let index = slot.index() as usize;
+    let node = tree.id_of_slot(slot);
+    let hidden = tree.get(node).is_ok_and(|target| {
+        matches!(target.style().inner().display, taffy::style::Display::None)
+            || target.style_patch().visible == Some(false)
+    });
+    let start = order.len() as u32;
+    if hidden {
+        if let Some(render) = tree.render_slots.get_mut(index) {
+            render.subtree_chunks = 0;
+            render.own_chunks = 0;
+            render.order_pos = start;
+        }
+        return 0;
     }
+    let head = tree
+        .render_slots
+        .get(index)
+        .map_or(ChunkId::NONE, |render| render.chunk_head);
+    let mut own = 0u32;
+    if !head.is_none() {
+        for id in tree.chunks.chain(head) {
+            order.push(id);
+            own += 1;
+        }
+    }
+    let children: SmallVec<[crate::node::id::NodeSlot; 8]> =
+        tree.children(node).iter().copied().collect();
+    let mut subtree = own;
+    for child in children {
+        subtree = subtree.saturating_add(rebuild_slot_order(tree, child, order));
+    }
+    if let Some(render) = tree.render_slots.get_mut(index) {
+        render.own_chunks = u16::try_from(own).unwrap_or(u16::MAX);
+        render.subtree_chunks = subtree;
+        render.order_pos = start;
+    }
+    subtree
 }
 
 pub(crate) fn baked_geometry_chunks(
@@ -969,15 +1134,15 @@ pub(crate) fn unbind_geometry_node(tree: &mut NodeTree, geometry: GeometryId, no
     }
 }
 
-pub(crate) fn lane_offset(tree: &NodeTree, node: NodeId) -> LogicalPoint {
+pub(crate) fn chunk_offset(tree: &NodeTree, node: NodeId) -> LogicalPoint {
     tree.arena
         .get(node)
-        .map_or(LogicalPoint::ZERO, |target| target.lane_offset())
+        .map_or(LogicalPoint::ZERO, |target| target.chunk_offset())
 }
 
-pub(crate) fn set_lane_offset(tree: &mut NodeTree, node: NodeId, offset: LogicalPoint) {
+pub(crate) fn set_chunk_offset(tree: &mut NodeTree, node: NodeId, offset: LogicalPoint) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.set_lane_offset(offset);
+        target.set_chunk_offset(offset);
     }
 }
 
@@ -1107,7 +1272,7 @@ pub(crate) fn paint_state(
         };
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
         && tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
-        && target.lane_offset() == effective_bake
+        && target.chunk_offset() == effective_bake
         && target.paint_opacity() == opacity
         && paint_scale_at(tree, index) == paint_scale
         && stored_screen_bounds == current_screen_bounds;
@@ -1129,7 +1294,7 @@ pub(crate) fn paint_state(
     Some(super::PaintNodeState {
         hidden,
         reusable,
-        lane: target.lanes().first().copied(),
+        chunk_head: chunk_of(tree, tree.id_of_slot(slot)),
         geometry,
         children_range: target.children,
         clip_bounds,
@@ -1198,16 +1363,6 @@ pub(crate) fn force_repaint_all(tree: &mut NodeTree) {
             target.dirty.remove(DirtyFlags::REUSABLE);
         }
     }
-}
-
-pub(crate) fn clear_lane(tree: &mut NodeTree, node: NodeId) {
-    if let Some(target) = tree.arena.get_mut(node) {
-        target.clear_lane();
-    }
-}
-
-pub(crate) fn drain_removed_lanes(tree: &mut NodeTree) -> std::vec::Drain<'_, LaneId> {
-    tree.removed_lanes.drain(..)
 }
 
 pub(crate) fn a11y_of(tree: &NodeTree, node: NodeId) -> Option<&crate::a11y::tree::NodeA11y> {

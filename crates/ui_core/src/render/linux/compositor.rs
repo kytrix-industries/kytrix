@@ -2751,15 +2751,15 @@ mod tests {
                 color::{Color, ColorResolver},
                 instance::InstanceEncoder,
                 primitive::{Primitive, Quad, QuadPaint},
-                scene::Scene,
+                scene::ChunkStore,
             },
         };
 
-        fn red_quad_scene() -> Scene {
-            let mut scene = Scene::empty();
-            let lane = scene.new_lane();
+        fn red_quad_scene() -> ChunkStore {
+            let mut scene = ChunkStore::empty();
+            let chunk = scene.new_chunk();
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(px(2.0), px(2.0), px(2.0), px(2.0)),
                     corner_radius: [px(0.0); 4],
@@ -2769,7 +2769,7 @@ mod tests {
                     },
                 }),
             ));
-            scene.set_order(&[lane]);
+            scene.set_order(&[chunk]);
             scene
         }
 

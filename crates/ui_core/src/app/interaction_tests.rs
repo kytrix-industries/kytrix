@@ -288,14 +288,14 @@ fn app_registered_geometry_reaches_the_encoder() {
     );
 }
 
-fn lane_quad_bounds(app: &App, window: WindowId, node: NodeId) -> Vec<LogicalRect> {
+fn chunk_quad_bounds(app: &App, window: WindowId, node: NodeId) -> Vec<LogicalRect> {
     let window = app.window(window).expect("window");
-    let Some(lane) = window.tree().lane_of(node) else {
+    let Some(chunk) = window.tree().chunk_of(node) else {
         return Vec::new();
     };
     window
         .scene()
-        .lane_primitives(lane)
+        .chunk_primitives(chunk)
         .unwrap_or(&[])
         .iter()
         .filter_map(|primitive| match primitive {
@@ -805,8 +805,8 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
     let slots = app.window(window).expect("window").scroll_slots().to_vec();
     assert_eq!(slots.len(), 2, "哨兵 + 一个滚动容器");
     let viewport = slots[1].1;
-    let fixed_before = lane_quad_bounds(&app, window, fixed);
-    let child_before = lane_quad_bounds(&app, window, child);
+    let fixed_before = chunk_quad_bounds(&app, window, fixed);
+    let child_before = chunk_quad_bounds(&app, window, child);
     assert!(!child_before.is_empty() && !fixed_before.is_empty());
 
     let handle = app.scroll_handle(window, container).expect("scroll handle");
@@ -820,18 +820,18 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         .record()
         .expect("滚动帧必须提交并留下记录");
     assert_eq!(
-        record.stats.encoded_lanes, 0,
-        "滚动帧不得重编码任何 lane（偏移在绘制期由 GPU 加上）"
+        record.stats.encoded_chunks, 0,
+        "滚动帧不得重编码任何 chunk（偏移在绘制期由 GPU 加上）"
     );
     assert!(
         record.dirty_nodes.is_empty(),
-        "滚动帧不得重建任何 lane（实际重建 {})",
+        "滚动帧不得重建任何 chunk（实际重建 {})",
         record.dirty_nodes.len()
     );
     assert!(
-        record.paint_log.lanes.is_empty(),
+        record.paint_log.chunks.is_empty(),
         "纯滚动帧必须走快路径（不遍历树）：paint 日志应为空，实际 {} 条",
-        record.paint_log.lanes.len()
+        record.paint_log.chunks.len()
     );
     assert!(!record.damage_full, "滚动只脏视口，不该退化成整帧");
     let padded = crate::math::DeviceRect::new(
@@ -846,12 +846,12 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         "damage 必须恰好是滚动容器的视口（物理像素 + 1 px AA 外扩）"
     );
     assert_eq!(
-        lane_quad_bounds(&app, window, child),
+        chunk_quad_bounds(&app, window, child),
         child_before,
         "滚动不得改容器内容的图元（偏移在槽位表里）"
     );
     assert_eq!(
-        lane_quad_bounds(&app, window, fixed),
+        chunk_quad_bounds(&app, window, fixed),
         fixed_before,
         "滚动容器之外的固定元素不受偏移影响"
     );
@@ -861,11 +861,11 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         "偏移进槽位表"
     );
     let view = app.window(window).expect("window");
-    let lane = view.tree().lane_of(child).expect("child lane");
+    let chunk = view.tree().chunk_of(child).expect("child chunk");
     assert_eq!(
-        view.scene().lane_scroll(lane),
+        view.scene().chunk_scroll(chunk),
         1,
-        "滚动容器内的 lane 必须登记槽位 1"
+        "滚动容器内的 chunk 必须登记槽位 1"
     );
 }
 
@@ -956,7 +956,7 @@ fn a_nested_scroll_container_follows_the_outer_container_scroll() {
         "内层槽位的屏幕裁剪区必须随外层滚动重算（旧裁剪区 = 首帧的空交集）"
     );
     assert_eq!(
-        lane_quad_bounds(&app, window, row),
+        chunk_quad_bounds(&app, window, row),
         vec![LogicalRect::new(px(0.0), px(-20.0), px(200.0), px(40.0))],
         "内层行的烘焙偏移必须含外层位移（否则它停在旧坐标、被旧裁剪区剪掉）"
     );
@@ -1050,7 +1050,7 @@ fn a_virtual_list_inside_a_page_scroll_stays_visible_after_scrolling_the_page() 
         .map(|(_, row)| *row)
         .expect("第 0 行已挂载");
     assert_eq!(
-        lane_quad_bounds(&app, window, first_row)[0],
+        chunk_quad_bounds(&app, window, first_row)[0],
         LogicalRect::new(px(0.0), px(-20.0), px(200.0), px(25.0)),
         "行图元的烘焙偏移必须含页面位移"
     );
@@ -1103,7 +1103,7 @@ fn an_idle_frame_does_not_advance_the_inline_composer() {
     assert_eq!(
         (idle.damage.rects, idle.damage.full),
         (0, false),
-        "前置条件：视口外改色必须没有像素 damage（lane 可以重建，但不会提交）"
+        "前置条件：视口外改色必须没有像素 damage（chunk 可以重建，但不会提交）"
     );
     assert!(
         !app.window(window).expect("window").has_pending_payload(),
@@ -1130,7 +1130,7 @@ fn an_idle_frame_does_not_advance_the_inline_composer() {
         .expect("scroll paint");
     assert!(
         scroll.uploaded_bytes > 0,
-        "滚动提交帧必须重新编码出 lane 实例字节，不能沿用 Idle 帧提前推进的编码器状态"
+        "滚动提交帧必须重新编码出 chunk 实例字节，不能沿用 Idle 帧提前推进的编码器状态"
     );
     assert!(
         app.window(window).expect("window").has_pending_payload(),
@@ -1164,7 +1164,7 @@ fn consecutive_idle_frames_accumulate_their_scene_deltas() {
     frame(&mut app, window);
     app.window_mut(window).expect("window").detach_composer();
 
-    let mut lanes = Vec::new();
+    let mut chunks = Vec::new();
     for node in [third, fourth] {
         let patch = StylePatch {
             background: Some(Color::BLACK),
@@ -1196,12 +1196,12 @@ fn consecutive_idle_frames_accumulate_their_scene_deltas() {
             (0, false),
             "视口外改色必须没有像素 damage"
         );
-        lanes.push(
+        chunks.push(
             app.window(window)
                 .expect("window")
                 .tree()
-                .lane_of(node)
-                .expect("lane"),
+                .chunk_of(node)
+                .expect("chunk"),
         );
     }
 
@@ -1210,20 +1210,20 @@ fn consecutive_idle_frames_accumulate_their_scene_deltas() {
         .expect("window")
         .pending_delta()
         .expect("连续 Idle 帧必须保留 delta");
-    for lane in &lanes {
+    for chunk in &chunks {
         assert!(
-            pending.lanes.iter().any(|delta| delta.lane == *lane),
+            pending.chunks.iter().any(|delta| delta.chunk == *chunk),
             "连续 Idle 帧的 delta 必须累积，不能只保留最后一帧"
         );
     }
     assert_eq!(
         pending
-            .lanes
+            .chunks
             .iter()
-            .filter(|delta| delta.lane == lanes[0])
+            .filter(|delta| delta.chunk == chunks[0])
             .count(),
         1,
-        "同一 lane 只能出现一次"
+        "同一 chunk 只能出现一次"
     );
 
     app.scroll_to(&handle, LogicalPoint::new(px(0.0), px(900.0)))
@@ -1243,17 +1243,17 @@ fn consecutive_idle_frames_accumulate_their_scene_deltas() {
         .expect("window")
         .pending_delta()
         .expect("滚动帧 delta");
-    for lane in &lanes {
+    for chunk in &chunks {
         assert!(
-            pending.lanes.iter().any(|delta| delta.lane == *lane),
-            "提交帧必须带上前几帧保留的全部 lane"
+            pending.chunks.iter().any(|delta| delta.chunk == *chunk),
+            "提交帧必须带上前几帧保留的全部 chunk"
         );
     }
 }
 
 #[cfg(all(windows, feature = "test-support"))]
 #[test]
-fn a_removed_lane_survives_an_idle_frame_and_reaches_the_next_commit() {
+fn a_removed_chunk_survives_an_idle_frame_and_reaches_the_next_commit() {
     let (_rt, mut app, window, container, _child) = scrollable_app();
     app.window_mut(window)
         .expect("window")
@@ -1297,21 +1297,21 @@ fn a_removed_lane_survives_an_idle_frame_and_reaches_the_next_commit() {
         )
         .expect("idle paint");
     assert_eq!((idle.damage.rects, idle.damage.full), (0, false));
-    let lane = app
+    let chunk = app
         .window(window)
         .expect("window")
         .tree()
-        .lane_of(third)
-        .expect("third lane");
+        .chunk_of(third)
+        .expect("third chunk");
     assert!(
         app.window(window)
             .expect("window")
             .pending_delta()
             .expect("idle delta")
-            .lanes
+            .chunks
             .iter()
-            .any(|delta| delta.lane == lane),
-        "前置条件：Idle 帧保留了这个 lane 的新图元"
+            .any(|delta| delta.chunk == chunk),
+        "前置条件：Idle 帧保留了这个 chunk 的新图元"
     );
 
     app.window_mut(window)
@@ -1334,15 +1334,15 @@ fn a_removed_lane_survives_an_idle_frame_and_reaches_the_next_commit() {
         .pending_delta()
         .expect("removal delta");
     assert!(
-        pending.removed.contains(&lane),
-        "被移除的 lane 必须留在 delta 的 removed 里，等下一次提交"
+        pending.removed.contains(&chunk),
+        "被移除的 chunk 必须留在 delta 的 removed 里，等下一次提交"
     );
     assert!(
         !pending
-            .lanes
+            .chunks
             .iter()
-            .any(|delta| delta.lane.slot() == lane.slot()),
-        "同槽的旧代际 lane 不得与 removed 同时存在（否则会复活）"
+            .any(|delta| delta.chunk.slot() == chunk.slot()),
+        "同槽的旧代际 chunk 不得与 removed 同时存在（否则会复活）"
     );
 }
 
@@ -1483,19 +1483,19 @@ fn an_idle_frame_keeps_its_scene_delta_for_the_next_scroll_frame() {
         FrameOutcome::Idle,
         "视口外节点的 damage 被裁空必须退回 Idle"
     );
-    let lane = app
+    let chunk = app
         .window(window)
         .expect("window")
         .tree()
-        .lane_of(third)
-        .expect("third row lane");
+        .chunk_of(third)
+        .expect("third row chunk");
     let pending = app
         .window(window)
         .expect("window")
         .pending_delta()
         .expect("Idle 帧必须保留已构建的 SceneDelta");
     assert!(
-        pending.lanes.iter().any(|delta| delta.lane == lane),
+        pending.chunks.iter().any(|delta| delta.chunk == chunk),
         "保留的 delta 必须包含第三行的新图元"
     );
 
@@ -1517,8 +1517,8 @@ fn an_idle_frame_keeps_its_scene_delta_for_the_next_scroll_frame() {
         .pending_delta()
         .expect("滚动帧必须产出待发布 delta");
     assert!(
-        pending.lanes.iter().any(|delta| delta.lane == lane),
-        "滚动帧的 delta 必须合并 Idle 帧保留的第三行 lane"
+        pending.chunks.iter().any(|delta| delta.chunk == chunk),
+        "滚动帧的 delta 必须合并 Idle 帧保留的第三行 chunk"
     );
     assert!(
         !pending.scroll.is_empty(),
@@ -1527,7 +1527,7 @@ fn an_idle_frame_keeps_its_scene_delta_for_the_next_scroll_frame() {
 }
 
 #[test]
-fn scrolling_moves_the_offset_into_the_slot_table_without_touching_lanes() {
+fn scrolling_moves_the_offset_into_the_slot_table_without_touching_chunks() {
     let (_rt, mut app, window, container, child) = scrollable_app();
     let _ = app
         .window_mut(window)
@@ -1543,7 +1543,7 @@ fn scrolling_moves_the_offset_into_the_slot_table_without_touching_lanes() {
         .expect("child")
         .layout()
         .bounds;
-    let before = lane_quad_bounds(&app, window, child);
+    let before = chunk_quad_bounds(&app, window, child);
     assert!(!before.is_empty(), "子节点必须有背景图元");
     let slots_before = app.window(window).expect("window").scroll_slots().to_vec();
     assert_eq!(slots_before.len(), 2, "哨兵 + 一个滚动容器");
@@ -1554,7 +1554,7 @@ fn scrolling_moves_the_offset_into_the_slot_table_without_touching_lanes() {
         .expect("scroll");
     frame(&mut app, window);
 
-    let after = lane_quad_bounds(&app, window, child);
+    let after = chunk_quad_bounds(&app, window, child);
     assert_eq!(
         after, before,
         "滚动不得改图元字节（偏移在槽位表里，绘制期由 GPU 平移）"

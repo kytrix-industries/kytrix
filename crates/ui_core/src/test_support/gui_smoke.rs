@@ -487,7 +487,7 @@ fn scenario_scroll_wheel_composites_without_reencoding() -> ScenarioReport {
     app.app_mut()
         .set_scroll_content(&handle, LogicalSize::new(px(400.0), px(240.0)))
         .expect("内容尺寸");
-    app.invalidate_all_lanes();
+    app.invalidate_all_chunks();
     frame(&mut app);
     let before = read_pixels(&app);
     assert_pixel(&before, 240, 130, ROW_COLORS[0], "滚动前视口顶部是 row0");
@@ -514,7 +514,7 @@ fn scenario_scroll_wheel_composites_without_reencoding() -> ScenarioReport {
         let record = frame(&mut app);
         if record.stats.scroll_offset_frames > 0 {
             offset_frames += 1;
-            if record.stats.encoded_lanes != 0 || record.stats.uploaded_bytes != 0 {
+            if record.stats.encoded_chunks != 0 || record.stats.uploaded_bytes != 0 {
                 reencoded_frames += 1;
             }
             for rect in &record.damage {
@@ -538,7 +538,7 @@ fn scenario_scroll_wheel_composites_without_reencoding() -> ScenarioReport {
     assert!(offset_frames >= 1, "必须至少有一帧真的携带偏移变化");
     assert_eq!(
         reencoded_frames, 0,
-        "滚动帧不得重编码任何 lane / 上传实例字节（实测 {reencoded_frames}/{offset_frames} 帧违规）"
+        "滚动帧不得重编码任何 chunk / 上传实例字节（实测 {reencoded_frames}/{offset_frames} 帧违规）"
     );
 
     let baked = read_pixels(&app);

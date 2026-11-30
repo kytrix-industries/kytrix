@@ -381,7 +381,7 @@ fn unloading_a_resource_repaints_without_stale_images() {
     let record = fixture.committed();
     assert!(
         images(&record, node).is_empty(),
-        "资源释放后不得继续画旧 tile（lane 必须重建）"
+        "资源释放后不得继续画旧 tile（chunk 必须重建）"
     );
     assert_eq!(
         fixture.bounds(node),

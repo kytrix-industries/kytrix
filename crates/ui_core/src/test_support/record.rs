@@ -8,7 +8,7 @@ use crate::{
         color::{ColorResolver, LinearPremulRgba},
         pass::PaintReport,
         primitive::{ClipOp, Primitive, QuadPaint},
-        scene::{LaneId, Scene},
+        scene::ChunkId,
     },
     window::FrameIndex,
 };
@@ -17,7 +17,7 @@ use crate::{
 pub struct DeltaRecord {
     pub full: bool,
     pub order_some: bool,
-    pub lanes: usize,
+    pub chunks: usize,
     pub removed: usize,
     pub scroll: usize,
 }
@@ -47,7 +47,7 @@ pub struct RenderedFrame {
     pub quads: Vec<QuadRecord>,
     pub primitives: Vec<PrimitiveRecord>,
     pub canvases: Vec<CanvasRecord>,
-    pub reused_lanes: Vec<LaneId>,
+    pub reused_chunks: Vec<ChunkId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,19 +91,19 @@ pub enum PrimitiveKind {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaintLog {
-    pub lanes: Vec<LanePaintEntry>,
+    pub chunks: Vec<ChunkPaintEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LanePaintEntry {
-    pub lane: LaneId,
+pub struct ChunkPaintEntry {
+    pub chunk: ChunkId,
     pub node: NodeId,
-    pub outcome: LaneOutcome,
+    pub outcome: ChunkOutcome,
     pub primitives: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaneOutcome {
+pub enum ChunkOutcome {
     Allocated,
     Rebuilt,
     Cleared,
@@ -116,11 +116,11 @@ pub struct FrameStats {
     pub text: Option<crate::text::TextPassReport>,
     pub text_layout: Option<crate::text::TextLayoutReport>,
     pub layout: Option<crate::layout::LayoutReport>,
-    pub painted_lanes: usize,
-    pub reused_lanes: usize,
+    pub painted_chunks: usize,
+    pub reused_chunks: usize,
     pub primitives: usize,
     pub instances: usize,
-    pub encoded_lanes: usize,
+    pub encoded_chunks: usize,
     pub reused_segments: usize,
     pub uploaded_bytes: usize,
     pub geometry_encoded_chunks: usize,
@@ -161,7 +161,6 @@ impl FrameRecord {
 }
 
 pub(crate) fn capture(
-    scene: &Scene,
     tree: &NodeTree,
     resolver: &ColorResolver,
     report: PaintReport,
@@ -171,25 +170,27 @@ pub(crate) fn capture(
     stats: FrameStats,
     scanned_nodes: usize,
 ) -> FrameRecord {
-    let mut lane_nodes: ahash::HashMap<LaneId, NodeId> = ahash::HashMap::default();
+    let mut chunk_nodes: ahash::HashMap<ChunkId, NodeId> = ahash::HashMap::default();
     {
         let mut stack: smallvec::SmallVec<[NodeId; 32]> = smallvec::SmallVec::new();
         stack.push(tree.root());
         while let Some(node) = stack.pop() {
-            let Ok(target) = tree.get(node) else {
+            if tree.get(node).is_err() {
                 continue;
-            };
-            if let Some(lane) = target.lane() {
-                lane_nodes.insert(lane, node);
+            }
+            for chunk in 0..tree.chunk_count(node) {
+                if let Some(chunk) = tree.chunk_at(node, chunk) {
+                    chunk_nodes.insert(chunk, node);
+                }
             }
             stack.extend(tree.children_ids(node).rev());
         }
     }
-    let mut reused_lanes = Vec::new();
+    let mut reused_chunks = Vec::new();
     let mut dirty_nodes = Vec::new();
-    for entry in &report.log.lanes {
-        if entry.outcome == LaneOutcome::Reused {
-            reused_lanes.push(entry.lane);
+    for entry in &report.log.chunks {
+        if entry.outcome == ChunkOutcome::Reused {
+            reused_chunks.push(entry.chunk);
         } else {
             dirty_nodes.push(entry.node);
         }
@@ -198,23 +199,23 @@ pub(crate) fn capture(
     let mut quads = Vec::new();
     let mut primitives = Vec::new();
     let mut canvases = Vec::new();
-    for lane in scene.order() {
-        let Some(node) = lane_nodes.get(lane).copied() else {
+    for chunk in tree.order() {
+        let Some(node) = chunk_nodes.get(chunk).copied() else {
             continue;
         };
         let node_bounds = tree
             .get(node)
             .map_or(LogicalRect::default(), |target| target.layout().bounds);
-        let lane_primitives = scene.lane_primitives(*lane).unwrap_or(&[]);
+        let chunk_primitives = tree.chunks.chunk_primitives(*chunk).unwrap_or(&[]);
         record_primitives(
-            lane_primitives,
+            chunk_primitives,
             node,
             node_bounds,
             LogicalPoint::ZERO,
             resolver,
             &mut primitives,
         );
-        for primitive in lane_primitives {
+        for primitive in chunk_primitives {
             if let Primitive::Quad(quad) = primitive {
                 quads.push(quad_record(node, quad, resolver));
             }
@@ -239,7 +240,7 @@ pub(crate) fn capture(
             quads,
             primitives,
             canvases,
-            reused_lanes,
+            reused_chunks,
         }),
         stats,
         damage,
@@ -418,7 +419,7 @@ mod tests {
             .expect("窗口存在")
             .record()
             .expect("提交帧必须有记录");
-        assert_eq!(record.dirty_nodes, vec![bound], "只有变化节点被重建 lane");
+        assert_eq!(record.dirty_nodes, vec![bound], "只有变化节点被重建 chunk");
         assert!(
             record.scanned_nodes <= 2,
             "单节点变更帧的簿记访问数必须 ≤ 1 + 祖先链（root）：{}（树共 {node_count} 节点）",
@@ -431,7 +432,7 @@ mod tests {
         );
     }
     #[test]
-    fn an_incremental_frame_reencodes_only_the_dirty_lane() {
+    fn an_incremental_frame_reencodes_only_the_dirty_chunk() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("current-thread runtime");
@@ -483,9 +484,9 @@ mod tests {
             .expect("提交帧必须有记录")
             .clone();
         assert!(
-            first.stats.encoded_lanes >= 64,
-            "首帧必须编码全部 lane：{}",
-            first.stats.encoded_lanes
+            first.stats.encoded_chunks >= 64,
+            "首帧必须编码全部 chunk：{}",
+            first.stats.encoded_chunks
         );
         assert_eq!(first.stats.reused_segments, 0);
 
@@ -501,13 +502,13 @@ mod tests {
             .expect("提交帧必须有记录")
             .clone();
         assert_eq!(
-            second.stats.encoded_lanes, 1,
-            "只有脏 lane 被重编码（其余 {} 条整段复用）",
+            second.stats.encoded_chunks, 1,
+            "只有脏 chunk 被重编码（其余 {} 条整段复用）",
             second.stats.reused_segments
         );
         assert!(
             second.stats.reused_segments >= 64,
-            "静态 lane 的实例段必须整段复用：{}",
+            "静态 chunk 的实例段必须整段复用：{}",
             second.stats.reused_segments
         );
         assert_eq!(second.stats.uploaded_bytes, 128);
@@ -589,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_inner_primitives_are_recorded_in_lane_space() {
+    fn canvas_inner_primitives_are_recorded_in_chunk_space() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("current-thread runtime");
@@ -643,7 +644,7 @@ mod tests {
             .expect("提交帧必须有记录")
             .clone();
         let rendered = record.frame.as_ref().expect("提交帧必须有绘制快照");
-        let node_lane = LogicalRect::new(px(100.0), px(50.0), px(40.0), px(20.0));
+        let node_chunk = LogicalRect::new(px(100.0), px(50.0), px(40.0), px(20.0));
         let own: Vec<_> = rendered
             .primitives
             .iter()
@@ -651,18 +652,18 @@ mod tests {
             .collect();
         assert!(
             own.iter().all(|primitive| primitive.bounds.is_finite()),
-            "所有记录的图元 bounds 必须是有限 lane 空间矩形：{own:?}"
+            "所有记录的图元 bounds 必须是有限 chunk 空间矩形：{own:?}"
         );
         let canvas_entry = own
             .iter()
             .find(|primitive| primitive.kind == PrimitiveKind::Canvas)
             .expect("节点自有绘制必须记录不透明的 Canvas 条目");
-        assert_eq!(canvas_entry.bounds, node_lane);
+        assert_eq!(canvas_entry.bounds, node_chunk);
         let quad_entry = own
             .iter()
             .find(|primitive| primitive.kind == PrimitiveKind::Quad)
             .expect("背景 quad 必须被记录");
-        assert_eq!(quad_entry.bounds, node_lane);
+        assert_eq!(quad_entry.bounds, node_chunk);
         let path_entry = own
             .iter()
             .find(|primitive| primitive.kind == PrimitiveKind::Path)
@@ -674,7 +675,7 @@ mod tests {
         assert_eq!(
             path_entry.bounds,
             LogicalRect::new(px(105.0), px(56.0), px(10.0), px(8.0)),
-            "Path bounds 必须与 quad/Canvas 一样在 lane 空间：节点原点 + 画布局部坐标"
+            "Path bounds 必须与 quad/Canvas 一样在 chunk 空间：节点原点 + 画布局部坐标"
         );
         assert_eq!(
             rendered.quads.len(),

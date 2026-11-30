@@ -42,7 +42,7 @@ use crate::{
         atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
         color::{Color, ColorResolver},
         pass::PaintReport,
-        scene::Scene,
+        scene::ChunkStore,
     },
     popup::PopupStack,
     render::{
@@ -248,7 +248,6 @@ pub struct Window {
     options: WindowOptions,
     tree: NodeTree,
     popups: PopupStack,
-    scene: Scene,
     scale: DevicePixelRatio,
     surface: (u32, u32),
     surface_from_platform: bool,
@@ -289,7 +288,6 @@ pub struct Window {
     atlas_deferrals: u8,
     canvas_text: ahash::HashMap<NodeId, ResolvedCanvasText>,
     timings: FrameTimings,
-    paint_order: Vec<crate::paint::scene::LaneId>,
     full_damage_pending: bool,
     #[cfg(feature = "test-support")]
     stats: FrameStats,
@@ -343,7 +341,6 @@ impl Window {
             options,
             tree,
             popups,
-            scene: Scene::empty(),
             scale,
             surface,
             surface_from_platform: false,
@@ -384,7 +381,6 @@ impl Window {
             canvas_text_pending_frames: 0,
             canvas_text_skip_frames: 0,
             timings: FrameTimings::new(),
-            paint_order: Vec::new(),
             full_damage_pending: false,
             #[cfg(feature = "test-support")]
             stats: FrameStats::default(),
@@ -782,7 +778,7 @@ impl Window {
         paint::instance_buffer(self)
     }
     #[must_use]
-    pub fn scene(&self) -> &Scene {
+    pub fn scene(&self) -> &ChunkStore {
         paint::scene(self)
     }
     #[cfg(all(windows, test, feature = "test-support"))]

@@ -39,7 +39,7 @@ const SCENE_PREFIXES: [&str; 25] = [
     "E17", "E18", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8",
 ];
 const SCENE_NAMES: [&str; 4] = [
-    "absorb_10k_lane",
+    "absorb_10k_chunk",
     "frame_hook_idle_1k",
     "frame_hook_work_1k",
     "frame_idle_round_1k",
@@ -4594,7 +4594,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         assert!(expected.contains(&"S1_*".to_owned()));
         assert!(expected.contains(&"W0_*".to_owned()));
         assert!(expected.contains(&"first_frame_window_create".to_owned()));
-        assert!(expected.contains(&"absorb_10k_lane".to_owned()));
+        assert!(expected.contains(&"absorb_10k_chunk".to_owned()));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::{
     node::id::NodeId,
     paint::{
         pass::{PaintPass, PaintReport},
-        scene::Scene,
+        scene::{ChunkId, ChunkStore},
     },
     render::{
         compose::ComposeStats,
@@ -30,10 +30,10 @@ pub(crate) fn paint_frame(
     let mut perf_paint_cursor = std::time::Instant::now();
 
     window.tree.reset_paint_visited();
-    let mut removed: Vec<crate::paint::scene::LaneId> = Vec::new();
-    for lane in window.tree.drain_removed_lanes() {
-        window.scene.release_lane(lane);
-        removed.push(lane);
+    window.tree.chunks.begin_frame();
+    let mut removed: Vec<ChunkId> = Vec::new();
+    for chunk in window.tree.drain_removed_chunks() {
+        removed.push(chunk);
     }
     let scale = window.scale;
     let frame = window.frame_rect();
@@ -62,7 +62,7 @@ pub(crate) fn paint_frame(
             #[cfg(feature = "test-support")]
             instances: 0,
             #[cfg(feature = "test-support")]
-            encoded_lanes: 0,
+            encoded_chunks: 0,
             #[cfg(feature = "test-support")]
             reused_segments: 0,
             #[cfg(feature = "test-support")]
@@ -110,7 +110,7 @@ pub(crate) fn paint_frame(
                 #[cfg(feature = "test-support")]
                 instances: 0,
                 #[cfg(feature = "test-support")]
-                encoded_lanes: 0,
+                encoded_chunks: 0,
                 #[cfg(feature = "test-support")]
                 reused_segments: 0,
                 #[cfg(feature = "test-support")]
@@ -142,15 +142,13 @@ pub(crate) fn paint_frame(
             let mut pass = PaintPass {
                 tree: &mut window.tree,
                 geometry,
-                scene: &mut window.scene,
                 damage: &mut window.damage,
                 scale,
                 frame,
-                order: &mut window.paint_order,
                 order_dirty,
                 structure_changed,
                 structure: &structure,
-                removed_lanes: &mut removed,
+                removed_chunks: &mut removed,
                 focus,
                 atlases,
                 resources,
@@ -199,15 +197,15 @@ pub(crate) fn paint_frame(
         let full = window.delta_builder.full_for(scale);
         {
             let Window {
-                scene,
+                tree,
                 delta_builder,
                 scroll_slots,
                 ..
             } = window;
-            delta_builder.collect(scene, geometry, scroll_slots, full, &mut delta);
+            delta_builder.collect(&mut tree.chunks, geometry, scroll_slots, full, &mut delta);
         }
-        for lane in removed {
-            window.delta_builder.note_removed(lane, &mut delta);
+        for chunk in removed {
+            window.delta_builder.note_removed(chunk, &mut delta);
         }
         delta
     };
@@ -224,7 +222,7 @@ pub(crate) fn paint_frame(
         report.delta = DeltaRecord {
             full: delta.full,
             order_some: delta.order.is_some(),
-            lanes: delta.lanes.len(),
+            chunks: delta.chunks.len(),
             removed: delta.removed.len(),
             scroll: delta.scroll.len(),
         };
@@ -240,7 +238,7 @@ pub(crate) fn paint_frame(
         crate::perf::note_instance_reencoded(composed.stats.written_bytes);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_compose_counts(
-            composed.stats.encoded_lanes,
+            composed.stats.encoded_chunks,
             composed.stats.reused_segments,
         );
         report = annotate_report(report, composed.stats);
@@ -257,7 +255,7 @@ pub(crate) fn paint_frame(
 #[cfg(feature = "test-support")]
 fn annotate_report(mut report: PaintReport, stats: ComposeStats) -> PaintReport {
     report.instances = (stats.drawn_instances + stats.drawn_runs) as usize;
-    report.encoded_lanes = stats.encoded_lanes;
+    report.encoded_chunks = stats.encoded_chunks;
     report.reused_segments = stats.reused_segments;
     report.uploaded_bytes = stats.written_bytes;
     report.geometry_encoded_chunks = stats.geometry_encoded_chunks;
@@ -353,8 +351,8 @@ pub(crate) fn instance_buffer(window: &Window) -> Option<&InstanceBuffer> {
         .map(crate::render::compose::WindowComposer::buffer)
 }
 
-pub(crate) fn scene(window: &Window) -> &Scene {
-    &window.scene
+pub(crate) fn scene(window: &Window) -> &ChunkStore {
+    &window.tree.chunks
 }
 
 #[cfg(test)]
@@ -480,7 +478,7 @@ mod tests {
         );
         assert_eq!(
             counters.full_frames, counters_before.full_frames,
-            "没有结构 / lane 成员变化 ⇒ 不得退化为全量路径"
+            "没有结构 / chunk 成员变化 ⇒ 不得退化为全量路径"
         );
         assert_eq!(
             counters.incremental_frames,
@@ -805,7 +803,7 @@ mod tests {
 
         #[derive(Debug, PartialEq)]
         struct View {
-            lanes: Vec<(usize, Vec<Primitive>, u32)>,
+            chunks: Vec<(usize, Vec<Primitive>, u32)>,
             drawn: Vec<usize>,
             scroll: Vec<(LogicalPoint, DeviceRect)>,
             damage: Vec<DeviceRect>,
@@ -832,37 +830,39 @@ mod tests {
             let tree = window.tree();
             let scene = window.scene();
             let indices = dfs_indices(tree);
-            let mut lane_nodes: ahash::HashMap<crate::paint::scene::LaneId, usize> =
+            let mut chunk_nodes: ahash::HashMap<crate::paint::scene::ChunkId, usize> =
                 ahash::HashMap::default();
-            let mut lanes = Vec::new();
+            let mut chunks = Vec::new();
             let mut stack = vec![tree.root()];
             while let Some(node) = stack.pop() {
-                if let Ok(target) = tree.get(node)
-                    && let Some(lane) = target.lane()
-                {
+                if tree.get(node).is_ok() {
                     let index = indices[&node];
-                    lane_nodes.insert(lane, index);
-                    let primitives = scene
-                        .lane_primitives(lane)
-                        .map_or_else(Vec::new, <[Primitive]>::to_vec);
-                    lanes.push((index, primitives, scene.lane_scroll(lane)));
+                    for position in 0..tree.chunk_count(node) {
+                        if let Some(chunk) = tree.chunk_at(node, position) {
+                            chunk_nodes.insert(chunk, index);
+                            let primitives = scene
+                                .chunk_primitives(chunk)
+                                .map_or_else(Vec::new, <[Primitive]>::to_vec);
+                            chunks.push((index, primitives, scene.chunk_scroll(chunk)));
+                        }
+                    }
                 }
                 stack.extend(tree.children_ids(node).rev());
             }
-            lanes.sort_by_key(|entry| entry.0);
+            chunks.sort_by_key(|entry| entry.0);
             let drawn: Vec<usize> = scene
                 .order()
                 .iter()
-                .filter(|lane| {
+                .filter(|chunk| {
                     scene
-                        .lane_primitives(**lane)
+                        .chunk_primitives(**chunk)
                         .is_some_and(|primitives| !primitives.is_empty())
                 })
-                .filter_map(|lane| lane_nodes.get(lane).copied())
+                .filter_map(|chunk| chunk_nodes.get(chunk).copied())
                 .collect();
             let record = window.record().expect("提交帧必须有记录");
             View {
-                lanes,
+                chunks,
                 drawn,
                 scroll: window.scroll_slots().to_vec(),
                 damage: record.damage.clone(),
@@ -1114,7 +1114,7 @@ mod tests {
         }
 
         #[test]
-        fn a_lane_released_while_painting_is_published_as_removed() {
+        fn a_chunk_released_while_painting_is_published_as_removed() {
             let runtime = runtime();
             let mut app = App::new(runtime.handle().clone());
             let window = headless_window(&mut app);
@@ -1133,7 +1133,7 @@ mod tests {
             assert_eq!(
                 app.window(window).expect("窗口").scene().order().len(),
                 1,
-                "前置：白底 tile 必须占用一条 lane"
+                "前置：白底 tile 必须占用一条 chunk"
             );
 
             {
@@ -1150,11 +1150,11 @@ mod tests {
             let released = frame_once(&mut app, window);
             assert!(
                 matches!(released, FrameOutcome::Committed(_)),
-                "释放 lane 的帧必须提交"
+                "释放 chunk 的帧必须提交"
             );
             assert!(
                 app.window(window).expect("窗口").scene().order().is_empty(),
-                "空 lane 必须从绘制序里移除"
+                "空 chunk 必须从绘制序里移除"
             );
             let record = app
                 .window(window)
@@ -1163,7 +1163,7 @@ mod tests {
                 .expect("提交帧必须有记录");
             assert_eq!(
                 record.delta.removed, 1,
-                "paint 释放的 lane 必须并入 delta.removed（否则 LaneStore/实例计数漂移）"
+                "paint 释放的 chunk 必须并入 delta.removed（否则 ChunkStore/实例计数漂移）"
             );
         }
     }
@@ -1241,7 +1241,7 @@ mod tests {
                     Some(1),
                     "{leaves} 个兄弟时 paint_scanned 必须恒为 1"
                 );
-                assert_eq!(profile.paint_emitted, Some(1), "只发射 1 条 lane");
+                assert_eq!(profile.paint_emitted, Some(1), "只发射 1 条 chunk");
                 assert!(
                     profile.paint_scanned.expect("scanned") <= 2,
                     "门禁 paint_scanned ≤ 2×dirty_chunks（dirty = 1）"
@@ -1399,7 +1399,7 @@ mod tests {
                 profile.paint_scanned.expect("scanned") <= 2,
                 "门禁 paint_scanned ≤ 2×dirty_chunks（dirty = 1）"
             );
-            assert_eq!(profile.paint_emitted, Some(1), "只重发射容器 lane");
+            assert_eq!(profile.paint_emitted, Some(1), "只重发射容器 chunk");
         }
     }
 }

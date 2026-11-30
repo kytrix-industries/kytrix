@@ -348,7 +348,7 @@ impl Default for Reporter {
 
 pub fn format_profile(profile: &FrameProfile) -> String {
     format!(
-        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_lanes={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} lanes_new={} lanes_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
+        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_chunks={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} chunks_new={} chunks_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
         profile.window,
         frame_class_name(profile.frame_class),
         format_segment(profile.total_ns),
@@ -393,15 +393,15 @@ pub fn format_profile(profile: &FrameProfile) -> String {
         format_optional_count(profile.paint_order_touched.map(u64::from)),
         format_optional_count(profile.paint_order_released.map(u64::from)),
         format_optional_count(profile.paint_order_rebuild.map(u64::from)),
-        format_optional_count(profile.encoded_lanes.map(u64::from)),
+        format_optional_count(profile.encoded_chunks.map(u64::from)),
         format_optional_count(profile.reused_segments.map(u64::from)),
         format_optional_count(profile.text_shaped.map(u64::from)),
         format_optional_count(profile.text_laid.map(u64::from)),
         format_optional_count(profile.text_reused.map(u64::from)),
         format_optional_count(profile.text_rasterized.map(u64::from)),
         format_optional_count(profile.text_stale.map(u64::from)),
-        format_optional_count(profile.paint_lanes_created.map(u64::from)),
-        format_optional_count(profile.paint_lanes_cleared.map(u64::from)),
+        format_optional_count(profile.paint_chunks_created.map(u64::from)),
+        format_optional_count(profile.paint_chunks_cleared.map(u64::from)),
         format_segment(profile.text_fanout_ns),
         format_segment(profile.text_shape_ns),
         format_segment(profile.text_regen_ns),

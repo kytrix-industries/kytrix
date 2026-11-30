@@ -275,10 +275,10 @@ impl Load {
     }
 
     #[must_use]
-    pub fn incremental_lanes() -> usize {
+    pub fn incremental_chunks() -> usize {
         Scale::INCREMENTAL_ROWS * Scale::COLUMNS
             + Scale::TRADE_COLUMNS
-            + chart_chunk_lanes(Scale::MINI.chart_points)
+            + chart_chunks(Scale::MINI.chart_points)
     }
 
     fn write_book_row(&mut self, app: &mut App, row: usize) {
@@ -308,7 +308,7 @@ impl Load {
     }
 }
 
-fn chart_chunk_lanes(points: usize) -> usize {
+fn chart_chunks(points: usize) -> usize {
     let indices = points.saturating_sub(1) * 6;
     indices.div_ceil(crate::paint::geometry::GEOMETRY_CHUNK_INDICES as usize)
 }
@@ -442,7 +442,7 @@ fn register_heatmap(app: &mut App) -> Result<GeometryId, EngineError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Load, Scale, chart_chunk_lanes};
+    use super::{Load, Scale, chart_chunks};
     use crate::{
         app::App,
         math::{LogicalSize, px},
@@ -477,42 +477,42 @@ mod tests {
 
     fn first_frame(app: &mut App, window: crate::window::WindowId) -> usize {
         let stats = commit(app, window);
-        stats.encoded_lanes + stats.reused_segments
+        stats.encoded_chunks + stats.reused_segments
     }
 
     #[test]
-    fn incremental_frames_reencode_only_dirty_lanes() {
+    fn incremental_frames_reencode_only_dirty_chunks() {
         let (_runtime, mut app, mut load) = fixture();
         let window = load.window;
-        let total_lanes = first_frame(&mut app, window);
+        let total_chunks = first_frame(&mut app, window);
         assert_eq!(
-            Load::incremental_lanes(),
+            Load::incremental_chunks(),
             Scale::INCREMENTAL_ROWS * Scale::COLUMNS
                 + Scale::TRADE_COLUMNS
-                + chart_chunk_lanes(Scale::MINI.chart_points),
-            "脏 lane 数的口径必须写在夹具里（避免断言与实现同时漂移）"
+                + chart_chunks(Scale::MINI.chart_points),
+            "脏 chunk 数的口径必须写在夹具里（避免断言与实现同时漂移）"
         );
 
         for _ in 0..5 {
             load.incremental(&mut app);
             let stats = commit(&mut app, window);
             assert_eq!(
-                stats.encoded_lanes,
-                Load::incremental_lanes(),
-                "增量帧只允许重编码脏 lane（实际 {}）—— 增量编码退化成全量？",
-                stats.encoded_lanes
+                stats.encoded_chunks,
+                Load::incremental_chunks(),
+                "增量帧只允许重编码脏 chunk（实际 {}）—— 增量编码退化成全量？",
+                stats.encoded_chunks
             );
             assert_eq!(
-                stats.encoded_lanes + stats.reused_segments,
-                total_lanes,
-                "每条 lane 都必须有归属：重编码 {} + 复用 {} ≠ 总 lane {}",
-                stats.encoded_lanes,
+                stats.encoded_chunks + stats.reused_segments,
+                total_chunks,
+                "每条 chunk 都必须有归属：重编码 {} + 复用 {} ≠ 总 chunk {}",
+                stats.encoded_chunks,
                 stats.reused_segments,
-                total_lanes
+                total_chunks
             );
             assert!(
                 stats.uploaded_bytes > 0 && stats.uploaded_bytes < 60_000,
-                "增量帧只允许上传脏 lane 的实例字节（实际 {} B；全量约 600 KB）",
+                "增量帧只允许上传脏 chunk 的实例字节（实际 {} B；全量约 600 KB）",
                 stats.uploaded_bytes
             );
         }
@@ -522,17 +522,17 @@ mod tests {
     fn a_thousand_cell_text_frame_reencodes_exactly_those_cells() {
         let (_runtime, mut app, mut load) = fixture();
         let window = load.window;
-        let total_lanes = first_frame(&mut app, window);
+        let total_chunks = first_frame(&mut app, window);
 
         load.text_update(&mut app);
         let stats = commit(&mut app, window);
         assert_eq!(
-            stats.encoded_lanes,
+            stats.encoded_chunks,
             Scale::TEXT_ROWS * Scale::COLUMNS,
-            "1000 单元文本帧必须恰好重编码 1000 条 lane（实际 {}）",
-            stats.encoded_lanes
+            "1000 单元文本帧必须恰好重编码 1000 条 chunk（实际 {}）",
+            stats.encoded_chunks
         );
-        assert_eq!(stats.encoded_lanes + stats.reused_segments, total_lanes);
+        assert_eq!(stats.encoded_chunks + stats.reused_segments, total_chunks);
         assert!(
             stats.uploaded_bytes >= 120_000 && stats.uploaded_bytes <= 800_000,
             "P2b：1000 个数字单元格的实例+run+quad 字节应在 0.12–0.8 MB（实际 {} B）",
@@ -541,15 +541,18 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_the_tape_does_not_reencode_any_lane() {
+    fn scrolling_the_tape_does_not_reencode_any_chunk() {
         let (_runtime, mut app, mut load) = fixture();
         let window = load.window;
-        let total_lanes = first_frame(&mut app, window);
+        let total_chunks = first_frame(&mut app, window);
 
         load.scroll(&mut app);
         let stats = commit(&mut app, window);
-        assert_eq!(stats.encoded_lanes, 0, "滚动帧不得重编码任何 lane");
-        assert_eq!(stats.reused_segments, total_lanes, "全部 lane 必须整段复用");
+        assert_eq!(stats.encoded_chunks, 0, "滚动帧不得重编码任何 chunk");
+        assert_eq!(
+            stats.reused_segments, total_chunks,
+            "全部 chunk 必须整段复用"
+        );
         assert_eq!(stats.uploaded_bytes, 0, "滚动帧不得上传实例字节");
         assert_eq!(
             stats.scroll_offset_frames, 1,
@@ -561,23 +564,23 @@ mod tests {
     fn a_geometry_transform_frame_uploaded_no_instance_bytes() {
         let (_runtime, mut app, mut load) = fixture();
         let window = load.window;
-        let _total_lanes = first_frame(&mut app, window);
-        let chunk_lanes = app
+        let _total_chunks = first_frame(&mut app, window);
+        let chunk_chunks = app
             .window(window)
             .expect("窗口存在")
             .tree()
-            .lane_count(load.chart);
+            .chunk_count(load.chart);
 
         load.pan(&mut app);
         let stats = commit(&mut app, window);
         assert_eq!(
-            stats.encoded_lanes, chunk_lanes,
-            "折线平移只允许重编码这个几何节点的块 lane（{chunk_lanes} 条，实际 {}）",
-            stats.encoded_lanes
+            stats.encoded_chunks, chunk_chunks,
+            "折线平移只允许重编码这个几何节点的块 chunk（{chunk_chunks} 条，实际 {}）",
+            stats.encoded_chunks
         );
         assert_eq!(
-            stats.geometry_encoded_chunks, chunk_lanes,
-            "每条块 lane 恰好一条几何 op（实际 {}）",
+            stats.geometry_encoded_chunks, chunk_chunks,
+            "每条块 chunk 恰好一条几何 op（实际 {}）",
             stats.geometry_encoded_chunks
         );
         assert_eq!(
@@ -596,41 +599,45 @@ mod tests {
         let (_runtime, mut app, mut load) = fixture();
         let window = load.window;
         let _total = first_frame(&mut app, window);
-        let chunk_lanes = chart_chunk_lanes(Scale::MINI.chart_points);
+        let chunk_chunks = chart_chunks(Scale::MINI.chart_points);
         assert!(
-            chunk_lanes > 1,
+            chunk_chunks > 1,
             "折线必须跨多个几何块（否则测不到「只重建尾块」）"
         );
-        let (tail_before, head_before, heatmap_before, heatmap_lanes) = {
+        let (tail_before, head_before, heatmap_before, heatmap_chunks) = {
             let state = app.window(window).expect("窗口存在");
             let tree = state.tree();
-            assert_eq!(tree.lane_count(load.chart), chunk_lanes, "折线块 lane 数");
+            assert_eq!(
+                tree.chunk_count(load.chart),
+                chunk_chunks,
+                "折线块 chunk 数"
+            );
             let version = |node, chunk| {
-                let lane = tree.lane_at(node, chunk).expect("块 lane");
-                state.scene().lane_state(lane).expect("lane 状态").0
+                let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
+                state.scene().chunk_state(chunk).expect("chunk 状态").0
             };
             (
-                version(load.chart, chunk_lanes - 1),
+                version(load.chart, chunk_chunks - 1),
                 version(load.chart, 0),
                 version(load.heatmap, 0),
-                tree.lane_count(load.heatmap),
+                tree.chunk_count(load.heatmap),
             )
         };
-        assert_eq!(heatmap_lanes, 1, "6144 索引的热力图是单个几何块");
+        assert_eq!(heatmap_chunks, 1, "6144 索引的热力图是单个几何块");
 
         load.append_candle(&mut app).expect("追加一根 K 线");
         let stats = commit(&mut app, window);
         println!(
-            "chart_append: encoded_lanes={} chunks={} instance_bytes={} geometry_bytes={}",
-            stats.encoded_lanes,
+            "chart_append: encoded_chunks={} chunks={} instance_bytes={} geometry_bytes={}",
+            stats.encoded_chunks,
             stats.geometry_encoded_chunks,
             stats.uploaded_bytes,
             stats.geometry_uploaded_bytes
         );
         assert_eq!(
-            stats.encoded_lanes, 1,
-            "只有尾块 lane 重建（实际 {}）",
-            stats.encoded_lanes
+            stats.encoded_chunks, 1,
+            "只有尾块 chunk 重建（实际 {}）",
+            stats.encoded_chunks
         );
         assert_eq!(
             stats.geometry_encoded_chunks, 1,
@@ -652,17 +659,17 @@ mod tests {
             let state = app.window(window).expect("窗口存在");
             let tree = state.tree();
             let version = |node, chunk| {
-                let lane = tree.lane_at(node, chunk).expect("块 lane");
-                state.scene().lane_state(lane).expect("lane 状态").0
+                let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
+                state.scene().chunk_state(chunk).expect("chunk 状态").0
             };
             assert!(
-                version(load.chart, chunk_lanes - 1) > tail_before,
-                "尾块 lane 必须重建"
+                version(load.chart, chunk_chunks - 1) > tail_before,
+                "尾块 chunk 必须重建"
             );
             assert_eq!(
                 version(load.chart, 0),
                 head_before,
-                "非尾块 lane 不得被触碰"
+                "非尾块 chunk 不得被触碰"
             );
             assert_eq!(version(load.heatmap, 0), heatmap_before, "热力图不得被触碰");
         }
@@ -677,21 +684,21 @@ mod tests {
             let state = app.window(window).expect("窗口存在");
             let tree = state.tree();
             let version = |node, chunk| {
-                let lane = tree.lane_at(node, chunk).expect("块 lane");
-                state.scene().lane_state(lane).expect("lane 状态").0
+                let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
+                state.scene().chunk_state(chunk).expect("chunk 状态").0
             };
             (version(load.heatmap, 0), version(load.chart, 0))
         };
         load.heatmap_color_update(&mut app).expect("改一格");
         let stats = commit(&mut app, window);
         println!(
-            "heatmap_color_update: encoded_lanes={} chunks={} instance_bytes={} geometry_bytes={}",
-            stats.encoded_lanes,
+            "heatmap_color_update: encoded_chunks={} chunks={} instance_bytes={} geometry_bytes={}",
+            stats.encoded_chunks,
             stats.geometry_encoded_chunks,
             stats.uploaded_bytes,
             stats.geometry_uploaded_bytes
         );
-        assert_eq!(stats.encoded_lanes, 1, "只有热力图唯一的块 lane 重建");
+        assert_eq!(stats.encoded_chunks, 1, "只有热力图唯一的块 chunk 重建");
         assert_eq!(stats.geometry_encoded_chunks, 1);
         assert_eq!(stats.uploaded_bytes, 0, "不触碰实例缓冲");
         assert!(
@@ -704,12 +711,12 @@ mod tests {
             let state = app.window(window).expect("窗口存在");
             let tree = state.tree();
             let version = |node, chunk| {
-                let lane = tree.lane_at(node, chunk).expect("块 lane");
-                state.scene().lane_state(lane).expect("lane 状态").0
+                let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
+                state.scene().chunk_state(chunk).expect("chunk 状态").0
             };
             assert!(
                 version(load.heatmap, 0) > heatmap_before,
-                "热力图 lane 重建"
+                "热力图 chunk 重建"
             );
             assert_eq!(version(load.chart, 0), chart_before, "折线不得被触碰");
         }
@@ -719,7 +726,7 @@ mod tests {
     fn an_idle_frame_is_a_zero_work_idle_frame() {
         let (_runtime, mut app, mut load) = fixture();
         let window = load.window;
-        let _total_lanes = first_frame(&mut app, window);
+        let _total_chunks = first_frame(&mut app, window);
         load.incremental(&mut app);
         let previous = commit(&mut app, window);
         assert!(

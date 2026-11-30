@@ -11,7 +11,7 @@ use ui_core::{
     test_support::{
         app::TestApp,
         probe::Selector,
-        record::{LaneOutcome, PrimitiveKind},
+        record::{ChunkOutcome, PrimitiveKind},
         script::{FrameScript, ScriptFrame},
     },
     text::TextStyle,
@@ -221,22 +221,22 @@ fn damage_is_local_and_idle_is_zero_frame() {
     let paint_log = &report.frame(1).record.paint_log;
     assert!(
         !paint_log
-            .lanes
+            .chunks
             .iter()
             .any(|entry| entry.node == static_node),
         "未变化的兄弟节点不得被访问（脏子树剪枝）：{paint_log:?}"
     );
     assert!(
-        paint_log.lanes.iter().any(|entry| entry.node == label),
-        "被改动的节点必须被访问并重建 lane：{paint_log:?}"
+        paint_log.chunks.iter().any(|entry| entry.node == label),
+        "被改动的节点必须被访问并重建 chunk：{paint_log:?}"
     );
     assert!(
         paint_log
-            .lanes
+            .chunks
             .iter()
             .filter(|entry| entry.node != label)
-            .all(|entry| entry.outcome == LaneOutcome::Reused),
-        "被访问且未重建的 lane 必须整桶复用：{paint_log:?}"
+            .all(|entry| entry.outcome == ChunkOutcome::Reused),
+        "被访问且未重建的 chunk 必须整桶复用：{paint_log:?}"
     );
     report.assert_damage_rects_at_most(1, 1);
 
@@ -356,19 +356,19 @@ fn incremental_frame_keeps_the_delta_order_fast_path() {
     assert!(!record.delta.full, "增量帧不得整帧发布：{:?}", record.delta);
     assert!(
         !record.delta.order_some,
-        "没有结构 / lane 成员变化的帧必须沿用旧绘制序（否则编码器退回 O(lanes) 全扫）：{:?}",
+        "没有结构 / chunk 成员变化的帧必须沿用旧绘制序（否则编码器退回 O(chunks) 全扫）：{:?}",
         record.delta
     );
     assert_eq!(
-        record.delta.lanes, 1,
-        "只有脏 lane 变化：{:?}",
+        record.delta.chunks, 1,
+        "只有脏 chunk 变化：{:?}",
         record.delta
     );
     assert_eq!(record.delta.removed, 0);
     assert_eq!(record.delta.scroll, 0);
     assert_eq!(
-        record.stats.encoded_lanes, 1,
-        "编码器只能重编码那一条脏 lane（其余 {} 段复用）",
+        record.stats.encoded_chunks, 1,
+        "编码器只能重编码那一条脏 chunk（其余 {} 段复用）",
         record.stats.reused_segments
     );
 
@@ -394,12 +394,12 @@ fn incremental_frame_keeps_the_delta_order_fast_path() {
     );
     assert_eq!(
         counters.order_rebuilds, counters_before.order_rebuilds,
-        "没有 lane 成员变化时不得重建绘制序"
+        "没有 chunk 成员变化时不得重建绘制序"
     );
     assert!(
         !record
             .paint_log
-            .lanes
+            .chunks
             .iter()
             .any(|entry| static_nodes.contains(&entry.node)),
         "静态兄弟子树必须被整棵跳过：{:?}",
@@ -408,7 +408,7 @@ fn incremental_frame_keeps_the_delta_order_fast_path() {
     assert!(
         record
             .paint_log
-            .lanes
+            .chunks
             .iter()
             .any(|entry| entry.node == label),
         "被改动的节点必须被访问：{:?}",

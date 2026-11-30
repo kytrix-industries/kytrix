@@ -155,7 +155,7 @@ fn node_repaint_marks_only_the_subtree_and_requests_one_frame() {
         assert!(flags.contains(DirtyFlags::PAINT), "子树节点必须标 PAINT");
         assert!(
             !flags.contains(DirtyFlags::REUSABLE),
-            "子树节点的 lane 必须失效"
+            "子树节点的 chunk 必须失效"
         );
     }
     for outside in [root, panel, sibling] {
@@ -166,14 +166,14 @@ fn node_repaint_marks_only_the_subtree_and_requests_one_frame() {
         );
         assert!(
             flags.contains(DirtyFlags::REUSABLE),
-            "子树外的节点 lane 必须仍可复用"
+            "子树外的节点 chunk 必须仍可复用"
         );
     }
 }
 
 #[cfg(feature = "test-support")]
 #[test]
-fn node_repaint_rebuilds_only_subtree_lanes_and_stays_within_the_node() {
+fn node_repaint_rebuilds_only_subtree_chunks_and_stays_within_the_node() {
     let (_rt, mut app, window) = setup();
     let Fixture {
         node,
@@ -193,9 +193,9 @@ fn node_repaint_rebuilds_only_subtree_lanes_and_stays_within_the_node() {
     assert_eq!(
         record.dirty_nodes,
         vec![node, child_a, child_b],
-        "只重建子树的 lane（DFS 序）"
+        "只重建子树的 chunk（DFS 序）"
     );
-    assert_eq!(record.stats.painted_lanes, 3, "重建 3 条 lane");
+    assert_eq!(record.stats.painted_chunks, 3, "重建 3 条 chunk");
     assert!(!record.damage_full, "节点级重绘不得退化成整窗");
     assert_eq!(
         record.damage,
@@ -420,6 +420,6 @@ fn batched_node_repaints_merge_into_one_wakeup() {
     assert_eq!(
         record.dirty_nodes,
         vec![node, child_a, child_b, sibling],
-        "两棵被请求子树的 lane 在同一帧按 DFS 序重建"
+        "两棵被请求子树的 chunk 在同一帧按 DFS 序重建"
     );
 }

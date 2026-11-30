@@ -220,7 +220,7 @@ pub(crate) fn commit_frame(
     #[cfg(feature = "test-support")]
     {
         if window.renderer.is_none() {
-            window.stats.encoded_lanes = report.encoded_lanes;
+            window.stats.encoded_chunks = report.encoded_chunks;
             window.stats.reused_segments = report.reused_segments;
             window.stats.uploaded_bytes = report.uploaded_bytes;
             window.stats.instances = report.instances;
@@ -228,7 +228,6 @@ pub(crate) fn commit_frame(
         }
         let stats = std::mem::take(&mut window.stats);
         let mut record = crate::test_support::record::capture(
-            &window.scene,
             &window.tree,
             &window.resolver,
             report,
@@ -296,10 +295,10 @@ pub(crate) fn submit_gpu(
             let counters = crate::render::compositor_thread::compositor().counters();
             window.stats.compositor_inbox_latency = Some(counters.inbox_latency);
             window.stats.encode_on_compositor = counters.encoded_on_compositor();
-            window.stats.encoded_lanes = counters.encoded_lanes;
+            window.stats.encoded_chunks = counters.encoded_chunks;
             window.stats.reused_segments = counters.reused_segments;
             window.stats.scroll_offset_frames =
-                usize::from(counters.encoded_lanes == 0 && counters.frames > 0);
+                usize::from(counters.encoded_chunks == 0 && counters.frames > 0);
         }
         return None;
     }
@@ -324,7 +323,7 @@ fn inline_submit(
     let composed = window.pending_payload.take()?;
     #[cfg(feature = "test-support")]
     {
-        window.stats.encoded_lanes = composed.stats.encoded_lanes;
+        window.stats.encoded_chunks = composed.stats.encoded_chunks;
         window.stats.reused_segments = composed.stats.reused_segments;
         window.stats.instances =
             (composed.stats.drawn_instances + composed.stats.drawn_runs) as usize;
@@ -548,7 +547,7 @@ mod tests {
         let _ = app.frame(window).expect("window").expect("full frame");
         let view = app.window(window).expect("window");
         assert_eq!(
-            view.record().expect("record").stats.encoded_lanes,
+            view.record().expect("record").stats.encoded_chunks,
             3,
             "首帧必须全量编码"
         );
@@ -563,9 +562,9 @@ mod tests {
             .expect("incremental frame");
         let view = app.window(window).expect("window");
         assert_eq!(
-            view.record().expect("record").stats.encoded_lanes,
+            view.record().expect("record").stats.encoded_chunks,
             1,
-            "前置条件：稳态帧是增量（只重编码 1 条 lane）"
+            "前置条件：稳态帧是增量（只重编码 1 条 chunk）"
         );
         let view = app.window_mut(window).expect("window");
         assert!(
@@ -585,8 +584,8 @@ mod tests {
             "重建后的第一帧必须是 Plan::Full（持久目标也是新的）"
         );
         assert_eq!(
-            record.stats.encoded_lanes, 3,
-            "重建后的第一帧必须重编码全部 lane（只发变化 lane ⇒ 镜像里其余段是 0）"
+            record.stats.encoded_chunks, 3,
+            "重建后的第一帧必须重编码全部 chunk（只发变化 chunk ⇒ 镜像里其余段是 0）"
         );
         let _ = app
             .window_mut(window)
@@ -599,7 +598,7 @@ mod tests {
             .expect("incremental frame");
         let view = app.window(window).expect("window");
         assert_eq!(
-            view.record().expect("record").stats.encoded_lanes,
+            view.record().expect("record").stats.encoded_chunks,
             1,
             "整帧重发只发生一次，之后回到增量"
         );

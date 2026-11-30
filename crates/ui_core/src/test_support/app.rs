@@ -309,7 +309,7 @@ impl TestApp {
         self.app.advance_clock(by);
     }
 
-    pub fn invalidate_all_lanes(&mut self) {
+    pub fn invalidate_all_chunks(&mut self) {
         if let Some(window) = self.app.window_mut(self.window) {
             window.force_full_repaint();
         }
@@ -322,7 +322,7 @@ impl TestApp {
             .cloned()
             .or_else(|| self.last_rendered.clone())
             .expect("incremental frame must have committed pixels before");
-        self.invalidate_all_lanes();
+        self.invalidate_all_chunks();
         self.drain().expect("full frame");
         let full = self
             .rendered()
@@ -536,7 +536,7 @@ mod tests {
         },
         test_support::{
             probe::Selector,
-            record::{LaneOutcome, PrimitiveKind},
+            record::{ChunkOutcome, PrimitiveKind},
             snapshot::SnapshotCase,
         },
         text::{TextContent, TextStyle},
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!(probe.by_selector(Selector::Id("panel")), Some(node));
         assert!(probe.exists(Selector::Id("panel")));
         assert_eq!(probe.bounds(node), Some(RECT));
-        assert!(probe.lane_of(node).is_some());
+        assert!(probe.chunk_of(node).is_some());
     }
 
     #[test]
@@ -665,7 +665,7 @@ mod tests {
         assert!(
             !record
                 .paint_log
-                .lanes
+                .chunks
                 .iter()
                 .any(|entry| entry.node == static_node),
             "未变化的兄弟节点不得被访问（脏子树剪枝）：{:?}",
@@ -679,11 +679,11 @@ mod tests {
         assert!(
             record
                 .paint_log
-                .lanes
+                .chunks
                 .iter()
-                .all(|entry| entry.outcome == LaneOutcome::Reused
+                .all(|entry| entry.outcome == ChunkOutcome::Reused
                     || record.dirty_nodes.contains(&entry.node)),
-            "被访问的 lane 中，未重建者必须整桶复用：{:?}",
+            "被访问的 chunk 中，未重建者必须整桶复用：{:?}",
             record.paint_log
         );
     }

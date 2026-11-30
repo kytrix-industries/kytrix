@@ -792,7 +792,7 @@ mod tests {
             .expect("incremental frame");
         let view = app.window(window).expect("window");
         assert_eq!(
-            view.record().expect("record").stats.encoded_lanes,
+            view.record().expect("record").stats.encoded_chunks,
             1,
             "前置条件：稳态帧必须是增量帧"
         );
@@ -816,8 +816,8 @@ mod tests {
             "恢复后第一帧必须是 Plan::Full（新 persist 是空的）"
         );
         assert_eq!(
-            record.stats.encoded_lanes, 3,
-            "恢复后必须重编码全部 lane（新 GPU 侧实例镜像是空的）"
+            record.stats.encoded_chunks, 3,
+            "恢复后必须重编码全部 chunk（新 GPU 侧实例镜像是空的）"
         );
     }
 }

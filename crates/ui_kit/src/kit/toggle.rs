@@ -1303,7 +1303,7 @@ mod tests {
         );
 
         let mut checked = harness(ToggleKind::Switch, true);
-        checked.app.invalidate_all_lanes();
+        checked.app.invalidate_all_chunks();
         let record = checked.app.drain().expect("frame").clone();
         let rendered = record.frame.as_ref().expect("全量重绘必须提交绘制快照");
         let track_quad = rendered
@@ -1411,7 +1411,7 @@ mod tests {
             );
             let mut harness =
                 harness_at_scale(scale, ToggleKind::Switch, true, std::convert::identity);
-            harness.app.invalidate_all_lanes();
+            harness.app.invalidate_all_chunks();
             let record = harness.app.drain().expect("frame").clone();
             let rendered = record.frame.as_ref().expect("全量重绘必须提交绘制快照");
             let dump = frame_dump(&harness.app);
@@ -1489,7 +1489,7 @@ mod tests {
         for kind in [ToggleKind::Checkbox, ToggleKind::Radio] {
             for (scale, control_px, mark_px) in expected {
                 let mut harness = harness_at_scale(scale, kind, true, std::convert::identity);
-                harness.app.invalidate_all_lanes();
+                harness.app.invalidate_all_chunks();
                 let _ = harness.app.drain().expect("frame");
                 let dump = frame_dump(&harness.app);
                 let control = dump

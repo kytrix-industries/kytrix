@@ -25,7 +25,7 @@ pub(crate) const COMPOSITOR_THREAD_NAME: &str = "kytrix-compositor";
 pub(crate) struct CompositorCounters {
     pub frames: u64,
     pub absorbed: u64,
-    pub encoded_lanes: usize,
+    pub encoded_chunks: usize,
     pub reused_segments: usize,
     pub inbox_latency: Duration,
     pub encode: Duration,
@@ -34,7 +34,7 @@ pub(crate) struct CompositorCounters {
 impl CompositorCounters {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn encoded_on_compositor(&self) -> bool {
-        self.encoded_lanes > 0
+        self.encoded_chunks > 0
     }
 }
 
@@ -157,7 +157,7 @@ impl CompositorShared {
         let (stats, inbox_latency, encode) = frame;
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
         counters.frames = counters.frames.saturating_add(1);
-        counters.encoded_lanes = stats.encoded_lanes;
+        counters.encoded_chunks = stats.encoded_chunks;
         counters.reused_segments = stats.reused_segments;
         counters.inbox_latency = inbox_latency;
         counters.encode = encode;
@@ -682,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scroll_frame_reports_zero_encoded_lanes() {
+    fn a_scroll_frame_reports_zero_encoded_chunks() {
         let handle = Arc::new(CompositorHandle::new());
         let sink = Arc::new(CountingSink::default());
         handle.register(WindowId::from_raw(5), sink.clone());
@@ -712,7 +712,7 @@ mod tests {
             sink.submitted.load(Ordering::Acquire) >= 2,
             "滚动帧必须被分发"
         );
-        assert_eq!(counters.encoded_lanes, 0, "滚动帧不得编码任何 lane");
+        assert_eq!(counters.encoded_chunks, 0, "滚动帧不得编码任何 chunk");
         assert!(!counters.encoded_on_compositor());
     }
 }

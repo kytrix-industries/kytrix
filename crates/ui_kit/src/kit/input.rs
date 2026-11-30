@@ -3284,7 +3284,7 @@ mod tests {
     #[test]
     fn the_overlay_scrollbar_never_covers_the_glyphs() {
         let mut harness = harness(multiline_spec(Some(3)), &"word ".repeat(40));
-        harness.app.invalidate_all_lanes();
+        harness.app.invalidate_all_chunks();
         harness.drain();
         let editable = harness.editable_bounds();
         let bar = harness.node.scrollbar.borrow().clone().expect("滚动条");

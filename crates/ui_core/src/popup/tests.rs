@@ -871,18 +871,18 @@ fn raising_a_popup_reorders_paint_and_hit_without_a_full_repaint() {
     );
     let scene = app.app().window(window).expect("window").scene();
     let tree = app.app().window(window).expect("window").tree();
-    let first_lane = tree.lane_of(first_leaf).expect("first lane");
-    let second_lane = tree.lane_of(second_leaf).expect("second lane");
+    let first_chunk = tree.chunk_of(first_leaf).expect("first chunk");
+    let second_chunk = tree.chunk_of(second_leaf).expect("second chunk");
     let first_position = scene
         .order()
         .iter()
-        .position(|lane| *lane == first_lane)
-        .expect("first lane in order");
+        .position(|chunk| *chunk == first_chunk)
+        .expect("first chunk in order");
     let second_position = scene
         .order()
         .iter()
-        .position(|lane| *lane == second_lane)
-        .expect("second lane in order");
+        .position(|chunk| *chunk == second_chunk)
+        .expect("second chunk in order");
     assert!(
         first_position > second_position,
         "绘制顺序必须与 z 一致：{first_position} vs {second_position}"
@@ -1637,9 +1637,9 @@ fn a_panel_shadow_is_painted_outside_the_popup_content_bounds() {
         let tree = app.app().window(window).expect("window").tree();
         tree.child_at(content, 0).expect("panel")
     };
-    let lane = app.probe().lane_of(panel).expect("面板必须被绘制到 lane");
+    let chunk = app.probe().chunk_of(panel).expect("面板必须被绘制到 chunk");
     let window_state = app.app().window(window).expect("window");
-    let actions = window_state.scene().lane_primitives(lane).expect("lane");
+    let actions = window_state.scene().chunk_primitives(chunk).expect("chunk");
     let (index, shadow) = actions
         .iter()
         .enumerate()

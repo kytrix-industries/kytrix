@@ -1362,7 +1362,7 @@ fn e17a_atlas_inplace_rebuild(handle: &tokio::runtime::Handle, reporter: &mut Re
         );
         assert_eq!(profile.atlas_epoch_bumps, Some(1), "单帧只允许 1 次换代");
         assert_eq!(profile.paint_scanned, Some(1_000), "9k 非文本不得被扫描");
-        assert_eq!(profile.paint_emitted, Some(1_000), "必须发射 1k 文本 lane");
+        assert_eq!(profile.paint_emitted, Some(1_000), "必须发射 1k 文本 chunk");
         assert_eq!(profile.text_laid.unwrap_or(0), 0, "tile 原位不得重解析");
         assert_eq!(
             profile.text_reused.unwrap_or(0),
@@ -1462,7 +1462,7 @@ fn e17b_atlas_page_evict(handle: &tokio::runtime::Handle, reporter: &mut Reporte
         );
         assert_eq!(profile.atlas_epoch_bumps, Some(1), "单帧只允许 1 次换代");
         assert_eq!(profile.paint_scanned, Some(1_000), "9k 非文本不得被扫描");
-        assert_eq!(profile.paint_emitted, Some(1_000), "必须发射 1k 文本 lane");
+        assert_eq!(profile.paint_emitted, Some(1_000), "必须发射 1k 文本 chunk");
         let laid = profile.text_laid.unwrap_or(0);
         let reused = profile.text_reused.unwrap_or(0);
         assert_eq!(laid + reused, 1_000, "1k 文本行必须全部命中或回落");
@@ -2491,11 +2491,11 @@ fn absorb(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         fixture.frame();
     });
     let note = format!(
-        "10k lane 全脏帧连发（无渲染器 ⇒ pending_delta 不被取走，每帧 absorb 上一帧 10k lane；「落后 2 帧」在 P0 单窗口只暴露 1 个 pending_delta 槽，真 2 帧落后属合成器 inbox，P3b 换 chunk）; {}",
+        "10k chunk 全脏帧连发（无渲染器 ⇒ pending_delta 不被取走，每帧 absorb 上一帧 10k chunk；「落后 2 帧」在 P0 单窗口只暴露 1 个 pending_delta 槽，真 2 帧落后属合成器 inbox，P3b 换 chunk）; {}",
         capture_profile(&fixture)
     );
     reporter.add_frame(
-        "absorb_10k_lane",
+        "absorb_10k_chunk",
         &samples,
         profile_metrics(&fixture),
         &note,

@@ -48,7 +48,7 @@ use crate::{
         canvas::Canvas,
         extent::PaintedExtent,
         geometry::GeometryId,
-        scene::LaneId,
+        scene::{ChunkId, ChunkStore, RenderSlot},
         style::{Clip, PaintSpec, Style, StylePatch},
     },
     resources::ResourceId,
@@ -282,11 +282,10 @@ struct NodeAux {
     text_content_width: LogicalPx,
     canvas_generation: u32,
     damage: LogicalRect,
-    lanes: SmallVec<[LaneId; 2]>,
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
     reads: u8,
     interaction: Option<Box<NodeInteraction>>,
-    lane_offset: LogicalPoint,
+    chunk_offset: LogicalPoint,
     paint_opacity: f32,
 }
 
@@ -306,37 +305,12 @@ impl Default for NodeAux {
             text_content_width: LogicalPx::ZERO,
             canvas_generation: 0,
             damage: LogicalRect::default(),
-            lanes: SmallVec::new(),
             deps: None,
             reads: 0,
             interaction: None,
-            lane_offset: LogicalPoint::ZERO,
+            chunk_offset: LogicalPoint::ZERO,
             paint_opacity: 1.0,
         }
-    }
-}
-
-impl NodeAux {
-    fn is_default(&self) -> bool {
-        self.style_patch.is_none()
-            && self.bind_style.is_none()
-            && self.measure.is_none()
-            && self.hit_shape.is_none()
-            && self.layout_override.is_none()
-            && self.focus == FocusBehavior::Never
-            && self.paint.is_none()
-            && self.content_offset == LogicalPoint::ZERO
-            && self.text_bind.is_none()
-            && self.text_measured_size == LogicalSize::ZERO
-            && self.text_content_width == LogicalPx::ZERO
-            && self.canvas_generation == 0
-            && self.damage == LogicalRect::default()
-            && self.lanes.is_empty()
-            && self.deps.is_none()
-            && self.reads == 0
-            && self.interaction.is_none()
-            && self.lane_offset == LogicalPoint::ZERO
-            && self.paint_opacity == 1.0
     }
 }
 
@@ -407,11 +381,10 @@ impl fmt::Debug for Node {
             .field("local_border", &self.local_border())
             .field("laid_out_epoch", &self.laid_out_epoch)
             .field("damage", &self.damage())
-            .field("lanes", &self.lanes())
             .field("deps", &self.deps())
             .field("dirty", &self.dirty)
             .field("interaction", &self.interaction())
-            .field("lane_offset", &self.lane_offset())
+            .field("chunk_offset", &self.chunk_offset())
             .field("paint_opacity", &self.paint_opacity())
             .finish()
     }
@@ -561,54 +534,6 @@ impl Node {
     #[must_use]
     pub fn layout(&self) -> LayoutBox {
         self.layout
-    }
-
-    #[must_use]
-    pub fn lane(&self) -> Option<LaneId> {
-        self.aux().and_then(|aux| aux.lanes.first().copied())
-    }
-
-    #[must_use]
-    pub fn lanes(&self) -> &[LaneId] {
-        self.aux()
-            .map(|aux| aux.lanes.as_slice())
-            .unwrap_or_default()
-    }
-
-    #[must_use]
-    pub(crate) fn lanes_mut(&mut self) -> &mut SmallVec<[LaneId; 2]> {
-        &mut self.aux_mut().lanes
-    }
-
-    pub(crate) fn clear_lane(&mut self) {
-        if let Some(aux) = self.aux_update() {
-            aux.lanes.clear();
-        }
-        self.prune_cold();
-    }
-
-    pub(crate) fn truncate_lanes(&mut self, len: usize) {
-        if len == 0 {
-            self.clear_lane();
-            return;
-        }
-        self.lanes_mut().truncate(len);
-    }
-
-    fn prune_cold(&mut self) {
-        let Some(cold) = self.cold.as_mut() else {
-            return;
-        };
-        if !cold.aux.as_deref().is_some_and(NodeAux::is_default) {
-            return;
-        }
-        cold.aux = None;
-        if cold.style.is_default()
-            && cold.local_border == LogicalEdges::ZERO
-            && matches!(cold.kind, NodeKind::Box)
-        {
-            self.cold = None;
-        }
     }
 
     #[must_use]
@@ -786,15 +711,16 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn lane_offset(&self) -> LogicalPoint {
-        self.aux().map_or(LogicalPoint::ZERO, |aux| aux.lane_offset)
+    pub(crate) fn chunk_offset(&self) -> LogicalPoint {
+        self.aux()
+            .map_or(LogicalPoint::ZERO, |aux| aux.chunk_offset)
     }
 
-    pub(crate) fn set_lane_offset(&mut self, offset: LogicalPoint) {
+    pub(crate) fn set_chunk_offset(&mut self, offset: LogicalPoint) {
         if offset == LogicalPoint::ZERO && self.aux().is_none() {
             return;
         }
-        self.aux_mut().lane_offset = offset;
+        self.aux_mut().chunk_offset = offset;
     }
 
     #[must_use]
@@ -818,7 +744,7 @@ impl Node {
 pub(crate) struct PaintNodeState {
     pub hidden: bool,
     pub reusable: bool,
-    pub lane: Option<LaneId>,
+    pub chunk_head: Option<ChunkId>,
 
     pub geometry: Option<GeometryId>,
     pub children_range: ChildRange,
@@ -866,6 +792,8 @@ pub struct PaintCounters {
 pub struct NodeTree {
     arena: Arena<Node>,
     root: NodeId,
+    pub render_slots: Vec<RenderSlot>,
+    pub chunks: ChunkStore,
     child_arena: ChildrenArena,
     window: Option<crate::window::WindowId>,
     hit_test_skips: std::cell::Cell<u64>,
@@ -896,7 +824,7 @@ pub struct NodeTree {
     virtual_containers: Vec<NodeId>,
     text_dirty: content::TextDirtyQueue,
     text_layout_dirty: content::TextDirtyQueue,
-    removed_lanes: Vec<LaneId>,
+    removed_chunks: Vec<ChunkId>,
     hoisted: ahash::HashMap<NodeId, SmallVec<[NodeId; 2]>>,
     layout_epoch: u32,
     layout_stats: LayoutStats,
@@ -1460,6 +1388,10 @@ impl NodeTree {
     }
 
     #[must_use]
+    pub(crate) fn structure_epoch(&self) -> u32 {
+        self.structure_epoch
+    }
+
     pub(crate) fn structure_changed(&self) -> bool {
         self.structure_epoch != self.painted_structure_epoch
     }
@@ -1528,6 +1460,7 @@ impl NodeTree {
         true
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn order_node_marked(&self, node: NodeId) -> bool {
         self.order_marks.get(node.index() as usize).copied() == Some(self.order_mark_epoch)
@@ -1877,20 +1810,39 @@ impl NodeTree {
     pub(crate) fn content_offset(&self, node: NodeId) -> LogicalPoint {
         content::content_offset(self, node)
     }
-    pub(crate) fn lane_of(&self, node: NodeId) -> Option<LaneId> {
-        content::lane_of(self, node)
+    pub(crate) fn chunk_of(&self, node: NodeId) -> Option<ChunkId> {
+        content::chunk_of(self, node)
     }
-    pub(crate) fn lane_count(&self, node: NodeId) -> usize {
-        content::lane_count(self, node)
+    pub(crate) fn chunk_count(&self, node: NodeId) -> usize {
+        content::chunk_count(self, node)
     }
-    pub(crate) fn lane_at(&self, node: NodeId, index: usize) -> Option<LaneId> {
-        content::lane_at(self, node, index)
+    pub(crate) fn chunk_at(&self, node: NodeId, index: usize) -> Option<ChunkId> {
+        content::chunk_at(self, node, index)
     }
-    pub(crate) fn set_lane(&mut self, node: NodeId, lane: LaneId) {
-        content::set_lane(self, node, lane)
+    pub(crate) fn set_chunk_head(&mut self, node: NodeId, head: ChunkId) {
+        content::set_chunk_head(self, node, head)
     }
-    pub(crate) fn push_lane(&mut self, node: NodeId, lane: LaneId) {
-        content::push_lane(self, node, lane)
+    pub(crate) fn append_chunk(&mut self, node: NodeId, id: ChunkId) {
+        content::append_chunk(self, node, id)
+    }
+    pub(crate) fn release_node_chunks(&mut self, node: NodeId) -> usize {
+        content::release_node_chunks(self, node)
+    }
+    pub(crate) fn clear_render_slot(&mut self, node: NodeId) {
+        content::clear_render_slot(self, node)
+    }
+    pub(crate) fn detach_chunk(&mut self, node: NodeId, id: ChunkId) -> bool {
+        content::detach_chunk(self, node, id)
+    }
+    pub(crate) fn rebuild_render_order(&mut self) -> Vec<ChunkId> {
+        content::rebuild_render_order(self)
+    }
+    pub fn order(&self) -> &[ChunkId] {
+        self.chunks.order()
+    }
+
+    pub(crate) fn set_order(&mut self, order: &[ChunkId]) {
+        self.chunks.set_order(order)
     }
     pub(crate) fn baked_geometry_chunks(
         &self,
@@ -1910,20 +1862,17 @@ impl NodeTree {
         content::set_baked_geometry_chunk(self, node, chunk, baked)
     }
 
-    pub(crate) fn truncate_lanes(&mut self, node: NodeId, len: usize) {
-        content::truncate_lanes(self, node, len)
-    }
     pub(crate) fn mark_geometry_updated(&mut self, geometry: GeometryId) -> usize {
         content::mark_geometry_updated(self, geometry)
     }
     pub(crate) fn bind_geometry_node(&mut self, geometry: GeometryId, node: NodeId) {
         content::bind_geometry_node(self, geometry, node)
     }
-    pub(crate) fn lane_offset(&self, node: NodeId) -> LogicalPoint {
-        content::lane_offset(self, node)
+    pub(crate) fn chunk_offset(&self, node: NodeId) -> LogicalPoint {
+        content::chunk_offset(self, node)
     }
-    pub(crate) fn set_lane_offset(&mut self, node: NodeId, offset: LogicalPoint) {
-        content::set_lane_offset(self, node, offset)
+    pub(crate) fn set_chunk_offset(&mut self, node: NodeId, offset: LogicalPoint) {
+        content::set_chunk_offset(self, node, offset)
     }
     pub(crate) fn set_baked_screen_bounds(&mut self, node: NodeId, bounds: LogicalRect) {
         content::set_baked_screen_bounds(self, node, bounds)
@@ -2010,11 +1959,8 @@ impl NodeTree {
     pub(crate) fn force_repaint_all(&mut self) {
         content::force_repaint_all(self)
     }
-    pub(crate) fn clear_lane(&mut self, node: NodeId) {
-        content::clear_lane(self, node)
-    }
-    pub(crate) fn drain_removed_lanes(&mut self) -> std::vec::Drain<'_, LaneId> {
-        content::drain_removed_lanes(self)
+    pub(crate) fn drain_removed_chunks(&mut self) -> std::vec::Drain<'_, ChunkId> {
+        self.removed_chunks.drain(..)
     }
     pub(crate) fn a11y_of(&self, node: NodeId) -> Option<&crate::a11y::tree::NodeA11y> {
         content::a11y_of(self, node)

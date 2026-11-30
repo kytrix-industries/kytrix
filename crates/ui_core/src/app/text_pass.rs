@@ -1865,8 +1865,8 @@ mod tests {
             let target = app.window(window).expect("窗口存在");
             let encoded = target
                 .tree()
-                .lane_of(node)
-                .and_then(|lane| target.scene().lane_primitives(lane))
+                .chunk_of(node)
+                .and_then(|chunk| target.scene().chunk_primitives(chunk))
                 .is_some_and(|primitives| {
                     primitives
                         .iter()
@@ -2383,11 +2383,11 @@ mod tests {
         let _ = app.frame(window).expect("窗口存在").expect("换代帧");
         let target = app.window(window).expect("窗口存在");
         for node in target.tree().text_nodes() {
-            let lane = target.tree().lane_of(*node).expect("文本节点的 lane");
+            let chunk = target.tree().chunk_of(*node).expect("文本节点的 chunk");
             let primitives = target
                 .scene()
-                .lane_primitives(lane)
-                .expect("lane primitives");
+                .chunk_primitives(chunk)
+                .expect("chunk primitives");
             assert!(
                 primitives.iter().any(|primitive| matches!(
                     primitive,

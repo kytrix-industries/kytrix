@@ -516,8 +516,8 @@ fn node_and_handle_sizes() {
         size_of::<Option<crate::layout::LayoutOverride>>()
     );
     println!(
-        "size_of::<Option<LaneId>>() = {}",
-        size_of::<Option<crate::paint::scene::LaneId>>()
+        "size_of::<Option<ChunkId>>() = {}",
+        size_of::<Option<crate::paint::scene::ChunkId>>()
     );
     println!("size_of::<Option<Node>>() = {}", size_of::<Option<Node>>());
     println!(
@@ -1039,7 +1039,7 @@ fn local_border_survives_cold_pruning() {
 
     let expected = LogicalEdges::new(px(1.0), px(3.0), px(4.0), px(2.0));
     assert_eq!(tree.get(node).expect("存在").local_border(), expected);
-    tree.clear_lane(node);
+    tree.clear_render_slot(node);
     assert_eq!(
         tree.get(node).expect("存在").local_border(),
         expected,
@@ -1338,51 +1338,55 @@ fn remove_unions_subtree_bounds_into_parent_damage() {
 }
 
 #[test]
-fn remove_reports_released_lanes() {
+fn remove_reports_released_chunks() {
     let mut tree = NodeTree::new();
     let root = tree.root();
     let parent = boxed(&mut tree, root);
     let child = boxed(&mut tree, parent);
-    let lane = crate::paint::scene::LaneId::for_test(0, 1);
-    tree.set_lane(parent, crate::paint::scene::LaneId::for_test(1, 1));
-    tree.set_lane(child, lane);
+    let parent_chunk = tree.chunks.new_chunk();
+    tree.set_chunk_head(parent, parent_chunk);
+    let child_chunk = tree.chunks.new_chunk();
+    tree.set_chunk_head(child, child_chunk);
 
     tree.remove(parent).expect("卸载成功");
 
-    let removed: Vec<_> = tree.drain_removed_lanes().collect();
-    assert_eq!(removed.len(), 2, "父 + 子各一条 lane");
-    assert!(removed.contains(&lane));
-    assert_eq!(tree.drain_removed_lanes().count(), 0, "取走即清空");
+    let removed: Vec<_> = tree.drain_removed_chunks().collect();
+    assert_eq!(removed.len(), 2, "父 + 子各一个 chunk");
+    assert!(removed.contains(&child_chunk));
+    assert_eq!(tree.drain_removed_chunks().count(), 0, "取走即清空");
 }
 
 #[test]
-fn remove_reports_every_lane_of_a_multi_lane_node() {
-    use crate::paint::scene::LaneId;
+fn remove_reports_every_chunk_of_a_multi_chunk_node() {
+    use crate::paint::scene::ChunkId;
 
     let mut tree = NodeTree::new();
     let root = tree.root();
     let parent = boxed(&mut tree, root);
     let node = boxed(&mut tree, parent);
-    let lanes: Vec<LaneId> = (0..3).map(|chunk| LaneId::for_test(chunk, 1)).collect();
-    tree.set_lane(node, lanes[0]);
-    tree.push_lane(node, lanes[1]);
-    tree.push_lane(node, lanes[2]);
-    let parent_lane = LaneId::for_test(9, 1);
-    tree.set_lane(parent, parent_lane);
+    let chunks: Vec<ChunkId> = (0..3)
+        .map(|_| {
+            let chunk = tree.chunks.new_chunk();
+            tree.append_chunk(node, chunk);
+            chunk
+        })
+        .collect();
+    let parent_chunk = tree.chunks.new_chunk();
+    tree.set_chunk_head(parent, parent_chunk);
 
     tree.remove(parent).expect("卸载多块几何节点");
 
-    let removed: Vec<LaneId> = tree.drain_removed_lanes().collect();
+    let removed: Vec<ChunkId> = tree.drain_removed_chunks().collect();
     assert_eq!(
         removed.len(),
         4,
-        "父 1 条 + 子节点 3 条块 lane 必须全部回收"
+        "父 1 个 + 子节点 3 个块 chunk 必须全部回收"
     );
-    for lane in &lanes {
-        assert!(removed.contains(lane), "块 lane {lane:?} 泄漏");
+    for chunk in &chunks {
+        assert!(removed.contains(chunk), "块 chunk {chunk:?} 泄漏");
     }
-    assert!(removed.contains(&parent_lane));
-    assert_eq!(tree.drain_removed_lanes().count(), 0, "取走即清空");
+    assert!(removed.contains(&parent_chunk));
+    assert_eq!(tree.drain_removed_chunks().count(), 0, "取走即清空");
 }
 
 #[test]
@@ -1455,7 +1459,7 @@ fn canvas_referenced_geometries_are_bound_and_unbound() {
     );
     assert!(
         !state.dirty().contains(DirtyFlags::REUSABLE),
-        "Canvas 没有块级 revision 判据 ⇒ 必须清 REUSABLE 让 lane 重建"
+        "Canvas 没有块级 revision 判据 ⇒ 必须清 REUSABLE 让 chunk 重建"
     );
 
     tree.remove(node).expect("卸载 Canvas");
@@ -1923,7 +1927,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
     let pivot = LogicalPoint::new(px(10.0), px(20.0));
     tree.set_reusable(node);
     tree.set_clip_key(node, (0, None));
-    tree.set_lane_offset(node, LogicalPoint::ZERO);
+    tree.set_chunk_offset(node, LogicalPoint::ZERO);
     tree.set_paint_scale(node, 0.98, pivot);
     let state = tree
         .paint_state(

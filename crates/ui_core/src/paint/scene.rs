@@ -1,26 +1,26 @@
+use std::sync::Arc;
+
 use crate::{
-    math::LogicalPx,
-    node::id::{Arena, ArenaKey},
-    paint::primitive::{ClipOp, Primitive},
+    math::{LogicalPx, LogicalRect},
+    paint::{
+        geometry::GeometryId,
+        primitive::{ClipOp, Primitive},
+    },
 };
 
 pub(crate) const MAX_CLIP_DEPTH: u8 = 8;
 
+pub(crate) const CHUNK_RETIRE_FRAMES: u32 = 3;
+
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Lane {
+pub(crate) struct PrimitiveBuffer {
     primitives: Vec<Primitive>,
     clip_depth: u8,
-    scroll: u16,
-    version: u32,
 }
 
-impl Lane {
+impl PrimitiveBuffer {
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn version(&self) -> u32 {
-        self.version
     }
 
     pub(crate) fn push(&mut self, primitive: Primitive) {
@@ -34,30 +34,17 @@ impl Lane {
             }
             _ => {}
         }
-        self.version = self.version.wrapping_add(1);
         self.primitives.push(primitive);
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.primitives.clear();
         self.clip_depth = 0;
-        self.version = self.version.wrapping_add(1);
     }
 
     pub(crate) fn clip_depth(&self) -> u8 {
         self.clip_depth
-    }
-
-    pub(crate) fn scroll(&self) -> u32 {
-        u32::from(self.scroll)
-    }
-
-    pub(crate) fn set_scroll(&mut self, slot: u32) {
-        let slot = u16::try_from(slot).unwrap_or(u16::MAX);
-        if self.scroll != slot {
-            self.scroll = slot;
-            self.version = self.version.wrapping_add(1);
-        }
     }
 
     pub(crate) fn rounded_clip_depth(&self) -> usize {
@@ -92,23 +79,22 @@ impl Lane {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LaneId {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChunkId {
     index: u32,
     generation: u32,
 }
 
-impl ArenaKey for LaneId {
-    fn from_parts(index: u32, generation: u32) -> Self {
+impl ChunkId {
+    pub(crate) const NONE: Self = Self {
+        index: u32::MAX,
+        generation: 0,
+    };
+
+    pub(crate) const fn new(index: u32, generation: u32) -> Self {
         Self { index, generation }
     }
 
-    fn parts(self) -> (u32, u32) {
-        (self.index, self.generation)
-    }
-}
-
-impl LaneId {
     pub(crate) const fn slot(self) -> u32 {
         self.index
     }
@@ -117,9 +103,8 @@ impl LaneId {
         self.generation
     }
 
-    #[cfg(test)]
-    pub(crate) const fn index(self) -> u32 {
-        self.index
+    pub(crate) const fn is_none(self) -> bool {
+        self.index == u32::MAX
     }
 
     #[cfg(test)]
@@ -128,93 +113,449 @@ impl LaneId {
     }
 }
 
-#[derive(Debug)]
-pub struct Scene {
-    lanes: Arena<Lane, LaneId>,
-    order: Vec<LaneId>,
-    order_epoch: u32,
-    dirty: Vec<LaneId>,
-    dirty_complete: bool,
-    geometry_chunks: ahash::HashMap<LaneId, (crate::paint::geometry::GeometryId, u32)>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChainId {
+    index: u32,
+    generation: u32,
 }
 
-impl Scene {
-    pub(crate) fn empty() -> Self {
+impl ChainId {
+    pub(crate) const NONE: Self = Self {
+        index: u32::MAX,
+        generation: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchKey {
+    pub kind: u8,
+    pub tex_page: u8,
+    pub chain_kind: u8,
+    pub mutability: u8,
+    pub flags: u32,
+}
+
+pub(crate) type RenderFlags = u32;
+
+pub(crate) const CHUNK_FLAG_SCREEN_BAKED: u32 = 1 << 0;
+pub(crate) const CHUNK_FLAG_HAS_GLYPHS: u32 = 1 << 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RenderSlot {
+    pub chain: ChainId,
+    pub chunk_head: ChunkId,
+    pub bounds_local: LogicalRect,
+    pub subtree_chunks: u32,
+    pub flags: RenderFlags,
+    pub order_pos: u32,
+    pub own_chunks: u16,
+    pub pad: u16,
+}
+
+impl Default for RenderSlot {
+    fn default() -> Self {
         Self {
-            lanes: Arena::<Lane, LaneId>::new(),
-            order: Vec::new(),
-            order_epoch: 0,
+            chain: ChainId::NONE,
+            chunk_head: ChunkId::NONE,
+            bounds_local: LogicalRect::default(),
+            subtree_chunks: 0,
+            own_chunks: 0,
+            flags: RenderFlags::default(),
+            order_pos: 0,
+            pad: 0,
+        }
+    }
+}
+
+impl RenderSlot {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub payload: Arc<[Primitive]>,
+    pub batch: BatchKey,
+    pub chain: ChainId,
+    pub version: u32,
+    pub generation: u32,
+    pub structure_epoch: u32,
+    pub glyph_atlas_epoch: u32,
+    pub op_count: u8,
+    pub scroll: u16,
+    pub canvas_generation: u32,
+    pub next: ChunkId,
+    pub bounds_local: LogicalRect,
+    pub painted_bounds_local: LogicalRect,
+    pub baked_scale: f32,
+    pub flags: u32,
+}
+
+impl Default for Chunk {
+    fn default() -> Self {
+        Self {
+            payload: Arc::from([]),
+            batch: BatchKey::default(),
+            chain: ChainId::NONE,
+            version: 0,
+            generation: 0,
+            structure_epoch: 0,
+            glyph_atlas_epoch: 0,
+            op_count: 0,
+            scroll: 0,
+            canvas_generation: 0,
+            next: ChunkId::NONE,
+            bounds_local: LogicalRect::default(),
+            painted_bounds_local: LogicalRect::default(),
+            baked_scale: 0.0,
+            flags: 0,
+        }
+    }
+}
+
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<ChunkId>() == 8);
+    assert!(size_of::<RenderSlot>() == 48);
+    assert!(size_of::<Chunk>() == 104);
+};
+
+#[derive(Debug)]
+pub struct ChunkStore {
+    slots: Vec<Chunk>,
+    generations: Vec<u32>,
+    live: Vec<bool>,
+    free: Vec<u32>,
+    pending_free: Vec<(u32, u32)>,
+    frame: u32,
+    live_count: usize,
+    dirty: Vec<ChunkId>,
+    dirty_complete: bool,
+    changed: Vec<ChunkId>,
+    changed_marks: Vec<u32>,
+    changed_epoch: u32,
+    fast: bool,
+    order: Vec<ChunkId>,
+    order_epoch: u32,
+    geometry_chunks: ahash::HashMap<ChunkId, (GeometryId, u32)>,
+}
+
+impl ChunkStore {
+    pub fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            generations: Vec::new(),
+            live: Vec::new(),
+            free: Vec::new(),
+            pending_free: Vec::new(),
+            frame: 0,
+            live_count: 0,
             dirty: Vec::new(),
             dirty_complete: true,
+            changed: Vec::new(),
+            changed_marks: Vec::new(),
+            changed_epoch: 0,
+            fast: false,
+            order: Vec::new(),
+            order_epoch: 0,
             geometry_chunks: ahash::HashMap::default(),
         }
     }
 
-    pub fn new_lane(&mut self) -> LaneId {
-        self.lanes.insert_with(|_| Lane::new())
+    pub(crate) fn new() -> Self {
+        Self::empty()
     }
 
-    pub fn release_lane(&mut self, id: LaneId) {
-        let _ = self.lanes.remove(id);
+    pub(crate) fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        let now = self.frame;
+        let Self {
+            pending_free, free, ..
+        } = self;
+        pending_free.retain(|(frame, slot)| {
+            if now.wrapping_sub(*frame) >= CHUNK_RETIRE_FRAMES {
+                free.push(*slot);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_chunk(&mut self) -> ChunkId {
+        self.alloc_payload(
+            Arc::from([]),
+            0,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        )
+    }
+
+    pub(crate) fn alloc_payload(
+        &mut self,
+        payload: Arc<[Primitive]>,
+        scroll: u32,
+        bounds: LogicalRect,
+        painted: LogicalRect,
+    ) -> ChunkId {
+        let slot = match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(Chunk::default());
+                self.generations.push(1);
+                self.live.push(false);
+                (self.slots.len() - 1) as u32
+            }
+        };
+        let index = slot as usize;
+        if self.generations[index] == 0 {
+            self.generations[index] = 1;
+        }
+        let generation = self.generations[index];
+        let id = ChunkId::new(slot, generation);
+        self.slots[index] = Chunk {
+            payload,
+            generation,
+            version: 1,
+            scroll: u16::try_from(scroll).unwrap_or(u16::MAX),
+            bounds_local: bounds,
+            painted_bounds_local: painted,
+            next: ChunkId::NONE,
+            ..Chunk::default()
+        };
+        self.live[index] = true;
+        self.live_count += 1;
+        self.dirty.push(id);
+        id
+    }
+
+    pub(crate) fn update_payload(
+        &mut self,
+        id: ChunkId,
+        payload: Arc<[Primitive]>,
+        scroll: u32,
+        bounds: LogicalRect,
+        painted: LogicalRect,
+    ) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        chunk.payload = payload;
+        chunk.version = chunk.version.wrapping_add(1);
+        chunk.scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
+        chunk.bounds_local = bounds;
+        chunk.painted_bounds_local = painted;
+        self.dirty.push(id);
+        true
+    }
+
+    pub(crate) fn set_next(&mut self, id: ChunkId, next: ChunkId) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        chunk.next = next;
+        true
+    }
+
+    pub(crate) fn set_structure_epoch(&mut self, id: ChunkId, epoch: u32) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.structure_epoch = epoch;
+        }
+    }
+
+    pub(crate) fn set_glyph_atlas_epoch(&mut self, id: ChunkId, epoch: u32) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.glyph_atlas_epoch = epoch;
+        }
+    }
+
+    pub(crate) fn set_flags(&mut self, id: ChunkId, flags: u32) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.flags = flags;
+        }
+    }
+
+    pub(crate) fn set_baked_scale(&mut self, id: ChunkId, scale: f32) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.baked_scale = scale;
+        }
+    }
+
+    pub(crate) fn set_canvas_generation(&mut self, id: ChunkId, generation: u32) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.canvas_generation = generation;
+        }
+    }
+
+    pub(crate) fn set_op_count(&mut self, id: ChunkId, count: usize) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.op_count = u8::try_from(count).unwrap_or(u8::MAX);
+        }
+    }
+
+    pub(crate) fn release_chunk(&mut self, id: ChunkId) {
+        let Some(chunk) = self.get(id) else {
+            return;
+        };
+        let generation = chunk.generation;
+        let slot = id.slot() as usize;
+        self.slots[slot] = Chunk::default();
+        self.live[slot] = false;
+        self.generations[slot] = generation.wrapping_add(1).max(1);
+        self.live_count = self.live_count.saturating_sub(1);
+        self.pending_free.push((self.frame, id.slot()));
         self.geometry_chunks.remove(&id);
     }
 
-    pub(crate) fn set_lane_geometry_chunk(
-        &mut self,
-        lane: LaneId,
-        chunk: Option<(crate::paint::geometry::GeometryId, u32)>,
-    ) {
+    pub(crate) fn remove_now(&mut self, id: ChunkId) {
+        if self.get(id).is_none() {
+            return;
+        }
+        let slot = id.slot() as usize;
+        let generation = self.generations[slot];
+        self.slots[slot] = Chunk::default();
+        self.live[slot] = false;
+        self.generations[slot] = generation.wrapping_add(1).max(1);
+        self.live_count = self.live_count.saturating_sub(1);
+        self.geometry_chunks.remove(&id);
+    }
+
+    pub(crate) fn install(&mut self, id: ChunkId, mut chunk: Chunk) {
+        let slot = id.slot() as usize;
+        if self.slots.len() <= slot {
+            self.slots.resize_with(slot + 1, Chunk::default);
+            self.generations.resize(slot + 1, 0);
+            self.live.resize(slot + 1, false);
+        }
+        chunk.generation = id.generation;
+        let was_live = self.live[slot] && self.generations[slot] == id.generation;
+        self.slots[slot] = chunk;
+        self.generations[slot] = id.generation;
+        self.live[slot] = true;
+        if !was_live {
+            self.live_count += 1;
+        }
+    }
+
+    pub(crate) fn clear_live(&mut self) {
+        for index in 0..self.slots.len() {
+            if self.live[index] {
+                self.live[index] = false;
+                self.generations[index] = self.generations[index].wrapping_add(1).max(1);
+                self.slots[index] = Chunk::default();
+            }
+        }
+        self.live_count = 0;
+        self.free.clear();
+        self.pending_free.clear();
+        self.dirty.clear();
+        self.dirty_complete = true;
+        self.geometry_chunks.clear();
+    }
+
+    pub(crate) fn get(&self, id: ChunkId) -> Option<&Chunk> {
+        if id.is_none() {
+            return None;
+        }
+        let slot = id.slot() as usize;
+        if !self.live.get(slot).copied().unwrap_or(false)
+            || self.generations.get(slot).copied() != Some(id.generation)
+        {
+            return None;
+        }
+        self.slots.get(slot)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
+        if id.is_none() {
+            return None;
+        }
+        let slot = id.slot() as usize;
+        if !self.live.get(slot).copied().unwrap_or(false)
+            || self.generations.get(slot).copied() != Some(id.generation)
+        {
+            return None;
+        }
+        self.slots.get_mut(slot)
+    }
+
+    pub(crate) fn chain(&self, head: ChunkId) -> impl Iterator<Item = ChunkId> + '_ {
+        std::iter::successors(Some(head).filter(|id| !id.is_none()), move |id| {
+            let next = self.get(*id)?.next;
+            (!next.is_none()).then_some(next)
+        })
+    }
+
+    pub(crate) fn chunk_state(&self, id: ChunkId) -> Option<(u32, &[Primitive])> {
+        self.get(id).map(|chunk| (chunk.version, &*chunk.payload))
+    }
+
+    pub fn chunk_primitives(&self, id: ChunkId) -> Option<&[Primitive]> {
+        self.get(id).map(|chunk| &*chunk.payload)
+    }
+
+    pub(crate) fn chunk_scroll(&self, id: ChunkId) -> u32 {
+        self.get(id).map_or(0, |chunk| u32::from(chunk.scroll))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_chunk_scroll(&mut self, id: ChunkId, slot: u32) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        let slot = u16::try_from(slot).unwrap_or(u16::MAX);
+        if chunk.scroll != slot {
+            chunk.scroll = slot;
+            chunk.version = chunk.version.wrapping_add(1);
+            self.dirty.push(id);
+        }
+        true
+    }
+
+    pub(crate) fn set_chunk_geometry(&mut self, id: ChunkId, chunk: Option<(GeometryId, u32)>) {
         match chunk {
             Some(chunk) => {
-                self.geometry_chunks.insert(lane, chunk);
+                self.geometry_chunks.insert(id, chunk);
             }
             None => {
-                self.geometry_chunks.remove(&lane);
+                self.geometry_chunks.remove(&id);
             }
         }
     }
 
-    #[must_use]
-    pub(crate) fn lane_geometry_chunk(
-        &self,
-        lane: LaneId,
-    ) -> Option<(crate::paint::geometry::GeometryId, u32)> {
-        self.geometry_chunks.get(&lane).copied()
+    pub(crate) fn chunk_geometry(&self, id: ChunkId) -> Option<(GeometryId, u32)> {
+        self.geometry_chunks.get(&id).copied()
     }
 
-    #[must_use]
-    pub fn push(&mut self, lane: LaneId, primitive: Primitive) -> bool {
-        match self.lanes.get_mut(lane) {
-            Some(target) => {
-                target.push(primitive);
-                self.dirty.push(lane);
-                true
-            }
-            None => false,
-        }
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, id: ChunkId, primitive: Primitive) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        let mut primitives = chunk.payload.to_vec();
+        primitives.push(primitive);
+        chunk.payload = Arc::from(primitives);
+        chunk.version = chunk.version.wrapping_add(1);
+        self.dirty.push(id);
+        true
     }
 
-    pub fn clear_frame(&mut self) {
-        self.geometry_chunks.clear();
-        for lane in self.lanes.values_mut() {
-            lane.clear();
-        }
-        self.dirty_complete = false;
+    #[cfg(test)]
+    pub(crate) fn clear_chunk(&mut self, id: ChunkId) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        chunk.payload = Arc::from([]);
+        chunk.version = chunk.version.wrapping_add(1);
+        self.dirty.push(id);
+        true
     }
 
-    #[must_use]
-    pub fn clear_lane(&mut self, id: LaneId) -> bool {
-        match self.lanes.get_mut(id) {
-            Some(lane) => {
-                lane.clear();
-                self.dirty.push(id);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn take_dirty_lanes(&mut self, into: &mut Vec<LaneId>) -> bool {
+    pub(crate) fn take_dirty_chunks(&mut self, into: &mut Vec<ChunkId>) -> bool {
         std::mem::swap(into, &mut self.dirty);
         self.dirty.clear();
         let complete = self.dirty_complete;
@@ -222,7 +563,19 @@ impl Scene {
         complete
     }
 
-    pub fn set_order(&mut self, order: &[LaneId]) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn clear_frame(&mut self) {
+        self.geometry_chunks.clear();
+        for index in 0..self.slots.len() {
+            if self.live[index] {
+                self.slots[index].payload = Arc::from([]);
+                self.slots[index].version = self.slots[index].version.wrapping_add(1);
+            }
+        }
+        self.dirty_complete = false;
+    }
+
+    pub(crate) fn set_order(&mut self, order: &[ChunkId]) {
         if self.order == order {
             return;
         }
@@ -231,71 +584,72 @@ impl Scene {
         self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
-    pub fn clear_order(&mut self) {
+    pub(crate) fn clear_order(&mut self) {
         self.order.clear();
         self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
-    #[must_use]
+    pub(crate) fn order(&self) -> &[ChunkId] {
+        &self.order
+    }
+
     pub(crate) fn order_epoch(&self) -> u32 {
         self.order_epoch
     }
 
-    #[must_use]
-    pub fn lane_primitives(&self, id: LaneId) -> Option<&[Primitive]> {
-        self.lanes.get(id).map(Lane::primitives)
+    pub(crate) fn len(&self) -> usize {
+        self.live_count
     }
 
-    #[must_use]
-    pub(crate) fn lane_state(&self, id: LaneId) -> Option<(u32, &[Primitive])> {
-        self.lanes
-            .get(id)
-            .map(|lane| (lane.version(), lane.primitives()))
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
-    #[must_use]
-    pub fn lane_count(&self) -> usize {
-        self.lanes.len()
+    pub(crate) fn changed_chunks(&self) -> Option<&[ChunkId]> {
+        self.fast.then_some(self.changed.as_slice())
     }
 
-    #[must_use]
-    pub(crate) fn lane_scroll(&self, id: LaneId) -> u32 {
-        self.lanes.get(id).map_or(0, Lane::scroll)
+    pub(crate) fn apply(&mut self, delta: &crate::render::delta::SceneDelta) -> bool {
+        crate::render::delta::apply_delta(self, delta)
     }
 
-    #[must_use]
-    pub(crate) fn set_lane_scroll(&mut self, id: LaneId, slot: u32) -> bool {
-        match self.lanes.get_mut(id) {
-            Some(lane) => {
-                let before = lane.version();
-                lane.set_scroll(slot);
-                if lane.version() != before {
-                    self.dirty.push(id);
-                }
-                true
-            }
-            None => false,
+    pub(crate) fn begin_apply(&mut self, full: bool) {
+        self.changed.clear();
+        self.changed_epoch = self.changed_epoch.wrapping_add(1);
+        if self.changed_epoch == 0 {
+            self.changed_marks.fill(0);
+            self.changed_epoch = 1;
         }
+        self.fast = !full;
     }
 
-    #[must_use]
-    pub fn order(&self) -> &[LaneId] {
-        &self.order
+    pub(crate) fn mark_changed(&mut self, id: ChunkId) {
+        let slot = id.slot() as usize;
+        if self.changed_marks.len() <= slot {
+            self.changed_marks.resize(slot + 1, 0);
+        }
+        if self.changed_marks[slot] == self.changed_epoch {
+            return;
+        }
+        self.changed_marks[slot] = self.changed_epoch;
+        self.changed.push(id);
+    }
+
+    pub(crate) fn note_structural_change(&mut self) {
+        self.fast = false;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Primitive> + Clone + '_ {
         self.order
             .iter()
-            .filter_map(|id| self.lane_primitives(*id))
+            .filter_map(|id| self.chunk_primitives(*id))
             .flatten()
     }
 
-    #[must_use]
     pub fn primitive_count(&self) -> usize {
         self.iter().count()
     }
 
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.primitive_count() == 0
     }
@@ -303,7 +657,9 @@ impl Scene {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lane, LaneId, MAX_CLIP_DEPTH, Scene};
+    use std::sync::Arc;
+
+    use super::{ChunkId, ChunkStore, MAX_CLIP_DEPTH, PrimitiveBuffer, RenderSlot};
     use crate::{
         math::{LogicalPoint, LogicalRect, px},
         paint::{
@@ -359,69 +715,136 @@ mod tests {
         })
     }
 
-    fn kinds(scene: &Scene, id: LaneId) -> Vec<&'static str> {
-        scene
-            .lane_primitives(id)
-            .expect("lane 存在")
-            .iter()
-            .map(|primitive| match primitive {
-                Primitive::Quad(_) => "quad",
-                Primitive::Image(_) => "image",
-                Primitive::Shadow(_) => "shadow",
-                Primitive::Clip(_) => "clip",
-                _ => "other",
-            })
-            .collect()
+    #[test]
+    fn render_slot_defaults_to_no_chunks() {
+        let slot = RenderSlot::default();
+        assert!(slot.chunk_head.is_none());
+        assert_eq!(slot.own_chunks, 0);
+        assert_eq!(slot.subtree_chunks, 0);
+        assert_eq!(slot.order_pos, 0);
     }
 
     #[test]
-    fn new_lane_is_empty() {
-        let lane = Lane::new();
-        assert!(lane.is_empty());
-        assert!(lane.primitives().is_empty());
-        assert_eq!(lane.clip_depth(), 0);
+    fn chunk_and_render_slot_sizes_match_design() {
+        assert_eq!(std::mem::size_of::<super::Chunk>(), 104);
+        assert_eq!(std::mem::size_of::<RenderSlot>(), 48);
+        assert_eq!(std::mem::size_of::<ChunkId>(), 8);
     }
 
     #[test]
-    fn push_preserves_order() {
-        let mut lane = Lane::new();
-        lane.push(quad());
-        lane.push(image());
-        lane.push(shadow());
-        assert_eq!(lane.primitives().len(), 3);
-        assert!(!lane.is_empty());
-    }
-
-    #[test]
-    fn push_tracks_clip_depth() {
-        let mut lane = Lane::new();
-        lane.push(quad());
-        assert_eq!(lane.clip_depth(), 0);
-        lane.push(Primitive::Clip(ClipOp::Push(clip())));
-        assert_eq!(lane.clip_depth(), 1);
-        lane.push(Primitive::Clip(ClipOp::Pop));
-        assert_eq!(lane.clip_depth(), 0);
-        assert_eq!(lane.primitives().len(), 3);
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "assertion failed")]
-    fn pop_underflow_is_debug_assert() {
-        let mut lane = Lane::new();
-        lane.push(Primitive::Clip(ClipOp::Pop));
-    }
-
-    #[test]
-    fn depth_cap_is_not_enforced_on_the_lane() {
-        let mut lane = Lane::new();
-        for _ in 0..MAX_CLIP_DEPTH {
-            lane.push(Primitive::Clip(ClipOp::Push(clip())));
+    fn chunk_ids_are_dense_and_generation_bumps_on_reuse() {
+        let mut store = ChunkStore::empty();
+        let a = store.new_chunk();
+        let b = store.new_chunk();
+        let c = store.new_chunk();
+        assert_eq!((a.slot(), b.slot(), c.slot()), (0, 1, 2));
+        assert_eq!((a.generation(), b.generation()), (1, 1));
+        store.release_chunk(a);
+        assert!(store.chunk_primitives(a).is_none());
+        assert!(!store.push(a, quad()));
+        for _ in 0..3 {
+            store.begin_frame();
         }
-        assert_eq!(lane.clip_depth(), MAX_CLIP_DEPTH);
-        lane.push(Primitive::Clip(ClipOp::Push(clip())));
-        assert_eq!(lane.clip_depth(), MAX_CLIP_DEPTH + 1);
-        assert_eq!(lane.primitives().len(), usize::from(MAX_CLIP_DEPTH) + 1);
+        let fresh = store.new_chunk();
+        assert_eq!(fresh.slot(), a.slot());
+        assert_eq!(fresh.generation(), a.generation() + 1);
+        assert!(store.push(fresh, quad()));
+    }
+
+    #[test]
+    fn freed_chunks_are_not_reused_before_three_frames() {
+        let mut store = ChunkStore::empty();
+        let first = store.new_chunk();
+        store.release_chunk(first);
+        for _ in 0..2 {
+            store.begin_frame();
+        }
+        let not_yet = store.new_chunk();
+        assert_ne!(not_yet.slot(), first.slot());
+        store.release_chunk(not_yet);
+        store.begin_frame();
+        let reused = store.new_chunk();
+        assert_eq!(reused.slot(), first.slot());
+    }
+
+    #[test]
+    fn push_appends_and_versions_advance() {
+        let mut store = ChunkStore::empty();
+        let chunk = store.new_chunk();
+        let initial = store.chunk_state(chunk).expect("chunk").0;
+        assert!(store.push(chunk, quad()));
+        assert!(store.push(chunk, image()));
+        assert!(store.push(chunk, shadow()));
+        assert_eq!(
+            store.chunk_primitives(chunk).map(<[Primitive]>::len),
+            Some(3)
+        );
+        assert_ne!(store.chunk_state(chunk).expect("chunk").0, initial);
+        assert!(store.set_chunk_scroll(chunk, 7));
+        assert_eq!(store.chunk_scroll(chunk), 7);
+        assert!(store.clear_chunk(chunk));
+        assert_eq!(
+            store.chunk_primitives(chunk).map(<[Primitive]>::len),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn order_epoch_advances_only_when_the_order_changes() {
+        let mut store = ChunkStore::empty();
+        assert_eq!(store.order_epoch(), 0);
+        let a = store.new_chunk();
+        store.set_order(&[a]);
+        assert_eq!(store.order_epoch(), 1);
+        store.set_order(&[a]);
+        assert_eq!(store.order_epoch(), 1);
+        store.set_order(&[]);
+        assert_eq!(store.order_epoch(), 2);
+        store.clear_order();
+        assert_eq!(store.order_epoch(), 3);
+    }
+
+    #[test]
+    fn iter_follows_order_and_skips_stale_ids() {
+        let mut store = ChunkStore::empty();
+        let a = store.new_chunk();
+        let b = store.new_chunk();
+        assert!(store.push(a, quad()));
+        assert!(store.push(b, shadow()));
+        store.set_order(&[b, a]);
+        assert_eq!(store.primitive_count(), 2);
+        let first = store.iter().next().expect("primitive");
+        assert!(matches!(first, Primitive::Shadow(_)));
+        store.release_chunk(a);
+        store.set_order(&[b, a]);
+        assert_eq!(store.primitive_count(), 1);
+    }
+
+    #[test]
+    fn clear_frame_keeps_slots_and_resets_payloads() {
+        let mut store = ChunkStore::empty();
+        let a = store.new_chunk();
+        assert!(store.push(a, quad()));
+        let version = store.chunk_state(a).expect("chunk").0;
+        store.clear_frame();
+        assert_eq!(store.chunk_primitives(a).map(<[Primitive]>::len), Some(0));
+        assert_ne!(store.chunk_state(a).expect("chunk").0, version);
+        assert_eq!(store.len(), 1);
+        assert!(store.push(a, quad()));
+    }
+
+    #[test]
+    fn primitive_buffer_tracks_clip_depth() {
+        let mut buffer = PrimitiveBuffer::new();
+        buffer.push(quad());
+        buffer.push(Primitive::Clip(ClipOp::Push(clip())));
+        assert_eq!(buffer.clip_depth(), 1);
+        buffer.push(Primitive::Clip(ClipOp::Pop));
+        assert_eq!(buffer.clip_depth(), 0);
+        assert_eq!(buffer.primitives().len(), 3);
+        buffer.clear();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.clip_depth(), 0);
     }
 
     #[test]
@@ -431,219 +854,16 @@ mod tests {
     }
 
     #[test]
-    fn scene_empty_is_empty() {
-        let scene = Scene::empty();
-
-        assert_eq!(scene.lane_count(), 0);
-        assert!(scene.order().is_empty());
-        assert!(scene.is_empty());
-        assert_eq!(scene.primitive_count(), 0);
-    }
-
-    #[test]
-    fn new_lane_ids_are_distinct_and_dense() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
-        let c = scene.new_lane();
-
-        assert_eq!(
-            (a.index(), b.index(), c.index()),
-            (0, 1, 2),
-            "lane 槽位必须稠密"
-        );
-        assert_eq!((a.generation(), b.generation()), (1, 1));
-        assert_eq!(scene.lane_count(), 3);
-    }
-
-    #[test]
-    fn release_then_reuse_bumps_generation() {
-        let mut scene = Scene::empty();
-        let old = scene.new_lane();
-        scene.release_lane(old);
-        assert!(scene.lane_primitives(old).is_none());
-        assert!(!scene.push(old, quad()), "陈旧句柄必须拒绝写入");
-
-        let new = scene.new_lane();
-        assert_eq!(new.index(), old.index());
-        assert_eq!(new.generation(), old.generation() + 1);
-        assert!(scene.push(new, quad()));
-        assert_eq!(scene.lane_primitives(new).map(<[Primitive]>::len), Some(1));
-    }
-
-    #[test]
-    fn push_appends_in_order_to_one_lane() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
-
-        assert!(scene.push(a, quad()));
-        assert!(scene.push(a, image()));
-        assert!(scene.push(a, shadow()));
-        assert!(scene.push(b, quad()));
-
-        assert_eq!(kinds(&scene, a), ["quad", "image", "shadow"]);
-        assert_eq!(scene.lane_primitives(b).map(<[Primitive]>::len), Some(1));
-    }
-
-    #[test]
-    fn push_tracks_clip_depth_via_lane() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        assert!(scene.push(a, quad()));
-        assert!(scene.push(a, Primitive::Clip(ClipOp::Push(clip()))));
-        assert!(scene.push(a, Primitive::Clip(ClipOp::Pop)));
-
-        assert_eq!(kinds(&scene, a), ["quad", "clip", "clip"]);
-        scene.set_order(&[a]);
-        assert_eq!(scene.primitive_count(), 3);
-    }
-
-    #[test]
-    fn order_epoch_advances_only_when_the_order_changes() {
-        let mut scene = Scene::empty();
-        assert_eq!(scene.order_epoch(), 0);
-        let a = scene.new_lane();
-        scene.set_order(&[a]);
-        assert_eq!(scene.order_epoch(), 1);
-        scene.set_order(&[a]);
-        assert_eq!(scene.order_epoch(), 1, "相同内容不得推进 epoch");
-        scene.set_order(&[]);
-        assert_eq!(scene.order_epoch(), 2);
-        scene.clear_order();
-        assert_eq!(scene.order_epoch(), 3);
-    }
-
-    #[test]
-    fn set_order_controls_iter() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
-        assert!(scene.push(a, quad()));
-        assert!(scene.push(a, image()));
-        assert!(scene.push(b, shadow()));
-        assert!(scene.push(b, quad()));
-
-        scene.set_order(&[b, a]);
-        assert_eq!(scene.order(), &[b, a]);
-        assert_eq!(scene.primitive_count(), 4);
-        let first = scene.iter().next().expect("至少一个图元");
-        assert!(
-            matches!(first, Primitive::Shadow(_)),
-            "b 的 lane 必须排在前"
-        );
-
-        scene.clear_order();
-        assert!(scene.iter().next().is_none());
-        assert_eq!(scene.primitive_count(), 0);
-    }
-
-    #[test]
-    fn iter_skips_stale_lane_ids() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        assert!(scene.push(a, quad()));
-        scene.set_order(&[a, a]);
-        scene.release_lane(a);
-
-        assert_eq!(
-            scene.primitive_count(),
-            0,
-            "陈旧 lane id 必须被静默跳过而不是 panic"
-        );
-        assert!(scene.iter().next().is_none());
-    }
-
-    #[test]
-    fn clear_frame_keeps_lanes_and_capacity() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        assert!(scene.push(a, quad()));
-        assert!(scene.push(a, image()));
-        assert!(scene.push(a, shadow()));
-
-        scene.clear_frame();
-        assert!(scene.is_empty());
-        assert_eq!(scene.lane_count(), 1, "分配必须保留");
-        assert_eq!(scene.lane_primitives(a).map(<[Primitive]>::len), Some(0));
-        assert!(scene.push(a, quad()), "清空后同一 lane 必须可再次写入");
-    }
-
-    #[test]
-    fn clear_frame_resets_clip_depth() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        for _ in 0..MAX_CLIP_DEPTH {
-            assert!(scene.push(a, Primitive::Clip(ClipOp::Push(clip()))));
-        }
-        scene.clear_frame();
-        for _ in 0..MAX_CLIP_DEPTH {
-            assert!(scene.push(a, Primitive::Clip(ClipOp::Push(clip()))));
-        }
-        assert_eq!(scene.lane_primitives(a).map(<[Primitive]>::len), Some(8));
-    }
-
-    #[test]
-    fn clear_lane_keeps_capacity_and_resets_clip_depth() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        for _ in 0..MAX_CLIP_DEPTH {
-            assert!(scene.push(a, Primitive::Clip(ClipOp::Push(clip()))));
-        }
-        assert!(scene.clear_lane(a));
-        assert_eq!(scene.lane_primitives(a).map(<[Primitive]>::len), Some(0));
-        for _ in 0..MAX_CLIP_DEPTH {
-            assert!(scene.push(a, Primitive::Clip(ClipOp::Push(clip()))));
-        }
-    }
-
-    #[test]
-    fn clear_lane_stale_is_false() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        scene.release_lane(a);
-        assert!(!scene.clear_lane(a), "陈旧句柄必须返回 false 而不是 panic");
-    }
-
-    #[test]
-    fn order_keeps_empty_lanes() {
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
-        assert!(scene.push(b, quad()));
-        scene.set_order(&[a, b]);
-        assert_eq!(scene.order(), &[a, b], "空 lane 保留在绘制序里");
-        assert_eq!(scene.primitive_count(), 1, "空 lane 不贡献图元");
-        assert!(!scene.is_empty());
-    }
-
-    #[test]
-    fn lane_version_advances_on_every_content_mutation() {
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
-        let version = |scene: &Scene| scene.lane_state(lane).map(|(version, _)| version);
-        let initial = version(&scene).expect("lane 存在");
-
-        assert!(scene.push(lane, quad()));
-        let after_push = version(&scene).expect("lane 存在");
-        assert_ne!(after_push, initial, "push 必须推进版本");
-
-        assert!(scene.clear_lane(lane));
-        let after_clear = version(&scene).expect("lane 存在");
-        assert_ne!(after_clear, after_push, "clear_lane 必须推进版本");
-
-        assert!(scene.push(lane, quad()));
-        scene.clear_frame();
-        assert_ne!(
-            version(&scene).expect("lane 存在"),
-            after_clear,
-            "clear_frame 必须推进版本"
-        );
-
-        scene.release_lane(lane);
-        assert!(
-            version(&scene).is_none(),
-            "释放之后版本查询给 None（陈旧句柄不得命中复用判据）"
-        );
+    fn chunk_payload_is_shared_zero_copy() {
+        let mut store = ChunkStore::empty();
+        let chunk = store.new_chunk();
+        assert!(store.push(chunk, quad()));
+        let payload = store.get(chunk).expect("chunk").payload.clone();
+        assert_eq!(Arc::strong_count(&payload), 2);
+        assert!(Arc::ptr_eq(
+            &payload,
+            &store.get(chunk).expect("chunk").payload
+        ));
+        let _ = ChunkId::for_test(0, 1);
     }
 }

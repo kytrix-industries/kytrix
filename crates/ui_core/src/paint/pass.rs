@@ -3,7 +3,7 @@ use std::{rc::Rc, sync::Arc};
 use smallvec::SmallVec;
 
 #[cfg(feature = "test-support")]
-use crate::test_support::record::{LaneOutcome, LanePaintEntry, PaintLog};
+use crate::test_support::record::{ChunkOutcome, ChunkPaintEntry, PaintLog};
 use crate::{
     error::EngineError,
     focus::visible::FocusPaint,
@@ -23,7 +23,7 @@ use crate::{
             CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphQuad, GlyphRun, Gradient, Image,
             PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
         },
-        scene::{LaneId, Scene},
+        scene::ChunkId,
         style::{Clip, PaintSpec, StylePatch},
     },
     render::damage::{DamageAccumulator, DamageSummary},
@@ -34,15 +34,13 @@ use crate::{
 pub(crate) struct PaintPass<'a> {
     pub tree: &'a mut NodeTree,
     pub geometry: &'a crate::paint::geometry_store::GeometryStore,
-    pub scene: &'a mut Scene,
     pub damage: &'a mut DamageAccumulator,
     pub scale: DevicePixelRatio,
     pub frame: DeviceRect,
-    pub order: &'a mut Vec<LaneId>,
     pub order_dirty: bool,
     pub structure_changed: bool,
     pub structure: &'a [NodeId],
-    pub removed_lanes: &'a mut Vec<LaneId>,
+    pub removed_chunks: &'a mut Vec<ChunkId>,
     pub focus: FocusPaint,
     pub atlases: Option<crate::window::canvas_text::GlyphAtlases>,
     pub resources: Option<&'a ResourceCache>,
@@ -75,7 +73,7 @@ pub(crate) struct PaintReport {
     #[cfg(feature = "test-support")]
     pub instances: usize,
     #[cfg(feature = "test-support")]
-    pub encoded_lanes: usize,
+    pub encoded_chunks: usize,
     #[cfg(feature = "test-support")]
     pub reused_segments: usize,
     #[cfg(feature = "test-support")]
@@ -110,10 +108,9 @@ impl PaintPass<'_> {
         let order_dirty = self.order_dirty;
         let structure_changed = self.structure_changed;
         let structure = self.structure;
-        let removed_lanes = &mut *self.removed_lanes;
-        let scene = &mut *self.scene;
+        let removed_chunks = &mut *self.removed_chunks;
         let damage = &mut *self.damage;
-        let order = &mut *self.order;
+        let mut order: Vec<ChunkId> = Vec::new();
         let scroll_slots = &mut *self.scroll_slots;
         let scroll_slot_nodes = &mut *self.scroll_slot_nodes;
         let scale = self.scale;
@@ -121,7 +118,6 @@ impl PaintPass<'_> {
         #[cfg(feature = "test-support")]
         let log = std::mem::take(&mut self.log);
         if mode.is_full() {
-            order.clear();
             tree.begin_full_scroll_slots();
             scroll_slots.clear();
             scroll_slots.push((
@@ -133,11 +129,10 @@ impl PaintPass<'_> {
         let mut context = PaintContext {
             geometry: self.geometry,
             tree,
-            scene,
             damage,
             scale,
             mode,
-            order,
+            order: &mut order,
             scroll_slots,
             scroll_slot_nodes,
             focus: self.focus,
@@ -153,12 +148,13 @@ impl PaintPass<'_> {
             rebuilt: 0,
             visited: 0,
             emitted: 0,
-            lanes_created: 0,
-            lanes_cleared: 0,
+            chunks_created: 0,
+            chunks_cleared: 0,
             order_touched: Vec::new(),
             order_splice_roots: 0,
-            released_lanes: SmallVec::new(),
-            removed_lanes: SmallVec::new(),
+            released_chunks: SmallVec::new(),
+            removed_chunks: SmallVec::new(),
+            chunk_scratch: Vec::new(),
             baked_scratch: SmallVec::new(),
             rebuild_scratch: SmallVec::new(),
         };
@@ -185,21 +181,15 @@ impl PaintPass<'_> {
         }
         let order_rebuilt = match context.mode {
             PaintMode::Full => {
-                context.scene.set_order(context.order);
+                context.tree.set_order(context.order);
                 false
             }
             PaintMode::Incremental => {
                 perf_guard!(Order);
-                let rebuilt = context.apply_order_work(
-                    structure,
-                    order_dirty,
-                    structure_changed,
-                    removed_lanes,
-                );
-                removed_lanes.extend(context.removed_lanes.iter().copied());
-                rebuilt
+                context.apply_order_work(structure, order_dirty, structure_changed, removed_chunks)
             }
         };
+        removed_chunks.extend(context.removed_chunks.iter().copied());
         context
             .tree
             .note_order_splice_roots(context.order_splice_roots);
@@ -216,11 +206,11 @@ impl PaintPass<'_> {
         crate::perf::note_order_work(
             context.order_splice_roots,
             context.order_touched.len(),
-            context.released_lanes.len(),
+            context.released_chunks.len(),
             order_rebuilt,
         );
         #[cfg(feature = "perf-probe")]
-        crate::perf::note_paint_lanes(context.lanes_created, context.lanes_cleared);
+        crate::perf::note_paint_chunks(context.chunks_created, context.chunks_cleared);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_text_stale(context.stale_text.len());
         Ok(PaintReport {
@@ -233,7 +223,7 @@ impl PaintPass<'_> {
             #[cfg(feature = "test-support")]
             instances: 0,
             #[cfg(feature = "test-support")]
-            encoded_lanes: 0,
+            encoded_chunks: 0,
             #[cfg(feature = "test-support")]
             reused_segments: 0,
             #[cfg(feature = "test-support")]
@@ -255,11 +245,10 @@ impl PaintPass<'_> {
 struct PaintContext<'a> {
     geometry: &'a crate::paint::geometry_store::GeometryStore,
     tree: &'a mut NodeTree,
-    scene: &'a mut Scene,
     damage: &'a mut DamageAccumulator,
     scale: DevicePixelRatio,
     mode: PaintMode,
-    order: &'a mut Vec<LaneId>,
+    order: &'a mut Vec<ChunkId>,
     scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
     scroll_slot_nodes: &'a mut Vec<NodeId>,
     focus: FocusPaint,
@@ -275,12 +264,13 @@ struct PaintContext<'a> {
     rebuilt: usize,
     visited: usize,
     emitted: usize,
-    lanes_created: usize,
-    lanes_cleared: usize,
+    chunks_created: usize,
+    chunks_cleared: usize,
     order_touched: Vec<NodeId>,
     order_splice_roots: usize,
-    released_lanes: SmallVec<[LaneId; 8]>,
-    removed_lanes: SmallVec<[LaneId; 8]>,
+    released_chunks: SmallVec<[ChunkId; 8]>,
+    removed_chunks: SmallVec<[ChunkId; 8]>,
+    chunk_scratch: Vec<Primitive>,
     baked_scratch: SmallVec<[crate::node::tree::BakedGeometryChunk; 2]>,
     rebuild_scratch: SmallVec<[bool; 8]>,
 }
@@ -710,8 +700,8 @@ fn paint_node_emit(
     };
     let reusable = state.reusable
         && state
-            .lane
-            .is_none_or(|lane| context.scene.lane_scroll(lane) == node_slot);
+            .chunk_head
+            .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
     if let Some(geometry) = state.geometry {
         let node = context.tree.id_of_slot(slot);
         context.emitted += 1;
@@ -727,28 +717,31 @@ fn paint_node_emit(
         )?;
     } else if reusable {
         if context.mode.is_full()
-            && let Some(lane) = state.lane
+            && let Some(head) = state.chunk_head
         {
-            context.order.push(lane);
+            for chunk in context.tree.chunks.chain(head) {
+                context.order.push(chunk);
+            }
         }
         #[cfg(feature = "test-support")]
-        if let Some(lane) = state.lane {
+        if let Some(chunk) = state.chunk_head {
             let node = context.tree.id_of_slot(slot);
             let primitives = context
-                .scene
-                .lane_primitives(lane)
+                .tree
+                .chunks
+                .chunk_primitives(chunk)
                 .map_or(0, <[Primitive]>::len);
-            context.log.lanes.push(LanePaintEntry {
-                lane,
+            context.log.chunks.push(ChunkPaintEntry {
+                chunk,
                 node,
-                outcome: LaneOutcome::Reused,
+                outcome: ChunkOutcome::Reused,
                 primitives,
             });
         }
     } else {
         let node = context.tree.id_of_slot(slot);
         context.emitted += 1;
-        rebuild_lane(
+        rebuild_chunk(
             context,
             node,
             clip,
@@ -889,12 +882,13 @@ impl PaintContext<'_> {
         }
     }
 
-    fn release_lane(&mut self, lane: LaneId, published: bool) {
-        self.scene.release_lane(lane);
+    fn release_chunk(&mut self, node: NodeId, id: ChunkId, published: bool) {
+        let _ = self.tree.detach_chunk(node, id);
+        self.tree.chunks.release_chunk(id);
         if !self.mode.is_full() {
-            self.released_lanes.push(lane);
+            self.released_chunks.push(id);
             if published {
-                self.removed_lanes.push(lane);
+                self.removed_chunks.push(id);
             }
         }
     }
@@ -904,301 +898,23 @@ impl PaintContext<'_> {
         structure: &[NodeId],
         order_dirty: bool,
         structure_changed: bool,
-        removed: &[LaneId],
+        removed: &[ChunkId],
     ) -> bool {
         if self.order_touched.is_empty()
-            && self.released_lanes.is_empty()
+            && self.released_chunks.is_empty()
             && removed.is_empty()
             && !order_dirty
             && !structure_changed
+            && structure.is_empty()
         {
             return false;
         }
-        if self.splice_order(structure, order_dirty, structure_changed, removed) {
-            self.scene.set_order(self.order);
-            self.tree.note_order_rebuild();
-            true
-        } else {
-            false
-        }
+        self.order_splice_roots = 0;
+        let rebuilt = self.tree.rebuild_render_order();
+        self.tree.set_order(&rebuilt);
+        self.tree.note_order_rebuild();
+        true
     }
-
-    fn splice_order(
-        &mut self,
-        structure: &[NodeId],
-        order_dirty: bool,
-        structure_changed: bool,
-        removed: &[LaneId],
-    ) -> bool {
-        let Self {
-            tree,
-            order,
-            order_touched,
-            released_lanes,
-            order_splice_roots,
-            ..
-        } = self;
-        let tree: &mut NodeTree = tree;
-        let order: &mut Vec<LaneId> = order;
-        let touched: &[NodeId] = order_touched;
-        let released: &[LaneId] = released_lanes;
-        let order_splice_roots: &mut usize = order_splice_roots;
-        let mut changed = false;
-        if !released.is_empty() || !removed.is_empty() {
-            let mut stale: ahash::HashSet<LaneId> = ahash::HashSet::default();
-            stale.reserve(released.len() + removed.len());
-            stale.extend(released.iter().copied());
-            stale.extend(removed.iter().copied());
-            let before = order.len();
-            order.retain(|lane| !stale.contains(lane));
-            changed = order.len() != before;
-        }
-        let mut roots: Vec<NodeId> = Vec::with_capacity(structure.len() + touched.len());
-        if order_dirty || structure_changed {
-            if structure.is_empty() {
-                rebuild_order_only(tree, order);
-                return true;
-            }
-            roots.extend(structure.iter().copied());
-        }
-        roots.extend(touched.iter().copied());
-        roots.retain(|node| tree.get(*node).is_ok());
-        dedupe_topmost(tree, &mut roots);
-        if roots.is_empty() {
-            return changed;
-        }
-        let mut lane_lists: Vec<Vec<LaneId>> = Vec::with_capacity(roots.len());
-        for root in &roots {
-            let mut lanes = Vec::new();
-            collect_order_lanes(tree, *root, &mut lanes);
-            lane_lists.push(lanes);
-        }
-        let lane_total: usize = lane_lists.iter().map(Vec::len).sum();
-        if lane_total > (order.len() / 8).max(64) {
-            rebuild_order_only(tree, order);
-            return true;
-        }
-        *order_splice_roots = roots.len();
-        let max_slot = lane_lists
-            .iter()
-            .flatten()
-            .chain(order.iter())
-            .map(|lane| lane.slot() as usize)
-            .max()
-            .map_or(0, |slot| slot + 1);
-        let mut owner: Vec<u32> = vec![0; max_slot];
-        let mut owner_generation: Vec<u32> = vec![0; max_slot];
-        for (index, lanes) in lane_lists.iter().enumerate() {
-            for lane in lanes {
-                let slot = lane.slot() as usize;
-                if slot < max_slot {
-                    owner[slot] = index as u32 + 1;
-                    owner_generation[slot] = lane.generation();
-                }
-            }
-        }
-        let mut spans: Vec<Option<(usize, usize)>> = vec![None; roots.len()];
-        let mut counts: Vec<usize> = vec![0; roots.len()];
-        for (position, lane) in order.iter().enumerate() {
-            let slot = lane.slot() as usize;
-            if slot >= max_slot || owner_generation[slot] != lane.generation() {
-                continue;
-            }
-            let plus = owner[slot];
-            if plus == 0 {
-                continue;
-            }
-            let index = plus as usize - 1;
-            counts[index] += 1;
-            spans[index] = Some(match spans[index] {
-                Some((start, _)) => (start, position),
-                None => (position, position),
-            });
-        }
-        let mut intervals: Vec<(usize, usize, usize)> = Vec::new();
-        let mut insertions: Vec<usize> = Vec::new();
-        for index in 0..roots.len() {
-            match spans[index] {
-                Some((start, end)) => {
-                    if end + 1 - start != counts[index] {
-                        rebuild_order_only(tree, order);
-                        return true;
-                    }
-                    intervals.push((start, end, index));
-                }
-                None => {
-                    if !lane_lists[index].is_empty() {
-                        insertions.push(index);
-                    }
-                }
-            }
-        }
-        intervals.sort_by_key(|(start, _, _)| *start);
-        for pair in intervals.windows(2) {
-            if pair[0].1 >= pair[1].0 {
-                rebuild_order_only(tree, order);
-                return true;
-            }
-        }
-        if !intervals.is_empty() {
-            let mut capacity = order.len() as isize;
-            for (start, end, index) in &intervals {
-                capacity += lane_lists[*index].len() as isize - (end + 1 - start) as isize;
-            }
-            let mut rebuilt: Vec<LaneId> = Vec::with_capacity(capacity.max(0) as usize);
-            let mut cursor = 0;
-            for (start, end, index) in &intervals {
-                rebuilt.extend_from_slice(&order[cursor..*start]);
-                rebuilt.extend_from_slice(&lane_lists[*index]);
-                cursor = end + 1;
-            }
-            rebuilt.extend_from_slice(&order[cursor..]);
-            if rebuilt != *order {
-                *order = rebuilt;
-                changed = true;
-            }
-        }
-        if !insertions.is_empty() {
-            insertions.sort_by(|a, b| pre_order_cmp(tree, roots[*b], roots[*a]));
-            for index in insertions {
-                let position = insertion_position(tree, order, roots[index]);
-                order.splice(position..position, lane_lists[index].iter().copied());
-                changed = true;
-            }
-        }
-        changed
-    }
-}
-
-fn node_hidden(target: &crate::node::tree::Node) -> bool {
-    matches!(target.style().inner().display, taffy::style::Display::None)
-        || target.style_patch().visible == Some(false)
-}
-
-fn collect_order_lanes(tree: &NodeTree, root: NodeId, out: &mut Vec<LaneId>) {
-    let mut stack: SmallVec<[NodeId; 32]> = SmallVec::new();
-    stack.push(root);
-    while let Some(node) = stack.pop() {
-        let Ok(target) = tree.get(node) else {
-            continue;
-        };
-        if node_hidden(target) {
-            continue;
-        }
-        out.extend(target.lanes().iter().copied());
-        for child in tree.children_ids(node).rev() {
-            stack.push(child);
-        }
-    }
-}
-
-fn dedupe_topmost(tree: &mut NodeTree, roots: &mut Vec<NodeId>) {
-    tree.begin_order_marks();
-    let mut unique: Vec<NodeId> = Vec::with_capacity(roots.len());
-    for root in roots.iter().copied() {
-        if tree.mark_order_node(root) {
-            unique.push(root);
-        }
-    }
-    let mut kept: Vec<NodeId> = Vec::with_capacity(unique.len());
-    for root in unique {
-        let mut cursor = tree.parent(root);
-        let mut covered = false;
-        while let Some(current) = cursor {
-            if tree.order_node_marked(current) {
-                covered = true;
-                break;
-            }
-            cursor = tree.parent(current);
-        }
-        if !covered {
-            kept.push(root);
-        }
-    }
-    *roots = kept;
-}
-
-fn pre_order_cmp(tree: &NodeTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if a == b {
-        return Ordering::Equal;
-    }
-    let mut path_a: SmallVec<[NodeId; 32]> = SmallVec::new();
-    let mut cursor = Some(a);
-    while let Some(node) = cursor {
-        path_a.push(node);
-        cursor = tree.parent(node);
-    }
-    path_a.reverse();
-    let mut path_b: SmallVec<[NodeId; 32]> = SmallVec::new();
-    let mut cursor = Some(b);
-    while let Some(node) = cursor {
-        path_b.push(node);
-        cursor = tree.parent(node);
-    }
-    path_b.reverse();
-    let common = path_a
-        .iter()
-        .zip(path_b.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    if common == path_a.len() {
-        return Ordering::Less;
-    }
-    if common == path_b.len() {
-        return Ordering::Greater;
-    }
-    let parent = path_a[common - 1];
-    let index_a = tree
-        .children_ids(parent)
-        .position(|child| child == path_a[common])
-        .unwrap_or(0);
-    let index_b = tree
-        .children_ids(parent)
-        .position(|child| child == path_b[common])
-        .unwrap_or(0);
-    index_a.cmp(&index_b)
-}
-
-fn insertion_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> usize {
-    let mut cursor = root;
-    loop {
-        let Some(parent) = tree.parent(cursor) else {
-            return order.len();
-        };
-        let children = tree.children(parent);
-        let Some(index) = children
-            .iter()
-            .position(|child| tree.id_of_slot(*child) == cursor)
-        else {
-            return order.len();
-        };
-        for sibling in &children[index + 1..] {
-            if let Some(position) = first_lane_position(tree, order, tree.id_of_slot(*sibling)) {
-                return position;
-            }
-        }
-        cursor = parent;
-    }
-}
-
-fn first_lane_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> Option<usize> {
-    let mut stack: SmallVec<[NodeId; 32]> = SmallVec::new();
-    stack.push(root);
-    while let Some(node) = stack.pop() {
-        let Ok(target) = tree.get(node) else {
-            continue;
-        };
-        for lane in target.lanes() {
-            if let Some(position) = order.iter().position(|entry| entry == lane) {
-                return Some(position);
-            }
-        }
-        for child in tree.children_ids(node).rev() {
-            stack.push(child);
-        }
-    }
-    None
 }
 
 fn scroll_slot_for(
@@ -1234,18 +950,13 @@ fn scroll_slot_for(
     cached
 }
 
-pub(crate) fn rebuild_order_only(tree: &NodeTree, order: &mut Vec<LaneId>) {
-    order.clear();
-    collect_order_lanes(tree, tree.root(), order);
-}
-
 fn hide_subtree(
     context: &mut PaintContext<'_>,
     node: NodeId,
     clip: &ClipContext,
     total: LogicalPoint,
 ) {
-    let previous_content = painted_content(context.tree, context.scene, node, context.scale);
+    let previous_content = painted_content(context.tree, node, context.scale);
     let previous_extent = context.tree.painted_extent(node);
     let (children, damage_rect, child_offset, screen_bounds) = {
         let Ok(target) = context.tree.get(node) else {
@@ -1271,26 +982,33 @@ fn hide_subtree(
                 .map_or(LogicalPoint::ZERO, |slot| slot.offset);
         (children, damage_rect, child_offset, screen_bounds)
     };
-    for index in 0..context.tree.lane_count(node) {
-        let Some(lane) = context.tree.lane_at(node, index) else {
-            continue;
-        };
+    let chunk_ids: SmallVec<[ChunkId; 2]> = (0..context.tree.chunk_count(node))
+        .filter_map(|index| context.tree.chunk_at(node, index))
+        .collect();
+    for chunk in chunk_ids {
+        if context.mode.is_full() {
+            context.order.push(chunk);
+        }
         let had_primitives = context
-            .scene
-            .lane_primitives(lane)
+            .tree
+            .chunks
+            .chunk_primitives(chunk)
             .is_some_and(|primitives| !primitives.is_empty());
         if had_primitives {
-            context.lanes_cleared += 1;
-            let _ = context.scene.clear_lane(lane);
+            context.chunks_cleared += 1;
             context.rebuilt += 1;
-            if context.mode.is_full() {
-                context.order.push(lane);
-            }
+            context.tree.chunks.update_payload(
+                chunk,
+                Arc::from([]),
+                0,
+                LogicalRect::default(),
+                LogicalRect::default(),
+            );
             #[cfg(feature = "test-support")]
-            context.log.lanes.push(LanePaintEntry {
-                lane,
+            context.log.chunks.push(ChunkPaintEntry {
+                chunk,
                 node,
-                outcome: LaneOutcome::Cleared,
+                outcome: ChunkOutcome::Cleared,
                 primitives: 0,
             });
         }
@@ -1319,7 +1037,7 @@ fn hide_subtree(
     }
 }
 
-fn rebuild_lane(
+fn rebuild_chunk(
     context: &mut PaintContext<'_>,
     node: NodeId,
     clip: &ClipContext,
@@ -1330,27 +1048,20 @@ fn rebuild_lane(
     opacity: f32,
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
-    let created = context.tree.lane_of(node).is_none();
-    let lane = match context.tree.lane_of(node) {
-        Some(lane) => lane,
-        None => {
-            let lane = context.scene.new_lane();
-            context.tree.set_lane(node, lane);
-            context.lanes_created += 1;
-            lane
-        }
-    };
-    let previous_content = painted_content(context.tree, context.scene, node, context.scale);
+    let existing = context.tree.chunk_of(node);
+    let created = existing.is_none();
+    let had_primitives = existing.is_some_and(|chunk| {
+        context
+            .tree
+            .chunks
+            .chunk_primitives(chunk)
+            .is_some_and(|primitives| !primitives.is_empty())
+    });
+    let previous_content = painted_content(context.tree, node, context.scale);
     let previous_extent = context.tree.painted_extent(node);
     if let Some(extent) = previous_extent {
         extent.push_damage(context.damage, negate(total), clip.covering);
     }
-    let had_primitives = context
-        .scene
-        .lane_primitives(lane)
-        .is_some_and(|primitives| !primitives.is_empty());
-    let _ = context.scene.clear_lane(lane);
-    let _ = context.scene.set_lane_scroll(lane, slot);
     let bake = offset_between(total, slot_offset);
 
     let (
@@ -1406,7 +1117,7 @@ fn rebuild_lane(
     } else {
         &clip.rects[boundary.min(clip.rects.len())..]
     };
-    let lane_scale = popup_scale.map(|scale| PopupScale {
+    let chunk_scale = popup_scale.map(|scale| PopupScale {
         factor: scale.factor,
         pivot: LogicalPoint::new(
             scale.pivot.x + negate(slot_offset).x,
@@ -1414,9 +1125,9 @@ fn rebuild_lane(
         ),
     });
 
+    context.chunk_scratch.clear();
     let mut emitter = PrimitiveEmitter {
         node,
-        lane,
         bounds,
         content_offset,
         patch,
@@ -1434,7 +1145,7 @@ fn rebuild_lane(
         opacity,
         painted: LogicalRect::default(),
         layout_extent_shift: total + negate(slot_offset),
-        popup_scale: lane_scale,
+        popup_scale: chunk_scale,
     };
     for clip_rect in inner_clips {
         let mut baked = *clip_rect;
@@ -1443,6 +1154,7 @@ fn rebuild_lane(
     }
     emitter.emit(context);
     let painted_extent = emitter.painted_extent();
+    let painted = emitter.painted;
     push_painted_shadow(context, &previous_content, total, clip.covering);
 
     if !previous_content.screen.is_empty() {
@@ -1452,16 +1164,17 @@ fn rebuild_lane(
     }
 
     for _ in inner_clips.iter().rev() {
-        let _ = context.scene.push(lane, Primitive::Clip(ClipOp::Pop));
+        context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
     }
 
-    let primitives = context
-        .scene
-        .lane_primitives(lane)
-        .map_or(0, <[Primitive]>::len);
+    let primitives = context.chunk_scratch.len();
+    let has_glyphs = context
+        .chunk_scratch
+        .iter()
+        .any(|primitive| matches!(primitive, Primitive::GlyphRun(_)));
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
-    context.tree.set_lane_offset(node, bake);
+    context.tree.set_chunk_offset(node, bake);
     context.tree.set_paint_opacity(node, opacity);
     context.tree.set_paint_scale(
         node,
@@ -1470,41 +1183,114 @@ fn rebuild_lane(
     );
     context.tree.clear_paint(node);
     context.tree.set_painted_extent(node, painted_extent);
+    if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
+        slot.bounds_local = bounds;
+    }
     if needs_screen_bake {
         context.tree.set_baked_screen_bounds(node, bounds);
     }
 
+    let mut chunk = existing;
     if primitives == 0 {
-        context.lanes_cleared += 1;
+        context.chunks_cleared += 1;
         if created || !context.stale_text.contains(&node) {
-            context.release_lane(lane, !created);
-            context.tree.clear_lane(node);
+            if let Some(chunk) = existing {
+                context.release_chunk(node, chunk, true);
+            }
+            context.tree.clear_render_slot(node);
+        } else if let Some(chunk) = existing {
+            let payload: Arc<[Primitive]> = Arc::from(context.chunk_scratch.as_slice());
+            context
+                .tree
+                .chunks
+                .update_payload(chunk, payload, slot, bounds, painted);
+            if context.mode.is_full() {
+                context.order.push(chunk);
+            }
         }
         if !emitter.node_damage.is_empty() {
             context.rebuilt += 1;
         }
     } else {
+        let payload: Arc<[Primitive]> = Arc::from(context.chunk_scratch.as_slice());
+        let id = match existing {
+            Some(chunk) => {
+                context
+                    .tree
+                    .chunks
+                    .update_payload(chunk, payload, slot, bounds, painted);
+                chunk
+            }
+            None => {
+                let id = context
+                    .tree
+                    .chunks
+                    .alloc_payload(payload, slot, bounds, painted);
+                context.tree.set_chunk_head(node, id);
+                context.chunks_created += 1;
+                id
+            }
+        };
+        chunk = Some(id);
         context.rebuilt += 1;
         if context.mode.is_full() {
-            context.order.push(lane);
+            context.order.push(id);
         } else if created || !had_primitives {
             context.note_order_touch(node);
         }
     }
 
-    #[cfg(feature = "test-support")]
-    context.log.lanes.push(LanePaintEntry {
-        lane,
-        node,
-        outcome: if primitives == 0 {
-            LaneOutcome::Cleared
-        } else if created {
-            LaneOutcome::Allocated
+    if let Some(id) = chunk
+        && context.tree.chunks.get(id).is_some()
+    {
+        let flags = (if needs_screen_bake {
+            crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED
         } else {
-            LaneOutcome::Rebuilt
-        },
-        primitives,
-    });
+            0
+        }) | (if has_glyphs {
+            crate::paint::scene::CHUNK_FLAG_HAS_GLYPHS
+        } else {
+            0
+        });
+        context.tree.chunks.set_flags(id, flags);
+        context
+            .tree
+            .chunks
+            .set_structure_epoch(id, context.tree.structure_epoch());
+        context.tree.chunks.set_op_count(id, primitives);
+        context.tree.chunks.set_baked_scale(
+            id,
+            if needs_screen_bake {
+                popup_scale.map_or(1.0, |scale| scale.factor)
+            } else {
+                0.0
+            },
+        );
+        if let Ok(target) = context.tree.get(node) {
+            context
+                .tree
+                .chunks
+                .set_canvas_generation(id, target.canvas_generation());
+        }
+        let glyph_epoch = context.atlases.map_or(0, |atlases| atlases.mono_epoch);
+        context.tree.chunks.set_glyph_atlas_epoch(id, glyph_epoch);
+    }
+
+    #[cfg(feature = "test-support")]
+    if primitives == 0 || chunk.is_some() {
+        context.log.chunks.push(ChunkPaintEntry {
+            chunk: chunk.unwrap_or(ChunkId::NONE),
+            node,
+            outcome: if primitives == 0 {
+                ChunkOutcome::Cleared
+            } else if created {
+                ChunkOutcome::Allocated
+            } else {
+                ChunkOutcome::Rebuilt
+            },
+            primitives,
+        });
+    }
     Ok(())
 }
 
@@ -1583,10 +1369,10 @@ fn geometry_chunk_draw_range(
     .unwrap_or_default()
 }
 
-fn clear_geometry_lanes(
+fn clear_geometry_chunks(
     context: &mut PaintContext<'_>,
     node: NodeId,
-    old_lanes: usize,
+    old_chunks: usize,
     total: LogicalPoint,
     clip: &ClipContext,
     node_damage: &LogicalRect,
@@ -1597,7 +1383,7 @@ fn clear_geometry_lanes(
         extent.push_damage(context.damage, negate(total), clip.covering);
     }
     context.tree.set_painted_extent(node, None);
-    for chunk in 0..old_lanes {
+    for chunk in 0..old_chunks {
         let Some(previous) = context.baked_scratch.get(chunk).copied() else {
             continue;
         };
@@ -1608,20 +1394,20 @@ fn clear_geometry_lanes(
                 .push_logical(damage, physical_px(1.0), clip.covering);
         }
     }
-    for chunk in 0..old_lanes {
-        let Some(lane) = context.tree.lane_at(node, chunk) else {
-            continue;
-        };
-        context.release_lane(lane, true);
+    let ids: SmallVec<[ChunkId; 4]> = (0..old_chunks)
+        .filter_map(|index| context.tree.chunk_at(node, index))
+        .collect();
+    for id in ids {
+        context.release_chunk(node, id, true);
         #[cfg(feature = "test-support")]
-        context.log.lanes.push(LanePaintEntry {
-            lane,
+        context.log.chunks.push(ChunkPaintEntry {
+            chunk: id,
             node,
-            outcome: LaneOutcome::Cleared,
+            outcome: ChunkOutcome::Cleared,
             primitives: 0,
         });
     }
-    context.tree.clear_lane(node);
+    context.tree.clear_render_slot(node);
     context.tree.resize_baked_geometry_chunks(node, 0);
     if !node_damage.is_empty() {
         context.damage.push_logical(
@@ -1633,7 +1419,7 @@ fn clear_geometry_lanes(
     }
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
-    context.tree.set_lane_offset(node, bake);
+    context.tree.set_chunk_offset(node, bake);
     context.tree.clear_paint(node);
 }
 
@@ -1668,22 +1454,22 @@ fn paint_geometry_node(
     let node_damage = if state.reusable {
         node_damage
     } else {
-        let painted = painted_content(context.tree, context.scene, node, context.scale);
+        let painted = painted_content(context.tree, node, context.scale);
         push_painted_shadow(context, &painted, total, clip.covering);
         node_damage.union(painted.content)
     };
     let visible = patch.visible.unwrap_or(true);
-    let old_lanes = context.tree.lane_count(node);
+    let old_chunks = context.tree.chunk_count(node);
     let previous_extent = context.tree.painted_extent(node);
     context.baked_scratch.clear();
     if let Some(baked) = context.tree.baked_geometry_chunks(node) {
         context.baked_scratch.extend(baked.iter().copied());
     }
     if !visible || bounds.is_empty() {
-        clear_geometry_lanes(
+        clear_geometry_chunks(
             context,
             node,
-            old_lanes,
+            old_chunks,
             total,
             clip,
             &node_damage,
@@ -1701,7 +1487,7 @@ fn paint_geometry_node(
     }
     context.rebuild_scratch.clear();
     for chunk in 0..desired {
-        let lane_missing = context.tree.lane_at(node, chunk).is_none();
+        let chunk_missing = context.tree.chunk_at(node, chunk).is_none();
         let revision = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.chunk(chunk as u32))
@@ -1712,55 +1498,39 @@ fn paint_geometry_node(
             .is_some_and(|baked| baked.revision == revision);
         context
             .rebuild_scratch
-            .push(!state.reusable || lane_missing || !baked_matches);
+            .push(!state.reusable || chunk_missing || !baked_matches);
     }
     context.tree.resize_baked_geometry_chunks(node, desired);
     let mut created_any = false;
     let mut painted = LogicalRect::default();
     let inner_clips = &clip.rects[..];
     for chunk in 0..desired {
-        let lane = match context.tree.lane_at(node, chunk) {
-            Some(lane) => lane,
-            None => {
-                let lane = context.scene.new_lane();
-                context.tree.push_lane(node, lane);
-                created_any = true;
-                lane
-            }
-        };
+        let existing = context.tree.chunk_at(node, chunk);
         if !context.rebuild_scratch[chunk] {
-            if context.mode.is_full() {
-                context.order.push(lane);
+            if context.mode.is_full()
+                && let Some(id) = existing
+            {
+                context.order.push(id);
             }
             #[cfg(feature = "test-support")]
-            {
+            if let Some(id) = existing {
                 let primitives = context
-                    .scene
-                    .lane_primitives(lane)
+                    .tree
+                    .chunks
+                    .chunk_primitives(id)
                     .map_or(0, <[Primitive]>::len);
-                context.log.lanes.push(LanePaintEntry {
-                    lane,
+                context.log.chunks.push(ChunkPaintEntry {
+                    chunk: id,
                     node,
-                    outcome: LaneOutcome::Reused,
+                    outcome: ChunkOutcome::Reused,
                     primitives,
                 });
             }
             continue;
         }
         let previous = context.baked_scratch.get(chunk).copied();
-        #[cfg(feature = "test-support")]
-        let had_primitives = context
-            .scene
-            .lane_primitives(lane)
-            .is_some_and(|primitives| !primitives.is_empty());
-        let _ = context.scene.clear_lane(lane);
-        let _ = context.scene.set_lane_scroll(lane, 0);
-        context
-            .scene
-            .set_lane_geometry_chunk(lane, Some((geometry_id, chunk as u32)));
-        context.tree.set_lane_offset(node, bake);
+        context.chunk_scratch.clear();
         let mut emitter = PrimitiveEmitter {
-            lane,
             node,
             bounds,
             content_offset,
@@ -1803,10 +1573,46 @@ fn paint_geometry_node(
             painted = emitter.painted;
         }
         for _ in inner_clips.iter().rev() {
-            let _ = context.scene.push(lane, Primitive::Clip(ClipOp::Pop));
+            context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
         }
+        let primitives = context.chunk_scratch.len();
+        let chunk_bounds = geometry_chunk_local_bounds(snapshot.as_ref(), chunk).unwrap_or(bounds);
+        let painted_bounds = if chunk == 0 {
+            emitter.painted
+        } else {
+            LogicalRect::default()
+        };
+        let payload: Arc<[Primitive]> = Arc::from(context.chunk_scratch.as_slice());
+        let id = match existing {
+            Some(id) => {
+                context
+                    .tree
+                    .chunks
+                    .update_payload(id, payload, 0, chunk_bounds, painted_bounds);
+                id
+            }
+            None => {
+                let id =
+                    context
+                        .tree
+                        .chunks
+                        .alloc_payload(payload, 0, chunk_bounds, painted_bounds);
+                context.tree.append_chunk(node, id);
+                created_any = true;
+                id
+            }
+        };
+        context
+            .tree
+            .chunks
+            .set_chunk_geometry(id, Some((geometry_id, chunk as u32)));
+        context.tree.chunks.set_op_count(id, primitives);
+        context
+            .tree
+            .chunks
+            .set_structure_epoch(id, context.tree.structure_epoch());
         if context.mode.is_full() {
-            context.order.push(lane);
+            context.order.push(id);
         }
         let mut damage = match (
             &snapshot,
@@ -1846,25 +1652,19 @@ fn paint_geometry_node(
         );
         context.rebuilt += 1;
         #[cfg(feature = "test-support")]
-        {
-            let primitives = context
-                .scene
-                .lane_primitives(lane)
-                .map_or(0, <[Primitive]>::len);
-            context.log.lanes.push(LanePaintEntry {
-                lane,
-                node,
-                outcome: if had_primitives {
-                    LaneOutcome::Rebuilt
-                } else {
-                    LaneOutcome::Allocated
-                },
-                primitives,
-            });
-        }
+        context.log.chunks.push(ChunkPaintEntry {
+            chunk: id,
+            node,
+            outcome: if previous.is_some() {
+                ChunkOutcome::Rebuilt
+            } else {
+                ChunkOutcome::Allocated
+            },
+            primitives,
+        });
     }
-    for chunk in desired..old_lanes {
-        let Some(lane) = context.tree.lane_at(node, chunk) else {
+    for chunk in desired..old_chunks {
+        let Some(id) = context.tree.chunk_at(node, chunk) else {
             continue;
         };
         if let Some(previous) = context.baked_scratch.get(chunk) {
@@ -1875,13 +1675,12 @@ fn paint_geometry_node(
                     .push_logical(damage, physical_px(1.0), clip.covering);
             }
         }
-        context.release_lane(lane, true);
+        context.release_chunk(node, id, true);
         context.rebuilt += 1;
     }
-    context.tree.truncate_lanes(node, desired);
     context.tree.resize_baked_geometry_chunks(node, desired);
     let chunk_zero_rebuilt = context.rebuild_scratch.first().copied().unwrap_or(false);
-    if context.rebuild_scratch.iter().any(|rebuilt| *rebuilt) || desired != old_lanes {
+    if context.rebuild_scratch.iter().any(|rebuilt| *rebuilt) || desired != old_chunks {
         let mut extent = bounds.translate(total).union(painted);
         for chunk in 0..desired {
             extent = extent.union(geometry_chunk_damage(
@@ -1899,7 +1698,7 @@ fn paint_geometry_node(
     }
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
-    context.tree.set_lane_offset(node, bake);
+    context.tree.set_chunk_offset(node, bake);
     context.tree.set_paint_opacity(node, opacity);
     context.tree.set_paint_scale(
         node,
@@ -1908,6 +1707,9 @@ fn paint_geometry_node(
     );
     context.tree.clear_paint(node);
     context.tree.set_baked_screen_bounds(node, bounds);
+    if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
+        slot.bounds_local = bounds;
+    }
     if !context.mode.is_full() && created_any {
         context.note_order_touch(node);
     }
@@ -1967,7 +1769,6 @@ fn transformed_chunk_aabb(transform: crate::math::Transform, bounds: LogicalRect
 
 struct PrimitiveEmitter {
     node: NodeId,
-    lane: LaneId,
     bounds: LogicalRect,
     content_offset: LogicalPoint,
     patch: StylePatch,
@@ -2060,20 +1861,15 @@ struct PaintedContent {
     shadow: Option<(LogicalRect, PhysicalPx)>,
 }
 
-fn painted_content(
-    tree: &NodeTree,
-    scene: &Scene,
-    node: NodeId,
-    scale: DevicePixelRatio,
-) -> PaintedContent {
+fn painted_content(tree: &NodeTree, node: NodeId, scale: DevicePixelRatio) -> PaintedContent {
     let mut content = LogicalRect::default();
     let mut screen = LogicalRect::default();
     let mut shadow_spill: Option<(LogicalRect, PhysicalPx)> = None;
-    for index in 0..tree.lane_count(node) {
-        let Some(lane) = tree.lane_at(node, index) else {
+    for index in 0..tree.chunk_count(node) {
+        let Some(chunk) = tree.chunk_at(node, index) else {
             continue;
         };
-        let Some(primitives) = scene.lane_primitives(lane) else {
+        let Some(primitives) = tree.chunks.chunk_primitives(chunk) else {
             continue;
         };
         for primitive in primitives {
@@ -2111,9 +1907,9 @@ fn painted_content(
         }
     }
     PaintedContent {
-        content: content.translate(tree.lane_offset(node)),
+        content: content.translate(tree.chunk_offset(node)),
         screen,
-        shadow: shadow_spill.map(|(rect, pad)| (rect.translate(tree.lane_offset(node)), pad)),
+        shadow: shadow_spill.map(|(rect, pad)| (rect.translate(tree.chunk_offset(node)), pad)),
     }
 }
 
@@ -2257,27 +2053,27 @@ impl PrimitiveEmitter {
             Some(scale) => scale.primitive(primitive),
             None => primitive,
         };
-        let _ = context.scene.push(self.lane, primitive);
+        context.chunk_scratch.push(primitive);
         self.emitted += 1;
     }
 
     fn push_clip(&mut self, context: &mut PaintContext<'_>, clip: ClipRect) {
         let clip = self.popup_scale.map_or(clip, |scale| scale.clip(clip));
-        let _ = context
-            .scene
-            .push(self.lane, Primitive::Clip(ClipOp::Push(clip)));
+        context
+            .chunk_scratch
+            .push(Primitive::Clip(ClipOp::Push(clip)));
     }
 
-    fn note_painted(&mut self, lane_bounds: LogicalRect) {
-        if !lane_bounds.is_empty() {
+    fn note_painted(&mut self, chunk_bounds: LogicalRect) {
+        if !chunk_bounds.is_empty() {
             self.painted = self
                 .painted
-                .union(lane_bounds.translate(self.layout_extent_shift));
+                .union(chunk_bounds.translate(self.layout_extent_shift));
         }
     }
 
-    fn note_shadow(&mut self, lane_bounds: LogicalRect, pad: PhysicalPx) {
-        self.note_painted(lane_bounds.outset(self.scale.to_logical(pad)));
+    fn note_shadow(&mut self, chunk_bounds: LogicalRect, pad: PhysicalPx) {
+        self.note_painted(chunk_bounds.outset(self.scale.to_logical(pad)));
     }
 
     fn painted_extent(&self) -> Option<PaintedExtent> {
@@ -2487,7 +2283,7 @@ impl PrimitiveEmitter {
             }),
         );
         if content_clip.is_some() {
-            let _ = context.scene.push(self.lane, Primitive::Clip(ClipOp::Pop));
+            context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
         }
     }
 
@@ -2547,7 +2343,7 @@ impl PrimitiveEmitter {
             Content::Image(content) => self.emit_image(context, &content, opacity),
         }
         if content_clip.is_some() {
-            let _ = context.scene.push(self.lane, Primitive::Clip(ClipOp::Pop));
+            context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
         }
     }
 
@@ -2948,7 +2744,7 @@ impl PrimitiveEmitter {
 mod tests {
     use std::{rc::Rc, sync::Arc};
 
-    use super::{PaintPass, rebuild_order_only};
+    use super::PaintPass;
     use crate::{
         focus::visible::FocusPaint,
         math::{
@@ -2966,7 +2762,7 @@ mod tests {
                 Border, CanvasDraw, ClipOp, ClipRect, GeometryDraw, Gradient, GradientKind, Path,
                 Primitive, Quad, QuadPaint,
             },
-            scene::{LaneId, Scene},
+            scene::{ChunkId, ChunkStore},
             style::{Clip, FocusRing, PaintSpec, ShadowSpec, Shadows, Style, StylePatch},
             style_builder::StyleBuilder,
         },
@@ -2981,11 +2777,21 @@ mod tests {
         DeviceRect::new(dp(0), dp(0), dp(400), dp(300))
     }
 
+    fn collect_render_order(tree: &NodeTree, node: NodeId, out: &mut Vec<ChunkId>) {
+        for index in 0..tree.chunk_count(node) {
+            if let Some(chunk) = tree.chunk_at(node, index) {
+                out.push(chunk);
+            }
+        }
+        for child in tree.children_ids(node) {
+            collect_render_order(tree, child, out);
+        }
+    }
+
     struct Harness {
         tree: NodeTree,
-        scene: Scene,
         damage: DamageAccumulator,
-        order: Vec<LaneId>,
+        order: Vec<ChunkId>,
         scroll_slots: Vec<(LogicalPoint, DeviceRect)>,
         scroll_slot_nodes: Vec<crate::node::id::NodeId>,
         atlases: Option<crate::window::canvas_text::GlyphAtlases>,
@@ -2998,7 +2804,7 @@ mod tests {
         structure: Vec<crate::node::id::NodeId>,
         order_dirty: bool,
         structure_changed: bool,
-        removed_lanes: Vec<LaneId>,
+        removed_chunks: Vec<ChunkId>,
     }
 
     impl Harness {
@@ -3010,7 +2816,6 @@ mod tests {
             let scale = DevicePixelRatio::new(factor).expect("合法 scale");
             Self {
                 tree: NodeTree::new(),
-                scene: Scene::empty(),
                 damage: DamageAccumulator::new(scale),
                 order: Vec::new(),
                 scroll_slots: Vec::new(),
@@ -3024,30 +2829,31 @@ mod tests {
                 structure: Vec::new(),
                 order_dirty: false,
                 structure_changed: false,
-                removed_lanes: Vec::new(),
+                removed_chunks: Vec::new(),
             }
+        }
+
+        fn scene(&self) -> &ChunkStore {
+            &self.tree.chunks
         }
 
         fn try_paint(&mut self) -> Result<super::PaintReport, crate::error::EngineError> {
             self.damage.reset(self.scale);
-            self.order.clear();
             self.structure.clear();
             self.order_dirty = false;
             self.structure_changed = false;
-            self.removed_lanes.clear();
+            self.removed_chunks.clear();
             let geometry = &self.geometry;
             let mut pass = PaintPass {
                 tree: &mut self.tree,
                 geometry,
-                scene: &mut self.scene,
                 damage: &mut self.damage,
                 scale: self.scale,
                 frame: frame(),
-                order: &mut self.order,
                 order_dirty: false,
                 structure_changed: false,
                 structure: &[],
-                removed_lanes: &mut self.removed_lanes,
+                removed_chunks: &mut self.removed_chunks,
                 focus: FocusPaint {
                     target: self.focused,
                     visible: true,
@@ -3060,7 +2866,9 @@ mod tests {
                 #[cfg(feature = "test-support")]
                 log: crate::test_support::record::PaintLog::default(),
             };
-            pass.run()
+            let report = pass.run()?;
+            self.order = self.tree.chunks.order().to_vec();
+            Ok(report)
         }
 
         fn paint(&mut self) -> super::PaintReport {
@@ -3076,15 +2884,13 @@ mod tests {
             let mut pass = PaintPass {
                 tree: &mut self.tree,
                 geometry,
-                scene: &mut self.scene,
                 damage: &mut self.damage,
                 scale: self.scale,
                 frame: frame(),
-                order: &mut self.order,
                 order_dirty: self.order_dirty,
                 structure_changed: self.structure_changed,
                 structure: &self.structure,
-                removed_lanes: &mut self.removed_lanes,
+                removed_chunks: &mut self.removed_chunks,
                 focus: FocusPaint {
                     target: self.focused,
                     visible: true,
@@ -3097,7 +2903,9 @@ mod tests {
                 #[cfg(feature = "test-support")]
                 log: crate::test_support::record::PaintLog::default(),
             };
-            pass.run_incremental(dirty)
+            let report = pass.run_incremental(dirty)?;
+            self.order = self.tree.chunks.order().to_vec();
+            Ok(report)
         }
 
         fn paint_incremental(&mut self, dirty: &[crate::node::id::NodeId]) -> super::PaintReport {
@@ -3106,12 +2914,9 @@ mod tests {
         }
 
         fn paint_incremental_work(&mut self) -> super::PaintReport {
-            self.removed_lanes.clear();
-            let removed: Vec<LaneId> = self.tree.drain_removed_lanes().collect();
-            for lane in removed {
-                self.scene.release_lane(lane);
-                self.removed_lanes.push(lane);
-            }
+            self.removed_chunks.clear();
+            let removed: Vec<ChunkId> = self.tree.drain_removed_chunks().collect();
+            self.removed_chunks.extend(removed);
             self.structure = self.tree.take_structure_work();
             self.structure_changed = self.tree.structure_changed();
             self.order_dirty = self.tree.take_order_dirty();
@@ -3119,15 +2924,15 @@ mod tests {
             let report = self.paint_incremental(&dirty);
             self.tree.recycle(dirty);
             self.structure.clear();
-            self.removed_lanes.clear();
+            self.removed_chunks.clear();
             self.structure_changed = false;
             self.order_dirty = false;
             report
         }
 
-        fn full_order(&self) -> Vec<LaneId> {
+        fn full_order(&self) -> Vec<ChunkId> {
             let mut order = Vec::new();
-            rebuild_order_only(&self.tree, &mut order);
+            collect_render_order(&self.tree, self.tree.root(), &mut order);
             order
         }
 
@@ -3165,11 +2970,11 @@ mod tests {
         }
     }
 
-    fn lane_has_glyph_runs(harness: &Harness, node: crate::node::id::NodeId) -> bool {
+    fn chunk_has_glyph_runs(harness: &Harness, node: crate::node::id::NodeId) -> bool {
         harness
             .tree
-            .lane_of(node)
-            .and_then(|lane| harness.scene.lane_primitives(lane))
+            .chunk_of(node)
+            .and_then(|chunk| harness.scene().chunk_primitives(chunk))
             .is_some_and(|primitives| {
                 primitives
                     .iter()
@@ -3177,9 +2982,13 @@ mod tests {
             })
     }
 
-    fn lane_primitives(harness: &Harness, node: crate::node::id::NodeId) -> Vec<Primitive> {
-        let lane = harness.tree.lane_of(node).expect("lane");
-        harness.scene.lane_primitives(lane).expect("存在").to_vec()
+    fn chunk_primitives(harness: &Harness, node: crate::node::id::NodeId) -> Vec<Primitive> {
+        let chunk = harness.tree.chunk_of(node).expect("chunk");
+        harness
+            .scene()
+            .chunk_primitives(chunk)
+            .expect("存在")
+            .to_vec()
     }
 
     fn damage_covers(rects: &[DeviceRect], target: DeviceRect) -> bool {
@@ -3204,7 +3013,7 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_only_moves_the_slot_offset_not_the_lane_bytes() {
+    fn scrolling_only_moves_the_slot_offset_not_the_chunk_bytes() {
         use crate::{
             interaction::{ScrollAxes, ScrollSlot},
             math::LogicalSize,
@@ -3237,7 +3046,7 @@ mod tests {
         h.tree.note_scroll_container(container);
 
         let first = h.paint();
-        assert!(first.rebuilt >= 2, "首帧两条 lane 都要建");
+        assert!(first.rebuilt >= 2, "首帧两条 chunk 都要建");
         assert_eq!(h.scroll_slots.len(), 2, "槽位 0 是哨兵，滚动容器占 1");
         assert_eq!(h.scroll_slots[1].0, LogicalPoint::ZERO);
         let container_box = h.tree.get(container).expect("container").layout().bounds;
@@ -3251,13 +3060,13 @@ mod tests {
             ),
             "视口 = 容器的 padding box（物理像素）"
         );
-        let before = lane_primitives(&h, child);
+        let before = chunk_primitives(&h, child);
         assert!(
             !before
                 .iter()
                 .any(|primitive| matches!(primitive, Primitive::Clip(_))),
-            "滚动容器的视口 clip 不得烘焙进 lane：它在内容坐标里随滚动移动，烘焙进去就要求\
-             每滚一像素重编码全部 lane（改由槽位的屏幕裁剪区做每 op scissor）"
+            "滚动容器的视口 clip 不得烘焙进 chunk：它在内容坐标里随滚动移动，烘焙进去就要求\
+             每滚一像素重编码全部 chunk（改由槽位的屏幕裁剪区做每 op scissor）"
         );
         let quad_bounds = |primitives: &[Primitive]| {
             primitives
@@ -3274,31 +3083,31 @@ mod tests {
             "图元烘焙在容器内容空间（= 布局坐标，不含容器自己的滚动位移）"
         );
 
-        let lane = h.tree.lane_of(child).expect("child lane");
-        let version = h.scene.lane_state(lane).expect("lane").0;
+        let chunk = h.tree.chunk_of(child).expect("child chunk");
+        let version = h.scene().chunk_state(chunk).expect("chunk").0;
         h.tree.scroll_slot_mut(container).expect("slot").offset =
             LogicalPoint::new(px(0.0), px(30.0));
         let second = h.paint();
-        assert_eq!(second.rebuilt, 0, "滚动不得重建任何 lane");
+        assert_eq!(second.rebuilt, 0, "滚动不得重建任何 chunk");
         assert_eq!(
             h.scroll_slots[1].0,
             LogicalPoint::new(px(0.0), px(30.0)),
             "位移进槽位表"
         );
         assert_eq!(
-            lane_primitives(&h, child),
+            chunk_primitives(&h, child),
             before,
             "滚动不得改图元字节（偏移在绘制期由 GPU 加上）"
         );
         assert_eq!(
-            h.scene.lane_state(lane).expect("lane").0,
+            h.scene().chunk_state(chunk).expect("chunk").0,
             version,
             "图元没变 ⇒ 内容版本不得前进（否则合成端会重编码）"
         );
         assert_eq!(
-            h.scene.lane_scroll(lane),
+            h.scene().chunk_scroll(chunk),
             1,
-            "lane 必须登记滚动槽 1（编码器据此生成 FrameOp::Instances.scroll）"
+            "chunk 必须登记滚动槽 1（编码器据此生成 FrameOp::Instances.scroll）"
         );
     }
 
@@ -3366,7 +3175,7 @@ mod tests {
             report.damage.rects > 0 || report.damage.full,
             "产生像素的节点必须累积 damage"
         );
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         assert_eq!(primitives.len(), 1);
         match &primitives[0] {
             Primitive::Quad(quad) => match &quad.paint {
@@ -3402,7 +3211,7 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         assert_eq!(primitives.len(), 2);
         assert!(matches!(primitives[0], Primitive::Quad(_)));
         assert!(matches!(primitives[1], Primitive::Quad(_)));
@@ -3428,13 +3237,13 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         assert!(matches!(primitives[0], Primitive::Shadow(_)));
         assert!(matches!(primitives[1], Primitive::Quad(_)));
     }
 
     #[test]
-    fn hidden_node_paints_nothing_and_clears_lane() {
+    fn hidden_node_paints_nothing_and_clears_chunk() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let node = NodeBuilder::boxed()
@@ -3444,7 +3253,7 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        assert!(!h.scene.is_empty());
+        assert!(!h.scene().is_empty());
 
         let patch = StylePatch {
             visible: Some(false),
@@ -3455,12 +3264,12 @@ mod tests {
         let _ = h.paint();
         assert!(
             h.tree
-                .lane_of(node)
-                .and_then(|lane| h.scene.lane_primitives(lane))
+                .chunk_of(node)
+                .and_then(|chunk| h.scene().chunk_primitives(chunk))
                 .is_none_or(<[Primitive]>::is_empty),
             "隐藏节点不得留下任何图元"
         );
-        assert!(h.scene.is_empty(), "隐藏之后场景里不应还有任何内容");
+        assert!(h.scene().is_empty(), "隐藏之后场景里不应还有任何内容");
         assert!(!h.damage.finish(frame()).full);
     }
 
@@ -3480,7 +3289,7 @@ mod tests {
             .expect("挂载子节点");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        assert!(!h.scene.is_empty(), "初始状态两者都画出来");
+        assert!(!h.scene().is_empty(), "初始状态两者都画出来");
 
         let _ = h.tree.set_style_patch_for_test(
             container,
@@ -3492,7 +3301,7 @@ mod tests {
         h.mark_paint(container);
         let _ = h.paint();
         assert!(
-            h.scene.is_empty(),
+            h.scene().is_empty(),
             "容器隐藏后子控件也必须消失（旧的『只隐藏自身』会留下子控件）"
         );
         let _ = child;
@@ -3542,7 +3351,7 @@ mod tests {
         layout_all(&mut h.tree);
         let _ = h.paint();
 
-        let primitives = lane_primitives(&h, clipped);
+        let primitives = chunk_primitives(&h, clipped);
         assert!(
             matches!(primitives.first(), Some(Primitive::Clip(ClipOp::Push(_)))),
             "内容前必须有自身 padding box 的 clip：{primitives:?}"
@@ -3557,7 +3366,7 @@ mod tests {
                 .any(|primitive| matches!(primitive, Primitive::Canvas(_))),
             "Canvas 内容必须在括号内"
         );
-        let plain_primitives = lane_primitives(&h, plain);
+        let plain_primitives = chunk_primitives(&h, plain);
         assert!(
             !plain_primitives
                 .iter()
@@ -3567,7 +3376,7 @@ mod tests {
     }
 
     #[test]
-    fn clip_brackets_lane_and_subtree() {
+    fn clip_brackets_chunk_and_subtree() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let mut style = fixed_style(100.0, 100.0);
@@ -3584,7 +3393,7 @@ mod tests {
         layout_all(&mut h.tree);
         let _ = h.paint();
         assert!(matches!(h.tree.clip_key(child), Some((1, Some(_)))));
-        let primitives = lane_primitives(&h, child);
+        let primitives = chunk_primitives(&h, child);
         assert!(matches!(primitives[0], Primitive::Clip(ClipOp::Push(_))));
         assert!(matches!(
             primitives.last(),
@@ -3593,7 +3402,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_is_reused_when_reusable() {
+    fn chunk_is_reused_when_reusable() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let node = NodeBuilder::boxed()
@@ -3603,10 +3412,10 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let before = lane_primitives(&h, node);
+        let before = chunk_primitives(&h, node);
         let report = h.paint();
         assert_eq!(report.rebuilt, 0, "全部可复用");
-        assert_eq!(lane_primitives(&h, node), before);
+        assert_eq!(chunk_primitives(&h, node), before);
     }
 
     #[test]
@@ -3629,11 +3438,11 @@ mod tests {
         layout_all(&mut h.tree);
         let _ = h.paint();
         assert!(matches!(
-            lane_primitives(&h, canvas).first(),
+            chunk_primitives(&h, canvas).first(),
             Some(Primitive::Canvas(_))
         ));
         assert!(matches!(
-            lane_primitives(&h, geometry).first(),
+            chunk_primitives(&h, geometry).first(),
             Some(Primitive::Geometry(_))
         ));
     }
@@ -3652,20 +3461,20 @@ mod tests {
     }
 
     fn canvas_draw(harness: &Harness, node: NodeId) -> CanvasDraw {
-        lane_primitives(harness, node)
+        chunk_primitives(harness, node)
             .into_iter()
             .find_map(|primitive| match primitive {
                 Primitive::Canvas(draw) => Some(draw),
                 _ => None,
             })
-            .expect("lane 里有 Canvas 图元")
+            .expect("chunk 里有 Canvas 图元")
     }
 
     fn encoded_instance_rects(harness: &Harness) -> Vec<[f32; 4]> {
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(
-                &harness.scene,
+                harness.scene(),
                 harness.scale,
                 ColorResolver,
                 &GeometryStore::new(),
@@ -3725,7 +3534,7 @@ mod tests {
         );
 
         let stable = h.paint();
-        assert_eq!(stable.rebuilt, 0, "稳定帧不得重建 Canvas 的 lane");
+        assert_eq!(stable.rebuilt, 0, "稳定帧不得重建 Canvas 的 chunk");
     }
 
     #[test]
@@ -3752,7 +3561,7 @@ mod tests {
         );
         h.mark_paint(node);
         let report = h.paint();
-        assert!(report.rebuilt >= 1, "移动必须重建 Canvas 的 lane");
+        assert!(report.rebuilt >= 1, "移动必须重建 Canvas 的 chunk");
         assert_eq!(
             canvas_draw(&h, node).offset,
             LogicalPoint::new(px(200.0), px(150.0))
@@ -3774,7 +3583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_layout_change_invalidates_a_cached_canvas_lane_on_the_first_frame() {
+    fn a_layout_change_invalidates_a_cached_canvas_chunk_on_the_first_frame() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let local = LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0));
@@ -4082,7 +3891,7 @@ mod tests {
         let report = h.paint_incremental(&[node]);
         assert!(
             !report.damage.full,
-            "地图 hover/pan/zoom/tick 重建 lane 的增量帧不得整帧：{:?}",
+            "地图 hover/pan/zoom/tick 重建 chunk 的增量帧不得整帧：{:?}",
             h.damage.rects()
         );
     }
@@ -4243,7 +4052,7 @@ mod tests {
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(
-                &harness.scene,
+                harness.scene(),
                 harness.scale,
                 ColorResolver,
                 &harness.geometry,
@@ -4423,7 +4232,7 @@ mod tests {
         set_layout(&mut h.tree, node, moved);
         h.mark_paint(node);
         let report = h.paint();
-        assert!(report.rebuilt >= 1, "移动必须重建 lane");
+        assert!(report.rebuilt >= 1, "移动必须重建 chunk");
         assert!(!report.damage.full, "局部移动不得退化为整帧");
         let new_extent = painted_bounds(&h, node);
         assert!(
@@ -4517,7 +4326,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_reuse_keeps_the_painted_extent_and_hiding_clears_it() {
+    fn chunk_reuse_keeps_the_painted_extent_and_hiding_clears_it() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let node = NodeBuilder::boxed()
@@ -4543,11 +4352,11 @@ mod tests {
         let extent = painted_bounds(&h, node);
 
         let stable = h.paint();
-        assert_eq!(stable.rebuilt, 0, "稳定帧必须复用 lane");
+        assert_eq!(stable.rebuilt, 0, "稳定帧必须复用 chunk");
         assert_eq!(
             painted_bounds(&h, node),
             extent,
-            "lane 复用时 extent 必须保留"
+            "chunk 复用时 extent 必须保留"
         );
 
         let _ = h.tree.set_style_patch_for_test(
@@ -4664,7 +4473,7 @@ mod tests {
         layout_all(&mut h.tree);
         let report = h.paint();
         assert_eq!(report.unresolved_canvas_text, 0);
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let Some(Primitive::Canvas(rendered)) = primitives.first() else {
             panic!("the canvas is pushed as one primitive");
         };
@@ -4738,7 +4547,7 @@ mod tests {
         layout_all(&mut h.tree);
         let report = h.paint();
         assert_eq!(report.unresolved_canvas_text, 0);
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let Some(Primitive::Canvas(rendered)) = primitives.first() else {
             panic!("the canvas is pushed as one primitive");
         };
@@ -4823,7 +4632,7 @@ mod tests {
         layout_all(&mut h.tree);
         let report = h.paint();
         assert_eq!(report.unresolved_canvas_text, 0);
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let Some(Primitive::Canvas(rendered)) = primitives.first() else {
             panic!("the canvas is pushed as one primitive");
         };
@@ -4873,7 +4682,7 @@ mod tests {
         layout_all(&mut h.tree);
         let report = h.paint();
         assert_eq!(report.unresolved_canvas_text, 1);
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let Some(Primitive::Canvas(rendered)) = primitives.first() else {
             panic!("the canvas itself keeps painting");
         };
@@ -4934,7 +4743,7 @@ mod tests {
             report.unresolved_canvas_text, 1,
             "a stale line must be reported instead of painted"
         );
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let Some(Primitive::Canvas(rendered)) = primitives.first() else {
             panic!("the canvas is still painted");
         };
@@ -4989,7 +4798,7 @@ mod tests {
         let painted = h.paint();
         assert!(painted.stale_text.is_empty(), "代际一致时文本可直接重绘");
         assert!(
-            lane_primitives(&h, node)
+            chunk_primitives(&h, node)
                 .iter()
                 .any(|primitive| matches!(primitive, Primitive::GlyphRun(_))),
             "代际一致时必须画出字形"
@@ -5006,7 +4815,7 @@ mod tests {
             &[node],
             "仅彩色代际变化也必须把文本行标 stale（否则会画旧 UV）"
         );
-        assert!(!lane_has_glyph_runs(&h, node), "stale 行不得进入 scene");
+        assert!(!chunk_has_glyph_runs(&h, node), "stale 行不得进入 scene");
     }
 
     #[test]
@@ -5033,7 +4842,7 @@ mod tests {
             &[node],
             "仅单色代际变化也必须把文本行标 stale"
         );
-        assert!(!lane_has_glyph_runs(&h, node));
+        assert!(!chunk_has_glyph_runs(&h, node));
     }
 
     const ONE_PIXEL_PNG: &[u8] = &[
@@ -5165,7 +4974,7 @@ mod tests {
             ),
         );
         let report = h.paint();
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let runs: Vec<&Primitive> = primitives
             .iter()
             .filter(|primitive| matches!(primitive, Primitive::GlyphRun(_)))
@@ -5189,7 +4998,7 @@ mod tests {
         ));
         h.mark_paint(node);
         let _ = h.paint();
-        for primitive in lane_primitives(&h, node) {
+        for primitive in chunk_primitives(&h, node) {
             if let Primitive::GlyphRun(run) = primitive {
                 assert_eq!(run.color, green, "foreground 覆盖逐 run 颜色");
             }
@@ -5234,7 +5043,7 @@ mod tests {
         );
         let origin = text_origin(&h, node);
         let report = h.paint();
-        let quads: Vec<Primitive> = lane_primitives(&h, node)
+        let quads: Vec<Primitive> = chunk_primitives(&h, node)
             .into_iter()
             .filter(|primitive| matches!(primitive, Primitive::Quad(_)))
             .collect();
@@ -5300,7 +5109,7 @@ mod tests {
             ),
         );
         let decoration_fills = |h: &Harness| -> Vec<Color> {
-            lane_primitives(h, node)
+            chunk_primitives(h, node)
                 .into_iter()
                 .filter_map(|primitive| match primitive {
                     Primitive::Quad(quad) => match quad.paint {
@@ -5312,7 +5121,7 @@ mod tests {
                 .collect()
         };
         let glyph_colors = |h: &Harness| -> Vec<Color> {
-            lane_primitives(h, node)
+            chunk_primitives(h, node)
                 .into_iter()
                 .filter_map(|primitive| match primitive {
                     Primitive::GlyphRun(run) => Some(run.color),
@@ -5401,7 +5210,7 @@ mod tests {
                 })
                 .expect("背景 Quad 必须存在")
         };
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         assert_eq!(
             primitives
                 .iter()
@@ -5414,7 +5223,7 @@ mod tests {
         let glyph_index = primitives
             .iter()
             .position(|primitive| matches!(primitive, Primitive::GlyphRun(_)))
-            .expect("字形必须在 lane 里");
+            .expect("字形必须在 chunk 里");
         assert!(
             background_index < glyph_index,
             "背景必须先于字形 push：{primitives:?}"
@@ -5438,7 +5247,7 @@ mod tests {
         ));
         h.mark_paint(node);
         let _ = h.paint();
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let background_index = find_background(&primitives);
         let Primitive::Quad(background) = &primitives[background_index] else {
             unreachable!()
@@ -5473,7 +5282,7 @@ mod tests {
         ));
         h.mark_paint(node);
         let _ = h.paint();
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let background_index = find_background(&primitives);
         let Primitive::Quad(background) = &primitives[background_index] else {
             unreachable!()
@@ -5565,7 +5374,7 @@ mod tests {
             layout_all(&mut h.tree);
             let report = h.paint();
             assert!(report.rebuilt > 0);
-            let primitives = lane_primitives(&h, node);
+            let primitives = chunk_primitives(&h, node);
             let background_index = primitives
                 .iter()
                 .position(|primitive| {
@@ -5650,7 +5459,7 @@ mod tests {
         );
         let origin = text_origin(&h, node);
         let _ = h.paint();
-        let quads: Vec<Primitive> = lane_primitives(&h, node)
+        let quads: Vec<Primitive> = chunk_primitives(&h, node)
             .into_iter()
             .filter(|primitive| matches!(primitive, Primitive::Quad(_)))
             .collect();
@@ -5723,7 +5532,7 @@ mod tests {
         );
         let origin = text_origin(&h, node);
         let report = h.paint();
-        let images: Vec<Primitive> = lane_primitives(&h, node)
+        let images: Vec<Primitive> = chunk_primitives(&h, node)
             .into_iter()
             .filter(|primitive| matches!(primitive, Primitive::Image(_)))
             .collect();
@@ -5742,7 +5551,7 @@ mod tests {
         h.mark_paint(node);
         let report = h.paint();
         assert!(
-            lane_primitives(&h, node)
+            chunk_primitives(&h, node)
                 .iter()
                 .all(|primitive| !matches!(primitive, Primitive::Image(_))),
             "资源卸载后不得编码旧 tile"
@@ -5771,7 +5580,8 @@ mod tests {
             .expect("几何节点");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let Some(Primitive::Geometry(draw)) = lane_primitives(&h, geometry).first().cloned() else {
+        let Some(Primitive::Geometry(draw)) = chunk_primitives(&h, geometry).first().cloned()
+        else {
             panic!("必须产生一条几何绘制");
         };
         assert_eq!(
@@ -5810,7 +5620,7 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let before = lane_primitives(&h, child);
+        let before = chunk_primitives(&h, child);
         let first_rect = match &before[0] {
             Primitive::Clip(ClipOp::Push(clip)) => clip.rect,
             _ => panic!("应以 clip push 开始"),
@@ -5823,7 +5633,7 @@ mod tests {
         let _ = h.tree.set_layout_for_test(clipped, resize);
         let report = h.paint();
         assert!(report.rebuilt > 0, "clip 容器尺寸变化必须触发重建");
-        let after = lane_primitives(&h, child);
+        let after = chunk_primitives(&h, child);
         let second_rect = match &after[0] {
             Primitive::Clip(ClipOp::Push(clip)) => clip.rect,
             _ => panic!("应以 clip push 开始"),
@@ -5859,7 +5669,7 @@ mod tests {
 
         h.tree.append_child(clipped, child).expect("重挂");
         let _ = h.paint();
-        let primitives = lane_primitives(&h, child);
+        let primitives = chunk_primitives(&h, child);
         assert!(matches!(primitives[0], Primitive::Clip(ClipOp::Push(_))));
         assert!(matches!(h.tree.clip_key(child), Some((1, Some(_)))));
     }
@@ -5887,12 +5697,12 @@ mod tests {
         let _ = h.tree.set_layout_for_test(clipped, empty);
         let report = h.paint();
 
-        let primitives = lane_primitives(&h, child);
+        let primitives = chunk_primitives(&h, child);
         match &primitives[0] {
             Primitive::Clip(ClipOp::Push(clip)) => {
                 assert!(clip.rect.is_empty(), "空 padding box 必须原样入栈");
             }
-            _ => panic!("子 lane 必须以 ClipPush 开始（即使 rect 为空）"),
+            _ => panic!("子 chunk 必须以 ClipPush 开始（即使 rect 为空）"),
         }
         assert!(
             h.tree.clip_key(child).is_some_and(|(depth, _)| depth == 1),
@@ -5973,8 +5783,8 @@ mod tests {
         );
     }
 
-    fn lane_version(h: &Harness, lane: LaneId) -> u32 {
-        h.scene.lane_state(lane).expect("lane 活着").0
+    fn chunk_version(h: &Harness, chunk: ChunkId) -> u32 {
+        h.scene().chunk_state(chunk).expect("chunk 活着").0
     }
 
     fn rendered_state(
@@ -5985,30 +5795,30 @@ mod tests {
         Vec<(LogicalPoint, DeviceRect)>,
     ) {
         let ids = h.tree.dfs_ids();
-        let mut lanes = Vec::new();
-        let mut lane_nodes = ahash::HashMap::default();
+        let mut chunks = Vec::new();
+        let mut chunk_nodes = ahash::HashMap::default();
         for id in ids {
-            let Some(lane) = h.tree.lane_of(id) else {
+            let Some(chunk) = h.tree.chunk_of(id) else {
                 continue;
             };
-            lane_nodes.insert(lane, id);
+            chunk_nodes.insert(chunk, id);
             let primitives = h
-                .scene
-                .lane_primitives(lane)
+                .scene()
+                .chunk_primitives(chunk)
                 .map_or_else(Vec::new, <[Primitive]>::to_vec);
-            lanes.push((id, primitives, h.scene.lane_scroll(lane)));
+            chunks.push((id, primitives, h.scene().chunk_scroll(chunk)));
         }
         let drawn_order: Vec<NodeId> = h
             .order
             .iter()
-            .filter(|lane| {
-                h.scene
-                    .lane_primitives(**lane)
+            .filter(|chunk| {
+                h.scene()
+                    .chunk_primitives(**chunk)
                     .is_some_and(|primitives| !primitives.is_empty())
             })
-            .filter_map(|lane| lane_nodes.get(lane).copied())
+            .filter_map(|chunk| chunk_nodes.get(chunk).copied())
             .collect();
-        (lanes, drawn_order, h.scroll_slots.clone())
+        (chunks, drawn_order, h.scroll_slots.clone())
     }
 
     #[test]
@@ -6038,21 +5848,21 @@ mod tests {
         layout_all(&mut h.tree);
 
         let first = h.paint();
-        assert_eq!(first.rebuilt, 4, "四个有图元的节点首帧都要建 lane");
+        assert_eq!(first.rebuilt, 4, "四个有图元的节点首帧都要建 chunk");
         let order_before = h.order.clone();
-        let left_lane = h.tree.lane_of(left).expect("left lane");
-        let right_lane = h.tree.lane_of(right).expect("right lane");
-        let sibling_lane = h.tree.lane_of(sibling).expect("sibling lane");
+        let left_chunk = h.tree.chunk_of(left).expect("left chunk");
+        let right_chunk = h.tree.chunk_of(right).expect("right chunk");
+        let sibling_chunk = h.tree.chunk_of(sibling).expect("sibling chunk");
         let (left_v, right_v, sibling_v) = (
-            lane_version(&h, left_lane),
-            lane_version(&h, right_lane),
-            lane_version(&h, sibling_lane),
+            chunk_version(&h, left_chunk),
+            chunk_version(&h, right_chunk),
+            chunk_version(&h, sibling_chunk),
         );
         let counters_before = h.tree.paint_counters();
 
         h.mark_paint(left);
         let report = h.paint_incremental(&[left]);
-        assert_eq!(report.rebuilt, 1, "只有变化节点重建 lane");
+        assert_eq!(report.rebuilt, 1, "只有变化节点重建 chunk");
         let counters = h.tree.paint_counters();
         assert_eq!(
             counters.visited_nodes, 1,
@@ -6074,27 +5884,27 @@ mod tests {
         );
         assert_eq!(
             counters.order_rebuilds, counters_before.order_rebuilds,
-            "没有 lane 成员变化 ⇒ 不得重建绘制序"
+            "没有 chunk 成员变化 ⇒ 不得重建绘制序"
         );
         assert_eq!(h.order, order_before, "增量路径不得改绘制序");
-        assert_eq!(h.scene.order(), order_before.as_slice());
+        assert_eq!(h.scene().order(), order_before.as_slice());
         assert!(
-            lane_version(&h, left_lane) > left_v,
-            "被改 lane 的内容版本必须推进"
+            chunk_version(&h, left_chunk) > left_v,
+            "被改 chunk 的内容版本必须推进"
         );
         assert_eq!(
-            lane_version(&h, right_lane),
+            chunk_version(&h, right_chunk),
             right_v,
-            "兄弟 lane 不得被触碰"
+            "兄弟 chunk 不得被触碰"
         );
         assert_eq!(
-            lane_version(&h, sibling_lane),
+            chunk_version(&h, sibling_chunk),
             sibling_v,
-            "无关子树 lane 不得被触碰"
+            "无关子树 chunk 不得被触碰"
         );
         #[cfg(feature = "test-support")]
         {
-            let log = &report.log.lanes;
+            let log = &report.log.chunks;
             assert!(log.iter().any(|entry| entry.node == left));
             assert!(
                 !log.iter().any(|entry| entry.node == right),
@@ -6122,7 +5932,7 @@ mod tests {
             .expect("child");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let before = lane_primitives(&h, child);
+        let before = chunk_primitives(&h, child);
         assert!(
             !before
                 .iter()
@@ -6134,8 +5944,8 @@ mod tests {
         clipped.clip = Clip::Bounds;
         h.tree.set_style(container, clipped).expect("container");
         let report = h.paint_incremental_work();
-        assert!(report.rebuilt >= 1, "clip 变化必须重建子树 lane");
-        let after = lane_primitives(&h, child);
+        assert!(report.rebuilt >= 1, "clip 变化必须重建子树 chunk");
+        let after = chunk_primitives(&h, child);
         assert!(
             matches!(after.first(), Some(Primitive::Clip(ClipOp::Push(_)))),
             "clip 变化必须传播到子树：{after:?}"
@@ -6162,9 +5972,9 @@ mod tests {
             .expect("child");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        assert!(!h.scene.is_empty());
-        let container_lane = h.tree.lane_of(container).expect("lane");
-        let child_lane = h.tree.lane_of(child).expect("lane");
+        assert!(!h.scene().is_empty());
+        let container_chunk = h.tree.chunk_of(container).expect("chunk");
+        let child_chunk = h.tree.chunk_of(child).expect("chunk");
         let order_before = h.order.clone();
 
         h.tree.set_style_patch_for_test(
@@ -6178,24 +5988,24 @@ mod tests {
         let report = h.paint_incremental(&[container]);
         assert!(report.rebuilt >= 2, "整棵子树都要清空");
         assert!(report.damage.rects > 0, "隐藏必须产生重绘 damage");
-        assert!(h.scene.is_empty(), "隐藏之后场景里不应还有任何内容");
+        assert!(h.scene().is_empty(), "隐藏之后场景里不应还有任何内容");
         assert!(
-            h.scene
-                .lane_primitives(container_lane)
+            h.scene()
+                .chunk_primitives(container_chunk)
                 .is_some_and(<[Primitive]>::is_empty),
-            "容器 lane 必须被清空（保留分配）"
+            "容器 chunk 必须被清空（保留分配）"
         );
         assert!(
-            h.scene
-                .lane_primitives(child_lane)
+            h.scene()
+                .chunk_primitives(child_chunk)
                 .is_some_and(<[Primitive]>::is_empty),
-            "子节点 lane 也必须被清空（hide_subtree 递归）"
+            "子节点 chunk 也必须被清空（hide_subtree 递归）"
         );
         assert_eq!(h.order, order_before, "隐藏不改变绘制序成员");
     }
 
     #[test]
-    fn incremental_new_lane_rebuilds_the_order() {
+    fn incremental_new_chunk_rebuilds_the_order() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let node = NodeBuilder::boxed()
@@ -6213,8 +6023,8 @@ mod tests {
         );
         let _ = h.paint();
         assert!(
-            h.tree.lane_of(node).is_none(),
-            "隐藏节点不得在首帧分配 lane"
+            h.tree.chunk_of(node).is_none(),
+            "隐藏节点不得在首帧分配 chunk"
         );
         assert!(h.order.is_empty(), "隐藏节点不进绘制序");
 
@@ -6229,13 +6039,13 @@ mod tests {
         let counters_before = h.tree.paint_counters();
         let report = h.paint_incremental(&[node]);
         assert_eq!(report.rebuilt, 1);
-        let lane = h.tree.lane_of(node).expect("重新显示必须新建 lane");
-        assert_eq!(h.order, vec![lane], "兜底重建的绘制序必须包含新 lane");
-        assert_eq!(h.scene.order(), h.order.as_slice());
+        let chunk = h.tree.chunk_of(node).expect("重新显示必须新建 chunk");
+        assert_eq!(h.order, vec![chunk], "兜底重建的绘制序必须包含新 chunk");
+        assert_eq!(h.scene().order(), h.order.as_slice());
         assert_eq!(
             h.tree.paint_counters().order_rebuilds,
             counters_before.order_rebuilds + 1,
-            "新建 lane 必须记一次绘制序兜底"
+            "新建 chunk 必须记一次绘制序兜底"
         );
     }
 
@@ -6274,8 +6084,8 @@ mod tests {
         let first = h.paint();
         assert!(first.rebuilt >= 2);
         assert_eq!(h.scroll_slots.len(), 2, "哨兵 + 一个滚动槽");
-        let child_lane = h.tree.lane_of(child).expect("child lane");
-        assert_eq!(h.scene.lane_scroll(child_lane), 1, "lane 登记槽位 1");
+        let child_chunk = h.tree.chunk_of(child).expect("child chunk");
+        assert_eq!(h.scene().chunk_scroll(child_chunk), 1, "chunk 登记槽位 1");
 
         h.tree.scroll_slot_mut(container).expect("slot").offset =
             LogicalPoint::new(px(0.0), px(30.0));
@@ -6288,7 +6098,7 @@ mod tests {
             LogicalPoint::new(px(0.0), px(30.0)),
             "偏移必须写回缓存的槽位"
         );
-        assert_eq!(h.scene.lane_scroll(child_lane), 1, "槽号不得改变");
+        assert_eq!(h.scene().chunk_scroll(child_chunk), 1, "槽号不得改变");
     }
 
     #[test]
@@ -6346,7 +6156,7 @@ mod tests {
         assert_eq!(
             incremental.0.len(),
             full.0.len(),
-            "lane 集合（按节点归一化）必须一致"
+            "chunk 集合（按节点归一化）必须一致"
         );
         assert_eq!(incremental, full, "增量与全量产物必须逐字段一致");
     }
@@ -6416,7 +6226,7 @@ mod tests {
     }
 
     #[test]
-    fn geometry_node_gets_one_clipped_lane_per_chunk_in_order() {
+    fn geometry_node_gets_one_clipped_chunk_per_block_in_order() {
         let mut h = Harness::new();
         let id = h
             .geometry
@@ -6425,26 +6235,26 @@ mod tests {
         let node = mount_geometry(&mut h, id, Clip::Bounds);
         h.paint();
 
-        assert_eq!(h.tree.lane_count(node), 2, "两块 = 两条块 lane");
-        let first = h.tree.lane_at(node, 0).expect("块 0 lane");
-        let second = h.tree.lane_at(node, 1).expect("块 1 lane");
-        assert_eq!(h.scene.lane_geometry_chunk(first), Some((id, 0)));
-        assert_eq!(h.scene.lane_geometry_chunk(second), Some((id, 1)));
+        assert_eq!(h.tree.chunk_count(node), 2, "两块 = 两条块 chunk");
+        let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
+        let second = h.tree.chunk_at(node, 1).expect("块 1 chunk");
+        assert_eq!(h.scene().chunk_geometry(first), Some((id, 0)));
+        assert_eq!(h.scene().chunk_geometry(second), Some((id, 1)));
         assert_eq!(
             h.order,
             vec![first, second],
-            "块间绘制序 = 块序，两条 lane 相邻"
+            "块间绘制序 = 块序，两条 chunk 相邻"
         );
 
-        for lane in [first, second] {
-            let primitives = h.scene.lane_primitives(lane).expect("lane 活着");
+        for chunk in [first, second] {
+            let primitives = h.scene().chunk_primitives(chunk).expect("chunk 活着");
             assert!(
                 matches!(primitives.first(), Some(Primitive::Clip(ClipOp::Push(_)))),
-                "块 lane 必须以内容 clip 前缀开始"
+                "块 chunk 必须以内容 clip 前缀开始"
             );
             assert!(
                 matches!(primitives.last(), Some(Primitive::Clip(ClipOp::Pop))),
-                "块 lane 必须以内容 clip 后缀结束"
+                "块 chunk 必须以内容 clip 后缀结束"
             );
             assert_eq!(
                 primitives
@@ -6452,19 +6262,19 @@ mod tests {
                     .filter(|primitive| matches!(primitive, Primitive::Geometry(_)))
                     .count(),
                 1,
-                "每条块 lane 恰好一条几何绘制"
+                "每条块 chunk 恰好一条几何绘制"
             );
         }
         let ranges: Vec<std::ops::Range<u32>> = [first, second]
             .iter()
-            .map(|lane| {
-                let primitives = h.scene.lane_primitives(*lane).expect("lane 活着");
+            .map(|chunk| {
+                let primitives = h.scene().chunk_primitives(*chunk).expect("chunk 活着");
                 match primitives
                     .iter()
                     .find(|primitive| matches!(primitive, Primitive::Geometry(_)))
                 {
                     Some(Primitive::Geometry(draw)) => draw.range.clone(),
-                    _ => panic!("块 lane 必须有几何绘制"),
+                    _ => panic!("块 chunk 必须有几何绘制"),
                 }
             })
             .collect();
@@ -6474,7 +6284,7 @@ mod tests {
                 0..crate::paint::geometry::GEOMETRY_CHUNK_INDICES,
                 12288..12318
             ],
-            "块 lane 只携带本块的索引区间（尾块按实际索引数）"
+            "块 chunk 只携带本块的索引区间（尾块按实际索引数）"
         );
     }
 
@@ -6514,7 +6324,7 @@ mod tests {
             !report.damage.full,
             "块级 range 收缩是局部 damage，不得退化为整帧"
         );
-        assert_eq!(h.tree.lane_count(node), 1, "截断后只剩一条块 lane");
+        assert_eq!(h.tree.chunk_count(node), 1, "截断后只剩一条块 chunk");
         let rects = h.damage.rects();
         let hits = |x: i32, y: i32| {
             rects.iter().any(|rect| {
@@ -6529,15 +6339,15 @@ mod tests {
             hits(1, probe_y),
             "被移除块的旧像素必须并入 damage（否则留残影）：{rects:?}"
         );
-        let lane = h.tree.lane_at(node, 0).expect("块 0 lane");
+        let chunk = h.tree.chunk_at(node, 0).expect("块 0 chunk");
         let Some(Primitive::Geometry(draw)) = h
-            .scene
-            .lane_primitives(lane)
-            .expect("lane 活着")
+            .scene()
+            .chunk_primitives(chunk)
+            .expect("chunk 活着")
             .iter()
             .find(|primitive| matches!(primitive, Primitive::Geometry(_)))
         else {
-            panic!("块 0 lane 必须有几何绘制")
+            panic!("块 0 chunk 必须有几何绘制")
         };
         assert_eq!(
             draw.range,
@@ -6547,7 +6357,7 @@ mod tests {
     }
 
     #[test]
-    fn geometry_data_update_rebuilds_only_the_tail_chunk_lane() {
+    fn geometry_data_update_rebuilds_only_the_tail_chunk() {
         let mut h = Harness::new();
         let id = h
             .geometry
@@ -6555,25 +6365,25 @@ mod tests {
             .expect("注册两块几何");
         let node = mount_geometry(&mut h, id, Clip::None);
         h.paint();
-        let first = h.tree.lane_at(node, 0).expect("块 0 lane");
-        let second = h.tree.lane_at(node, 1).expect("块 1 lane");
-        let first_version = h.scene.lane_state(first).expect("lane").0;
-        let second_version = h.scene.lane_state(second).expect("lane").0;
+        let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
+        let second = h.tree.chunk_at(node, 1).expect("块 1 chunk");
+        let first_version = h.scene().chunk_state(first).expect("chunk").0;
+        let second_version = h.scene().chunk_state(second).expect("chunk").0;
 
         append_triangle(&mut h, id, 100.0, 100.0);
         assert_eq!(h.tree.mark_geometry_updated(id), 1, "绑定节点被标脏");
         let report = h.paint_incremental(&[node]);
 
-        assert_eq!(report.rebuilt, 1, "只重建尾块 lane");
+        assert_eq!(report.rebuilt, 1, "只重建尾块 chunk");
         assert_eq!(
-            h.scene.lane_state(first).expect("lane").0,
+            h.scene().chunk_state(first).expect("chunk").0,
             first_version,
-            "第一块 lane 内容版本不动（编码器整段复用）"
+            "第一块 chunk 内容版本不动（编码器整段复用）"
         );
         assert_ne!(
-            h.scene.lane_state(second).expect("lane").0,
+            h.scene().chunk_state(second).expect("chunk").0,
             second_version,
-            "尾块 lane 必须重建"
+            "尾块 chunk 必须重建"
         );
         assert_eq!(h.order, vec![first, second], "增量帧不重排绘制序");
         assert!(
@@ -6611,7 +6421,7 @@ mod tests {
             .expect("注册单三角形几何");
         let node = mount_geometry(&mut h, id, Clip::None);
         h.paint();
-        assert_eq!(h.tree.lane_count(node), 1, "单块几何只有一条块 lane");
+        assert_eq!(h.tree.chunk_count(node), 1, "单块几何只有一条块 chunk");
 
         h.geometry
             .update_vertices(id, 0..36, &triangle(100.0, 60.0))
@@ -6619,7 +6429,7 @@ mod tests {
         assert_eq!(h.tree.mark_geometry_updated(id), 1);
         let report = h.paint_incremental(&[node]);
         assert!(!report.damage.full, "块移动是局部 damage，不得退化为整帧");
-        assert_eq!(report.rebuilt, 1, "唯一块 lane 重建");
+        assert_eq!(report.rebuilt, 1, "唯一块 chunk 重建");
 
         let rects = h.damage.rects();
         let hits = |x: i32, y: i32| {
@@ -6635,7 +6445,7 @@ mod tests {
     }
 
     #[test]
-    fn appending_across_the_chunk_boundary_creates_a_new_lane_and_rebuilds_order() {
+    fn appending_across_the_chunk_boundary_creates_a_new_chunk_and_rebuilds_order() {
         let mut h = Harness::new();
         let id = h
             .geometry
@@ -6643,28 +6453,28 @@ mod tests {
             .expect("注册单块几何");
         let node = mount_geometry(&mut h, id, Clip::None);
         h.paint();
-        assert_eq!(h.tree.lane_count(node), 1);
-        let first = h.tree.lane_at(node, 0).expect("块 0 lane");
-        let first_version = h.scene.lane_state(first).expect("lane").0;
+        assert_eq!(h.tree.chunk_count(node), 1);
+        let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
+        let first_version = h.scene().chunk_state(first).expect("chunk").0;
 
         append_triangle(&mut h, id, 100.0, 100.0);
         h.tree.mark_geometry_updated(id);
         let report = h.paint_incremental(&[node]);
 
         assert_eq!(report.rebuilt, 1);
-        assert_eq!(h.tree.lane_count(node), 2, "满块后追加必须新建块 lane");
-        let second = h.tree.lane_at(node, 1).expect("新块 lane");
-        assert_eq!(h.scene.lane_geometry_chunk(second), Some((id, 1)));
-        assert_eq!(h.order, vec![first, second], "绘制序兜底重建后包含新 lane");
+        assert_eq!(h.tree.chunk_count(node), 2, "满块后追加必须新建块 chunk");
+        let second = h.tree.chunk_at(node, 1).expect("新块 chunk");
+        assert_eq!(h.scene().chunk_geometry(second), Some((id, 1)));
+        assert_eq!(h.order, vec![first, second], "绘制序兜底重建后包含新 chunk");
         assert_eq!(
-            h.scene.lane_state(first).expect("lane").0,
+            h.scene().chunk_state(first).expect("chunk").0,
             first_version,
-            "旧块 lane 不动"
+            "旧块 chunk 不动"
         );
     }
 
     #[test]
-    fn unchanged_geometry_reuses_every_block_lane() {
+    fn unchanged_geometry_reuses_every_block_chunk() {
         let mut h = Harness::new();
         let id = h
             .geometry
@@ -6674,21 +6484,21 @@ mod tests {
         h.paint();
         let versions: Vec<u32> = (0..2)
             .map(|chunk| {
-                let lane = h.tree.lane_at(node, chunk).expect("lane");
-                h.scene.lane_state(lane).expect("lane").0
+                let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
+                h.scene().chunk_state(chunk).expect("chunk").0
             })
             .collect();
 
         let report = h.paint_incremental(&[]);
         assert_eq!(report.rebuilt, 0, "没有变化 ⇒ 零重建");
         for (chunk, version) in versions.iter().enumerate() {
-            let lane = h.tree.lane_at(node, chunk).expect("lane");
-            assert_eq!(h.scene.lane_state(lane).expect("lane").0, *version);
+            let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
+            assert_eq!(h.scene().chunk_state(chunk).expect("chunk").0, *version);
         }
     }
 
     #[test]
-    fn geometry_transform_change_rebuilds_every_block_lane() {
+    fn geometry_transform_change_rebuilds_every_block_chunk() {
         let mut h = Harness::new();
         let id = h
             .geometry
@@ -6701,17 +6511,17 @@ mod tests {
             .set_geometry_transform(node, transform, LogicalRect::default())
             .expect("几何节点");
         let report = h.paint_incremental(&[node]);
-        assert_eq!(report.rebuilt, 2, "变换烘在块 lane 里 ⇒ 两块都要重建");
+        assert_eq!(report.rebuilt, 2, "变换烘在块 chunk 里 ⇒ 两块都要重建");
         for chunk in 0..2 {
-            let lane = h.tree.lane_at(node, chunk).expect("lane");
-            let primitives = h.scene.lane_primitives(lane).expect("lane");
+            let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
+            let primitives = h.scene().chunk_primitives(chunk).expect("chunk");
             let Some(Primitive::Geometry(draw)) = primitives
                 .iter()
                 .find(|primitive| matches!(primitive, Primitive::Geometry(_)))
             else {
-                panic!("块 {chunk} 必须有几何绘制");
+                panic!("块 {chunk:?} 必须有几何绘制");
             };
-            assert_eq!(draw.transform, transform, "变换必须进每条块 lane");
+            assert_eq!(draw.transform, transform, "变换必须进每条块 chunk");
         }
     }
 
@@ -6752,7 +6562,7 @@ mod tests {
         layout_all(&mut h.tree);
 
         let _ = h.paint();
-        let baseline = lane_primitives(&h, group);
+        let baseline = chunk_primitives(&h, group);
         let shadow_of = |primitives: &[Primitive]| {
             primitives
                 .iter()
@@ -6780,7 +6590,7 @@ mod tests {
         );
         let _ = h.paint_incremental_work();
 
-        let primitives = lane_primitives(&h, group);
+        let primitives = chunk_primitives(&h, group);
         assert_eq!(
             shadow_of(&primitives).color,
             Color::BLACK.with_opacity(0.5),
@@ -6810,12 +6620,12 @@ mod tests {
             .expect("边框 quad");
         assert_eq!(border.color, Color::BLACK.with_opacity(0.5));
 
-        let child_primitives = lane_primitives(&h, child);
+        let child_primitives = chunk_primitives(&h, child);
         assert!(
             child_primitives
                 .iter()
                 .any(|primitive| matches!(primitive, Primitive::Clip(ClipOp::Push(_)))),
-            "`Clip::Bounds` 的裁剪前缀照旧压在子 lane 里（级联不改 clip 链）"
+            "`Clip::Bounds` 的裁剪前缀照旧压在子 chunk 里（级联不改 clip 链）"
         );
         let fill = child_primitives
             .iter()
@@ -6888,7 +6698,7 @@ mod tests {
 
         let _ = h.paint();
         let text_color_of = |h: &Harness| {
-            lane_primitives(h, text)
+            chunk_primitives(h, text)
                 .iter()
                 .find_map(|primitive| match primitive {
                     Primitive::GlyphRun(run) => Some(run.color),
@@ -6897,7 +6707,7 @@ mod tests {
                 .expect("文本 run")
         };
         let modulation_of = |h: &Harness| {
-            lane_primitives(h, image_node)
+            chunk_primitives(h, image_node)
                 .iter()
                 .find_map(|primitive| match primitive {
                     Primitive::Image(image) => Some(image.modulation),
@@ -6906,7 +6716,7 @@ mod tests {
                 .expect("图片图元")
         };
         let geometry_color_of = |h: &Harness| {
-            lane_primitives(h, geometry)
+            chunk_primitives(h, geometry)
                 .iter()
                 .find_map(|primitive| match primitive {
                     Primitive::Geometry(draw) => Some(draw.color),
@@ -6915,7 +6725,7 @@ mod tests {
                 .expect("几何图元")
         };
         let ring_border_of = |h: &Harness| {
-            lane_primitives(h, focus)
+            chunk_primitives(h, focus)
                 .iter()
                 .find_map(|primitive| match primitive {
                     Primitive::Quad(quad) => match &quad.paint {
@@ -6944,7 +6754,7 @@ mod tests {
         let report = h.paint_incremental_work();
         assert!(
             report.rebuilt >= 4,
-            "文本/图片/几何/焦点环四条 lane 全部重建（实际 {}）",
+            "文本/图片/几何/焦点环四条 chunk 全部重建（实际 {}）",
             report.rebuilt
         );
 
@@ -7001,8 +6811,8 @@ mod tests {
 
         let first = h.paint();
         assert!(first.rebuilt >= 4, "四棵都产生像素");
-        let sibling_lane = h.tree.lane_of(group_b).expect("group b lane");
-        let sibling_version = h.scene.lane_state(sibling_lane).expect("lane").0;
+        let sibling_chunk = h.tree.chunk_of(group_b).expect("group b chunk");
+        let sibling_version = h.scene().chunk_state(sibling_chunk).expect("chunk").0;
         let settled = h.paint();
         assert_eq!(settled.rebuilt, 0, "无变化 ⇒ 稳定帧零重建（I3）");
 
@@ -7014,9 +6824,9 @@ mod tests {
             },
         );
         let report = h.paint_incremental_work();
-        assert_eq!(report.rebuilt, 2, "只重建 group_a + child_a 两条 lane");
+        assert_eq!(report.rebuilt, 2, "只重建 group_a + child_a 两条 chunk");
         assert_eq!(
-            h.scene.lane_state(sibling_lane).expect("lane").0,
+            h.scene().chunk_state(sibling_chunk).expect("chunk").0,
             sibling_version,
             "兄弟子树整条复用（不因别人的调光重建）"
         );
@@ -7024,7 +6834,7 @@ mod tests {
         let again = h.paint_incremental(&[]);
         assert_eq!(again.rebuilt, 0, "有效不透明度不变 ⇒ 零重建");
 
-        let sibling_fill = lane_primitives(&h, child_b)
+        let sibling_fill = chunk_primitives(&h, child_b)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Quad(quad) => match &quad.paint {
@@ -7036,7 +6846,7 @@ mod tests {
             .expect("child b quad");
         assert_eq!(sibling_fill, Color::WHITE, "兄弟子树保持不透明");
 
-        let group_fill = lane_primitives(&h, group_a)
+        let group_fill = chunk_primitives(&h, group_a)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Quad(quad) => match &quad.paint {
@@ -7047,7 +6857,7 @@ mod tests {
             })
             .expect("group a quad");
         assert_eq!(group_fill, Color::WHITE.with_opacity(0.25));
-        let child_fill = lane_primitives(&h, child_a)
+        let child_fill = chunk_primitives(&h, child_a)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Quad(quad) => match &quad.paint {
@@ -7071,7 +6881,7 @@ mod tests {
             restored.rebuilt, 2,
             "恢复不透明度同样必须重建 group_a + child_a"
         );
-        let restored_group_fill = lane_primitives(&h, group_a)
+        let restored_group_fill = chunk_primitives(&h, group_a)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Quad(quad) => match &quad.paint {
@@ -7082,7 +6892,7 @@ mod tests {
             })
             .expect("恢复后的 group a quad");
         assert_eq!(restored_group_fill, Color::WHITE, "组根恢复到 1.0");
-        let restored_child_fill = lane_primitives(&h, child_a)
+        let restored_child_fill = chunk_primitives(&h, child_a)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Quad(quad) => match &quad.paint {
@@ -7161,8 +6971,8 @@ mod tests {
             damage_covers(&damage, overflow),
             "父盒外的子节点背景必须进 damage：{damage:?}"
         );
-        assert!(h.tree.lane_of(group).is_none(), "组 lane 应被释放");
-        assert!(h.tree.lane_of(child).is_none(), "子 lane 应被释放");
+        assert!(h.tree.chunk_of(group).is_none(), "组 chunk 应被释放");
+        assert!(h.tree.chunk_of(child).is_none(), "子 chunk 应被释放");
     }
 
     #[test]
@@ -7189,7 +6999,7 @@ mod tests {
         );
         let _ = h.paint();
         let geometry_color = |h: &Harness| {
-            lane_primitives(h, geometry)
+            chunk_primitives(h, geometry)
                 .iter()
                 .find_map(|primitive| match primitive {
                     Primitive::Geometry(draw) => Some(draw.color),
@@ -7198,19 +7008,19 @@ mod tests {
                 .expect("几何图元")
         };
         assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
-        let lane = h.tree.lane_at(geometry, 0).expect("块 lane");
-        let version = h.scene.lane_state(lane).expect("lane").0;
+        let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
+        let version = h.scene().chunk_state(chunk).expect("chunk").0;
 
         h.mark_paint(group);
         let report = h.paint_incremental(&[group]);
         assert_eq!(
             report.rebuilt, 1,
-            "只有组根 lane 重建；几何块 lane 必须整块复用"
+            "只有组根 chunk 重建；几何块 chunk 必须整块复用"
         );
         assert_eq!(
-            h.scene.lane_state(lane).expect("lane").0,
+            h.scene().chunk_state(chunk).expect("chunk").0,
             version,
-            "几何块 lane 版本不变（I3；没有写回戳时这里会被重建）"
+            "几何块 chunk 版本不变（I3；没有写回戳时这里会被重建）"
         );
         assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
     }
@@ -7236,7 +7046,7 @@ mod tests {
         layout_all(&mut h.tree);
         let _ = h.paint();
         let bounds = h.tree.get(node).expect("node").layout().bounds;
-        let shadow = lane_primitives(&h, node)
+        let shadow = chunk_primitives(&h, node)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Shadow(shadow) => Some(*shadow),
@@ -7272,7 +7082,7 @@ mod tests {
         layout_all(&mut h.tree);
         let _ = h.paint();
         let bounds = h.tree.get(negative).expect("node").layout().bounds;
-        let shadow = lane_primitives(&h, negative)
+        let shadow = chunk_primitives(&h, negative)
             .iter()
             .find_map(|primitive| match primitive {
                 Primitive::Shadow(shadow) => Some(*shadow),
@@ -7312,7 +7122,7 @@ mod tests {
             let sigma = (physical_blur * SHADOW_SIGMA_SCALE).max(SHADOW_SIGMA_MIN);
             let pad_physical = SHADOW_PAD_SIGMAS * sigma + 1.0;
 
-            let painted = super::painted_content(&h.tree, &h.scene, node, scale);
+            let painted = super::painted_content(&h.tree, node, scale);
             let (shadow_rect, painted_pad) =
                 painted.shadow.expect("painted_content 必须记录阴影外溢");
             assert_eq!(
@@ -7366,7 +7176,7 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let primitives = lane_primitives(&h, node);
+        let primitives = chunk_primitives(&h, node);
         let shadows: Vec<crate::paint::primitive::Shadow> = primitives
             .iter()
             .filter_map(|primitive| match primitive {
@@ -7613,8 +7423,8 @@ mod tests {
             for count in [200usize, 10_000] {
                 let (mut h, target) = flat_tree(count);
                 let order_before = h.order.clone();
-                let lane = h.tree.lane_of(target).expect("lane");
-                let version = lane_version(&h, lane);
+                let chunk = h.tree.chunk_of(target).expect("chunk");
+                let version = chunk_version(&h, chunk);
                 h.tree.set_style_patch_for_test(
                     target,
                     StylePatch {
@@ -7624,10 +7434,10 @@ mod tests {
                 );
                 h.mark_paint(target);
                 let report = h.paint_incremental(&[target]);
-                assert_eq!(report.rebuilt, 1, "{count} 个兄弟时只能重建 1 条 lane");
-                assert!(lane_version(&h, lane) > version, "被改 lane 必须重发射");
+                assert_eq!(report.rebuilt, 1, "{count} 个兄弟时只能重建 1 条 chunk");
+                assert!(chunk_version(&h, chunk) > version, "被改 chunk 必须重发射");
                 assert_eq!(h.order, order_before, "稳定帧不得改绘制序");
-                assert_eq!(h.scene.order(), order_before.as_slice());
+                assert_eq!(h.scene().order(), order_before.as_slice());
                 assert_eq!(
                     h.tree.paint_counters().visited_nodes,
                     1,
@@ -7664,11 +7474,14 @@ mod tests {
             }
             layout_all(&mut h.tree);
             h.paint();
-            let lanes: Vec<LaneId> = members
+            let chunks: Vec<ChunkId> = members
                 .iter()
-                .map(|node| h.tree.lane_of(*node).expect("lane"))
+                .map(|node| h.tree.chunk_of(*node).expect("chunk"))
                 .collect();
-            let versions: Vec<u32> = lanes.iter().map(|lane| lane_version(&h, *lane)).collect();
+            let versions: Vec<u32> = chunks
+                .iter()
+                .map(|chunk| chunk_version(&h, *chunk))
+                .collect();
 
             h.tree.set_style_patch_for_test(
                 container,
@@ -7693,13 +7506,13 @@ mod tests {
                 members.len(),
                 "每个脏节点恰好访问一次（祖先由 PaintCtx 快照提供）"
             );
-            for (lane, version) in lanes.iter().zip(versions) {
+            for (chunk, version) in chunks.iter().zip(versions) {
                 assert!(
-                    lane_version(&h, *lane) > version,
-                    "所有后代 lane 必须重发射"
+                    chunk_version(&h, *chunk) > version,
+                    "所有后代 chunk 必须重发射"
                 );
             }
-            let alpha = quad_alpha(&lane_primitives(&h, grandchild)).expect("grandchild quad");
+            let alpha = quad_alpha(&chunk_primitives(&h, grandchild)).expect("grandchild quad");
             assert!(
                 (alpha - 0.5).abs() < 0.02,
                 "逐图元 α 必须继承容器 opacity（实测 {alpha}）"
@@ -7707,14 +7520,14 @@ mod tests {
         }
 
         #[test]
-        fn a_dropped_paint_mark_leaves_a_stale_lane_until_the_bit_is_restored() {
+        fn a_dropped_paint_mark_leaves_a_stale_chunk_until_the_bit_is_restored() {
             let mut h = Harness::new();
             let root = h.tree.root();
             let left = tile(&mut h.tree, root, 0.0, 0.0);
             let right = tile(&mut h.tree, root, 40.0, 0.0);
             layout_all(&mut h.tree);
             h.paint();
-            let before = lane_primitives(&h, left);
+            let before = chunk_primitives(&h, left);
 
             h.tree.set_style_patch_for_test(
                 left,
@@ -7728,18 +7541,18 @@ mod tests {
             let report = h.paint_incremental(&[right]);
             assert_eq!(report.rebuilt, 1, "只有被正确标脏的兄弟重建");
             assert_eq!(
-                lane_primitives(&h, left),
+                chunk_primitives(&h, left),
                 before,
-                "漏标 PAINT ⇒ 残影：旧 lane 字节原样保留，像素门禁必须红"
+                "漏标 PAINT ⇒ 残影：旧 chunk 字节原样保留，像素门禁必须红"
             );
 
             h.mark_paint(left);
             h.paint_incremental(&[left]);
-            let restored = lane_primitives(&h, left);
-            assert_ne!(restored, before, "补回 PAINT 位后 lane 必须变为新颜色");
+            let restored = chunk_primitives(&h, left);
+            assert_ne!(restored, before, "补回 PAINT 位后 chunk 必须变为新颜色");
             assert!(
                 quad_alpha(&restored).is_some_and(|alpha| alpha > 0.9),
-                "新颜色必须真正发射进 lane"
+                "新颜色必须真正发射进 chunk"
             );
         }
 
@@ -7766,7 +7579,7 @@ mod tests {
             assert!(report.order_rebuilt, "插入节点必须记账绘制序维护");
             let expected = h.full_order();
             assert_eq!(h.order, expected, "插入 splice 后必须与全量前序一致");
-            assert_eq!(h.scene.order(), expected.as_slice());
+            assert_eq!(h.scene().order(), expected.as_slice());
 
             h.tree
                 .reorder_children(panel, &[third, extra, first, second])
@@ -7794,6 +7607,62 @@ mod tests {
             assert_eq!(h.order, expected, "稳定帧不得改绘制序");
         }
 
+        fn assert_render_slots(tree: &NodeTree, node: NodeId, order: &mut Vec<ChunkId>) -> u32 {
+            let start = order.len() as u32;
+            let own = tree.chunk_count(node) as u32;
+            for index in 0..own as usize {
+                order.push(tree.chunk_at(node, index).expect("chunk"));
+            }
+            let children: Vec<NodeId> = tree.children_ids(node).collect();
+            let mut subtree = own;
+            for child in children {
+                subtree += assert_render_slots(tree, child, order);
+            }
+            let slot = &tree.render_slots[node.index() as usize];
+            assert_eq!(u32::from(slot.own_chunks), own);
+            assert_eq!(slot.subtree_chunks, subtree);
+            assert_eq!(slot.order_pos, start);
+            subtree
+        }
+
+        #[test]
+        fn one_hundred_structural_edits_keep_order_and_render_slots_consistent() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let panel = NodeBuilder::boxed()
+                .style(fixed_style(400.0, 300.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("panel");
+            let mut tiles: Vec<NodeId> = (0..4)
+                .map(|index| tile(&mut h.tree, panel, index as f32 * 30.0, 0.0))
+                .collect();
+            layout_all(&mut h.tree);
+            h.paint();
+            for step in 0..100usize {
+                if step % 2 == 0 || tiles.is_empty() {
+                    let node = tile(
+                        &mut h.tree,
+                        panel,
+                        (step % 12) as f32 * 20.0,
+                        ((step + 7) % 12) as f32 * 20.0,
+                    );
+                    tiles.push(node);
+                } else {
+                    let index = step % tiles.len();
+                    let node = tiles.remove(index);
+                    h.tree.remove(node).expect("remove");
+                }
+                layout_all(&mut h.tree);
+                let report = h.paint_incremental_work();
+                assert!(report.order_rebuilt, "结构编辑必须维护绘制序");
+                let mut order = Vec::new();
+                assert_render_slots(&h.tree, root, &mut order);
+                assert_eq!(h.tree.chunks.order(), order.as_slice());
+                assert_eq!(h.full_order(), order);
+            }
+        }
+
         #[test]
         fn a_newly_visible_node_is_spliced_at_its_preorder_anchor() {
             let mut h = Harness::new();
@@ -7814,7 +7683,7 @@ mod tests {
                 },
             );
             h.paint();
-            assert!(h.tree.lane_of(hidden).is_none(), "隐藏节点首帧无 lane");
+            assert!(h.tree.chunk_of(hidden).is_none(), "隐藏节点首帧无 chunk");
             assert_eq!(h.order, h.full_order());
 
             h.tree.set_style_patch_for_test(
@@ -7828,20 +7697,20 @@ mod tests {
             let report = h.paint_incremental_work();
             assert!(report.order_rebuilt, "重新显示必须 splice 进绘制序");
             let expected = h.full_order();
-            let lane = h.tree.lane_of(hidden).expect("重新显示必须新建 lane");
+            let chunk = h.tree.chunk_of(hidden).expect("重新显示必须新建 chunk");
             assert_eq!(h.order, expected, "插入锚点必须落在全量前序位置");
             let position = h
                 .order
                 .iter()
-                .position(|entry| *entry == lane)
-                .expect("lane");
-            let first_lane = h.tree.lane_of(first).expect("first");
-            let last_lane = h.tree.lane_of(last).expect("last");
+                .position(|entry| *entry == chunk)
+                .expect("chunk");
+            let first_chunk = h.tree.chunk_of(first).expect("first");
+            let last_chunk = h.tree.chunk_of(last).expect("last");
             assert!(
                 position
                     > h.order
                         .iter()
-                        .position(|entry| *entry == first_lane)
+                        .position(|entry| *entry == first_chunk)
                         .expect("first"),
                 "必须排在 previous sibling 之后"
             );
@@ -7849,7 +7718,7 @@ mod tests {
                 position
                     < h.order
                         .iter()
-                        .position(|entry| *entry == last_lane)
+                        .position(|entry| *entry == last_chunk)
                         .expect("last"),
                 "必须排在 next sibling 之前"
             );
@@ -7884,7 +7753,7 @@ mod tests {
         }
 
         #[test]
-        fn a_handful_of_newly_visible_lanes_are_spliced_without_a_full_rebuild() {
+        fn a_handful_of_newly_visible_chunks_fall_back_to_one_order_rebuild() {
             let mut h = Harness::new();
             let root = h.tree.root();
             let panel = NodeBuilder::boxed()
@@ -7899,17 +7768,17 @@ mod tests {
 
             reveal(&mut h, &hidden);
             let report = h.paint_incremental_work();
-            assert!(report.order_rebuilt, "新可见 lane 必须维护绘制序");
-            assert_eq!(h.order, h.full_order(), "splice 后绘制序必须与全量前序一致");
+            assert!(report.order_rebuilt, "新可见 chunk 必须维护绘制序");
+            assert_eq!(h.order, h.full_order(), "回退后绘制序必须与全量前序一致");
             assert_eq!(
                 h.tree.paint_counters().order_splice_roots,
-                hidden.len(),
-                "少量新 lane 走 splice 路径，受影响的 topmost root 逐条拼接"
+                0,
+                "首版结构变化统一走全量 order 回退"
             );
         }
 
         #[test]
-        fn a_thousand_newly_visible_lanes_fall_back_to_one_order_rebuild() {
+        fn a_thousand_newly_visible_chunks_fall_back_to_one_order_rebuild() {
             let mut h = Harness::new();
             let root = h.tree.root();
             let panel = NodeBuilder::boxed()
@@ -7924,14 +7793,14 @@ mod tests {
 
             reveal(&mut h, &hidden);
             let report = h.paint_incremental_work();
-            assert!(report.order_rebuilt, "1000 条新可见 lane 必须维护绘制序");
+            assert!(report.order_rebuilt, "1000 条新可见 chunk 必须维护绘制序");
             let expected = h.full_order();
             assert_eq!(h.order, expected, "整序重建后必须与全量前序一致");
-            assert_eq!(h.scene.order(), expected.as_slice());
+            assert_eq!(h.scene().order(), expected.as_slice());
             assert_eq!(
                 h.tree.paint_counters().order_splice_roots,
                 0,
-                "受影响 lane 数超过阈值必须回退整序重建，不能逐条 splice"
+                "受影响 chunk 数超过阈值必须回退整序重建，不能逐条 splice"
             );
         }
     }

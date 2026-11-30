@@ -7,7 +7,7 @@ use crate::{
         primitive::{
             ClipOp, ClipRect, GeometryDraw, GlyphRun, Image, Path, Primitive, Quad, Shadow,
         },
-        scene::{Lane, MAX_CLIP_DEPTH},
+        scene::{MAX_CLIP_DEPTH, PrimitiveBuffer},
     },
     text::TextContent,
 };
@@ -32,7 +32,7 @@ pub struct CanvasText {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Canvas {
     bounds: LogicalRect,
-    lane: Lane,
+    buffer: PrimitiveBuffer,
 }
 
 impl Canvas {
@@ -40,16 +40,16 @@ impl Canvas {
     pub fn new(bounds: LogicalRect) -> Self {
         Self {
             bounds,
-            lane: Lane::new(),
+            buffer: PrimitiveBuffer::new(),
         }
     }
 
     pub(crate) fn push_primitive(&mut self, primitive: Primitive) {
-        self.lane.push(primitive);
+        self.buffer.push(primitive);
     }
 
     pub fn push_quad(&mut self, quad: Quad) {
-        self.lane.push(Primitive::Quad(quad));
+        self.buffer.push(Primitive::Quad(quad));
     }
 
     #[must_use]
@@ -57,7 +57,7 @@ impl Canvas {
         if content.text.is_empty() {
             return false;
         }
-        self.lane
+        self.buffer
             .push(Primitive::Text(Arc::new(CanvasText { content, origin })));
         true
     }
@@ -70,7 +70,7 @@ impl Canvas {
             }),
             "glyph run contains a tile from a non-glyph atlas or out-of-range layer"
         );
-        self.lane.push(Primitive::GlyphRun(run));
+        self.buffer.push(Primitive::GlyphRun(run));
     }
 
     pub fn push_image(&mut self, image: Image) {
@@ -84,19 +84,19 @@ impl Canvas {
             image.tile.page,
             crate::paint::atlas::MAX_IMAGE_PAGES
         );
-        self.lane.push(Primitive::Image(image));
+        self.buffer.push(Primitive::Image(image));
     }
 
     pub fn push_path(&mut self, path: Path) {
-        self.lane.push(Primitive::Path(path));
+        self.buffer.push(Primitive::Path(path));
     }
 
     pub fn push_shadow(&mut self, shadow: Shadow) {
-        self.lane.push(Primitive::Shadow(shadow));
+        self.buffer.push(Primitive::Shadow(shadow));
     }
 
     pub fn push_geometry(&mut self, draw: GeometryDraw) {
-        self.lane.push(Primitive::Geometry(draw));
+        self.buffer.push(Primitive::Geometry(draw));
     }
 
     #[must_use]
@@ -105,19 +105,19 @@ impl Canvas {
             is_well_formed(&clip),
             "clip rect must be finite with non-negative size"
         );
-        if self.lane.rounded_clip_depth() >= usize::from(MAX_CLIP_DEPTH) {
+        if self.buffer.rounded_clip_depth() >= usize::from(MAX_CLIP_DEPTH) {
             return false;
         }
-        self.lane.push(Primitive::Clip(ClipOp::Push(clip)));
+        self.buffer.push(Primitive::Clip(ClipOp::Push(clip)));
         true
     }
 
     #[must_use]
     pub fn pop_clip(&mut self) -> bool {
-        if self.lane.clip_depth() == 0 {
+        if self.buffer.clip_depth() == 0 {
             return false;
         }
-        self.lane.push(Primitive::Clip(ClipOp::Pop));
+        self.buffer.push(Primitive::Clip(ClipOp::Pop));
         true
     }
 
@@ -128,12 +128,12 @@ impl Canvas {
 
     #[must_use]
     pub fn primitives(&self) -> &[Primitive] {
-        self.lane.primitives()
+        self.buffer.primitives()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lane.is_empty()
+        self.buffer.is_empty()
     }
 }
 

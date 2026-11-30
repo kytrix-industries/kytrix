@@ -172,8 +172,8 @@ mod tests {
 
     fn painted_transform(app: &TestApp, window: crate::window::WindowId) -> Option<Transform> {
         let scene = app.app().window(window)?.scene();
-        for lane in scene.order() {
-            for primitive in scene.lane_primitives(*lane).unwrap_or(&[]) {
+        for chunk in scene.order() {
+            for primitive in scene.chunk_primitives(*chunk).unwrap_or(&[]) {
                 if let Primitive::Geometry(draw) = primitive {
                     return Some(draw.transform);
                 }
@@ -367,14 +367,14 @@ mod tests {
             .expect("注册几何")
     }
 
-    fn chunk_lane_versions(app: &TestApp, node: crate::node::id::NodeId) -> Vec<u32> {
+    fn chunk_versions(app: &TestApp, node: crate::node::id::NodeId) -> Vec<u32> {
         let window = app.window_id();
         let window_state = app.app().window(window).expect("窗口存在");
         let tree = window_state.tree();
-        (0..tree.lane_count(node))
+        (0..tree.chunk_count(node))
             .map(|chunk| {
-                let lane = tree.lane_at(node, chunk).expect("块 lane");
-                window_state.scene().lane_state(lane).expect("lane").0
+                let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
+                window_state.scene().chunk_state(chunk).expect("chunk").0
             })
             .collect()
     }
@@ -419,12 +419,12 @@ mod tests {
     }
 
     #[test]
-    fn range_update_rebuilds_only_the_affected_chunk_lane() {
+    fn range_update_rebuilds_only_the_affected_chunk() {
         let mut app = TestApp::new();
         let id = register_long(&mut app, 4096 + 10);
         let node = mount(&mut app, id);
-        let before = chunk_lane_versions(&app, node);
-        assert_eq!(before.len(), 2, "两块几何 = 两条块 lane");
+        let before = chunk_versions(&app, node);
+        assert_eq!(before.len(), 2, "两块几何 = 两条块 chunk");
 
         let update = app
             .app_mut()
@@ -441,13 +441,13 @@ mod tests {
             )
         };
 
-        let after = chunk_lane_versions(&app, node);
+        let after = chunk_versions(&app, node);
         assert!(
             after[0] > before[0],
-            "块 0 的 lane 必须重建：before={before:?} after={after:?}"
+            "块 0 的 chunk 必须重建：before={before:?} after={after:?}"
         );
-        assert_eq!(after[1], before[1], "块 1 的 lane 不得被触碰");
-        assert_eq!(stats.encoded_lanes, 1, "只重编码一条块 lane");
+        assert_eq!(after[1], before[1], "块 1 的 chunk 不得被触碰");
+        assert_eq!(stats.encoded_chunks, 1, "只重编码一条块 chunk");
         assert_eq!(stats.geometry_encoded_chunks, 1, "只重编码一块几何");
         assert!(!order_some, "块版本更新不得重排绘制序");
         assert!(!damage_full, "damage 不得退化为整帧");
@@ -465,11 +465,11 @@ mod tests {
     }
 
     #[test]
-    fn appending_to_the_tail_chunk_rebuilds_only_the_tail_chunk_lane() {
+    fn appending_to_the_tail_chunk_rebuilds_only_the_tail_chunk() {
         let mut app = TestApp::new();
         let id = register_long(&mut app, 4096 + 2);
         let node = mount(&mut app, id);
-        let before = chunk_lane_versions(&app, node);
+        let before = chunk_versions(&app, node);
 
         append_triangle(&mut app, id, 100.0, 100.0);
         let (stats, order_some, damage) = {
@@ -477,13 +477,13 @@ mod tests {
             (record.stats, record.delta.order_some, record.damage.clone())
         };
 
-        let after = chunk_lane_versions(&app, node);
-        assert_eq!(after[0], before[0], "前面块 lane 不得重建（追加只动尾块）");
+        let after = chunk_versions(&app, node);
+        assert_eq!(after[0], before[0], "前面块 chunk 不得重建（追加只动尾块）");
         assert!(
             after[1] > before[1],
-            "尾块 lane 必须重建：before={before:?} after={after:?}"
+            "尾块 chunk 必须重建：before={before:?} after={after:?}"
         );
-        assert_eq!(stats.encoded_lanes, 1);
+        assert_eq!(stats.encoded_chunks, 1);
         assert_eq!(stats.geometry_encoded_chunks, 1);
         assert_eq!(stats.uploaded_bytes, 0, "几何追加不上传实例字节");
         assert!(!order_some, "尾块增长不改变绘制序成员");
@@ -498,24 +498,24 @@ mod tests {
         let mut app = TestApp::new();
         let id = register_long(&mut app, 4096);
         let node = mount(&mut app, id);
-        assert_eq!(chunk_lane_versions(&app, node).len(), 1);
-        let before = chunk_lane_versions(&app, node);
+        assert_eq!(chunk_versions(&app, node).len(), 1);
+        let before = chunk_versions(&app, node);
 
         append_triangle(&mut app, id, 100.0, 100.0);
         let (stats, order_some) = {
             let record = app.drain().expect("跨块追加帧");
             (record.stats, record.delta.order_some)
         };
-        let after = chunk_lane_versions(&app, node);
-        assert_eq!(after.len(), 2, "满块后追加必须新建块 lane");
-        assert_eq!(after[0], before[0], "旧块 lane 不动");
-        assert_eq!(stats.encoded_lanes, 1);
+        let after = chunk_versions(&app, node);
+        assert_eq!(after.len(), 2, "满块后追加必须新建块 chunk");
+        assert_eq!(after[0], before[0], "旧块 chunk 不动");
+        assert_eq!(stats.encoded_chunks, 1);
         assert_eq!(stats.geometry_encoded_chunks, 1);
-        assert!(order_some, "新 lane ⇒ 绘制序成员变化，delta 必须带新序");
+        assert!(order_some, "新 chunk ⇒ 绘制序成员变化，delta 必须带新序");
 
         let idle = app.drain().expect("后续帧");
         assert!(!idle.rendered, "顺序已发布后的无变化帧必须空闲");
-        assert_eq!(idle.stats.encoded_lanes, 0);
+        assert_eq!(idle.stats.encoded_chunks, 0);
     }
 
     #[test]
@@ -538,7 +538,7 @@ mod tests {
         assert!(update.damaged.is_empty(), "没有块引用新顶点 ⇒ damaged 为空");
         let record = app.drain().expect("空闲帧");
         assert!(!record.rendered, "无可见变化 ⇒ 帧必须退化 Idle");
-        assert_eq!(record.stats.encoded_lanes, 0);
+        assert_eq!(record.stats.encoded_chunks, 0);
         assert_eq!(record.stats.geometry_encoded_chunks, 0);
     }
 
@@ -699,7 +699,7 @@ mod tests {
         );
 
         let record = app.drain().expect("更新帧");
-        assert!(record.rendered, "Canvas 必须重新编码（整条 lane 重建）");
+        assert!(record.rendered, "Canvas 必须重新编码（整条 chunk 重建）");
         assert!(
             damage_hits(&record.damage, 0.0, 0.0),
             "Canvas 重建必须把它的内容范围并入 damage：{:?}",
@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn truncating_geometry_releases_block_lanes_and_requests_a_frame() {
+    fn truncating_geometry_releases_block_chunks_and_requests_a_frame() {
         let mut app = TestApp::new();
         let id = register_long(&mut app, 4096 + 10);
         let node = mount(&mut app, id);
@@ -799,9 +799,9 @@ mod tests {
                 .window(window)
                 .expect("窗口存在")
                 .tree()
-                .lane_count(node),
+                .chunk_count(node),
             2,
-            "2 块几何 = 2 条块 lane"
+            "2 块几何 = 2 条块 chunk"
         );
         let snapshot = app.app().geometry().snapshot_arc(id).expect("快照");
         let removed = snapshot.chunk(1).expect("块 1").bounds;
@@ -829,7 +829,7 @@ mod tests {
         let record = app.drain().expect("截断帧");
         assert!(
             record.delta.order_some,
-            "释放了一条有图元的块 lane ⇒ 绘制序必须重新发布"
+            "释放了一条有图元的块 chunk ⇒ 绘制序必须重新发布"
         );
         assert!(
             damage_hits(
@@ -845,9 +845,9 @@ mod tests {
                 .window(window)
                 .expect("窗口存在")
                 .tree()
-                .lane_count(node),
+                .chunk_count(node),
             1,
-            "块数减少后多余块 lane 必须释放"
+            "块数减少后多余块 chunk 必须释放"
         );
 
         let requests = app.app().frame_requests();
@@ -860,7 +860,7 @@ mod tests {
 
         append_triangle(&mut app, id, 100.0, 100.0);
         let record = app.drain().expect("追加帧");
-        assert!(record.delta.order_some, "新建块 lane ⇒ 绘制序必须重新发布");
+        assert!(record.delta.order_some, "新建块 chunk ⇒ 绘制序必须重新发布");
         assert!(
             damage_hits(&record.damage, 100.0, 100.0),
             "追加的三角形必须进 damage：{:?}",
@@ -871,17 +871,17 @@ mod tests {
                 .window(window)
                 .expect("窗口存在")
                 .tree()
-                .lane_count(node),
+                .chunk_count(node),
             2,
-            "跨块追加必须重新建出块 1 的 lane"
+            "跨块追加必须重新建出块 1 的 chunk"
         );
         let idle = app.drain().expect("后续帧");
         assert!(!idle.rendered, "顺序已发布后的无变化帧必须空闲");
-        assert_eq!(idle.stats.encoded_lanes, 0);
+        assert_eq!(idle.stats.encoded_chunks, 0);
     }
 
     #[test]
-    fn truncating_geometry_to_zero_keeps_the_decorative_lane_and_can_grow_back() {
+    fn truncating_geometry_to_zero_keeps_the_decorative_chunk_and_can_grow_back() {
         let mut app = TestApp::new();
         let id = register_long(&mut app, 4096 + 10);
         let node = mount(&mut app, id);
@@ -920,9 +920,9 @@ mod tests {
         );
         let window_state = app.app().window(window).expect("窗口存在");
         assert_eq!(
-            window_state.tree().lane_count(node),
+            window_state.tree().chunk_count(node),
             1,
-            "0 块时仍保留一条承载装饰的 lane"
+            "0 块时仍保留一条承载装饰的 chunk"
         );
         assert!(
             window_state.encoded_geometry().is_empty(),
@@ -940,9 +940,9 @@ mod tests {
         );
         let window_state = app.app().window(window).expect("窗口存在");
         assert_eq!(
-            window_state.tree().lane_count(node),
+            window_state.tree().chunk_count(node),
             1,
-            "0 块上追加一个三角形后仍是 1 条块 lane"
+            "0 块上追加一个三角形后仍是 1 条块 chunk"
         );
         assert!(
             !window_state.encoded_geometry().is_empty(),

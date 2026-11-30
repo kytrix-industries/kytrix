@@ -1,11 +1,9 @@
 use crate::{
     error::EngineError,
-    paint::{color::ColorResolver, instance::InstanceEncoder},
+    paint::{color::ColorResolver, instance::InstanceEncoder, scene::ChunkStore},
     render::{
         compositor::Plan,
-        delta::{
-            GeometryCatalog, LaneStore, SceneDelta, ScrollTable, push_scroll_damage, scroll_damage,
-        },
+        delta::{GeometryCatalog, SceneDelta, ScrollTable, push_scroll_damage, scroll_damage},
         frame::FramePayload,
         geometry_upload::{GeometryUploadPlan, GeometryUploadTracker},
     },
@@ -19,9 +17,9 @@ pub(crate) struct ComposedFrame {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ComposeStats {
-    pub encoded_lanes: usize,
+    pub encoded_chunks: usize,
     pub reused_segments: usize,
-    pub scanned_lanes: usize,
+    pub scanned_chunks: usize,
     pub written_bytes: usize,
     pub geometry_encoded_chunks: usize,
     pub geometry_uploaded_bytes: usize,
@@ -34,7 +32,7 @@ pub(crate) struct ComposeStats {
 
 pub(crate) struct WindowComposer {
     encoder: InstanceEncoder,
-    lanes: LaneStore,
+    chunks: ChunkStore,
     geometry: GeometryCatalog,
     geometry_uploads: GeometryUploadTracker,
     scroll: ScrollTable,
@@ -46,7 +44,7 @@ impl WindowComposer {
     pub(crate) fn new() -> Self {
         Self {
             encoder: InstanceEncoder::new(),
-            lanes: LaneStore::new(),
+            chunks: ChunkStore::new(),
             geometry: GeometryCatalog::new(),
             geometry_uploads: GeometryUploadTracker::new(),
             scroll: ScrollTable::new(),
@@ -66,10 +64,10 @@ impl WindowComposer {
         resolver: ColorResolver,
     ) -> Result<ComposedFrame, EngineError> {
         let scale = delta.header.scale;
-        for lane in &delta.removed {
-            self.encoder.release_lane(*lane);
+        for chunk in &delta.removed {
+            self.encoder.release_chunk(*chunk);
         }
-        let lanes_changed = self.lanes.apply(delta);
+        let chunks_changed = self.chunks.apply(delta);
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
         let viewports: Vec<_> = delta
@@ -87,14 +85,14 @@ impl WindowComposer {
         if full {
             self.encoder.invalidate();
         }
-        if lanes_changed || full || self.encoder.needs_reset(scale) {
+        if chunks_changed || full || self.encoder.needs_reset(scale) {
             self.encoder
-                .encode(&self.lanes, scale, resolver, &self.geometry)?;
+                .encode(&self.chunks, scale, resolver, &self.geometry)?;
             let buffer = self.encoder.buffer();
             self.stats = ComposeStats {
-                encoded_lanes: self.encoder.encoded_lanes(),
+                encoded_chunks: self.encoder.encoded_chunks(),
                 reused_segments: self.encoder.reused_segments(),
-                scanned_lanes: self.encoder.scanned_lanes(),
+                scanned_chunks: self.encoder.scanned_chunks(),
                 written_bytes: self.encoder.written_bytes(),
                 geometry_encoded_chunks: self.encoder.encoded_geometry_chunks(),
                 geometry_uploaded_bytes: 0,
@@ -105,9 +103,9 @@ impl WindowComposer {
                 scroll_slots,
             };
         } else {
-            self.stats.encoded_lanes = 0;
-            self.stats.reused_segments = self.lanes.len();
-            self.stats.scanned_lanes = 0;
+            self.stats.encoded_chunks = 0;
+            self.stats.reused_segments = self.chunks.len();
+            self.stats.scanned_chunks = 0;
             self.stats.written_bytes = 0;
             self.stats.geometry_encoded_chunks = 0;
             self.stats.geometry_uploaded_bytes = 0;
@@ -158,7 +156,7 @@ mod tests {
         paint::{
             color::{Color, ColorResolver},
             primitive::{Primitive, Quad, QuadPaint},
-            scene::Scene,
+            scene::ChunkStore,
         },
         render::{
             compositor::{DamageRects, Plan},
@@ -195,8 +193,8 @@ mod tests {
     }
 
     struct Fixture {
-        scene: Scene,
-        lane: crate::paint::scene::LaneId,
+        scene: ChunkStore,
+        chunk: crate::paint::scene::ChunkId,
         store: crate::paint::geometry_store::GeometryStore,
         builder: DeltaBuilder,
         composer: WindowComposer,
@@ -204,17 +202,17 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(lanes: usize) -> Self {
-            let mut scene = Scene::empty();
-            let mut order = Vec::with_capacity(lanes);
-            for _ in 0..lanes {
-                let lane = scene.new_lane();
-                assert!(scene.push(lane, quad()));
-                order.push(lane);
+        fn new(chunks: usize) -> Self {
+            let mut scene = ChunkStore::empty();
+            let mut order = Vec::with_capacity(chunks);
+            for _ in 0..chunks {
+                let chunk = scene.new_chunk();
+                assert!(scene.push(chunk, quad()));
+                order.push(chunk);
             }
             scene.set_order(&order);
             Self {
-                lane: order[0],
+                chunk: order[0],
                 scene,
                 store: crate::paint::geometry_store::GeometryStore::new(),
                 builder: DeltaBuilder::new(),
@@ -255,34 +253,37 @@ mod tests {
     }
 
     #[test]
-    fn a_stable_frame_visits_no_lane() {
-        for lanes in [1_000usize, 10_000] {
-            let mut fixture = Fixture::new(lanes);
+    fn a_stable_frame_visits_no_chunk() {
+        for chunks in [1_000usize, 10_000] {
+            let mut fixture = Fixture::new(chunks);
             let full = fixture.frame(Plan::Full, true, &[]);
             let composed = fixture.compose(&full);
-            assert_eq!(composed.stats.encoded_lanes, lanes, "首帧必须全量编码");
+            assert_eq!(composed.stats.encoded_chunks, chunks, "首帧必须全量编码");
             assert_eq!(
-                composed.stats.scanned_lanes, lanes,
-                "首帧/全量帧允许扫描整张 lane 表"
+                composed.stats.scanned_chunks, chunks,
+                "首帧/全量帧允许扫描整张 chunk 表"
             );
 
             let stable = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
-            assert!(stable.lanes.is_empty(), "稳定帧不带 lane 变化");
+            assert!(stable.chunks.is_empty(), "稳定帧不带 chunk 变化");
             assert!(stable.order.is_none(), "稳定帧不带绘制序");
             let composed = fixture.compose(&stable);
-            assert_eq!(composed.stats.encoded_lanes, 0, "稳定帧不得重编码任何 lane");
             assert_eq!(
-                composed.stats.scanned_lanes, 0,
-                "稳定帧不得遍历 {lanes} 条 lane"
+                composed.stats.encoded_chunks, 0,
+                "稳定帧不得重编码任何 chunk"
             );
-            assert_eq!(composed.stats.reused_segments, lanes, "全部实例段整段复用");
-            assert_eq!(composed.stats.drawn_instances as usize, lanes);
+            assert_eq!(
+                composed.stats.scanned_chunks, 0,
+                "稳定帧不得遍历 {chunks} 条 chunk"
+            );
+            assert_eq!(composed.stats.reused_segments, chunks, "全部实例段整段复用");
+            assert_eq!(composed.stats.drawn_instances as usize, chunks);
             assert!(composed.payload.chunks().is_empty(), "稳定帧不产出实例块");
         }
     }
 
     #[test]
-    fn a_scroll_frame_visits_no_lane() {
+    fn a_scroll_frame_visits_no_chunk() {
         let mut fixture = Fixture::new(10_000);
         let viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
         let full = fixture.frame(
@@ -296,12 +297,12 @@ mod tests {
             false,
             &[(LogicalPoint::new(px(0.0), px(-8.0)), viewport)],
         );
-        assert!(scroll.lanes.is_empty() && scroll.order.is_none());
+        assert!(scroll.chunks.is_empty() && scroll.order.is_none());
         let composed = fixture.compose(&scroll);
-        assert_eq!(composed.stats.encoded_lanes, 0);
+        assert_eq!(composed.stats.encoded_chunks, 0);
         assert_eq!(
-            composed.stats.scanned_lanes, 0,
-            "滚动帧（无 lane 变化）不得遍历 lane 表：10k 条"
+            composed.stats.scanned_chunks, 0,
+            "滚动帧（无 chunk 变化）不得遍历 chunk 表：10k 条"
         );
         assert_eq!(composed.stats.reused_segments, 10_000);
     }
@@ -327,10 +328,10 @@ mod tests {
             "无文本帧的上传字节只含 128 B 实例"
         );
 
-        assert!(fixture.scene.clear_lane(fixture.lane));
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.clear_chunk(fixture.chunk));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
-        assert_eq!(delta.lanes.len(), 1, "只有脏 lane 进入 delta");
+        assert_eq!(delta.chunks.len(), 1, "只有脏 chunk 进入 delta");
         let composed = fixture.compose(&delta);
         assert_eq!(composed.stats.drawn_runs, 0);
         assert_eq!(composed.stats.drawn_quads, 0);
@@ -346,45 +347,45 @@ mod tests {
     }
 
     #[test]
-    fn one_changed_lane_scans_one_lane_at_any_scale() {
+    fn one_changed_chunk_scans_one_chunk_at_any_scale() {
         let mut scans = Vec::new();
-        for lanes in [1_000usize, 10_000] {
-            let mut fixture = Fixture::new(lanes);
+        for chunks in [1_000usize, 10_000] {
+            let mut fixture = Fixture::new(chunks);
             let full = fixture.frame(Plan::Full, true, &[]);
             let _ = fixture.compose(&full);
-            assert!(fixture.scene.push(fixture.lane, quad()));
+            assert!(fixture.scene.push(fixture.chunk, quad()));
 
             let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
-            assert_eq!(delta.lanes.len(), 1, "只有脏 lane 进入 delta");
+            assert_eq!(delta.chunks.len(), 1, "只有脏 chunk 进入 delta");
             let composed = fixture.compose(&delta);
-            assert_eq!(composed.stats.encoded_lanes, 1, "只重编码 1 条 lane");
+            assert_eq!(composed.stats.encoded_chunks, 1, "只重编码 1 条 chunk");
             assert_eq!(
-                composed.stats.scanned_lanes, 1,
-                "只允许访问 1 条 lane（共 {lanes} 条）"
+                composed.stats.scanned_chunks, 1,
+                "只允许访问 1 条 chunk（共 {chunks} 条）"
             );
             assert_eq!(
                 composed.stats.reused_segments,
-                lanes - 1,
-                "其余 {} 条 lane 的段整段复用",
-                lanes - 1
+                chunks - 1,
+                "其余 {} 条 chunk 的段整段复用",
+                chunks - 1
             );
-            assert_eq!(composed.stats.drawn_instances as usize, lanes + 1);
-            scans.push(composed.stats.scanned_lanes);
+            assert_eq!(composed.stats.drawn_instances as usize, chunks + 1);
+            scans.push(composed.stats.scanned_chunks);
         }
         assert_eq!(
             scans,
             vec![1, 1],
-            "单 lane 变更的扫描次数不得随 lane 总数线性增长"
+            "单 chunk 变更的扫描次数不得随 chunk 总数线性增长"
         );
     }
 
     #[test]
-    fn the_first_frame_encodes_every_lane() {
+    fn the_first_frame_encodes_every_chunk() {
         let mut fixture = Fixture::new(4);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let composed = fixture.compose(&delta);
-        assert_eq!(composed.stats.encoded_lanes, 4);
-        assert_eq!(composed.stats.scanned_lanes, 4);
+        assert_eq!(composed.stats.encoded_chunks, 4);
+        assert_eq!(composed.stats.scanned_chunks, 4);
         assert_eq!(composed.stats.drawn_instances, 4);
         assert_eq!(composed.payload.instance_count(), 4);
         assert_eq!(
@@ -395,14 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn an_incremental_frame_only_encodes_the_changed_lane() {
+    fn an_incremental_frame_only_encodes_the_changed_chunk() {
         let mut fixture = Fixture::new(4);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let _ = fixture.compose(&delta);
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
         let composed = fixture.compose(&delta);
-        assert_eq!(composed.stats.encoded_lanes, 1);
+        assert_eq!(composed.stats.encoded_chunks, 1);
         assert_eq!(composed.stats.reused_segments, 3);
         assert_eq!(composed.payload.chunks().len(), 1);
     }
@@ -417,7 +418,7 @@ mod tests {
             &[(LogicalPoint::new(px(0.0), px(0.0)), viewport)],
         );
         let first = fixture.compose(&delta);
-        assert_eq!(first.stats.encoded_lanes, 4);
+        assert_eq!(first.stats.encoded_chunks, 4);
         assert!(first.payload.scroll().is_empty() || first.payload.scroll()[0] == [0.0, 0.0]);
         assert_eq!(
             fixture.composer.encoder.fast_encodes(),
@@ -431,11 +432,14 @@ mod tests {
             &[(LogicalPoint::new(px(0.0), px(-20.0)), viewport)],
         );
         assert!(
-            delta.lanes.is_empty() && delta.order.is_none(),
-            "滚动 delta 不得带 lane"
+            delta.chunks.is_empty() && delta.order.is_none(),
+            "滚动 delta 不得带 chunk"
         );
         let scrolled = fixture.compose(&delta);
-        assert_eq!(scrolled.stats.encoded_lanes, 0, "滚动帧不得重编码任何 lane");
+        assert_eq!(
+            scrolled.stats.encoded_chunks, 0,
+            "滚动帧不得重编码任何 chunk"
+        );
         assert_eq!(
             fixture.composer.encoder.fast_encodes(),
             0,
@@ -469,7 +473,7 @@ mod tests {
         let before = moving.compose(&delta).stats;
         let delta = moving.frame(Plan::Partial(DamageRects::new()), false, &[]);
         let baseline = moving.compose(&delta);
-        assert_eq!(baseline.stats.encoded_lanes, 0);
+        assert_eq!(baseline.stats.encoded_chunks, 0);
         assert!(baseline.payload.chunks().is_empty());
         assert_eq!(before.drawn_instances, baseline.stats.drawn_instances);
         let delta = moving.frame(
@@ -479,11 +483,11 @@ mod tests {
         );
         let scrolled = moving.compose(&delta);
         assert!(scrolled.payload.chunks().is_empty());
-        assert_eq!(scrolled.stats.encoded_lanes, 0);
+        assert_eq!(scrolled.stats.encoded_chunks, 0);
     }
 
     #[test]
-    fn a_scale_change_reencodes_every_lane() {
+    fn a_scale_change_reencodes_every_chunk() {
         let mut fixture = Fixture::new(3);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let _ = fixture.compose(&delta);
@@ -501,28 +505,28 @@ mod tests {
             .collect(&mut fixture.scene, &fixture.store, &[], full, &mut delta);
         delta.full = true;
         let composed = fixture.compose(&delta);
-        assert_eq!(composed.stats.encoded_lanes, 3);
+        assert_eq!(composed.stats.encoded_chunks, 3);
     }
 
     #[test]
-    fn unchanged_lanes_reuse_their_snapshot() {
+    fn unchanged_chunks_reuse_their_snapshot() {
         let mut fixture = Fixture::new(2);
         let delta = fixture.frame(Plan::Full, true, &[]);
-        let first = delta.lanes[0].primitives.clone();
+        let first = delta.chunks[0].primitives.clone();
         let _ = fixture.compose(&delta);
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
-        assert!(delta.lanes.is_empty(), "无变化帧不得带 lane");
+        assert!(delta.chunks.is_empty(), "无变化帧不得带 chunk");
         assert!(Arc::strong_count(&first) >= 1);
     }
 
     #[test]
-    fn moving_a_lane_with_the_same_instance_count_rebuilds_the_op_bounds() {
+    fn moving_a_chunk_with_the_same_instance_count_rebuilds_the_op_bounds() {
         let mut fixture = Fixture::new(2);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let _ = fixture.compose(&delta);
-        assert!(fixture.scene.clear_lane(fixture.lane));
+        assert!(fixture.scene.clear_chunk(fixture.chunk));
         assert!(fixture.scene.push(
-            fixture.lane,
+            fixture.chunk,
             Primitive::Quad(Quad {
                 bounds: LogicalRect::new(px(400.0), px(0.0), px(4.0), px(4.0)),
                 corner_radius: [px(0.0); 4],
@@ -535,7 +539,7 @@ mod tests {
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
         let composed = fixture.compose(&delta);
         assert_eq!(
-            composed.stats.encoded_lanes, 1,
+            composed.stats.encoded_chunks, 1,
             "实例数不变也要重编码实例字节"
         );
         let rightmost = composed
@@ -567,7 +571,7 @@ mod tests {
             "首帧必须走全量扫描（合成侧还没有任何段）"
         );
 
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
         let composed = fixture.compose(&delta);
         assert_eq!(
@@ -575,36 +579,36 @@ mod tests {
             1,
             "增量帧必须走快路径（帧源给出了可信变化集）"
         );
-        assert_eq!(composed.stats.encoded_lanes, 1);
+        assert_eq!(composed.stats.encoded_chunks, 1);
         assert_eq!(composed.stats.reused_segments, 3);
     }
 
     #[test]
-    fn one_dirty_lane_never_reencodes_the_whole_scene() {
-        const LANES: usize = 10_000;
-        let mut fixture = Fixture::new(LANES);
+    fn one_dirty_chunk_never_reencodes_the_whole_scene() {
+        const CHUNKS: usize = 10_000;
+        let mut fixture = Fixture::new(CHUNKS);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let first = fixture.compose(&delta);
-        assert_eq!(first.stats.encoded_lanes, LANES, "首帧必须全量编码");
+        assert_eq!(first.stats.encoded_chunks, CHUNKS, "首帧必须全量编码");
 
-        assert!(fixture.scene.clear_lane(fixture.lane));
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.clear_chunk(fixture.chunk));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
-        assert_eq!(delta.lanes.len(), 1, "只有脏 lane 进入 delta");
+        assert_eq!(delta.chunks.len(), 1, "只有脏 chunk 进入 delta");
         let composed = fixture.compose(&delta);
         assert_eq!(
-            composed.stats.encoded_lanes, 1,
-            "只有 1 条 lane 变脏 ⇒ 只允许重编码 1 条（不是全量）"
+            composed.stats.encoded_chunks, 1,
+            "只有 1 条 chunk 变脏 ⇒ 只允许重编码 1 条（不是全量）"
         );
         assert_eq!(
             composed.stats.reused_segments,
-            LANES - 1,
-            "其余 {} 条 lane 的实例段必须整段复用",
-            LANES - 1
+            CHUNKS - 1,
+            "其余 {} 条 chunk 的实例段必须整段复用",
+            CHUNKS - 1
         );
         assert_eq!(
             composed.stats.written_bytes, 128,
-            "只上传脏 lane 的 1 个实例（128 B 实例布局）"
+            "只上传脏 chunk 的 1 个实例（128 B 实例布局）"
         );
         assert_eq!(composed.payload.chunks().len(), 1, "载荷只带 1 个实例块");
     }
@@ -614,7 +618,7 @@ mod tests {
         use crate::paint::instance::InstanceEncoder;
 
         let mut fixture = Fixture::new(6);
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let delta = fixture.frame(Plan::Full, true, &[]);
         let composed = fixture.compose(&delta);
         drop(composed);
@@ -639,7 +643,7 @@ mod tests {
             direct.buffer().instance_count(),
             composed_buffer.instance_count()
         );
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
         let composed = fixture.compose(&delta);
         direct
@@ -654,13 +658,13 @@ mod tests {
             direct.buffer().as_bytes(),
             fixture.composer.buffer().as_bytes()
         );
-        assert_eq!(composed.stats.encoded_lanes, 1);
+        assert_eq!(composed.stats.encoded_chunks, 1);
     }
 
     #[test]
     fn the_first_frame_after_a_rebuild_refills_the_mirror_byte_identically() {
-        const LANES: usize = 4;
-        let mut fixture = Fixture::new(LANES);
+        const CHUNKS: usize = 4;
+        let mut fixture = Fixture::new(CHUNKS);
         let mut mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
 
         let first = fixture.frame_with_signals(Plan::Full);
@@ -673,15 +677,15 @@ mod tests {
         mirror.finish(0);
         assert_eq!(
             mirror.instances().bytes().len(),
-            LANES * 128,
+            CHUNKS * 128,
             "镜像 = 整张实例环"
         );
 
-        assert!(fixture.scene.clear_lane(fixture.lane));
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.clear_chunk(fixture.chunk));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let incremental = fixture.frame_with_signals(Plan::Partial(DamageRects::new()));
         assert!(!incremental.full, "同一 DPI 的普通帧不得整帧发布");
-        assert_eq!(incremental.lanes.len(), 1, "只有那条脏 lane 进入 delta");
+        assert_eq!(incremental.chunks.len(), 1, "只有那条脏 chunk 进入 delta");
         let composed = fixture.compose(&incremental);
         assert_eq!(composed.payload.chunks().len(), 1, "增量帧只带变化的段");
         assert!(
@@ -705,10 +709,10 @@ mod tests {
             "信号必须被 `full_for` 取走（只强制一帧）"
         );
         assert!(resync.full, "重建后的第一帧必须整帧发布（delta.full）");
-        assert_eq!(resync.lanes.len(), LANES, "整帧必须带全部 lane 内容");
+        assert_eq!(resync.chunks.len(), CHUNKS, "整帧必须带全部 chunk 内容");
         let composed = fixture.compose(&resync);
         assert_eq!(composed.payload.chunks().len(), 1, "全量载荷只有一块");
-        let whole = 0..LANES as u32;
+        let whole = 0..CHUNKS as u32;
         assert_eq!(
             composed.payload.chunks()[0].range(),
             whole,
@@ -716,7 +720,7 @@ mod tests {
         );
         assert_eq!(
             (whole.end - whole.start) as usize * 128,
-            LANES * 128,
+            CHUNKS * 128,
             "整块的字节数 = 实例数 × 128（块区间 × 固定实例布局）"
         );
         assert!(
@@ -730,8 +734,8 @@ mod tests {
             "恢复后的镜像内容必须与重建前逐字节一致"
         );
 
-        assert!(fixture.scene.clear_lane(fixture.lane));
-        assert!(fixture.scene.push(fixture.lane, quad()));
+        assert!(fixture.scene.clear_chunk(fixture.chunk));
+        assert!(fixture.scene.push(fixture.chunk, quad()));
         let incremental = fixture.frame_with_signals(Plan::Partial(DamageRects::new()));
         assert!(!incremental.full, "没有消费端重置信号 ⇒ 不得整帧发布");
         let composed = fixture.compose(&incremental);
@@ -742,7 +746,7 @@ mod tests {
         );
         let covered = composed.payload.chunks()[0].range();
         assert!(
-            covered.end - covered.start < LANES as u32,
+            covered.end - covered.start < CHUNKS as u32,
             "增量块不得覆盖整张实例环（实际 {covered:?}）"
         );
         let mut rebuilt_without_signal = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
@@ -759,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn releasing_a_lane_rebuilds_the_ops_without_the_freed_range() {
+    fn releasing_a_chunk_rebuilds_the_ops_without_the_freed_range() {
         let mut fixture = Fixture::new(3);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let first = fixture.compose(&delta);
@@ -771,9 +775,9 @@ mod tests {
             .order()
             .iter()
             .copied()
-            .filter(|lane| *lane != removed)
+            .filter(|chunk| *chunk != removed)
             .collect();
-        fixture.scene.release_lane(removed);
+        fixture.scene.release_chunk(removed);
         fixture.scene.set_order(&remaining);
         let mut delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
         fixture.builder.note_removed(removed, &mut delta);
@@ -781,12 +785,12 @@ mod tests {
 
         assert_eq!(
             composed.stats.drawn_instances, 2,
-            "被释放 lane 的实例必须从 ops 里消失"
+            "被释放 chunk 的实例必须从 ops 里消失"
         );
         assert_eq!(
             fixture.composer.encoder.fast_encodes(),
             0,
-            "释放 lane 必须走全量 ops 重建，而不是增量快路径"
+            "释放 chunk 必须走全量 ops 重建，而不是增量快路径"
         );
         let ops: Vec<[u32; 2]> = fixture
             .composer
@@ -800,28 +804,28 @@ mod tests {
             })
             .collect();
         let total: u32 = ops.iter().map(|entry| entry[1]).sum();
-        assert_eq!(total, 2, "ops 只能覆盖存活 lane 的实例区间：{ops:?}");
+        assert_eq!(total, 2, "ops 只能覆盖存活 chunk 的实例区间：{ops:?}");
     }
 
     #[test]
-    fn a_removal_note_with_a_stale_generation_keeps_the_live_lane() {
+    fn a_removal_note_with_a_stale_generation_keeps_the_live_chunk() {
         let mut fixture = Fixture::new(1);
         let delta = fixture.frame(Plan::Full, true, &[]);
         let _ = fixture.compose(&delta);
         let live = fixture.scene.order()[0];
-        assert_eq!(fixture.composer.lanes.len(), 1);
+        assert_eq!(fixture.composer.chunks.len(), 1);
 
-        let stale = crate::paint::scene::LaneId::for_test(live.slot(), live.generation() + 1);
+        let stale = crate::paint::scene::ChunkId::for_test(live.slot(), live.generation() + 1);
         let mut delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
         fixture.builder.note_removed(stale, &mut delta);
         let _ = fixture.compose(&delta);
         assert_eq!(
-            fixture.composer.lanes.len(),
+            fixture.composer.chunks.len(),
             1,
-            "generation 不匹配的移除通知不得把存活 lane 从 LaneStore 摘掉"
+            "generation 不匹配的移除通知不得把存活 chunk 从 ChunkStore 摘掉"
         );
 
-        let added = fixture.scene.new_lane();
+        let added = fixture.scene.new_chunk();
         assert!(fixture.scene.push(added, quad()));
         let order: Vec<_> = fixture
             .scene
@@ -832,15 +836,15 @@ mod tests {
             .collect();
         fixture.scene.set_order(&order);
         let delta = fixture.frame(Plan::Partial(DamageRects::new()), false, &[]);
-        assert!(delta.order.is_some(), "新增 lane 必须重发绘制序");
+        assert!(delta.order.is_some(), "新增 chunk 必须重发绘制序");
         let composed = fixture.compose(&delta);
         assert_eq!(
-            composed.stats.encoded_lanes, 1,
-            "order 变化必须全量扫描：只有新增 lane 需要重编码"
+            composed.stats.encoded_chunks, 1,
+            "order 变化必须全量扫描：只有新增 chunk 需要重编码"
         );
         assert_eq!(
             composed.stats.reused_segments, 1,
-            "存活 lane 的实例段必须被复用"
+            "存活 chunk 的实例段必须被复用"
         );
         let total: u32 = fixture
             .composer
@@ -855,18 +859,18 @@ mod tests {
             .sum();
         assert_eq!(
             total, 2,
-            "存活 lane 与新增 lane 的实例区间都必须出现在 ops 中（静默丢段会只剩 1）"
+            "存活 chunk 与新增 chunk 的实例区间都必须出现在 ops 中（静默丢段会只剩 1）"
         );
     }
 
     #[test]
-    fn reordering_lanes_without_removal_rebuilds_the_ops() {
-        let mut scene = Scene::empty();
+    fn reordering_chunks_without_removal_rebuilds_the_ops() {
+        let mut scene = ChunkStore::empty();
         let mut order = Vec::with_capacity(3);
         for index in 0..3u32 {
-            let lane = scene.new_lane();
+            let chunk = scene.new_chunk();
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(px(index as f32 * 10.0), px(0.0), px(4.0), px(4.0)),
                     corner_radius: [px(0.0); 4],
@@ -876,7 +880,7 @@ mod tests {
                     },
                 })
             ));
-            order.push(lane);
+            order.push(chunk);
         }
         scene.set_order(&order);
         let store = crate::paint::geometry_store::GeometryStore::new();
@@ -894,7 +898,7 @@ mod tests {
         ));
         builder.collect(&mut scene, &store, &[], false, &mut delta);
         assert!(delta.order.is_some(), "仅顺序变化必须发布新的绘制序");
-        assert!(delta.lanes.is_empty(), "仅顺序变化不得带 lane 内容");
+        assert!(delta.chunks.is_empty(), "仅顺序变化不得带 chunk 内容");
         assert!(delta.removed.is_empty(), "仅顺序变化不得带移除通知");
         let composed = composer.compose(&delta, ColorResolver).expect("重排帧");
         assert_eq!(
@@ -905,7 +909,7 @@ mod tests {
         assert_eq!(composed.stats.drawn_instances, 3);
         assert_eq!(
             composed.stats.reused_segments, 3,
-            "仅顺序变化只重排 ops：三条 lane 的实例段都应复用"
+            "仅顺序变化只重排 ops：三条 chunk 的实例段都应复用"
         );
         let orders: Vec<(i32, i32)> = composer
             .buffer()
@@ -922,27 +926,27 @@ mod tests {
         assert_eq!(
             orders,
             vec![(18, 26), (-2, 16)],
-            "ops 必须按新的绘制序分组：lane2 独占一组，lane0+lane1 连续成第二组（旧序只会是一组）：{orders:?}"
+            "ops 必须按新的绘制序分组：chunk2 独占一组，chunk0+chunk1 连续成第二组（旧序只会是一组）：{orders:?}"
         );
     }
 
     #[test]
     fn a_shrinking_relayout_survives_two_full_frames_being_coalesced() {
-        const LANES: usize = 4;
-        let mut fixture = Fixture::new(LANES);
+        const CHUNKS: usize = 4;
+        let mut fixture = Fixture::new(CHUNKS);
         let first = fixture.frame(Plan::Full, true, &[]);
         assert!(first.full);
         let older = fixture.compose(&first).payload;
-        assert_eq!(older.instance_count(), LANES as u32);
+        assert_eq!(older.instance_count(), CHUNKS as u32);
 
-        assert!(fixture.scene.clear_lane(fixture.lane));
+        assert!(fixture.scene.clear_chunk(fixture.chunk));
         let shrunk = fixture.frame(Plan::Full, true, &[]);
         assert!(shrunk.full, "重排后的帧必须整帧发布");
         let newer = fixture.compose(&shrunk).payload;
         assert_eq!(
             newer.instance_count(),
-            LANES as u32 - 1,
-            "清空一条 lane ⇒ 实例环缩小"
+            CHUNKS as u32 - 1,
+            "清空一条 chunk ⇒ 实例环缩小"
         );
 
         let mut slot = LatestFrame::new();
@@ -959,7 +963,7 @@ mod tests {
         assert!(mirror.prepare(0, &merged), "合并后的载荷必须能写进实例环");
         assert_eq!(
             mirror.instances().bytes().len(),
-            (LANES - 1) * 128,
+            (CHUNKS - 1) * 128,
             "镜像只覆盖新的实例环"
         );
     }

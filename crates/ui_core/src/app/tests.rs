@@ -33,7 +33,7 @@ fn text_style(width: Option<f32>) -> crate::paint::style::Style {
 }
 
 #[test]
-fn re_laid_text_marks_paint_for_the_lane() {
+fn re_laid_text_marks_paint_for_the_chunk() {
     let (_rt, mut app, window, node) = text_app("hello", Some(400.0));
     refresh(&mut app, window);
     layout(&mut app, window);

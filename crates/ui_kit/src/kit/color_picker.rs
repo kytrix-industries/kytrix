@@ -5133,10 +5133,10 @@ mod ui_tests {
         harness.open();
         harness.settle();
         let panel = harness.picker.panel_node().expect("面板");
-        let lane = harness.app.probe().lane_of(panel);
+        let chunk = harness.app.probe().chunk_of(panel);
         let window = harness.app.app().window(harness.window).expect("窗口");
-        let shadow = lane
-            .and_then(|lane| window.scene().lane_primitives(lane))
+        let shadow = chunk
+            .and_then(|chunk| window.scene().chunk_primitives(chunk))
             .and_then(|primitives| {
                 primitives.iter().find_map(|primitive| match primitive {
                     Primitive::Shadow(shadow) => Some(*shadow),

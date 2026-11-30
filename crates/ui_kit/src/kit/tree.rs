@@ -2169,7 +2169,7 @@ mod ui_tests {
         settle_idle(&mut harness);
         let _ = harness.app.app_mut().drain_events();
         let selection = Theme::of(Appearance::Light).resolve(Role::Selection);
-        harness.app.invalidate_all_lanes();
+        harness.app.invalidate_all_chunks();
         let _ = harness.app.drain().expect("before frame");
         assert_eq!(
             row_quad_fill(&harness, 0),

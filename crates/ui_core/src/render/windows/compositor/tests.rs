@@ -17,7 +17,7 @@ use crate::{
         primitive::{
             CanvasDraw, GeometryDraw, GlyphRun, Image, PositionedGlyph, Primitive, Quad, QuadPaint,
         },
-        scene::Scene,
+        scene::ChunkStore,
     },
     render::{
         compositor::{FramePlan, Plan, plan},
@@ -62,7 +62,7 @@ fn dropping_a_renderer_releases_its_shared_device_resources() {
             vec![0u8; (super::TEST_ATLAS_PAGE * super::TEST_ATLAS_PAGE) as usize],
             rects,
         );
-        let scene = Scene::empty();
+        let scene = ChunkStore::empty();
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(
@@ -103,7 +103,7 @@ fn the_offscreen_submit_leaves_the_render_stats_and_gpu_stage_timings() {
         vec![0u8; (super::TEST_ATLAS_PAGE * super::TEST_ATLAS_PAGE) as usize],
         crate::render::DirtyRects::full(),
     );
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(2.0), px(2.0), px(16.0), px(16.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -129,7 +129,7 @@ fn the_offscreen_submit_leaves_the_render_stats_and_gpu_stage_timings() {
         Some(FrameIndex::from_raw(1)),
         "离屏观测必须带提交帧号"
     );
-    assert_eq!(observed.draw_calls, 1, "一个 lane 一条 draw");
+    assert_eq!(observed.draw_calls, 1, "一个 chunk 一条 draw");
     assert_eq!(observed.instances, 1);
     assert_eq!(
         observed.instance_bytes_uploaded,
@@ -191,7 +191,7 @@ fn two_renderers_render_concurrently_on_one_shared_gpu() {
             let rects = crate::render::DirtyRects::full();
             renderer.queue_atlas_upload(AtlasKind::Glyph, 0, spec(page, 1), pixels, rects);
 
-            let text_free = one_lane_scene(quad(
+            let text_free = one_chunk_scene(quad(
                 LogicalRect::new(px(2.0), px(2.0), px(2.0), px(2.0)),
                 Color::srgb(1.0, 0.0, 0.0, 1.0),
             ));
@@ -253,11 +253,11 @@ fn partial_plan(rects: &[DeviceRect], surface: (u32, u32)) -> FramePlan {
     )
 }
 
-fn one_lane_scene(primitive: Primitive) -> Scene {
-    let mut scene = Scene::empty();
-    let lane = scene.new_lane();
-    assert!(scene.push(lane, primitive));
-    scene.set_order(&[lane]);
+fn one_chunk_scene(primitive: Primitive) -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(chunk, primitive));
+    scene.set_order(&[chunk]);
     scene
 }
 
@@ -390,7 +390,7 @@ fn geometry_root_without_clip_uses_the_viewport() {
 
 #[test]
 fn instance_bytes_are_128_per_primitive() {
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
         Color::WHITE,
     ));
@@ -422,7 +422,7 @@ fn clear_half_encodes_once_to_srgb() {
         return;
     };
     renderer.set_background_color([0.5, 0.5, 0.5, 0.5]);
-    let scene = Scene::empty();
+    let scene = ChunkStore::empty();
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
         .encode(
@@ -468,7 +468,7 @@ fn quad_pixels_are_srgb_encoded_and_clipped_by_bounds() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(16.0), px(16.0), px(16.0), px(16.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -499,17 +499,17 @@ fn the_scroll_offset_reaches_the_gpu() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let mut scene = Scene::empty();
-    let lane = scene.new_lane();
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
     assert!(scene.push(
-        lane,
+        chunk,
         quad(
             LogicalRect::new(px(16.0), px(16.0), px(16.0), px(16.0)),
             Color::srgb(1.0, 0.0, 0.0, 1.0),
         )
     ));
-    scene.set_order(&[lane]);
-    assert!(scene.set_lane_scroll(lane, 1), "lane 必须存在");
+    scene.set_order(&[chunk]);
+    assert!(scene.set_chunk_scroll(chunk, 1), "chunk 必须存在");
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
         .encode(
@@ -557,7 +557,7 @@ fn draw_calls_follow_full_and_partial_scissor_passes() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -616,27 +616,27 @@ fn ops_outside_the_damage_are_skipped() {
         })
         .expect("注册几何");
 
-    let mut scene = Scene::empty();
-    let lane = scene.new_lane();
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
     assert!(scene.push(
-        lane,
+        chunk,
         quad(
             LogicalRect::new(px(0.0), px(0.0), px(32.0), px(64.0)),
             Color::srgb(1.0, 0.0, 0.0, 1.0),
         )
     ));
     assert!(scene.push(
-        lane,
+        chunk,
         Primitive::Geometry(GeometryDraw::full(id, Transform::IDENTITY, Color::WHITE))
     ));
     assert!(scene.push(
-        lane,
+        chunk,
         quad(
             LogicalRect::new(px(40.0), px(0.0), px(24.0), px(64.0)),
             Color::srgb(0.0, 0.0, 1.0, 1.0),
         )
     ));
-    scene.set_order(&[lane]);
+    scene.set_order(&[chunk]);
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
         .encode(&scene, DevicePixelRatio::ONE, resolver(), &store)
@@ -689,7 +689,7 @@ fn a_rendered_frame_produces_no_corruption_messages() {
     let rects = crate::render::DirtyRects::full();
     renderer.queue_atlas_upload(AtlasKind::Glyph, 0, spec(page, 1), pixels, rects);
 
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -734,7 +734,7 @@ fn damage_isolates_pixels_across_two_real_frames() {
     renderer.set_background_color([1.0, 1.0, 1.0, 1.0]);
     let size = (64, 64);
 
-    let blue = one_lane_scene(quad(
+    let blue = one_chunk_scene(quad(
         LogicalRect::new(px(32.0), px(0.0), px(32.0), px(64.0)),
         Color::srgb(0.0, 0.0, 1.0, 1.0),
     ));
@@ -753,7 +753,7 @@ fn damage_isolates_pixels_across_two_real_frames() {
         .submit_buffer(FrameIndex::from_raw(1), buffer, &mut first, &mut timings)
         .expect("first frame");
 
-    let red = one_lane_scene(quad(
+    let red = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(32.0), px(64.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -810,7 +810,7 @@ fn geometry_ui_triangle_renders_white() {
         })
         .expect("注册几何");
 
-    let scene = one_lane_scene(Primitive::Geometry(GeometryDraw::full(
+    let scene = one_chunk_scene(Primitive::Geometry(GeometryDraw::full(
         id,
         Transform::IDENTITY,
         Color::WHITE,
@@ -867,7 +867,7 @@ fn geometry_incremental_page_upload_updates_pixels() {
         })
         .expect("注册几何");
     let scene = || {
-        one_lane_scene(Primitive::Geometry(GeometryDraw::full(
+        one_chunk_scene(Primitive::Geometry(GeometryDraw::full(
             id,
             Transform::IDENTITY,
             Color::WHITE,
@@ -943,7 +943,7 @@ fn geometry_subrange_draws_only_the_selected_triangles() {
         })
         .expect("注册几何");
 
-    let scene = one_lane_scene(Primitive::Geometry(GeometryDraw {
+    let scene = one_chunk_scene(Primitive::Geometry(GeometryDraw {
         id,
         transform: Transform::IDENTITY,
         color: Color::WHITE,
@@ -1004,7 +1004,7 @@ fn image_primitive_samples_the_image_atlas() {
         slot: 0,
         slot_epoch: 0,
     };
-    let scene = one_lane_scene(Primitive::Image(Image {
+    let scene = one_chunk_scene(Primitive::Image(Image {
         bounds: LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
         tile,
         modulation: Color::WHITE,
@@ -1062,7 +1062,7 @@ fn image_primitive_samples_its_texture_array_layer() {
         slot: 0,
         slot_epoch: 0,
     };
-    let scene = one_lane_scene(Primitive::Image(Image {
+    let scene = one_chunk_scene(Primitive::Image(Image {
         bounds: LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
         tile,
         modulation: Color::WHITE,
@@ -1188,7 +1188,7 @@ fn submit_image_layers(renderer: &mut super::GpuRenderer, layers: u16) {
                 modulation: Color::WHITE,
             });
         }
-        let scene = one_lane_scene(Primitive::Canvas(CanvasDraw::new(std::sync::Arc::new(
+        let scene = one_chunk_scene(Primitive::Canvas(CanvasDraw::new(std::sync::Arc::new(
             canvas,
         ))));
         encoder
@@ -1235,7 +1235,7 @@ fn glyph_probe(page: u32) -> bool {
         slot: 0,
         slot_epoch: 0,
     };
-    let scene = one_lane_scene(Primitive::GlyphRun(GlyphRun {
+    let scene = one_chunk_scene(Primitive::GlyphRun(GlyphRun {
         color: Color::WHITE,
         glyphs: vec![PositionedGlyph {
             tile,
@@ -1281,7 +1281,7 @@ fn odd_surface_readback_has_no_row_padding() {
     let Some(mut renderer) = warp_renderer((63, 17)) else {
         return;
     };
-    let scene = Scene::empty();
+    let scene = ChunkStore::empty();
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
         .encode(
@@ -1310,7 +1310,7 @@ fn resize_then_submit_keeps_the_capacity_contract() {
         return;
     };
     assert_eq!(renderer.surface(), (32, 32));
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(16.0), px(16.0)),
         Color::srgb(0.0, 1.0, 0.0, 1.0),
     ));
@@ -1355,7 +1355,7 @@ fn render_snapshot_returns_the_surface_pixels() {
     let Some(mut renderer) = warp_renderer((16, 8)) else {
         return;
     };
-    let scene = Scene::empty();
+    let scene = ChunkStore::empty();
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
         .encode(
@@ -1383,7 +1383,7 @@ fn an_offscreen_target_keeps_persist_equal_to_the_surface() {
     assert_eq!(renderer.surface(), (32, 24));
     assert_eq!(renderer.buffer(), (32, 24), "离屏目标没有 buffer 桶");
 
-    let scene = one_lane_scene(quad(
+    let scene = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -1467,7 +1467,7 @@ fn a_background_refresh_never_touches_the_main_content_persist() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let red = one_lane_scene(quad(
+    let red = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
         Color::srgb(1.0, 0.0, 0.0, 1.0),
     ));
@@ -1520,7 +1520,7 @@ fn the_offscreen_target_alternates_between_full_and_incremental_frames() {
         "没有 back buffer 时全量帧只能画进 persist"
     );
 
-    let scene = Scene::empty();
+    let scene = ChunkStore::empty();
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
         .encode(
@@ -1563,8 +1563,8 @@ fn incremental_instance_upload_matches_a_full_upload() {
     };
     let store = crate::paint::geometry_store::GeometryStore::new();
 
-    let mut scene = Scene::empty();
-    let red = scene.new_lane();
+    let mut scene = ChunkStore::empty();
+    let red = scene.new_chunk();
     assert!(scene.push(
         red,
         quad(
@@ -1572,7 +1572,7 @@ fn incremental_instance_upload_matches_a_full_upload() {
             Color::srgb(1.0, 0.0, 0.0, 1.0)
         )
     ));
-    let blue = scene.new_lane();
+    let blue = scene.new_chunk();
     assert!(scene.push(
         blue,
         quad(
@@ -1598,7 +1598,7 @@ fn incremental_instance_upload_matches_a_full_upload() {
         .expect("首帧");
     assert_eq!(stats.instances, 2);
 
-    assert!(scene.clear_lane(blue));
+    assert!(scene.clear_chunk(blue));
     assert!(scene.push(
         blue,
         quad(
@@ -1622,7 +1622,7 @@ fn incremental_instance_upload_matches_a_full_upload() {
             .map(|chunk| chunk.bytes().len())
             .sum::<usize>(),
         128,
-        "只改一条 lane 的增量载荷必须只有它的实例段"
+        "只改一条 chunk 的增量载荷必须只有它的实例段"
     );
     let mut frame = full_plan((64, 64));
     incremental

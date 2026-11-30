@@ -14,23 +14,23 @@ use crate::{
     },
 };
 
-pub(crate) trait LaneSource {
-    fn lane_state(&self, id: crate::paint::scene::LaneId) -> Option<(u32, &[Primitive])>;
+pub(crate) trait ChunkSource {
+    fn chunk_state(&self, id: crate::paint::scene::ChunkId) -> Option<(u32, &[Primitive])>;
 
-    fn order(&self) -> &[crate::paint::scene::LaneId];
+    fn order(&self) -> &[crate::paint::scene::ChunkId];
 
-    fn lane_scroll(&self, _id: crate::paint::scene::LaneId) -> u32 {
+    fn chunk_scroll(&self, _id: crate::paint::scene::ChunkId) -> u32 {
         0
     }
 
-    fn lane_geometry_chunk(
+    fn chunk_geometry(
         &self,
-        _id: crate::paint::scene::LaneId,
+        _id: crate::paint::scene::ChunkId,
     ) -> Option<(crate::paint::geometry::GeometryId, u32)> {
         None
     }
 
-    fn changed_lanes(&self) -> Option<&[crate::paint::scene::LaneId]> {
+    fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
         None
     }
 }
@@ -40,6 +40,31 @@ pub(crate) trait GeometryLookup {
         &self,
         id: crate::paint::geometry::GeometryId,
     ) -> Option<std::sync::Arc<crate::paint::geometry::GeometrySnapshot>>;
+}
+
+impl ChunkSource for crate::paint::scene::ChunkStore {
+    fn chunk_state(&self, id: crate::paint::scene::ChunkId) -> Option<(u32, &[Primitive])> {
+        crate::paint::scene::ChunkStore::chunk_state(self, id)
+    }
+
+    fn order(&self) -> &[crate::paint::scene::ChunkId] {
+        crate::paint::scene::ChunkStore::order(self)
+    }
+
+    fn chunk_scroll(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::ChunkStore::chunk_scroll(self, id)
+    }
+
+    fn chunk_geometry(
+        &self,
+        id: crate::paint::scene::ChunkId,
+    ) -> Option<(crate::paint::geometry::GeometryId, u32)> {
+        crate::paint::scene::ChunkStore::chunk_geometry(self, id)
+    }
+
+    fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
+        crate::paint::scene::ChunkStore::changed_chunks(self)
+    }
 }
 
 impl GeometryLookup for crate::paint::geometry_store::GeometryStore {
@@ -388,13 +413,13 @@ fn extent_of(x: f32, y: f32, w: f32, h: f32, pad: f32) -> Option<[i32; 4]> {
     ])
 }
 
-const MAX_LANES_PER_OP: u32 = 64;
+const MAX_SEGMENTS_PER_OP: u32 = 64;
 
 const CLIP_TABLE_LIMIT: usize = 2048;
 
 const CHANGE_MERGE_GAP: u32 = 8;
 
-struct LaneSegment {
+struct ChunkSegment {
     generation: u32,
     version: u32,
     scroll: u32,
@@ -404,10 +429,10 @@ struct LaneSegment {
     run_end: u32,
     quad_start: u32,
     quad_end: u32,
-    parts: SmallVec<[LanePart; 2]>,
+    parts: SmallVec<[SegmentPart; 2]>,
 }
 
-impl LaneSegment {
+impl ChunkSegment {
     fn range(&self) -> std::ops::Range<u32> {
         self.start..self.end
     }
@@ -433,7 +458,7 @@ impl LaneSegment {
     }
 }
 
-enum LanePart {
+enum SegmentPart {
     Instances {
         len: u32,
         bounds: DeviceRect,
@@ -445,10 +470,10 @@ enum LanePart {
         quad_len: u32,
         bounds: DeviceRect,
     },
-    Geometry(Box<LaneGeometry>),
+    Geometry(Box<SegmentGeometry>),
 }
 
-struct LaneGeometry {
+struct SegmentGeometry {
     draw: GeometryDrawGpu,
     clip_index: u32,
     clip_rect: [u32; 4],
@@ -520,7 +545,7 @@ pub(crate) struct InstanceBuffer {
     clips: Vec<ClipChain>,
     geometry: Vec<GeometryDrawGpu>,
     ops: Vec<FrameOp>,
-    segments: Vec<Option<Box<LaneSegment>>>,
+    segments: Vec<Option<Box<ChunkSegment>>>,
     changed: ChangeSet,
     changed_runs: ChangeSet,
     changed_quads: ChangeSet,
@@ -904,7 +929,7 @@ fn compaction_due(free: &[std::ops::Range<u32>], used: u32) -> bool {
 #[inline(never)]
 fn write_glyph_arenas(
     buffer: &mut InstanceBuffer,
-    segment: &mut LaneSegment,
+    segment: &mut ChunkSegment,
     existed: bool,
     run_len: u32,
     quad_len: u32,
@@ -1059,9 +1084,9 @@ const CLIP_SENTINEL: ClipChain = ClipChain {
     corner_radius: [0.0; 4],
 };
 
-struct LaneSet<'a> {
-    lanes: &'a [crate::paint::scene::LaneId],
-    order: &'a [crate::paint::scene::LaneId],
+struct ChunkSet<'a> {
+    chunks: &'a [crate::paint::scene::ChunkId],
+    order: &'a [crate::paint::scene::ChunkId],
     rebuild_ops: bool,
 }
 
@@ -1075,12 +1100,12 @@ pub(crate) struct InstanceEncoder {
     scratch: Vec<GpuPrimitive>,
     scratch_runs: Vec<GpuGlyphRun>,
     scratch_quads: Vec<GpuGlyphQuad>,
-    scratch_parts: SmallVec<[LanePart; 2]>,
-    encoded_lanes: usize,
+    scratch_parts: SmallVec<[SegmentPart; 2]>,
+    encoded_chunks: usize,
     encoded_geometry_chunks: usize,
     written_bytes: usize,
     reused_segments: usize,
-    scanned_lanes: usize,
+    scanned_chunks: usize,
     primed: bool,
     #[cfg(test)]
     fast_encodes: u32,
@@ -1100,11 +1125,11 @@ impl InstanceEncoder {
             scratch_runs: Vec::new(),
             scratch_quads: Vec::new(),
             scratch_parts: SmallVec::new(),
-            encoded_lanes: 0,
+            encoded_chunks: 0,
             encoded_geometry_chunks: 0,
             reused_segments: 0,
             written_bytes: 0,
-            scanned_lanes: 0,
+            scanned_chunks: 0,
             primed: false,
             image_layers: u32::MAX,
             #[cfg(test)]
@@ -1116,18 +1141,18 @@ impl InstanceEncoder {
         self.image_layers = layers;
     }
 
-    pub(crate) fn encode<S: LaneSource>(
+    pub(crate) fn encode<S: ChunkSource>(
         &mut self,
         source: &S,
         scale: DevicePixelRatio,
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<&InstanceBuffer, EngineError> {
-        self.encoded_lanes = 0;
+        self.encoded_chunks = 0;
         self.encoded_geometry_chunks = 0;
         self.reused_segments = 0;
         self.written_bytes = 0;
-        self.scanned_lanes = 0;
+        self.scanned_chunks = 0;
         self.colors.clear();
         let reset = self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT;
         if reset {
@@ -1139,7 +1164,7 @@ impl InstanceEncoder {
         let order = source.order();
         if !reset
             && self.primed
-            && let Some(changed) = source.changed_lanes()
+            && let Some(changed) = source.changed_chunks()
         {
             #[cfg(test)]
             {
@@ -1155,18 +1180,18 @@ impl InstanceEncoder {
         Ok(&self.buffer)
     }
 
-    fn encode_scanned<S: LaneSource>(
+    fn encode_scanned<S: ChunkSource>(
         &mut self,
         source: &S,
-        order: &[crate::paint::scene::LaneId],
+        order: &[crate::paint::scene::ChunkId],
         scale: DevicePixelRatio,
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<(), EngineError> {
-        self.encode_lanes(
+        self.encode_chunks(
             source,
-            LaneSet {
-                lanes: order,
+            ChunkSet {
+                chunks: order,
                 order,
                 rebuild_ops: true,
             },
@@ -1177,19 +1202,19 @@ impl InstanceEncoder {
         Ok(())
     }
 
-    fn encode_changed<S: LaneSource>(
+    fn encode_changed<S: ChunkSource>(
         &mut self,
         source: &S,
-        changed: &[crate::paint::scene::LaneId],
-        order: &[crate::paint::scene::LaneId],
+        changed: &[crate::paint::scene::ChunkId],
+        order: &[crate::paint::scene::ChunkId],
         scale: DevicePixelRatio,
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<(), EngineError> {
-        let ops_stale = self.encode_lanes(
+        let ops_stale = self.encode_chunks(
             source,
-            LaneSet {
-                lanes: changed,
+            ChunkSet {
+                chunks: changed,
                 order,
                 rebuild_ops: false,
             },
@@ -1200,24 +1225,24 @@ impl InstanceEncoder {
         if ops_stale {
             build_ops(&mut self.buffer, order);
         }
-        if self.encoded_lanes == 0 && !order.is_empty() && self.buffer.needs_compaction() {
+        if self.encoded_chunks == 0 && !order.is_empty() && self.buffer.needs_compaction() {
             compact(&mut self.buffer, order);
             build_ops(&mut self.buffer, order);
         }
-        self.reused_segments = order.len().saturating_sub(self.encoded_lanes);
+        self.reused_segments = order.len().saturating_sub(self.encoded_chunks);
         Ok(())
     }
 
-    fn encode_lanes<S: LaneSource>(
+    fn encode_chunks<S: ChunkSource>(
         &mut self,
         source: &S,
-        set: LaneSet<'_>,
+        set: ChunkSet<'_>,
         scale: DevicePixelRatio,
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<bool, EngineError> {
-        let LaneSet {
-            lanes,
+        let ChunkSet {
+            chunks,
             order,
             rebuild_ops,
         } = set;
@@ -1234,14 +1259,14 @@ impl InstanceEncoder {
                 scratch_quads,
                 scratch_parts,
                 image_layers,
-                encoded_lanes,
+                encoded_chunks,
                 encoded_geometry_chunks,
                 reused_segments,
                 written_bytes,
-                scanned_lanes,
+                scanned_chunks,
                 ..
             } = self;
-            *scanned_lanes = lanes.len();
+            *scanned_chunks = chunks.len();
             let mut ops = if rebuild_ops {
                 let mut ops = std::mem::take(&mut buffer.ops);
                 ops.clear();
@@ -1257,14 +1282,14 @@ impl InstanceEncoder {
                 Vec::new()
             };
             let mut group = OpGroup::new();
-            for lane_id in lanes {
-                let slot = lane_id.slot() as usize;
+            for chunk_id in chunks {
+                let slot = chunk_id.slot() as usize;
                 let previous = buffer.segments.get(slot).and_then(Option::as_ref);
                 let mut previous_len = previous.map_or(0, |segment| segment.len());
                 let mut previous_runs = previous.map_or(0, |segment| segment.run_len());
                 let mut previous_quads = previous.map_or(0, |segment| segment.quad_len());
                 let stale =
-                    previous.is_some_and(|segment| segment.generation != lane_id.generation());
+                    previous.is_some_and(|segment| segment.generation != chunk_id.generation());
                 if stale && let Some(old) = buffer.segments[slot].take() {
                     buffer.release(old.range());
                     buffer.release_runs(old.run_range());
@@ -1276,11 +1301,11 @@ impl InstanceEncoder {
                     previous_quads = 0;
                     ops_stale = true;
                 }
-                let Some((version, primitives)) = source.lane_state(*lane_id) else {
+                let Some((version, primitives)) = source.chunk_state(*chunk_id) else {
                     continue;
                 };
-                let scroll_slot = source.lane_scroll(*lane_id);
-                let geometry_chunk = source.lane_geometry_chunk(*lane_id);
+                let scroll_slot = source.chunk_scroll(*chunk_id);
+                let geometry_chunk = source.chunk_geometry(*chunk_id);
                 let reusable = buffer
                     .segments
                     .get(slot)
@@ -1292,7 +1317,7 @@ impl InstanceEncoder {
                     *reused_segments += 1;
                     if rebuild_ops
                         && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                        && segment.generation == lane_id.generation()
+                        && segment.generation == chunk_id.generation()
                     {
                         append_segment_ops(
                             &mut ops,
@@ -1322,7 +1347,7 @@ impl InstanceEncoder {
                 scratch_quads.clear();
                 scratch_parts.clear();
                 {
-                    let mut lane = LaneEncoder {
+                    let mut encoder = SegmentEncoder {
                         instances: scratch,
                         runs: scratch_runs,
                         quads: scratch_quads,
@@ -1340,8 +1365,8 @@ impl InstanceEncoder {
                         run_start: 0,
                         image_layers: *image_layers,
                     };
-                    lane.encode_lane(primitives, geometry_chunk)?;
-                    *encoded_geometry_chunks += lane.emitted_geometry_chunks;
+                    encoder.encode_chunk(primitives, geometry_chunk)?;
+                    *encoded_geometry_chunks += encoder.emitted_geometry_chunks;
                 }
                 if !rebuild_ops {
                     let parts_unchanged = previous_ranges.is_some()
@@ -1358,8 +1383,8 @@ impl InstanceEncoder {
                 let previous = buffer.segments.get_mut(slot).and_then(Option::take);
                 let existed = previous.is_some();
                 let mut segment = previous.unwrap_or_else(|| {
-                    Box::new(LaneSegment {
-                        generation: lane_id.generation(),
+                    Box::new(ChunkSegment {
+                        generation: chunk_id.generation(),
                         version,
                         scroll: scroll_slot,
                         start: 0,
@@ -1398,7 +1423,7 @@ impl InstanceEncoder {
                 } else {
                     (segment.run_range(), segment.quad_range())
                 };
-                segment.generation = lane_id.generation();
+                segment.generation = chunk_id.generation();
                 segment.version = version;
                 segment.scroll = scroll_slot;
                 segment.start = inst_range.start;
@@ -1415,7 +1440,7 @@ impl InstanceEncoder {
                 buffer.segments[slot] = Some(segment);
                 buffer.account_segment(previous_len, len);
                 buffer.account_glyphs((previous_runs, previous_quads), (run_len, quad_len));
-                *encoded_lanes += 1;
+                *encoded_chunks += 1;
                 *written_bytes += len as usize * core::mem::size_of::<GpuPrimitive>()
                     + run_len as usize * GLYPH_RUN_BYTES
                     + quad_len as usize * GLYPH_QUAD_BYTES;
@@ -1429,7 +1454,7 @@ impl InstanceEncoder {
                 }
                 if rebuild_ops
                     && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                    && segment.generation == lane_id.generation()
+                    && segment.generation == chunk_id.generation()
                 {
                     append_segment_ops(
                         &mut ops,
@@ -1444,7 +1469,7 @@ impl InstanceEncoder {
                 flush_group(&mut ops, &mut group);
                 buffer.ops = ops;
                 buffer.geometry = geometry_ops;
-                if *encoded_lanes == 0 && *reused_segments > 0 && buffer.needs_compaction() {
+                if *encoded_chunks == 0 && *reused_segments > 0 && buffer.needs_compaction() {
                     compact(buffer, order);
                     build_ops(buffer, order);
                 }
@@ -1453,12 +1478,12 @@ impl InstanceEncoder {
         Ok(ops_stale)
     }
 
-    pub(crate) fn release_lane(&mut self, lane: crate::paint::scene::LaneId) {
-        let slot = lane.slot() as usize;
+    pub(crate) fn release_chunk(&mut self, chunk: crate::paint::scene::ChunkId) {
+        let slot = chunk.slot() as usize;
         let matches = self.buffer.segments.get(slot).is_some_and(|entry| {
             entry
                 .as_ref()
-                .is_some_and(|segment| segment.generation == lane.generation())
+                .is_some_and(|segment| segment.generation == chunk.generation())
         });
         if matches && let Some(segment) = self.buffer.segments[slot].take() {
             self.buffer.release(segment.range());
@@ -1475,8 +1500,8 @@ impl InstanceEncoder {
         self.fast_encodes
     }
 
-    pub(crate) fn encoded_lanes(&self) -> usize {
-        self.encoded_lanes
+    pub(crate) fn encoded_chunks(&self) -> usize {
+        self.encoded_chunks
     }
 
     pub(crate) fn encoded_geometry_chunks(&self) -> usize {
@@ -1491,8 +1516,8 @@ impl InstanceEncoder {
         self.reused_segments
     }
 
-    pub(crate) fn scanned_lanes(&self) -> usize {
-        self.scanned_lanes
+    pub(crate) fn scanned_chunks(&self) -> usize {
+        self.scanned_chunks
     }
 
     pub(crate) fn needs_reset(&self, scale: DevicePixelRatio) -> bool {
@@ -1505,11 +1530,11 @@ impl InstanceEncoder {
         self.state = ClipState::unbounded();
         self.saved.clear();
         self.scale = None;
-        self.encoded_lanes = 0;
+        self.encoded_chunks = 0;
         self.encoded_geometry_chunks = 0;
         self.reused_segments = 0;
         self.written_bytes = 0;
-        self.scanned_lanes = 0;
+        self.scanned_chunks = 0;
         self.primed = false;
     }
 
@@ -1522,7 +1547,7 @@ impl InstanceEncoder {
     }
 
     #[cfg(debug_assertions)]
-    fn self_check(&self, order: &[crate::paint::scene::LaneId]) {
+    fn self_check(&self, order: &[crate::paint::scene::ChunkId]) {
         let buffer = &self.buffer;
         let mut covered = 0usize;
         let mut covered_runs = 0usize;
@@ -1632,14 +1657,14 @@ impl InstanceEncoder {
             let mut parts_quads = 0u32;
             for part in &segment.parts {
                 match part {
-                    LanePart::Instances { len, .. } => parts_len += *len,
-                    LanePart::Glyphs {
+                    SegmentPart::Instances { len, .. } => parts_len += *len,
+                    SegmentPart::Glyphs {
                         run_len, quad_len, ..
                     } => {
                         parts_runs += *run_len;
                         parts_quads += *quad_len;
                     }
-                    LanePart::Geometry(_) => {}
+                    SegmentPart::Geometry(_) => {}
                 }
             }
             debug_assert_eq!(
@@ -1667,10 +1692,10 @@ impl InstanceEncoder {
                 quad_ranges.push(segment.quad_range());
             }
         }
-        for lane_id in order {
-            let slot = lane_id.slot() as usize;
+        for chunk_id in order {
+            let slot = chunk_id.slot() as usize;
             if let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                && segment.generation == lane_id.generation()
+                && segment.generation == chunk_id.generation()
             {
                 live += segment.len() as usize;
                 live_runs += segment.run_len() as usize;
@@ -1820,7 +1845,7 @@ struct OpGroup {
     active: bool,
     start: u32,
     len: u32,
-    lanes: u32,
+    members: u32,
     bounds: DeviceRect,
     scroll: u32,
 }
@@ -1831,7 +1856,7 @@ impl OpGroup {
             active: false,
             start: 0,
             len: 0,
-            lanes: 0,
+            members: 0,
             bounds: DeviceRect::default(),
             scroll: 0,
         }
@@ -1842,20 +1867,20 @@ fn append_segment_ops(
     ops: &mut Vec<FrameOp>,
     geometry: &mut Vec<GeometryDrawGpu>,
     group: &mut OpGroup,
-    segment: &LaneSegment,
+    segment: &ChunkSegment,
     runs: &[GpuGlyphRun],
 ) {
     let mut cursor = segment.start;
-    let mut lane_counted = false;
+    let mut chunk_counted = false;
     for part in &segment.parts {
         match part {
-            LanePart::Instances { len, bounds } => {
+            SegmentPart::Instances { len, bounds } => {
                 if *len == 0 {
                     continue;
                 }
                 let contiguous = group.active
                     && group.start + group.len == cursor
-                    && group.lanes < MAX_LANES_PER_OP
+                    && group.members < MAX_SEGMENTS_PER_OP
                     && group.scroll == segment.scroll;
                 if group.active && !contiguous {
                     flush_group(ops, group);
@@ -1868,15 +1893,15 @@ fn append_segment_ops(
                         ..OpGroup::new()
                     };
                 }
-                if !lane_counted {
-                    group.lanes += 1;
-                    lane_counted = true;
+                if !chunk_counted {
+                    group.members += 1;
+                    chunk_counted = true;
                 }
                 group.len += *len;
                 group.bounds = group.bounds.union(*bounds);
                 cursor += *len;
             }
-            LanePart::Glyphs {
+            SegmentPart::Glyphs {
                 run_offset,
                 run_len,
                 quad_offset,
@@ -1900,7 +1925,7 @@ fn append_segment_ops(
                     quad += count;
                 }
             }
-            LanePart::Geometry(part) => {
+            SegmentPart::Geometry(part) => {
                 flush_group(ops, group);
                 let index = geometry.len() as u32;
                 geometry.push(part.draw.clone());
@@ -1915,18 +1940,18 @@ fn append_segment_ops(
     }
 }
 
-fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
+fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::ChunkId]) {
     let mut ops = std::mem::take(&mut buffer.ops);
     ops.clear();
     let mut geometry = std::mem::take(&mut buffer.geometry);
     geometry.clear();
     let mut group = OpGroup::new();
-    for lane_id in order {
-        let slot = lane_id.slot() as usize;
+    for chunk_id in order {
+        let slot = chunk_id.slot() as usize;
         let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref) else {
             continue;
         };
-        if segment.generation != lane_id.generation() {
+        if segment.generation != chunk_id.generation() {
             continue;
         }
         append_segment_ops(&mut ops, &mut geometry, &mut group, segment, &buffer.runs);
@@ -1936,31 +1961,31 @@ fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId])
     buffer.geometry = geometry;
 }
 
-fn parts_equal(previous: &[LanePart], current: &[LanePart]) -> bool {
+fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
     previous.len() == current.len()
         && previous
             .iter()
             .zip(current)
             .all(|(old, new)| match (old, new) {
                 (
-                    LanePart::Instances {
+                    SegmentPart::Instances {
                         len: old_len,
                         bounds: old_bounds,
                     },
-                    LanePart::Instances {
+                    SegmentPart::Instances {
                         len: new_len,
                         bounds: new_bounds,
                     },
                 ) => old_len == new_len && old_bounds == new_bounds,
                 (
-                    LanePart::Glyphs {
+                    SegmentPart::Glyphs {
                         run_offset: old_run_offset,
                         run_len: old_run_len,
                         quad_offset: old_quad_offset,
                         quad_len: old_quad_len,
                         bounds: old_bounds,
                     },
-                    LanePart::Glyphs {
+                    SegmentPart::Glyphs {
                         run_offset: new_run_offset,
                         run_len: new_run_len,
                         quad_offset: new_quad_offset,
@@ -1989,10 +2014,10 @@ fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
     }
     group.active = false;
     group.len = 0;
-    group.lanes = 0;
+    group.members = 0;
 }
 
-fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
+fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::ChunkId]) {
     let mut packed: Vec<GpuPrimitive> = Vec::with_capacity(buffer.instances.len());
     let mut packed_runs: Vec<GpuGlyphRun> = Vec::with_capacity(buffer.runs.len());
     let mut packed_quads: Vec<GpuGlyphQuad> = Vec::with_capacity(buffer.quads.len());
@@ -2001,12 +2026,12 @@ fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
     let mut cursor = 0u32;
     let mut run_cursor = 0u32;
     let mut quad_cursor = 0u32;
-    for lane_id in order {
-        let slot = lane_id.slot() as usize;
+    for chunk_id in order {
+        let slot = chunk_id.slot() as usize;
         let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref) else {
             continue;
         };
-        if segment.generation != lane_id.generation() {
+        if segment.generation != chunk_id.generation() {
             continue;
         }
         let range = segment.range();
@@ -2103,11 +2128,11 @@ fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::LaneId]) {
     );
 }
 
-struct LaneEncoder<'a> {
+struct SegmentEncoder<'a> {
     instances: &'a mut Vec<GpuPrimitive>,
     runs: &'a mut Vec<GpuGlyphRun>,
     quads: &'a mut Vec<GpuGlyphQuad>,
-    parts: &'a mut SmallVec<[LanePart; 2]>,
+    parts: &'a mut SmallVec<[SegmentPart; 2]>,
     clips: &'a mut Vec<ClipChain>,
     state: &'a mut ClipState,
     saved: &'a mut SmallVec<[ClipState; 8]>,
@@ -2122,8 +2147,8 @@ struct LaneEncoder<'a> {
     image_layers: u32,
 }
 
-impl LaneEncoder<'_> {
-    fn encode_lane(
+impl SegmentEncoder<'_> {
+    fn encode_chunk(
         &mut self,
         primitives: &[Primitive],
         chunk_scope: Option<(crate::paint::geometry::GeometryId, u32)>,
@@ -2134,7 +2159,7 @@ impl LaneEncoder<'_> {
         for primitive in primitives {
             self.encode_primitive(primitive, LogicalPoint::ZERO)?;
         }
-        debug_assert_eq!(self.state.depth(), 0, "lane must be clip-balanced (C1)");
+        debug_assert_eq!(self.state.depth(), 0, "chunk must be clip-balanced (C1)");
         self.flush_run();
         Ok(())
     }
@@ -2363,7 +2388,7 @@ impl LaneEncoder<'_> {
         let len = self.instances.len() - self.run_start;
         if len > 0 {
             let bounds = run_bounds(&self.instances[self.run_start..]);
-            self.parts.push(LanePart::Instances {
+            self.parts.push(SegmentPart::Instances {
                 len: len as u32,
                 bounds,
             });
@@ -2397,18 +2422,19 @@ impl LaneEncoder<'_> {
                              bounds: LogicalRect,
                              snapshot: std::sync::Arc<_>| {
             let visible = visible_aabb(transformed_aabb(transform, bounds), self.scale, clip_aabb);
-            self.parts.push(LanePart::Geometry(Box::new(LaneGeometry {
-                draw: GeometryDrawGpu {
-                    id,
-                    range: clipped,
-                    transform,
-                    color,
-                    snapshot,
-                },
-                clip_index,
-                clip_rect,
-                bounds: bounds_of_aabb(visible),
-            })));
+            self.parts
+                .push(SegmentPart::Geometry(Box::new(SegmentGeometry {
+                    draw: GeometryDrawGpu {
+                        id,
+                        range: clipped,
+                        transform,
+                        color,
+                        snapshot,
+                    },
+                    clip_index,
+                    clip_rect,
+                    bounds: bounds_of_aabb(visible),
+                })));
             *emitted += 1;
         };
         match (&registered, scope) {
@@ -2720,7 +2746,7 @@ impl LaneEncoder<'_> {
                 count,
             ],
         });
-        self.parts.push(LanePart::Glyphs {
+        self.parts.push(SegmentPart::Glyphs {
             run_offset: run_index,
             run_len: 1,
             quad_offset: quad_base,
@@ -2758,9 +2784,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CLIP_KIND_RECT, CLIP_KIND_ROUNDED, ClipChain, ClipChainId, ClipKind, ClipState,
-        DrawIndexedArgs, GRADIENT_HORIZONTAL, GRADIENT_RADIAL, GRADIENT_VERTICAL, GpuPrimitive,
-        InstanceBuffer, InstanceEncoder, KIND_QUAD, KIND_SHADOW, LaneSource, MAX_CLIP_ITEMS,
+        CLIP_KIND_RECT, CLIP_KIND_ROUNDED, ChunkSource, ClipChain, ClipChainId, ClipKind,
+        ClipState, DrawIndexedArgs, GRADIENT_HORIZONTAL, GRADIENT_RADIAL, GRADIENT_VERTICAL,
+        GpuPrimitive, InstanceBuffer, InstanceEncoder, KIND_QUAD, KIND_SHADOW, MAX_CLIP_ITEMS,
         SHADOW_SIGMA_MIN, SHADOW_SIGMA_SCALE, draw_indexed_params,
     };
     use crate::{
@@ -2777,7 +2803,7 @@ mod tests {
                 Border, CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Gradient,
                 GradientKind, Image, Path, PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
             },
-            scene::{MAX_CLIP_DEPTH, Scene},
+            scene::{ChunkStore, MAX_CLIP_DEPTH},
         },
     };
 
@@ -2848,11 +2874,11 @@ mod tests {
         }
     }
 
-    fn encode(scene: &Scene) -> Encoded {
+    fn encode(scene: &ChunkStore) -> Encoded {
         try_encode(scene).expect("encode")
     }
 
-    fn encode_at(scene: &Scene, factor: f32) -> Encoded {
+    fn encode_at(scene: &ChunkStore, factor: f32) -> Encoded {
         let mut encoder = InstanceEncoder::new();
         let scale = DevicePixelRatio::new(factor).expect("合法 scale");
         let buffer = encoder
@@ -2872,7 +2898,7 @@ mod tests {
         }
     }
 
-    fn try_encode(scene: &Scene) -> Result<Encoded, crate::error::EngineError> {
+    fn try_encode(scene: &ChunkStore) -> Result<Encoded, crate::error::EngineError> {
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder.encode(
             scene,
@@ -2889,16 +2915,18 @@ mod tests {
         })
     }
 
-    fn scene_with(lane_primitives: impl FnOnce(&mut Scene, crate::paint::scene::LaneId)) -> Scene {
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
-        lane_primitives(&mut scene, lane);
-        scene.set_order(&[lane]);
+    fn scene_with(
+        chunk_primitives: impl FnOnce(&mut ChunkStore, crate::paint::scene::ChunkId),
+    ) -> ChunkStore {
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        chunk_primitives(&mut scene, chunk);
+        scene.set_order(&[chunk]);
         scene
     }
 
-    fn push_clip(scene: &mut Scene, lane: crate::paint::scene::LaneId, clip: ClipRect) {
-        assert!(scene.push(lane, Primitive::Clip(ClipOp::Push(clip))));
+    fn push_clip(scene: &mut ChunkStore, chunk: crate::paint::scene::ChunkId, clip: ClipRect) {
+        assert!(scene.push(chunk, Primitive::Clip(ClipOp::Push(clip))));
     }
 
     fn clip_coverage(clips: &[ClipChain], head: ClipChainId, pixel: (f32, f32)) -> f32 {
@@ -2966,8 +2994,8 @@ mod tests {
 
     #[test]
     fn params1_is_integer_encoded() {
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, quad_primitive(solid())));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, quad_primitive(solid())));
         });
         let buffer = encode(&scene);
         let params1 = buffer.instances[0].params1;
@@ -2981,9 +3009,9 @@ mod tests {
 
     #[test]
     fn quad_solid_mapping() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 quad_primitive(QuadPaint::Solid {
                     fill: Color::srgb(1.0, 0.0, 0.0, 1.0),
                     border: None,
@@ -3030,31 +3058,31 @@ mod tests {
         assert_eq!(normalize([2.0; 4], 10.0, f32::NAN), [0.0; 4]);
         assert_eq!(normalize([2.0; 4], f32::INFINITY, 10.0), [0.0; 4]);
 
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Quad(Quad {
                 bounds: rect(0.0, 0.0, 10.0, 2.0),
                 corner_radius: [px(3.0); 4],
                 paint: solid(),
             }),
         ));
-        scene.set_order(&[lane]);
+        scene.set_order(&[chunk]);
         let buffer = encode(&scene);
         assert_eq!(buffer.instances[0].corner_radius, [2.0; 4]);
 
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 2.0, 2.0),
                     corner_radius: [px(8.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         assert_eq!(
@@ -3076,8 +3104,8 @@ mod tests {
             paint: solid(),
         });
         assert!(canvas.pop_clip());
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
         });
         let buffer = encode(&scene);
         let primitive = buffer
@@ -3121,8 +3149,8 @@ mod tests {
             paint: solid(),
         });
         assert!(canvas.pop_clip());
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3132,10 +3160,10 @@ mod tests {
 
     #[test]
     fn nested_rect_clips_merge_into_one_chain_entry() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 30.0, 30.0),
                     corner_radius: [px(0.0); 4],
@@ -3143,7 +3171,7 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 30.0, 30.0),
                     corner_radius: [px(0.0); 4],
@@ -3151,15 +3179,15 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(5.0, 5.0, 10.0, 10.0),
                     corner_radius: [px(0.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
+            assert!(scene.push(chunk, quad_primitive(solid())));
             for _ in 0..3 {
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             }
         });
         let buffer = encode(&scene);
@@ -3183,12 +3211,12 @@ mod tests {
             rect: rect(0.0, 0.0, 30.0, 30.0),
             corner_radius: [px(2.0); 4],
         };
-        let scene = scene_with(|scene, lane| {
-            push_clip(scene, lane, rounded);
-            push_clip(scene, lane, rounded);
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+        let scene = scene_with(|scene, chunk| {
+            push_clip(scene, chunk, rounded);
+            push_clip(scene, chunk, rounded);
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3207,10 +3235,10 @@ mod tests {
 
     #[test]
     fn distinct_nested_rounded_clips_each_keep_their_entry() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 30.0, 30.0),
                     corner_radius: [px(2.0); 4],
@@ -3218,15 +3246,15 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(2.0, 2.0, 26.0, 26.0),
                     corner_radius: [px(2.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3241,22 +3269,22 @@ mod tests {
 
     #[test]
     fn rect_and_rounded_clips_agree_at_their_shared_boundary() {
-        let pure_rect = scene_with(|scene, lane| {
+        let pure_rect = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 29.75, 29.75),
                     corner_radius: [px(0.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
-        let with_rounded = scene_with(|scene, lane| {
+        let with_rounded = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 29.75, 29.75),
                     corner_radius: [px(0.0); 4],
@@ -3264,15 +3292,15 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 29.75, 29.75),
                     corner_radius: [px(2.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let rect_buffer = encode(&pure_rect);
         let rounded_buffer = encode(&with_rounded);
@@ -3322,17 +3350,17 @@ mod tests {
 
     #[test]
     fn pure_rect_clip_coverage_is_binary() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 30.3, 30.7),
                     corner_radius: [px(0.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3368,17 +3396,17 @@ mod tests {
             (rect(4.0, 4.0, 70.0, 45.0), [8.0, 8.0, 140.0, 90.0]),
         ];
         for (logical, expected) in cases {
-            let scene = scene_with(|scene, lane| {
+            let scene = scene_with(|scene, chunk| {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: logical,
                         corner_radius: [px(0.0); 4],
                     },
                 );
-                assert!(scene.push(lane, quad_primitive(solid())));
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, quad_primitive(solid())));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             });
             let buffer = encode(&scene);
             let head = ClipChainId(buffer.instances[0].params1[0] as u32);
@@ -3392,10 +3420,10 @@ mod tests {
 
     #[test]
     fn mixed_rect_and_rounded_clip_chains_stay_on_integer_physical_pixels() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(1.3, 2.7, 30.35, 20.15),
                     corner_radius: [px(0.0); 4],
@@ -3403,7 +3431,7 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(3.45, 4.55, 17.85, 9.25),
                     corner_radius: [px(2.5); 4],
@@ -3411,16 +3439,16 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(5.7, 6.1, 40.05, 30.95),
                     corner_radius: [px(0.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
             let buffer = encode_at(&scene, factor);
@@ -3458,17 +3486,17 @@ mod tests {
         ];
         for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
             for logical in zero_sized {
-                let scene = scene_with(|scene, lane| {
+                let scene = scene_with(|scene, chunk| {
                     push_clip(
                         scene,
-                        lane,
+                        chunk,
                         ClipRect {
                             rect: logical,
                             corner_radius: [px(0.0); 4],
                         },
                     );
-                    assert!(scene.push(lane, quad_primitive(solid())));
-                    assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                    assert!(scene.push(chunk, quad_primitive(solid())));
+                    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
                 });
                 let buffer = encode_at(&scene, factor);
                 let instance = buffer.instances[0];
@@ -3500,17 +3528,17 @@ mod tests {
     fn a_zero_size_rounded_clip_clips_everything() {
         for factor in [1.25f32, 1.5] {
             let logical = rect(10.3, 4.7, 0.0, 10.0);
-            let scene = scene_with(|scene, lane| {
+            let scene = scene_with(|scene, chunk| {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: logical,
                         corner_radius: [px(2.0); 4],
                     },
                 );
-                assert!(scene.push(lane, quad_primitive(solid())));
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, quad_primitive(solid())));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             });
             let buffer = encode_at(&scene, factor);
             let instance = buffer.instances[0];
@@ -3538,10 +3566,10 @@ mod tests {
 
     #[test]
     fn gpu_clip_entries_encode_the_kind_in_meta_y() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 30.0, 30.0),
                     corner_radius: [px(0.0); 4],
@@ -3549,15 +3577,15 @@ mod tests {
             );
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(2.0, 2.0, 26.0, 26.0),
                     corner_radius: [px(3.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3588,17 +3616,17 @@ mod tests {
 
     #[test]
     fn zero_sized_clip_encodes_as_a_zero_extent() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(4.0, 4.0, 0.0, 10.0),
                     corner_radius: [px(0.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3619,39 +3647,39 @@ mod tests {
 
     #[test]
     fn clip_chain_beyond_the_limit_fails_instead_of_dropping_the_outermost() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             for index in 0..12 {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: rect(index as f32, index as f32, 100.0, 100.0),
                         corner_radius: [px(0.0); 4],
                     },
                 );
             }
-            assert!(scene.push(lane, quad_primitive(solid())));
+            assert!(scene.push(chunk, quad_primitive(solid())));
             for _ in 0..12 {
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             }
         });
         let buffer = encode(&scene);
         assert_eq!(buffer.instances[0].params1[3], 1.0, "12 层矩形只占 1 项");
 
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             for index in 0..9 {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: rect(index as f32, 0.0, 100.0, 100.0),
                         corner_radius: [px(2.0); 4],
                     },
                 );
             }
-            assert!(scene.push(lane, quad_primitive(solid())));
+            assert!(scene.push(chunk, quad_primitive(solid())));
             for _ in 0..9 {
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             }
         });
         let error = match try_encode(&scene) {
@@ -3665,29 +3693,29 @@ mod tests {
             other => panic!("期望 ClipDepthExceeded，实际 {other:?}"),
         }
 
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             for index in 0..8 {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: rect(index as f32, 0.0, 100.0, 100.0),
                         corner_radius: [px(2.0); 4],
                     },
                 );
             }
-            assert!(scene.push(lane, quad_primitive(solid())));
+            assert!(scene.push(chunk, quad_primitive(solid())));
             for _ in 0..8 {
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             }
         });
         let buffer = encode(&scene);
         assert_eq!(buffer.instances[0].params1[3], 8.0);
 
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(-10.0, -10.0, 200.0, 200.0),
                     corner_radius: [px(0.0); 4],
@@ -3696,16 +3724,16 @@ mod tests {
             for index in 0..8 {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: rect(index as f32, 0.0, 100.0, 100.0),
                         corner_radius: [px(2.0); 4],
                     },
                 );
             }
-            assert!(scene.push(lane, quad_primitive(solid())));
+            assert!(scene.push(chunk, quad_primitive(solid())));
             for _ in 0..9 {
-                assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             }
         });
         let buffer = encode(&scene);
@@ -3718,10 +3746,10 @@ mod tests {
 
         assert_eq!(MAX_CLIP_ITEMS, f32::from(MAX_CLIP_DEPTH) + 1.0);
 
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(-10.0, -10.0, 200.0, 200.0),
                     corner_radius: [px(0.0); 4],
@@ -3730,14 +3758,14 @@ mod tests {
             for index in 0..9 {
                 push_clip(
                     scene,
-                    lane,
+                    chunk,
                     ClipRect {
                         rect: rect(index as f32, 0.0, 100.0, 100.0),
                         corner_radius: [px(2.0); 4],
                     },
                 );
             }
-            assert!(scene.push(lane, quad_primitive(solid())));
+            assert!(scene.push(chunk, quad_primitive(solid())));
         });
         match try_encode(&scene) {
             Err(crate::error::EngineError::ClipDepthExceeded { depth, limit }) => {
@@ -3769,17 +3797,17 @@ mod tests {
             assert!(canvas.pop_clip());
         }
 
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(-10.0, -10.0, 200.0, 200.0),
                     corner_radius: [px(0.0); 4],
                 },
             );
-            assert!(scene.push(lane, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         let instance = buffer.instances[0];
@@ -3789,18 +3817,18 @@ mod tests {
 
     #[test]
     fn params1_w_carries_the_clip_chain_depth() {
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, quad_primitive(solid())));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, quad_primitive(solid())));
             push_clip(
                 scene,
-                lane,
+                chunk,
                 ClipRect {
                     rect: rect(0.0, 0.0, 30.0, 30.0),
                     corner_radius: [px(1.0); 4],
                 },
             );
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
         let buffer = encode(&scene);
         assert_eq!(buffer.instances[0].params1[3], 0.0, "无裁剪 ⇒ 链长 0");
@@ -3817,9 +3845,9 @@ mod tests {
             width: px(2.0),
             color: Color::BLACK,
         };
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 quad_primitive(QuadPaint::Solid {
                     fill: Color::WHITE,
                     border: Some(border),
@@ -3844,9 +3872,9 @@ mod tests {
             (3.0, 3.0),
         ] {
             for offset in [0.0f32, 0.1, 0.25, 0.4, 0.49, 0.5, 0.75, 0.9] {
-                let scene = scene_with(|scene, lane| {
+                let scene = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Quad(Quad {
                             bounds: rect(offset, offset, 20.0, 10.0),
                             corner_radius: [px(0.0); 4],
@@ -3877,9 +3905,9 @@ mod tests {
 
     #[test]
     fn hairline_border_never_disappears() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: rect(10.0, 10.0, 20.0, 10.0),
                     corner_radius: [px(0.0); 4],
@@ -3910,9 +3938,9 @@ mod tests {
                 (0.3, 0.3, 0.4, 0.4),
             ] {
                 let logical = rect(x, y, width, height);
-                let scene = scene_with(|scene, lane| {
+                let scene = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Quad(Quad {
                             bounds: logical,
                             corner_radius: [px(0.0); 4],
@@ -3973,9 +4001,9 @@ mod tests {
                 (-2.6, 5.15, 12.8, 6.45),
             ] {
                 let logical = rect(x, y, width, height);
-                let quad = scene_with(|scene, lane| {
+                let quad = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Quad(Quad {
                             bounds: logical,
                             corner_radius: [px(0.0); 4],
@@ -3986,9 +4014,9 @@ mod tests {
                         }),
                     ));
                 });
-                let image = scene_with(|scene, lane| {
+                let image = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Image(Image {
                             bounds: logical,
                             tile,
@@ -4010,9 +4038,9 @@ mod tests {
     fn borders_are_integer_device_pixels() {
         for factor in [1.0f32, 1.25, 1.5, 2.0, 3.0] {
             for offset in [0.0f32, 0.1, 0.25, 0.4, 0.49, 0.5, 0.75, 0.9] {
-                let scene = scene_with(|scene, lane| {
+                let scene = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Quad(Quad {
                             bounds: rect(offset, offset, 20.0, 10.0),
                             corner_radius: [px(0.0); 4],
@@ -4055,9 +4083,9 @@ mod tests {
         for factor in [1.0f32, 2.0, 3.0] {
             for offset in [0.0f32, 0.3, 0.7] {
                 let logical_height = 1.0 / factor;
-                let scene = scene_with(|scene, lane| {
+                let scene = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Quad(Quad {
                             bounds: rect(offset + 10.0, offset + 10.0, 20.0, logical_height),
                             corner_radius: [px(0.0); 4],
@@ -4092,9 +4120,9 @@ mod tests {
         for factor in [1.25f32, 1.5, 1.75] {
             let mut observed_width = None;
             for offset in [0.0f32, 0.1, 0.25, 0.4, 0.49, 0.5, 0.6, 0.75, 0.9] {
-                let scene = scene_with(|scene, lane| {
+                let scene = scene_with(|scene, chunk| {
                     assert!(scene.push(
-                        lane,
+                        chunk,
                         Primitive::Quad(Quad {
                             bounds: rect(offset, offset, 20.0, 10.0),
                             corner_radius: [px(0.0); 4],
@@ -4155,9 +4183,9 @@ mod tests {
             (GradientKind::Vertical, GRADIENT_VERTICAL),
             (GradientKind::Radial, GRADIENT_RADIAL),
         ] {
-            let scene = scene_with(|scene, lane| {
+            let scene = scene_with(|scene, chunk| {
                 assert!(scene.push(
-                    lane,
+                    chunk,
                     quad_primitive(QuadPaint::Gradient(Gradient {
                         from: Color::WHITE,
                         to: Color::BLACK,
@@ -4186,10 +4214,10 @@ mod tests {
             slot: 0,
             slot_epoch: 0,
         };
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             for atlas in [AtlasKind::Glyph, AtlasKind::ColorGlyph] {
                 assert!(scene.push(
-                    lane,
+                    chunk,
                     Primitive::GlyphRun(GlyphRun {
                         color: Color::WHITE,
                         glyphs: vec![PositionedGlyph {
@@ -4241,9 +4269,9 @@ mod tests {
             slot: 0,
             slot_epoch: 0,
         };
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::GlyphRun(GlyphRun {
                     color: Color::WHITE,
                     glyphs: vec![PositionedGlyph {
@@ -4285,9 +4313,9 @@ mod tests {
             slot: 0,
             slot_epoch: 0,
         };
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::GlyphRun(GlyphRun {
                     color: Color::WHITE,
                     glyphs: vec![
@@ -4335,9 +4363,9 @@ mod tests {
     fn shadow_sigma_and_padding_follow_css() {
         assert_eq!(SHADOW_SIGMA_SCALE, 0.5, "CSS box-shadow：σ = blur / 2");
         assert_eq!(SHADOW_SIGMA_MIN, 0.35);
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Shadow(Shadow {
                     rect: rect(0.0, 0.0, 10.0, 10.0),
                     offset: LogicalPoint::new(px(2.0), px(3.0)),
@@ -4358,9 +4386,9 @@ mod tests {
 
     #[test]
     fn shadow_corner_radius_is_normalized_like_a_quad() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Shadow(Shadow {
                     rect: rect(0.0, 0.0, 4.0, 8.0),
                     offset: LogicalPoint::ZERO,
@@ -4377,9 +4405,9 @@ mod tests {
 
     #[test]
     fn op_bounds_cover_the_shader_vertex_padding() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Shadow(Shadow {
                     rect: rect(10.0, 10.0, 20.0, 20.0),
                     offset: LogicalPoint::ZERO,
@@ -4402,9 +4430,9 @@ mod tests {
 
     #[test]
     fn skip_transparent_and_empty() {
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: rect(0.0, 0.0, 10.0, 10.0),
                     corner_radius: [px(0.0); 4],
@@ -4415,7 +4443,7 @@ mod tests {
                 }),
             ));
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::default(),
                     corner_radius: [px(0.0); 4],
@@ -4423,7 +4451,7 @@ mod tests {
                 }),
             ));
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::GlyphRun(GlyphRun {
                     color: Color::TRANSPARENT,
                     glyphs: vec![],
@@ -4440,13 +4468,13 @@ mod tests {
             rect: rect(0.0, 0.0, 30.0, 30.0),
             corner_radius: [px(0.0); 4],
         };
-        let mut scene = Scene::empty();
-        let a = scene.new_lane();
-        let b = scene.new_lane();
-        for lane in [a, b] {
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Push(clip))));
-            assert!(scene.push(lane, quad_primitive(solid())));
-            assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
+        let mut scene = ChunkStore::empty();
+        let a = scene.new_chunk();
+        let b = scene.new_chunk();
+        for chunk in [a, b] {
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Push(clip))));
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         }
         scene.set_order(&[a, b]);
         let buffer = encode(&scene);
@@ -4462,25 +4490,25 @@ mod tests {
     #[test]
     fn geometry_op_stores_clip_aabb() {
         let geometry = GeometryId::for_test(0, 1);
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Clip(ClipOp::Push(ClipRect {
                 rect: rect(100.0, 50.0, 800.0, 600.0),
                 corner_radius: [px(0.0); 4],
             }))
         ));
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Geometry(GeometryDraw::full(
                 geometry,
                 Transform::IDENTITY,
                 crate::paint::color::Color::WHITE,
             )),
         ));
-        assert!(scene.push(lane, Primitive::Clip(ClipOp::Pop)));
-        scene.set_order(&[lane]);
+        assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+        scene.set_order(&[chunk]);
         let buffer = encode(&scene);
         let Some(super::FrameOp::Geometry { clip_rect, .. }) = buffer
             .ops
@@ -4518,17 +4546,17 @@ mod tests {
         let mut store = crate::paint::geometry_store::GeometryStore::new();
         let id = store.insert(desc).expect("valid geometry");
 
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Geometry(GeometryDraw::full(
                 id,
                 Transform::translate(px(5.0), px(5.0)),
                 crate::paint::color::Color::WHITE,
             )),
         ));
-        scene.set_order(&[lane]);
+        scene.set_order(&[chunk]);
 
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
@@ -4565,17 +4593,17 @@ mod tests {
         let mut store = crate::paint::geometry_store::GeometryStore::new();
         let id = store.insert(desc).expect("valid geometry");
 
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Geometry(GeometryDraw::full(
                 id,
                 Transform::IDENTITY,
                 crate::paint::color::Color::WHITE,
             )),
         ));
-        scene.set_order(&[lane]);
+        scene.set_order(&[chunk]);
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(&scene, scale(), resolver(), &store)
@@ -4629,7 +4657,7 @@ mod tests {
     }
 
     fn encode_geometry(
-        scene: &Scene,
+        scene: &ChunkStore,
         store: &crate::paint::geometry_store::GeometryStore,
     ) -> GeometryEncoded {
         let mut encoder = InstanceEncoder::new();
@@ -4666,22 +4694,22 @@ mod tests {
     fn geometry_range_expands_to_one_op_per_intersecting_chunk() {
         let (store, id) = register_triangles(4096 + 3);
 
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, range_draw(id, 0..u32::MAX)));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, range_draw(id, 0..u32::MAX)));
         });
         let encoded = encode_geometry(&scene, &store);
         assert_eq!(encoded.ops.len(), 2, "整份几何 = 两块 = 两个几何 op");
         assert_eq!(encoded.ranges, vec![0..12288, 12288..12297]);
         assert_eq!(encoded.encoded_chunks, 2);
 
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, range_draw(id, 12285..12294)));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, range_draw(id, 12285..12294)));
         });
         let encoded = encode_geometry(&scene, &store);
         assert_eq!(encoded.ranges, vec![12285..12288, 12288..12294]);
 
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, range_draw(id, 6..12)));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, range_draw(id, 6..12)));
         });
         let encoded = encode_geometry(&scene, &store);
         assert_eq!(encoded.ranges, vec![6..12]);
@@ -4692,8 +4720,8 @@ mod tests {
     fn empty_geometry_ranges_produce_no_op() {
         let (store, id) = register_triangles(3);
         for range in [6..6, std::ops::Range { start: 9, end: 3 }, 0..0, 9..12] {
-            let scene = scene_with(|scene, lane| {
-                assert!(scene.push(lane, range_draw(id, range.clone())));
+            let scene = scene_with(|scene, chunk| {
+                assert!(scene.push(chunk, range_draw(id, range.clone())));
             });
             let encoded = encode_geometry(&scene, &store);
             assert!(
@@ -4709,8 +4737,8 @@ mod tests {
     #[test]
     fn unaligned_triangle_list_range_is_clamped_to_whole_triangles() {
         let (store, id) = register_triangles(4);
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, range_draw(id, 0..10)));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, range_draw(id, 0..10)));
         });
         let encoded = encode_geometry(&scene, &store);
         assert_eq!(encoded.ranges, vec![0..9], "10 个索引只能画 3 个三角形");
@@ -4719,9 +4747,9 @@ mod tests {
     #[test]
     fn multiple_draws_of_one_geometry_keep_their_own_ranges() {
         let (store, id) = register_triangles(4096 + 3);
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             for range in [0..6, 12288..12291, 6..6] {
-                assert!(scene.push(lane, range_draw(id, range)));
+                assert!(scene.push(chunk, range_draw(id, range)));
             }
         });
         let encoded = encode_geometry(&scene, &store);
@@ -4736,9 +4764,9 @@ mod tests {
     #[test]
     fn path_draws_every_chunk() {
         let (store, id) = register_triangles(4096 + 3);
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Path(crate::paint::primitive::Path {
                     bounds: rect(0.0, 0.0, 10.0, 10.0),
                     geometry: id,
@@ -4770,9 +4798,9 @@ mod tests {
             if clip {
                 assert!(canvas.pop_clip());
             }
-            let scene = scene_with(|scene, lane| {
+            let scene = scene_with(|scene, chunk| {
                 assert!(scene.push(
-                    lane,
+                    chunk,
                     Primitive::Canvas(CanvasDraw {
                         canvas: Arc::new(canvas),
                         offset: LogicalPoint::new(px(100.0), px(50.0)),
@@ -4924,19 +4952,19 @@ mod tests {
     #[test]
     fn frame_ops_preserve_order() {
         let geometry = GeometryId::for_test(0, 1);
-        let mut scene = Scene::empty();
-        let lane = scene.new_lane();
-        assert!(scene.push(lane, quad_primitive(solid())));
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(chunk, quad_primitive(solid())));
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Geometry(GeometryDraw::full(
                 geometry,
                 Transform::IDENTITY,
                 crate::paint::color::Color::WHITE,
             )),
         ));
-        assert!(scene.push(lane, quad_primitive(solid())));
-        scene.set_order(&[lane]);
+        assert!(scene.push(chunk, quad_primitive(solid())));
+        scene.set_order(&[chunk]);
         let buffer = encode(&scene);
         assert_eq!(buffer.ops.len(), 3);
         assert!(matches!(
@@ -4974,9 +5002,9 @@ mod tests {
             slot: 0,
             slot_epoch: 0,
         };
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Image(crate::paint::primitive::Image {
                     bounds: rect(1.0, 2.0, 10.0, 20.0),
                     tile,
@@ -5012,9 +5040,9 @@ mod tests {
             slot: 0,
             slot_epoch: 0,
         };
-        let scene = scene_with(|scene, lane| {
+        let scene = scene_with(|scene, chunk| {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Image(crate::paint::primitive::Image {
                     bounds: rect(0.0, 0.0, 4.0, 4.0),
                     tile,
@@ -5039,9 +5067,9 @@ mod tests {
                 slot: 0,
                 slot_epoch: 0,
             };
-            let scene = scene_with(|scene, lane| {
+            let scene = scene_with(|scene, chunk| {
                 assert!(scene.push(
-                    lane,
+                    chunk,
                     Primitive::Image(crate::paint::primitive::Image {
                         bounds: rect(0.0, 0.0, 1.0, 1.0),
                         tile,
@@ -5061,10 +5089,10 @@ mod tests {
 
     #[test]
     fn encode_is_idempotent() {
-        let scene = scene_with(|scene, lane| {
-            assert!(scene.push(lane, quad_primitive(solid())));
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, quad_primitive(solid())));
             assert!(scene.push(
-                lane,
+                chunk,
                 quad_primitive(QuadPaint::Solid {
                     fill: Color::srgb(1.0, 1.0, 1.0, 0.5),
                     border: None,
@@ -5089,13 +5117,13 @@ mod tests {
         crate::paint::geometry_store::GeometryStore::new()
     }
 
-    fn grid_scene(count: usize) -> (Scene, Vec<crate::paint::scene::LaneId>) {
-        let mut scene = Scene::empty();
-        let mut lanes = Vec::with_capacity(count);
+    fn grid_scene(count: usize) -> (ChunkStore, Vec<crate::paint::scene::ChunkId>) {
+        let mut scene = ChunkStore::empty();
+        let mut chunks = Vec::with_capacity(count);
         for index in 0..count {
-            let lane = scene.new_lane();
+            let chunk = scene.new_chunk();
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(
                         px((index % 8) as f32 * 16.0),
@@ -5107,35 +5135,35 @@ mod tests {
                     paint: solid(),
                 })
             ));
-            lanes.push(lane);
+            chunks.push(chunk);
         }
-        scene.set_order(&lanes);
-        (scene, lanes)
+        scene.set_order(&chunks);
+        (scene, chunks)
     }
 
-    fn lane_instance_bytes(
+    fn chunk_instance_bytes(
         encoder: &InstanceEncoder,
-        lane: crate::paint::scene::LaneId,
+        chunk: crate::paint::scene::ChunkId,
     ) -> Vec<u8> {
         let segment = encoder
             .buffer()
             .segments
-            .get(lane.slot() as usize)
+            .get(chunk.slot() as usize)
             .and_then(Option::as_deref)
-            .expect("lane 必须有实例段");
-        assert_eq!(segment.generation, lane.generation());
+            .expect("chunk 必须有实例段");
+        assert_eq!(segment.generation, chunk.generation());
         encoder.buffer().as_bytes()[segment.start as usize * 128..segment.end as usize * 128]
             .to_vec()
     }
 
     #[test]
     fn an_unchanged_frame_reuses_every_segment() {
-        let (scene, lanes) = grid_scene(8);
+        let (scene, chunks) = grid_scene(8);
         let mut encoder = InstanceEncoder::new();
         encoder
             .encode(&scene, scale(), resolver(), &empty_store())
             .expect("初帧");
-        assert_eq!(encoder.encoded_lanes(), 8);
+        assert_eq!(encoder.encoded_chunks(), 8);
         assert_eq!(encoder.reused_segments(), 0);
         let instances = encoder.buffer().as_bytes().to_vec();
         let ops = encoder.buffer().ops().to_vec();
@@ -5145,8 +5173,8 @@ mod tests {
         encoder
             .encode(&scene, scale(), resolver(), &empty_store())
             .expect("空闲帧");
-        assert_eq!(encoder.encoded_lanes(), 0, "无变化帧不得重编码任何 lane");
-        assert_eq!(encoder.reused_segments(), lanes.len());
+        assert_eq!(encoder.encoded_chunks(), 0, "无变化帧不得重编码任何 chunk");
+        assert_eq!(encoder.reused_segments(), chunks.len());
         assert_eq!(encoder.buffer().as_bytes(), instances.as_slice());
         assert_eq!(encoder.buffer().ops(), ops.as_slice());
         assert!(
@@ -5156,22 +5184,22 @@ mod tests {
     }
 
     #[test]
-    fn a_dirty_lane_only_reencodes_itself() {
-        let (mut scene, lanes) = grid_scene(8);
+    fn a_dirty_chunk_only_reencodes_itself() {
+        let (mut scene, chunks) = grid_scene(8);
         let mut encoder = InstanceEncoder::new();
         encoder
             .encode(&scene, scale(), resolver(), &empty_store())
             .expect("初帧");
         encoder.buffer_mut().clear_changes();
 
-        let lane = lanes[3];
-        let segment = encoder.buffer().segments[lane.slot() as usize]
+        let chunk = chunks[3];
+        let segment = encoder.buffer().segments[chunk.slot() as usize]
             .as_deref()
             .expect("段存在")
             .range();
-        assert!(scene.clear_lane(lane));
+        assert!(scene.clear_chunk(chunk));
         assert!(scene.push(
-            lane,
+            chunk,
             Primitive::Quad(Quad {
                 bounds: LogicalRect::new(px(1.0), px(2.0), px(10.0), px(20.0)),
                 corner_radius: [px(0.0); 4],
@@ -5182,23 +5210,23 @@ mod tests {
             .encode(&scene, scale(), resolver(), &empty_store())
             .expect("增量帧");
 
-        assert_eq!(encoder.encoded_lanes(), 1, "只有脏 lane 被重编码");
+        assert_eq!(encoder.encoded_chunks(), 1, "只有脏 chunk 被重编码");
         assert_eq!(
             encoder.written_bytes(),
             128,
-            "只上传那一条 lane 的实例字节（1 个实例 = 128 B）"
+            "只上传那一条 chunk 的实例字节（1 个实例 = 128 B）"
         );
-        assert_eq!(encoder.reused_segments(), lanes.len() - 1);
+        assert_eq!(encoder.reused_segments(), chunks.len() - 1);
         assert_eq!(
             encoder.buffer_mut().changes(),
             &[segment],
-            "变化区间 = 那条 lane 的段（实例数不变 ⇒ 原地重写）"
+            "变化区间 = 那条 chunk 的段（实例数不变 ⇒ 原地重写）"
         );
     }
 
     #[test]
-    fn a_text_free_lane_never_touches_the_glyph_arenas() {
-        let (mut scene, lanes) = grid_scene(8);
+    fn a_text_free_chunk_never_touches_the_glyph_arenas() {
+        let (mut scene, chunks) = grid_scene(8);
         let store = empty_store();
         let mut encoder = InstanceEncoder::new();
         encoder
@@ -5206,9 +5234,9 @@ mod tests {
             .expect("初帧");
         encoder.buffer_mut().clear_changes();
 
-        let lane = lanes[3];
-        assert!(scene.clear_lane(lane));
-        assert!(scene.push(lane, quad_primitive(solid())));
+        let chunk = chunks[3];
+        assert!(scene.clear_chunk(chunk));
+        assert!(scene.push(chunk, quad_primitive(solid())));
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("增量帧");
@@ -5239,13 +5267,13 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_lane_source_never_scans_the_whole_table() {
-        const LANES: usize = 2_048;
-        let (mut scene, lanes) = grid_scene(LANES);
+    fn a_changed_chunk_source_never_scans_the_whole_table() {
+        const CHUNKS: usize = 2_048;
+        let (mut scene, chunks) = grid_scene(CHUNKS);
         let store = empty_store();
         let mut encoder = InstanceEncoder::new();
 
-        let all = lanes.clone();
+        let all = chunks.clone();
         let source = ChangedSource {
             scene: &scene,
             changed: &all,
@@ -5253,17 +5281,17 @@ mod tests {
         encoder
             .encode(&source, scale(), resolver(), &store)
             .expect("首帧");
-        assert_eq!(encoder.encoded_lanes(), LANES);
+        assert_eq!(encoder.encoded_chunks(), CHUNKS);
         assert_eq!(
-            encoder.scanned_lanes(),
-            LANES,
+            encoder.scanned_chunks(),
+            CHUNKS,
             "首帧允许全量扫描（合成侧还没有任何实例段）"
         );
 
-        let lane = lanes[LANES / 2];
-        assert!(scene.clear_lane(lane));
-        assert!(scene.push(lane, quad_primitive(solid())));
-        let changed = [lane];
+        let chunk = chunks[CHUNKS / 2];
+        assert!(scene.clear_chunk(chunk));
+        assert!(scene.push(chunk, quad_primitive(solid())));
+        let changed = [chunk];
         let source = ChangedSource {
             scene: &scene,
             changed: &changed,
@@ -5271,15 +5299,15 @@ mod tests {
         encoder
             .encode(&source, scale(), resolver(), &store)
             .expect("增量帧");
-        assert_eq!(encoder.encoded_lanes(), 1, "只重编码变化的 lane");
+        assert_eq!(encoder.encoded_chunks(), 1, "只重编码变化的 chunk");
         assert_eq!(
-            encoder.scanned_lanes(),
+            encoder.scanned_chunks(),
             1,
-            "只允许访问变化集里的 1 条 lane（共 {LANES} 条）"
+            "只允许访问变化集里的 1 条 chunk（共 {CHUNKS} 条）"
         );
-        assert_eq!(encoder.reused_segments(), LANES - 1);
+        assert_eq!(encoder.reused_segments(), CHUNKS - 1);
 
-        let none: [crate::paint::scene::LaneId; 0] = [];
+        let none: [crate::paint::scene::ChunkId; 0] = [];
         let source = ChangedSource {
             scene: &scene,
             changed: &none,
@@ -5287,25 +5315,25 @@ mod tests {
         encoder
             .encode(&source, scale(), resolver(), &store)
             .expect("稳定帧");
-        assert_eq!(encoder.encoded_lanes(), 0);
-        assert_eq!(encoder.scanned_lanes(), 0, "0 变更帧不得访问任何 lane");
+        assert_eq!(encoder.encoded_chunks(), 0);
+        assert_eq!(encoder.scanned_chunks(), 0, "0 变更帧不得访问任何 chunk");
     }
 
     struct ChangedSource<'a> {
-        scene: &'a Scene,
-        changed: &'a [crate::paint::scene::LaneId],
+        scene: &'a ChunkStore,
+        changed: &'a [crate::paint::scene::ChunkId],
     }
 
-    impl LaneSource for ChangedSource<'_> {
-        fn lane_state(&self, id: crate::paint::scene::LaneId) -> Option<(u32, &[Primitive])> {
-            self.scene.lane_state(id)
+    impl ChunkSource for ChangedSource<'_> {
+        fn chunk_state(&self, id: crate::paint::scene::ChunkId) -> Option<(u32, &[Primitive])> {
+            self.scene.chunk_state(id)
         }
 
-        fn order(&self) -> &[crate::paint::scene::LaneId] {
+        fn order(&self) -> &[crate::paint::scene::ChunkId] {
             self.scene.order()
         }
 
-        fn changed_lanes(&self) -> Option<&[crate::paint::scene::LaneId]> {
+        fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
             Some(self.changed)
         }
     }
@@ -5321,7 +5349,7 @@ mod tests {
 
     #[test]
     fn the_drawn_count_tracks_growth_release_and_generation_reuse() {
-        let (mut scene, lanes) = grid_scene(4);
+        let (mut scene, chunks) = grid_scene(4);
         let store = empty_store();
         let mut encoder = InstanceEncoder::new();
         encoder
@@ -5330,24 +5358,27 @@ mod tests {
         assert_eq!(segment_total(encoder.buffer()), 4);
         assert_eq!(encoder.buffer().len(), 4);
 
-        let lane = lanes[1];
-        assert!(scene.clear_lane(lane));
-        assert!(scene.push(lane, quad_primitive(solid())));
-        assert!(scene.push(lane, quad_primitive(solid())));
+        let chunk = chunks[1];
+        assert!(scene.clear_chunk(chunk));
+        assert!(scene.push(chunk, quad_primitive(solid())));
+        assert!(scene.push(chunk, quad_primitive(solid())));
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("增长帧");
         assert_eq!(segment_total(encoder.buffer()), 5);
         assert_eq!(encoder.buffer().len(), 5, "实例数增长必须同步到绘制计数");
 
-        scene.release_lane(lane);
-        let fresh = scene.new_lane();
-        assert_eq!(fresh.slot(), lane.slot());
-        assert_ne!(fresh.generation(), lane.generation());
+        scene.release_chunk(chunk);
+        for _ in 0..3 {
+            scene.begin_frame();
+        }
+        let fresh = scene.new_chunk();
+        assert_eq!(fresh.slot(), chunk.slot());
+        assert_ne!(fresh.generation(), chunk.generation());
         assert!(scene.push(fresh, quad_primitive(solid())));
-        let order: Vec<_> = lanes
+        let order: Vec<_> = chunks
             .iter()
-            .map(|id| if *id == lane { fresh } else { *id })
+            .map(|id| if *id == chunk { fresh } else { *id })
             .collect();
         scene.set_order(&order);
         encoder
@@ -5360,23 +5391,23 @@ mod tests {
         );
         assert_eq!(encoder.buffer().len(), 4);
 
-        encoder.release_lane(fresh);
-        assert_eq!(encoder.buffer().len(), 3, "释放 lane 必须同步减少绘制计数");
+        encoder.release_chunk(fresh);
+        assert_eq!(encoder.buffer().len(), 3, "释放 chunk 必须同步减少绘制计数");
         assert_eq!(segment_total(encoder.buffer()), 3);
     }
 
     #[test]
     fn incremental_and_full_encodes_agree_byte_for_byte() {
-        let (mut scene, lanes) = grid_scene(6);
+        let (mut scene, chunks) = grid_scene(6);
         let mut incremental = InstanceEncoder::new();
         let store = empty_store();
         incremental
             .encode(&scene, scale(), resolver(), &store)
             .expect("初帧");
-        for (round, lane) in [lanes[2], lanes[4]].into_iter().enumerate() {
-            assert!(scene.clear_lane(lane));
+        for (round, chunk) in [chunks[2], chunks[4]].into_iter().enumerate() {
+            assert!(scene.clear_chunk(chunk));
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(px(1.0 + round as f32), px(2.0), px(10.0), px(20.0)),
                     corner_radius: [px(1.0); 4],
@@ -5402,28 +5433,28 @@ mod tests {
             incremental.buffer().instance_count(),
             full.buffer().instance_count()
         );
-        for lane in &lanes {
+        for chunk in &chunks {
             assert_eq!(
-                lane_instance_bytes(&incremental, *lane),
-                lane_instance_bytes(&full, *lane),
-                "lane {lane:?} 的实例字节必须一致"
+                chunk_instance_bytes(&incremental, *chunk),
+                chunk_instance_bytes(&full, *chunk),
+                "chunk {chunk:?} 的实例字节必须一致"
             );
         }
     }
 
     #[test]
-    fn moved_lanes_keep_their_content() {
-        let (mut scene, lanes) = grid_scene(4);
+    fn moved_chunks_keep_their_content() {
+        let (mut scene, chunks) = grid_scene(4);
         let mut incremental = InstanceEncoder::new();
         let store = empty_store();
         incremental
             .encode(&scene, scale(), resolver(), &store)
             .expect("初帧");
-        let lane = lanes[1];
-        assert!(scene.clear_lane(lane));
+        let chunk = chunks[1];
+        assert!(scene.clear_chunk(chunk));
         for index in 0..3 {
             assert!(scene.push(
-                lane,
+                chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(px(index as f32), px(0.0), px(4.0), px(4.0)),
                     corner_radius: [px(0.0); 4],
@@ -5434,23 +5465,23 @@ mod tests {
         incremental
             .encode(&scene, scale(), resolver(), &store)
             .expect("增量帧");
-        assert_eq!(incremental.encoded_lanes(), 1);
+        assert_eq!(incremental.encoded_chunks(), 1);
 
         let mut full = InstanceEncoder::new();
         full.encode(&scene, scale(), resolver(), &store)
             .expect("全量帧");
-        for lane in &lanes {
+        for chunk in &chunks {
             assert_eq!(
-                lane_instance_bytes(&incremental, *lane),
-                lane_instance_bytes(&full, *lane),
-                "lane {lane:?} 的内容必须与全量编码一致"
+                chunk_instance_bytes(&incremental, *chunk),
+                chunk_instance_bytes(&full, *chunk),
+                "chunk {chunk:?} 的内容必须与全量编码一致"
             );
         }
     }
 
     #[test]
     fn overflowing_the_clip_table_forces_a_full_reencode() {
-        let (mut scene, lanes) = grid_scene(3);
+        let (mut scene, chunks) = grid_scene(3);
         let mut encoder = InstanceEncoder::new();
         let store = empty_store();
         encoder
@@ -5460,16 +5491,16 @@ mod tests {
         while encoder.buffer().clips.len() <= super::CLIP_TABLE_LIMIT {
             encoder.buffer_mut().clips.push(filler);
         }
-        let lane = lanes[0];
-        assert!(scene.clear_lane(lane));
-        assert!(scene.push(lane, quad_primitive(solid())));
+        let chunk = chunks[0];
+        assert!(scene.clear_chunk(chunk));
+        assert!(scene.push(chunk, quad_primitive(solid())));
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("重置帧");
         assert_eq!(
-            encoder.encoded_lanes(),
-            lanes.len(),
-            "裁剪表重置必须让所有 lane 重编码"
+            encoder.encoded_chunks(),
+            chunks.len(),
+            "裁剪表重置必须让所有 chunk 重编码"
         );
         assert_eq!(
             encoder.buffer().clips.len(),
@@ -5480,32 +5511,32 @@ mod tests {
 
     #[test]
     fn a_dpi_change_forces_a_full_reencode() {
-        let (mut scene, lanes) = grid_scene(4);
+        let (mut scene, chunks) = grid_scene(4);
         let mut encoder = InstanceEncoder::new();
         let store = empty_store();
         encoder
             .encode(&scene, DevicePixelRatio::ONE, resolver(), &store)
             .expect("1× 帧");
-        let lane = lanes[2];
-        assert!(scene.clear_lane(lane));
-        assert!(scene.push(lane, quad_primitive(solid())));
+        let chunk = chunks[2];
+        assert!(scene.clear_chunk(chunk));
+        assert!(scene.push(chunk, quad_primitive(solid())));
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("2× 帧");
-        assert_eq!(encoder.encoded_lanes(), lanes.len());
-        let bytes = lane_instance_bytes(&encoder, lanes[0]);
+        assert_eq!(encoder.encoded_chunks(), chunks.len());
+        let bytes = chunk_instance_bytes(&encoder, chunks[0]);
         let instance: &[super::GpuPrimitive] = bytemuck::cast_slice(&bytes);
         assert_eq!(instance[0].bounds, [0.0, 0.0, 20.0, 40.0]);
     }
 
     #[test]
     fn compaction_packs_the_arena_on_a_clean_frame() {
-        let (mut scene, lanes) = grid_scene(100);
+        let (mut scene, chunks) = grid_scene(100);
         let mut encoder = InstanceEncoder::new();
         let store = empty_store();
-        for lane in &lanes {
+        for chunk in &chunks {
             assert!(scene.push(
-                *lane,
+                *chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(px(8.0), px(0.0), px(4.0), px(4.0)),
                     corner_radius: [px(0.0); 4],
@@ -5516,10 +5547,10 @@ mod tests {
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("初帧");
-        for lane in &lanes {
-            assert!(scene.clear_lane(*lane));
+        for chunk in &chunks {
+            assert!(scene.clear_chunk(*chunk));
             assert!(scene.push(
-                *lane,
+                *chunk,
                 Primitive::Quad(Quad {
                     bounds: LogicalRect::new(px(0.0), px(0.0), px(4.0), px(4.0)),
                     corner_radius: [px(0.0); 4],
@@ -5537,12 +5568,12 @@ mod tests {
             .iter()
             .map(|range| range.end - range.start)
             .sum();
-        assert!(free_before >= 64, "100 条 lane 搬段必须留下足够碎片");
+        assert!(free_before >= 64, "100 条 chunk 搬段必须留下足够碎片");
 
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("压实帧");
-        assert_eq!(encoder.encoded_lanes(), 0);
+        assert_eq!(encoder.encoded_chunks(), 0);
         assert!(encoder.buffer().free.is_empty(), "压实之后不得留下空闲块");
         let live: u32 = 100;
         assert_eq!(encoder.buffer().instance_count(), live);
@@ -5558,21 +5589,21 @@ mod tests {
 
     #[test]
     fn compaction_drops_segments_missing_from_the_order_and_realigns_the_drawn_count() {
-        let (mut scene, lanes) = grid_scene(100);
+        let (mut scene, chunks) = grid_scene(100);
         let mut encoder = InstanceEncoder::new();
         let store = empty_store();
-        for lane in &lanes {
-            assert!(scene.push(*lane, quad_primitive(solid())));
+        for chunk in &chunks {
+            assert!(scene.push(*chunk, quad_primitive(solid())));
         }
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("初帧");
-        assert_eq!(encoder.buffer().len(), 200, "100 条 lane × 2 个实例");
+        assert_eq!(encoder.buffer().len(), 200, "100 条 chunk × 2 个实例");
 
-        let dropped = lanes[0];
-        scene.set_order(&lanes[1..]);
-        for lane in &lanes[1..71] {
-            assert!(scene.clear_lane(*lane));
+        let dropped = chunks[0];
+        scene.set_order(&chunks[1..]);
+        for chunk in &chunks[1..71] {
+            assert!(scene.clear_chunk(*chunk));
         }
         encoder
             .encode(&scene, scale(), resolver(), &store)
@@ -5580,7 +5611,7 @@ mod tests {
         assert_eq!(
             encoder.buffer().len(),
             60,
-            "清空 70 条 lane 后绘制计数 = 29 条存活 lane × 2 + 1 条已离开绘制序的旧段 × 2"
+            "清空 70 条 chunk 后绘制计数 = 29 条存活 chunk × 2 + 1 条已离开绘制序的旧段 × 2"
         );
         let free: u32 = encoder
             .buffer()
@@ -5593,7 +5624,7 @@ mod tests {
         encoder
             .encode(&scene, scale(), resolver(), &store)
             .expect("压实帧");
-        assert_eq!(encoder.encoded_lanes(), 0);
+        assert_eq!(encoder.encoded_chunks(), 0);
         assert_eq!(
             encoder.buffer().len(),
             58,
@@ -5602,7 +5633,7 @@ mod tests {
         assert_eq!(encoder.buffer().instance_count(), 58);
         assert!(
             encoder.buffer().segments[dropped.slot() as usize].is_none(),
-            "离开绘制序的 lane 段必须被压实丢弃"
+            "离开绘制序的 chunk 段必须被压实丢弃"
         );
 
         let mut full = InstanceEncoder::new();
@@ -5619,7 +5650,7 @@ mod tests {
 
     #[test]
     fn op_bounds_are_local_and_ops_are_coalesced() {
-        let (scene, _lanes) = grid_scene(200);
+        let (scene, _chunks) = grid_scene(200);
         let buffer = encode(&scene);
         let instances_ops: Vec<crate::math::DeviceRect> = buffer
             .ops
@@ -5632,8 +5663,8 @@ mod tests {
             .collect();
         assert_eq!(
             instances_ops.len(),
-            200usize.div_ceil(super::MAX_LANES_PER_OP as usize),
-            "连续 lane 必须合并成 op（不是一条 lane 一条 op）"
+            200usize.div_ceil(super::MAX_SEGMENTS_PER_OP as usize),
+            "连续 chunk 必须合并成 op（不是一条 chunk 一条 op）"
         );
         let first = instances_ops[0];
         assert_eq!(

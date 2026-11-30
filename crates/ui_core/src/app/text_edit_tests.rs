@@ -4754,7 +4754,7 @@ fn test_editable_node(
 }
 
 #[cfg(feature = "test-support")]
-fn lane_kinds(
+fn chunk_kinds(
     app: &crate::test_support::app::TestApp,
     node: NodeId,
 ) -> Vec<crate::test_support::record::PrimitiveKind> {
@@ -4821,13 +4821,13 @@ fn selection_quad_paints_below_glyphs_and_caret_above_them() {
     app.drain().expect("选区帧");
 
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![
             PrimitiveKind::Quad,
             PrimitiveKind::GlyphRun,
             PrimitiveKind::Quad
         ],
-        "lane 顺序必须是 选区 Quad → 字形 → caret"
+        "chunk 顺序必须是 选区 Quad → 字形 → caret"
     );
     let quads = node_quads(&app, node);
     assert_eq!(quads.len(), 2, "选区 + caret：{quads:?}");
@@ -4867,7 +4867,7 @@ fn empty_editable_paints_the_caret_in_the_line_box() {
     app.drain().expect("帧");
 
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![PrimitiveKind::Quad],
         "空文本只画 caret"
     );
@@ -4926,7 +4926,7 @@ fn composition_underlines_paint_after_glyphs_and_before_the_caret() {
     ));
     app.drain().expect("组合帧");
 
-    let kinds = lane_kinds(&app, node);
+    let kinds = chunk_kinds(&app, node);
     assert_eq!(
         kinds,
         vec![
@@ -5004,7 +5004,7 @@ fn placeholder_glyphs_paint_before_the_caret_only_for_empty_text() {
         "热身帧后 placeholder 行必须已缓存"
     );
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![PrimitiveKind::GlyphRun, PrimitiveKind::Quad],
         "空文本：placeholder 字形 → caret"
     );
@@ -5043,7 +5043,7 @@ fn cross_line_selection_paints_one_quad_per_line_before_glyphs() {
     let metrics = app.app().text_edit_metrics(window, node).expect("度量");
     let line_count = metrics.line_count;
     assert!(line_count >= 3, "fixture 必须折成多行：{metrics:?}");
-    let kinds = lane_kinds(&app, node);
+    let kinds = chunk_kinds(&app, node);
     assert_eq!(
         &kinds[..line_count],
         vec![PrimitiveKind::Quad; line_count],
@@ -5069,7 +5069,7 @@ fn cross_line_selection_paints_one_quad_per_line_before_glyphs() {
 
 #[cfg(feature = "test-support")]
 #[test]
-fn caret_and_selection_changes_repaint_only_the_editable_lane_without_shaping() {
+fn caret_and_selection_changes_repaint_only_the_editable_chunk_without_shaping() {
     use crate::test_support::app::TestApp;
 
     let mut app = TestApp::new();
@@ -5119,7 +5119,7 @@ fn caret_and_selection_changes_repaint_only_the_editable_lane_without_shaping() 
     assert_eq!(
         app.frame_record().dirty_nodes,
         vec![node],
-        "只重绘可编辑节点的 lane"
+        "只重绘可编辑节点的 chunk"
     );
     assert_eq!(
         app.frame_record().stats.text.expect("文本报告").shaped,
@@ -5161,7 +5161,7 @@ fn masked_caret_and_selection_use_display_coordinates() {
         "掩码 display 每字素一个 3 字节项目符号"
     );
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![
             PrimitiveKind::Quad,
             PrimitiveKind::GlyphRun,
@@ -5195,7 +5195,7 @@ fn masked_caret_and_selection_use_display_coordinates() {
 }
 #[cfg(feature = "test-support")]
 #[test]
-fn focus_changes_toggle_the_caret_and_repaint_the_editable_lane() {
+fn focus_changes_toggle_the_caret_and_repaint_the_editable_chunk() {
     use crate::test_support::{app::TestApp, record::PrimitiveKind};
 
     let mut app = TestApp::new();
@@ -5208,7 +5208,7 @@ fn focus_changes_toggle_the_caret_and_repaint_the_editable_lane() {
     );
     app.drain().expect("未聚焦帧");
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![PrimitiveKind::GlyphRun],
         "未聚焦不画 caret"
     );
@@ -5216,7 +5216,7 @@ fn focus_changes_toggle_the_caret_and_repaint_the_editable_lane() {
     assert!(app.app_mut().set_focus(window, Some(node)));
     app.drain().expect("聚焦帧");
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![PrimitiveKind::GlyphRun, PrimitiveKind::Quad],
         "聚焦后绘制 caret"
     );
@@ -5225,7 +5225,7 @@ fn focus_changes_toggle_the_caret_and_repaint_the_editable_lane() {
     assert!(app.app_mut().set_focus(window, None));
     app.drain().expect("失焦帧");
     assert_eq!(
-        lane_kinds(&app, node),
+        chunk_kinds(&app, node),
         vec![PrimitiveKind::GlyphRun],
         "失焦后隐藏 caret"
     );
@@ -5616,9 +5616,9 @@ fn text_edit_set_placeholder_invalidates_the_cached_placeholder_line() {
     app.drain().expect("置空帧");
     assert_eq!(line_text(&app), None, "置空后不得再绘制旧缓存行");
     assert!(
-        lane_kinds(&app, node).is_empty(),
+        chunk_kinds(&app, node).is_empty(),
         "空 placeholder + 未聚焦不得有图元：{:?}",
-        lane_kinds(&app, node)
+        chunk_kinds(&app, node)
     );
     assert!(
         !app.app_mut()
@@ -5921,7 +5921,7 @@ fn placeholder_alignment_metrics(
 }
 
 #[cfg(feature = "test-support")]
-fn lane_has_glyphs(app: &crate::test_support::app::TestApp, node: NodeId) -> bool {
+fn chunk_has_glyphs(app: &crate::test_support::app::TestApp, node: NodeId) -> bool {
     use crate::test_support::record::PrimitiveKind;
 
     app.rendered().is_some_and(|rendered| {
@@ -5941,10 +5941,10 @@ fn glyph_run_color(
     use crate::paint::primitive::Primitive;
 
     let target = app.app().window(window)?;
-    let lane = target.tree().lane_of(node)?;
+    let chunk = target.tree().chunk_of(node)?;
     target
         .scene()
-        .lane_primitives(lane)?
+        .chunk_primitives(chunk)?
         .iter()
         .find_map(|primitive| match primitive {
             Primitive::GlyphRun(run) => Some(run.color),
@@ -6090,13 +6090,13 @@ fn stale_placeholder_line_is_repainted_after_a_redraw_request() {
     app.app_mut().request_frame();
     app.drain().expect("stale 帧");
     assert!(
-        !lane_has_glyphs(&app, node),
+        !chunk_has_glyphs(&app, node),
         "atlas generation 失效的 placeholder 旧 tile 不得绘制"
     );
 
     app.drain().expect("自愈帧");
     assert!(
-        lane_has_glyphs(&app, node),
+        chunk_has_glyphs(&app, node),
         "失效守卫必须请求重绘并在下一帧重建 placeholder"
     );
 }

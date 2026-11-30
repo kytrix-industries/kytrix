@@ -4,9 +4,9 @@ use super::App;
 #[cfg(feature = "hud")]
 use crate::debug_hud;
 #[cfg(feature = "test-support")]
-use crate::test_support::record::FrameStats;
+use crate::test_support::record::ChunkOutcome;
 #[cfg(feature = "test-support")]
-use crate::test_support::record::LaneOutcome;
+use crate::test_support::record::FrameStats;
 use crate::{
     error::EngineError,
     window::{FrameOutcome, FrameTicket, Window, WindowId},
@@ -347,16 +347,16 @@ fn frame_impl(
             text: Some(text),
             text_layout: Some(text_layout),
             layout,
-            painted_lanes: paint.rebuilt,
-            reused_lanes: paint
+            painted_chunks: paint.rebuilt,
+            reused_chunks: paint
                 .log
-                .lanes
+                .chunks
                 .iter()
-                .filter(|entry| entry.outcome == LaneOutcome::Reused)
+                .filter(|entry| entry.outcome == ChunkOutcome::Reused)
                 .count(),
             primitives: target.scene().primitive_count(),
             instances: paint.instances,
-            encoded_lanes: paint.encoded_lanes,
+            encoded_chunks: paint.encoded_chunks,
             reused_segments: paint.reused_segments,
             uploaded_bytes: paint.uploaded_bytes,
             geometry_encoded_chunks: paint.geometry_encoded_chunks,

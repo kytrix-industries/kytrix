@@ -940,7 +940,7 @@ mod tests {
         assert!(!reuse.damage_full, "新增后的局部改动不得整帧");
         assert!(
             reuse.stats.reused_segments > 0,
-            "新增子树之后必须复用未变化 lane 的实例段：{:?}",
+            "新增子树之后必须复用未变化 chunk 的实例段：{:?}",
             reuse.stats
         );
         let reuse_before = pixels.readback().expect("读回");

@@ -238,8 +238,8 @@ pub(crate) fn note_order_work(splice_roots: usize, touched: usize, released: usi
     });
 }
 
-pub(crate) fn note_compose_counts(encoded_lanes: usize, reused_segments: usize) {
-    let encoded = u32::try_from(encoded_lanes).unwrap_or(u32::MAX);
+pub(crate) fn note_compose_counts(encoded_chunks: usize, reused_segments: usize) {
+    let encoded = u32::try_from(encoded_chunks).unwrap_or(u32::MAX);
     let reused = u32::try_from(reused_segments).unwrap_or(u32::MAX);
     PROBE.with(|probe| {
         let Ok(mut probe) = probe.try_borrow_mut() else {
@@ -249,12 +249,12 @@ pub(crate) fn note_compose_counts(encoded_lanes: usize, reused_segments: usize) 
             return;
         }
         let profile = &mut probe.profile;
-        profile.encoded_lanes = Some(encoded);
+        profile.encoded_chunks = Some(encoded);
         profile.reused_segments = Some(reused);
     });
 }
 
-pub(crate) fn note_paint_lanes(created: usize, cleared: usize) {
+pub(crate) fn note_paint_chunks(created: usize, cleared: usize) {
     let created = u32::try_from(created).unwrap_or(u32::MAX);
     let cleared = u32::try_from(cleared).unwrap_or(u32::MAX);
     PROBE.with(|probe| {
@@ -265,15 +265,15 @@ pub(crate) fn note_paint_lanes(created: usize, cleared: usize) {
             return;
         }
         let profile = &mut probe.profile;
-        profile.paint_lanes_created = Some(
+        profile.paint_chunks_created = Some(
             profile
-                .paint_lanes_created
+                .paint_chunks_created
                 .unwrap_or(0)
                 .saturating_add(created),
         );
-        profile.paint_lanes_cleared = Some(
+        profile.paint_chunks_cleared = Some(
             profile
-                .paint_lanes_cleared
+                .paint_chunks_cleared
                 .unwrap_or(0)
                 .saturating_add(cleared),
         );

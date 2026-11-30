@@ -80,7 +80,7 @@ impl PaintProbe {
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug)]
 struct Counters {
-    encoded_lanes: (usize, usize),
+    encoded_chunks: (usize, usize),
     reused_segments: (usize, usize),
     uploaded_bytes: (usize, usize),
     primitives: (usize, usize),
@@ -97,7 +97,7 @@ struct Counters {
 impl Counters {
     fn new() -> Self {
         Self {
-            encoded_lanes: (usize::MAX, 0),
+            encoded_chunks: (usize::MAX, 0),
             reused_segments: (usize::MAX, 0),
             uploaded_bytes: (usize::MAX, 0),
             primitives: (usize::MAX, 0),
@@ -124,7 +124,7 @@ impl Counters {
             slot.0 = slot.0.min(value);
             slot.1 = slot.1.max(value);
         };
-        span(&mut self.encoded_lanes, stats.encoded_lanes);
+        span(&mut self.encoded_chunks, stats.encoded_chunks);
         span(&mut self.reused_segments, stats.reused_segments);
         span(&mut self.uploaded_bytes, stats.uploaded_bytes);
         span(&mut self.primitives, stats.primitives);
@@ -151,13 +151,13 @@ impl Counters {
             return format!("{name}: (no FrameRecord)");
         }
         format!(
-            "{name}: frames={} encoded_lanes=[{}, {}] reused_segments=[{}, {}] \
+            "{name}: frames={} encoded_chunks=[{}, {}] reused_segments=[{}, {}] \
              uploaded_bytes=[{}, {}] primitives=[{}, {}] instances=[{}, {}] \
              shaped=[{}, {}] laid=[{}, {}] \
              rasterized=[{}, {}] atlas_rebuilds=[{}, {}] digit_fast_path={:.1}%…{:.1}%",
             self.frames,
-            self.encoded_lanes.0,
-            self.encoded_lanes.1,
+            self.encoded_chunks.0,
+            self.encoded_chunks.1,
             self.reused_segments.0,
             self.reused_segments.1,
             self.uploaded_bytes.0,

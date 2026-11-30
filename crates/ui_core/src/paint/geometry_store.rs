@@ -1225,7 +1225,7 @@ mod tests {
         assert_eq!(
             after.chunk(0).expect("chunk").revision,
             kept_revision,
-            "尾块完全没变 ⇒ 不推进 revision（paint 复用它的块 lane）"
+            "尾块完全没变 ⇒ 不推进 revision（paint 复用它的块 chunk）"
         );
         assert_eq!(after.vertex_len(), 4096 * 3 * 12);
         assert_eq!(after.index_len(), 4096 * 3 * 2);

@@ -5,7 +5,7 @@ use crate::{
         id::NodeId,
         tree::{NodeKind, NodeTree},
     },
-    paint::scene::LaneId,
+    paint::scene::ChunkId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,7 +93,7 @@ impl<'a> Probe<'a> {
     }
 
     #[must_use]
-    pub fn lane_of(&self, node: NodeId) -> Option<LaneId> {
-        self.tree.lane_of(node)
+    pub fn chunk_of(&self, node: NodeId) -> Option<ChunkId> {
+        self.tree.chunk_of(node)
     }
 }

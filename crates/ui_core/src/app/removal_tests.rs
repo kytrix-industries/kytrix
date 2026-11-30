@@ -1275,7 +1275,7 @@ fn inserting_a_shadowed_subtree_paints_incrementally() {
     assert_eq!(record.delta.removed, 0, "插入帧不得报告移除");
     assert!(
         record.dirty_nodes.contains(&panel),
-        "新子树必须重建 lane：{:?}",
+        "新子树必须重建 chunk：{:?}",
         record.dirty_nodes
     );
     let extent = painted_extent(&app, window, panel);
@@ -1335,7 +1335,7 @@ fn removing_a_painted_subtree_stays_incremental_and_reports_delta_removed() {
     frame_once(&mut app, window);
     let record = latest_record(&app, window);
     assert!(!record.damage_full, "删除子树不得整帧");
-    assert_eq!(record.delta.removed, 1, "删除帧必须报告一条 lane 释放");
+    assert_eq!(record.delta.removed, 1, "删除帧必须报告一条 chunk 释放");
     assert!(!record.delta.full, "删除帧的 delta 不得退化为 full");
     assert_damage_covers_extent(&app, window, &record.damage, extent, "被删面板旧");
 
@@ -1349,7 +1349,7 @@ fn removing_a_painted_subtree_stays_incremental_and_reports_delta_removed() {
     assert!(!reuse.damage_full, "删除后的局部改动不得整帧");
     assert!(
         reuse.stats.reused_segments > 0,
-        "删除之后未变化 lane 的实例段必须继续复用：{:?}",
+        "删除之后未变化 chunk 的实例段必须继续复用：{:?}",
         reuse.stats
     );
 }
@@ -1468,7 +1468,7 @@ fn registering_a_scroll_container_is_the_only_structural_full_downgrade() {
     );
     assert!(
         !downgraded.damage_full,
-        "降级只重建槽位表与受影响 lane，damage 仍必须局部：{:?}",
+        "降级只重建槽位表与受影响 chunk，damage 仍必须局部：{:?}",
         downgraded.damage
     );
 
@@ -1591,7 +1591,7 @@ fn adding_and_removing_scrolled_content_stays_incremental() {
         full_frames,
         "滚动容器内删除不得触发全量遍历"
     );
-    assert_eq!(removed.delta.removed, 1, "删除行必须报告 lane 释放");
+    assert_eq!(removed.delta.removed, 1, "删除行必须报告 chunk 释放");
     assert_damage_covers_extent(&app, window, &removed.damage, extent, "滚动容器内旧行");
 }
 
@@ -1643,7 +1643,7 @@ fn removing_a_scrolled_container_child_damages_its_screen_position() {
     frame_once(&mut app, window);
     let removed = latest_record(&app, window);
     assert!(!removed.damage_full, "删除滚动容器直接子节点不得整帧");
-    assert_eq!(removed.delta.removed, 1, "删除行必须报告 lane 释放");
+    assert_eq!(removed.delta.removed, 1, "删除行必须报告 chunk 释放");
     assert_damage_covers_extent(
         &app,
         window,

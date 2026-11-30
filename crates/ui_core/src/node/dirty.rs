@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(
             tree.take_paint_work(),
             vec![container],
-            "隐藏只需容器自身 PAINT；子树 lane 由 hide_subtree 惰性清除"
+            "隐藏只需容器自身 PAINT；子树 chunk 由 hide_subtree 惰性清除"
         );
         assert!(!dirty(&tree, children[0]).contains(DirtyFlags::PAINT));
 
@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(
             tree.take_paint_work(),
             vec![container],
-            "display:none 只需容器自身 PAINT；子树 lane 由 hide_subtree 惰性清除"
+            "display:none 只需容器自身 PAINT；子树 chunk 由 hide_subtree 惰性清除"
         );
         assert!(!dirty(&tree, children[0]).contains(DirtyFlags::PAINT));
         assert!(!dirty(&tree, root).contains(DirtyFlags::PAINT));

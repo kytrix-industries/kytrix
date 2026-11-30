@@ -55,6 +55,8 @@ pub(crate) fn new() -> NodeTree {
     NodeTree {
         arena,
         root,
+        render_slots: vec![crate::paint::scene::RenderSlot::default()],
+        chunks: crate::paint::scene::ChunkStore::new(),
         child_arena: ChildrenArena::new(),
         window: None,
         hit_test_skips: std::cell::Cell::new(0),
@@ -85,7 +87,7 @@ pub(crate) fn new() -> NodeTree {
         virtual_containers: Vec::new(),
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
         text_layout_dirty: crate::node::tree::content::TextDirtyQueue::new(),
-        removed_lanes: Vec::new(),
+        removed_chunks: Vec::new(),
         hoisted: ahash::HashMap::default(),
         layout_epoch: 0,
         layout_stats: LayoutStats::default(),
@@ -347,6 +349,10 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.scroll_slot_of.len() < len {
         tree.scroll_slot_of.resize(len, 0);
     }
+    if tree.render_slots.len() < len {
+        tree.render_slots
+            .resize_with(len, crate::paint::scene::RenderSlot::default);
+    }
 }
 
 fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
@@ -388,6 +394,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.order_marks.get_mut(index) {
         *slot = 0;
+    }
+    if let Some(slot) = tree.render_slots.get_mut(index) {
+        slot.reset();
     }
     if let Some(cache) = tree.layout_cache.get_mut(index)
         && !cache.is_empty()
@@ -620,8 +629,12 @@ pub(crate) fn remove(
             let paint = target.damage().union(target.layout.bounds).union(painted);
             subtree_damage =
                 subtree_damage.union(paint.translate(LogicalPoint::new(-extra.x, -extra.y)));
-            if !target.lanes().is_empty() {
-                tree.removed_lanes.extend(target.lanes().iter().copied());
+            let chunk_count = tree
+                .render_slots
+                .get(id.index() as usize)
+                .map_or(0, |slot| usize::from(slot.own_chunks));
+            if chunk_count > 0 {
+                let _ = tree.release_node_chunks(*id);
             }
         }
     }
