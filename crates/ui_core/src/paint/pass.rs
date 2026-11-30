@@ -1257,7 +1257,6 @@ fn rebuild_chunk(
             .tree
             .chunks
             .set_structure_epoch(id, context.tree.structure_epoch());
-        context.tree.chunks.set_op_count(id, primitives);
         context.tree.chunks.set_baked_scale(
             id,
             if needs_screen_bake {
@@ -1575,7 +1574,6 @@ fn paint_geometry_node(
         for _ in inner_clips.iter().rev() {
             context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
         }
-        let primitives = context.chunk_scratch.len();
         let chunk_bounds = geometry_chunk_local_bounds(snapshot.as_ref(), chunk).unwrap_or(bounds);
         let painted_bounds = if chunk == 0 {
             emitter.painted
@@ -1606,7 +1604,6 @@ fn paint_geometry_node(
             .tree
             .chunks
             .set_chunk_geometry(id, Some((geometry_id, chunk as u32)));
-        context.tree.chunks.set_op_count(id, primitives);
         context
             .tree
             .chunks
@@ -1660,7 +1657,7 @@ fn paint_geometry_node(
             } else {
                 ChunkOutcome::Allocated
             },
-            primitives,
+            primitives: context.chunk_scratch.len(),
         });
     }
     for chunk in desired..old_chunks {

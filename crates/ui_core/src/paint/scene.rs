@@ -184,8 +184,7 @@ pub struct Chunk {
     pub generation: u32,
     pub structure_epoch: u32,
     pub glyph_atlas_epoch: u32,
-    pub op_count: u8,
-    pub scroll: u16,
+    pub scroll: u32,
     pub canvas_generation: u32,
     pub next: ChunkId,
     pub bounds_local: LogicalRect,
@@ -204,7 +203,6 @@ impl Default for Chunk {
             generation: 0,
             structure_epoch: 0,
             glyph_atlas_epoch: 0,
-            op_count: 0,
             scroll: 0,
             canvas_generation: 0,
             next: ChunkId::NONE,
@@ -321,7 +319,7 @@ impl ChunkStore {
             payload,
             generation,
             version: 1,
-            scroll: u16::try_from(scroll).unwrap_or(u16::MAX),
+            scroll,
             bounds_local: bounds,
             painted_bounds_local: painted,
             next: ChunkId::NONE,
@@ -346,7 +344,7 @@ impl ChunkStore {
         };
         chunk.payload = payload;
         chunk.version = chunk.version.wrapping_add(1);
-        chunk.scroll = u16::try_from(scroll).unwrap_or(u16::MAX);
+        chunk.scroll = scroll;
         chunk.bounds_local = bounds;
         chunk.painted_bounds_local = painted;
         self.dirty.push(id);
@@ -388,12 +386,6 @@ impl ChunkStore {
     pub(crate) fn set_canvas_generation(&mut self, id: ChunkId, generation: u32) {
         if let Some(chunk) = self.get_mut(id) {
             chunk.canvas_generation = generation;
-        }
-    }
-
-    pub(crate) fn set_op_count(&mut self, id: ChunkId, count: usize) {
-        if let Some(chunk) = self.get_mut(id) {
-            chunk.op_count = u8::try_from(count).unwrap_or(u8::MAX);
         }
     }
 
@@ -499,7 +491,7 @@ impl ChunkStore {
     }
 
     pub(crate) fn chunk_scroll(&self, id: ChunkId) -> u32 {
-        self.get(id).map_or(0, |chunk| u32::from(chunk.scroll))
+        self.get(id).map_or(0, |chunk| chunk.scroll)
     }
 
     #[cfg(test)]
@@ -507,7 +499,6 @@ impl ChunkStore {
         let Some(chunk) = self.get_mut(id) else {
             return false;
         };
-        let slot = u16::try_from(slot).unwrap_or(u16::MAX);
         if chunk.scroll != slot {
             chunk.scroll = slot;
             chunk.version = chunk.version.wrapping_add(1);
@@ -787,6 +778,37 @@ mod tests {
             store.chunk_primitives(chunk).map(<[Primitive]>::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn a_scroll_slot_beyond_u16_max_is_kept_exactly() {
+        let mut store = ChunkStore::empty();
+        let beyond_u16 = u32::from(u16::MAX) + 1;
+        let far = beyond_u16 + 4_096;
+        let first = store.new_chunk();
+        let second = store.new_chunk();
+        assert!(store.set_chunk_scroll(first, beyond_u16));
+        assert!(store.set_chunk_scroll(second, far));
+        assert_eq!(store.chunk_scroll(first), beyond_u16);
+        assert_eq!(store.chunk_scroll(second), far);
+        assert_ne!(
+            store.chunk_scroll(first),
+            store.chunk_scroll(second),
+            "越过 u16 上限后不得饱和到同一槽位"
+        );
+    }
+
+    #[test]
+    fn an_allocated_scroll_slot_beyond_u16_max_is_kept_exactly() {
+        let mut store = ChunkStore::empty();
+        let slot = u32::from(u16::MAX) + 9;
+        let chunk = store.alloc_payload(
+            Arc::from([]),
+            slot,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        assert_eq!(store.chunk_scroll(chunk), slot);
     }
 
     #[test]

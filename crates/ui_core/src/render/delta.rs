@@ -301,7 +301,7 @@ impl DeltaBuilder {
         delta.chunks.push(ChunkDelta {
             chunk,
             version: chunk_state.version,
-            scroll: u32::from(chunk_state.scroll),
+            scroll: chunk_state.scroll,
             geometry_chunk: store.chunk_geometry(chunk),
             primitives: Arc::clone(&chunk_state.payload),
         });
@@ -395,7 +395,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
             if let Some(stored) = store.get_mut(chunk.chunk) {
                 stored.payload = Arc::clone(&chunk.primitives);
                 stored.version = chunk.version;
-                stored.scroll = u16::try_from(chunk.scroll).unwrap_or(u16::MAX);
+                stored.scroll = chunk.scroll;
             }
         } else {
             store.install(
@@ -403,7 +403,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
                 Chunk {
                     payload: Arc::clone(&chunk.primitives),
                     version: chunk.version,
-                    scroll: u16::try_from(chunk.scroll).unwrap_or(u16::MAX),
+                    scroll: chunk.scroll,
                     ..Chunk::default()
                 },
             );
