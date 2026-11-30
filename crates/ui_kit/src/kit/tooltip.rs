@@ -16,7 +16,7 @@ use ui_core::{
         Alignment, Anchor, DismissPolicy, FocusPolicy, Placement, PlacementSpec, PopupA11y,
         PopupAnimation, PopupSpec, PopupTier, Side,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -516,8 +516,8 @@ fn build_content(
         .build(tree, panel)?;
     let tokens = ComponentTokens::standard();
     let size = tokens.small.font_size;
-    let mut text_style = TextStyle::new(size);
-    text_style.color = theme_role(theme, Role::FgOnInverse);
+    let mut text_style = TextStylePatch::new(size);
+    text_style.color = Some(theme_role(theme, Role::FgOnInverse));
     let theme_text = theme.clone();
     NodeBuilder::text(content.text.clone(), text_style)
         .style(StyleBuilder::new().min_width_0().build())
@@ -527,9 +527,9 @@ fn build_content(
         })
         .build(tree, row)?;
     if let Some(shortcut) = &content.shortcut {
-        let mut shortcut_style = TextStyle::new(size - 1.0);
-        shortcut_style.weight = 500;
-        shortcut_style.color = theme_role(theme, Role::FgOnInverse).with_opacity(0.7);
+        let mut shortcut_style = TextStylePatch::new(size - 1.0);
+        shortcut_style.weight = Some(500);
+        shortcut_style.color = Some(theme_role(theme, Role::FgOnInverse).with_opacity(0.7));
         let theme_shortcut = theme.clone();
         NodeBuilder::text(shortcut.clone(), shortcut_style)
             .style(StyleBuilder::new().flex_none().build())

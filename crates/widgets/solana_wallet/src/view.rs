@@ -17,7 +17,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextOverflow, TextStyle},
+    text::{TextOverflow, TextStylePatch},
 };
 use ui_kit::{
     kit::{
@@ -1171,7 +1171,7 @@ fn build_transfer_row(
     let amount_theme = context.theme.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(TRANSFER_TEXT_SIZE.text_size())
+        TextStylePatch::new(TRANSFER_TEXT_SIZE.text_size())
             .with_overflow(TextOverflow::Ellipsis, 1)
             .with_weight(600),
     )
@@ -1199,7 +1199,7 @@ fn build_transfer_row(
     let time_theme = context.theme.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(TRANSFER_TIME_SIZE.text_size()),
+        TextStylePatch::new(TRANSFER_TIME_SIZE.text_size()),
     )
     .id(format_smolstr!("TEST_SOLANA_WALLET_TRANSFER_TIME:{index}"))
     .style(StyleBuilder::new().flex_none().build())
@@ -1268,7 +1268,7 @@ fn build_address_line(
     let label_theme = context.theme.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(TRANSFER_TIME_SIZE.text_size()),
+        TextStylePatch::new(TRANSFER_TIME_SIZE.text_size()),
     )
     .id(format_smolstr!("TEST_SOLANA_WALLET_TRANSFER_LABEL:{index}"))
     .style(
@@ -1291,7 +1291,8 @@ fn build_address_line(
     let address_theme = context.theme.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(TRANSFER_TIME_SIZE.text_size()).with_overflow(TextOverflow::Ellipsis, 1),
+        TextStylePatch::new(TRANSFER_TIME_SIZE.text_size())
+            .with_overflow(TextOverflow::Ellipsis, 1),
     )
     .id(format_smolstr!(
         "TEST_SOLANA_WALLET_TRANSFER_ADDRESS:{index}"

@@ -14,7 +14,7 @@ use crate::{
         style::{PaintSpec, Style},
         style_builder::StyleBuilder,
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::{FrameIndex, Window},
 };
 
@@ -307,8 +307,8 @@ fn panel_paint() -> PaintSpec {
     }
 }
 
-fn text_style() -> TextStyle {
-    TextStyle::new(px(11.5))
+fn text_style() -> TextStylePatch {
+    TextStylePatch::new(px(11.5))
         .with_line_height(1.3)
         .with_color(Color::from_rgba8([220, 226, 235, 255]))
         .with_wrap(TextWrap::NoWrap)

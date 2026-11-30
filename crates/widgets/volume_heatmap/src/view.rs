@@ -18,7 +18,7 @@ use ui_core::{
     math::px,
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -1033,7 +1033,7 @@ impl VolumeHeatMapWidget {
         let theme = cx.theme().clone();
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id("TEST_VOLUME_HEATMAP_COUNTDOWN")
         .bind_text(move |read| {

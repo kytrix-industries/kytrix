@@ -172,7 +172,7 @@ fn the_text_read_should_report_the_tree_in_order() {
     let (_runtime, mut app, window) = setup();
     let root = app.window(window).expect("window").tree().root();
     for text in ["first", "second", "third"] {
-        NodeBuilder::text(text, crate::text::TextStyle::new(px(12.0)))
+        NodeBuilder::text(text, crate::text::TextStylePatch::new(px(12.0)))
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("mount");
     }
@@ -205,7 +205,7 @@ fn an_unknown_window_should_read_as_empty_and_ignore_injection() {
 
 fn root_text(app: &mut App, window: WindowId, text: &'static str) {
     let root = app.window(window).expect("window").tree().root();
-    NodeBuilder::text(text, crate::text::TextStyle::new(px(12.0)))
+    NodeBuilder::text(text, crate::text::TextStylePatch::new(px(12.0)))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
 }

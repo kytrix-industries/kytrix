@@ -3,7 +3,7 @@ use smol_str::SmolStr;
 use ui_core::{
     app::App,
     math::LogicalPx,
-    text::{FontStackStatus, TextContent, TextStyle},
+    text::{FontStackStatus, TextContent, TextStylePatch},
 };
 
 use super::{build::CELL_PADDING, inline::InlineContent};
@@ -15,12 +15,12 @@ const MAX_MEASURED_CELL_CHARS: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct CellBuf {
-    pub base: TextStyle,
+    pub base: TextStylePatch,
     pub content: InlineContent,
 }
 
 impl CellBuf {
-    pub(super) fn new(base: TextStyle, content: InlineContent) -> Self {
+    pub(super) fn new(base: TextStylePatch, content: InlineContent) -> Self {
         Self { base, content }
     }
 
@@ -86,7 +86,7 @@ impl TableBuf {
         }
     }
 
-    pub(super) fn finish_row(&mut self, padding: TextStyle) {
+    pub(super) fn finish_row(&mut self, padding: TextStylePatch) {
         let columns = self.columns();
         let mut row = std::mem::replace(&mut self.row, Vec::with_capacity(columns));
         if !self.extra.is_empty() {

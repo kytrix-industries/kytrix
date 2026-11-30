@@ -44,7 +44,7 @@ fn re_laid_text_marks_paint_for_the_chunk() {
         window,
         node,
         "hello brave new world",
-        crate::text::TextStyle::new(px(16.0)),
+        crate::text::TextStylePatch::new(px(16.0)),
     );
     refresh(&mut app, window);
     layout(&mut app, window);
@@ -69,7 +69,7 @@ fn text_app(text: &str, width: Option<f32>) -> (tokio::runtime::Runtime, App, Wi
     let window = app.create_window(WindowOptions::default());
     let w = app.window_mut(window).expect("窗口存在");
     let root = w.tree().root();
-    let node = NodeBuilder::text(text, crate::text::TextStyle::new(px(16.0)))
+    let node = NodeBuilder::text(text, crate::text::TextStylePatch::new(px(16.0)))
         .style(text_style(width))
         .build(w.tree_mut(), root)
         .expect("挂载成功");
@@ -87,7 +87,7 @@ fn set_text(
     window: WindowId,
     node: NodeId,
     text: &str,
-    style: crate::text::TextStyle,
+    style: crate::text::TextStylePatch,
 ) {
     app.window_mut(window)
         .expect("窗口存在")
@@ -179,7 +179,7 @@ fn bind_text_reevaluation_updates_content_and_marks_paint() {
     let node = {
         let w = app.window_mut(window).expect("窗口存在");
         let root = w.tree().root();
-        NodeBuilder::text("", crate::text::TextStyle::new(px(16.0)))
+        NodeBuilder::text("", crate::text::TextStylePatch::new(px(16.0)))
             .bind_text(move |cx| cx.read(&signal).clone())
             .build(w.tree_mut(), root)
             .expect("挂载成功")
@@ -226,7 +226,7 @@ fn text_size_change_marks_layout() {
         window,
         node,
         "a much longer text that wraps",
-        crate::text::TextStyle::new(px(16.0)),
+        crate::text::TextStylePatch::new(px(16.0)),
     );
     let _ = refresh(&mut app, window);
 
@@ -257,7 +257,7 @@ fn text_same_size_still_clears_the_taffy_cache() {
         window,
         node,
         "ba",
-        crate::text::TextStyle::new(px(16.0)),
+        crate::text::TextStylePatch::new(px(16.0)),
     );
     let _ = refresh(&mut app, window);
     let dirty = app
@@ -286,8 +286,8 @@ fn text_wrap_change_same_max_width_relayouts() {
     let _ = layout(&mut app, window);
     let height_before = layout_height(&app, window, node);
 
-    let mut style = crate::text::TextStyle::new(px(16.0));
-    style.wrap = crate::text::TextWrap::Anywhere;
+    let mut style = crate::text::TextStylePatch::new(px(16.0));
+    style.wrap = Some(crate::text::TextWrap::Anywhere);
     set_text(&mut app, window, node, "aaaaaaaaaa", style);
     let _ = refresh(&mut app, window);
     let relayout = layout(&mut app, window);
@@ -343,7 +343,7 @@ fn dpi_change_relays_text_without_rebuilding_the_shared_atlas() {
     let node_b = {
         let tree = app.window_mut(window_b).expect("窗口存在").tree_mut();
         let root = tree.root();
-        NodeBuilder::text("beta", crate::text::TextStyle::new(px(16.0)))
+        NodeBuilder::text("beta", crate::text::TextStylePatch::new(px(16.0)))
             .build(tree, root)
             .expect("挂载")
     };
@@ -1292,7 +1292,7 @@ fn changed_text_marks_a11y() {
     let signal: Signal<SmolStr> = app.signal(SmolStr::new_static("A"));
     let window = app.create_window(WindowOptions::default());
     let root = app.window(window).expect("窗口存在").tree().root();
-    let node = NodeBuilder::text("A", crate::text::TextStyle::new(px(12.0)))
+    let node = NodeBuilder::text("A", crate::text::TextStylePatch::new(px(12.0)))
         .bind_text(move |cx| cx.read(&signal).clone())
         .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
         .expect("挂载");
@@ -1503,7 +1503,7 @@ fn ime_cursor_area_requires_text_shape_and_can_be_cleared() {
         window,
         node,
         "abcd",
-        crate::text::TextStyle::new(px(16.0)),
+        crate::text::TextStylePatch::new(px(16.0)),
     );
     assert!(
         matches!(
@@ -1574,7 +1574,7 @@ fn text_caret_rect_includes_border_padding_and_node_origin() {
     style
         .padding_sides(px(7.0), px(0.0), px(0.0), px(9.0))
         .border_sides(px(3.0), px(0.0), px(0.0), px(2.0));
-    let node = NodeBuilder::text("abc", crate::text::TextStyle::new(px(16.0)))
+    let node = NodeBuilder::text("abc", crate::text::TextStylePatch::new(px(16.0)))
         .style(style)
         .build(app.window_mut(window).expect("窗口").tree_mut(), root)
         .expect("挂载");
@@ -1621,7 +1621,7 @@ fn changed_text_always_relayouts_the_snapshot() {
             window,
             node,
             text,
-            crate::text::TextStyle::new(px(16.0)),
+            crate::text::TextStylePatch::new(px(16.0)),
         );
         let pass = refresh(&mut app, window);
         assert_eq!(pass.shaped, 1, "new text must reshape");
@@ -1640,7 +1640,7 @@ fn style_and_family_changes_relayout() {
     let _ = layout(&mut app, window);
     let _ = text_layout(&mut app, window);
 
-    let mut style = crate::text::TextStyle::new(px(24.0));
+    let mut style = crate::text::TextStylePatch::new(px(24.0));
     style = style.with_family(smol_str::SmolStr::new_static("Consolas"));
     set_text(&mut app, window, node, "same text", style);
 
@@ -1664,7 +1664,7 @@ fn inline_boxes_changes_relayout() {
     let node = {
         let w = app.window_mut(window).expect("window");
         let root = w.tree().root();
-        NodeBuilder::text("a b", crate::text::TextStyle::new(px(16.0)))
+        NodeBuilder::text("a b", crate::text::TextStylePatch::new(px(16.0)))
             .inline_boxes([spec])
             .build(w.tree_mut(), root)
             .expect("build")
@@ -1710,7 +1710,7 @@ fn app_frame_reports_missing_inline_box_images_once() {
     {
         let w = app.window_mut(window).expect("window");
         let root = w.tree().root();
-        NodeBuilder::text("a b", crate::text::TextStyle::new(px(16.0)))
+        NodeBuilder::text("a b", crate::text::TextStylePatch::new(px(16.0)))
             .inline_boxes([spec])
             .build(w.tree_mut(), root)
             .expect("build");
@@ -1766,7 +1766,7 @@ fn bind_text_preserves_inline_boxes() {
     let node = {
         let w = app.window_mut(window).expect("window");
         let root = w.tree().root();
-        NodeBuilder::text("", crate::text::TextStyle::new(px(16.0)))
+        NodeBuilder::text("", crate::text::TextStylePatch::new(px(16.0)))
             .bind_text(move |cx| cx.read(&signal).clone())
             .inline_boxes([spec])
             .build(w.tree_mut(), root)
@@ -2154,7 +2154,7 @@ fn ime_cursor_area_includes_ancestor_popup_transform_offsets() {
         let host = NodeBuilder::boxed()
             .build(w.tree_mut(), root)
             .expect("host");
-        let node = NodeBuilder::text("abc", crate::text::TextStyle::new(px(16.0)))
+        let node = NodeBuilder::text("abc", crate::text::TextStylePatch::new(px(16.0)))
             .style(text_style(None))
             .build(w.tree_mut(), host)
             .expect("text");

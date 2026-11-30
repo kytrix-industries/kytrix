@@ -20,7 +20,7 @@ use ui_core::{
     math::px,
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::kit::{
@@ -1062,7 +1062,7 @@ where
         let countdown = self.countdown.label;
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id("TEST_PERPETUAL_STATISTICS_COUNTDOWN")
         .bind_text(move |read| {

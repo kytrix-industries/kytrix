@@ -21,7 +21,7 @@ use ui_core::{
         style::{Cursor, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::{TextOverflow, TextStyle},
+    text::{TextOverflow, TextStylePatch},
 };
 use ui_kit::{
     kit::{
@@ -2121,11 +2121,11 @@ fn tab_label(tab: DetailTab, translate: &Translate) -> SmolStr {
     }
 }
 
-fn addressed_text_style() -> TextStyle {
-    TextStyle {
-        size: ADDRESS_TEXT_SIZE.text_size(),
-        overflow: TextOverflow::Ellipsis,
-        ..TextStyle::new(ADDRESS_TEXT_SIZE.text_size())
+fn addressed_text_style() -> TextStylePatch {
+    TextStylePatch {
+        size: Some(ADDRESS_TEXT_SIZE.text_size()),
+        overflow: Some(TextOverflow::Ellipsis),
+        ..TextStylePatch::new(ADDRESS_TEXT_SIZE.text_size())
     }
 }
 
@@ -2425,7 +2425,7 @@ fn build_wallet_row(
     let title_language = language;
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(META_TEXT_SIZE.text_size()),
+        TextStylePatch::new(META_TEXT_SIZE.text_size()),
     )
     .id(format_smolstr!(
         "TEST_HYPERLIQUID_WALLET_ROW_{index}_TIMELINE_TITLE"
@@ -2487,7 +2487,7 @@ fn build_wallet_row(
     let message_theme = theme;
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(META_TEXT_SIZE.text_size()),
+        TextStylePatch::new(META_TEXT_SIZE.text_size()),
     )
     .id(format_smolstr!(
         "TEST_HYPERLIQUID_WALLET_ROW_{index}_TIMELINE_STATE_TEXT"
@@ -2532,11 +2532,11 @@ fn build_wallet_row(
     Ok(())
 }
 
-fn meta_text_style() -> TextStyle {
-    TextStyle {
-        size: META_TEXT_SIZE.text_size(),
-        overflow: TextOverflow::Ellipsis,
-        ..TextStyle::new(META_TEXT_SIZE.text_size())
+fn meta_text_style() -> TextStylePatch {
+    TextStylePatch {
+        size: Some(META_TEXT_SIZE.text_size()),
+        overflow: Some(TextOverflow::Ellipsis),
+        ..TextStylePatch::new(META_TEXT_SIZE.text_size())
     }
 }
 

@@ -58,7 +58,7 @@ fn a_deep_layout_change_does_not_damage_the_whole_window() {
     let root = tree.root();
     let outer = NodeBuilder::boxed().build(tree, root).expect("mount");
     let inner = NodeBuilder::boxed().build(tree, outer).expect("mount");
-    let label = NodeBuilder::text("100.00", crate::text::TextStyle::new(px(12.0)))
+    let label = NodeBuilder::text("100.00", crate::text::TextStylePatch::new(px(12.0)))
         .build(tree, inner)
         .expect("mount");
     frame(&mut app, window);
@@ -67,7 +67,7 @@ fn a_deep_layout_change_does_not_damage_the_whole_window() {
     let tree = app.window_mut(window).expect("window").tree_mut();
     tree.set_text_content(
         label,
-        crate::text::TextContent::new("1000000.00", crate::text::TextStyle::new(px(12.0))),
+        crate::text::TextContent::new("1000000.00", crate::text::TextStylePatch::new(px(12.0))),
     );
     frame(&mut app, window);
 
@@ -706,7 +706,7 @@ fn scrollable_app() -> (tokio::runtime::Runtime, App, WindowId, NodeId, NodeId) 
 #[test]
 fn text_caret_rect_follows_ancestor_scroll() {
     let (_rt, mut app, window, container, _child) = scrollable_app();
-    let text = NodeBuilder::text("abc", crate::text::TextStyle::new(px(16.0)))
+    let text = NodeBuilder::text("abc", crate::text::TextStylePatch::new(px(16.0)))
         .layout_override(LogicalRect::new(px(10.0), px(20.0), px(100.0), px(20.0)))
         .build(
             app.window_mut(window).expect("window").tree_mut(),

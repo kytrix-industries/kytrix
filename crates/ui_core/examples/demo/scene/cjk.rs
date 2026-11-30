@@ -2,7 +2,7 @@ use ui_core::{
     app::App,
     math::{LogicalRect, px},
     node::id::NodeId,
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -35,7 +35,7 @@ pub(crate) fn build(app: &mut App, window: WindowId, panel: NodeId) {
         panel,
         LogicalRect::new(px(18.0), px(142.0), px(544.0), px(44.0)),
         MIXED,
-        TextStyle::new(px(13.0))
+        TextStylePatch::new(px(13.0))
             .with_color(color(MUTED_RGBA))
             .with_line_height(1.45),
     );

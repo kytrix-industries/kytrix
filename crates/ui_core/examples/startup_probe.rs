@@ -13,7 +13,7 @@ use ui_core::{
     node::builder::NodeBuilder,
     paint::{color::Color, primitive::Primitive, style::PaintSpec, style_builder::StyleBuilder},
     perf::profile::FrameProfile,
-    text::{TextDiagnostic, TextStyle},
+    text::{TextDiagnostic, TextStylePatch},
     window::{Decorations, FramePresentation, Window, WindowId, WindowOptions},
 };
 
@@ -359,7 +359,7 @@ fn build_scene(app: &mut App, window: WindowId) -> Result<(), ProbeError> {
                 .build(tree, row_node)?;
             let _ = NodeBuilder::text(
                 cell_text(row, column),
-                TextStyle::new(px(12.0)).with_color(Color::from_rgba8([230, 232, 235, 255])),
+                TextStylePatch::new(px(12.0)).with_color(Color::from_rgba8([230, 232, 235, 255])),
             )
             .build(tree, cell)?;
             for decor in 0..DECOR_PER_CELL {

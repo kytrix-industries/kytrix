@@ -218,7 +218,7 @@ fn shrinking_text_damage_covers_the_old_glyphs_outside_the_node_box() {
         let w = app.window_mut(window).expect("window");
         NodeBuilder::text(
             "WWWWWWWWWWWWWW",
-            crate::text::TextStyle::new(px(16.0)).with_wrap(crate::text::TextWrap::NoWrap),
+            crate::text::TextStylePatch::new(px(16.0)).with_wrap(crate::text::TextWrap::NoWrap),
         )
         .style(positioned(LogicalRect::new(
             px(20.0),
@@ -271,7 +271,7 @@ fn shrinking_text_damage_covers_the_old_glyphs_outside_the_node_box() {
             node,
             crate::text::TextContent::new(
                 "i",
-                crate::text::TextStyle::new(px(16.0)).with_wrap(crate::text::TextWrap::NoWrap),
+                crate::text::TextStylePatch::new(px(16.0)).with_wrap(crate::text::TextWrap::NoWrap),
             ),
         );
     assert!(

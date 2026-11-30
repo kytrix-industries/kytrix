@@ -36,7 +36,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{color::Color, style::StylePatch, style_builder::StyleBuilder},
-    text::{TextAlign, TextOverflow, TextRun, TextStyle},
+    text::{TextAlign, TextOverflow, TextRun, TextStylePatch},
 };
 use ui_kit::{
     kit::{
@@ -1756,7 +1756,7 @@ fn build_repost_line(
         "widget.x.reposted",
         name = plan.reposted_by.clone().unwrap_or_default()
     );
-    NodeBuilder::text(repost, TextStyle::new(META_SIZE.text_size()))
+    NodeBuilder::text(repost, TextStylePatch::new(META_SIZE.text_size()))
         .style(StyleBuilder::new().min_width_0().build())
         .bind_text({
             let plan_signal = context.plan_signal;
@@ -1852,9 +1852,9 @@ fn build_avatar(
                 Role::SurfaceRaised,
             ))
             .build(tree, parent)?;
-        let mut text_style = TextStyle::new(META_SIZE.text_size());
-        text_style.alignment = TextAlign::Center;
-        text_style.color = Color::WHITE;
+        let mut text_style = TextStylePatch::new(META_SIZE.text_size());
+        text_style.alignment = Some(TextAlign::Center);
+        text_style.color = Some(Color::WHITE);
         NodeBuilder::text(SmolStr::new_static("@"), text_style)
             .style(StyleBuilder::new().width_full().height_full().build())
             .bind_style(themed_foreground(context.theme.clone(), Role::FgMuted))
@@ -1898,10 +1898,10 @@ fn build_tweet_header(
 
     NodeBuilder::text(
         plan.author_name.clone(),
-        TextStyle {
-            size: BODY_SIZE.text_size(),
-            weight: 600,
-            ..TextStyle::new(BODY_SIZE.text_size())
+        TextStylePatch {
+            size: Some(BODY_SIZE.text_size()),
+            weight: Some(600),
+            ..TextStylePatch::new(BODY_SIZE.text_size())
         },
     )
     .style(StyleBuilder::new().min_width_0().build())
@@ -1932,44 +1932,44 @@ fn build_tweet_header(
 
     NodeBuilder::text(
         SmolStr::new_static("·"),
-        TextStyle::new(META_SIZE.text_size()),
+        TextStylePatch::new(META_SIZE.text_size()),
     )
     .style(StyleBuilder::new().flex_none().build())
     .bind_style(themed_foreground(context.theme.clone(), Role::FgMuted))
     .build(tree, name_row)?;
 
-    NodeBuilder::text(SmolStr::default(), TextStyle::new(META_SIZE.text_size()))
-        .style(StyleBuilder::new().flex_none().build())
-        .bind_text({
-            let plan_signal = context.plan_signal;
-            let config = context.config;
-            let language = context.language;
-            let translate = context.translate.clone();
-            let row_id = plan.row_id.clone();
-            let tweet_id = plan.tweet_id.clone();
-            let quote_of = plan.quote_of;
-            move |read| {
-                let _language = read.read(&language);
-                let plans = read.read(&plan_signal);
-                let settings = read.read(&config);
-                let zone = widget::time_zone::data_time_zone(&settings);
-                plan_in(&plans, &row_id, &tweet_id, quote_of).map_or_else(
-                    SmolStr::default,
-                    |plan| {
-                        age_text(
-                            tweet_age(plan.published_at, OffsetDateTime::now_utc(), zone),
-                            &translate,
-                        )
-                    },
+    NodeBuilder::text(
+        SmolStr::default(),
+        TextStylePatch::new(META_SIZE.text_size()),
+    )
+    .style(StyleBuilder::new().flex_none().build())
+    .bind_text({
+        let plan_signal = context.plan_signal;
+        let config = context.config;
+        let language = context.language;
+        let translate = context.translate.clone();
+        let row_id = plan.row_id.clone();
+        let tweet_id = plan.tweet_id.clone();
+        let quote_of = plan.quote_of;
+        move |read| {
+            let _language = read.read(&language);
+            let plans = read.read(&plan_signal);
+            let settings = read.read(&config);
+            let zone = widget::time_zone::data_time_zone(&settings);
+            plan_in(&plans, &row_id, &tweet_id, quote_of).map_or_else(SmolStr::default, |plan| {
+                age_text(
+                    tweet_age(plan.published_at, OffsetDateTime::now_utc(), zone),
+                    &translate,
                 )
-            }
-        })
-        .bind_style(themed_foreground(context.theme.clone(), Role::FgMuted))
-        .build(tree, name_row)?;
+            })
+        }
+    })
+    .bind_style(themed_foreground(context.theme.clone(), Role::FgMuted))
+    .build(tree, name_row)?;
 
     NodeBuilder::text(
         plan.author_handle.clone(),
-        TextStyle::new(META_SIZE.text_size()),
+        TextStylePatch::new(META_SIZE.text_size()),
     )
     .style(StyleBuilder::new().min_width_0().build())
     .bind_text({
@@ -1995,18 +1995,18 @@ fn build_text(
     plan: &RowPlan,
     context: &RowContext,
 ) -> Result<(), EngineError> {
-    let mut style = TextStyle::new(if plan.quote_of {
+    let mut style = TextStylePatch::new(if plan.quote_of {
         META_SIZE.text_size()
     } else {
         BODY_SIZE.text_size()
     });
-    style.overflow = TextOverflow::Clip;
+    style.overflow = Some(TextOverflow::Clip);
     let link_color = context
         .theme
         .theme_for(context.appearance.get())
         .role(Role::BrandBase);
     let mut run_style = style.clone();
-    run_style.color = link_color;
+    run_style.color = Some(link_color);
     let runs: Vec<TextRun> = plan
         .links
         .iter()

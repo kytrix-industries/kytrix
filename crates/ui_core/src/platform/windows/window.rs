@@ -751,7 +751,7 @@ mod tests {
         math::{DevicePixelRatio, LogicalRect, LogicalSize, px},
         node::builder::NodeBuilder,
         platform::dispatcher::Dispatcher,
-        text::TextStyle,
+        text::TextStylePatch,
         window::{Decorations, WindowId, WindowOptions},
     };
     fn runtime() -> tokio::runtime::Runtime {
@@ -1147,7 +1147,7 @@ mod tests {
         let node = {
             let window = app.window_mut(id).expect("窗口存在");
             let root = window.tree().root();
-            NodeBuilder::text("abc", TextStyle::new(px(16.0)))
+            NodeBuilder::text("abc", TextStylePatch::new(px(16.0)))
                 .build(window.tree_mut(), root)
                 .expect("文本节点")
         };

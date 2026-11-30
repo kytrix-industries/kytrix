@@ -342,26 +342,26 @@ mod tests {
     use crate::{
         math::{DevicePixelRatio, px},
         text::{
-            TextContent, TextStyle,
+            TextContent, TextStylePatch,
             keys::{GlyphDataKey, LayoutKey, ShapeKey},
             shape::ShapedText,
         },
     };
 
-    fn style() -> TextStyle {
-        TextStyle::new(px(16.0))
+    fn style() -> TextStylePatch {
+        TextStylePatch::new(px(16.0))
     }
 
     fn layout_key(text: &str, width: f32) -> LayoutKey {
         let content = TextContent::new(text, style());
         let key = ShapeKey::new(&content, 1);
-        LayoutKey::new(key, px(width), &style())
+        LayoutKey::new(key, px(width), &style().resolved())
     }
 
     fn shaped(text: &str) -> std::sync::Arc<ShapedText> {
         std::sync::Arc::new(ShapedText::blank_for_text_test(
             smol_str::SmolStr::new(text),
-            style(),
+            style().resolved(),
         ))
     }
 

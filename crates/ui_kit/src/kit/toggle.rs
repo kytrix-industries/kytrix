@@ -24,7 +24,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -245,7 +245,7 @@ impl Toggle {
                 watcher.watch(mark);
             }
             if let Some(label) = label {
-                let text_style = TextStyle::new(size.text_size());
+                let text_style = TextStylePatch::new(size.text_size());
                 let tree = app
                     .window_mut(window)
                     .ok_or(EngineError::UnknownWindow { window })?
@@ -1229,7 +1229,7 @@ mod tests {
                 assert_eq!(content.text, "Remember");
                 assert_eq!(
                     content.style.size,
-                    crate::kit::size::UnifiedSize::Medium.text_size()
+                    Some(crate::kit::size::UnifiedSize::Medium.text_size())
                 );
             }
             other => panic!("expected Text, got {other:?}"),

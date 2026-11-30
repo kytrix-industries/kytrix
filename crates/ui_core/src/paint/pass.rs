@@ -1784,7 +1784,7 @@ struct EditDecorations {
     selection_color: Color,
     composition_color: Color,
     caret_color: Color,
-    placeholder_color: Color,
+    placeholder_fill: Color,
 }
 
 fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
@@ -1795,7 +1795,7 @@ fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
         return None;
     }
     let width = tree.text_layout_width(node)?;
-    let alignment = content.style.alignment;
+    let alignment = crate::text::ResolvedTextStyle::resolve(&content.style).alignment;
     let selection = editable.selection();
     let selection_rects = if selection.is_collapsed() {
         Vec::new()
@@ -1812,7 +1812,7 @@ fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
         .flatten();
     let mut underlines = Vec::new();
     if let Some(ranges) = editable.composition_ranges() {
-        let font_size = editable.spec().text_style.size;
+        let font_size = crate::text::ResolvedTextStyle::resolve(&editable.spec().text_style).size;
         for (index, range) in ranges.iter().enumerate() {
             let thickness = if index % 2 == 0 { px(1.0) } else { px(1.5) };
             underlines.extend(shaped.composition_underline_rects(
@@ -1833,7 +1833,10 @@ fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
         selection_color: editable.spec().selection_color,
         composition_color: editable.spec().composition_color,
         caret_color: editable.spec().caret_color,
-        placeholder_color: editable.spec().placeholder_color,
+        placeholder_fill: editable
+            .spec()
+            .placeholder_color
+            .unwrap_or(Color::TRANSPARENT),
     })
 }
 
@@ -2500,7 +2503,7 @@ impl PrimitiveEmitter {
                     .atlases
                     .is_none_or(|atlases| atlases.line_is_live(placeholder));
                 if live {
-                    let color = decorations.placeholder_color;
+                    let color = decorations.placeholder_fill;
                     self.emit_placeholder(context, placeholder, color, origin, opacity);
                 } else if !context.stale_text.contains(&self.node) {
                     context.stale_text.push(self.node);
@@ -2758,7 +2761,7 @@ mod tests {
         render::damage::DamageAccumulator,
         text::{
             InlineAlign, InlineBoxPaint, InlineBoxSpec, ShapedGlyphRun, ShapedInlineBox,
-            ShapedLine, ShapedQuad, ShapedTextItem, ShapedTextLine, TextContent, TextStyle,
+            ShapedLine, ShapedQuad, ShapedTextItem, ShapedTextLine, TextContent, TextStylePatch,
         },
     };
 
@@ -4414,7 +4417,10 @@ mod tests {
         let origin = LogicalPoint::new(px(3.0), px(4.0));
         let node = mount_canvas(
             &mut h,
-            canvas_with_text(TextContent::new("ab", TextStyle::new(px(12.0))), origin),
+            canvas_with_text(
+                TextContent::new("ab", TextStylePatch::new(px(12.0))),
+                origin,
+            ),
         );
         let line = shaped_line(
             vec![ShapedTextItem::GlyphRun(glyph_run(Color::BLACK, 0..2, 1.0))],
@@ -4475,7 +4481,10 @@ mod tests {
         let origin = LogicalPoint::new(px(3.0), px(4.0));
         let node = mount_canvas(
             &mut h,
-            canvas_with_text(TextContent::new("ab", TextStyle::new(px(12.0))), origin),
+            canvas_with_text(
+                TextContent::new("ab", TextStylePatch::new(px(12.0))),
+                origin,
+            ),
         );
         let background = ShapedQuad {
             rect: LogicalRect::new(px(-2.0), px(0.0), px(24.0), px(16.0)),
@@ -4556,7 +4565,10 @@ mod tests {
         let origin = LogicalPoint::new(px(3.0), px(4.0));
         let node = mount_canvas(
             &mut h,
-            canvas_with_text(TextContent::new("ab\ncd", TextStyle::new(px(12.0))), origin),
+            canvas_with_text(
+                TextContent::new("ab\ncd", TextStylePatch::new(px(12.0))),
+                origin,
+            ),
         );
         let mut line = shaped_line(
             vec![ShapedTextItem::GlyphRun(glyph_run(Color::BLACK, 0..2, 1.0))],
@@ -4644,7 +4656,7 @@ mod tests {
             },
         }));
         assert!(canvas.push_text(
-            TextContent::new("ab", TextStyle::new(px(12.0))),
+            TextContent::new("ab", TextStylePatch::new(px(12.0))),
             LogicalPoint::ZERO
         ));
         let node = mount_canvas(&mut h, canvas);
@@ -4677,7 +4689,7 @@ mod tests {
         let node = mount_canvas(
             &mut h,
             canvas_with_text(
-                TextContent::new("ab", TextStyle::new(px(12.0))),
+                TextContent::new("ab", TextStylePatch::new(px(12.0))),
                 LogicalPoint::ZERO,
             ),
         );
@@ -4728,11 +4740,11 @@ mod tests {
     fn mount_text_line(h: &mut Harness, text: &'static str, mut line: ShapedLine) -> NodeId {
         line.text = smol_str::SmolStr::new_static(text);
         let root = h.tree.root();
-        let node = NodeBuilder::text(text, TextStyle::new(px(16.0)))
+        let node = NodeBuilder::text(text, TextStylePatch::new(px(16.0)))
             .style(fixed_style(50.0, 20.0))
             .build(&mut h.tree, root)
             .expect("text node");
-        let content = TextContent::new(text, TextStyle::new(px(16.0)));
+        let content = TextContent::new(text, TextStylePatch::new(px(16.0)));
         assert!(h.tree.set_text_content(node, content.clone()));
         assert!(
             h.tree
@@ -4933,7 +4945,7 @@ mod tests {
         let mut h = Harness::new();
         let node = spawn_text(
             &mut h,
-            TextContent::new("ab", TextStyle::new(px(16.0))),
+            TextContent::new("ab", TextStylePatch::new(px(16.0))),
             shaped_line(
                 vec![
                     ShapedTextItem::GlyphRun(glyph_run(red, 0..1, 0.0)),
@@ -5000,7 +5012,7 @@ mod tests {
         let mut h = Harness::new();
         let node = spawn_text(
             &mut h,
-            TextContent::new("ab", TextStyle::new(px(16.0))),
+            TextContent::new("ab", TextStylePatch::new(px(16.0))),
             shaped_line(
                 vec![ShapedTextItem::GlyphRun(glyph_run(Color::BLACK, 0..2, 0.0))],
                 vec![
@@ -5067,7 +5079,7 @@ mod tests {
         let mut h = Harness::new();
         let node = spawn_text(
             &mut h,
-            TextContent::new("ab", TextStyle::new(px(16.0)).with_color(text_color)),
+            TextContent::new("ab", TextStylePatch::new(px(16.0)).with_color(text_color)),
             shaped_line(
                 vec![ShapedTextItem::GlyphRun(glyph_run(text_color, 0..2, 0.0))],
                 vec![
@@ -5162,7 +5174,7 @@ mod tests {
         let mut h = Harness::new();
         let node = spawn_text(
             &mut h,
-            TextContent::new("ab", TextStyle::new(px(16.0))),
+            TextContent::new("ab", TextStylePatch::new(px(16.0))),
             shaped_line_with_backgrounds(vec![
                 ShapedQuad {
                     rect: bounds,
@@ -5292,7 +5304,7 @@ mod tests {
         {
             let mut h = Harness::new();
             let root = h.tree.root();
-            let text_style = TextStyle::new(px(16.0));
+            let text_style = TextStylePatch::new(px(16.0));
             let spec = crate::text_edit::EditableSpec {
                 role: crate::a11y::A11yRole::TextInput,
                 label: smol_str::SmolStr::new_static(""),
@@ -5306,7 +5318,7 @@ mod tests {
                 text_style: text_style.clone(),
                 caret_color: Color::BLACK,
                 selection_color: Color::BLACK,
-                placeholder_color,
+                placeholder_color: Some(placeholder_color),
                 composition_color: Color::BLACK,
             };
             let node = NodeBuilder::editable_text(spec)
@@ -5332,7 +5344,7 @@ mod tests {
             let placeholder_shaped =
                 std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
                     placeholder_content.text.clone(),
-                    placeholder_content.style.clone(),
+                    crate::text::ResolvedTextStyle::resolve(&placeholder_content.style),
                 ));
             let placeholder_line = shaped_line_with_backgrounds(vec![ShapedQuad {
                 rect: LogicalRect::new(px(-2.0), px(0.0), px(24.0), px(16.0)),
@@ -5398,7 +5410,7 @@ mod tests {
             align: InlineAlign::Baseline,
             paint,
         };
-        let content = TextContent::new("a b", TextStyle::new(px(16.0))).with_inline_boxes([
+        let content = TextContent::new("a b", TextStylePatch::new(px(16.0))).with_inline_boxes([
             spec(
                 7,
                 1,
@@ -5461,7 +5473,7 @@ mod tests {
             align: InlineAlign::Baseline,
             paint: Some(paint),
         };
-        let content = TextContent::new("a b", TextStyle::new(px(16.0))).with_inline_boxes([
+        let content = TextContent::new("a b", TextStylePatch::new(px(16.0))).with_inline_boxes([
             spec(
                 5,
                 InlineBoxPaint::Image {
@@ -6638,11 +6650,11 @@ mod tests {
             .style(fixed_style(100.0, 100.0))
             .build(&mut h.tree, root)
             .expect("group");
-        let text = NodeBuilder::text("ab", TextStyle::new(px(16.0)))
+        let text = NodeBuilder::text("ab", TextStylePatch::new(px(16.0)))
             .style(fixed_style(50.0, 20.0))
             .build(&mut h.tree, group)
             .expect("text");
-        let content = TextContent::new("ab", TextStyle::new(px(16.0)));
+        let content = TextContent::new("ab", TextStylePatch::new(px(16.0)));
         assert!(h.tree.set_text_content(text, content.clone()));
         assert!(
             h.tree.install_text_line_for_test(

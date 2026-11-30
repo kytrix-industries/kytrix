@@ -11,7 +11,7 @@ use ui_core::{
         style::{PaintSpec, Style, StylePatch},
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -57,8 +57,8 @@ pub(crate) fn container(
     })
 }
 
-fn text_style(theme: &ThemeHandle, size: f32, weight: u16, role: Role) -> TextStyle {
-    TextStyle::new(px(size))
+fn text_style(theme: &ThemeHandle, size: f32, weight: u16, role: Role) -> TextStylePatch {
+    TextStylePatch::new(px(size))
         .with_weight(weight)
         .with_color(theme.theme_for(SEED_APPEARANCE).role(role))
         .with_wrap(TextWrap::Wrap)
@@ -247,7 +247,7 @@ pub(crate) fn section(
             let style = title_theme.theme_for(SEED_APPEARANCE).role(Role::FgDefault);
             NodeBuilder::text(
                 title,
-                TextStyle::new(px(LABEL_SIZE))
+                TextStylePatch::new(px(LABEL_SIZE))
                     .with_weight(600)
                     .with_color(style),
             )

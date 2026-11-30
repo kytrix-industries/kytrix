@@ -44,7 +44,7 @@ fn png_rgba(rgba: [u8; 4]) -> Vec<u8> {
 
 fn mount_glyph_text(app: &mut App, window: WindowId) {
     let root = app.window(window).expect("window").tree().root();
-    let _ = NodeBuilder::text("Ag", crate::text::TextStyle::new(px(14.0)))
+    let _ = NodeBuilder::text("Ag", crate::text::TextStylePatch::new(px(14.0)))
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("text");
@@ -1507,7 +1507,7 @@ fn set_canvas_replaces_canvas_content_and_marks_subtree_paint() {
 fn set_canvas_rejects_non_canvas_nodes_and_stale_handles() {
     let (_rt, mut app, window) = setup();
     let root = app.window(window).expect("窗口存在").tree().root();
-    let text = NodeBuilder::text("not a canvas", crate::text::TextStyle::new(px(16.0)))
+    let text = NodeBuilder::text("not a canvas", crate::text::TextStylePatch::new(px(16.0)))
         .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
         .expect("text 节点");
     assert!(

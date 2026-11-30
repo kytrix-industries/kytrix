@@ -13,7 +13,7 @@ use crate::{
         style::{Clip, Style, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     text_edit::EditableSpec,
 };
 
@@ -570,7 +570,7 @@ fn node_and_handle_sizes() {
     );
     assert_eq!(
         size_of::<crate::text::TextContent>(),
-        112,
+        128,
         "TextContent 的尺寸基线（v2.1 E2 的 `runs: Option<Box<ThinSlice>>` +8；E2b 的归一化诊断 \
          计数 +8。`NodeKind::Text` 装箱进 NodeCold ⇒ Node 尺寸与 TextContent 尺寸无关）"
     );
@@ -885,7 +885,7 @@ fn append_child_marks_moved_subtree_paint() {
 fn text_tree(text: &str) -> (NodeTree, NodeId) {
     let mut tree = NodeTree::new();
     let root = tree.root();
-    let node = NodeBuilder::text(text, crate::text::TextStyle::new(px(16.0)))
+    let node = NodeBuilder::text(text, crate::text::TextStylePatch::new(px(16.0)))
         .build(&mut tree, root)
         .expect("挂载成功");
     (tree, node)
@@ -912,7 +912,7 @@ fn kind_payload_lives_in_the_cold_allocation() {
             NodeSpec::new(
                 NodeKind::Text(Box::new(crate::text::TextContent::new(
                     SmolStr::new_static("cold"),
-                    crate::text::TextStyle::new(px(16.0)),
+                    crate::text::TextStylePatch::new(px(16.0)),
                 ))),
                 None,
                 None,
@@ -1105,10 +1105,10 @@ fn editable_spec(label: &'static str) -> EditableSpec {
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0)),
+        text_style: TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     }
 }
@@ -1143,7 +1143,7 @@ fn reused_index_replaces_the_editable_slot() {
     assert!(tree.remove(first).is_ok());
 
     let root = tree.root();
-    let plain = NodeBuilder::text("plain", TextStyle::new(px(16.0)))
+    let plain = NodeBuilder::text("plain", TextStylePatch::new(px(16.0)))
         .build(&mut tree, root)
         .expect("挂载文本");
     assert_eq!(plain.index(), first.index(), "前置：arena 必须复用 index");
@@ -1254,13 +1254,13 @@ fn text_content_updates_only_text_nodes() {
 
     assert!(tree.set_text_content(
         node,
-        crate::text::TextContent::new("two", crate::text::TextStyle::new(px(12.0)))
+        crate::text::TextContent::new("two", crate::text::TextStylePatch::new(px(12.0)))
     ));
     assert_eq!(tree.text_content(node).expect("文本").text, "two");
     assert!(
         !tree.set_text_content(
             root,
-            crate::text::TextContent::new("nope", crate::text::TextStyle::default())
+            crate::text::TextContent::new("nope", crate::text::TextStylePatch::default())
         ),
         "非文本节点必须拒绝写载荷"
     );
@@ -1270,7 +1270,7 @@ fn text_content_updates_only_text_nodes() {
 fn text_bind_text_round_trips() {
     let mut tree = NodeTree::new();
     let root = tree.root();
-    let node = NodeBuilder::text("x", crate::text::TextStyle::new(px(16.0)))
+    let node = NodeBuilder::text("x", crate::text::TextStylePatch::new(px(16.0)))
         .bind_text(|_cx| smol_str::SmolStr::new_static("bound"))
         .build(&mut tree, root)
         .expect("挂载成功");

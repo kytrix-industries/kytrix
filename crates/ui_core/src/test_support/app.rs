@@ -539,7 +539,7 @@ mod tests {
             record::{ChunkOutcome, PrimitiveKind},
             snapshot::SnapshotCase,
         },
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
     };
 
     const RECT: LogicalRect = LogicalRect::from_origin_size(
@@ -586,7 +586,7 @@ mod tests {
             .id("panel")
             .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)
             .expect("挂载");
-        let _label = NodeBuilder::text("price", TextStyle::new(px(12.0)))
+        let _label = NodeBuilder::text("price", TextStylePatch::new(px(12.0)))
             .layout_override(RECT)
             .id("price-label")
             .build(app.app_mut().window_mut(window).unwrap().tree_mut(), panel)
@@ -760,10 +760,10 @@ mod tests {
             .expect("backplate");
         let _text = NodeBuilder::text(
             "WWWW",
-            TextStyle {
-                size: px(24.0),
-                color: Color::WHITE,
-                ..TextStyle::default()
+            TextStylePatch {
+                size: Some(px(24.0)),
+                color: Some(Color::WHITE),
+                ..TextStylePatch::default()
             },
         )
         .layout_override(LogicalRect::new(px(10.0), px(8.0), px(180.0), px(40.0)))
@@ -862,7 +862,7 @@ mod tests {
         );
         let mut canvas = Canvas::new(bounds);
         assert!(canvas.push_text(
-            TextContent::new("A", TextStyle::new(px(16.0))),
+            TextContent::new("A", TextStylePatch::new(px(16.0))),
             LogicalPoint::ZERO,
         ));
         let node = {
@@ -929,7 +929,7 @@ mod tests {
             .size(px(80.0), px(40.0))
             .padding(px(4.0))
             .build();
-        let node = NodeBuilder::text("MMM", TextStyle::new(px(12.0)))
+        let node = NodeBuilder::text("MMM", TextStylePatch::new(px(12.0)))
             .style(style)
             .id("label")
             .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)
@@ -1309,7 +1309,7 @@ mod p11_tests {
             style::{Clip, PaintSpec, Style, StylePatch},
             style_builder::StyleBuilder,
         },
-        text::TextStyle,
+        text::TextStylePatch,
         text_edit::EditableSpec,
         window::WindowOptions,
     };
@@ -1364,7 +1364,7 @@ mod p11_tests {
             app.app().window(window).expect("window").tree().root()
         };
         let label = mount(&mut app, |tree, root| {
-            NodeBuilder::text("价格", TextStyle::new(px(12.0)))
+            NodeBuilder::text("价格", TextStylePatch::new(px(12.0)))
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(20.0)))
                 .id("price")
                 .build(tree, root)
@@ -2027,7 +2027,7 @@ mod p11_tests {
                 .id("panel")
                 .build(tree, root)
                 .expect("panel");
-            NodeBuilder::text("42150", TextStyle::new(px(12.0)))
+            NodeBuilder::text("42150", TextStylePatch::new(px(12.0)))
                 .id("value")
                 .build(tree, panel)
                 .expect("text");
@@ -2088,7 +2088,7 @@ mod p11_tests {
                 .id("panel")
                 .build(tree, root)
                 .expect("panel");
-            NodeBuilder::text("42150", TextStyle::new(px(12.0)))
+            NodeBuilder::text("42150", TextStylePatch::new(px(12.0)))
                 .id("value")
                 .build(tree, panel)
                 .expect("text");
@@ -2136,7 +2136,7 @@ mod p11_tests {
                 .id("panel")
                 .build(tree, root)
                 .expect("panel");
-            NodeBuilder::text("42150", TextStyle::new(px(12.0)))
+            NodeBuilder::text("42150", TextStylePatch::new(px(12.0)))
                 .id("value")
                 .build(tree, panel)
                 .expect("text");
@@ -2419,10 +2419,10 @@ mod p11_tests {
             disabled: false,
             max_length: None,
             submit: None,
-            text_style: TextStyle::new(px(16.0)),
+            text_style: TextStylePatch::new(px(16.0)),
             caret_color: Color::BLACK,
             selection_color: Color::BLACK,
-            placeholder_color: Color::BLACK,
+            placeholder_color: Some(Color::BLACK),
             composition_color: Color::BLACK,
         }
     }
@@ -2507,7 +2507,7 @@ mod p11_fix_tests {
             style::{Clip, PaintSpec, Style},
             style_builder::StyleBuilder,
         },
-        text::{TextAlign, TextDirection, TextStyle},
+        text::{TextAlign, TextDirection, TextStylePatch},
         window::FrameOutcome,
     };
 
@@ -2852,7 +2852,7 @@ mod p11_fix_tests {
         assert!(fresh.len() >= 2, "全树笔必须覆盖根 + 按钮");
     }
 
-    fn text_run_fixture(app: &mut TestApp, text: &'static str, style: TextStyle) -> NodeId {
+    fn text_run_fixture(app: &mut TestApp, text: &'static str, style: TextStylePatch) -> NodeId {
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
         let input_style = StyleBuilder::new().size(px(240.0), px(24.0)).build();
@@ -2891,9 +2891,9 @@ mod p11_fix_tests {
             let run = text_run_fixture(
                 &mut app,
                 text,
-                TextStyle {
-                    direction: TextDirection::Ltr,
-                    ..TextStyle::new(px(20.0))
+                TextStylePatch {
+                    direction: Some(TextDirection::Ltr),
+                    ..TextStylePatch::new(px(20.0))
                 },
             );
             let _ = app.drain().expect("frame");
@@ -2979,9 +2979,9 @@ mod p11_fix_tests {
         let run = text_run_fixture(
             &mut app,
             "价🌍ab\n第二行",
-            TextStyle {
-                direction: TextDirection::Ltr,
-                ..TextStyle::new(px(20.0))
+            TextStylePatch {
+                direction: Some(TextDirection::Ltr),
+                ..TextStylePatch::new(px(20.0))
             },
         );
         let _ = app.drain().expect("frame");
@@ -3017,7 +3017,7 @@ mod p11_fix_tests {
             let mut app = TestApp::new();
             app.enable_a11y_capture();
             let window = app.window_id();
-            let run = text_run_fixture(&mut app, text, TextStyle::new(px(20.0)));
+            let run = text_run_fixture(&mut app, text, TextStylePatch::new(px(20.0)));
             let _ = app.drain().expect("frame");
             app.assert_a11y_contract();
 
@@ -3094,7 +3094,7 @@ mod p11_fix_tests {
         let mut app = TestApp::new();
         app.enable_a11y_capture();
         let window = app.window_id();
-        let run = text_run_fixture(&mut app, "价🌍ab", TextStyle::new(px(20.0)));
+        let run = text_run_fixture(&mut app, "价🌍ab", TextStylePatch::new(px(20.0)));
         let _ = app.drain().expect("frame");
         app.assert_a11y_contract();
 
@@ -3155,7 +3155,7 @@ mod p11_fix_tests {
     fn auto_direction_text_run_omits_character_metrics_when_a_run_is_rtl() {
         let mut app = TestApp::new();
         app.enable_a11y_capture();
-        let run = text_run_fixture(&mut app, "abc אבג", TextStyle::new(px(20.0)));
+        let run = text_run_fixture(&mut app, "abc אבג", TextStylePatch::new(px(20.0)));
         let _ = app.drain().expect("frame");
         app.assert_a11y_contract();
         let snapshot = app.a11y().expect("a11y delivery");
@@ -3192,9 +3192,9 @@ mod p11_fix_tests {
         let run = text_run_fixture(
             &mut app,
             "אבג",
-            TextStyle {
-                direction: TextDirection::Rtl,
-                ..TextStyle::new(px(20.0))
+            TextStylePatch {
+                direction: Some(TextDirection::Rtl),
+                ..TextStylePatch::new(px(20.0))
             },
         );
         let _ = app.drain().expect("frame");
@@ -3221,9 +3221,9 @@ mod p11_fix_tests {
         let run = text_run_fixture(
             &mut app,
             "ab",
-            TextStyle {
-                direction: TextDirection::Ltr,
-                ..TextStyle::new(px(20.0))
+            TextStylePatch {
+                direction: Some(TextDirection::Ltr),
+                ..TextStylePatch::new(px(20.0))
             },
         );
         let window = app.window_id();
@@ -3281,9 +3281,9 @@ mod p11_fix_tests {
         let run = text_run_fixture(
             &mut app,
             "ab",
-            TextStyle {
-                direction: TextDirection::Ltr,
-                ..TextStyle::new(px(20.0))
+            TextStylePatch {
+                direction: Some(TextDirection::Ltr),
+                ..TextStylePatch::new(px(20.0))
             },
         );
         let window = app.window_id();
@@ -3341,10 +3341,10 @@ mod p11_fix_tests {
         let run = text_run_fixture(
             &mut app,
             "abc\n",
-            TextStyle {
-                direction: TextDirection::Ltr,
-                alignment: TextAlign::End,
-                ..TextStyle::new(px(20.0))
+            TextStylePatch {
+                direction: Some(TextDirection::Ltr),
+                alignment: Some(TextAlign::End),
+                ..TextStylePatch::new(px(20.0))
             },
         );
         let _ = app.drain().expect("frame");
@@ -3368,7 +3368,7 @@ mod p11_fix_tests {
     fn auto_direction_pure_rtl_text_run_omits_character_metrics() {
         let mut app = TestApp::new();
         app.enable_a11y_capture();
-        let run = text_run_fixture(&mut app, "אבג", TextStyle::new(px(20.0)));
+        let run = text_run_fixture(&mut app, "אבג", TextStylePatch::new(px(20.0)));
         let _ = app.drain().expect("frame");
         app.assert_a11y_contract();
         let snapshot = app.a11y().expect("a11y delivery");

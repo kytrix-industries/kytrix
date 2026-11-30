@@ -26,7 +26,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::{
     kit::{
@@ -898,7 +898,7 @@ fn build_cell(
     let language = context.language;
     let nows = context.nows;
     let translate = context.translate.clone();
-    let value = NodeBuilder::text(SmolStr::default(), TextStyle::new(context.font_size));
+    let value = NodeBuilder::text(SmolStr::default(), TextStylePatch::new(context.font_size));
     let value = value.bind_text(move |read| {
         let _language = *read.read(&language);
         let snapshot = read.read(&reading);
@@ -941,7 +941,7 @@ fn build_cell(
     let suffix_language = language;
     let suffix_translate = context.translate.clone();
     let suffix_theme = context.theme.clone();
-    let _ = NodeBuilder::text(SmolStr::default(), TextStyle::new(context.font_size))
+    let _ = NodeBuilder::text(SmolStr::default(), TextStylePatch::new(context.font_size))
         .bind_text(move |read| {
             let _language = *read.read(&suffix_language);
             let snapshot = read.read(&suffix_reading);
@@ -1062,7 +1062,7 @@ impl DetailTables {
             .build(cx.tree_mut(), overlay)?;
         let _ = NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(theme.tokens().medium.font_size),
+            TextStylePatch::new(theme.tokens().medium.font_size),
         )
         .id("TEST_HYPERLIQUID_WALLET_DETAIL_WAITING")
         .a11y(A11yOverride {

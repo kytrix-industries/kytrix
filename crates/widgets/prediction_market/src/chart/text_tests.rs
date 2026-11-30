@@ -56,7 +56,7 @@ fn midnight() -> i64 {
         * 1_000
 }
 
-fn axis_style() -> ui_core::text::TextStyle {
+fn axis_style() -> ui_core::text::TextStylePatch {
     label_style(px(12.0), px(14.0), Color::WHITE, REGULAR_WEIGHT)
 }
 

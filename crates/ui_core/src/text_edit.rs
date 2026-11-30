@@ -26,7 +26,7 @@ use crate::{
         color::{Color, ColorBrush},
         style::Clip,
     },
-    text::{ShapedLine, TextContent, TextStyle, shape::ShapedText},
+    text::{ShapedLine, TextContent, TextStylePatch, shape::ShapedText},
     window::{Window, WindowId},
 };
 
@@ -439,10 +439,10 @@ pub struct EditableSpec {
     pub disabled: bool,
     pub max_length: Option<usize>,
     pub submit: Option<Action>,
-    pub text_style: TextStyle,
+    pub text_style: TextStylePatch,
     pub caret_color: Color,
     pub selection_color: Color,
-    pub placeholder_color: Color,
+    pub placeholder_color: Option<Color>,
     pub composition_color: Color,
 }
 
@@ -471,7 +471,9 @@ impl EditableSpec {
                 "masked editable text must use the password role",
             ));
         }
-        if !self.text_style.size.is_finite() || self.text_style.size <= LogicalPx::ZERO {
+        if let Some(size) = self.text_style.size
+            && (!size.is_finite() || size <= LogicalPx::ZERO)
+        {
             return Err(SmolStr::new_static(
                 "editable font size must be finite and greater than zero",
             ));
@@ -485,7 +487,7 @@ impl EditableSpec {
                 "editable line height must be finite and greater than zero",
             ));
         }
-        if self.text_style.max_lines != 0 {
+        if self.text_style.max_lines.is_some_and(|lines| lines > 0) {
             return Err(SmolStr::new_static(
                 "editable text style cannot truncate with max_lines",
             ));
@@ -1630,20 +1632,36 @@ impl EditableText {
     }
 
     fn set_color(&mut self, slot: EditableColorSlot, color: Color) -> bool {
-        let target = match slot {
-            EditableColorSlot::Caret => &mut self.spec.caret_color,
-            EditableColorSlot::Selection => &mut self.spec.selection_color,
-            EditableColorSlot::Composition => &mut self.spec.composition_color,
-            EditableColorSlot::Placeholder => &mut self.spec.placeholder_color,
-        };
-        if *target == color {
-            return false;
+        match slot {
+            EditableColorSlot::Caret => {
+                if self.spec.caret_color == color {
+                    return false;
+                }
+                self.spec.caret_color = color;
+            }
+            EditableColorSlot::Selection => {
+                if self.spec.selection_color == color {
+                    return false;
+                }
+                self.spec.selection_color = color;
+            }
+            EditableColorSlot::Composition => {
+                if self.spec.composition_color == color {
+                    return false;
+                }
+                self.spec.composition_color = color;
+            }
+            EditableColorSlot::Placeholder => {
+                if self.spec.placeholder_color == Some(color) {
+                    return false;
+                }
+                self.spec.placeholder_color = Some(color);
+            }
         }
-        *target = color;
         true
     }
 
-    fn set_text_style(&mut self, style: TextStyle) -> bool {
+    fn set_text_style(&mut self, style: TextStylePatch) -> bool {
         if self.spec.text_style == style {
             return false;
         }
@@ -1850,7 +1868,7 @@ pub(crate) fn placeholder_color(
     app: &App,
     window: WindowId,
     node: NodeId,
-) -> Result<Color, EngineError> {
+) -> Result<Option<Color>, EngineError> {
     let tree = app
         .window(window)
         .ok_or(EngineError::UnknownWindow { window })?
@@ -2097,7 +2115,7 @@ pub(crate) fn set_text_style(
     app: &mut App,
     window: WindowId,
     node: NodeId,
-    style: TextStyle,
+    style: TextStylePatch,
 ) -> Result<bool, EngineError> {
     let changed = {
         let target = app
@@ -2150,13 +2168,8 @@ pub(crate) fn metrics(
     let Some(slot) = tree.text_slot(node) else {
         return Err(layout_error(node));
     };
-    let Some(content) = tree.text_content(node) else {
-        return Err(EngineError::StaleNode { node });
-    };
-    let metrics = slot
-        .layout()
-        .shaped()
-        .line_metrics(width, content.style.alignment);
+    let shaped = slot.layout().shaped();
+    let metrics = shaped.line_metrics(width, shaped.style().alignment);
     Ok(TextEditMetrics {
         line_height: metrics.line_height,
         first_baseline: metrics.first_baseline,
@@ -2260,7 +2273,7 @@ pub(crate) fn redo(app: &mut App, window: WindowId, node: NodeId) -> Result<bool
 struct CommitResult {
     changed: bool,
     display: Option<SmolStr>,
-    style: Option<TextStyle>,
+    style: Option<TextStylePatch>,
 }
 
 impl CommitResult {
@@ -2272,7 +2285,7 @@ impl CommitResult {
         }
     }
 
-    fn changed(display: Option<SmolStr>, style: TextStyle) -> Self {
+    fn changed(display: Option<SmolStr>, style: TextStylePatch) -> Self {
         Self {
             changed: true,
             display,
@@ -2925,9 +2938,6 @@ fn with_editable_layout<R>(
     let editable = tree
         .editable(node)
         .ok_or(EngineError::TextEditNotAvailable { node })?;
-    let content = tree
-        .text_content(node)
-        .ok_or(EngineError::StaleNode { node })?;
     let shaped = tree
         .text_slot(node)
         .ok_or_else(|| layout_error(node))?
@@ -2937,7 +2947,7 @@ fn with_editable_layout<R>(
         .text_layout_width(node)
         .ok_or_else(|| layout_error(node))?;
     shaped
-        .with_broken_layout(width, content.style.alignment, |layout| {
+        .with_broken_layout(width, shaped.style().alignment, |layout| {
             body(editable, layout)
         })
         .ok_or_else(|| EngineError::TextEditLayout {
@@ -2961,7 +2971,7 @@ fn layout_matches(app: &App, window: WindowId, node: NodeId) -> Result<bool, Eng
     let shaped = slot.layout().shaped();
     Ok(shaped.text() == editable.display_text()
         && tree.text_content(node).is_some_and(|content| {
-            shaped.same_shaping_inputs(&content.style, content.runs())
+            shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
                 && shaped.inline_boxes() == content.inline_boxes.as_ref()
         }))
 }
@@ -3102,7 +3112,7 @@ fn ready_layout_width(tree: &NodeTree, node: NodeId) -> Result<LogicalPx, Engine
     };
     let shaped = slot.layout().shaped();
     if shaped.text() != content.text.as_str()
-        || !shaped.same_shaping_inputs(&content.style, content.runs())
+        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(layout_error(node));
@@ -4369,7 +4379,9 @@ mod tests {
         TextCursor, TextSelection, byte_offset_for_utf16, sanitize, sanitize_text,
         snap_caret_forward, splice_preedit, truncate_graphemes,
     };
-    use crate::{a11y::A11yRole, event::Action, math::px, paint::color::Color, text::TextStyle};
+    use crate::{
+        a11y::A11yRole, event::Action, math::px, paint::color::Color, text::TextStylePatch,
+    };
 
     fn spec() -> EditableSpec {
         EditableSpec {
@@ -4382,10 +4394,10 @@ mod tests {
             disabled: false,
             max_length: None,
             submit: None,
-            text_style: TextStyle::new(px(14.0)),
+            text_style: TextStylePatch::new(px(14.0)),
             caret_color: Color::BLACK,
             selection_color: Color::BLACK,
-            placeholder_color: Color::BLACK,
+            placeholder_color: Some(Color::BLACK),
             composition_color: Color::BLACK,
         }
     }
@@ -4516,7 +4528,7 @@ mod tests {
         );
 
         let mut bad_size = spec();
-        bad_size.text_style.size = px(0.0);
+        bad_size.text_style.size = Some(px(0.0));
         assert_eq!(
             bad_size.validate().unwrap_err(),
             "editable font size must be finite and greater than zero"
@@ -4530,7 +4542,7 @@ mod tests {
         );
 
         let mut truncating = spec();
-        truncating.text_style.max_lines = 2;
+        truncating.text_style.max_lines = Some(2);
         assert_eq!(
             truncating.validate().unwrap_err(),
             "editable text style cannot truncate with max_lines"

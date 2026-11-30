@@ -12,7 +12,7 @@ use ui_core::{
         primitive::{ClipRect, Path, Quad, QuadPaint},
         style::StylePatch,
     },
-    text::{TextContent, TextStyle},
+    text::{TextContent, TextStylePatch},
 };
 use ui_kit::theme::{resolved::Theme, role::Role};
 use widget::cx::WidgetCx;
@@ -453,9 +453,9 @@ fn register_band(app: &mut App, mesh: &BandMesh) -> Result<GeometryId, EngineErr
     })
 }
 
-fn text_style(size: LogicalPx, color: Color) -> TextStyle {
-    let mut style = TextStyle::new(size);
-    style.color = color;
+fn text_style(size: LogicalPx, color: Color) -> TextStylePatch {
+    let mut style = TextStylePatch::new(size);
+    style.color = Some(color);
 
     style
 }

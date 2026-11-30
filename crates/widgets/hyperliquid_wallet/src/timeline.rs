@@ -28,7 +28,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::StyleBuilder,
     },
-    text::{TextContent, TextStyle},
+    text::{TextContent, TextStylePatch},
 };
 use ui_kit::theme::{handle::ThemeHandle, resolved::Theme, role::Role};
 use widget::cx::WidgetCx;
@@ -519,9 +519,9 @@ impl TimelineColors {
     }
 }
 
-fn text_style(font_size: LogicalPx, color: Color) -> TextStyle {
-    let mut style = TextStyle::new(font_size);
-    style.color = color;
+fn text_style(font_size: LogicalPx, color: Color) -> TextStylePatch {
+    let mut style = TextStylePatch::new(font_size);
+    style.color = Some(color);
     style
 }
 
@@ -641,7 +641,12 @@ impl PaintCache {
         geometry
     }
 
-    fn line(&mut self, app: &mut App, text: &str, style: &TextStyle) -> (TextContent, LogicalSize) {
+    fn line(
+        &mut self,
+        app: &mut App,
+        text: &str,
+        style: &TextStylePatch,
+    ) -> (TextContent, LogicalSize) {
         if let Some(index) = self
             .text_lines
             .iter()
@@ -1014,7 +1019,7 @@ struct TextPainter<'a> {
 }
 
 impl TextPainter<'_> {
-    fn line(&mut self, text: &str, style: &TextStyle) -> Option<(TextContent, LogicalSize)> {
+    fn line(&mut self, text: &str, style: &TextStylePatch) -> Option<(TextContent, LogicalSize)> {
         if text.is_empty() {
             return None;
         }

@@ -16,7 +16,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -777,7 +777,7 @@ fn build_row(
         let id = row.id.clone();
         NodeBuilder::text(
             SmolStr::new_static("▸"),
-            TextStyle::new(theme.tokens().small.font_size),
+            TextStylePatch::new(theme.tokens().small.font_size),
         )
         .a11y(A11yOverride {
             hidden: true,
@@ -811,7 +811,7 @@ fn build_row(
     let disabled = row.disabled;
     NodeBuilder::text(
         row.label.clone(),
-        TextStyle::new(theme.tokens().medium.font_size),
+        TextStylePatch::new(theme.tokens().medium.font_size),
     )
     .a11y(A11yOverride {
         hidden: true,

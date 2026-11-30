@@ -15,7 +15,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::StyleBuilder,
     },
-    text::{TextAlign, TextContent, TextStyle},
+    text::{TextAlign, TextContent, TextStylePatch},
 };
 use ui_kit::theme::{resolved::Theme, role::Role};
 use widget::cx::WidgetCx;
@@ -89,7 +89,7 @@ impl PreparedHeatMap {
 
 struct CachedText {
     text: SmolStr,
-    style: TextStyle,
+    style: TextStylePatch,
     width: LogicalPx,
 }
 
@@ -104,12 +104,12 @@ impl ChartTextCache {
         }
     }
 
-    fn content(&mut self, app: &mut App, text: &str, style: &TextStyle) -> TextContent {
+    fn content(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> TextContent {
         self.width(app, text, style);
         TextContent::new(text, style.clone())
     }
 
-    fn width(&mut self, app: &mut App, text: &str, style: &TextStyle) -> LogicalPx {
+    fn width(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> LogicalPx {
         if let Some(index) = self
             .entries
             .iter()
@@ -506,11 +506,11 @@ fn tile_line_height(font_size: LogicalPx) -> LogicalPx {
     font_size + TILE_LINE_HEIGHT_EXTRA
 }
 
-fn label_style(font_size: LogicalPx, line_height: LogicalPx, color: Color) -> TextStyle {
-    let mut style = TextStyle::new(font_size);
-    style.color = color;
+fn label_style(font_size: LogicalPx, line_height: LogicalPx, color: Color) -> TextStylePatch {
+    let mut style = TextStylePatch::new(font_size);
+    style.color = Some(color);
     style.line_height = Some(line_height / font_size);
-    style.alignment = TextAlign::Left;
+    style.alignment = Some(TextAlign::Left);
     style
 }
 

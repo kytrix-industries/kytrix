@@ -19,10 +19,10 @@ use smol_str::{SmolStr, format_smolstr};
 use taffy::AvailableSpace;
 
 use super::{
-    InlineBoxSpec, ShapedGlyphRun, ShapedInlineBox, ShapedLine, ShapedQuad, ShapedTextItem,
-    ShapedTextLine, TextAlign, TextBackground, TextContent, TextDecorationKind, TextDiagnostic,
-    TextDirection, TextLineBreak, TextLineMetrics, TextOverflow, TextRun, TextSlant, TextStyle,
-    TextWrap,
+    InlineBoxSpec, ResolvedTextStyle, ShapedGlyphRun, ShapedInlineBox, ShapedLine, ShapedQuad,
+    ShapedTextItem, ShapedTextLine, TextAlign, TextBackground, TextContent, TextDecorationKind,
+    TextDiagnostic, TextDirection, TextLineBreak, TextLineMetrics, TextOverflow, TextRun,
+    TextSlant, TextWrap,
     atlas::{GlyphAtlasPages, GlyphLookup, GlyphRequest, GlyphTile},
     fast_path::SimpleShaped,
     inline_flow,
@@ -401,7 +401,7 @@ impl GlyphLayout {
         may_ellipsize: bool,
     ) -> Option<SmallVec<[std::sync::Arc<[GlyphQuad]>; 1]>> {
         let total_lines = self.lines.len();
-        if max_visible_lines(style.max_lines, total_lines) < total_lines {
+        if max_visible_lines(style.max_lines(), total_lines) < total_lines {
             return None;
         }
         if content_width > LogicalPx::ZERO
@@ -650,7 +650,7 @@ fn quad_from_tile(tile: GlyphTile, position: LogicalPoint) -> GlyphQuad {
 
 pub(crate) struct ShapedText {
     text: SmolStr,
-    style: TextStyle,
+    style: ResolvedTextStyle,
     runs: Box<[TextRun]>,
     normalized_runs: u16,
     font_stack_version: u32,
@@ -737,10 +737,10 @@ impl ShapedText {
         layout_cx: &mut LayoutContext<ColorBrush>,
         family: &parley::FontFamily<'static>,
         content: &TextContent,
+        style: &ResolvedTextStyle,
         font_stack_version: u32,
         run_families: &[(core::ops::Range<usize>, parley::FontFamily<'static>)],
     ) -> Self {
-        let style = &content.style;
         let mut inline_diagnostics: Vec<TextDiagnostic> = Vec::new();
         if content.normalized_runs() > 0 {
             inline_diagnostics.push(TextDiagnostic::InvalidTextRun {
@@ -760,7 +760,8 @@ impl ShapedText {
                 .iter()
                 .find(|(range, _)| *range == run.range)
                 .map_or_else(|| family.clone(), |(_, family)| family.clone());
-            push_run_style(&mut builder, &run.style, run_family, run.range.clone());
+            let run_style = style.resolve_run(&run.style);
+            push_run_style(&mut builder, &run_style, run_family, run.range.clone());
         }
         for spec in &content.inline_boxes {
             let (inline_box, diagnostic) = inline_flow::to_inline_box(spec, &content.text);
@@ -786,6 +787,7 @@ impl ShapedText {
 
     pub(crate) fn simple(
         content: &TextContent,
+        style: &ResolvedTextStyle,
         simple: SimpleShaped,
         font_stack_version: u32,
     ) -> Self {
@@ -795,7 +797,7 @@ impl ShapedText {
         );
         Self {
             text: content.text.clone(),
-            style: content.style.clone(),
+            style: style.clone(),
             runs: Box::new([]),
             normalized_runs: 0,
             font_stack_version,
@@ -823,13 +825,12 @@ impl ShapedText {
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
-    #[cfg(test)]
-    pub(crate) fn style(&self) -> &TextStyle {
+    pub(crate) fn style(&self) -> &ResolvedTextStyle {
         &self.style
     }
 
     #[cfg(test)]
-    pub(crate) fn blank_for_text_test(text: SmolStr, style: TextStyle) -> Self {
+    pub(crate) fn blank_for_text_test(text: SmolStr, style: ResolvedTextStyle) -> Self {
         Self {
             text,
             style: style.clone(),
@@ -847,8 +848,15 @@ impl ShapedText {
         }
     }
 
-    pub(crate) fn same_shaping_inputs(&self, style: &TextStyle, runs: &[TextRun]) -> bool {
-        self.style.same_shaping_inputs(style) && self.runs.as_ref() == runs
+    pub(crate) fn same_shaping_inputs(&self, style: &ResolvedTextStyle) -> bool {
+        self.style.same_shaping_inputs(style)
+            && self.style.runs.len() == style.runs.len()
+            && self
+                .style
+                .runs
+                .iter()
+                .zip(style.runs.iter())
+                .all(|(left, right)| left.style.same_shaping_inputs(&right.style))
     }
 
     pub(crate) fn has_only_ltr_runs(&self) -> bool {
@@ -1270,7 +1278,7 @@ impl ShapedText {
 
 pub(super) fn push_shaping_defaults<'a>(
     builder: &mut parley::RangedBuilder<'a, ColorBrush>,
-    style: &TextStyle,
+    style: &ResolvedTextStyle,
 ) {
     builder.push_default(StyleProperty::Brush(ColorBrush { color: style.color }));
     builder.push_default(StyleProperty::FontSize(style.size.value()));
@@ -1349,7 +1357,7 @@ pub(super) fn push_shaping_defaults<'a>(
 
 fn push_run_style<'a>(
     builder: &mut parley::RangedBuilder<'a, ColorBrush>,
-    style: &TextStyle,
+    style: &ResolvedTextStyle,
     family: parley::FontFamily<'static>,
     range: core::ops::Range<usize>,
 ) {
@@ -1459,7 +1467,7 @@ pub(crate) fn measure_ellipsis(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<ColorBrush>,
     family: &parley::FontFamily<'static>,
-    style: &TextStyle,
+    style: &ResolvedTextStyle,
 ) -> Option<EllipsisGlyphs> {
     for text in ["\u{2026}", "..."] {
         let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
@@ -1541,7 +1549,7 @@ fn decoration_segments(
     baseline: LogicalPx,
     text: &str,
     runs: &[TextRun],
-    base_style: &TextStyle,
+    base_style: &ResolvedTextStyle,
 ) -> Vec<LayoutDecoration> {
     let line_range = line.text_range();
     let line_end = line_content_end(text, &line_range);
@@ -1556,6 +1564,7 @@ fn decoration_segments(
             line_range.start,
             line_end,
             runs,
+            base_style,
             |style| {
                 style
                     .decorations()
@@ -1596,7 +1605,7 @@ fn background_segments(
     line: &parley::Line<'_, ColorBrush>,
     text: &str,
     runs: &[TextRun],
-    base_style: &TextStyle,
+    base_style: &ResolvedTextStyle,
 ) -> Vec<LayoutSpan> {
     let line_range = line.text_range();
     let line_end = line_content_end(text, &line_range);
@@ -1604,6 +1613,7 @@ fn background_segments(
         line_range.start,
         line_end,
         runs,
+        base_style,
         |style| {
             style
                 .background()
@@ -1633,12 +1643,13 @@ fn covered_segments<T: Copy>(
     line_start: usize,
     line_end: usize,
     runs: &[TextRun],
-    run_value: impl Fn(&TextStyle) -> Option<T>,
+    base_style: &ResolvedTextStyle,
+    run_value: impl Fn(&ResolvedTextStyle) -> Option<T>,
     base_value: Option<T>,
 ) -> Vec<(core::ops::Range<usize>, T, StyleSource)> {
     let mut run_segments: Vec<(core::ops::Range<usize>, T, StyleSource)> = Vec::new();
     for (index, run) in runs.iter().enumerate() {
-        let Some(value) = run_value(&run.style) else {
+        let Some(value) = run_value(&base_style.resolve_run(&run.style)) else {
             continue;
         };
         let start = run.range.start.max(line_start);
@@ -1706,7 +1717,7 @@ fn layout_parley(
     content_width: LogicalPx,
     text: &SmolStr,
     runs: &[TextRun],
-    base_style: &TextStyle,
+    base_style: &ResolvedTextStyle,
     inline_diagnostics: &[TextDiagnostic],
     font_stack_version: u32,
     shaped: &std::sync::Arc<ShapedText>,
@@ -1946,7 +1957,7 @@ fn apply_overflow_to_line(
     if line.lines.is_empty() {
         return Ok(outcome);
     }
-    let max_lines = max_visible_lines(style.max_lines, line.lines.len());
+    let max_lines = max_visible_lines(style.max_lines(), line.lines.len());
     let truncated = max_lines < line.lines.len();
     if truncated {
         line.lines.truncate(max_lines);
@@ -2234,8 +2245,9 @@ mod tests {
     use crate::{
         math::{DevicePixelRatio, LogicalPx, px},
         text::{
-            FontStack, InlineAlign, InlineBoxSpec, ShapedTextItem, TextAlign, TextBackground,
-            TextContent, TextDiagnostic, TextDirection, TextRun, TextStyle, TextWrap,
+            FontStack, InlineAlign, InlineBoxSpec, ResolvedTextStyle, ShapedTextItem, TextAlign,
+            TextBackground, TextContent, TextDiagnostic, TextDirection, TextRun, TextStylePatch,
+            TextWrap,
         },
     };
 
@@ -2254,14 +2266,18 @@ mod tests {
             }
         }
 
-        fn shape(&mut self, text: &str, style: TextStyle) -> std::sync::Arc<super::ShapedText> {
+        fn shape(
+            &mut self,
+            text: &str,
+            style: TextStylePatch,
+        ) -> std::sync::Arc<super::ShapedText> {
             self.shape_with(text, style, &[])
         }
 
         fn shape_with(
             &mut self,
             text: &str,
-            style: TextStyle,
+            style: TextStylePatch,
             inline: &[InlineBoxSpec],
         ) -> std::sync::Arc<super::ShapedText> {
             let content = TextContent::new(text, style).with_inline_boxes(inline.to_vec());
@@ -2269,11 +2285,13 @@ mod tests {
         }
 
         fn shape_content(&mut self, content: &TextContent) -> std::sync::Arc<super::ShapedText> {
+            let style = ResolvedTextStyle::resolve(&content.style);
             std::sync::Arc::new(super::ShapedText::shape(
                 &mut self.font_cx,
                 &mut self.layout_cx,
                 &self.family,
                 content,
+                &style,
                 1,
                 &[],
             ))
@@ -2348,7 +2366,7 @@ mod tests {
         crate::text::atlas::GlyphAtlasStats,
     ) {
         let generation = glyph_atlas.atlas_epoch();
-        let style = crate::text::ResolvedTextStyle::new(shaped.style(), shaped.runs());
+        let style = shaped.style().clone().with_runs(shaped.runs());
         let layout = std::sync::Arc::new(shaped.layout(width, shaped.style().alignment));
         let mut ctx = super::RasterCtx {
             raster,
@@ -2467,7 +2485,7 @@ mod tests {
     #[test]
     fn shape_latin_single_line_has_positive_metrics() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("Hello", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("Hello", TextStylePatch::new(px(16.0)));
         let size = shaped.measure(
             none_known(),
             taffy::Size {
@@ -2485,7 +2503,7 @@ mod tests {
     #[test]
     fn shape_cjk_breaks_only_at_character_boundaries() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("世界世界世界世界", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("世界世界世界世界", TextStylePatch::new(px(16.0)));
         let size = shaped.measure(none_known(), definite(60.0));
 
         assert!(
@@ -2504,7 +2522,7 @@ mod tests {
     #[test]
     fn shape_mixed_scripts_produce_glyphs() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("A中🌍한", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("A中🌍한", TextStylePatch::new(px(16.0)));
         let glyphs: usize = shaped
             .parley_layout()
             .lines()
@@ -2523,7 +2541,7 @@ mod tests {
     #[test]
     fn rebreak_changes_line_count_without_a_new_layout() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("alpha beta gamma delta", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("alpha beta gamma delta", TextStylePatch::new(px(16.0)));
         let wide = shaped.measure(none_known(), definite(1000.0));
         let narrow = shaped.measure(none_known(), definite(60.0));
 
@@ -2537,9 +2555,9 @@ mod tests {
     #[test]
     fn align_center_moves_the_first_glyph_right() {
         let mut harness = Harness::new();
-        let start = harness.shape("abc", TextStyle::new(px(16.0)));
-        let mut style = TextStyle::new(px(16.0));
-        style.alignment = crate::text::TextAlign::Center;
+        let start = harness.shape("abc", TextStylePatch::new(px(16.0)));
+        let mut style = TextStylePatch::new(px(16.0));
+        style.alignment = Some(crate::text::TextAlign::Center);
         let centered = harness.shape("abc", style);
 
         assert!(
@@ -2575,7 +2593,7 @@ mod tests {
         ellipsis: Option<&super::EllipsisGlyphs>,
         ctx: &mut super::RasterCtx<'_>,
     ) -> crate::text::ShapedLine {
-        let mut style = crate::text::ResolvedTextStyle::new(shaped.style(), shaped.runs());
+        let mut style = shaped.style().clone().with_runs(shaped.runs());
         if let Some(color) = base_color {
             style.color = color;
         }
@@ -2639,7 +2657,7 @@ mod tests {
     #[test]
     fn fast_path_raster_alignment_matches_parley_physical_positions() {
         let mut enabled = crate::text::context::TextContext::new();
-        let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::NoWrap);
+        let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::NoWrap);
         let content = TextContent::new("1,234.56", style);
         let fast = enabled.shape_cached(&content).0;
         let stats = enabled.take_fast_path_stats();
@@ -2695,7 +2713,7 @@ mod tests {
     #[test]
     fn fast_path_alignment_after_ellipsis_uses_the_full_advance() {
         let mut text_cx = crate::text::context::TextContext::new();
-        let style = TextStyle::new(px(16.0))
+        let style = TextStylePatch::new(px(16.0))
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(crate::text::TextOverflow::Ellipsis, 1);
         let content = TextContent::new("1234567890", style.clone());
@@ -2704,7 +2722,7 @@ mod tests {
             return;
         }
         let ellipsis = text_cx
-            .ellipsis_for(&style)
+            .ellipsis_for(&style.resolved())
             .expect("host font must provide an ellipsis glyph");
         let width = 41.84375f32;
         let left = {
@@ -2747,7 +2765,7 @@ mod tests {
         parley_cx.set_digit_fast_path(false);
         let parley_shaped = parley_cx.shape_cached(&content).0;
         let parley_ellipsis = parley_cx
-            .ellipsis_for(&style)
+            .ellipsis_for(&style.resolved())
             .expect("host font must provide an ellipsis glyph");
         let parley_right = {
             let (mut raster, mut glyphs) = glyph_runner();
@@ -2797,7 +2815,7 @@ mod tests {
     #[test]
     fn one_snapshot_serves_multiple_alignments() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("abc", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("abc", TextStylePatch::new(px(16.0)));
         let (mut raster, mut glyphs) = glyph_runner();
         let generation = glyphs.atlas_epoch();
         let mut render = |alignment: crate::text::TextAlign| {
@@ -2823,7 +2841,7 @@ mod tests {
     #[test]
     fn content_widths_match_forced_breaks() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("The quick brown fox", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("The quick brown fox", TextStylePatch::new(px(16.0)));
         let widths = shaped.parley_layout().calculate_content_widths();
         let broken = shaped.measure(none_known(), definite(1.0));
         let single = shaped.measure(
@@ -2847,7 +2865,7 @@ mod tests {
     #[test]
     fn empty_text_measures_zero() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("", TextStylePatch::new(px(16.0)));
 
         assert_eq!(
             shaped.measure(none_known(), definite(100.0)),
@@ -2868,7 +2886,7 @@ mod tests {
     #[test]
     fn measure_definite_width_wraps_and_grows_height() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("one two three four five", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("one two three four five", TextStylePatch::new(px(16.0)));
         let wide = shaped.measure(none_known(), definite(400.0));
         let narrow = shaped.measure(none_known(), definite(40.0));
 
@@ -2883,7 +2901,7 @@ mod tests {
     #[test]
     fn measure_min_content_is_the_longest_word() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("one two three", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("one two three", TextStylePatch::new(px(16.0)));
         let min = shaped.measure(
             none_known(),
             taffy::Size {
@@ -2900,7 +2918,7 @@ mod tests {
     #[test]
     fn measure_max_content_is_one_line() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("one two three", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("one two three", TextStylePatch::new(px(16.0)));
         let single = shaped.measure(
             none_known(),
             taffy::Size {
@@ -2924,7 +2942,7 @@ mod tests {
     #[test]
     fn measure_is_deterministic() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("determinism 一致性", TextStyle::new(px(15.0)));
+        let shaped = harness.shape("determinism 一致性", TextStylePatch::new(px(15.0)));
         let a = shaped.measure(none_known(), definite(120.0));
         let b = shaped.measure(none_known(), definite(120.0));
 
@@ -2935,10 +2953,10 @@ mod tests {
     #[test]
     fn wrap_change_keeps_max_width_but_changes_height() {
         let mut harness = Harness::new();
-        let wrap = harness.shape("aaaa aaaa aaaa", TextStyle::new(px(16.0)));
+        let wrap = harness.shape("aaaa aaaa aaaa", TextStylePatch::new(px(16.0)));
         let anywhere = harness.shape(
             "aaaa aaaa aaaa",
-            TextStyle::new(px(16.0)).with_wrap(TextWrap::Anywhere),
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::Anywhere),
         );
         let max =
             |shaped: &super::ShapedText| shaped.parley_layout().calculate_content_widths().max;
@@ -2959,7 +2977,7 @@ mod tests {
     #[test]
     fn approx_bytes_counts_inline_boxes() {
         let mut harness = Harness::new();
-        let plain = harness.shape("abcd", TextStyle::new(px(16.0)));
+        let plain = harness.shape("abcd", TextStylePatch::new(px(16.0)));
         let spec = InlineBoxSpec {
             id: 9,
             index: 2,
@@ -2971,7 +2989,7 @@ mod tests {
         let boxes: Vec<InlineBoxSpec> = (0..8)
             .map(|index| InlineBoxSpec { index, ..spec })
             .collect();
-        let with_boxes = harness.shape_with("abcd", TextStyle::new(px(16.0)), &boxes);
+        let with_boxes = harness.shape_with("abcd", TextStylePatch::new(px(16.0)), &boxes);
         let extra = with_boxes.approx_bytes() - plain.approx_bytes();
         assert!(
             extra >= boxes.len() * core::mem::size_of::<InlineBoxSpec>(),
@@ -2991,7 +3009,7 @@ mod tests {
             align: InlineAlign::Baseline,
             paint: None,
         };
-        let shaped = harness.shape_with("abcd", TextStyle::new(px(16.0)), &[spec]);
+        let shaped = harness.shape_with("abcd", TextStylePatch::new(px(16.0)), &[spec]);
 
         let boxes = shaped
             .parley_layout()
@@ -3019,9 +3037,9 @@ mod tests {
             alpha: 1.0,
         };
         let mut harness = Harness::new();
-        let content = TextContent::new("abcdef", TextStyle::new(px(16.0))).with_runs([
-            TextRun::new(0..3, TextStyle::new(px(16.0)).with_color(red)),
-            TextRun::new(3..6, TextStyle::new(px(16.0)).with_color(blue)),
+        let content = TextContent::new("abcdef", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(0..3, TextStylePatch::new(px(16.0)).with_color(red)),
+            TextRun::new(3..6, TextStylePatch::new(px(16.0)).with_color(blue)),
         ]);
         let shaped = harness.shape_content(&content);
         assert_eq!(shaped.runs().len(), 2, "快照必须保存 runs（缓存命中判据）");
@@ -3069,8 +3087,11 @@ mod tests {
             alpha: 1.0,
         };
         let mut harness = Harness::new();
-        let content = TextContent::new("abcdef", TextStyle::new(px(16.0)).with_color(green))
-            .with_runs([TextRun::new(0..3, TextStyle::new(px(16.0)).with_color(red))]);
+        let content = TextContent::new("abcdef", TextStylePatch::new(px(16.0)).with_color(green))
+            .with_runs([TextRun::new(
+                0..3,
+                TextStylePatch::new(px(16.0)).with_color(red),
+            )]);
         let shaped = harness.shape_content(&content);
         let width = shaped.max_content_size().width;
 
@@ -3116,17 +3137,17 @@ mod tests {
             alpha: 1.0,
         };
         let mut harness = Harness::new();
-        let content = TextContent::new("abcdef", TextStyle::new(px(16.0)).with_color(ink))
+        let content = TextContent::new("abcdef", TextStylePatch::new(px(16.0)).with_color(ink))
             .with_runs([
                 TextRun::new(
                     0..3,
-                    TextStyle::new(px(16.0))
+                    TextStylePatch::new(px(16.0))
                         .with_color(ink)
                         .with_underline(px(1.0), None),
                 ),
                 TextRun::new(
                     3..6,
-                    TextStyle::new(px(16.0))
+                    TextStylePatch::new(px(16.0))
                         .with_color(ink)
                         .with_strikethrough(px(2.0), Some(explicit)),
                 ),
@@ -3171,7 +3192,7 @@ mod tests {
             "LTR 下前一个 run 的装饰在左：{:?}",
             shaped_line.decorations
         );
-        let plain = harness.shape("abcdef", TextStyle::new(px(16.0)));
+        let plain = harness.shape("abcdef", TextStylePatch::new(px(16.0)));
         let (plain_line, _, _) = rasterize_line(
             &plain,
             plain.max_content_size().width,
@@ -3185,10 +3206,10 @@ mod tests {
     #[test]
     fn base_style_decoration_covers_uncovered_text_only() {
         let mut harness = Harness::new();
-        let base = TextStyle::new(px(16.0)).with_underline(px(1.0), None);
+        let base = TextStylePatch::new(px(16.0)).with_underline(px(1.0), None);
         let content = TextContent::new("abcdef", base.clone()).with_runs([TextRun::new(
             0..3,
-            TextStyle::new(px(16.0)).with_underline(px(2.0), None),
+            TextStylePatch::new(px(16.0)).with_underline(px(2.0), None),
         )]);
         let shaped = harness.shape_content(&content);
         let (mut raster, mut glyphs) = glyph_runner();
@@ -3221,7 +3242,7 @@ mod tests {
         let (mut raster, mut glyphs) = glyph_runner();
         let mixed = TextContent::new("abcdef", base).with_runs([TextRun::new(
             0..3,
-            TextStyle::new(px(16.0)).with_strikethrough(px(2.0), None),
+            TextStylePatch::new(px(16.0)).with_strikethrough(px(2.0), None),
         )]);
         let shaped = harness.shape_content(&mixed);
         let (line, _diagnostics, _stats) = rasterize_line(
@@ -3262,10 +3283,13 @@ mod tests {
     #[test]
     fn cjk_and_emoji_mixed_runs_keep_boundaries() {
         let mut harness = Harness::new();
-        let content = TextContent::new("价格🌍ab", TextStyle::new(px(16.0))).with_runs([
-            TextRun::new(0..6, TextStyle::new(px(16.0)).with_underline(px(1.0), None)),
-            TextRun::new(6..10, TextStyle::new(px(18.0))),
-            TextRun::new(10..12, TextStyle::new(px(16.0)).with_weight(700)),
+        let content = TextContent::new("价格🌍ab", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(
+                0..6,
+                TextStylePatch::new(px(16.0)).with_underline(px(1.0), None),
+            ),
+            TextRun::new(6..10, TextStylePatch::new(px(18.0))),
+            TextRun::new(10..12, TextStylePatch::new(px(16.0)).with_weight(700)),
         ]);
         let shaped = harness.shape_content(&content);
         assert_eq!(shaped.runs().len(), 3);
@@ -3299,7 +3323,7 @@ mod tests {
         let mut harness = Harness::new();
         let content = TextContent::new(
             "alpha beta gamma",
-            TextStyle::new(px(16.0)).with_underline(px(1.0), None),
+            TextStylePatch::new(px(16.0)).with_underline(px(1.0), None),
         );
         let shaped = harness.shape_content(&content);
         let (mut raster, mut glyphs) = glyph_runner();
@@ -3351,7 +3375,7 @@ mod tests {
         ] {
             let content = TextContent::new(
                 text,
-                TextStyle::new(px(16.0)).with_underline(underline_thickness, None),
+                TextStylePatch::new(px(16.0)).with_underline(underline_thickness, None),
             );
             let shaped = harness.shape_content(&content);
             let (line, _diagnostics, _stats) = rasterize_line(
@@ -3415,9 +3439,9 @@ mod tests {
         let underline_thickness = px(1.0);
         let mut harness = Harness::new();
         let content =
-            TextContent::new("ab\ncd", TextStyle::new(px(16.0))).with_runs([TextRun::new(
+            TextContent::new("ab\ncd", TextStylePatch::new(px(16.0))).with_runs([TextRun::new(
                 0..5,
-                TextStyle::new(px(16.0)).with_underline(underline_thickness, None),
+                TextStylePatch::new(px(16.0)).with_underline(underline_thickness, None),
             )]);
         let shaped = harness.shape_content(&content);
         let (mut raster, mut glyphs) = glyph_runner();
@@ -3451,7 +3475,7 @@ mod tests {
     #[test]
     fn rtl_decoration_covers_the_full_visual_span() {
         let underline_thickness = px(1.0);
-        let rtl = TextStyle::new(px(16.0)).with_direction(TextDirection::Rtl);
+        let rtl = TextStylePatch::new(px(16.0)).with_direction(TextDirection::Rtl);
         let mut harness = Harness::new();
         let (mut raster, mut glyphs) = glyph_runner();
 
@@ -3533,11 +3557,12 @@ mod tests {
             "跨 run 的 RTL 装饰必须覆盖到行推进末端：{shaped_line:?}"
         );
 
-        let content =
-            TextContent::new("abc שלום def", TextStyle::new(px(16.0))).with_runs([TextRun::new(
+        let content = TextContent::new("abc שלום def", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(
                 4..12,
-                TextStyle::new(px(16.0)).with_underline(underline_thickness, None),
-            )]);
+                TextStylePatch::new(px(16.0)).with_underline(underline_thickness, None),
+            ),
+        ]);
         let shaped = harness.shape_content(&content);
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
@@ -3592,7 +3617,7 @@ mod tests {
             corner_radius: px(0.0),
             padding_x: px(0.0),
         };
-        let rtl = TextStyle::new(px(16.0)).with_direction(TextDirection::Rtl);
+        let rtl = TextStylePatch::new(px(16.0)).with_direction(TextDirection::Rtl);
         let mut harness = Harness::new();
         let (mut raster, mut glyphs) = glyph_runner();
 
@@ -3730,11 +3755,12 @@ mod tests {
             "三条视觉相邻矩形必须严格相接：{rects:?}"
         );
 
-        let content =
-            TextContent::new("abc שלום def", TextStyle::new(px(16.0))).with_runs([TextRun::new(
+        let content = TextContent::new("abc שלום def", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(
                 4..12,
-                TextStyle::new(px(16.0)).with_background(background),
-            )]);
+                TextStylePatch::new(px(16.0)).with_background(background),
+            ),
+        ]);
         let shaped = harness.shape_content(&content);
         let (line, _diagnostics, _stats) = rasterize_line(
             &shaped,
@@ -3792,10 +3818,10 @@ mod tests {
             alpha: 1.0,
         };
         let mut harness = Harness::new();
-        let content = TextContent::new("hello", TextStyle::new(px(16.0)).with_color(ink))
+        let content = TextContent::new("hello", TextStylePatch::new(px(16.0)).with_color(ink))
             .with_runs([TextRun::new(
                 0..5,
-                TextStyle::new(px(16.0))
+                TextStylePatch::new(px(16.0))
                     .with_color(ink)
                     .with_underline(px(1.0), None)
                     .with_strikethrough(px(2.0), Some(explicit)),
@@ -3854,10 +3880,10 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let plain = TextContent::new("alpha beta gamma", TextStyle::new(px(16.0)));
+        let plain = TextContent::new("alpha beta gamma", TextStylePatch::new(px(16.0)));
         let highlighted = plain.clone().with_runs([TextRun::new(
             0..16,
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_background(background)
                 .with_underline(px(1.0), None),
         )]);
@@ -3953,8 +3979,14 @@ mod tests {
         let mut merged_harness = Harness::new();
         let (mut raster, mut glyphs) = glyph_runner();
         let split = highlighted.clone().with_runs([
-            TextRun::new(0..5, TextStyle::new(px(16.0)).with_background(background)),
-            TextRun::new(5..16, TextStyle::new(px(16.0)).with_background(background)),
+            TextRun::new(
+                0..5,
+                TextStylePatch::new(px(16.0)).with_background(background),
+            ),
+            TextRun::new(
+                5..16,
+                TextStylePatch::new(px(16.0)).with_background(background),
+            ),
         ]);
         let (split_line, _, _) = rasterize_line(
             &merged_harness.shape_content(&split),
@@ -4005,7 +4037,7 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let style = TextStyle::new(px(14.0))
+        let style = TextStylePatch::new(px(14.0))
             .with_line_height(1.4)
             .with_background(background);
         let shaped = harness.shape("alpha beta gamma delta", style);
@@ -4087,8 +4119,10 @@ mod tests {
                 padding_x: px(-1.0),
             },
         ] {
-            let content =
-                TextContent::new("ab", TextStyle::new(px(16.0)).with_background(background));
+            let content = TextContent::new(
+                "ab",
+                TextStylePatch::new(px(16.0)).with_background(background),
+            );
             let shaped = harness.shape_content(&content);
             let (line, _diagnostics, _stats) = rasterize_line(
                 &shaped,
@@ -4129,9 +4163,9 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let content = TextContent::new("abcd", TextStyle::new(px(16.0))).with_runs([
-            TextRun::new(0..2, TextStyle::new(px(16.0)).with_background(left)),
-            TextRun::new(2..4, TextStyle::new(px(16.0)).with_background(right)),
+        let content = TextContent::new("abcd", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(0..2, TextStylePatch::new(px(16.0)).with_background(left)),
+            TextRun::new(2..4, TextStylePatch::new(px(16.0)).with_background(right)),
         ]);
         let shaped = harness.shape_content(&content);
         let (mut raster, mut glyphs) = glyph_runner();
@@ -4190,8 +4224,10 @@ mod tests {
             ("ab\r\ncd", vec![1, 1]),
             ("ab\n\ncd", vec![1, 0, 1]),
         ] {
-            let content =
-                TextContent::new(text, TextStyle::new(px(16.0)).with_background(background));
+            let content = TextContent::new(
+                text,
+                TextStylePatch::new(px(16.0)).with_background(background),
+            );
             let shaped = harness.shape_content(&content);
             let (line, _diagnostics, _stats) = rasterize_line(
                 &shaped,
@@ -4252,7 +4288,7 @@ mod tests {
         };
         let mut harness = Harness::new();
         let (mut raster, mut glyphs) = glyph_runner();
-        let base = TextStyle::new(px(16.0)).with_background(background);
+        let base = TextStylePatch::new(px(16.0)).with_background(background);
 
         let content = TextContent::new("ab\n\ncd", base);
         let shaped = harness.shape_content(&content);
@@ -4272,10 +4308,11 @@ mod tests {
             "纯空白行没有内容，不得产生背景矩形"
         );
 
-        let empty_run = TextContent::new("ab", TextStyle::new(px(16.0))).with_runs([TextRun::new(
-            1..1,
-            TextStyle::new(px(16.0)).with_background(background),
-        )]);
+        let empty_run =
+            TextContent::new("ab", TextStylePatch::new(px(16.0))).with_runs([TextRun::new(
+                1..1,
+                TextStylePatch::new(px(16.0)).with_background(background),
+            )]);
         assert_eq!(empty_run.normalized_runs(), 1, "前置：空 run 被规范化丢弃");
         let shaped = harness.shape_content(&empty_run);
         let (line, _diagnostics, _stats) = rasterize_line(
@@ -4292,9 +4329,9 @@ mod tests {
         );
 
         let whitespace =
-            TextContent::new("a b", TextStyle::new(px(16.0))).with_runs([TextRun::new(
+            TextContent::new("a b", TextStylePatch::new(px(16.0))).with_runs([TextRun::new(
                 1..2,
-                TextStyle::new(px(16.0)).with_background(background),
+                TextStylePatch::new(px(16.0)).with_background(background),
             )]);
         let shaped = harness.shape_content(&whitespace);
         let (line, _diagnostics, _stats) = rasterize_line(
@@ -4348,13 +4385,16 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let content = TextContent::new("abcdef", TextStyle::new(px(16.0)).with_background(base))
-            .with_runs([TextRun::new(
-                0..3,
-                TextStyle::new(px(16.0))
-                    .with_background(run)
-                    .with_weight(700),
-            )]);
+        let content = TextContent::new(
+            "abcdef",
+            TextStylePatch::new(px(16.0)).with_background(base),
+        )
+        .with_runs([TextRun::new(
+            0..3,
+            TextStylePatch::new(px(16.0))
+                .with_background(run)
+                .with_weight(700),
+        )]);
         let shaped = harness.shape_content(&content);
         let (mut raster, mut glyphs) = glyph_runner();
         let (line, _diagnostics, _stats) = rasterize_line(
@@ -4436,7 +4476,7 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let text_style = TextStyle::new(px(10.0));
+        let text_style = TextStylePatch::new(px(10.0));
         let gap = harness
             .shape("a b", text_style.clone())
             .max_content_size()
@@ -4502,7 +4542,7 @@ mod tests {
             padding_x: px(2.0),
         };
         let mut harness = Harness::new();
-        let style = TextStyle::new(px(16.0))
+        let style = TextStylePatch::new(px(16.0))
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(crate::text::TextOverflow::Ellipsis, 0)
             .with_background(background);
@@ -4553,7 +4593,7 @@ mod tests {
     #[test]
     fn rasterize_of_empty_text_yields_empty_snapshot() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("", TextStylePatch::new(px(16.0)));
         let (mut raster, mut glyphs) = glyph_runner();
 
         let (line, diagnostics, _stats) = rasterize_line(
@@ -4572,7 +4612,7 @@ mod tests {
     #[test]
     fn rasterize_positions_glyphs_and_sets_tiles() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("Ab", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("Ab", TextStylePatch::new(px(16.0)));
         let (mut raster, mut glyphs) = glyph_runner();
 
         let (line, _diagnostics, stats) = rasterize_line(
@@ -4614,7 +4654,7 @@ mod tests {
             return;
         }
         let mut harness = Harness::new();
-        let centered = TextStyle::new(px(16.0)).with_alignment(crate::text::TextAlign::Center);
+        let centered = TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Center);
         let shaped = harness.shape("R", centered);
 
         let (left_width, right_width) = (200.0f32, 200.8f32);
@@ -4662,7 +4702,7 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape(
             "R",
-            TextStyle::new(px(16.0)).with_alignment(crate::text::TextAlign::Center),
+            TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Center),
         );
 
         let (left_width, right_width) = (200.0f32, 200.64f32);
@@ -4728,8 +4768,9 @@ mod tests {
             return;
         }
         let mut harness = Harness::new();
-        let centered =
-            |size: f32| TextStyle::new(px(size)).with_alignment(crate::text::TextAlign::Center);
+        let centered = |size: f32| {
+            TextStylePatch::new(px(size)).with_alignment(crate::text::TextAlign::Center)
+        };
         let fractional = harness.shape("R", centered(16.0));
         let integer = harness.shape("R", centered(20.0));
         let fractional_logical = fractional.first_glyph_x_at(px(200.0));
@@ -4783,7 +4824,7 @@ mod tests {
             return;
         }
         let mut harness = Harness::new();
-        let shaped = harness.shape("0123456789", TextStyle::new(px(14.0)));
+        let shaped = harness.shape("0123456789", TextStylePatch::new(px(14.0)));
         let layout_width = {
             let layout = shaped.parley_layout();
             layout.width()
@@ -4835,7 +4876,7 @@ mod tests {
             return;
         }
         let mut harness = Harness::new();
-        let shaped = harness.shape("HHHH", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("HHHH", TextStylePatch::new(px(16.0)));
         let width = shaped.max_content_size().width;
 
         let (mut raster, mut glyphs) = glyph_runner();
@@ -4883,7 +4924,7 @@ mod tests {
     #[test]
     fn subpixel_positioning_does_not_change_advances() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("0123456789", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("0123456789", TextStylePatch::new(px(16.0)));
         let (layout_width, layout_advance) = {
             let layout = shaped.parley_layout();
             let advance = layout
@@ -4925,7 +4966,7 @@ mod tests {
     #[test]
     fn measure_is_o1_for_min_max_content() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("one two three four five", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("one two three four five", TextStylePatch::new(px(16.0)));
         for _ in 0..32 {
             let _ = shaped.measure(
                 none_known(),
@@ -4965,7 +5006,7 @@ mod tests {
     fn missing_glyph_draws_notdef_instead_of_vanishing() {
         const RARE: &str = "\u{10FFFD}";
         let mut harness = Harness::new();
-        let shaped = harness.shape(RARE, TextStyle::new(px(16.0)));
+        let shaped = harness.shape(RARE, TextStylePatch::new(px(16.0)));
         let width = shaped.max_content_size().width.max(px(32.0));
         let (mut raster, mut glyphs) = glyph_runner();
         let (line, diagnostics, stats) = rasterize_line(
@@ -5011,7 +5052,7 @@ mod tests {
     #[test]
     fn ellipsis_clips_the_line_and_appends_glyphs() {
         let mut harness = Harness::new();
-        let style = TextStyle::new(px(16.0))
+        let style = TextStylePatch::new(px(16.0))
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(crate::text::TextOverflow::Ellipsis, 0);
         let shaped = harness.shape("abcdefghijklmnopqrstuvwxyz", style);
@@ -5071,9 +5112,9 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
         );
-        let full = harness.shape(TEXT, TextStyle::new(px(16.0)));
+        let full = harness.shape(TEXT, TextStylePatch::new(px(16.0)));
         let narrow = min_max_widths(&full).0 + 1.0;
         assert!(
             narrow < full.max_content_size().width.value(),
@@ -5130,9 +5171,9 @@ mod tests {
         let mut harness = Harness::new();
         let clamped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
         );
-        let full = harness.shape(TEXT, TextStyle::new(px(16.0)));
+        let full = harness.shape(TEXT, TextStylePatch::new(px(16.0)));
         let (min_width, max_width) = min_max_widths(&full);
         let width = min_width + (max_width - min_width) * 0.25;
 
@@ -5192,9 +5233,9 @@ mod tests {
         let mut harness = Harness::new();
         let shaped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
         );
-        let full = harness.shape(TEXT, TextStyle::new(px(16.0)));
+        let full = harness.shape(TEXT, TextStylePatch::new(px(16.0)));
 
         let max = shaped.measure(
             none_known(),
@@ -5303,13 +5344,13 @@ mod tests {
         let mut harness = Harness::new();
         let ellipsis_shaped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_wrap(TextWrap::NoWrap)
                 .with_overflow(crate::text::TextOverflow::Ellipsis, 0),
         );
         let clip_shaped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_wrap(TextWrap::NoWrap)
                 .with_overflow(crate::text::TextOverflow::Clip, 0),
         );
@@ -5379,9 +5420,9 @@ mod tests {
 
         let multiline_ellipsis = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Ellipsis, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Ellipsis, 2),
         );
-        let multiline_full = harness.shape(TEXT, TextStyle::new(px(16.0)));
+        let multiline_full = harness.shape(TEXT, TextStylePatch::new(px(16.0)));
         let (min_width, max_width) = min_max_widths(&multiline_full);
         let wrap_width = min_width + (max_width - min_width) * 0.25;
         let multiline_size = multiline_ellipsis.measure(none_known(), definite(wrap_width));
@@ -5427,11 +5468,11 @@ mod tests {
         let mut harness = Harness::new();
         let ellipsis_shaped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Ellipsis, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Ellipsis, 2),
         );
         let clip_shaped = harness.shape(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
         );
         let (_, max_width) = min_max_widths(&ellipsis_shaped);
         assert!(
@@ -5530,7 +5571,9 @@ mod tests {
                 generation,
                 scale: DevicePixelRatio::ONE,
             };
-            let style = crate::text::ResolvedTextStyle::new(&TextStyle::new(px(16.0)), &[]);
+            let style = crate::text::ResolvedTextStyle::resolve(&crate::text::TextStylePatch::new(
+                px(16.0),
+            ));
             let mut resolved = layout.resolve(&mut ctx).expect("resolve");
             let mut budget = crate::text::atlas::RasterBudget::unlimited();
             loop {
@@ -5558,7 +5601,7 @@ mod tests {
         const TEXT: &str = "abcdef中文中文";
         let mut harness = Harness::new();
         let style = |overflow| {
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_wrap(TextWrap::NoWrap)
                 .with_overflow(overflow, 1)
         };
@@ -5567,7 +5610,7 @@ mod tests {
         let latin_width = harness
             .shape(
                 "abcdef",
-                TextStyle::new(px(16.0)).with_wrap(TextWrap::NoWrap),
+                TextStylePatch::new(px(16.0)).with_wrap(TextWrap::NoWrap),
             )
             .max_content_size()
             .width;
@@ -5632,7 +5675,7 @@ mod tests {
         const TEXT: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
         let mut harness = Harness::new();
         let style = |overflow| {
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_wrap(TextWrap::NoWrap)
                 .with_overflow(overflow, 0)
         };
@@ -5712,10 +5755,10 @@ mod tests {
         ];
         let shaped = harness.shape_with(
             TEXT,
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 2),
             &boxes,
         );
-        let full = harness.shape_with(TEXT, TextStyle::new(px(16.0)), &boxes);
+        let full = harness.shape_with(TEXT, TextStylePatch::new(px(16.0)), &boxes);
         let width = shaped.max_content_size().width;
 
         let size = shaped.measure(none_known(), definite(width.value()));
@@ -5777,9 +5820,9 @@ mod tests {
         let mut harness = Harness::new();
         let clamped = harness.shape(
             "Hello",
-            TextStyle::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 1),
+            TextStylePatch::new(px(16.0)).with_overflow(crate::text::TextOverflow::Clip, 1),
         );
-        let plain = harness.shape("Hello", TextStyle::new(px(16.0)));
+        let plain = harness.shape("Hello", TextStylePatch::new(px(16.0)));
         let size = clamped.measure(none_known(), definite(100.0));
         let plain_size = plain.measure(none_known(), definite(100.0));
         let line_height = {
@@ -5811,7 +5854,7 @@ mod tests {
         if crate::text::raster::probe_font().is_none() {
             return;
         }
-        let shaped = harness.shape("H", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("H", TextStylePatch::new(px(16.0)));
         let logical_width = shaped.max_content_size().width;
         let mut physical = Vec::new();
         for scale in [
@@ -5894,7 +5937,7 @@ mod tests {
         let mut widths = Vec::new();
         for family in candidates {
             harness.family = family_list(&FontStack::new([family]), None);
-            let shaped = harness.shape("Hamburgefonstiv", TextStyle::new(px(16.0)));
+            let shaped = harness.shape("Hamburgefonstiv", TextStylePatch::new(px(16.0)));
             widths.push((family, shaped.max_content_size().width));
         }
         let distinct = widths
@@ -5915,22 +5958,22 @@ mod tests {
     fn has_only_ltr_runs_follows_the_resolved_bidi_levels() {
         let mut harness = Harness::new();
         for (text, style, expected) in [
-            ("Hello", TextStyle::new(px(16.0)), true),
-            ("价🌍ab", TextStyle::new(px(16.0)), true),
-            ("abc אבג", TextStyle::new(px(16.0)), false),
+            ("Hello", TextStylePatch::new(px(16.0)), true),
+            ("价🌍ab", TextStylePatch::new(px(16.0)), true),
+            ("abc אבג", TextStylePatch::new(px(16.0)), false),
             (
                 "abc",
-                TextStyle::new(px(16.0)).with_direction(TextDirection::Ltr),
+                TextStylePatch::new(px(16.0)).with_direction(TextDirection::Ltr),
                 true,
             ),
             (
                 "אבג",
-                TextStyle::new(px(16.0)).with_direction(TextDirection::Ltr),
+                TextStylePatch::new(px(16.0)).with_direction(TextDirection::Ltr),
                 false,
             ),
             (
                 "abc",
-                TextStyle::new(px(16.0)).with_direction(TextDirection::Rtl),
+                TextStylePatch::new(px(16.0)).with_direction(TextDirection::Rtl),
                 true,
             ),
         ] {
@@ -5965,12 +6008,17 @@ mod tests {
         let family = parley::FontFamily::Single(parley::FontFamilyName::Named(
             std::borrow::Cow::Borrowed(FAMILY),
         ));
-        let content = TextContent::new("A", TextStyle::new(px(32.0)).with_wrap(TextWrap::NoWrap));
+        let content = TextContent::new(
+            "A",
+            TextStylePatch::new(px(32.0)).with_wrap(TextWrap::NoWrap),
+        );
+        let resolved = crate::text::ResolvedTextStyle::resolve(&content.style);
         let shaped = std::sync::Arc::new(super::ShapedText::shape(
             &mut font_cx,
             &mut layout_cx,
             &family,
             &content,
+            &resolved,
             1,
             &[],
         ));
@@ -6013,8 +6061,10 @@ mod tests {
     fn numeric_text_never_has_rtl_runs() {
         let mut text_cx = crate::text::context::TextContext::new();
         for text in ["42150", "-1.50%", "1,234.56", "12/34:56"] {
-            let content =
-                TextContent::new(text, TextStyle::new(px(16.0)).with_wrap(TextWrap::NoWrap));
+            let content = TextContent::new(
+                text,
+                TextStylePatch::new(px(16.0)).with_wrap(TextWrap::NoWrap),
+            );
             let shaped = text_cx.shape_cached(&content).0;
             assert!(
                 shaped.has_only_ltr_runs(),
@@ -6060,7 +6110,7 @@ mod tests {
     fn break_word_wraps_an_unbreakable_cjk_punctuation_run() {
         let mut harness = Harness::new();
         let text = "。".repeat(50);
-        let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+        let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
         let shaped = harness.shape(&text, style);
 
         let metrics = shaped.line_metrics(px(250.0), TextAlign::Start);
@@ -6093,7 +6143,7 @@ mod tests {
     #[test]
     fn wrap_without_emergency_breaks_keeps_an_unbreakable_run_on_one_line() {
         let mut harness = Harness::new();
-        let shaped = harness.shape(&"。".repeat(50), TextStyle::new(px(16.0)));
+        let shaped = harness.shape(&"。".repeat(50), TextStylePatch::new(px(16.0)));
 
         let metrics = shaped.line_metrics(px(250.0), TextAlign::Start);
         assert_eq!(
@@ -6111,7 +6161,7 @@ mod tests {
     fn rebreaking_one_layout_at_successive_widths_keeps_every_break() {
         let mut harness = Harness::new();
         let text = "。".repeat(50);
-        let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+        let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
         let shaped = harness.shape(&text, style.clone());
 
         let wide = line_advances(&shaped, 610.0);
@@ -6140,7 +6190,7 @@ mod tests {
     #[test]
     fn break_word_measure_memo_follows_the_requested_width() {
         let mut harness = Harness::new();
-        let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+        let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
         let shaped = harness.shape(&"。".repeat(50), style);
 
         let narrow = shaped.measure(none_known(), definite(200.0));
@@ -6168,10 +6218,10 @@ mod tests {
     fn break_word_keeps_word_boundaries_when_every_word_fits() {
         let mut harness = Harness::new();
         let text = "word ".repeat(20);
-        let normal = harness.shape(&text, TextStyle::new(px(16.0)));
+        let normal = harness.shape(&text, TextStylePatch::new(px(16.0)));
         let break_word = harness.shape(
             &text,
-            TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord),
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord),
         );
 
         let normal_metrics = normal.line_metrics(px(200.0), TextAlign::Start);
@@ -6204,7 +6254,7 @@ mod tests {
         let long_end = long_start + long.len();
         let break_word = harness.shape(
             &text,
-            TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord),
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord),
         );
         let lines: Vec<core::ops::Range<usize>> = break_word
             .layout_at(px(width))
@@ -6257,7 +6307,7 @@ mod tests {
             );
         }
 
-        let normal = harness.shape(&text, TextStyle::new(px(16.0)));
+        let normal = harness.shape(&text, TextStylePatch::new(px(16.0)));
         assert!(
             broken_line_edges(&normal, width)
                 .iter()
@@ -6272,7 +6322,7 @@ mod tests {
         let text = "。".repeat(50);
         let break_word = harness.shape(
             &text,
-            TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord),
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord),
         );
         let widths = break_word.parley_layout().calculate_content_widths();
         assert!(
@@ -6311,7 +6361,7 @@ mod tests {
 
         let anywhere = harness.shape(
             &text,
-            TextStyle::new(px(16.0)).with_wrap(TextWrap::Anywhere),
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::Anywhere),
         );
         let anywhere_widths = anywhere.parley_layout().calculate_content_widths();
         assert!(
@@ -6335,8 +6385,8 @@ mod tests {
     fn run_level_wrap_does_not_change_the_paragraph_wrap_mode() {
         let mut harness = Harness::new();
         let text = "。".repeat(50);
-        let run_style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
-        let content = TextContent::new(&text, TextStyle::new(px(16.0)))
+        let run_style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+        let content = TextContent::new(&text, TextStylePatch::new(px(16.0)))
             .with_runs([TextRun::new(0..text.len(), run_style)]);
         let shaped = harness.shape_content(&content);
 
@@ -6353,7 +6403,7 @@ mod tests {
 
         let base_break_word = harness.shape(
             &text,
-            TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord),
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord),
         );
         assert!(
             base_break_word
@@ -6367,7 +6417,7 @@ mod tests {
     #[test]
     fn layout_stage_independent_of_the_atlas_and_misses_never_fail_it() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("ABCDEFGH", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("ABCDEFGH", TextStylePatch::new(px(16.0)));
         let width = px(200.0);
         let scale = DevicePixelRatio::ONE;
         let layout = std::sync::Arc::new(shaped.layout(width, TextAlign::Start));
@@ -6394,7 +6444,7 @@ mod tests {
             let (hits, misses, missing, pending) = layout.stats(&resolved);
             assert_eq!((hits, missing), (0, 0));
             assert!(misses > 0 && pending == misses);
-            let emit_style = crate::text::ResolvedTextStyle::new(shaped.style(), shaped.runs());
+            let emit_style = shaped.style().clone().with_runs(shaped.runs());
             let placeholder = layout
                 .emit(&mut ctx, &resolved, &emit_style, width, None)
                 .expect("emit placeholder")
@@ -6458,7 +6508,7 @@ mod tests {
     #[test]
     fn glyph_runs_store_twenty_byte_quads_instead_of_positioned_glyphs() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("hello", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("hello", TextStylePatch::new(px(16.0)));
         let (mut raster, mut glyphs) = glyph_runner();
         let (line, _, _) = rasterize_line(
             &shaped,
@@ -6499,7 +6549,7 @@ mod tests {
     #[test]
     fn layout_is_shared_across_device_pixel_ratios() {
         let mut harness = Harness::new();
-        let shaped = harness.shape("alpha beta gamma", TextStyle::new(px(16.0)));
+        let shaped = harness.shape("alpha beta gamma", TextStylePatch::new(px(16.0)));
         let width = px(60.0);
         let (mut raster, mut glyphs) = glyph_runner();
         let (line_1x, _, _) = rasterize_line(

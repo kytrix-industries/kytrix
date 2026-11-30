@@ -215,14 +215,19 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
     interactive: None,
     cursor: None,
     focus_ring: None,
-    text: crate::paint::style::TextStylePatch {
-        family: None,
+    text: crate::text::TextStylePatch {
         size: None,
         weight: None,
-        stretch: None,
         slant: None,
         line_height: None,
         letter_spacing: None,
+        color: None,
+        alignment: None,
+        wrap: None,
+        direction: None,
+        overflow: None,
+        max_lines: None,
+        extras: None,
     },
     inherit: crate::style::computed::FieldMask::empty(),
     affects_layout: false,
@@ -1378,8 +1383,8 @@ impl NodeTree {
     pub(crate) fn effective_text_style(
         &mut self,
         node: NodeId,
-        base: &crate::text::TextStyle,
-    ) -> crate::text::TextStyle {
+        base: &crate::text::TextStylePatch,
+    ) -> crate::text::TextStylePatch {
         style::effective_text_style(self, node, base)
     }
     pub(crate) fn mark_structure(&mut self, node: NodeId) -> bool {

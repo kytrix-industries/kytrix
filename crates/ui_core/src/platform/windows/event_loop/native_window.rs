@@ -293,7 +293,7 @@ mod tests {
             windows::window::NativeWindow,
         },
         render::windows::display,
-        text::TextStyle,
+        text::TextStylePatch,
         window::{FrameOutcome, WindowOptions},
     };
 
@@ -425,7 +425,7 @@ mod tests {
         let node = {
             let window = app.window_mut(id).expect("窗口存在");
             let root = window.tree().root();
-            NodeBuilder::text("abc", TextStyle::new(px(16.0)))
+            NodeBuilder::text("abc", TextStylePatch::new(px(16.0)))
                 .build(window.tree_mut(), root)
                 .expect("文本节点")
         };

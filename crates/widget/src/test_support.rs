@@ -831,7 +831,7 @@ mod tests {
             style::StylePatch,
         },
         test_support::record::PrimitiveKind,
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
     };
     use ui_kit::theme::{appearance::Appearance, role::Role};
 
@@ -1241,7 +1241,7 @@ mod tests {
         let countdown = harness.app_mut().signal(0_u32);
         let label = harness.with_cx(|cx| {
             let root = cx.tree().root();
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(px(12.0)))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(12.0)))
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(20.0)))
                 .bind_text(move |read| {
                     let value = *read.read(&countdown);
@@ -1382,8 +1382,8 @@ mod tests {
                 geometry: mesh,
                 fill,
             });
-            let mut style = TextStyle::new(px(12.0));
-            style.color = text_color;
+            let mut style = TextStylePatch::new(px(12.0));
+            style.color = Some(text_color);
             assert!(
                 canvas.push_text(
                     TextContent::new("42", style),

@@ -18,7 +18,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -558,7 +558,7 @@ impl WidgetView for PredictionMarketWidget {
                 .build(cx.tree_mut(), slot)?;
             let text_theme = self.theme.clone();
             let text_language = language;
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(font_size))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(font_size))
                 .bind_text(move |read| {
                     let _language = read.read(&text_language);
                     let snapshot = read.read(&snapshots);
@@ -577,7 +577,7 @@ impl WidgetView for PredictionMarketWidget {
         }
         let omitted_language = language;
         let omitted_translate = translate;
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(font_size))
             .bind_text(move |read| {
                 let _language = read.read(&omitted_language);
                 let snapshot = read.read(&snapshots);
@@ -1496,7 +1496,7 @@ impl PredictionMarketWidget {
         let strip_text_theme = theme.clone();
         let strip_text_language = language_signal;
         let strip_text_translate = translate.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(px(11.0)))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(11.0)))
             .bind_text(move |read| {
                 let _language = read.read(&strip_text_language);
                 let region = read.read(&region_signal);
@@ -1561,7 +1561,7 @@ impl PredictionMarketWidget {
                 }
             })
             .build(cx.tree_mut(), status)?;
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(px(12.0)))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(12.0)))
             .bind_text(move |read| {
                 let _language = read.read(&status_text_language);
                 let region = read.read(&region_signal);

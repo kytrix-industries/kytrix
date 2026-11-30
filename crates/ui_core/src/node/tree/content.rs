@@ -266,7 +266,7 @@ pub(crate) fn set_text_shaped(
 fn test_shaped_for(content: &TextContent) -> std::sync::Arc<crate::text::shape::ShapedText> {
     std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
         content.text.clone(),
-        content.style.clone(),
+        crate::text::ResolvedTextStyle::resolve(&content.style),
     ))
 }
 
@@ -374,38 +374,37 @@ fn test_explicit_style(
     content: &TextContent,
     line: &crate::text::ShapedLine,
 ) -> std::sync::Arc<crate::text::ResolvedTextStyle> {
-    let mut style = crate::text::ResolvedTextStyle::new(&content.style, content.runs());
+    let base = crate::text::ResolvedTextStyle::resolve(&content.style);
     let mut runs: Vec<crate::text::ResolvedTextRun> = Vec::new();
     for shaped_line in &line.lines {
         for quad in &shaped_line.decorations {
-            runs.push(crate::text::ResolvedTextRun {
-                range: 0..0,
-                color: content.style.color,
-                decorations: crate::text::TextDecorations {
+            let mut style = base.clone();
+            style.runs = Box::new([]);
+            style.extras.get_or_insert_with(Box::default).decorations =
+                crate::text::TextDecorations {
                     underline: Some(crate::text::TextDecoration {
                         color: Some(quad.color),
                         thickness: quad.rect.size.height,
                     }),
                     strikethrough: None,
-                },
-                background: None,
-            });
+                };
+            runs.push(crate::text::ResolvedTextRun { range: 0..0, style });
         }
     }
     for shaped_line in &line.lines {
         for quad in &shaped_line.backgrounds {
-            runs.push(crate::text::ResolvedTextRun {
-                range: 0..0,
-                color: content.style.color,
-                decorations: crate::text::TextDecorations::default(),
-                background: Some(crate::text::TextBackground {
+            let mut style = base.clone();
+            style.runs = Box::new([]);
+            style.extras.get_or_insert_with(Box::default).background =
+                Some(crate::text::TextBackground {
                     color: quad.color,
                     corner_radius: quad.corner_radius,
                     padding_x: LogicalPx::ZERO,
-                }),
-            });
+                });
+            runs.push(crate::text::ResolvedTextRun { range: 0..0, style });
         }
     }
+    let mut style = base;
     style.runs = runs.into_boxed_slice();
     std::sync::Arc::new(style)
 }
@@ -439,7 +438,7 @@ fn install_test_slot(
     let layout_key = std::sync::Arc::new(crate::text::keys::LayoutKey::new(
         crate::text::keys::ShapeKey::new(content, 1),
         width,
-        &content.style,
+        &crate::text::ResolvedTextStyle::resolve(&content.style),
     ));
     let layout = std::sync::Arc::new(test_layout(std::sync::Arc::clone(&shaped), line));
     let closure = std::sync::Arc::clone(&shaped);
@@ -632,11 +631,8 @@ pub(crate) fn text_selection_rects(
         });
     };
     let shaped = slot.layout().shaped();
-    let Some(content) = tree.text_content(node) else {
-        return Err(EngineError::StaleNode { node });
-    };
     let width = expected_layout_width(tree, shaped, node);
-    Ok(shaped.selection_rects(width, content.style.alignment, anchor, focus))
+    Ok(shaped.selection_rects(width, shaped.style().alignment, anchor, focus))
 }
 
 pub(crate) fn text_caret_rect(
@@ -665,7 +661,7 @@ pub(crate) fn text_caret_rect(
     };
     let text = content.text.as_str();
     if shaped.text() != text
-        || !shaped.same_shaping_inputs(&content.style, content.runs())
+        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(EngineError::TextShape {
@@ -697,13 +693,13 @@ pub(crate) fn text_caret_rect(
         });
     }
 
-    let mut rect = shaped.caret_rect(expected_width, content.style.alignment, byte_index);
+    let mut rect = shaped.caret_rect(expected_width, shaped.style().alignment, byte_index);
     if rect.size.width <= LogicalPx::ZERO {
         rect.size.width = px(1.0);
     }
     if rect.size.height <= LogicalPx::ZERO {
-        let style_size = content.style.size.max(px(1.0));
-        let line_height = content.style.line_height.unwrap_or(1.0).max(0.0);
+        let style_size = shaped.style().size.max(px(1.0));
+        let line_height = shaped.style().line_height.unwrap_or(1.0).max(0.0);
         rect.size.height = (style_size * line_height).max(px(1.0));
     }
     Ok(rect)
@@ -748,7 +744,7 @@ pub(crate) fn text_byte_index_at(
     let shaped = slot.layout().shaped();
     if !slot.laid()
         || shaped.text() != content.text.as_str()
-        || !shaped.same_shaping_inputs(&content.style, content.runs())
+        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(EngineError::StaleNode { node });
@@ -757,7 +753,7 @@ pub(crate) fn text_byte_index_at(
     if slot.laid_width_bits() != width.value().to_bits() {
         return Err(EngineError::StaleNode { node });
     }
-    Ok(shaped.byte_index_at(width, content.style.alignment, local_point))
+    Ok(shaped.byte_index_at(width, shaped.style().alignment, local_point))
 }
 
 pub(crate) fn invalidate_text_line(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -2060,7 +2056,7 @@ mod tests {
     use crate::{
         math::{LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
     };
 
     fn text_tree(count: usize) -> (NodeTree, Vec<NodeId>) {
@@ -2068,7 +2064,7 @@ mod tests {
         let root = tree.root();
         let mut nodes = Vec::with_capacity(count);
         for index in 0..count {
-            let node = NodeBuilder::text(format!("t{index}"), TextStyle::new(px(12.0)))
+            let node = NodeBuilder::text(format!("t{index}"), TextStylePatch::new(px(12.0)))
                 .build(&mut tree, root)
                 .expect("text node");
             nodes.push(node);
@@ -2102,7 +2098,7 @@ mod tests {
         assert_eq!(tree.text_layout_dirty_len(), 0);
 
         let node = nodes[0];
-        let content = TextContent::new("changed", TextStyle::new(px(12.0)));
+        let content = TextContent::new("changed", TextStylePatch::new(px(12.0)));
         assert!(tree.set_text_content(node, content));
         assert_eq!(
             tree.text_dirty_len(),
@@ -2149,23 +2145,24 @@ mod tests {
     fn a_text_slot_without_a_laid_layout_is_not_drawable() {
         let mut tree = NodeTree::new();
         let root = tree.root();
-        let node = crate::node::builder::NodeBuilder::text("slot state", TextStyle::new(px(16.0)))
-            .build(&mut tree, root)
-            .expect("挂载成功");
+        let node =
+            crate::node::builder::NodeBuilder::text("slot state", TextStylePatch::new(px(16.0)))
+                .build(&mut tree, root)
+                .expect("挂载成功");
         let shaped = std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
             smol_str::SmolStr::new_static("slot state"),
-            TextStyle::new(px(16.0)),
+            crate::text::ResolvedTextStyle::resolve(&TextStylePatch::new(px(16.0))),
         ));
         let key = crate::text::keys::ShapeKey::new(
-            &TextContent::new("slot state", TextStyle::new(px(16.0))),
+            &TextContent::new("slot state", TextStylePatch::new(px(16.0))),
             1,
         );
         let layout_key = std::sync::Arc::new(crate::text::keys::LayoutKey::new(
             key,
             px(100.0),
-            &TextStyle::new(px(16.0)),
+            &crate::text::ResolvedTextStyle::resolve(&TextStylePatch::new(px(16.0))),
         ));
-        let style = crate::text::ResolvedTextStyle::new(&TextStyle::new(px(16.0)), &[]);
+        let style = crate::text::ResolvedTextStyle::new(&TextStylePatch::new(px(16.0)), &[]);
         assert!(tree.set_text_shaped(
             node,
             shaped,

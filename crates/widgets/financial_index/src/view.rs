@@ -21,7 +21,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{primitive::Border, style::StylePatch, style_builder::StyleBuilder},
-    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::{TextAlign, TextOverflow, TextStylePatch, TextWrap},
 };
 use ui_kit::{
     kit::{
@@ -1523,9 +1523,9 @@ impl TableCellSink {
         let name_rows = rows;
         let name_language = language;
         let name_theme = theme.clone();
-        let mut name_style = TextStyle::new(self.font_size);
-        name_style.wrap = TextWrap::NoWrap;
-        name_style.overflow = TextOverflow::Ellipsis;
+        let mut name_style = TextStylePatch::new(self.font_size);
+        name_style.wrap = Some(TextWrap::NoWrap);
+        name_style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), name_style)
             .style(StyleBuilder::new().flex_1().min_width_0().build())
             .bind_text(move |read| {
@@ -1541,24 +1541,27 @@ impl TableCellSink {
             .build(tree, cell)?;
 
         let note_theme = theme;
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.small_font_size))
-            .style(StyleBuilder::new().flex_none().min_width_0().build())
-            .bind_text(move |read| {
-                let rows = read.read(&rows);
-                let busy = *read.read(&busy);
-                match rows.get(row).and_then(|row| row.quote) {
-                    Some(quote) if !quote.is_trading => {
-                        t_smol!(translate, "widget.financial_index.market_closed")
-                    }
-                    Some(_) => SmolStr::default(),
-                    None => pending_text(busy, &translate),
+        NodeBuilder::text(
+            SmolStr::default(),
+            TextStylePatch::new(self.small_font_size),
+        )
+        .style(StyleBuilder::new().flex_none().min_width_0().build())
+        .bind_text(move |read| {
+            let rows = read.read(&rows);
+            let busy = *read.read(&busy);
+            match rows.get(row).and_then(|row| row.quote) {
+                Some(quote) if !quote.is_trading => {
+                    t_smol!(translate, "widget.financial_index.market_closed")
                 }
-            })
-            .bind_style(move |read| StylePatch {
-                foreground: Some(note_theme.role(read, Role::FgMuted)),
-                ..StylePatch::default()
-            })
-            .build(tree, cell)?;
+                Some(_) => SmolStr::default(),
+                None => pending_text(busy, &translate),
+            }
+        })
+        .bind_style(move |read| StylePatch {
+            foreground: Some(note_theme.role(read, Role::FgMuted)),
+            ..StylePatch::default()
+        })
+        .build(tree, cell)?;
         Ok(())
     }
 
@@ -1572,9 +1575,9 @@ impl TableCellSink {
         let busy = self.busy;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        let mut style = TextStyle::new(self.font_size);
-        style.wrap = TextWrap::NoWrap;
-        style.overflow = TextOverflow::Ellipsis;
+        let mut style = TextStylePatch::new(self.font_size);
+        style.wrap = Some(TextWrap::NoWrap);
+        style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), style)
             .bind_text(move |read| {
                 let rows = read.read(&rows);
@@ -1623,9 +1626,9 @@ impl TableCellSink {
     ) -> Result<(), EngineError> {
         let rows = self.rows;
         let theme = self.theme.clone();
-        let mut style = TextStyle::new(self.font_size);
-        style.wrap = TextWrap::NoWrap;
-        style.overflow = TextOverflow::Ellipsis;
+        let mut style = TextStylePatch::new(self.font_size);
+        style.wrap = Some(TextWrap::NoWrap);
+        style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), style)
             .bind_text(move |read| {
                 let rows = read.read(&rows);
@@ -1772,10 +1775,10 @@ impl GridSink {
         let rows = self.rows;
         let language = self.language;
         let theme = self.theme.clone();
-        let mut style = TextStyle::new(self.font_size);
-        style.alignment = TextAlign::Center;
-        style.wrap = TextWrap::NoWrap;
-        style.overflow = TextOverflow::Ellipsis;
+        let mut style = TextStylePatch::new(self.font_size);
+        style.alignment = Some(TextAlign::Center);
+        style.wrap = Some(TextWrap::NoWrap);
+        style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), style)
             .style(StyleBuilder::new().width_full().min_width_0().build())
             .bind_text(move |read| {
@@ -1800,11 +1803,11 @@ impl GridSink {
     ) -> Result<(), EngineError> {
         let rows = self.rows;
         let theme = self.theme.clone();
-        let mut style = TextStyle::new(self.large_font_size);
-        style.alignment = TextAlign::Center;
-        style.weight = 700;
-        style.wrap = TextWrap::NoWrap;
-        style.overflow = TextOverflow::Ellipsis;
+        let mut style = TextStylePatch::new(self.large_font_size);
+        style.alignment = Some(TextAlign::Center);
+        style.weight = Some(700);
+        style.wrap = Some(TextWrap::NoWrap);
+        style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), style)
             .style(
                 StyleBuilder::new()
@@ -1852,10 +1855,10 @@ impl GridSink {
 
         let percent_rows = self.rows;
         let percent_theme = self.theme.clone();
-        let mut percent_style = TextStyle::new(self.font_size);
-        percent_style.alignment = TextAlign::Center;
-        percent_style.wrap = TextWrap::NoWrap;
-        percent_style.overflow = TextOverflow::Ellipsis;
+        let mut percent_style = TextStylePatch::new(self.font_size);
+        percent_style.alignment = Some(TextAlign::Center);
+        percent_style.wrap = Some(TextWrap::NoWrap);
+        percent_style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), percent_style)
             .style(StyleBuilder::new().flex_1().min_width_0().build())
             .bind_text(move |read| {
@@ -1878,10 +1881,10 @@ impl GridSink {
         let closed_rows = self.rows;
         let closed_theme = self.theme.clone();
         let translate = self.translate.clone();
-        let mut closed_style = TextStyle::new(self.font_size);
-        closed_style.alignment = TextAlign::Center;
-        closed_style.wrap = TextWrap::NoWrap;
-        closed_style.overflow = TextOverflow::Ellipsis;
+        let mut closed_style = TextStylePatch::new(self.font_size);
+        closed_style.alignment = Some(TextAlign::Center);
+        closed_style.wrap = Some(TextWrap::NoWrap);
+        closed_style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), closed_style)
             .style(StyleBuilder::new().flex_none().min_width_0().build())
             .bind_text(move |read| {
@@ -1901,10 +1904,10 @@ impl GridSink {
 
         let change_rows = self.rows;
         let change_theme = self.theme.clone();
-        let mut change_style = TextStyle::new(self.font_size);
-        change_style.alignment = TextAlign::Center;
-        change_style.wrap = TextWrap::NoWrap;
-        change_style.overflow = TextOverflow::Ellipsis;
+        let mut change_style = TextStylePatch::new(self.font_size);
+        change_style.alignment = Some(TextAlign::Center);
+        change_style.wrap = Some(TextWrap::NoWrap);
+        change_style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), change_style)
             .style(StyleBuilder::new().flex_1().min_width_0().build())
             .bind_text(move |read| {

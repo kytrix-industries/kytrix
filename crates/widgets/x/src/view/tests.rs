@@ -1750,7 +1750,15 @@ fn a_link_should_be_drawn_in_the_brand_colour() {
 
 fn run_colours(harness: &WidgetTestApp, node: NodeId) -> Vec<ui_core::paint::color::Color> {
     match harness.tree().get(node).expect("the text node").kind() {
-        NodeKind::Text(content) => content.runs().iter().map(|run| run.style.color).collect(),
+        NodeKind::Text(content) => content
+            .runs()
+            .iter()
+            .map(|run| {
+                run.style
+                    .color
+                    .expect("link runs declare an explicit colour")
+            })
+            .collect(),
         other => panic!("expected a text node, found {other:?}"),
     }
 }

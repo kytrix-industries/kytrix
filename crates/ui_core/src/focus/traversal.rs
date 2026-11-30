@@ -725,10 +725,10 @@ mod tests {
             disabled: false,
             max_length: None,
             submit: None,
-            text_style: crate::text::TextStyle::new(crate::math::px(16.0)),
+            text_style: crate::text::TextStylePatch::new(crate::math::px(16.0)),
             caret_color: crate::paint::color::Color::BLACK,
             selection_color: crate::paint::color::Color::BLACK,
-            placeholder_color: crate::paint::color::Color::BLACK,
+            placeholder_color: Some(crate::paint::color::Color::BLACK),
             composition_color: crate::paint::color::Color::BLACK,
         })
         .build(window.tree_mut(), root)

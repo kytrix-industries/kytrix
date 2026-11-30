@@ -24,7 +24,7 @@ use ui_core::{
         style_builder::{PaintBuilder, StyleBuilder},
     },
     popup::{InitialFocus, RestoreFocus},
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -349,7 +349,7 @@ impl TabBar {
             let label_bind = tab.clone();
             let size = inner.options.size;
             let tab_node = tab.build(app, window, row, move |app, window, parent| {
-                let text_style = TextStyle::new(size.text_size())
+                let text_style = TextStylePatch::new(size.text_size())
                     .with_wrap(TextWrap::NoWrap)
                     .with_overflow(TextOverflow::Ellipsis, 1);
                 let text = NodeBuilder::text(label, text_style)
@@ -1127,9 +1127,9 @@ mod tests {
             };
             (text, style)
         };
-        assert_eq!(text_style.wrap, TextWrap::NoWrap);
-        assert_eq!(text_style.overflow, TextOverflow::Ellipsis);
-        assert_eq!(text_style.max_lines, 1);
+        assert_eq!(text_style.wrap, Some(TextWrap::NoWrap));
+        assert_eq!(text_style.overflow, Some(TextOverflow::Ellipsis));
+        assert_eq!(text_style.max_lines, Some(1));
         let text_bounds = app.probe().bounds(text).expect("text bounds");
         assert!(
             text_bounds.size.width < bounds.size.width,

@@ -3,7 +3,7 @@ use ui_core::{
     math::px,
     node::{builder::NodeBuilder, dependency::ReadCtx, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 
 use crate::{
@@ -57,7 +57,8 @@ impl EmptyState {
             .style(style)
             .build(tree, parent)?;
         let theme = self.theme.clone();
-        let mut text = NodeBuilder::text(self.text.initial_text(), TextStyle::new(px(TEXT_SIZE)));
+        let mut text =
+            NodeBuilder::text(self.text.initial_text(), TextStylePatch::new(px(TEXT_SIZE)));
         if self.text.is_bound() {
             let label = self.text.clone();
             text = text.bind_text(move |cx| label.read(cx));
@@ -119,7 +120,7 @@ mod tests {
         match tree.get(children[0]).expect("text").kind() {
             NodeKind::Text(content) => {
                 assert_eq!(content.text, "No trades yet");
-                assert_eq!(content.style.size, px(14.0));
+                assert_eq!(content.style.size, Some(px(14.0)));
             }
             other => panic!("expected Text, got {other:?}"),
         }

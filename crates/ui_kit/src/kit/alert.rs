@@ -20,7 +20,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
     window::WindowId,
 };
 
@@ -212,9 +212,9 @@ impl AlertBuilder {
         )?;
         let title_theme = title_color;
         NodeBuilder::text(self.title.clone(), {
-            let mut style = TextStyle::new(px(20.0));
-            style.weight = 700;
-            style.alignment = TextAlign::Center;
+            let mut style = TextStylePatch::new(px(20.0));
+            style.weight = Some(700);
+            style.alignment = Some(TextAlign::Center);
             style
         })
         .bind_style(move |cx| StylePatch {
@@ -228,7 +228,7 @@ impl AlertBuilder {
             root,
         )?;
         let msg_theme = message_color;
-        NodeBuilder::text(self.message.clone(), TextStyle::new(px(16.0)))
+        NodeBuilder::text(self.message.clone(), TextStylePatch::new(px(16.0)))
             .bind_style(move |cx| StylePatch {
                 foreground: Some(msg_theme.role(cx, Role::FgDefault)),
                 ..StylePatch::default()
@@ -257,7 +257,7 @@ impl AlertBuilder {
             );
             input.install(app)?;
             let error_theme = theme.clone();
-            NodeBuilder::text("", TextStyle::new(px(14.0)))
+            NodeBuilder::text("", TextStylePatch::new(px(14.0)))
                 .bind_text(move |cx| cx.read(&error).clone().unwrap_or_else(SmolStr::default))
                 .bind_style(move |cx| {
                     let visible = cx.read(&error).is_some();
@@ -616,7 +616,7 @@ mod tests {
             .expect("message");
         match tree.get(message).expect("message").kind() {
             NodeKind::Text(content) => {
-                assert_eq!(content.style.size, px(16.0), "消息继承旧 16 px 字号")
+                assert_eq!(content.style.size, Some(px(16.0)), "消息继承旧 16 px 字号")
             }
             other => panic!("expected Text, got {other:?}"),
         }
@@ -880,7 +880,9 @@ mod tests {
             "错误出现后错误行可见"
         );
         match tree.get(error).expect("error").kind() {
-            NodeKind::Text(content) => assert_eq!(content.style.size, px(14.0), "错误行字号 14 px"),
+            NodeKind::Text(content) => {
+                assert_eq!(content.style.size, Some(px(14.0)), "错误行字号 14 px")
+            }
             other => panic!("expected Text, got {other:?}"),
         }
         let danger = Theme::of(Appearance::Light).role(Role::StatusDangerBase);

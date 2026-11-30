@@ -9,7 +9,7 @@ use ui_core::{
         geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
         primitive::{ClipRect, GeometryDraw, Quad, QuadPaint},
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::theme::{resolved::Theme, role::Role};
 
@@ -143,7 +143,7 @@ fn widest_label_width(
     app: &mut App,
     scale: &AxisScale,
     title: Option<&str>,
-    style: &TextStyle,
+    style: &TextStylePatch,
 ) -> LogicalPx {
     scale
         .ticks
@@ -476,7 +476,7 @@ impl PaintContext<'_> {
         width: LogicalPx,
         y: LogicalPx,
         align: Align,
-        style: &TextStyle,
+        style: &TextStylePatch,
     ) {
         if width <= LogicalPx::ZERO {
             return;
@@ -490,7 +490,7 @@ impl PaintContext<'_> {
         let _ = canvas.push_text(content, LogicalPoint::new(origin_x, y));
     }
 
-    fn width(&mut self, text: &str, style: &TextStyle) -> LogicalPx {
+    fn width(&mut self, text: &str, style: &TextStylePatch) -> LogicalPx {
         self.text.width(self.app, text, style)
     }
 }
@@ -584,7 +584,7 @@ fn paint_value_axis(
     side: AxisSide,
     frame: &Frame<'_>,
     context: &mut PaintContext<'_>,
-    style: &TextStyle,
+    style: &TextStylePatch,
 ) {
     let layout = frame.layout;
     let axis = match side {

@@ -22,7 +22,7 @@ use ui_core::{
     math::LogicalPx,
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::{
     kit::{
@@ -168,7 +168,7 @@ fn build_cell(
     theme: &ThemeHandle,
     font_size: LogicalPx,
 ) {
-    let text = NodeBuilder::text(SmolStr::default(), TextStyle::new(font_size));
+    let text = NodeBuilder::text(SmolStr::default(), TextStylePatch::new(font_size));
 
     let text = match column {
         0 | 1 => {

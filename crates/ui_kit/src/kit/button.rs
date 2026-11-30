@@ -10,7 +10,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::style::StylePatch,
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -279,7 +279,7 @@ impl Button {
                     .window_mut(window)
                     .ok_or(EngineError::UnknownWindow { window })?
                     .tree_mut();
-                let label_node = NodeBuilder::text(text, TextStyle::new(size.text_size()))
+                let label_node = NodeBuilder::text(text, TextStylePatch::new(size.text_size()))
                     .bind_style(move |cx| StylePatch {
                         foreground: Some(for_text.foreground_color(cx)),
                         ..StylePatch::default()
@@ -478,7 +478,7 @@ mod tests {
                 assert_eq!(content.text, "Save");
                 assert_eq!(
                     content.style.size,
-                    crate::kit::size::UnifiedSize::Large.text_size()
+                    Some(crate::kit::size::UnifiedSize::Large.text_size())
                 );
             }
             other => panic!("expected Text, got {other:?}"),

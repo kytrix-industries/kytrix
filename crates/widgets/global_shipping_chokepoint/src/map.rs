@@ -15,7 +15,7 @@ use ui_core::{
         primitive::{Border, ClipRect, GeometryDraw, Quad, QuadPaint},
         style_builder::StyleBuilder,
     },
-    text::{TextContent, TextSlant, TextStyle},
+    text::{TextContent, TextSlant, TextStylePatch},
 };
 use ui_kit::kit::size::UnifiedSize;
 use widget::cx::WidgetCx;
@@ -136,7 +136,7 @@ struct PaintedKey {
 
 struct CachedText {
     text: SmolStr,
-    style: TextStyle,
+    style: TextStylePatch,
     width: LogicalPx,
 }
 
@@ -151,21 +151,21 @@ impl MapTextCache {
         }
     }
 
-    fn content(&mut self, app: &mut App, text: &str, style: &TextStyle) -> TextContent {
+    fn content(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> TextContent {
         let entry = self.cached(app, text, style);
         TextContent::new(entry.text.clone(), entry.style.clone())
     }
 
-    fn width(&mut self, app: &mut App, text: &str, style: &TextStyle) -> LogicalPx {
+    fn width(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> LogicalPx {
         self.cached(app, text, style).width
     }
 
-    fn height(&mut self, app: &mut App, style: &TextStyle) -> LogicalPx {
+    fn height(&mut self, app: &mut App, style: &TextStylePatch) -> LogicalPx {
         let content = self.content(app, "X", style);
         app.measure_text(&content, None).height
     }
 
-    fn cached(&mut self, app: &mut App, text: &str, style: &TextStyle) -> &CachedText {
+    fn cached(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> &CachedText {
         let index = match self
             .entries
             .iter()
@@ -501,7 +501,7 @@ impl MapCanvas {
             let width = self.text.width(app, &text, &style);
             let origin = LogicalPoint::new(
                 px(label.at[0]) - width / 2.0,
-                px(label.at[1]) - style.size / 2.0,
+                px(label.at[1]) - style.size.expect("map labels declare a font size") / 2.0,
             );
             if matches!(label.kind, LabelKind::Country | LabelKind::City) {
                 let halo = halo_style(label.kind, colors);
@@ -978,31 +978,31 @@ fn register_mesh(app: &mut App, mesh: &Mesh) -> Option<GeometryId> {
     }
 }
 
-fn label_style(kind: LabelKind, colors: MapColors) -> TextStyle {
+fn label_style(kind: LabelKind, colors: MapColors) -> TextStylePatch {
     let size = match kind {
         LabelKind::Country => COUNTRY_LABEL_TEXT_SIZE,
         LabelKind::City => CITY_LABEL_TEXT_SIZE,
         LabelKind::Water => water_label_text_size(),
     };
-    let mut style = TextStyle::new(size);
-    style.weight = match kind {
+    let mut style = TextStylePatch::new(size);
+    style.weight = Some(match kind {
         LabelKind::Country => 700,
         LabelKind::City | LabelKind::Water => 400,
-    };
-    style.slant = match kind {
+    });
+    style.slant = Some(match kind {
         LabelKind::Country | LabelKind::Water => TextSlant::Italic,
         LabelKind::City => TextSlant::Normal,
-    };
-    style.color = match kind {
+    });
+    style.color = Some(match kind {
         LabelKind::Country | LabelKind::City => colors.text,
         LabelKind::Water => colors.muted,
-    };
+    });
     style
 }
 
-fn halo_style(kind: LabelKind, colors: MapColors) -> TextStyle {
+fn halo_style(kind: LabelKind, colors: MapColors) -> TextStylePatch {
     let mut style = label_style(kind, colors);
-    style.color = colors.halo;
+    style.color = Some(colors.halo);
     style
 }
 
@@ -1035,7 +1035,7 @@ fn placed_labels(
                 (label.key, label_kind_index(kind)),
                 LabelSize {
                     width: width.value(),
-                    height: style.size.value(),
+                    height: style.size.expect("map labels declare a font size").value(),
                 },
             );
         }
@@ -1063,13 +1063,18 @@ fn credit_origin(rect: LogicalRect) -> LogicalPoint {
     LogicalPoint::new(rect.origin.x, rect.origin.y)
 }
 
-fn width_of(text: &str, style: &TextStyle, app: &mut App, cache: &mut MapTextCache) -> LogicalPx {
+fn width_of(
+    text: &str,
+    style: &TextStylePatch,
+    app: &mut App,
+    cache: &mut MapTextCache,
+) -> LogicalPx {
     cache.width(app, text, style)
 }
 
-fn small_style(color: Color) -> TextStyle {
-    let mut style = TextStyle::new(UnifiedSize::Small.text_size());
-    style.color = color;
+fn small_style(color: Color) -> TextStylePatch {
+    let mut style = TextStylePatch::new(UnifiedSize::Small.text_size());
+    style.color = Some(color);
     style.line_height = Some(CARD_LINE_RHYTHM);
     style
 }
@@ -1097,7 +1102,7 @@ fn push_line(
     canvas: &mut Canvas,
     text: &str,
     origin: LogicalPoint,
-    style: &TextStyle,
+    style: &TextStylePatch,
 ) {
     let content = cache.content(app, text, style);
     let _ = canvas.push_text(content, origin);
@@ -1574,7 +1579,7 @@ mod tests {
             .text
             .entries
             .iter()
-            .filter(|entry| entry.style.color == colors.halo)
+            .filter(|entry| entry.style.color == Some(colors.halo))
             .collect::<Vec<_>>();
         assert!(
             !halo_lines.is_empty(),
@@ -1587,7 +1592,7 @@ mod tests {
                     .text
                     .entries
                     .iter()
-                    .any(|entry| entry.text == halo.text && entry.style.color == colors.text),
+                    .any(|entry| entry.text == halo.text && entry.style.color == Some(colors.text)),
                 "{} is drawn under its halo",
                 halo.text
             );

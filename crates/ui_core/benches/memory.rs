@@ -15,7 +15,7 @@ use ui_core::{
     math::{LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
     perf::memory::{CountingAllocator, MemoryReport, TypeSize, text_slot_bytes, type_sizes},
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowOptions,
 };
 
@@ -387,7 +387,7 @@ fn mount_repeat_text(tree: &mut NodeTree, root: NodeId, count: usize) -> NodeId 
     for index in 0..count {
         let node = NodeBuilder::text(
             SmolStr::new_static("Kytrix benchmark 0123"),
-            TextStyle::new(px(13.0)),
+            TextStylePatch::new(px(13.0)),
         )
         .layout_override(inv::fixtures::cell(index))
         .build(tree, root)
@@ -403,7 +403,7 @@ fn mount_unique_text(tree: &mut NodeTree, root: NodeId, count: usize) -> NodeId 
     let mut first = None;
     for index in 0..count {
         let content = SmolStr::from(format!("Kytrix benchmark {index:04}"));
-        let node = NodeBuilder::text(content, TextStyle::new(px(13.0)))
+        let node = NodeBuilder::text(content, TextStylePatch::new(px(13.0)))
             .layout_override(inv::fixtures::cell(index))
             .build(tree, root)
             .expect("unique text mounts");

@@ -28,7 +28,7 @@ use ui_core::{
         Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation, PopupSpec, PopupTier,
         RestoreFocus, ScrimSpec,
     },
-    text::{FontStack, TextStyle, TextWrap},
+    text::{FontStack, TextStylePatch, TextWrap},
 };
 #[global_allocator]
 static ALLOCATOR: alloc::BenchAllocator = alloc::BenchAllocator::new();
@@ -51,8 +51,8 @@ fn color(rgba: [u8; 4]) -> Color {
 fn rect(x: f32, y: f32, width: f32, height: f32) -> LogicalRect {
     LogicalRect::new(px(x), px(y), px(width), px(height))
 }
-fn text_style(size: f32) -> TextStyle {
-    TextStyle::new(px(size)).with_wrap(TextWrap::NoWrap)
+fn text_style(size: f32) -> TextStylePatch {
+    TextStylePatch::new(px(size)).with_wrap(TextWrap::NoWrap)
 }
 fn painted(fixture: &mut Fixture, parent: NodeId, frame: LogicalRect, fill: Color) -> NodeId {
     NodeBuilder::boxed()

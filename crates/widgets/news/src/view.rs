@@ -11,7 +11,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextOverflow, TextStyle},
+    text::{TextOverflow, TextStylePatch},
 };
 use ui_kit::{
     kit::{
@@ -908,9 +908,9 @@ fn build_title(
     items: Signal<NewsSnapshot>,
     theme: ThemeHandle,
 ) -> Result<(), EngineError> {
-    let mut style = TextStyle::new(ROW_TEXT_SIZE.text_size());
-    style.max_lines = 1;
-    style.overflow = TextOverflow::Ellipsis;
+    let mut style = TextStylePatch::new(ROW_TEXT_SIZE.text_size());
+    style.max_lines = Some(1);
+    style.overflow = Some(TextOverflow::Ellipsis);
     NodeBuilder::text(SmolStr::default(), style)
         .style(StyleBuilder::new().flex_1().min_width_0().build())
         .bind_text(move |read| {
@@ -940,7 +940,7 @@ fn build_time(
 ) -> Result<(), EngineError> {
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(ROW_TIME_SIZE.text_size()),
+        TextStylePatch::new(ROW_TIME_SIZE.text_size()),
     )
     .style(StyleBuilder::new().flex_none().build())
     .bind_text(move |read| {
@@ -970,7 +970,7 @@ fn build_content(
 ) -> Result<(), EngineError> {
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(ROW_TEXT_SIZE.text_size()),
+        TextStylePatch::new(ROW_TEXT_SIZE.text_size()),
     )
     .style(StyleBuilder::new().min_width_0().build())
     .bind_text(move |read| {

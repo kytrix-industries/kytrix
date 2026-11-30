@@ -63,7 +63,7 @@ use crate::{
     },
     text::{
         FontStack, FontStackStatus, TextContent, TextDiagnostic, TextLayoutReport, TextPassReport,
-        TextStyle, atlas::GlyphAtlasPages, context::TextContext, raster::GlyphRasterizer,
+        TextStylePatch, atlas::GlyphAtlasPages, context::TextContext, raster::GlyphRasterizer,
     },
     window::{FrameOutcome, FramePresentation, FrameTicket, Window, WindowId, WindowOptions},
 };
@@ -2017,7 +2017,7 @@ impl App {
         &self,
         window: WindowId,
         node: NodeId,
-    ) -> Result<Color, EngineError> {
+    ) -> Result<Option<Color>, EngineError> {
         crate::text_edit::placeholder_color(self, window, node)
     }
 
@@ -2104,7 +2104,7 @@ impl App {
         &mut self,
         window: WindowId,
         node: NodeId,
-        style: TextStyle,
+        style: TextStylePatch,
     ) -> Result<bool, EngineError> {
         crate::text_edit::set_text_style(self, window, node, style)
     }

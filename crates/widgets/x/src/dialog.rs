@@ -25,7 +25,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{color::Color, style::StylePatch, style_builder::StyleBuilder},
-    text::{TextAlign, TextOverflow, TextStyle},
+    text::{TextAlign, TextOverflow, TextStylePatch},
     window::WindowId,
 };
 use ui_kit::{
@@ -2060,7 +2060,7 @@ impl DialogState {
         build_node(app, window, parent, |tree, parent| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(title_size).with_overflow(TextOverflow::Ellipsis, 1),
+                TextStylePatch::new(title_size).with_overflow(TextOverflow::Ellipsis, 1),
             )
             .id(format_smolstr!("{key}:heading"))
             .style(StyleBuilder::new().flex_1().min_width_0().build())
@@ -2489,7 +2489,7 @@ fn build_account_row(
             let theme = rows.theme.clone();
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(UnifiedSize::Medium.text_size())
+                TextStylePatch::new(UnifiedSize::Medium.text_size())
                     .with_weight(600)
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
@@ -2509,7 +2509,7 @@ fn build_account_row(
             let language = rows.language;
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(UnifiedSize::Small.text_size())
+                TextStylePatch::new(UnifiedSize::Small.text_size())
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
             .id(format_smolstr!("{key}:row:{index}:pending-status"))
@@ -2529,7 +2529,7 @@ fn build_account_row(
             let language = rows.language;
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(UnifiedSize::Small.text_size())
+                TextStylePatch::new(UnifiedSize::Small.text_size())
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
             .id(format_smolstr!("{key}:row:{index}:id"))
@@ -2647,7 +2647,8 @@ fn build_result_row(
         let language = rows.language;
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()).with_overflow(TextOverflow::Ellipsis, 1),
+            TextStylePatch::new(UnifiedSize::Small.text_size())
+                .with_overflow(TextOverflow::Ellipsis, 1),
         )
         .id(format_smolstr!("{key}:row:{index}:followers"))
         .style(StyleBuilder::new().min_width_0().build())
@@ -2731,7 +2732,7 @@ fn profile_line(
 
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(UnifiedSize::Medium.text_size())
+        TextStylePatch::new(UnifiedSize::Medium.text_size())
             .with_weight(600)
             .with_overflow(TextOverflow::Ellipsis, 1),
     )
@@ -2756,7 +2757,8 @@ fn profile_line(
         let protected_translate = translate.clone();
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()).with_overflow(TextOverflow::Ellipsis, 1),
+            TextStylePatch::new(UnifiedSize::Small.text_size())
+                .with_overflow(TextOverflow::Ellipsis, 1),
         )
         .id(format_smolstr!("{key}:row:{index}:protected"))
         .style(StyleBuilder::new().flex_none().build())
@@ -2770,7 +2772,8 @@ fn profile_line(
 
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(UnifiedSize::Small.text_size()).with_overflow(TextOverflow::Ellipsis, 1),
+        TextStylePatch::new(UnifiedSize::Small.text_size())
+            .with_overflow(TextOverflow::Ellipsis, 1),
     )
     .id(format_smolstr!("{key}:row:{index}:handle"))
     .style(StyleBuilder::new().min_width_0().flex_1().build())
@@ -2789,7 +2792,8 @@ fn build_description(
 ) -> Result<(), EngineError> {
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(UnifiedSize::Small.text_size()).with_overflow(TextOverflow::Ellipsis, 1),
+        TextStylePatch::new(UnifiedSize::Small.text_size())
+            .with_overflow(TextOverflow::Ellipsis, 1),
     )
     .id(id)
     .style(StyleBuilder::new().min_width_0().build())
@@ -2870,9 +2874,9 @@ fn build_avatar(
                 ..A11yOverride::default()
             })
             .build(tree, parent)?;
-        let mut text_style = TextStyle::new(UnifiedSize::Small.text_size());
-        text_style.alignment = TextAlign::Center;
-        text_style.color = Color::WHITE;
+        let mut text_style = TextStylePatch::new(UnifiedSize::Small.text_size());
+        text_style.alignment = Some(TextAlign::Center);
+        text_style.color = Some(Color::WHITE);
         NodeBuilder::text(SmolStr::new_static("@"), text_style)
             .style(StyleBuilder::new().size_full().build())
             .bind_style(themed_foreground(theme.clone(), Role::FgMuted))
@@ -2966,7 +2970,7 @@ fn sentence_node(
     build_node(app, window, parent, |tree, parent| {
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(text_size).with_overflow(TextOverflow::Ellipsis, 2),
+            TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 2),
         )
         .id(id)
         .style(

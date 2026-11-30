@@ -5,7 +5,7 @@ use ui_core::{
     app::App,
     math::LogicalPx,
     paint::color::Color,
-    text::{TextAlign, TextContent, TextStyle},
+    text::{TextAlign, TextContent, TextStylePatch},
 };
 use ui_kit::kit::format::group_digits;
 
@@ -16,7 +16,7 @@ pub(crate) const NOT_A_READING: SmolStr = SmolStr::new_static("--");
 
 struct CachedText {
     text: SmolStr,
-    style: TextStyle,
+    style: TextStylePatch,
     width: LogicalPx,
 }
 
@@ -37,17 +37,22 @@ impl ChartTextCache {
         &mut self,
         app: &mut App,
         text: &str,
-        style: &TextStyle,
+        style: &TextStylePatch,
     ) -> (TextContent, LogicalPx) {
         let width = self.width(app, text, style);
         (TextContent::new(text, style.clone()), width)
     }
 
     #[cfg(test)]
-    pub(crate) fn content(&mut self, app: &mut App, text: &str, style: &TextStyle) -> TextContent {
+    pub(crate) fn content(
+        &mut self,
+        app: &mut App,
+        text: &str,
+        style: &TextStylePatch,
+    ) -> TextContent {
         self.line(app, text, style).0
     }
-    pub(crate) fn width(&mut self, app: &mut App, text: &str, style: &TextStyle) -> LogicalPx {
+    pub(crate) fn width(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> LogicalPx {
         if let Some(index) = self
             .entries
             .iter()
@@ -73,11 +78,15 @@ impl ChartTextCache {
     }
 }
 
-pub(crate) fn label_style(font_size: LogicalPx, line_height: LogicalPx, color: Color) -> TextStyle {
-    let mut style = TextStyle::new(font_size);
-    style.color = color;
+pub(crate) fn label_style(
+    font_size: LogicalPx,
+    line_height: LogicalPx,
+    color: Color,
+) -> TextStylePatch {
+    let mut style = TextStylePatch::new(font_size);
+    style.color = Some(color);
     style.line_height = Some(line_height / font_size);
-    style.alignment = TextAlign::Left;
+    style.alignment = Some(TextAlign::Left);
     style
 }
 

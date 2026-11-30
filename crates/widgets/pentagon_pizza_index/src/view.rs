@@ -20,7 +20,7 @@ use ui_core::{
         style::{PaintSpec, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -595,8 +595,8 @@ impl PentagonPizzaIndexWidget {
         let language = cx.language();
         let translate = cx.translate().clone();
         let theme = cx.theme().clone();
-        let mut style = TextStyle::new(UnifiedSize::Medium.text_size());
-        style.weight = LEVEL_NUMBER_WEIGHT;
+        let mut style = TextStylePatch::new(UnifiedSize::Medium.text_size());
+        style.weight = Some(LEVEL_NUMBER_WEIGHT);
         NodeBuilder::text(SmolStr::default(), style)
             .id("TEST_PENTAGON_PIZZA_INDEX_NUMBER")
             .bind_text(move |read| {
@@ -627,8 +627,8 @@ impl PentagonPizzaIndexWidget {
         let language = cx.language();
         let translate = cx.translate().clone();
         let theme = cx.theme().clone();
-        let mut style = TextStyle::new(px(LEVEL_NAME_SIZE));
-        style.weight = LEVEL_NAME_WEIGHT;
+        let mut style = TextStylePatch::new(px(LEVEL_NAME_SIZE));
+        style.weight = Some(LEVEL_NAME_WEIGHT);
         NodeBuilder::text(SmolStr::default(), style)
             .id("TEST_PENTAGON_PIZZA_INDEX_NAME")
             .bind_text(move |read| {
@@ -684,7 +684,7 @@ impl PentagonPizzaIndexWidget {
         let theme = cx.theme().clone();
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id("TEST_PENTAGON_PIZZA_INDEX_OBSERVED")
         .bind_text(move |read| {
@@ -752,7 +752,7 @@ impl PentagonPizzaIndexWidget {
 
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id("TEST_PENTAGON_PIZZA_INDEX_COUNTDOWN")
         .style(StyleBuilder::new().flex_none().build())

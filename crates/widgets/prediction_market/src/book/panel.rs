@@ -31,7 +31,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::StyleBuilder,
     },
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
     window::WindowId,
 };
 use ui_kit::{
@@ -775,9 +775,9 @@ fn depth_map(grouped: &GroupedBook) -> AHashMap<DepthKey, f32> {
     depths
 }
 
-fn aligned_text(size: LogicalPx) -> TextStyle {
-    let mut style = TextStyle::new(size);
-    style.alignment = TextAlign::Right;
+fn aligned_text(size: LogicalPx) -> TextStylePatch {
+    let mut style = TextStylePatch::new(size);
+    style.alignment = Some(TextAlign::Right);
     style
 }
 

@@ -14,7 +14,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
 };
 use ui_kit::{
     kit::{
@@ -1152,11 +1152,11 @@ impl CoinMarketCapFearAndGreedIndexWidget {
     }
 }
 
-fn text_style(size: LogicalPx, weight: u16, alignment: Option<TextAlign>) -> TextStyle {
-    let mut style = TextStyle::new(size);
-    style.weight = weight;
+fn text_style(size: LogicalPx, weight: u16, alignment: Option<TextAlign>) -> TextStylePatch {
+    let mut style = TextStylePatch::new(size);
+    style.weight = Some(weight);
     if let Some(alignment) = alignment {
-        style.alignment = alignment;
+        style.alignment = Some(alignment);
     }
 
     style

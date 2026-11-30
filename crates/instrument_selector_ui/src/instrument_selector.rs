@@ -38,7 +38,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{primitive::Border, style::StylePatch, style_builder::StyleBuilder},
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -648,7 +648,7 @@ impl SelectorState {
         build_node(app, window, message_node, |tree, node| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(text_size).with_wrap(TextWrap::Wrap),
+                TextStylePatch::new(text_size).with_wrap(TextWrap::Wrap),
             )
             .style(StyleBuilder::new().min_width_0().build())
             .bind_text(move |cx| {
@@ -1070,7 +1070,7 @@ fn build_listing_row(
     let text_theme = theme.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(text_theme.tokens().small.font_size)
+        TextStylePatch::new(text_theme.tokens().small.font_size)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis, 1),
     )

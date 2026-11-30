@@ -38,7 +38,7 @@ use ui_core::{
         signal::{Signal, SignalScope},
     },
     paint::{primitive::Border, style::StylePatch, style_builder::StyleBuilder},
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -1205,7 +1205,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         self.previous = Some(previous);
         let page_text = self.page_text;
         build_node(app, window, footer, |tree, footer| {
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(text_size))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(text_size))
                 .style(StyleBuilder::new().flex_none().build())
                 .bind_text(move |cx| cx.read(&page_text).clone())
                 .bind_style({
@@ -1682,7 +1682,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         let title_node = build_node(app, self.window, node, |tree, node| {
             NodeBuilder::text(
                 title_text,
-                TextStyle::new(text_size)
+                TextStylePatch::new(text_size)
                     .with_weight(600)
                     .with_wrap(TextWrap::Wrap)
                     .with_overflow(TextOverflow::Ellipsis, 2),
@@ -1737,7 +1737,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                 let muted = meta_theme;
                 let muted_size = text_size - 1.0;
                 let _ = build_node(app, self.window, meta, |tree, meta| {
-                    NodeBuilder::text(SmolStr::new(label), TextStyle::new(muted_size))
+                    NodeBuilder::text(SmolStr::new(label), TextStylePatch::new(muted_size))
                         .bind_style(move |cx| StylePatch {
                             foreground: Some(muted.role(cx, Role::FgMuted)),
                             ..StylePatch::default()
@@ -1770,7 +1770,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
     fn build_card_note(&self, app: &mut App, parent: NodeId, text: SmolStr, text_size: LogicalPx) {
         let theme = self.host.theme().clone();
         let _ = build_node(app, self.window, parent, |tree, parent| {
-            NodeBuilder::text(text, TextStyle::new(text_size - 1.0))
+            NodeBuilder::text(text, TextStylePatch::new(text_size - 1.0))
                 .bind_style(move |cx| StylePatch {
                     foreground: Some(theme.role(cx, Role::FgMuted)),
                     ..StylePatch::default()
@@ -1814,7 +1814,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         let _ = build_node(app, self.window, row, |tree, row| {
             NodeBuilder::text(
                 text,
-                TextStyle::new(text_size - 1.0)
+                TextStylePatch::new(text_size - 1.0)
                     .with_wrap(TextWrap::NoWrap)
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
@@ -1867,7 +1867,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         let percent_theme = theme.clone();
         let percent = format_smolstr!("{percentage:.0}%");
         let _ = build_node(app, self.window, row, |tree, row| {
-            NodeBuilder::text(percent, TextStyle::new(text_size - 1.0))
+            NodeBuilder::text(percent, TextStylePatch::new(text_size - 1.0))
                 .style(StyleBuilder::new().width(px(34.0)).flex_none().build())
                 .bind_style(move |cx| StylePatch {
                     foreground: Some(percent_theme.role(cx, Role::FgMuted)),

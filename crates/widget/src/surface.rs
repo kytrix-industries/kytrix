@@ -10,7 +10,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::{kit::button::Button, theme::role::Role};
 
@@ -401,17 +401,20 @@ fn build_banner(
         })
         .build(cx.tree_mut(), root)?;
 
-    NodeBuilder::text(SmolStr::default(), TextStyle::new(px(BANNER_TEXT_SIZE)))
-        .bind_text({
-            let failure = failure.clone();
-            let translate = cx.translate().clone();
-            let language = cx.language();
-            move |read| {
-                read.read(&language);
-                failure.text(&translate)
-            }
-        })
-        .build(cx.tree_mut(), banner)?;
+    NodeBuilder::text(
+        SmolStr::default(),
+        TextStylePatch::new(px(BANNER_TEXT_SIZE)),
+    )
+    .bind_text({
+        let failure = failure.clone();
+        let translate = cx.translate().clone();
+        let language = cx.language();
+        move |read| {
+            read.read(&language);
+            failure.text(&translate)
+        }
+    })
+    .build(cx.tree_mut(), banner)?;
 
     let button = placeholder::recovery_button(
         cx,

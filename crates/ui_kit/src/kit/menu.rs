@@ -24,7 +24,7 @@ use ui_core::{
         PopupId, PopupSpec, PopupState, PopupTier, RestoreFocus, Side,
     },
     resources::ResourceId,
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -2732,7 +2732,7 @@ impl Menu {
                 let Some(entry) = entries_build.get(index) else {
                     return Ok(());
                 };
-                let text_style = TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap);
+                let text_style = TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap);
                 match entry {
                     MenuEntry::Action(action) => {
                         build_icon_slot(tree, parent, &theme, &icons, action.icon, size, has_icon)?;
@@ -3326,7 +3326,7 @@ fn build_label(
     parent: NodeId,
     theme: &ThemeHandle,
     label: &str,
-    text_style: TextStyle,
+    text_style: TextStylePatch,
     foreground: Role,
 ) -> Result<(), EngineError> {
     let theme = theme.clone();
@@ -3350,7 +3350,7 @@ fn build_shortcut(
     let theme = theme.clone();
     NodeBuilder::text(
         shortcut,
-        TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap),
+        TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap),
     )
     .style(StyleBuilder::new().flex_none().build())
     .bind_style(move |cx| StylePatch {
@@ -3377,7 +3377,7 @@ fn build_check(
     };
     NodeBuilder::text(
         glyph,
-        TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap),
+        TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap),
     )
     .style(StyleBuilder::new().flex_none().build())
     .bind_style(move |cx| StylePatch {

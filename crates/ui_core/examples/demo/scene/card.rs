@@ -8,7 +8,7 @@ use ui_core::{
         style::{PaintSpec, Style},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -66,7 +66,7 @@ pub(crate) fn card(
         })
         .build(tree(app, window), parent)
         .expect("卡片挂载");
-    let heading_style = TextStyle::new(HEADING_SIZE)
+    let heading_style = TextStylePatch::new(HEADING_SIZE)
         .with_weight(HEADING_WEIGHT)
         .with_color(color(MUTED_RGBA));
     let _ = label(
@@ -86,7 +86,7 @@ pub(crate) fn label(
     parent: NodeId,
     rect: LogicalRect,
     text: impl Into<SmolStr>,
-    style: TextStyle,
+    style: TextStylePatch,
 ) -> NodeId {
     NodeBuilder::text(text, style)
         .layout_override(rect)
@@ -99,7 +99,7 @@ pub(crate) fn bound_label(
     window: WindowId,
     parent: NodeId,
     rect: LogicalRect,
-    style: TextStyle,
+    style: TextStylePatch,
     bind: impl Fn(&mut ReadCtx<'_>) -> SmolStr + 'static,
 ) -> NodeId {
     NodeBuilder::text("", style)
@@ -115,7 +115,7 @@ pub(crate) fn hidden_label(
     parent: NodeId,
     rect: LogicalRect,
     text: impl Into<SmolStr>,
-    style: TextStyle,
+    style: TextStylePatch,
 ) -> NodeId {
     NodeBuilder::text(text, style)
         .a11y(ui_core::a11y::A11yOverride {
@@ -132,7 +132,7 @@ pub(crate) fn bound_hidden_label(
     window: WindowId,
     parent: NodeId,
     rect: LogicalRect,
-    style: TextStyle,
+    style: TextStylePatch,
     bind: impl Fn(&mut ReadCtx<'_>) -> SmolStr + 'static,
 ) -> NodeId {
     NodeBuilder::text("", style)

@@ -159,7 +159,7 @@ mod tests {
             },
             scene::MAX_CLIP_DEPTH,
         },
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
     };
 
     fn bounds() -> LogicalRect {
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn push_text_records_only_the_logical_recipe() {
         let mut canvas = Canvas::new(bounds());
-        let content = TextContent::new("42", TextStyle::new(px(12.0)));
+        let content = TextContent::new("42", TextStylePatch::new(px(12.0)));
         let origin = LogicalPoint::new(px(6.0), px(8.0));
         assert!(canvas.push_text(content.clone(), origin));
         assert_eq!(
@@ -332,7 +332,7 @@ mod tests {
     fn push_text_refuses_empty_content() {
         let mut canvas = Canvas::new(bounds());
         assert!(!canvas.push_text(
-            TextContent::new("", TextStyle::new(px(12.0))),
+            TextContent::new("", TextStylePatch::new(px(12.0))),
             LogicalPoint::ZERO
         ));
         assert!(canvas.is_empty());

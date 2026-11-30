@@ -14,7 +14,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::{
     kit::{
@@ -160,7 +160,7 @@ impl CellSink {
         let language = self.language;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let _language = *read.read(&language);
                 let rows = read.read(&rows);
@@ -199,7 +199,7 @@ impl CellSink {
         let language = self.language;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let _language = *read.read(&language);
                 let _catalog = *read.read(&revision);
@@ -219,24 +219,27 @@ impl CellSink {
         let language = self.language;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.small_font_size))
-            .bind_text(move |read| {
-                let _language = *read.read(&language);
-                let rows = read.read(&rows);
-                rows.row(row)
-                    .map_or_else(SmolStr::default, |row| status_text(row, &translate))
-            })
-            .bind_style(move |read| {
-                let rows = read.read(&rows);
-                let visible = rows.row(row).is_some_and(|row| status_visible(row));
-                let role = status_role(rows.row(row));
-                StylePatch {
-                    foreground: Some(theme.role(read, role)),
-                    visible: Some(visible),
-                    ..StylePatch::default()
-                }
-            })
-            .build(tree, cell)?;
+        NodeBuilder::text(
+            SmolStr::default(),
+            TextStylePatch::new(self.small_font_size),
+        )
+        .bind_text(move |read| {
+            let _language = *read.read(&language);
+            let rows = read.read(&rows);
+            rows.row(row)
+                .map_or_else(SmolStr::default, |row| status_text(row, &translate))
+        })
+        .bind_style(move |read| {
+            let rows = read.read(&rows);
+            let visible = rows.row(row).is_some_and(|row| status_visible(row));
+            let role = status_role(rows.row(row));
+            StylePatch {
+                foreground: Some(theme.role(read, role)),
+                visible: Some(visible),
+                ..StylePatch::default()
+            }
+        })
+        .build(tree, cell)?;
         Ok(())
     }
 
@@ -252,7 +255,7 @@ impl CellSink {
         let language = self.language;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let _language = *read.read(&language);
                 let _catalog = *read.read(&revision);
@@ -284,7 +287,7 @@ impl CellSink {
         let rows = self.rows;
         let language = self.language;
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let _language = *read.read(&language);
                 let rows = read.read(&rows);
@@ -318,7 +321,7 @@ impl CellSink {
         let language = self.language;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let _language = *read.read(&language);
                 let _catalog = *read.read(&revision);
@@ -372,7 +375,7 @@ impl CellSink {
         let theme = self.theme.clone();
         NodeBuilder::text(
             market_not_loaded_text(&translate, venue),
-            TextStyle::new(self.font_size),
+            TextStylePatch::new(self.font_size),
         )
         .bind_text(move |read| {
             let language = *read.read(&language);

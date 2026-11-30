@@ -8,7 +8,7 @@ use ui_core::{
     math::px,
     node::{builder::NodeBuilder, id::NodeId, image::ImageFit, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -335,9 +335,9 @@ impl ContentBuild<'_> {
         NodeBuilder::boxed()
             .style(StyleBuilder::new().flex_1().build())
             .build(tree_mut(app, self.window)?, row)?;
-        let mut address_style = TextStyle::new(UnifiedSize::Small.text_size());
-        address_style.weight = 700;
-        address_style.wrap = TextWrap::NoWrap;
+        let mut address_style = TextStylePatch::new(UnifiedSize::Small.text_size());
+        address_style.weight = Some(700);
+        address_style.wrap = Some(TextWrap::NoWrap);
         NodeBuilder::text(self.account.shortened_address().clone(), address_style)
             .id(ADDRESS_ID)
             .style(

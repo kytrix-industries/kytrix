@@ -301,7 +301,7 @@ mod tests {
             color::Color,
             geometry::GeometryId,
         },
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
     };
 
     fn rect() -> LogicalRect {
@@ -356,7 +356,7 @@ mod tests {
             (
                 "Text",
                 Primitive::Text(Arc::new(CanvasText {
-                    content: TextContent::new("hi", TextStyle::new(px(12.0))),
+                    content: TextContent::new("hi", TextStylePatch::new(px(12.0))),
                     origin: LogicalPoint::new(px(1.0), px(2.0)),
                 })),
             ),

@@ -17,7 +17,7 @@ use crate::{
         app::TestApp,
         record::{QuadRecord, RenderedFrame},
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     text_edit::EditableSpec,
     window::WindowId,
 };
@@ -45,7 +45,7 @@ fn spec(multiline: bool) -> EditableSpec {
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0))
+        text_style: TextStylePatch::new(px(16.0))
             .with_wrap(if multiline {
                 TextWrap::BreakWord
             } else {
@@ -54,7 +54,7 @@ fn spec(multiline: bool) -> EditableSpec {
             .with_line_height(1.25),
         caret_color: Color::from_rgba8([255, 0, 0, 255]),
         selection_color: Color::from_rgba8([0, 0, 255, 255]),
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     }
 }

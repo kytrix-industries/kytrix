@@ -26,7 +26,7 @@ use ui_core::{
         style::{FocusRing, PaintSpec, Style},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::{WindowId, WindowOptions},
 };
 
@@ -137,8 +137,8 @@ pub(crate) fn color(rgba: [u8; 4]) -> Color {
     Color::from_rgba8(rgba)
 }
 
-pub(crate) fn text_style(size: LogicalPx, weight: u16, rgba: [u8; 4]) -> TextStyle {
-    TextStyle::new(size)
+pub(crate) fn text_style(size: LogicalPx, weight: u16, rgba: [u8; 4]) -> TextStylePatch {
+    TextStylePatch::new(size)
         .with_weight(weight)
         .with_color(color(rgba))
 }

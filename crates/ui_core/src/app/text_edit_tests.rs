@@ -14,7 +14,7 @@ use crate::{
         style::{Clip, Style, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::{TextPassReport, TextStyle, TextWrap},
+    text::{TextPassReport, TextStylePatch, TextWrap},
     text_edit::{EditableSpec, TextAffinity},
     window::{WindowId, WindowOptions},
 };
@@ -28,7 +28,7 @@ fn new_app() -> (tokio::runtime::Runtime, App, WindowId) {
     (rt, app, window)
 }
 
-fn spec(style: TextStyle, multiline: bool) -> EditableSpec {
+fn spec(style: TextStylePatch, multiline: bool) -> EditableSpec {
     EditableSpec {
         role: if multiline {
             A11yRole::MultilineTextInput
@@ -46,7 +46,7 @@ fn spec(style: TextStyle, multiline: bool) -> EditableSpec {
         text_style: style,
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     }
 }
@@ -78,7 +78,7 @@ fn mount_with_style(app: &mut App, window: WindowId, spec: EditableSpec, style: 
         .expect("挂载可编辑文本")
 }
 
-fn masked_spec(style: TextStyle, max_length: Option<usize>) -> EditableSpec {
+fn masked_spec(style: TextStylePatch, max_length: Option<usize>) -> EditableSpec {
     EditableSpec {
         role: A11yRole::PasswordInput,
         masked: true,
@@ -87,7 +87,7 @@ fn masked_spec(style: TextStyle, max_length: Option<usize>) -> EditableSpec {
     }
 }
 
-fn max_length_spec(style: TextStyle, max_length: Option<usize>) -> EditableSpec {
+fn max_length_spec(style: TextStylePatch, max_length: Option<usize>) -> EditableSpec {
     EditableSpec {
         max_length,
         ..spec(style, false)
@@ -164,7 +164,12 @@ fn assert_not_laid_out(app: &App, window: WindowId, node: NodeId, reason: &str) 
 fn empty_editable_text_measures_a_positive_line_box() {
     let (_rt, mut app, window) = new_app();
     for size in [px(12.0), px(16.0), px(30.0)] {
-        let node = mount(&mut app, window, spec(TextStyle::new(size), false), None);
+        let node = mount(
+            &mut app,
+            window,
+            spec(TextStylePatch::new(size), false),
+            None,
+        );
         refresh(&mut app, window);
         layout(&mut app, window);
         text_layout(&mut app, window);
@@ -194,7 +199,7 @@ fn empty_editable_text_measures_a_positive_line_box() {
 #[test]
 fn empty_editable_line_box_honours_an_explicit_line_height_factor() {
     let (_rt, mut app, window) = new_app();
-    let style = TextStyle::new(px(10.0)).with_line_height(2.0);
+    let style = TextStylePatch::new(px(10.0)).with_line_height(2.0);
     let node = mount(&mut app, window, spec(style, true), None);
     refresh(&mut app, window);
     layout(&mut app, window);
@@ -211,7 +216,7 @@ fn non_empty_editable_text_measures_its_content_width() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     refresh(&mut app, window);
@@ -259,7 +264,7 @@ fn multiline_editable_text_wraps_at_the_fixed_width() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         Some(120.0),
     );
     app.text_edit_set_value(window, node, "the quick brown fox jumps over the lazy dog")
@@ -294,7 +299,7 @@ fn set_value_updates_value_and_measure_in_one_frame() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     refresh(&mut app, window);
@@ -331,7 +336,12 @@ fn set_value_updates_value_and_measure_in_one_frame() {
         "等值写入不报告 changed"
     );
 
-    let multiline = mount(&mut app, window, spec(TextStyle::new(px(16.0)), true), None);
+    let multiline = mount(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        None,
+    );
     app.text_edit_set_value(window, multiline, "a\r\nb")
         .expect("写入成功");
     refresh(&mut app, window);
@@ -352,7 +362,7 @@ fn metrics_queries_reuse_the_break_memo_without_reshaping() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         Some(120.0),
     );
     app.text_edit_set_value(window, node, "lorem ipsum dolor sit amet consectetur")
@@ -417,7 +427,7 @@ fn stale_node_id_is_rejected_and_cannot_alias_a_recycled_slot() {
     let first = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     app.text_edit_set_value(window, first, "first")
@@ -430,7 +440,7 @@ fn stale_node_id_is_rejected_and_cannot_alias_a_recycled_slot() {
     let second = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     assert_eq!(first.index(), second.index(), "前置：arena 必须复用 index");
@@ -470,13 +480,13 @@ fn cross_window_node_ids_are_rejected() {
     let node_a = mount(
         &mut app,
         window_a,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     let node_b = mount(
         &mut app,
         window_b,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     assert_eq!(node_a.index(), node_b.index(), "前置：两窗节点 index 相同");
@@ -521,7 +531,7 @@ fn metrics_are_only_available_after_the_full_text_frame() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         Some(120.0),
     );
     assert_not_laid_out(&app, window, node, "挂载后尚未消费文本脏队列");
@@ -569,7 +579,7 @@ fn metrics_report_the_final_layout_for_an_auto_width_capped_node() {
     let node = mount_with_style(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         capped_style(120.0),
     );
     app.text_edit_set_value(window, node, "the quick brown fox jumps over the lazy dog")
@@ -616,7 +626,7 @@ fn zero_height_editable_node_still_reports_metrics() {
     let node = mount_with_style(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         style,
     );
     refresh(&mut app, window);
@@ -651,7 +661,7 @@ fn empty_editable_caret_geometry_uses_the_line_box() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     refresh(&mut app, window);
@@ -676,7 +686,7 @@ fn non_editable_empty_text_still_measures_zero() {
     let node = {
         let w = app.window_mut(window).expect("窗口存在");
         let root = w.tree().root();
-        NodeBuilder::text("", TextStyle::new(px(16.0)))
+        NodeBuilder::text("", TextStylePatch::new(px(16.0)))
             .style(node_style(None))
             .build(w.tree_mut(), root)
             .expect("挂载文本")
@@ -708,7 +718,7 @@ fn text_edit_apis_report_strongly_typed_errors() {
     let text = {
         let w = app.window_mut(window).expect("窗口存在");
         let root = w.tree().root();
-        NodeBuilder::text("label", TextStyle::new(px(16.0)))
+        NodeBuilder::text("label", TextStylePatch::new(px(16.0)))
             .build(w.tree_mut(), root)
             .expect("挂载文本")
     };
@@ -728,7 +738,7 @@ fn text_edit_apis_report_strongly_typed_errors() {
     let editable = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     assert_eq!(
@@ -755,7 +765,7 @@ fn text_edit_apis_report_strongly_typed_errors() {
         Err(EngineError::TextEditLayout { node, .. }) if node == editable
     ));
 
-    let mut masked_multiline = spec(TextStyle::new(px(16.0)), true);
+    let mut masked_multiline = spec(TextStylePatch::new(px(16.0)), true);
     masked_multiline.masked = true;
     let before = app.window(window).expect("窗口存在").tree().len();
     let error = {
@@ -783,7 +793,7 @@ fn masked_display_mirrors_one_bullet_per_grapheme_and_keeps_real_text_apart() {
     let node = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
     );
     for (raw, expected) in [
@@ -830,7 +840,7 @@ fn masked_display_mapping_rebuilds_only_when_the_text_changes() {
     let node = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
     );
     let builds = |app: &App| {
@@ -872,7 +882,7 @@ fn masked_empty_text_keeps_the_line_box_and_an_empty_display() {
     let node = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
     );
     refresh(&mut app, window);
@@ -901,7 +911,7 @@ fn masked_max_length_counts_the_real_graphemes() {
     let node = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), Some(2)),
+        masked_spec(TextStylePatch::new(px(16.0)), Some(2)),
         None,
     );
     assert!(
@@ -926,7 +936,7 @@ fn masked_max_length_counts_the_real_graphemes() {
     let zero = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), Some(0)),
+        masked_spec(TextStylePatch::new(px(16.0)), Some(0)),
         None,
     );
     assert!(
@@ -943,7 +953,7 @@ fn max_length_truncates_on_real_grapheme_boundaries() {
     let node = mount(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), Some(2)),
+        max_length_spec(TextStylePatch::new(px(16.0)), Some(2)),
         None,
     );
     assert!(
@@ -964,7 +974,7 @@ fn max_length_truncates_on_real_grapheme_boundaries() {
     let unlimited = mount(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), None),
+        max_length_spec(TextStylePatch::new(px(16.0)), None),
         None,
     );
     assert!(
@@ -983,7 +993,7 @@ fn set_value_collapses_the_selection_to_the_display_end() {
     let plain = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     let initial = app.text_edit_snapshot(window, plain).expect("初始快照");
@@ -1008,7 +1018,7 @@ fn set_value_collapses_the_selection_to_the_display_end() {
     let masked = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
     );
     assert!(
@@ -1035,7 +1045,7 @@ fn snapshot_generation_tracks_changes_and_reuses_the_text_allocation() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     let first = app.text_edit_snapshot(window, node).expect("快照");
@@ -1062,7 +1072,7 @@ fn snapshot_generation_tracks_changes_and_reuses_the_text_allocation() {
     let masked = mount(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
     );
     let before = app.text_edit_snapshot(window, masked).expect("快照");
@@ -1098,11 +1108,11 @@ fn masked_display_renders_bullet_glyphs_through_test_app() {
     let (masked, reference) = {
         let w = app.app_mut().window_mut(window).expect("窗口");
         let root = w.tree().root();
-        let masked = NodeBuilder::editable_text(masked_spec(TextStyle::new(px(16.0)), None))
+        let masked = NodeBuilder::editable_text(masked_spec(TextStylePatch::new(px(16.0)), None))
             .style(node_style(None))
             .build(w.tree_mut(), root)
             .expect("挂载掩码输入");
-        let reference = NodeBuilder::text("•••", TextStyle::new(px(16.0)))
+        let reference = NodeBuilder::text("•••", TextStylePatch::new(px(16.0)))
             .style(node_style(None))
             .build(w.tree_mut(), root)
             .expect("挂载参考文本");
@@ -1148,7 +1158,7 @@ fn editable_text_renders_glyph_primitives_through_test_app() {
     let node = {
         let root = app.app().window(window).expect("窗口").tree().root();
         let w = app.app_mut().window_mut(window).expect("窗口");
-        NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+        NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
             .build(w.tree_mut(), root)
             .expect("挂载可编辑文本")
     };
@@ -1257,7 +1267,7 @@ fn visual_arrow_keys_and_deletion_land_on_grapheme_boundaries() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "ae\u{301}👍🏽",
     );
@@ -1345,7 +1355,7 @@ fn word_keys_move_and_delete_whole_words() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello world",
     );
@@ -1405,7 +1415,7 @@ fn shift_motions_extend_the_selection_and_escape_collapses_to_its_start() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcdef",
     );
@@ -1454,7 +1464,7 @@ fn home_end_and_document_motions_follow_visual_and_logical_lines() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "abc\ndef",
     );
@@ -1496,7 +1506,7 @@ fn up_and_down_remember_the_target_column_across_short_lines() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "longlonglong\nab\nlonglonglong",
     );
@@ -1563,7 +1573,7 @@ fn soft_wrapped_lines_move_by_visual_line_and_keep_the_break_affinity() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         Some(60.0),
         text,
     );
@@ -1607,7 +1617,7 @@ fn consecutive_typing_undoes_in_one_step_and_navigation_breaks_the_group() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -1659,7 +1669,7 @@ fn blurring_breaks_the_undo_group_between_typing_sessions() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -1691,14 +1701,14 @@ fn blurred_masked_and_multiline_fields_start_a_new_undo_group() {
     let masked = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "",
     );
     let multiline = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "",
     );
@@ -1726,7 +1736,7 @@ fn new_edits_clear_the_redo_stack() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -1748,7 +1758,7 @@ fn enter_breaks_the_undo_group_in_multiline_text() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "",
     );
@@ -1783,7 +1793,7 @@ fn undo_list_keeps_the_last_hundred_edits_and_reports_exhaustion() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -1821,7 +1831,7 @@ fn undo_history_stores_incremental_ranges_not_whole_documents() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -1848,7 +1858,7 @@ fn aria_like_navigation_changes_the_generation_without_touching_history() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abc",
     );
@@ -1876,7 +1886,7 @@ fn enter_submits_a_single_line_input_once_and_ignores_auto_repeat() {
     app.on_action(Action::custom("submit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.submit = Some(Action::custom("submit"));
     let node = mount_editable(&mut app, window, editable, None, "abc");
 
@@ -1906,7 +1916,7 @@ fn enter_inserts_newlines_in_multiline_input_even_on_repeat() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "",
     );
@@ -1928,7 +1938,7 @@ fn text_events_are_sanitized_and_consumed_by_the_focused_input() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -1948,7 +1958,7 @@ fn masked_editing_maps_display_coordinates_back_to_real_text() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "",
     );
@@ -2027,7 +2037,7 @@ fn masked_combining_cluster_edit_keeps_the_caret_at_the_cluster_end() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "",
     );
@@ -2069,7 +2079,7 @@ fn max_length_counts_graphemes_for_typed_text() {
     let node = mount_editable(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), Some(2)),
+        max_length_spec(TextStylePatch::new(px(16.0)), Some(2)),
         None,
         "",
     );
@@ -2090,7 +2100,7 @@ fn empty_text_navigation_and_deletion_are_noops() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -2123,7 +2133,7 @@ fn set_selection_converges_out_of_range_and_mid_cluster_bytes() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "e\u{301}x",
     );
@@ -2144,7 +2154,7 @@ fn set_selection_converges_out_of_range_and_mid_cluster_bytes() {
 #[test]
 fn readonly_inputs_allow_navigation_and_copy_but_block_mutations() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.readonly = true;
     let node = mount_editable(&mut app, window, editable, None, "hello");
     assert!(type_text(&mut app, window, "x"));
@@ -2185,7 +2195,7 @@ fn readonly_inputs_allow_navigation_and_copy_but_block_mutations() {
 #[test]
 fn disabled_editable_text_is_not_focusable_and_leaves_events_to_the_host() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.disabled = true;
     let node = mount(&mut app, window, editable, None);
     app.text_edit_set_value(window, node, "locked")
@@ -2215,7 +2225,7 @@ fn consumed_edit_events_stay_out_of_the_drain_events_queue() {
     let _node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -2252,7 +2262,7 @@ fn a_consumed_key_up_stays_out_of_the_event_queue() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abc",
     );
@@ -2300,7 +2310,7 @@ fn default_key_scroll_is_skipped_while_an_input_is_focused() {
             .style(style)
             .build(tree, root)
             .expect("滚动容器");
-        let node = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+        let node = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
             .build(tree, container)
             .expect("输入节点");
         let button = NodeBuilder::boxed()
@@ -2372,7 +2382,7 @@ fn copy_cut_and_paste_go_through_the_app_clipboard() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello ",
     );
@@ -2401,7 +2411,7 @@ fn shift_word_and_page_extensions_and_paste_undo_restore_the_selection() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello world",
     );
@@ -2449,7 +2459,7 @@ fn readonly_single_line_enter_neither_submits_nor_consumes() {
     app.on_action(Action::custom("submit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.readonly = true;
     editable.submit = Some(Action::custom("submit"));
     let node = mount_editable(&mut app, window, editable, None, "hello");
@@ -2478,7 +2488,7 @@ fn paste_is_sanitized_and_clipped_by_grapheme_max_length() {
     let node = mount_editable(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), Some(3)),
+        max_length_spec(TextStylePatch::new(px(16.0)), Some(3)),
         None,
         "",
     );
@@ -2498,7 +2508,7 @@ fn redo_shortcuts_accept_both_control_y_and_shift_z() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -2524,7 +2534,7 @@ fn consecutive_deletes_merge_into_one_undo_step() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcdef",
     );
@@ -2579,7 +2589,7 @@ fn page_keys_use_the_scroll_viewport_height_for_line_counts() {
             .style(style)
             .build(tree, root)
             .expect("滚动容器");
-        let node = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), true))
+        let node = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), true))
             .build(tree, container)
             .expect("多行输入");
         (container, node)
@@ -2638,7 +2648,7 @@ fn set_value_clears_history_and_moves_the_caret_to_the_end_even_when_unchanged()
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -2663,7 +2673,7 @@ fn typing_over_a_selection_replaces_it_in_one_undo_step() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello",
     );
@@ -2683,7 +2693,7 @@ fn digit_only_editable_text_still_edits_through_the_parley_layout() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "123",
     );
@@ -2713,7 +2723,7 @@ fn editable_nodes_never_reuse_a_cached_simple_snapshot_of_equal_text() {
     let plain = {
         let w = app.window_mut(window).expect("窗口");
         let root = w.tree().root();
-        NodeBuilder::text("123", TextStyle::new(px(16.0)))
+        NodeBuilder::text("123", TextStylePatch::new(px(16.0)))
             .style(node_style(None))
             .build(w.tree_mut(), root)
             .expect("普通数字文本")
@@ -2731,7 +2741,7 @@ fn editable_nodes_never_reuse_a_cached_simple_snapshot_of_equal_text() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     app.text_edit_set_value(window, node, "123")
@@ -2788,7 +2798,7 @@ fn initial_snapshot_pins_the_engine_contract() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     let snapshot = snapshot_of(&app, window, node);
@@ -2811,7 +2821,7 @@ fn mapped_edit_keys_are_consumed_without_losing_focus() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "hello",
     );
@@ -2864,7 +2874,7 @@ fn unmapped_keys_are_left_to_the_host_with_focus_intact() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "hello",
     );
@@ -2913,14 +2923,14 @@ fn tab_is_left_to_engine_focus_navigation_and_editables_take_part() {
     let first = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello",
     );
     let second = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     assert_eq!(app.focus(window).node, Some(first));
@@ -2944,7 +2954,7 @@ fn alt_gr_never_triggers_edit_commands_and_still_lets_text_arrive() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello world",
     );
@@ -3014,7 +3024,7 @@ fn plain_key_events_are_consumed_so_host_shortcuts_do_not_fire_while_typing() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -3031,7 +3041,7 @@ fn selection_commands_are_idempotent_for_collapsed_carets() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abc",
     );
@@ -3051,7 +3061,7 @@ fn each_keystroke_shapes_at_most_once() {
     let _node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -3152,7 +3162,7 @@ fn ime_preedit_composes_identity_display_around_the_caret() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3187,7 +3197,7 @@ fn ime_preedit_masks_each_preedit_grapheme_and_maps_committed_text() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "ab",
     );
@@ -3243,7 +3253,7 @@ fn ime_clauses_are_converted_to_display_bytes() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "ab",
     );
@@ -3268,7 +3278,7 @@ fn ime_clauses_are_converted_to_display_bytes() {
     let masked = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "ab",
     );
@@ -3300,7 +3310,7 @@ fn ime_preedit_replace_splices_into_the_current_preedit() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3338,7 +3348,7 @@ fn ime_end_cancels_the_preedit_and_restores_the_committed_view() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3380,7 +3390,7 @@ fn ime_commit_replaces_the_composition_and_undoes_in_one_step() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3425,7 +3435,7 @@ fn ime_commit_with_replace_commits_the_spliced_preedit() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3454,7 +3464,7 @@ fn ime_commit_without_a_composition_inserts_text_directly() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "ab",
     );
@@ -3479,7 +3489,7 @@ fn ime_commit_clips_to_grapheme_max_length() {
     let node = mount_editable(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), Some(2)),
+        max_length_spec(TextStylePatch::new(px(16.0)), Some(2)),
         None,
         "a",
     );
@@ -3507,7 +3517,7 @@ fn ime_text_events_are_suppressed_during_composition() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "ab",
     );
@@ -3540,7 +3550,7 @@ fn ime_events_are_consumed_only_by_a_focused_editable() {
     let _node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -3559,7 +3569,7 @@ fn ime_events_are_consumed_only_by_a_focused_editable() {
 #[test]
 fn disabled_editable_is_not_focusable_and_leaves_ime_to_the_host() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.disabled = true;
     let node = mount(&mut app, window, editable, None);
     app.text_edit_set_value(window, node, "locked")
@@ -3585,7 +3595,7 @@ fn disabled_editable_is_not_focusable_and_leaves_ime_to_the_host() {
 #[test]
 fn readonly_editable_text_consumes_ime_without_composing() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.readonly = true;
     let node = mount_editable(&mut app, window, editable, None, "hello");
     assert!(dispatch_ime(&mut app, window, ImeEvent::Start));
@@ -3608,7 +3618,7 @@ fn losing_focus_cancels_the_composition() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3639,14 +3649,14 @@ fn switching_focus_between_editables_cancels_the_first_composition() {
     let first = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
     let second = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     app.text_edit_set_value(window, second, "wxyz")
@@ -3674,7 +3684,7 @@ fn window_focus_loss_cancels_the_composition() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -3703,7 +3713,7 @@ fn enter_during_composition_neither_submits_nor_inserts_a_newline() {
     app.on_action(Action::custom("submit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.submit = Some(Action::custom("submit"));
     let node = mount_editable(&mut app, window, editable, None, "ab");
     assert!(preedit(
@@ -3736,7 +3746,7 @@ fn escape_cancels_the_composition_before_collapsing_a_selection() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcdef",
     );
@@ -3773,7 +3783,7 @@ fn composition_updates_rebuild_the_display_once_per_event_and_never_per_frame() 
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcdef",
     );
@@ -3836,7 +3846,7 @@ fn a11y_node(app: &mut App, window: WindowId, node: NodeId) -> crate::a11y::A11y
 #[test]
 fn editable_a11y_patch_exposes_role_value_placeholder_and_flags() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.label = smol_str::SmolStr::new_static("搜索");
     editable.placeholder = smol_str::SmolStr::new_static("输入关键词");
     editable.readonly = true;
@@ -3894,7 +3904,7 @@ fn editable_a11y_patch_exposes_role_value_placeholder_and_flags() {
 #[test]
 fn password_a11y_patch_masks_the_value_and_never_leaks_plaintext() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = masked_spec(TextStyle::new(px(16.0)), None);
+    let mut editable = masked_spec(TextStylePatch::new(px(16.0)), None);
     editable.label = smol_str::SmolStr::new_static("密码");
     let node = mount_editable(&mut app, window, editable, None, "s3cret");
     let snapshot = a11y_snapshot(&mut app, window);
@@ -3938,7 +3948,7 @@ fn password_a11y_patch_masks_the_value_and_never_leaks_plaintext() {
 #[test]
 fn empty_editable_mounts_with_engine_a11y_patch_before_focus() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.label = smol_str::SmolStr::new_static("搜索");
     let node = mount(&mut app, window, editable, None);
     assert_eq!(app.focus(window).node, None, "前置：未聚焦");
@@ -3965,7 +3975,7 @@ fn empty_editable_mounts_with_engine_a11y_patch_before_focus() {
 #[test]
 fn disabled_empty_editable_keeps_its_a11y_patch() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.disabled = true;
     editable.label = smol_str::SmolStr::new_static("锁定输入");
     editable.placeholder = smol_str::SmolStr::new_static("不可编辑");
@@ -3986,7 +3996,7 @@ fn composing_preedit_is_not_exposed_to_a11y() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -4014,7 +4024,7 @@ fn focus_changes_update_the_snapshot_flags_and_generation() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
     );
     let unfocused = snapshot_of(&app, window, node);
@@ -4041,7 +4051,7 @@ fn programmatic_set_value_cancels_the_composition() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -4071,7 +4081,7 @@ fn multiline_composition_commit_keeps_newlines() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "ab",
     );
@@ -4092,7 +4102,7 @@ fn multiline_composition_commit_keeps_newlines() {
 #[test]
 fn a11y_patch_tracks_edited_values() {
     let (_rt, mut app, window) = new_app();
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.label = smol_str::SmolStr::new_static("搜索");
     let node = mount_editable(&mut app, window, editable, None, "ab");
     assert!(type_text(&mut app, window, "c"));
@@ -4129,7 +4139,7 @@ fn set_selection_during_composition_uses_committed_coordinates() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -4161,7 +4171,7 @@ fn set_selection_during_masked_composition_maps_to_real_text() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "abc",
     );
@@ -4193,7 +4203,7 @@ fn undo_and_redo_cancel_the_composition() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -4233,7 +4243,7 @@ fn ime_preedit_clamps_out_of_range_replace_and_caret() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -4291,7 +4301,7 @@ fn empty_preedit_keeps_the_composition_until_end() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -4322,7 +4332,7 @@ fn masked_composition_commit_is_truncated_and_undoes_cleanly() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), Some(3)),
+        masked_spec(TextStylePatch::new(px(16.0)), Some(3)),
         None,
         "a",
     );
@@ -4354,7 +4364,7 @@ fn no_composition_ime_commit_is_truncated_and_undoes_in_one_step() {
     let node = mount_editable(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), Some(3)),
+        max_length_spec(TextStylePatch::new(px(16.0)), Some(3)),
         None,
         "a",
     );
@@ -4375,7 +4385,7 @@ fn empty_no_composition_ime_commit_is_a_no_op_over_selection() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "a你",
     );
@@ -4396,7 +4406,7 @@ fn identity_emoji_composition_caret_and_end_after_commit_are_idempotent() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "ab",
     );
@@ -4423,7 +4433,7 @@ fn identity_emoji_composition_caret_and_end_after_commit_are_idempotent() {
     assert_eq!(text_of(&app, window, node), "ab🌍");
 }
 
-fn placeholder_spec(style: TextStyle, multiline: bool) -> EditableSpec {
+fn placeholder_spec(style: TextStylePatch, multiline: bool) -> EditableSpec {
     EditableSpec {
         placeholder: smol_str::SmolStr::new_static("Type here"),
         ..spec(style, multiline)
@@ -4446,7 +4456,7 @@ fn empty_editable_caret_rect_covers_the_first_line_box() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(120.0),
         "",
     );
@@ -4480,7 +4490,7 @@ fn placeholder_line_baseline_matches_the_first_text_baseline() {
         let node = mount(
             &mut app,
             window,
-            placeholder_spec(TextStyle::new(px(size)), multiline),
+            placeholder_spec(TextStylePatch::new(px(size)), multiline),
             Some(width),
         );
         refresh(&mut app, window);
@@ -4551,7 +4561,7 @@ fn cross_line_selection_rects_cover_each_wrapped_line() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         Some(40.0),
     );
     app.text_edit_set_value(window, node, "alpha beta gamma delta")
@@ -4600,7 +4610,7 @@ fn composition_underline_rects_sit_below_the_baseline_with_clause_thickness() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(160.0),
         "abcd",
     );
@@ -4657,7 +4667,7 @@ fn ime_cursor_area_follows_the_editable_caret_composition_and_blur() {
     let node = mount(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(160.0),
     );
     app.text_edit_set_value(window, node, "abcd").expect("写入");
@@ -4811,7 +4821,7 @@ fn selection_quad_paints_below_glyphs_and_caret_above_them() {
     let window = app.window_id();
     let selection_color = solid_color(0.2, 0.4, 0.8, 0.5);
     let caret_color = solid_color(1.0, 0.0, 0.0, 1.0);
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.selection_color = selection_color;
     editable.caret_color = caret_color;
     let node = test_editable_node(&mut app, editable, 200.0, "abcd");
@@ -4861,8 +4871,12 @@ fn empty_editable_paints_the_caret_in_the_line_box() {
 
     let mut app = TestApp::new();
     let window = app.window_id();
-    let node =
-        test_editable_offset_child(&mut app, spec(TextStyle::new(px(16.0)), false), 120.0, "");
+    let node = test_editable_offset_child(
+        &mut app,
+        spec(TextStylePatch::new(px(16.0)), false),
+        120.0,
+        "",
+    );
     assert!(app.app_mut().set_focus(window, Some(node)));
     app.drain().expect("帧");
 
@@ -4909,7 +4923,7 @@ fn composition_underlines_paint_after_glyphs_and_before_the_caret() {
     let window = app.window_id();
     let composition_color = solid_color(0.0, 0.8, 0.0, 1.0);
     let caret_color = solid_color(1.0, 0.0, 0.0, 1.0);
-    let mut editable = spec(TextStyle::new(px(16.0)), false);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), false);
     editable.composition_color = composition_color;
     editable.caret_color = caret_color;
     let node = test_editable_offset_child(&mut app, editable, 200.0, "abcd");
@@ -4986,7 +5000,7 @@ fn placeholder_glyphs_paint_before_the_caret_only_for_empty_text() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        placeholder_spec(TextStyle::new(px(16.0)), false),
+        placeholder_spec(TextStylePatch::new(px(16.0)), false),
         200.0,
         "",
     );
@@ -5033,7 +5047,7 @@ fn cross_line_selection_paints_one_quad_per_line_before_glyphs() {
     let mut app = crate::test_support::app::TestApp::new();
     let window = app.window_id();
     let selection_color = solid_color(0.2, 0.4, 0.8, 0.5);
-    let mut editable = spec(TextStyle::new(px(16.0)), true);
+    let mut editable = spec(TextStylePatch::new(px(16.0)), true);
     editable.selection_color = selection_color;
     let node = test_editable_node(&mut app, editable, 40.0, "alpha beta gamma delta");
     assert!(app.app_mut().set_focus(window, Some(node)));
@@ -5077,7 +5091,7 @@ fn caret_and_selection_changes_repaint_only_the_editable_chunk_without_shaping()
     let node = {
         let w = app.app_mut().window_mut(window).expect("窗口存在");
         let root = w.tree().root();
-        let node = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+        let node = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
             .style(node_style(Some(200.0)))
             .build(w.tree_mut(), root)
             .expect("挂载可编辑文本");
@@ -5146,7 +5160,7 @@ fn masked_caret_and_selection_use_display_coordinates() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         200.0,
         "abcd",
     );
@@ -5202,7 +5216,7 @@ fn focus_changes_toggle_the_caret_and_repaint_the_editable_chunk() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         200.0,
         "abcd",
     );
@@ -5243,7 +5257,7 @@ fn masked_empty_text_still_shows_the_placeholder() {
 
     let mut app = TestApp::new();
     let window = app.window_id();
-    let mut editable = masked_spec(TextStyle::new(px(16.0)), None);
+    let mut editable = masked_spec(TextStylePatch::new(px(16.0)), None);
     editable.placeholder = smol_str::SmolStr::new_static("Password");
     let node = test_editable_node(&mut app, editable, 200.0, "");
     app.drain().expect("帧");
@@ -5300,7 +5314,11 @@ fn test_editable_offset_child(
 }
 
 #[cfg(feature = "test-support")]
-fn placeholder_spec_text(style: TextStyle, multiline: bool, placeholder: &str) -> EditableSpec {
+fn placeholder_spec_text(
+    style: TextStylePatch,
+    multiline: bool,
+    placeholder: &str,
+) -> EditableSpec {
     EditableSpec {
         placeholder: smol_str::SmolStr::new(placeholder),
         ..spec(style, multiline)
@@ -5330,7 +5348,7 @@ fn decorations_include_node_origin_and_content_offset() {
     let window = app.window_id();
     let node = test_editable_offset_child(
         &mut app,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         180.0,
         "abcd",
     );
@@ -5393,7 +5411,7 @@ fn placeholder_paints_at_the_text_paint_position() {
 
     let mut app = TestApp::new();
     let window = app.window_id();
-    let style = TextStyle::new(px(16.0));
+    let style = TextStylePatch::new(px(16.0));
     let node = test_editable_offset_child(
         &mut app,
         placeholder_spec_text(style, false, "abcd"),
@@ -5429,8 +5447,8 @@ fn placeholder_respects_alignment_and_wraps_to_the_content_width() {
     let window = app.window_id();
     let mut offsets = Vec::new();
     for alignment in [TextAlign::Start, TextAlign::Center, TextAlign::End] {
-        let mut style = TextStyle::new(px(16.0));
-        style.alignment = alignment;
+        let mut style = TextStylePatch::new(px(16.0));
+        style.alignment = Some(alignment);
         let editable = placeholder_spec_text(style.clone(), false, "Hello");
         let reference = {
             let w = app.app_mut().window_mut(window).expect("窗口存在");
@@ -5470,7 +5488,7 @@ fn placeholder_respects_alignment_and_wraps_to_the_content_width() {
     );
 
     let mut multiline = placeholder_spec_text(
-        TextStyle::new(px(16.0)),
+        TextStylePatch::new(px(16.0)),
         true,
         "alpha beta gamma delta epsilon zeta",
     );
@@ -5500,7 +5518,7 @@ fn ime_cursor_area_uses_the_focus_end_of_a_reversed_selection() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         200.0,
         "abcd",
     );
@@ -5531,7 +5549,7 @@ fn removing_a_focused_editable_clears_the_ime_cursor_area() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         200.0,
         "abcd",
     );
@@ -5571,7 +5589,7 @@ fn text_edit_set_placeholder_invalidates_the_cached_placeholder_line() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        placeholder_spec_text(TextStyle::new(px(16.0)), false, "old"),
+        placeholder_spec_text(TextStylePatch::new(px(16.0)), false, "old"),
         200.0,
         "",
     );
@@ -5642,7 +5660,12 @@ fn text_edit_set_placeholder_while_text_exists_shows_after_clearing() {
 
     let mut app = TestApp::new();
     let window = app.window_id();
-    let node = test_editable_node(&mut app, spec(TextStyle::new(px(16.0)), false), 200.0, "x");
+    let node = test_editable_node(
+        &mut app,
+        spec(TextStylePatch::new(px(16.0)), false),
+        200.0,
+        "x",
+    );
     app.drain().expect("有字帧");
     assert!(
         app.app_mut()
@@ -5687,7 +5710,7 @@ fn text_edit_color_setters_repaint_without_reshaping() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         200.0,
         "abcd",
     );
@@ -5770,7 +5793,7 @@ fn text_edit_set_placeholder_color_rebuilds_without_reshaping() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        placeholder_spec_text(TextStyle::new(px(16.0)), false, "hint"),
+        placeholder_spec_text(TextStylePatch::new(px(16.0)), false, "hint"),
         200.0,
         "",
     );
@@ -5790,7 +5813,7 @@ fn text_edit_set_placeholder_color_rebuilds_without_reshaping() {
     );
     let tree = app.app().window(window).expect("窗口存在").tree();
     let editable = tree.editable(node).expect("可编辑槽位");
-    assert_eq!(editable.spec().placeholder_color, color);
+    assert_eq!(editable.spec().placeholder_color, Some(color));
     assert!(
         editable.visible_placeholder_line().is_some(),
         "颜色变化后 placeholder 行必须重建并可见"
@@ -5804,7 +5827,7 @@ fn text_edit_set_text_style_reshapes_and_rebuilds_the_placeholder_line() {
 
     let mut app = TestApp::new();
     let window = app.window_id();
-    let small = TextStyle::new(px(12.0));
+    let small = TextStylePatch::new(px(12.0));
     let node = test_editable_node(
         &mut app,
         placeholder_spec_text(small, false, "abcd"),
@@ -5816,7 +5839,7 @@ fn text_edit_set_text_style_reshapes_and_rebuilds_the_placeholder_line() {
     let base = app.app().shape_count_for_test();
     let before = app.app().text_edit_metrics(window, node).expect("度量");
 
-    let large = TextStyle::new(px(24.0));
+    let large = TextStylePatch::new(px(24.0));
     assert!(
         app.app_mut()
             .text_edit_set_text_style(window, node, large.clone())
@@ -5879,7 +5902,7 @@ fn test_editable_styled(
 fn reference_text_node(
     app: &mut crate::test_support::app::TestApp,
     text: &str,
-    style: TextStyle,
+    style: TextStylePatch,
     node_style: Style,
 ) -> NodeId {
     let window = app.window_id();
@@ -5960,8 +5983,8 @@ fn placeholder_rebuilds_when_the_node_content_width_changes() {
     let mut app = TestApp::new();
     let window = app.window_id();
     let placeholder = "alpha beta gamma delta epsilon zeta";
-    let mut style = TextStyle::new(px(16.0));
-    style.alignment = TextAlign::Center;
+    let mut style = TextStylePatch::new(px(16.0));
+    style.alignment = Some(TextAlign::Center);
     let mut editable = placeholder_spec_text(style.clone(), true, placeholder);
     editable.multiline = true;
     let wide = node_style(Some(200.0));
@@ -6025,8 +6048,8 @@ fn placeholder_follows_a_real_window_resize() {
     });
     let window = app.window_id();
     let placeholder = "alpha beta gamma delta epsilon zeta";
-    let mut style = TextStyle::new(px(16.0));
-    style.alignment = TextAlign::Center;
+    let mut style = TextStylePatch::new(px(16.0));
+    style.alignment = Some(TextAlign::Center);
     let mut editable = placeholder_spec_text(style.clone(), true, placeholder);
     editable.multiline = true;
     let mut full_width = Style::default();
@@ -6065,7 +6088,7 @@ fn stale_placeholder_line_is_repainted_after_a_redraw_request() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        placeholder_spec_text(TextStyle::new(px(16.0)), false, "abcd"),
+        placeholder_spec_text(TextStylePatch::new(px(16.0)), false, "abcd"),
         200.0,
         "",
     );
@@ -6110,8 +6133,8 @@ fn placeholder_paint_ignores_the_foreground_style_patch() {
     let window = app.window_id();
     let placeholder_color = solid_color(0.0, 1.0, 0.0, 1.0);
     let patch_color = solid_color(0.0, 0.0, 1.0, 1.0);
-    let mut editable = placeholder_spec_text(TextStyle::new(px(16.0)), false, "abcd");
-    editable.placeholder_color = placeholder_color;
+    let mut editable = placeholder_spec_text(TextStylePatch::new(px(16.0)), false, "abcd");
+    editable.placeholder_color = Some(placeholder_color);
     let plain = test_editable_node(&mut app, editable.clone(), 200.0, "");
     let patched = {
         let w = app.app_mut().window_mut(window).expect("窗口存在");
@@ -6145,7 +6168,7 @@ fn text_edit_set_text_style_rejects_invalid_styles() {
 
     let mut app = TestApp::new();
     let window = app.window_id();
-    let original = TextStyle::new(px(16.0));
+    let original = TextStylePatch::new(px(16.0));
     let node = test_editable_node(&mut app, spec(original.clone(), false), 200.0, "abcd");
     app.drain().expect("预热帧");
     let applied = |app: &TestApp| {
@@ -6163,8 +6186,8 @@ fn text_edit_set_text_style_rejects_invalid_styles() {
     assert_eq!(pristine.0, original, "前置：初始样式");
     let idle = app.app().window(window).expect("窗口存在").frame_index();
 
-    let mut zero_size = TextStyle::new(px(0.0));
-    zero_size.color = Color::BLACK;
+    let mut zero_size = TextStylePatch::new(px(0.0));
+    zero_size.color = Some(Color::BLACK);
     assert!(
         matches!(
             app.app_mut().text_edit_set_text_style(window, node, zero_size),
@@ -6172,14 +6195,14 @@ fn text_edit_set_text_style_rejects_invalid_styles() {
         ),
         "size=0 必须报 TextEditSpecInvalid"
     );
-    let mut truncating = TextStyle::new(px(16.0));
-    truncating.max_lines = 1;
+    let mut truncating = TextStylePatch::new(px(16.0));
+    truncating.max_lines = Some(1);
     assert!(matches!(
         app.app_mut()
             .text_edit_set_text_style(window, node, truncating),
         Err(EngineError::TextEditSpecInvalid { .. })
     ));
-    let mut zero_line_height = TextStyle::new(px(16.0));
+    let mut zero_line_height = TextStylePatch::new(px(16.0));
     zero_line_height.line_height = Some(0.0);
     assert!(matches!(
         app.app_mut()
@@ -6198,7 +6221,7 @@ fn text_edit_set_text_style_rejects_invalid_styles() {
         "非法样式不得排帧"
     );
 
-    let valid = TextStyle::new(px(20.0));
+    let valid = TextStylePatch::new(px(20.0));
     assert!(
         app.app_mut()
             .text_edit_set_text_style(window, node, valid.clone())
@@ -6226,7 +6249,7 @@ fn disabling_ime_clears_the_managed_request_without_a_frame() {
     let window = app.window_id();
     let node = test_editable_node(
         &mut app,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         200.0,
         "abcd",
     );
@@ -6280,7 +6303,7 @@ fn hiding_a_focused_editable_clears_the_ime_cursor_area() {
             .style(node_style(None))
             .build(w.tree_mut(), root)
             .expect("父容器");
-        let node = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+        let node = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
             .style(node_style(Some(200.0)))
             .build(w.tree_mut(), parent)
             .expect("可编辑文本");
@@ -6399,7 +6422,7 @@ fn a11y_set_text_selection_selects_by_grapheme_index_on_the_text_run() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "价🌍ab",
     );
@@ -6450,7 +6473,7 @@ fn a11y_replace_selected_text_replaces_the_selection_in_one_undo_step() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "hello",
     );
@@ -6478,7 +6501,7 @@ fn a11y_replace_selected_text_replaces_the_selection_in_one_undo_step() {
 #[test]
 fn a11y_replace_selected_text_rejects_readonly_and_disabled_inputs() {
     let (_rt, mut app, window) = new_app();
-    let mut locked = spec(TextStyle::new(px(16.0)), false);
+    let mut locked = spec(TextStylePatch::new(px(16.0)), false);
     locked.readonly = true;
     let readonly = mount_editable(&mut app, window, locked, None, "abc");
     crate::text_edit::set_selection(&mut app, window, readonly, 0, 1).expect("选中 a");
@@ -6503,7 +6526,7 @@ fn a11y_replace_selected_text_rejects_readonly_and_disabled_inputs() {
         app.a11y_diagnostics()
     );
 
-    let mut disabled = spec(TextStyle::new(px(16.0)), false);
+    let mut disabled = spec(TextStylePatch::new(px(16.0)), false);
     disabled.disabled = true;
     let disabled_input = mount(&mut app, window, disabled, None);
     app.text_edit_set_value(window, disabled_input, "abc")
@@ -6537,7 +6560,7 @@ fn a11y_replace_selected_text_on_a_password_keeps_the_a11y_text_masked() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "abc",
     );
@@ -6572,7 +6595,7 @@ fn a11y_set_text_selection_cancels_the_composition_first() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -6607,7 +6630,7 @@ fn a11y_replace_selected_text_sanitizes_and_respects_max_length() {
     let node = mount_editable(
         &mut app,
         window,
-        max_length_spec(TextStyle::new(px(16.0)), Some(3)),
+        max_length_spec(TextStylePatch::new(px(16.0)), Some(3)),
         None,
         "ab",
     );
@@ -6637,7 +6660,7 @@ fn a11y_replace_selected_text_normalises_crlf_for_multiline() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), true),
+        spec(TextStylePatch::new(px(16.0)), true),
         None,
         "aXd",
     );
@@ -6666,7 +6689,7 @@ fn a11y_replace_selected_text_cancels_the_composition_first() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -6702,7 +6725,7 @@ fn a11y_replace_selected_text_propagates_a_failed_cancel_composition() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -6754,7 +6777,7 @@ fn a11y_set_text_selection_maps_character_indices_after_cancelling_the_compositi
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abcd",
     );
@@ -6817,7 +6840,7 @@ fn a11y_text_selection_cancels_pointer_drag_and_clears_granularity() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(300.0),
         "hello world",
     );
@@ -6879,7 +6902,7 @@ fn typing_ten_thousand_keys_keeps_the_undo_merge_linear() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "",
     );
@@ -6915,7 +6938,7 @@ fn metrics_stay_unavailable_until_the_text_dirty_queue_is_consumed() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(160.0),
         "hello",
     );
@@ -6950,7 +6973,7 @@ fn display_none_editable_still_reports_metrics() {
     let node = mount_with_style(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         style,
     );
     app.text_edit_set_value(window, node, "hidden")
@@ -6971,7 +6994,7 @@ fn identity_caret_mapping_snaps_forward_on_the_real_insert_path() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(200.0),
         "\u{301}x",
     );
@@ -6993,7 +7016,7 @@ fn ime_cursor_area_is_cleared_for_transparent_or_zero_size_editable() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(160.0),
         "abc",
     );
@@ -7067,11 +7090,11 @@ fn ime_cursor_area_is_cleared_when_the_editable_is_fully_clipped() {
                 .width(px(120.0))
                 .build()
         };
-        let hidden = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+        let hidden = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
             .style(absolute(px(40.0)))
             .build(tree, container)
             .expect("被裁掉的可编辑");
-        let visible = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+        let visible = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
             .style(absolute(px(0.0)))
             .build(tree, container)
             .expect("可见可编辑");
@@ -7105,7 +7128,7 @@ fn masked_input_ignores_control_characters_and_limits_typed_graphemes() {
     let node = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), None),
+        masked_spec(TextStylePatch::new(px(16.0)), None),
         None,
         "",
     );
@@ -7120,7 +7143,7 @@ fn masked_input_ignores_control_characters_and_limits_typed_graphemes() {
     let limited = mount_editable(
         &mut app,
         window,
-        masked_spec(TextStyle::new(px(16.0)), Some(1)),
+        masked_spec(TextStylePatch::new(px(16.0)), Some(1)),
         None,
         "",
     );
@@ -7139,7 +7162,7 @@ fn editable_with_bind_text_is_rejected_at_build() {
     let (_rt, mut app, window) = new_app();
     let root = app.window(window).expect("窗口存在").tree().root();
     let tree = app.window_mut(window).expect("窗口存在").tree_mut();
-    let error = NodeBuilder::editable_text(spec(TextStyle::new(px(16.0)), false))
+    let error = NodeBuilder::editable_text(spec(TextStylePatch::new(px(16.0)), false))
         .bind_text(|_| smol_str::SmolStr::new_static("bound"))
         .build(tree, root)
         .expect_err("editable + bind_text 必须在 build 阶段被拒绝（release 构建也一样）");
@@ -7156,14 +7179,14 @@ fn consumed_keys_are_cleared_by_focus_loss_and_window_close() {
     let _node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "abc",
     );
     let _other = mount_editable(
         &mut app,
         other_window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         None,
         "xyz",
     );
@@ -7235,7 +7258,7 @@ fn invalidate_text_line_reports_whether_a_text_slot_was_invalidated() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(160.0),
         "abc",
     );
@@ -7259,7 +7282,7 @@ fn keyboard_edits_keep_the_caret_visible_through_the_app_pipeline() {
     let node = mount_editable(
         &mut app,
         window,
-        spec(TextStyle::new(px(16.0)), false),
+        spec(TextStylePatch::new(px(16.0)), false),
         Some(200.0),
         "abc",
     );
@@ -7422,7 +7445,7 @@ fn assert_lines_fit(app: &App, window: WindowId, node: NodeId, width: LogicalPx)
 #[test]
 fn typed_repeated_cjk_punctuation_wraps_onto_new_lines() {
     let (_rt, mut app, window) = new_app();
-    let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+    let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
     let node = mount_editable(&mut app, window, spec(style, true), Some(200.0), "");
     for step in 0..50 {
         assert!(
@@ -7452,7 +7475,7 @@ fn typed_repeated_cjk_punctuation_wraps_onto_new_lines() {
 #[test]
 fn set_value_repeated_cjk_punctuation_wraps_onto_new_lines() {
     let (_rt, mut app, window) = new_app();
-    let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+    let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
     let node = mount_editable(&mut app, window, spec(style, true), Some(200.0), "");
     assert!(
         app.text_edit_set_value(window, node, "。".repeat(50).as_str())
@@ -7480,7 +7503,7 @@ fn set_value_repeated_cjk_punctuation_wraps_onto_new_lines() {
 fn break_word_multiline_keeps_latin_words_whole() {
     let (_rt, mut app, window) = new_app();
     let text = "word ".repeat(20);
-    let style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+    let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
     let node = mount_editable(&mut app, window, spec(style, true), Some(200.0), "");
     assert!(
         app.text_edit_set_value(window, node, text.as_str())

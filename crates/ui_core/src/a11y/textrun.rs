@@ -69,7 +69,8 @@ pub(crate) fn character_metrics(
     }
     let slot = tree.text_slot(node)?;
     let shaped = slot.layout().shaped();
-    let direction_is_ltr = match content.style.direction {
+    let style = shaped.style();
+    let direction_is_ltr = match style.direction {
         TextDirection::Ltr => true,
         TextDirection::Rtl => false,
         TextDirection::Auto => shaped.has_only_ltr_runs(),
@@ -79,7 +80,7 @@ pub(crate) fn character_metrics(
     }
     tree.text_caret_rect(node, 0).ok()?;
     let width = px(f32::from_bits(slot.laid_width_bits()));
-    let alignment = content.style.alignment;
+    let alignment = style.alignment;
     let content_x = tree.content_offset(node).x;
 
     let first_y = shaped.caret_rect(width, alignment, 0).min().y;

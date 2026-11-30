@@ -12,7 +12,7 @@ use ui_core::{
         style::{Style, StylePatch},
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -122,7 +122,9 @@ pub(crate) fn themed_label(
     let theme = theme.clone();
     NodeBuilder::text(
         text,
-        TextStyle::new(size).with_weight(weight).with_color(initial),
+        TextStylePatch::new(size)
+            .with_weight(weight)
+            .with_color(initial),
     )
     .bind_style(move |cx| StylePatch {
         foreground: Some(theme.role(cx, role)),

@@ -13,7 +13,7 @@ use ui_core::{
         style::{PaintSpec, StylePatch},
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -565,7 +565,7 @@ fn single_line_text(
         parent,
         StyleBuilder::new().flex_1().min_width_0().build(),
     )?;
-    let style = TextStyle::new(px(TEXT_SIZE))
+    let style = TextStylePatch::new(px(TEXT_SIZE))
         .with_weight(weight)
         .with_color(theme.theme_for(SEED_APPEARANCE).role(role))
         .with_wrap(TextWrap::NoWrap)

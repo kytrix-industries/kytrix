@@ -33,7 +33,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
     window::WindowId,
 };
 use ui_kit::{
@@ -923,7 +923,7 @@ impl OrderBookWidget {
 
         let translate = self.translate.clone();
         let language = self.language;
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(small_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(small_size))
             .id("TEST_ORDER_BOOK_SPREAD")
             .style(StyleBuilder::new().flex_none().build())
             .bind_text(move |read| {
@@ -1900,15 +1900,15 @@ fn hand_over_header_request(
     let _ = app.request_repaint(window);
 }
 
-fn aligned_text(size: LogicalPx) -> TextStyle {
-    let mut style = TextStyle::new(size);
-    style.alignment = TextAlign::Right;
+fn aligned_text(size: LogicalPx) -> TextStylePatch {
+    let mut style = TextStylePatch::new(size);
+    style.alignment = Some(TextAlign::Right);
     style
 }
 
-fn bold_text(size: LogicalPx) -> TextStyle {
-    let mut style = TextStyle::new(size);
-    style.weight = 700;
+fn bold_text(size: LogicalPx) -> TextStylePatch {
+    let mut style = TextStylePatch::new(size);
+    style.weight = Some(700);
     style
 }
 

@@ -24,7 +24,7 @@ use ui_core::{
         Anchor, DismissOutcome, DismissReason, PopupA11y, PopupDismiss, PopupError, PopupId,
         PopupSpec, PopupState,
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -795,7 +795,7 @@ fn build_measure_node(
     }
     NodeBuilder::text(
         SmolStr::new(text),
-        TextStyle::new(measure.text_size).with_wrap(TextWrap::NoWrap),
+        TextStylePatch::new(measure.text_size).with_wrap(TextWrap::NoWrap),
     )
     .id(format_smolstr!("{key}:measure"))
     .style(

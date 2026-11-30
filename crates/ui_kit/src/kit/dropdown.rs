@@ -14,7 +14,7 @@ use ui_core::{
         Alignment, Anchor, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy, HasPopup,
         OutsidePress, PlacementSpec, PopupError, PopupTier, RestoreFocus, Side,
     },
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -393,7 +393,7 @@ impl Dropdown {
             let theme_text = theme.clone();
             let text = NodeBuilder::text(
                 SmolStr::new_static(""),
-                TextStyle::new(size.text_size())
+                TextStylePatch::new(size.text_size())
                     .with_wrap(TextWrap::NoWrap)
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
@@ -600,7 +600,7 @@ impl Dropdown {
                 let theme = theme.clone();
                 NodeBuilder::text(
                     item.label.clone(),
-                    TextStyle::new(size.text_size())
+                    TextStylePatch::new(size.text_size())
                         .with_wrap(TextWrap::NoWrap)
                         .with_overflow(TextOverflow::Ellipsis, 1),
                 )

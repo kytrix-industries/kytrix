@@ -98,7 +98,7 @@ fn mount_bound_button(
 }
 
 fn mount_editable(app: &mut App, window: WindowId, parent: NodeId, rect: LogicalRect) -> NodeId {
-    use crate::{a11y::A11yRole, paint::color::Color, text::TextStyle};
+    use crate::{a11y::A11yRole, paint::color::Color, text::TextStylePatch};
     let node = NodeBuilder::editable_text(crate::text_edit::EditableSpec {
         role: A11yRole::TextInput,
         label: smol_str::SmolStr::new_static(""),
@@ -109,10 +109,10 @@ fn mount_editable(app: &mut App, window: WindowId, parent: NodeId, rect: Logical
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0)),
+        text_style: TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     })
     .layout_override(rect)

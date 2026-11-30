@@ -30,7 +30,7 @@ use ui_core::{
         Anchor, DismissPolicy, DismissReason, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y,
         PopupAnimation, PopupError, PopupSpec, PopupState, PopupTier, RestoreFocus,
     },
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
     window::WindowId,
 };
 
@@ -1468,7 +1468,7 @@ impl ColorPicker {
                 })
                 .on_click(inner.actions.tab[index].clone())
                 .build(tree, tabs)?;
-            NodeBuilder::text(label_fn(&labels), TextStyle::new(small.text_size()))
+            NodeBuilder::text(label_fn(&labels), TextStylePatch::new(small.text_size()))
                 .id(format_smolstr!("{}:panel.tab.{index}.text", inner.key))
                 .style(StyleBuilder::new().flex_1().build())
                 .bind_text(move |cx| label_fn(&cx.read(&labels_for_text)))
@@ -1620,7 +1620,7 @@ impl ColorPicker {
             })
             .on_click(inner.actions.confirm.clone())
             .build(tree, footer)?;
-        NodeBuilder::text(labels.confirm, TextStyle::new(medium.text_size()))
+        NodeBuilder::text(labels.confirm, TextStylePatch::new(medium.text_size()))
             .id(format_smolstr!("{}:panel.confirm.text", inner.key))
             .bind_text(move |cx| cx.read(&labels_signal).confirm.clone())
             .bind_style(move |cx| {
@@ -1831,7 +1831,7 @@ impl ColorPicker {
                         .build(),
                 )
                 .build(tree, root)?;
-            NodeBuilder::text(channel.label(&labels), TextStyle::new(px(12.0)))
+            NodeBuilder::text(channel.label(&labels), TextStylePatch::new(px(12.0)))
                 .id(format_smolstr!(
                     "{}:slider.{}.label",
                     inner.key,
@@ -1902,7 +1902,7 @@ impl ColorPicker {
                 .build(tree, track)?;
             NodeBuilder::text(
                 channel.value_text(display),
-                TextStyle::new(px(12.0)).with_alignment(TextAlign::End),
+                TextStylePatch::new(px(12.0)).with_alignment(TextAlign::End),
             )
             .id(format_smolstr!(
                 "{}:slider.{}.value",

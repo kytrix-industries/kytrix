@@ -8,7 +8,7 @@ use crate::{
         style::{Cursor, StylePatch},
     },
     style::computed::{ComputedStyle, FieldMask, InheritedText},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 
 pub(crate) const INITIAL_STYLE_EPOCH: u32 = 1;
@@ -375,8 +375,8 @@ pub(crate) fn effective_foreground(tree: &mut NodeTree, node: NodeId) -> Option<
 pub(crate) fn effective_text_style(
     tree: &mut NodeTree,
     node: NodeId,
-    base: &TextStyle,
-) -> TextStyle {
+    base: &TextStylePatch,
+) -> TextStylePatch {
     if tree.style_epoch == INITIAL_STYLE_EPOCH || !any_declared(tree, node, FieldMask::TEXT) {
         return base.clone();
     }
@@ -423,35 +423,9 @@ fn text_has_value(text: &InheritedText) -> bool {
         )
 }
 
-fn apply_text_style(base: &TextStyle, text: &InheritedText) -> TextStyle {
+fn apply_text_style(base: &TextStylePatch, text: &InheritedText) -> TextStylePatch {
     let mut style = base.clone();
-    if let crate::style::computed::CascadeValue::Value(family) = &text.family {
-        let mut extras = style.extras.take().unwrap_or_default();
-        extras.family = Some(family.clone());
-        style.extras = Some(extras);
-    }
-    if let crate::style::computed::CascadeValue::Value(size) = text.size {
-        style.size = size;
-    }
-    if let crate::style::computed::CascadeValue::Value(weight) = text.weight {
-        style.weight = weight;
-    }
-    if let crate::style::computed::CascadeValue::Value(stretch) = text.stretch {
-        let mut extras = style.extras.take().unwrap_or_default();
-        extras.stretch = Some(stretch);
-        style.extras = Some(extras);
-    }
-    if let crate::style::computed::CascadeValue::Value(slant) = text.slant {
-        style.slant = slant;
-    }
-    if let crate::style::computed::CascadeValue::Value(line_height) = text.line_height
-        && line_height.is_finite()
-    {
-        style.line_height = Some(line_height);
-    }
-    if let crate::style::computed::CascadeValue::Value(letter_spacing) = text.letter_spacing {
-        style.letter_spacing = letter_spacing;
-    }
+    style.merge_inherited(text);
     style
 }
 
@@ -489,11 +463,11 @@ mod tests {
         paint::{
             color::Color,
             geometry::GeometryId,
-            style::{Cursor, StylePatch, TextStylePatch},
+            style::{Cursor, StylePatch},
             style_builder::StyleBuilder,
         },
         style::computed::FieldMask,
-        text::TextStyle,
+        text::TextStylePatch,
     };
 
     fn mount(tree: &mut NodeTree, parent: NodeId) -> NodeId {
@@ -504,7 +478,7 @@ mod tests {
     }
 
     fn mount_text(tree: &mut NodeTree, parent: NodeId, text: &'static str) -> NodeId {
-        NodeBuilder::text(text, TextStyle::new(px(12.0)))
+        NodeBuilder::text(text, TextStylePatch::new(px(12.0)))
             .build(tree, parent)
             .expect("mount text")
     }
@@ -693,10 +667,10 @@ mod tests {
         assert!(stats.propagated_nodes >= 2);
         assert!(tree.text_dirty_pending(text), "必须重新整形（TEXT）");
         assert!(!tree.text_dirty_pending(plain));
-        let base = TextStyle::new(px(12.0));
+        let base = TextStylePatch::default();
         let effective = tree.effective_text_style(text, &base);
-        assert_eq!(effective.size, px(20.0));
-        assert_eq!(effective.weight, 700);
+        assert_eq!(effective.size, Some(px(20.0)));
+        assert_eq!(effective.weight, Some(700));
         assert_eq!(effective.line_height, Some(1.5));
     }
 

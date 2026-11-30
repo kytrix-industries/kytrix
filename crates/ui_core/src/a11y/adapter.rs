@@ -835,7 +835,7 @@ mod tests {
         math::{DevicePixelRatio, dp, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         paint::style::StylePatch,
-        text::TextStyle,
+        text::TextStylePatch,
     };
 
     fn scale() -> DevicePixelRatio {
@@ -1504,7 +1504,7 @@ mod tests {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let node = NodeBuilder::boxed().build(&mut tree, root).expect("node");
-        let message = NodeBuilder::text("余额不足", TextStyle::new(px(12.0)))
+        let message = NodeBuilder::text("余额不足", TextStylePatch::new(px(12.0)))
             .build(&mut tree, root)
             .expect("message");
         let mut bridge = A11yBridge::new();
@@ -1720,7 +1720,7 @@ mod tests {
             })
             .build(&mut tree, root)
             .expect("input");
-        let text = NodeBuilder::text("你好ab", TextStyle::new(px(12.0)))
+        let text = NodeBuilder::text("你好ab", TextStylePatch::new(px(12.0)))
             .build(&mut tree, input)
             .expect("text");
         let mut bridge = A11yBridge::new();
@@ -2104,10 +2104,10 @@ mod tests {
             disabled: false,
             max_length: None,
             submit: None,
-            text_style: TextStyle::new(px(12.0)),
+            text_style: TextStylePatch::new(px(12.0)),
             caret_color: crate::paint::color::Color::BLACK,
             selection_color: crate::paint::color::Color::BLACK,
-            placeholder_color: crate::paint::color::Color::BLACK,
+            placeholder_color: Some(crate::paint::color::Color::BLACK),
             composition_color: crate::paint::color::Color::BLACK,
         }
     }

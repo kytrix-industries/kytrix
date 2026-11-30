@@ -30,7 +30,7 @@ use ui_core::{
         Alignment, Anchor, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy, HasPopup,
         OutsidePress, PlacementSpec, PopupError, PopupTier, RestoreFocus, Side,
     },
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -507,7 +507,7 @@ impl Select {
             let text_placeholder = placeholder.clone();
             let text = NodeBuilder::text(
                 SmolStr::new_static(""),
-                TextStyle::new(size.text_size())
+                TextStylePatch::new(size.text_size())
                     .with_wrap(TextWrap::NoWrap)
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
@@ -599,7 +599,7 @@ impl Select {
                 let theme_overflow = theme.clone();
                 let overflow_text = NodeBuilder::text(
                     SmolStr::new_static(""),
-                    TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap),
+                    TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap),
                 )
                 .style(hidden_style(StyleBuilder::new().flex_none().build()))
                 .bind_text({
@@ -670,7 +670,7 @@ impl Select {
                     .build();
                 NodeBuilder::text(
                     SmolStr::new_static("×"),
-                    TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap),
+                    TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap),
                 )
                 .style(icon_style)
                 .a11y(A11yOverride {
@@ -871,7 +871,7 @@ impl Select {
                 let theme_text = theme.clone();
                 NodeBuilder::text(
                     label.clone(),
-                    TextStyle::new(size.text_size())
+                    TextStylePatch::new(size.text_size())
                         .with_wrap(TextWrap::NoWrap)
                         .with_overflow(TextOverflow::Ellipsis, 1),
                 )
@@ -884,7 +884,7 @@ impl Select {
                 let theme_check = theme.clone();
                 NodeBuilder::text(
                     SmolStr::new_static("✓"),
-                    TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap),
+                    TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap),
                 )
                 .style(StyleBuilder::new().width(CHECK_COLUMN).flex_none().build())
                 .bind_style(move |cx| StylePatch {
@@ -1256,7 +1256,7 @@ fn build_tag_chip(
     let items = items.clone();
     NodeBuilder::text(
         SmolStr::new_static(""),
-        TextStyle::new(size.text_size()).with_wrap(TextWrap::NoWrap),
+        TextStylePatch::new(size.text_size()).with_wrap(TextWrap::NoWrap),
     )
     .bind_text(move |cx| {
         let _ = *cx.read(&revision);

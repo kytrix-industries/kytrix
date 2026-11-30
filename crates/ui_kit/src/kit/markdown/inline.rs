@@ -6,7 +6,7 @@ use ui_core::{
     math::{LogicalSize, px},
     text::{
         InlineAlign, InlineBoxPaint, InlineBoxSpec, TextAlign, TextBackground, TextRun, TextSlant,
-        TextStyle,
+        TextStylePatch,
     },
 };
 
@@ -173,7 +173,11 @@ impl InlineBuf {
         self.spans.push((range, marks));
     }
 
-    pub(super) fn finish(self, base: &TextStyle, style: &MarkdownStyle) -> Option<InlineContent> {
+    pub(super) fn finish(
+        self,
+        base: &TextStylePatch,
+        style: &MarkdownStyle,
+    ) -> Option<InlineContent> {
         if self.is_empty() {
             return None;
         }
@@ -217,14 +221,14 @@ impl InlineBuf {
     }
 }
 
-fn run_style(base: &TextStyle, marks: Marks, style: &MarkdownStyle) -> TextStyle {
+fn run_style(base: &TextStylePatch, marks: Marks, style: &MarkdownStyle) -> TextStylePatch {
     let mono = marks.code || marks.kbd;
     let mut run = base.clone();
     if marks.strong {
-        run.weight = 700;
+        run.weight = Some(700);
     }
     if marks.emphasis {
-        run.slant = TextSlant::Italic;
+        run.slant = Some(TextSlant::Italic);
     }
     if mono {
         run = run.with_family(SmolStr::new_static(MONO_FAMILY));

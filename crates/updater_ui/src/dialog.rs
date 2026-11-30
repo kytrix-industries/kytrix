@@ -18,7 +18,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
     window::WindowId,
 };
 use ui_kit::{
@@ -514,7 +514,7 @@ fn build_notes(
         let text_translate = translate.clone();
         let size = plan.secondary_size;
         build_node(app, window, parent, |tree, parent| {
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(size))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(size))
                 .style(StyleBuilder::new().width_full().build())
                 .bind_text(move |cx| {
                     let _ = *cx.read(&language);
@@ -542,8 +542,8 @@ fn build_download(
     let heading_size = plan.body_size;
     build_node(app, window, parent, |tree, parent| {
         NodeBuilder::text(SmolStr::default(), {
-            let mut style = TextStyle::new(heading_size);
-            style.alignment = TextAlign::Center;
+            let mut style = TextStylePatch::new(heading_size);
+            style.alignment = Some(TextAlign::Center);
             style
         })
         .style(StyleBuilder::new().width_full().build())
@@ -572,8 +572,8 @@ fn build_download(
         let percent_size = plan.secondary_size;
         build_node(app, window, parent, |tree, parent| {
             NodeBuilder::text(SmolStr::default(), {
-                let mut style = TextStyle::new(percent_size);
-                style.alignment = TextAlign::Center;
+                let mut style = TextStylePatch::new(percent_size);
+                style.alignment = Some(TextAlign::Center);
                 style
             })
             .style(StyleBuilder::new().width_full().build())
@@ -653,7 +653,7 @@ fn build_failure(
     let text_theme = theme.clone();
     let text_translate = translate.clone();
     build_node(app, window, parent, |tree, parent| {
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(px(BODY_SIZE)))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(BODY_SIZE)))
             .id(format_smolstr!("{key}:failure"))
             .style(StyleBuilder::new().width_full().build())
             .bind_text(move |cx| {
@@ -681,8 +681,8 @@ fn build_text(
 ) -> Result<NodeId, EngineError> {
     build_node(app, window, parent, |tree, parent| {
         NodeBuilder::text(SmolStr::default(), {
-            let mut style = TextStyle::new(size);
-            style.alignment = TextAlign::Center;
+            let mut style = TextStylePatch::new(size);
+            style.alignment = Some(TextAlign::Center);
             style
         })
         .style(StyleBuilder::new().width_full().build())

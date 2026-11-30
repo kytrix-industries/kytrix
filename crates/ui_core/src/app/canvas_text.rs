@@ -83,16 +83,16 @@ pub(crate) fn resolve_canvas_text(
                 let layout_key = crate::text::keys::LayoutKey::new(
                     crate::text::keys::ShapeKey::new(&recipe, text.font_stack_version()),
                     width,
-                    &recipe.style,
+                    &style,
                 );
                 let layout = if let Some(cached) = text_cache.get_layout(&layout_key) {
                     cached
                 } else {
-                    let layout = std::sync::Arc::new(shaped.layout(width, recipe.style.alignment));
+                    let layout = std::sync::Arc::new(shaped.layout(width, style.alignment));
                     text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
                     layout
                 };
-                let ellipsis = text.ellipsis_for(&recipe.style);
+                let ellipsis = text.ellipsis_for(&style);
                 let raster_generation = glyph_atlas.atlas_epoch();
                 let mut context = RasterCtx {
                     raster,
@@ -282,7 +282,7 @@ mod tests {
             primitive::{CanvasDraw, Primitive},
         },
         test_support::app::TestApp,
-        text::{ShapedLine, ShapedTextItem, TextContent, TextDiagnostic, TextStyle},
+        text::{ShapedLine, ShapedTextItem, TextContent, TextDiagnostic, TextStylePatch},
         window::{FrameOutcome, WindowId},
     };
 
@@ -290,15 +290,15 @@ mod tests {
         LogicalRect::from_origin_size(LogicalPoint::ZERO, LogicalSize::new(px(200.0), px(100.0)))
     }
 
-    fn styled(color: Color) -> TextStyle {
-        let mut style = TextStyle::new(px(16.0));
-        style.color = color;
+    fn styled(color: Color) -> TextStylePatch {
+        let mut style = TextStylePatch::new(px(16.0));
+        style.color = Some(color);
         style
     }
 
-    fn styled_at(size: f32) -> TextStyle {
-        let mut style = TextStyle::new(px(size));
-        style.color = Color::WHITE;
+    fn styled_at(size: f32) -> TextStylePatch {
+        let mut style = TextStylePatch::new(px(size));
+        style.color = Some(Color::WHITE);
         style
     }
 

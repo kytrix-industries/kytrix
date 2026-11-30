@@ -9,7 +9,7 @@ use ui_core::{
         geometry::{GeometryDesc, GeometryPipeline, IndexType, Topology},
         primitive::{Border, ClipRect, GeometryDraw, Quad, QuadPaint},
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::theme::{resolved::Theme, role::Role};
 
@@ -164,20 +164,26 @@ impl PaintContext<'_> {
         text: &str,
         x: LogicalPx,
         y: LogicalPx,
-        style: &TextStyle,
+        style: &TextStylePatch,
     ) {
         if text.is_empty() {
             return;
         }
         let (content, line_width) = self.text.line(self.app, text, style);
         #[cfg(test)]
-        record_text(text, x, y, style.size, line_width);
+        record_text(
+            text,
+            x,
+            y,
+            style.size.expect("chart labels declare a font size"),
+            line_width,
+        );
         #[cfg(not(test))]
         let _ = line_width;
         let _ = canvas.push_text(content, LogicalPoint::new(x, y));
     }
 
-    fn width(&mut self, text: &str, style: &TextStyle) -> LogicalPx {
+    fn width(&mut self, text: &str, style: &TextStylePatch) -> LogicalPx {
         self.text.width(self.app, text, style)
     }
 }

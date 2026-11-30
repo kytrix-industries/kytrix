@@ -2,7 +2,7 @@ use core::hash::{Hash, Hasher};
 
 use ahash::AHasher;
 
-use super::{TextContent, TextDecoration, TextOverflow, TextStyle};
+use super::{ResolvedTextStyle, TextContent, TextDecoration, TextOverflow};
 use crate::math::{DevicePixelRatio, LogicalPx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,13 +27,14 @@ impl ShapeKey {
     fn with_parley_only(content: &TextContent, font_stack_version: u32, parley_only: bool) -> Self {
         let mut text_hasher = AHasher::default();
         content.text.as_bytes().hash(&mut text_hasher);
+        let style = ResolvedTextStyle::resolve(&content.style);
         let mut style_hasher = AHasher::default();
-        hash_shaping_style(&content.style, &mut style_hasher);
+        hash_shaping_style(&style, &mut style_hasher);
         content.runs().len().hash(&mut style_hasher);
         for run in content.runs() {
             run.range.start.hash(&mut style_hasher);
             run.range.end.hash(&mut style_hasher);
-            hash_shaping_style(&run.style, &mut style_hasher);
+            hash_shaping_style(&style.resolve_run(&run.style), &mut style_hasher);
         }
         content.normalized_runs().hash(&mut style_hasher);
         for inline in content.inline_boxes.iter() {
@@ -51,14 +52,14 @@ impl ShapeKey {
             text_hash: text_hasher.finish(),
             shaping_style_hash: style_hasher.finish(),
             font_stack_version,
-            locale_hash: locale_hash(&content.style),
+            locale_hash: locale_hash(&style),
             text_len: content.text.len() as u32,
             parley_only,
         }
     }
 }
 
-fn hash_shaping_style(style: &TextStyle, hasher: &mut AHasher) {
+fn hash_shaping_style(style: &ResolvedTextStyle, hasher: &mut AHasher) {
     style.family().hash(hasher);
     style.size.value().to_bits().hash(hasher);
     style.weight.hash(hasher);
@@ -112,7 +113,7 @@ fn hash_decoration_geometry(decoration: Option<TextDecoration>, hasher: &mut AHa
     }
 }
 
-fn locale_hash(style: &TextStyle) -> u32 {
+fn locale_hash(style: &ResolvedTextStyle) -> u32 {
     let mut hasher = AHasher::default();
     style.locale().hash(&mut hasher);
     let value = hasher.finish();
@@ -135,7 +136,7 @@ impl LayoutKey {
         self.shape
     }
 
-    pub(crate) fn new(shape: ShapeKey, width: LogicalPx, style: &TextStyle) -> Self {
+    pub(crate) fn new(shape: ShapeKey, width: LogicalPx, style: &ResolvedTextStyle) -> Self {
         Self {
             shape,
             width_bits: width.value().to_bits(),
@@ -182,7 +183,7 @@ mod tests {
         paint::color::Color,
         text::{
             InlineAlign, InlineBoxSpec, TextAlign, TextBackground, TextContent, TextDirection,
-            TextFeature, TextFontVariation, TextLineBreak, TextOverflow, TextRun, TextStyle,
+            TextFeature, TextFontVariation, TextLineBreak, TextOverflow, TextRun, TextStylePatch,
             TextWrap,
         },
     };
@@ -200,7 +201,7 @@ mod tests {
 
     #[test]
     fn shape_key_distinguishes_stack_version() {
-        let content = TextContent::new("hello", TextStyle::new(px(16.0)));
+        let content = TextContent::new("hello", TextStylePatch::new(px(16.0)));
         let base = ShapeKey::new(&content, 1);
 
         assert_eq!(base, ShapeKey::new(&content, 1));
@@ -212,10 +213,10 @@ mod tests {
     fn shape_key_ignores_colors_and_alignment() {
         use crate::text::TextAlign;
 
-        let base = TextContent::new("1,234.56", TextStyle::new(px(13.0)));
+        let base = TextContent::new("1,234.56", TextStylePatch::new(px(13.0)));
         let red = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_color(Color::Srgb {
+            TextStylePatch::new(px(13.0)).with_color(Color::Srgb {
                 r: 1.0,
                 g: 0.0,
                 b: 0.0,
@@ -224,38 +225,45 @@ mod tests {
         );
         let centered = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_alignment(TextAlign::Center),
+            TextStylePatch::new(px(13.0)).with_alignment(TextAlign::Center),
         );
 
         assert_eq!(ShapeKey::new(&base, 1), ShapeKey::new(&red, 1));
         assert_eq!(ShapeKey::new(&base, 1), ShapeKey::new(&centered, 1));
-        assert!(base.style.same_shaping_inputs(&red.style));
-        assert!(base.style.same_shaping_inputs(&centered.style));
+        assert!(resolved(&base).same_shaping_inputs(&resolved(&red)));
+        assert!(resolved(&base).same_shaping_inputs(&resolved(&centered)));
     }
 
     #[test]
     fn shape_key_distinguishes_shaping_inputs() {
-        let base = TextContent::new("1,234.56", TextStyle::new(px(13.0)));
-        let locale = TextContent::new("1,234.56", TextStyle::new(px(13.0)).with_locale("zh-Hans"));
-        let stretched = TextContent::new("1,234.56", TextStyle::new(px(13.0)).with_stretch(80));
+        let base = TextContent::new("1,234.56", TextStylePatch::new(px(13.0)));
+        let locale = TextContent::new(
+            "1,234.56",
+            TextStylePatch::new(px(13.0)).with_locale("zh-Hans"),
+        );
+        let stretched =
+            TextContent::new("1,234.56", TextStylePatch::new(px(13.0)).with_stretch(80));
         let spaced = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_word_spacing(px(2.0)),
+            TextStylePatch::new(px(13.0)).with_word_spacing(px(2.0)),
         );
         let line_break = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_line_break(TextLineBreak::Loose),
+            TextStylePatch::new(px(13.0)).with_line_break(TextLineBreak::Loose),
         );
         let variations = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0))
+            TextStylePatch::new(px(13.0))
                 .with_font_variations([TextFontVariation::new(*b"wght", 700.0)]),
         );
         let features = TextContent::new(
             "12345",
-            TextStyle::new(px(13.0)).with_font_features([TextFeature::TABULAR_NUMBERS]),
+            TextStylePatch::new(px(13.0)).with_font_features([TextFeature::TABULAR_NUMBERS]),
         );
-        let family = TextContent::new("1,234.56", TextStyle::new(px(13.0)).with_family("Segoe UI"));
+        let family = TextContent::new(
+            "1,234.56",
+            TextStylePatch::new(px(13.0)).with_family("Segoe UI"),
+        );
 
         let base_key = ShapeKey::new(&base, 1);
         for (name, content) in [
@@ -272,12 +280,12 @@ mod tests {
                 "{name} 必须参与形状缓存键"
             );
             assert!(
-                !base.style.same_shaping_inputs(&content.style),
+                !resolved(&base).same_shaping_inputs(&resolved(content)),
                 "{name} 必须让命中判据失配"
             );
         }
         assert_ne!(
-            ShapeKey::new(&TextContent::new("12345", TextStyle::new(px(13.0))), 1),
+            ShapeKey::new(&TextContent::new("12345", TextStylePatch::new(px(13.0))), 1),
             ShapeKey::new(&features, 1),
             "font_features 必须参与形状缓存键"
         );
@@ -294,11 +302,11 @@ mod tests {
             paint: None,
         };
         let content = |boxes: &[InlineBoxSpec]| {
-            TextContent::new("ab cd", TextStyle::new(px(16.0)))
+            TextContent::new("ab cd", TextStylePatch::new(px(16.0)))
                 .with_inline_boxes(boxes.iter().copied())
         };
 
-        let plain = ShapeKey::new(&TextContent::new("ab cd", TextStyle::new(px(16.0))), 1);
+        let plain = ShapeKey::new(&TextContent::new("ab cd", TextStylePatch::new(px(16.0))), 1);
         let one = ShapeKey::new(&content(&[spec(1, 2, px(8.0))]), 1);
         let other_id = ShapeKey::new(&content(&[spec(2, 2, px(8.0))]), 1);
         let other_index = ShapeKey::new(&content(&[spec(1, 4, px(8.0))]), 1);
@@ -315,35 +323,35 @@ mod tests {
 
     #[test]
     fn shape_key_distinguishes_runs_but_not_their_colors() {
-        let plain = TextContent::new("abcdef", TextStyle::new(px(16.0)));
+        let plain = TextContent::new("abcdef", TextStylePatch::new(px(16.0)));
         let one = plain.clone().with_runs([TextRun::new(
             0..3,
-            TextStyle::new(px(16.0)).with_weight(700),
+            TextStylePatch::new(px(16.0)).with_weight(700),
         )]);
         let other_range = plain.clone().with_runs([TextRun::new(
             1..4,
-            TextStyle::new(px(16.0)).with_weight(700),
+            TextStylePatch::new(px(16.0)).with_weight(700),
         )]);
         let other_style = plain.clone().with_runs([TextRun::new(
             0..3,
-            TextStyle::new(px(16.0)).with_weight(800),
+            TextStylePatch::new(px(16.0)).with_weight(800),
         )]);
         let other_size = plain
             .clone()
-            .with_runs([TextRun::new(0..3, TextStyle::new(px(18.0)))]);
+            .with_runs([TextRun::new(0..3, TextStylePatch::new(px(18.0)))]);
         let colored = plain.clone().with_runs([TextRun::new(
             0..3,
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_weight(700)
                 .with_color(Color::WHITE),
         )]);
         let decorated = plain.clone().with_runs([TextRun::new(
             0..3,
-            TextStyle::new(px(16.0)).with_underline(px(1.0), None),
+            TextStylePatch::new(px(16.0)).with_underline(px(1.0), None),
         )]);
         let two = plain.clone().with_runs([
-            TextRun::new(0..3, TextStyle::new(px(16.0)).with_weight(700)),
-            TextRun::new(3..6, TextStyle::new(px(16.0)).with_weight(800)),
+            TextRun::new(0..3, TextStylePatch::new(px(16.0)).with_weight(700)),
+            TextRun::new(3..6, TextStylePatch::new(px(16.0)).with_weight(800)),
         ]);
 
         let base = ShapeKey::new(&plain, 1);
@@ -381,31 +389,37 @@ mod tests {
             corner_radius: px(2.0),
             padding_x: px(2.0),
         };
-        let run = |style: TextStyle| {
-            TextContent::new("abcdef", TextStyle::new(px(16.0)))
+        let run = |style: TextStylePatch| {
+            TextContent::new("abcdef", TextStylePatch::new(px(16.0)))
                 .with_runs([TextRun::new(0..3, style)])
         };
-        let underline = run(TextStyle::new(px(16.0)).with_underline(px(1.0), None));
-        let strike = run(TextStyle::new(px(16.0)).with_strikethrough(px(1.0), None));
-        let both = run(TextStyle::new(px(16.0))
+        let underline = run(TextStylePatch::new(px(16.0)).with_underline(px(1.0), None));
+        let strike = run(TextStylePatch::new(px(16.0)).with_strikethrough(px(1.0), None));
+        let both = run(TextStylePatch::new(px(16.0))
             .with_underline(px(1.0), None)
             .with_strikethrough(px(1.0), None));
         let colored_line =
-            run(TextStyle::new(px(16.0)).with_underline(px(1.0), Some(Color::WHITE)));
-        let thicker_line = run(TextStyle::new(px(16.0)).with_underline(px(2.0), None));
-        let background = run(TextStyle::new(px(16.0)).with_background(highlighted));
-        let other_radius = run(TextStyle::new(px(16.0)).with_background(TextBackground {
-            corner_radius: px(4.0),
-            ..highlighted
-        }));
-        let other_padding = run(TextStyle::new(px(16.0)).with_background(TextBackground {
-            padding_x: px(4.0),
-            ..highlighted
-        }));
-        let other_fill = run(TextStyle::new(px(16.0)).with_background(TextBackground {
-            color: Color::BLACK,
-            ..highlighted
-        }));
+            run(TextStylePatch::new(px(16.0)).with_underline(px(1.0), Some(Color::WHITE)));
+        let thicker_line = run(TextStylePatch::new(px(16.0)).with_underline(px(2.0), None));
+        let background = run(TextStylePatch::new(px(16.0)).with_background(highlighted));
+        let other_radius = run(
+            TextStylePatch::new(px(16.0)).with_background(TextBackground {
+                corner_radius: px(4.0),
+                ..highlighted
+            }),
+        );
+        let other_padding = run(
+            TextStylePatch::new(px(16.0)).with_background(TextBackground {
+                padding_x: px(4.0),
+                ..highlighted
+            }),
+        );
+        let other_fill = run(
+            TextStylePatch::new(px(16.0)).with_background(TextBackground {
+                color: Color::BLACK,
+                ..highlighted
+            }),
+        );
 
         let underline_key = ShapeKey::new(&underline, 1);
         for (name, content) in [
@@ -452,24 +466,24 @@ mod tests {
 
     #[test]
     fn shape_key_distinguishes_base_style_decorations() {
-        let plain = TextContent::new("abcdef", TextStyle::new(px(16.0)));
+        let plain = TextContent::new("abcdef", TextStylePatch::new(px(16.0)));
         let underline = TextContent::new(
             "abcdef",
-            TextStyle::new(px(16.0)).with_underline(px(1.0), None),
+            TextStylePatch::new(px(16.0)).with_underline(px(1.0), None),
         );
         let strike = TextContent::new(
             "abcdef",
-            TextStyle::new(px(16.0)).with_strikethrough(px(1.0), None),
+            TextStylePatch::new(px(16.0)).with_strikethrough(px(1.0), None),
         );
         let both = TextContent::new(
             "abcdef",
-            TextStyle::new(px(16.0))
+            TextStylePatch::new(px(16.0))
                 .with_underline(px(1.0), None)
                 .with_strikethrough(px(1.0), None),
         );
         let colored_line = TextContent::new(
             "abcdef",
-            TextStyle::new(px(16.0)).with_underline(px(1.0), Some(Color::WHITE)),
+            TextStylePatch::new(px(16.0)).with_underline(px(1.0), Some(Color::WHITE)),
         );
 
         let plain_key = ShapeKey::new(&plain, 1);
@@ -494,7 +508,7 @@ mod tests {
 
     #[test]
     fn shape_key_distinguishes_paragraph_and_text() {
-        let style = TextStyle::new(px(16.0));
+        let style = TextStylePatch::new(px(16.0));
         let a = ShapeKey::new(&TextContent::new("ab", style.clone()), 1);
         let b = ShapeKey::new(&TextContent::new("ba", style.clone()), 1);
         let wrapped = ShapeKey::new(
@@ -521,14 +535,15 @@ mod tests {
 
     #[test]
     fn layout_key_distinguishes_width_without_touching_the_shape() {
-        let style = TextStyle::new(px(16.0));
+        let style = TextStylePatch::new(px(16.0));
         let content = TextContent::new("hello world", style.clone());
         let shape = ShapeKey::new(&content, 1);
-        let narrow = LayoutKey::new(shape, px(100.0), &style);
-        let wide = LayoutKey::new(shape, px(200.0), &style);
-        let nudged = LayoutKey::new(shape, px(100.25), &style);
+        let resolved = style.resolved();
+        let narrow = LayoutKey::new(shape, px(100.0), &resolved);
+        let wide = LayoutKey::new(shape, px(200.0), &resolved);
+        let nudged = LayoutKey::new(shape, px(100.25), &resolved);
 
-        assert_eq!(narrow, LayoutKey::new(shape, px(100.0), &style));
+        assert_eq!(narrow, LayoutKey::new(shape, px(100.0), &resolved));
         assert_ne!(narrow, wide, "宽度变 ⇒ layout miss");
         assert_ne!(narrow, nudged, "宽度按精确 f32 位参与键（不得量化）");
         assert_eq!(
@@ -540,30 +555,40 @@ mod tests {
 
     #[test]
     fn layout_key_distinguishes_paragraph_attributes() {
-        let shape_content = TextContent::new("hello world", TextStyle::new(px(16.0)));
+        let shape_content = TextContent::new("hello world", TextStylePatch::new(px(16.0)));
         let shape = ShapeKey::new(&shape_content, 1);
         let style = &shape_content.style;
-        let base = LayoutKey::new(shape, px(120.0), style);
+        let base = LayoutKey::new(shape, px(120.0), &resolved(&shape_content));
         let centered = LayoutKey::new(
             shape,
             px(120.0),
-            &style.clone().with_alignment(TextAlign::Center),
+            &style.clone().with_alignment(TextAlign::Center).resolved(),
         );
-        let no_wrap = LayoutKey::new(shape, px(120.0), &style.clone().with_wrap(TextWrap::NoWrap));
+        let no_wrap = LayoutKey::new(
+            shape,
+            px(120.0),
+            &style.clone().with_wrap(TextWrap::NoWrap).resolved(),
+        );
         let rtl = LayoutKey::new(
             shape,
             px(120.0),
-            &style.clone().with_direction(TextDirection::Rtl),
+            &style.clone().with_direction(TextDirection::Rtl).resolved(),
         );
         let ellipsized = LayoutKey::new(
             shape,
             px(120.0),
-            &style.clone().with_overflow(TextOverflow::Ellipsis, 1),
+            &style
+                .clone()
+                .with_overflow(TextOverflow::Ellipsis, 1)
+                .resolved(),
         );
         let clipped = LayoutKey::new(
             shape,
             px(120.0),
-            &style.clone().with_overflow(TextOverflow::Clip, 2),
+            &style
+                .clone()
+                .with_overflow(TextOverflow::Clip, 2)
+                .resolved(),
         );
 
         for (name, key) in [
@@ -575,14 +600,17 @@ mod tests {
             assert_ne!(base, key, "{name} 必须参与布局缓存键");
         }
         assert_ne!(base, ellipsized, "省略号触发必须参与布局缓存键");
-        assert_eq!(base, LayoutKey::new(shape, px(120.0), style));
+        assert_eq!(
+            base,
+            LayoutKey::new(shape, px(120.0), &resolved(&shape_content))
+        );
     }
 
     #[test]
     fn glyph_key_tracks_ppem_scale_and_phase() {
-        let style = TextStyle::new(px(16.0));
-        let content = TextContent::new("hello world", style.clone());
-        let layout = LayoutKey::new(ShapeKey::new(&content, 1), px(120.0), &style);
+        let style = TextStylePatch::new(px(16.0));
+        let content = TextContent::new("hello world", style);
+        let layout = LayoutKey::new(ShapeKey::new(&content, 1), px(120.0), &resolved(&content));
         let one = DevicePixelRatio::ONE;
         let two = DevicePixelRatio::new(2.0).expect("dpr");
         let base = GlyphDataKey::new(layout, one, px(16.0), 0);
@@ -599,7 +627,7 @@ mod tests {
 
     #[test]
     fn color_change_misses_no_level() {
-        let style = TextStyle::new(px(16.0));
+        let style = TextStylePatch::new(px(16.0));
         let plain = TextContent::new("hello world", style.clone());
         let red = TextContent::new("hello world", style.clone().with_color(Color::WHITE));
         let highlighted = TextContent::new(
@@ -629,8 +657,8 @@ mod tests {
             ("background fill", &highlighted, &other_fill),
         ] {
             let left_shape = ShapeKey::new(left, 1);
-            let layout = LayoutKey::new(left_shape, px(120.0), &left.style);
-            let control = LayoutKey::new(ShapeKey::new(right, 1), px(120.0), &right.style);
+            let layout = LayoutKey::new(left_shape, px(120.0), &resolved(left));
+            let control = LayoutKey::new(ShapeKey::new(right, 1), px(120.0), &resolved(right));
             assert_eq!(layout, control, "{name} 不得进入布局键");
             let one = DevicePixelRatio::ONE;
             assert_eq!(

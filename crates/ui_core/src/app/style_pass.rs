@@ -11,7 +11,7 @@ use crate::{
         signal::SignalId,
     },
     paint::style::StylePatch,
-    text::{TextContent, TextStyle},
+    text::{TextContent, TextStylePatch},
     window::WindowId,
 };
 
@@ -230,7 +230,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         if let Some(value) = text_value {
             let style = tree
                 .text_content(node)
-                .map_or_else(TextStyle::default, |content| content.style.clone());
+                .map_or_else(TextStylePatch::default, |content| content.style.clone());
             let changed = tree
                 .text_content(node)
                 .is_none_or(|content| content.text != value);
@@ -353,7 +353,7 @@ mod tests {
     use crate::{
         math::px,
         node::builder::NodeBuilder,
-        text::{InlineAlign, InlineBoxSpec, TextRun, TextStyle},
+        text::{InlineAlign, InlineBoxSpec, TextRun, TextStylePatch},
         window::WindowOptions,
     };
 
@@ -372,12 +372,12 @@ mod tests {
         let (_runtime, mut app) = new_app();
         let window = app.create_window(WindowOptions::default());
         let signal = app.signal(SmolStr::new_static("abcdef"));
-        let bold = TextStyle::new(px(16.0)).with_weight(700);
-        let red = TextStyle::new(px(16.0)).with_color(Color::WHITE);
+        let bold = TextStylePatch::new(px(16.0)).with_weight(700);
+        let red = TextStylePatch::new(px(16.0)).with_color(Color::WHITE);
         let node = {
             let w = app.window_mut(window).expect("window");
             let root = w.tree().root();
-            NodeBuilder::text("abcdef", TextStyle::new(px(16.0)))
+            NodeBuilder::text("abcdef", TextStylePatch::new(px(16.0)))
                 .runs([
                     TextRun::new(0..2, bold.clone()),
                     TextRun::new(2..6, red.clone()),
@@ -406,11 +406,11 @@ mod tests {
         let (_runtime, mut app) = new_app();
         let window = app.create_window(WindowOptions::default());
         let signal = app.signal(SmolStr::new_static("abcdef"));
-        let bold = TextStyle::new(px(16.0)).with_weight(700);
+        let bold = TextStylePatch::new(px(16.0)).with_weight(700);
         let node = {
             let w = app.window_mut(window).expect("window");
             let root = w.tree().root();
-            NodeBuilder::text("abcdef", TextStyle::new(px(16.0)))
+            NodeBuilder::text("abcdef", TextStylePatch::new(px(16.0)))
                 .runs([TextRun::new(0..2, bold.clone()), TextRun::new(2..6, bold)])
                 .bind_text(move |cx| cx.read(&signal).clone())
                 .build(w.tree_mut(), root)
@@ -455,10 +455,10 @@ mod tests {
         let node = {
             let w = app.window_mut(window).expect("window");
             let root = w.tree().root();
-            NodeBuilder::text("a b", TextStyle::new(px(16.0)))
+            NodeBuilder::text("a b", TextStylePatch::new(px(16.0)))
                 .runs([TextRun::new(
                     0..1,
-                    TextStyle::new(px(16.0)).with_weight(700),
+                    TextStylePatch::new(px(16.0)).with_weight(700),
                 )])
                 .inline_boxes([spec])
                 .bind_text(move |cx| cx.read(&signal).clone())

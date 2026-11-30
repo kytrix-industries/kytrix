@@ -27,7 +27,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -683,7 +683,7 @@ impl GalleryCore {
                     &self.theme,
                     heading,
                     t_smol!(&self.translate, category.label()),
-                    TextStyle::new(px(12.0)).with_weight(600),
+                    TextStylePatch::new(px(12.0)).with_weight(600),
                     Role::FgMuted,
                 )?;
                 let rows = build_container(
@@ -1039,7 +1039,7 @@ fn build_header(
         theme,
         titles,
         "widget_gallery.title",
-        TextStyle::new(px(18.0)).with_weight(700),
+        TextStylePatch::new(px(18.0)).with_weight(700),
         Role::FgDefault,
         translate,
         *language,
@@ -1050,7 +1050,7 @@ fn build_header(
         theme,
         titles,
         "widget_gallery.subtitle",
-        TextStyle::new(px(12.0)),
+        TextStylePatch::new(px(12.0)),
         Role::FgMuted,
         translate,
         *language,
@@ -1115,7 +1115,7 @@ fn build_preview(
     let selection_text = *selection;
     let language_text = *language;
     let preview_theme = theme.clone();
-    NodeBuilder::text("", TextStyle::new(px(13.0)).with_weight(600))
+    NodeBuilder::text("", TextStylePatch::new(px(13.0)).with_weight(600))
         .id(keys.control("preview_title"))
         .bind_text(move |cx| {
             let _language = cx.read(&language_text);
@@ -1144,7 +1144,7 @@ fn build_preview(
     let hint_language = *language;
     NodeBuilder::text(
         t_smol!(translate, "widget_gallery.subtitle"),
-        TextStyle::new(px(12.0)),
+        TextStylePatch::new(px(12.0)),
     )
     .id(keys.control("preview_hint"))
     .bind_text(move |cx| {
@@ -1268,7 +1268,7 @@ fn build_row(
         theme,
         text_column,
         name,
-        TextStyle::new(px(13.0)).with_weight(500),
+        TextStylePatch::new(px(13.0)).with_weight(500),
         Role::FgDefault,
     )?;
     if let Some(description) = description {
@@ -1278,7 +1278,7 @@ fn build_row(
             theme,
             text_column,
             description,
-            TextStyle::new(px(11.0)),
+            TextStylePatch::new(px(11.0)),
             Role::FgMuted,
         )?;
     }
@@ -1327,7 +1327,7 @@ fn static_label(
     theme: &ThemeHandle,
     parent: NodeId,
     text: SmolStr,
-    style: TextStyle,
+    style: TextStylePatch,
     role: Role,
 ) -> Result<NodeId, EngineError> {
     let theme = theme.clone();
@@ -1346,7 +1346,7 @@ fn bound_label(
     theme: &ThemeHandle,
     parent: NodeId,
     key: &'static str,
-    style: TextStyle,
+    style: TextStylePatch,
     role: Role,
     translate: &Translate,
     language: Signal<LanguageCode>,
@@ -1422,7 +1422,7 @@ mod tests {
             tree::{NodeKind, NodeTree},
         },
         paint::style_builder::StyleBuilder,
-        text::TextStyle,
+        text::TextStylePatch,
     };
     use widget::{
         any::AnyWidget,
@@ -1476,7 +1476,7 @@ mod tests {
                     parent: NodeId,
                     cx: &mut WidgetCx<'_>,
                 ) -> Result<(), EngineError> {
-                    NodeBuilder::text($marker, TextStyle::new(px(12.0)))
+                    NodeBuilder::text($marker, TextStylePatch::new(px(12.0)))
                         .id($marker)
                         .build(cx.tree_mut(), parent)?;
                     Ok(())
@@ -1551,7 +1551,7 @@ mod tests {
         }
 
         fn body(&mut self, parent: NodeId, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-            NodeBuilder::text("TEST_PREVIEW_HIDDEN", TextStyle::new(px(12.0)))
+            NodeBuilder::text("TEST_PREVIEW_HIDDEN", TextStylePatch::new(px(12.0)))
                 .id("TEST_PREVIEW_HIDDEN")
                 .build(cx.tree_mut(), parent)?;
             Ok(())

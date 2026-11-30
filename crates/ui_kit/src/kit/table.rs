@@ -23,7 +23,7 @@ use ui_core::{
         style::{Style, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -648,7 +648,7 @@ impl Table {
             let initial = label.initial_text();
             let mut text = NodeBuilder::text(
                 initial,
-                TextStyle::new(inner.theme.tokens().medium.font_size),
+                TextStylePatch::new(inner.theme.tokens().medium.font_size),
             );
             if label.is_bound() {
                 text = text.bind_text(move |cx| label.read(cx));
@@ -663,7 +663,7 @@ impl Table {
                 let column_index = index;
                 NodeBuilder::text(
                     SmolStr::new_static(""),
-                    TextStyle::new(inner.theme.tokens().small.font_size),
+                    TextStylePatch::new(inner.theme.tokens().small.font_size),
                 )
                 .a11y(A11yOverride {
                     hidden: true,
@@ -765,7 +765,7 @@ impl Table {
                 .build(tree, body)?;
             NodeBuilder::text(
                 empty_text,
-                TextStyle::new(inner.theme.tokens().medium.font_size),
+                TextStylePatch::new(inner.theme.tokens().medium.font_size),
             )
             .bind_style(move |cx| StylePatch {
                 foreground: Some(empty_theme.role(cx, Role::FgMuted)),
@@ -1001,7 +1001,7 @@ mod tests {
         },
         paint::style_builder::StyleBuilder,
         test_support::app::TestApp,
-        text::TextStyle,
+        text::TextStylePatch,
         window::WindowId,
     };
 
@@ -1135,7 +1135,7 @@ mod tests {
         column: usize,
     ) {
         let label = smol_str::format_smolstr!("{row}:{column}");
-        NodeBuilder::text(label, TextStyle::new(px(12.0)))
+        NodeBuilder::text(label, TextStylePatch::new(px(12.0)))
             .build(tree, parent)
             .expect("cell");
     }

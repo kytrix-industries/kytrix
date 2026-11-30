@@ -25,7 +25,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::theme::{components::ChartColors, resolved::Theme, role::Role};
 use widget::cx::WidgetCx;
@@ -1685,7 +1685,7 @@ impl ChartPainter<'_, '_> {
         Ok(())
     }
 
-    fn label_style(&self, color: Color) -> TextStyle {
+    fn label_style(&self, color: Color) -> TextStylePatch {
         style_of(AXIS_FONT_SIZE, color)
     }
 
@@ -1697,7 +1697,7 @@ impl ChartPainter<'_, '_> {
         });
     }
 
-    fn push_text(&mut self, text: &str, style: &TextStyle, origin: LogicalPoint) -> bool {
+    fn push_text(&mut self, text: &str, style: &TextStylePatch, origin: LogicalPoint) -> bool {
         if text.is_empty() {
             return true;
         }
@@ -1708,7 +1708,7 @@ impl ChartPainter<'_, '_> {
     fn push_centered_text(
         &mut self,
         text: &str,
-        style: &TextStyle,
+        style: &TextStylePatch,
         center_x: LogicalPx,
         top: LogicalPx,
     ) -> bool {

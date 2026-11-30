@@ -14,7 +14,7 @@ use ui_core::{
         record::{ChunkOutcome, PrimitiveKind},
         script::{FrameScript, ScriptFrame},
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::FrameOutcome,
 };
 
@@ -28,7 +28,7 @@ fn text_frame_records_glyph_run_instances() {
     let mut app = TestApp::new();
     let window = app.window_id();
     let root = app.app().window(window).expect("窗口存在").tree().root();
-    let _text = NodeBuilder::text("Kytrix", TextStyle::new(px(12.0)))
+    let _text = NodeBuilder::text("Kytrix", TextStylePatch::new(px(12.0)))
         .layout_override(LABEL)
         .id("label")
         .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)
@@ -58,7 +58,7 @@ fn glyph_runs_stay_inside_the_text_node_box() {
     let mut app = TestApp::new();
     let window = app.window_id();
     let root = app.app().window(window).expect("窗口存在").tree().root();
-    let node = NodeBuilder::text("Frame L2 text", TextStyle::new(px(16.0)))
+    let node = NodeBuilder::text("Frame L2 text", TextStylePatch::new(px(16.0)))
         .layout_override(LogicalRect::new(px(10.0), px(20.0), px(220.0), px(40.0)))
         .id("text.l2")
         .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)

@@ -3,7 +3,7 @@ use ui_core::{
     math::{LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
     paint::{color::Color, style::PaintSpec, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 
 pub const INV_COLUMNS: usize = 8;
@@ -54,7 +54,7 @@ pub fn mount_mixed(tree: &mut NodeTree, root: NodeId, count: usize) -> Option<No
         if index < text_count {
             let node = NodeBuilder::text(
                 SmolStr::new_static("Kytrix benchmark 0123"),
-                TextStyle::new(px(13.0)),
+                TextStylePatch::new(px(13.0)),
             )
             .layout_override(cell(index))
             .build(tree, root)

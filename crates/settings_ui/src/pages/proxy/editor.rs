@@ -20,7 +20,7 @@ use ui_core::{
         style::{Style, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -705,7 +705,7 @@ impl FormBuild<'_> {
         layout::build_node(app, self.window, wrapper, move |tree, parent| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(px(ERROR_SIZE)).with_wrap(TextWrap::Wrap),
+                TextStylePatch::new(px(ERROR_SIZE)).with_wrap(TextWrap::Wrap),
             )
             .style(StyleBuilder::new().height(px(ERROR_LINE_HEIGHT)).build())
             .bind_text(move |cx| cx.read(&error).clone())

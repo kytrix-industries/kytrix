@@ -10,7 +10,7 @@ use ui_core::{
     },
     paint::{color::ColorResolver, style_builder::StyleBuilder},
     test_support::{app::TestApp, probe::Selector, record::PrimitiveKind},
-    text::{FontStack, InlineBoxPaint, TextAlign, TextContent, TextStyle, TextWrap},
+    text::{FontStack, InlineBoxPaint, TextAlign, TextContent, TextStylePatch, TextWrap},
 };
 
 use super::{MarkdownAssets, MarkdownNode, MarkdownStyle, inline::MONO_FAMILY, plain_text};
@@ -136,11 +136,11 @@ fn headings_scale_with_their_level_and_stay_bold_and_left() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     let body = style().body_size;
-    assert_eq!(content[0].style.size, body * 1.75);
-    assert_eq!(content[1].style.size, body);
-    assert_eq!(content[0].style.weight, 700);
-    assert_eq!(content[1].style.weight, 700);
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.size, Some(body * 1.75));
+    assert_eq!(content[1].style.size, Some(body));
+    assert_eq!(content[0].style.weight, Some(700));
+    assert_eq!(content[1].style.weight, Some(700));
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn code_blocks_mount_one_text_node_with_background_padding_and_mono() {
         content[0].style.family().map(SmolStr::as_str),
         Some(MONO_FAMILY)
     );
-    assert_eq!(content[0].style.color, style().code_foreground);
+    assert_eq!(content[0].style.color, Some(style().code_foreground));
 
     let code = node_of(&app, "MARKDOWN_CODE");
     let code_bounds = bounds(&app, code);
@@ -315,7 +315,7 @@ fn a_code_block_wraps_at_its_padded_content_width() {
             node.root(),
         )
         .expect("comparison container");
-    let text_style = TextStyle::new(mono.body_size)
+    let text_style = TextStylePatch::new(mono.body_size)
         .with_family(SmolStr::new_static(MONO_FAMILY))
         .with_color(mono.code_foreground)
         .with_line_height(mono.line_height)
@@ -360,18 +360,18 @@ fn tables_mount_rows_cells_and_one_rule_per_row() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 4);
     assert_eq!(content[0].text, "a");
-    assert_eq!(content[0].style.weight, 700);
-    assert_eq!(content[1].style.weight, 700);
+    assert_eq!(content[0].style.weight, Some(700));
+    assert_eq!(content[1].style.weight, Some(700));
     assert_eq!(content[2].text, "1");
-    assert_eq!(content[2].style.weight, 400);
+    assert_eq!(content[2].style.weight, Some(400));
 }
 
 #[test]
 fn table_cells_take_the_column_alignment_and_pad_missing_cells() {
     let (app, node) = mount("| a | b |\n|:--|--:|\n| 1 | 2 |");
     let content = texts(&app, node.root());
-    assert_eq!(content[2].style.alignment, TextAlign::Left);
-    assert_eq!(content[3].style.alignment, TextAlign::Right);
+    assert_eq!(content[2].style.alignment, Some(TextAlign::Left));
+    assert_eq!(content[3].style.alignment, Some(TextAlign::Right));
 
     let (app, node) = mount("| a | b |\n|---|---|\n| 1 |");
     assert_eq!(count(&app, "MARKDOWN_TABLE_CELL"), 4);
@@ -393,7 +393,7 @@ fn inline_marks_cut_runs_and_leave_plain_text_runless() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 4);
     assert_eq!(runs[0].range, 0..4);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(runs[1].range, 9..13);
     assert_eq!(
         runs[1].style.family().map(SmolStr::as_str),
@@ -404,7 +404,7 @@ fn inline_marks_cut_runs_and_leave_plain_text_runless() {
     assert!(runs[2].style.decorations().strikethrough.is_some());
     assert_eq!(runs[3].range, 27..31);
     assert!(runs[3].style.decorations().underline.is_some());
-    assert_eq!(runs[3].style.color, style().link);
+    assert_eq!(runs[3].style.color, Some(style().link));
 }
 
 #[test]
@@ -529,7 +529,10 @@ fn first_text_color(app: &TestApp, root: NodeId) -> ui_core::paint::color::Color
     while let Some(node) = stack.pop() {
         let entry = tree.get(node).expect("node alive");
         if let NodeKind::Text(content) = entry.kind() {
-            return content.style.color;
+            return content
+                .style
+                .color
+                .expect("markdown text declares its colour");
         }
         stack.extend(tree.children_ids(node).rev());
     }
@@ -612,7 +615,7 @@ fn inline_nesting_beyond_the_cap_keeps_the_text_and_clips_the_marks() {
     assert_eq!(content[0].text, "x");
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(content[0].text, plain_text(&source));
 }
 fn nodes_with_id(app: &TestApp, root: NodeId, id: &str) -> Vec<NodeId> {
@@ -645,7 +648,7 @@ fn measured_width(app: &mut TestApp, text: &str, header: bool) -> LogicalPx {
     let style = style();
     let content = TextContent::new(
         SmolStr::new(text),
-        TextStyle::new(style.body_size)
+        TextStylePatch::new(style.body_size)
             .with_color(style.foreground)
             .with_weight(if header { 700 } else { 400 })
             .with_line_height(style.line_height)
@@ -669,7 +672,7 @@ fn an_html_paragraph_pair_renders_one_aligned_text() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "hello");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -680,13 +683,13 @@ fn an_html_paragraph_pair_parses_inline_markdown_inside_itself() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "bold x  K");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     let runs = content[0].runs();
     assert_eq!(runs.len(), 3);
     assert_eq!(runs[0].range, 0..4);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(runs[1].range, 5..6);
-    assert_eq!(runs[1].style.color, style().link);
+    assert_eq!(runs[1].style.color, Some(style().link));
     assert!(runs[1].style.decorations().underline.is_some());
     assert_eq!(runs[2].range, 8..9);
     assert!(runs[2].style.decorations().underline.is_some());
@@ -706,7 +709,7 @@ fn an_html_paragraph_pair_parses_inline_markdown_inside_itself() {
         content[0].text,
         "This widget needs the metadata of a supported market participant to be loaded first.\nLoad the metadata of at least one supported market participant from the  button in the top left corner.\nThe market participants this widget supports are:\n%{markets}"
     );
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[0].inline_boxes.len(), 1);
     assert!(
         content[0].runs().is_empty(),
@@ -720,7 +723,7 @@ fn an_html_paragraph_without_an_attribute_is_left_aligned() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "hello");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -732,7 +735,7 @@ fn html_paragraph_alignment_reaches_the_first_glyph() {
     ] {
         let (app, node) = mount(source);
         let content = texts(&app, node.root());
-        assert_eq!(content[0].style.alignment, expected, "{source}");
+        assert_eq!(content[0].style.alignment, Some(expected), "{source}");
     }
 
     let (left_app, left_node) = mount("<p align=\"left\">wide text</p>");
@@ -756,23 +759,23 @@ fn several_html_tag_pairs_in_one_block_become_separate_paragraphs() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "a");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Right);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Right));
 
     let (app, node) = mount("<p align=\"center\">a</p><p align=\"right\">b\n\nc");
     let content = texts(&app, node.root());
     assert_eq!(count(&app, "MARKDOWN_SPACER"), 1);
     assert_eq!(content.len(), 3);
     assert_eq!(content[2].text, "c");
-    assert_eq!(content[2].style.alignment, TextAlign::Right);
+    assert_eq!(content[2].style.alignment, Some(TextAlign::Right));
 
     let (app, node) = mount("<p align=\"center\">a</p></p>\n\nb");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Left);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -782,9 +785,9 @@ fn a_closing_html_tag_in_a_paragraph_ends_the_alignment_window_after_it() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "a");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 
     let (app, node) = mount("<p align=\"center\">a\n\nb</p>\n\nc");
     let content = texts(&app, node.root());
@@ -792,7 +795,7 @@ fn a_closing_html_tag_in_a_paragraph_ends_the_alignment_window_after_it() {
     assert_eq!(content[2].text, "c");
     assert_eq!(
         content[2].style.alignment,
-        TextAlign::Left,
+        Some(TextAlign::Left),
         "the inline closing tag pops the window after its own paragraph"
     );
 }
@@ -804,9 +807,9 @@ fn an_alignment_window_spans_headings_and_later_paragraphs() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "Heading");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert_eq!(content[1].text, "para");
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -815,8 +818,8 @@ fn blank_lines_inside_an_alignment_window_become_spacers() {
     assert_eq!(count(&app, "MARKDOWN_SPACER"), 3);
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -826,20 +829,20 @@ fn nested_alignment_windows_pop_once_per_closing_tag() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 3);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Right);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Right));
     assert_eq!(content[1].text, "y");
-    assert_eq!(content[1].style.alignment, TextAlign::Right);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Right));
     assert_eq!(content[2].text, "z");
     assert_eq!(
         content[2].style.alignment,
-        TextAlign::Center,
+        Some(TextAlign::Center),
         "one block-level closing tag pops exactly one window"
     );
 
     let (app, node) = mount("<p align=\"center\"><p align=\"right\">x");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
-    assert_eq!(content[0].style.alignment, TextAlign::Right);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Right));
 }
 
 #[test]
@@ -849,9 +852,9 @@ fn an_unclosed_alignment_tag_keeps_its_alignment_until_the_end() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "hello");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "world");
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -861,7 +864,7 @@ fn a_stray_closing_tag_is_dropped() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -869,10 +872,10 @@ fn a_literal_closing_tag_in_a_paragraph_closes_the_window_early() {
     let (app, node) = mount("<p align=\"center\">a\n\nb</p>\n\nc");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 3);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[2].text, "c");
-    assert_eq!(content[2].style.alignment, TextAlign::Left);
+    assert_eq!(content[2].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -882,15 +885,15 @@ fn an_html_division_parses_its_content_as_markdown() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "bold text");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert_eq!(content[0].runs().len(), 1);
-    assert_eq!(content[0].runs()[0].style.weight, 700);
+    assert_eq!(content[0].runs()[0].style.weight, Some(700));
 
     let (app, node) = mount("<div>\n<p align=\"center\">x</p>\n</div>");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -898,12 +901,12 @@ fn center_and_section_scope_alignment_without_adding_nodes() {
     let (app, node) = mount("<center>x</center>");
     assert_eq!(node_count(&app, node.root()), 2);
     let content = texts(&app, node.root());
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 
     let (app, node) = mount("<section>**b** y</section>");
     let content = texts(&app, node.root());
     assert_eq!(content[0].text, "b y");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert_eq!(content[0].runs().len(), 1);
 }
 
@@ -923,11 +926,15 @@ fn html_headings_and_horizontal_rules_mount_block_nodes() {
         let content = texts(&app, node.root());
         assert_eq!(content.len(), 1, "{source}");
         assert!(
-            (content[0].style.size - body * scale).abs() < px(0.01),
+            (content[0].style.size.expect("heading size") - body * scale).abs() < px(0.01),
             "{source}"
         );
-        assert_eq!(content[0].style.weight, 700, "{source}");
-        assert_eq!(content[0].style.alignment, TextAlign::Left, "{source}");
+        assert_eq!(content[0].style.weight, Some(700), "{source}");
+        assert_eq!(
+            content[0].style.alignment,
+            Some(TextAlign::Left),
+            "{source}"
+        );
     }
 
     let (app, node) = mount("<h3>*b*</h3>");
@@ -935,7 +942,7 @@ fn html_headings_and_horizontal_rules_mount_block_nodes() {
     assert_eq!(content[0].runs().len(), 1);
     assert_eq!(
         content[0].runs()[0].style.slant,
-        ui_core::text::TextSlant::Italic
+        Some(ui_core::text::TextSlant::Italic)
     );
 
     for source in ["<hr>", "<hr/>", "<hr />"] {
@@ -951,9 +958,9 @@ fn html_headings_and_horizontal_rules_mount_block_nodes() {
     assert_eq!(count(&app, "MARKDOWN_RULE"), 1);
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Right);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Right));
 }
 
 #[test]
@@ -981,7 +988,11 @@ fn non_exact_html_paragraphs_keep_their_text_and_lose_the_alignment() {
         let content = texts(&app, node.root());
         assert_eq!(content.len(), 1, "{source}");
         assert_eq!(content[0].text, expected, "{source}");
-        assert_eq!(content[0].style.alignment, TextAlign::Left, "{source}");
+        assert_eq!(
+            content[0].style.alignment,
+            Some(TextAlign::Left),
+            "{source}"
+        );
     }
 
     let (app, node) = mount("<p align=\"center\">x</p >");
@@ -1007,7 +1018,7 @@ fn html_comments_never_open_an_alignment_window() {
         let content = texts(&app, node.root());
         assert_eq!(content.len(), 1, "{comment}");
         assert_eq!(content[0].text, "x");
-        assert_eq!(content[0].style.alignment, TextAlign::Center);
+        assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     }
 
     let (app, node) = mount(
@@ -1019,12 +1030,12 @@ fn html_comments_never_open_an_alignment_window() {
 
     let (app, node) = mount("<div>\n<!-- don't -->\n<p align=\"center\">x</p>\n</div>");
     let content = texts(&app, node.root());
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 
     let (app, node) = mount("<p align=\"center\">a<!-- </p> -->b</p>");
     let content = texts(&app, node.root());
     assert_eq!(content[0].text, "ab");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -1033,8 +1044,8 @@ fn crlf_and_carriage_return_line_endings_count_blank_lines() {
     assert_eq!(count(&app, "MARKDOWN_SPACER"), 1);
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 
     let (app, _node) = mount("a\r\rb");
     assert_eq!(count(&app, "MARKDOWN_SPACER"), 1);
@@ -1047,8 +1058,8 @@ fn crlf_and_carriage_return_line_endings_count_blank_lines() {
     );
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -1082,7 +1093,7 @@ fn inline_bold_italic_and_crossed_tags_pair_by_name() {
     assert_eq!(content[0].text, "a x b");
     assert_eq!(content[0].runs().len(), 1);
     assert_eq!(content[0].runs()[0].range, 2..3);
-    assert_eq!(content[0].runs()[0].style.weight, 700);
+    assert_eq!(content[0].runs()[0].style.weight, Some(700));
 
     let (app, node) = mount("<strong>s</strong><em>e</em>");
     let content = texts(&app, node.root());
@@ -1090,9 +1101,9 @@ fn inline_bold_italic_and_crossed_tags_pair_by_name() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].range, 0..1);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(runs[1].range, 1..2);
-    assert_eq!(runs[1].style.slant, ui_core::text::TextSlant::Italic);
+    assert_eq!(runs[1].style.slant, Some(ui_core::text::TextSlant::Italic));
 
     let (app, node) = mount("<b><i></b></i>x");
     assert_eq!(texts(&app, node.root())[0].text, "x");
@@ -1104,7 +1115,10 @@ fn inline_bold_italic_and_crossed_tags_pair_by_name() {
 
     let (app, node) = mount("<b><b>x</b></b>");
     assert_eq!(texts(&app, node.root())[0].runs().len(), 1);
-    assert_eq!(texts(&app, node.root())[0].runs()[0].style.weight, 700);
+    assert_eq!(
+        texts(&app, node.root())[0].runs()[0].style.weight,
+        Some(700)
+    );
 
     let (app, node) = mount("<b>a<i>b</b>c</i>");
     let content = texts(&app, node.root());
@@ -1112,13 +1126,13 @@ fn inline_bold_italic_and_crossed_tags_pair_by_name() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 3);
     assert_eq!(runs[0].range, 0..1);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(runs[1].range, 1..2);
-    assert_eq!(runs[1].style.weight, 700);
-    assert_eq!(runs[1].style.slant, ui_core::text::TextSlant::Italic);
+    assert_eq!(runs[1].style.weight, Some(700));
+    assert_eq!(runs[1].style.slant, Some(ui_core::text::TextSlant::Italic));
     assert_eq!(runs[2].range, 2..3);
-    assert_eq!(runs[2].style.weight, 400);
-    assert_eq!(runs[2].style.slant, ui_core::text::TextSlant::Italic);
+    assert_eq!(runs[2].style.weight, Some(400));
+    assert_eq!(runs[2].style.slant, Some(ui_core::text::TextSlant::Italic));
 }
 
 #[test]
@@ -1140,7 +1154,7 @@ fn inline_del_code_span_and_break_tags_map_to_runs() {
     assert_eq!(content[0].runs().len(), 1);
     let run = &content[0].runs()[0];
     assert_eq!(run.style.family().map(SmolStr::as_str), Some(MONO_FAMILY));
-    assert_eq!(run.style.color, style().code_foreground);
+    assert_eq!(run.style.color, Some(style().code_foreground));
     assert!(run.style.background().is_some());
 
     let (app, node) = mount("<span>x</span>");
@@ -1161,7 +1175,7 @@ fn inline_anchor_and_image_tags_map_to_marks_and_boxes() {
     let content = texts(&app, node.root());
     assert_eq!(content[0].text, "link");
     let run = &content[0].runs()[0];
-    assert_eq!(run.style.color, style().link);
+    assert_eq!(run.style.color, Some(style().link));
     assert!(run.style.decorations().underline.is_some());
 
     let (app, node) = mount("a <img src=\"file://icons/phosphoricons/bank.svg\"> b");
@@ -1186,9 +1200,9 @@ fn inline_anchor_and_image_tags_map_to_marks_and_boxes() {
     let (app, node) = mount("text <p align=\"center\">**bold**</p>");
     let content = texts(&app, node.root());
     assert_eq!(content[0].text, "text bold");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert_eq!(content[0].runs().len(), 1);
-    assert_eq!(content[0].runs()[0].style.weight, 700);
+    assert_eq!(content[0].runs()[0].style.weight, Some(700));
 }
 
 #[test]
@@ -1222,7 +1236,7 @@ fn html_blocks_inside_containers_degrade_to_one_plain_paragraph() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "**x**");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert!(content[0].runs().is_empty());
 
     let (app, node) = mount("- <p align=\"center\">x</p>");
@@ -1235,7 +1249,7 @@ fn html_blocks_inside_containers_degrade_to_one_plain_paragraph() {
         .iter()
         .find(|text| text.text == "x")
         .expect("the item text");
-    assert_eq!(paragraph.style.alignment, TextAlign::Left);
+    assert_eq!(paragraph.style.alignment, Some(TextAlign::Left));
 
     let (app, node) = mount("<p align=\"center\">x</p>\n<!-- 中");
     assert_eq!(texts(&app, node.root())[0].text, "x");
@@ -1251,7 +1265,7 @@ fn table_columns_take_the_four_alignment_kinds() {
     assert_eq!(content.len(), 8);
     let aligns = content
         .iter()
-        .map(|text| text.style.alignment)
+        .filter_map(|text| text.style.alignment)
         .collect::<Vec<TextAlign>>();
     assert_eq!(
         aligns,
@@ -1301,7 +1315,7 @@ fn table_cells_carry_inline_links_and_image_boxes() {
     assert_eq!(content.len(), 4);
     assert_eq!(content[2].text, "x");
     assert_eq!(content[2].runs().len(), 1);
-    assert_eq!(content[2].runs()[0].style.color, style().link);
+    assert_eq!(content[2].runs()[0].style.color, Some(style().link));
     assert_eq!(content[3].text, "\u{200B}");
     assert_eq!(content[3].inline_boxes.len(), 1);
 }
@@ -1336,10 +1350,10 @@ fn the_header_row_is_bold_and_the_body_is_not() {
     let (app, node) = mount("| **h** | x |\n|---|---|\n| 1 | 2 |");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 4);
-    assert_eq!(content[0].style.weight, 700);
-    assert_eq!(content[1].style.weight, 700);
-    assert_eq!(content[2].style.weight, 400);
-    assert_eq!(content[3].style.weight, 400);
+    assert_eq!(content[0].style.weight, Some(700));
+    assert_eq!(content[1].style.weight, Some(700));
+    assert_eq!(content[2].style.weight, Some(400));
+    assert_eq!(content[3].style.weight, Some(400));
 }
 
 #[test]
@@ -1576,7 +1590,7 @@ fn a_literal_closing_tag_outside_any_window_changes_nothing() {
     let (app, node) = mount("a </p> b");
     let content = texts(&app, node.root());
     assert_eq!(content[0].text, "a  b");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1586,7 +1600,7 @@ fn html_nesting_beyond_the_parse_budget_degrades_to_plain_text() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "deep");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1617,14 +1631,14 @@ fn html_containers_pair_by_tag_name_and_keep_the_inner_pair() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "axb");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 
     let (app, node) = mount("<center>a<p>x</p>b</center>");
     assert_eq!(node_count(&app, node.root()), 2);
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "axb");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 
     let (app, node) = mount("<div>a<div>b</div>c</div>");
     let content = texts(&app, node.root());
@@ -1638,9 +1652,9 @@ fn an_html_pair_inside_a_center_keeps_its_own_alignment_and_the_tail_centers() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Right);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Right));
     assert_eq!(content[1].text, "tail");
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -1649,8 +1663,16 @@ fn an_unpaired_html_heading_keeps_the_body_style() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "abc");
-    assert!((content[0].style.size - style().body_size).abs() < px(0.01));
-    assert_eq!(content[0].style.weight, 400);
+    assert!(
+        (content[0]
+            .style
+            .size
+            .expect("markdown body declares a size")
+            - style().body_size)
+            .abs()
+            < px(0.01)
+    );
+    assert_eq!(content[0].style.weight, Some(400));
 }
 
 #[test]
@@ -1659,9 +1681,9 @@ fn an_inline_closing_tag_keeps_both_paragraphs_of_its_window_centered() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "a");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
 }
 
 #[test]
@@ -1669,17 +1691,17 @@ fn both_alignment_window_close_paths_pop_exactly_once() {
     let (app, node) = mount("<p align=\"center\">a</p>\n\nb");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Left);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Left));
 
     let (app, node) = mount("<p align=\"center\">a\n\nb</p>\n\nc");
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 3);
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
-    assert_eq!(content[1].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Center));
     assert_eq!(content[2].text, "c");
-    assert_eq!(content[2].style.alignment, TextAlign::Left);
+    assert_eq!(content[2].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1688,9 +1710,9 @@ fn each_inline_closing_tag_pops_one_alignment_window() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Right);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Right));
     assert_eq!(content[1].text, "y");
-    assert_eq!(content[1].style.alignment, TextAlign::Left);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1699,9 +1721,9 @@ fn an_inline_closing_tag_in_a_heading_closes_the_alignment_window() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "H ");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert_eq!(content[1].text, "b");
-    assert_eq!(content[1].style.alignment, TextAlign::Left);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1711,7 +1733,7 @@ fn an_inline_closing_tag_in_a_table_cell_closes_the_alignment_window() {
     assert_eq!(content.last().expect("tail paragraph").text, "c");
     assert_eq!(
         content.last().expect("tail paragraph").style.alignment,
-        TextAlign::Left
+        Some(TextAlign::Left)
     );
 }
 
@@ -1842,9 +1864,9 @@ fn nested_html_paragraphs_end_at_the_first_closing_tag() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 2);
     assert_eq!(content[0].text, "ab");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
     assert_eq!(content[1].text, "c");
-    assert_eq!(content[1].style.alignment, TextAlign::Left);
+    assert_eq!(content[1].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1854,14 +1876,14 @@ fn an_html_block_at_the_tag_cap_still_parses_and_one_more_tag_degrades() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 
     let over = format!("<p align=\"center\">x</p>{}", "<p>".repeat(4095));
     let (app, node) = mount(&over);
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1871,14 +1893,14 @@ fn an_html_block_beyond_the_payload_cap_degrades_but_keeps_its_text() {
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Center);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Center));
 
     let over = format!("<p align=\"center\">x</p><!--{}-->", "a".repeat(262_120));
     let (app, node) = mount(&over);
     let content = texts(&app, node.root());
     assert_eq!(content.len(), 1);
     assert_eq!(content[0].text, "x");
-    assert_eq!(content[0].style.alignment, TextAlign::Left);
+    assert_eq!(content[0].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1890,7 +1912,7 @@ fn the_document_tag_budget_degrades_only_the_blocks_beyond_it() {
     assert_eq!(content.len(), 4);
     for text in &content {
         assert_eq!(text.text, "x");
-        assert_eq!(text.style.alignment, TextAlign::Center);
+        assert_eq!(text.style.alignment, Some(TextAlign::Center));
     }
 
     let over = format!("{block}\n\n{block}\n\n{block}\n\n{block}\n\n{block}\n");
@@ -1899,10 +1921,10 @@ fn the_document_tag_budget_degrades_only_the_blocks_beyond_it() {
     assert_eq!(content.len(), 5);
     for text in &content[..4] {
         assert_eq!(text.text, "x");
-        assert_eq!(text.style.alignment, TextAlign::Center);
+        assert_eq!(text.style.alignment, Some(TextAlign::Center));
     }
     assert_eq!(content[4].text, "x");
-    assert_eq!(content[4].style.alignment, TextAlign::Left);
+    assert_eq!(content[4].style.alignment, Some(TextAlign::Left));
 }
 
 #[test]
@@ -1944,12 +1966,12 @@ fn the_document_nested_parse_budget_degrades_later_html_units_without_losing_tex
         assert!(!text.text.contains('*'));
     }
     for text in &content[..16] {
-        assert_eq!(text.style.alignment, TextAlign::Center);
+        assert_eq!(text.style.alignment, Some(TextAlign::Center));
         assert_eq!(text.runs().len(), 1);
-        assert_eq!(text.runs()[0].style.weight, 700);
+        assert_eq!(text.runs()[0].style.weight, Some(700));
     }
     for text in &content[16..] {
-        assert_eq!(text.style.alignment, TextAlign::Left);
+        assert_eq!(text.style.alignment, Some(TextAlign::Left));
         assert!(text.runs().is_empty());
     }
 }

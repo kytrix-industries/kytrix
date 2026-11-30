@@ -11,7 +11,7 @@ use crate::{
     node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
     paint::{canvas::Canvas, color::Color, style::Style, style_builder::StyleBuilder},
     render::compositor::{DamageRects, Plan},
-    text::{InlineAlign, InlineBoxSpec, TextAlign, TextContent, TextStyle},
+    text::{InlineAlign, InlineBoxSpec, TextAlign, TextContent, TextStylePatch},
 };
 
 fn window() -> Window {
@@ -604,7 +604,7 @@ fn painted_window() -> (Window, crate::node::id::NodeId) {
 fn window_frame_reports_skipped_inline_box_images() {
     use crate::text::{
         InlineAlign, InlineBoxPaint, InlineBoxSpec, ShapedInlineBox, ShapedLine, ShapedTextItem,
-        ShapedTextLine, TextContent, TextDiagnostic, TextStyle,
+        ShapedTextLine, TextContent, TextDiagnostic, TextStylePatch,
     };
 
     let mut window = Window::new(WindowId::for_test(1), WindowOptions::default());
@@ -619,7 +619,7 @@ fn window_frame_reports_skipped_inline_box_images() {
             modulation: Color::WHITE,
         }),
     };
-    let content = TextContent::new("a b", TextStyle::new(px(16.0))).with_inline_boxes([spec]);
+    let content = TextContent::new("a b", TextStylePatch::new(px(16.0))).with_inline_boxes([spec]);
     let shaped_line = ShapedLine {
         text: smol_str::SmolStr::new_static("a b"),
         lines: vec![ShapedTextLine {
@@ -646,7 +646,7 @@ fn window_frame_reports_skipped_inline_box_images() {
     };
     let node = {
         let root = window.tree().root();
-        let node = NodeBuilder::text("a b", TextStyle::new(px(16.0)))
+        let node = NodeBuilder::text("a b", TextStylePatch::new(px(16.0)))
             .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(16.0)))
             .build(window.tree_mut(), root)
             .expect("挂载成功");
@@ -1070,13 +1070,13 @@ fn text_style(width: f32) -> Style {
 }
 
 fn text_window(text: &str, width: f32) -> (tokio::runtime::Runtime, App, WindowId, NodeId) {
-    text_window_with_style(text, width, TextStyle::new(px(16.0)))
+    text_window_with_style(text, width, TextStylePatch::new(px(16.0)))
 }
 
 fn text_window_with_style(
     text: &str,
     width: f32,
-    content_style: TextStyle,
+    content_style: TextStylePatch,
 ) -> (tokio::runtime::Runtime, App, WindowId, NodeId) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1419,7 +1419,7 @@ fn text_byte_index_at_rejects_text_changed_after_the_text_pass() {
         let w = app.window_mut(window).expect("窗口存在");
         assert!(
             w.tree_mut()
-                .set_text_content(node, TextContent::new("abc", TextStyle::new(px(16.0)))),
+                .set_text_content(node, TextContent::new("abc", TextStylePatch::new(px(16.0)))),
             "替换文本载荷"
         );
     }
@@ -1441,8 +1441,10 @@ fn text_byte_index_at_rejects_style_changed_after_the_text_pass() {
     {
         let w = app.window_mut(window).expect("窗口存在");
         assert!(
-            w.tree_mut()
-                .set_text_content(node, TextContent::new("abcdef", TextStyle::new(px(24.0)))),
+            w.tree_mut().set_text_content(
+                node,
+                TextContent::new("abcdef", TextStylePatch::new(px(24.0)))
+            ),
             "替换文本样式"
         );
     }
@@ -1475,7 +1477,7 @@ fn text_byte_index_at_rejects_inline_boxes_changed_after_the_text_pass() {
         assert!(
             w.tree_mut().set_text_content(
                 node,
-                TextContent::new("abcdef", TextStyle::new(px(16.0))).with_inline_boxes([spec]),
+                TextContent::new("abcdef", TextStylePatch::new(px(16.0))).with_inline_boxes([spec]),
             ),
             "追加行内盒"
         );
@@ -1522,7 +1524,7 @@ fn text_byte_index_at_guards_the_numeric_fast_path_alignment_offset() {
         let (_rt, mut app, window, node) = text_window_with_style(
             "1234567890",
             200.0,
-            TextStyle::new(px(16.0)).with_alignment(alignment),
+            TextStylePatch::new(px(16.0)).with_alignment(alignment),
         );
         let report = app
             .refresh_text(window)

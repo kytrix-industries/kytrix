@@ -8,7 +8,7 @@ use ui_core::{
         geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
         primitive::{ClipRect, GeometryDraw, Quad, QuadPaint},
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::theme::{resolved::Theme, role::Role};
 
@@ -99,7 +99,7 @@ pub(crate) fn measure(
 fn widest_label_width(
     app: &mut App,
     text: &mut ChartTextCache,
-    style: &TextStyle,
+    style: &TextStylePatch,
     scale: &AxisScale,
     title: Option<&str>,
 ) -> LogicalPx {
@@ -322,7 +322,7 @@ impl PaintContext<'_> {
         width: LogicalPx,
         y: LogicalPx,
         align: Align,
-        style: &TextStyle,
+        style: &TextStylePatch,
     ) {
         if width <= LogicalPx::ZERO {
             return;
@@ -417,7 +417,7 @@ fn paint_value_axis(
     side: AxisSide,
     layout: ChartLayout,
     context: &mut PaintContext<'_>,
-    style: &TextStyle,
+    style: &TextStylePatch,
 ) {
     let axis = match side {
         AxisSide::Left => layout.left_axis,

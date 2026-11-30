@@ -184,7 +184,7 @@ mod tests {
             signal::{Signal, SignalScope},
         },
         popup::{Anchor, PlacementSpec, PopupId, PopupSpec, PopupTier},
-        text::TextStyle,
+        text::TextStylePatch,
     };
     use ui_kit::theme::{appearance::Appearance as ThemeAppearance, handle::ThemeHandle};
 
@@ -573,7 +573,7 @@ mod tests {
 
         fn body(&mut self, parent: NodeId, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
             let reloads = self.reloads;
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(px(13.0)))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(13.0)))
                 .bind_text(move |read| {
                     let reloads = *read.read(&reloads);
                     format_smolstr!("reloaded {reloads}")

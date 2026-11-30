@@ -11,7 +11,7 @@ use ui_core::{
         style::Style,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextAlign, TextStyle, TextWrap},
+    text::{TextAlign, TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -650,7 +650,7 @@ impl<'a> Builder<'a> {
         if self.skipped_blocks == 0 {
             let text = code.strip_suffix('\n').unwrap_or(&code);
             let gap = self.take_gap(false);
-            let style = TextStyle::new(self.style.body_size)
+            let style = TextStylePatch::new(self.style.body_size)
                 .with_family(self.style.mono_family.clone())
                 .with_color(self.style.code_foreground)
                 .with_line_height(self.style.line_height)
@@ -1350,7 +1350,7 @@ impl<'a> Builder<'a> {
     fn create_text_node(
         &mut self,
         parent: NodeId,
-        base: &TextStyle,
+        base: &TextStylePatch,
         content: InlineContent,
         gap: LogicalPx,
     ) -> Result<NodeId, EngineError> {
@@ -1363,7 +1363,7 @@ impl<'a> Builder<'a> {
     fn create_styled_text_node(
         &mut self,
         parent: NodeId,
-        base: &TextStyle,
+        base: &TextStylePatch,
         content: InlineContent,
         style: Style,
     ) -> Result<NodeId, EngineError> {
@@ -1377,7 +1377,7 @@ impl<'a> Builder<'a> {
         self.build_node(builder, parent)
     }
 
-    fn base_style(&self, kind: InlineKind) -> TextStyle {
+    fn base_style(&self, kind: InlineKind) -> TextStylePatch {
         let (size, bold) = match kind {
             InlineKind::Heading(level) => (self.style.body_size * heading_scale(level), true),
             InlineKind::Cell { header, .. } => (self.style.body_size, header),
@@ -1396,8 +1396,8 @@ impl<'a> Builder<'a> {
         bold: bool,
         align: TextAlign,
         wrap: TextWrap,
-    ) -> TextStyle {
-        TextStyle::new(size)
+    ) -> TextStylePatch {
+        TextStylePatch::new(size)
             .with_color(self.style.foreground)
             .with_weight(if bold { 700 } else { 400 })
             .with_line_height(self.style.line_height)
@@ -1482,7 +1482,7 @@ impl<'a> Builder<'a> {
         match (task, marker) {
             (Some(checked), _) => self.build_task_marker(row, checked),
             (None, Some(marker)) => {
-                let style = TextStyle::new(self.style.body_size)
+                let style = TextStylePatch::new(self.style.body_size)
                     .with_color(self.style.muted)
                     .with_alignment(TextAlign::Right)
                     .with_wrap(TextWrap::NoWrap);
@@ -1519,7 +1519,7 @@ impl<'a> Builder<'a> {
             row,
         )?;
         if checked {
-            let style = TextStyle::new(TASK_CHECK_SIZE)
+            let style = TextStylePatch::new(TASK_CHECK_SIZE)
                 .with_family(self.style.mono_family.clone())
                 .with_color(self.style.foreground)
                 .with_alignment(TextAlign::Left)

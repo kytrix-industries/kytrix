@@ -13,7 +13,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::{
     kit::{
@@ -136,7 +136,7 @@ impl Rows<'_, '_> {
             .build(self.cx.tree_mut(), parent)?;
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Medium.text_size()).with_weight(500),
+            TextStylePatch::new(UnifiedSize::Medium.text_size()).with_weight(500),
         )
         .bind_text(move |read| {
             let _language = *read.read(&language);
@@ -698,7 +698,7 @@ impl Rows<'_, '_> {
         let theme = self.theme.clone();
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id(id)
         .style(StyleBuilder::new().flex_1().min_width_0().build())
@@ -726,7 +726,7 @@ impl Rows<'_, '_> {
         let inset = setting_inset(&self.theme) + px(HINT_INSET);
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id(id)
         .style(

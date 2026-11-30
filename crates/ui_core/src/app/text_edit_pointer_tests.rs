@@ -19,7 +19,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     test_support::app::TestApp,
-    text::TextStyle,
+    text::TextStylePatch,
     text_edit::{EditableSpec, TextSelection},
     window::FrameOutcome,
 };
@@ -39,10 +39,10 @@ fn spec(multiline: bool) -> EditableSpec {
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0)),
+        text_style: TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     }
 }

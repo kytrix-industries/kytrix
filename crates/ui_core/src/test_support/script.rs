@@ -738,7 +738,7 @@ mod tests {
                 root,
             )
             .expect("input");
-        NodeBuilder::text("价🌍ab", crate::text::TextStyle::new(px(12.0)))
+        NodeBuilder::text("价🌍ab", crate::text::TextStylePatch::new(px(12.0)))
             .build(
                 app.app_mut().window_mut(window).expect("窗口").tree_mut(),
                 input,

@@ -29,7 +29,7 @@ use ui_core::{
         Alignment, Anchor, DismissPolicy, EscapePolicy, FocusPolicy, HasPopup, OutsidePress,
         PlacementSpec, PopupA11y, PopupAnimation, PopupSpec, PopupTier, RestoreFocus, Side,
     },
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -223,7 +223,7 @@ impl MenuInner {
         let trigger_node = trigger.build(app, window, wrapper, move |app, window, parent| {
             let text = NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(UnifiedSize::Medium.text_size())
+                TextStylePatch::new(UnifiedSize::Medium.text_size())
                     .with_wrap(TextWrap::NoWrap)
                     .with_overflow(TextOverflow::Ellipsis, 1),
             )
@@ -785,7 +785,7 @@ fn build_row(
         .build(tree, parent)?;
     NodeBuilder::text(
         name.clone(),
-        TextStyle::new(UnifiedSize::Medium.text_size())
+        TextStylePatch::new(UnifiedSize::Medium.text_size())
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis, 1),
     )

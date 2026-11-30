@@ -644,7 +644,8 @@ pub(crate) fn refresh_text(
         } else {
             shaped.max_content_size().width
         };
-        let layout_key = std::sync::Arc::new(LayoutKey::new(key, laid_width, &content.style));
+        let layout_key =
+            std::sync::Arc::new(LayoutKey::new(key, laid_width, &content.style.resolved()));
         tree.set_text_shaped(
             node,
             std::sync::Arc::clone(&shaped),
@@ -763,6 +764,7 @@ pub(crate) fn layout_text(
                 continue;
             };
             let content_style = tree.effective_text_style(node, &content.style);
+            let content_resolved = content_style.resolved();
             let content_runs = content.runs().to_vec();
             let placeholder = tree.editable(node).and_then(|editable| {
                 let (content, shaped) = editable.placeholder_layout()?;
@@ -774,19 +776,19 @@ pub(crate) fn layout_text(
                 let placeholder_key = LayoutKey::new(
                     ShapeKey::parley_only(&placeholder, text.font_stack_version()),
                     width,
-                    &placeholder.style,
+                    &placeholder_style,
                 );
                 let placeholder_layout =
                     if let Some(cached) = text_cache.get_layout(&placeholder_key) {
                         cached
                     } else {
                         let layout = std::sync::Arc::new(
-                            placeholder_shaped.layout(width, placeholder.style.alignment),
+                            placeholder_shaped.layout(width, placeholder_style.alignment),
                         );
                         text_cache.insert_layout(placeholder_key, std::sync::Arc::clone(&layout));
                         layout
                     };
-                let placeholder_ellipsis = text.ellipsis_for(&placeholder.style);
+                let placeholder_ellipsis = text.ellipsis_for(&placeholder_style);
                 let mut ctx = crate::text::shape::RasterCtx {
                     raster,
                     glyph_atlas,
@@ -850,11 +852,11 @@ pub(crate) fn layout_text(
             }
             let Some(layout_key) = tree
                 .text_slot(node)
-                .map(|slot| LayoutKey::new(slot.layout_key().shape(), width, &content_style))
+                .map(|slot| LayoutKey::new(slot.layout_key().shape(), width, &content_resolved))
             else {
                 continue;
             };
-            let glyph_key = GlyphDataKey::new(layout_key, scale, content_style.size, 0);
+            let glyph_key = GlyphDataKey::new(layout_key, scale, content_resolved.size, 0);
             let cached = text_cache
                 .get_glyphs(&glyph_key)
                 .filter(|cached| cached.live_in(glyph_atlas));
@@ -898,12 +900,12 @@ pub(crate) fn layout_text(
                     continue;
                 };
                 let shaped = std::sync::Arc::clone(&slot.layout().shaped);
-                let layout = std::sync::Arc::new(shaped.layout(width, content_style.alignment));
+                let layout = std::sync::Arc::new(shaped.layout(width, content_resolved.alignment));
                 text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
                 layout
             };
             let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
-            let ellipsis = text.ellipsis_for(&content_style);
+            let ellipsis = text.ellipsis_for(&content_resolved);
             let mut ctx = crate::text::shape::RasterCtx {
                 raster,
                 glyph_atlas,
@@ -1151,7 +1153,7 @@ mod tests {
         paint::{atlas::AtlasKind, primitive::Primitive},
         text::{
             InlineAlign, InlineBoxSpec, TextContent, TextDiagnostic, TextOverflow, TextRun,
-            TextStyle, atlas::ATLAS_FULL_ESCALATION_FRAMES,
+            TextStylePatch, atlas::ATLAS_FULL_ESCALATION_FRAMES,
         },
         window::{WindowId, WindowOptions},
     };
@@ -1181,7 +1183,7 @@ mod tests {
         let window = app.create_window(WindowOptions::default());
         let w = app.window_mut(window).expect("窗口存在");
         let root = w.tree().root();
-        let node = NodeBuilder::text(text, TextStyle::new(px(16.0)))
+        let node = NodeBuilder::text(text, TextStylePatch::new(px(16.0)))
             .style(text_style(width))
             .build(w.tree_mut(), root)
             .expect("挂载成功");
@@ -1546,16 +1548,16 @@ mod tests {
     fn normalized_runs_emit_one_invalid_text_run_diagnostic() {
         let (_rt, mut app) = new_app();
         let window = app.create_window(WindowOptions::default());
-        let content = TextContent::new("a界b", TextStyle::new(px(16.0))).with_runs([
-            TextRun::new(0..1, TextStyle::new(px(16.0))),
-            TextRun::new(1..2, TextStyle::new(px(16.0))),
-            TextRun::new(4..6, TextStyle::new(px(16.0))),
+        let content = TextContent::new("a界b", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(0..1, TextStylePatch::new(px(16.0))),
+            TextRun::new(1..2, TextStylePatch::new(px(16.0))),
+            TextRun::new(4..6, TextStylePatch::new(px(16.0))),
         ]);
         assert_eq!(content.normalized_runs(), 2, "构造期两个 run 被改动");
         let node = {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
-            let node = NodeBuilder::text("", TextStyle::new(px(16.0)))
+            let node = NodeBuilder::text("", TextStylePatch::new(px(16.0)))
                 .style(text_style(Some(200.0)))
                 .build(w.tree_mut(), root)
                 .expect("挂载成功");
@@ -1694,7 +1696,7 @@ mod tests {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
             for (index, size) in sizes.iter().copied().enumerate() {
-                NodeBuilder::text(format!("row {index} item"), TextStyle::new(px(size)))
+                NodeBuilder::text(format!("row {index} item"), TextStylePatch::new(px(size)))
                     .style(text_style(Some(200.0)))
                     .build(w.tree_mut(), root)
                     .expect("挂载成功");
@@ -1763,7 +1765,7 @@ mod tests {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
             for text in ["plain ascii", "\u{1F30D}\u{1F468}"] {
-                NodeBuilder::text(text, TextStyle::new(px(16.0)))
+                NodeBuilder::text(text, TextStylePatch::new(px(16.0)))
                     .style(text_style(Some(200.0)))
                     .build(w.tree_mut(), root)
                     .expect("挂载成功");
@@ -1913,7 +1915,7 @@ mod tests {
         let node = {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
-            NodeBuilder::text("a b", TextStyle::new(px(16.0)))
+            NodeBuilder::text("a b", TextStylePatch::new(px(16.0)))
                 .inline_boxes([spec])
                 .style(text_style(Some(200.0)))
                 .build(w.tree_mut(), root)
@@ -1948,11 +1950,11 @@ mod tests {
     fn a_node_text_ellipsis_truncates_to_the_max_lines() {
         let (_rt, mut app) = new_app();
         let window = app.create_window(WindowOptions::default());
-        let mut ellipsis_style = TextStyle::new(px(16.0));
-        ellipsis_style.overflow = TextOverflow::Ellipsis;
-        ellipsis_style.max_lines = 1;
-        let mut clip_style = TextStyle::new(px(16.0));
-        clip_style.overflow = TextOverflow::Clip;
+        let mut ellipsis_style = TextStylePatch::new(px(16.0));
+        ellipsis_style.overflow = Some(TextOverflow::Ellipsis);
+        ellipsis_style.max_lines = Some(1);
+        let mut clip_style = TextStylePatch::new(px(16.0));
+        clip_style.overflow = Some(TextOverflow::Clip);
         let long = "the quick brown fox jumps over the lazy dog";
         let node = {
             let w = app.window_mut(window).expect("窗口存在");
@@ -2009,7 +2011,7 @@ mod tests {
         let mount = |app: &mut App, text: &str| {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
-            NodeBuilder::text(text, TextStyle::new(px(16.0)))
+            NodeBuilder::text(text, TextStylePatch::new(px(16.0)))
                 .style(text_style(Some(200.0)))
                 .build(w.tree_mut(), root)
                 .expect("挂载成功")
@@ -2072,7 +2074,7 @@ mod tests {
         );
         let recolored = TextContent::new(
             "hello color",
-            TextStyle::new(px(16.0)).with_color(crate::paint::color::Color::WHITE),
+            TextStylePatch::new(px(16.0)).with_color(crate::paint::color::Color::WHITE),
         );
         assert!(
             app.window_mut(window)
@@ -2127,7 +2129,7 @@ mod tests {
         let second = {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
-            NodeBuilder::text("width change", TextStyle::new(px(16.0)))
+            NodeBuilder::text("width change", TextStylePatch::new(px(16.0)))
                 .style(text_style(Some(120.0)))
                 .build(w.tree_mut(), root)
                 .expect("挂载成功")
@@ -2232,7 +2234,7 @@ mod tests {
             for column in 0..columns {
                 NodeBuilder::text(
                     smol_str::format_smolstr!("cell {row},{column}"),
-                    TextStyle::new(px(11.0)),
+                    TextStylePatch::new(px(11.0)),
                 )
                 .layout_override(crate::math::LogicalRect::new(
                     px(column as f32 * 96.0),
@@ -2422,7 +2424,7 @@ mod tests {
         let second = {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
-            NodeBuilder::text("same layout row", TextStyle::new(px(16.0)))
+            NodeBuilder::text("same layout row", TextStylePatch::new(px(16.0)))
                 .style(text_style(Some(200.0)))
                 .build(w.tree_mut(), root)
                 .expect("挂载成功")
@@ -2567,7 +2569,7 @@ mod tests {
             .tree_mut()
             .set_text_content(
                 nodes[1],
-                TextContent::new("cell 9,9", TextStyle::new(px(11.0))),
+                TextContent::new("cell 9,9", TextStylePatch::new(px(11.0))),
             );
         app.refresh_text(window)
             .expect("窗口存在")

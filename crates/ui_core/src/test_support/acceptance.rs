@@ -13,7 +13,7 @@ use crate::{
         style::{Clip, Style},
         style_builder::StyleBuilder,
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -349,14 +349,14 @@ pub fn trade_text(seq: u32, column: usize) -> smol_str::SmolStr {
     }
 }
 
-fn cell_style() -> TextStyle {
+fn cell_style() -> TextStylePatch {
     #[cfg(windows)]
     const FAMILY: &str = "Consolas";
     #[cfg(target_os = "macos")]
     const FAMILY: &str = "Menlo";
     #[cfg(target_os = "linux")]
     const FAMILY: &str = "DejaVu Sans Mono";
-    TextStyle::new(px(11.0))
+    TextStylePatch::new(px(11.0))
         .with_family(FAMILY)
         .with_color(Color::WHITE)
         .with_wrap(TextWrap::NoWrap)

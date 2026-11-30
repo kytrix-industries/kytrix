@@ -671,7 +671,7 @@ mod tests {
             canvas::Canvas,
             style::{Clip, Style, StylePatch},
         },
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
         text_edit::EditableSpec,
     };
 
@@ -686,10 +686,10 @@ mod tests {
             disabled: false,
             max_length: None,
             submit: None,
-            text_style: TextStyle::new(px(12.0)),
+            text_style: TextStylePatch::new(px(12.0)),
             caret_color: crate::paint::color::Color::BLACK,
             selection_color: crate::paint::color::Color::BLACK,
-            placeholder_color: crate::paint::color::Color::BLACK,
+            placeholder_color: Some(crate::paint::color::Color::BLACK),
             composition_color: crate::paint::color::Color::BLACK,
         }
     }
@@ -1292,10 +1292,10 @@ mod tests {
             })
             .build(&mut tree, root)
             .expect("input");
-        let inner = NodeBuilder::text("42150", TextStyle::new(px(12.0)))
+        let inner = NodeBuilder::text("42150", TextStylePatch::new(px(12.0)))
             .build(&mut tree, input)
             .expect("text");
-        let label = NodeBuilder::text("最新价", TextStyle::new(px(12.0)))
+        let label = NodeBuilder::text("最新价", TextStylePatch::new(px(12.0)))
             .build(&mut tree, root)
             .expect("label");
         assert_eq!(
@@ -1308,7 +1308,7 @@ mod tests {
             A11yRole::Label,
             "普通文本仍是 Label"
         );
-        let _ = TextContent::new("x", TextStyle::new(px(12.0)));
+        let _ = TextContent::new("x", TextStylePatch::new(px(12.0)));
     }
 
     #[test]
@@ -1528,7 +1528,7 @@ mod tests {
             !action_allowed(&tree, input, A11yAction::SetTextSelection),
             "没有 TextRun 子节点的输入框不默认宣告 SetTextSelection"
         );
-        let run = NodeBuilder::text("42150", TextStyle::new(px(12.0)))
+        let run = NodeBuilder::text("42150", TextStylePatch::new(px(12.0)))
             .build(&mut tree, input)
             .expect("text run");
         assert!(

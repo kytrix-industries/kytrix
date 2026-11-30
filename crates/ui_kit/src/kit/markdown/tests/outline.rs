@@ -17,10 +17,14 @@ fn align_of(alignment: TextAlign) -> &'static str {
 }
 
 fn heading_level(content: &TextContent) -> Option<u8> {
-    if content.style.weight != 700 {
+    if content.style.weight != Some(700) {
         return None;
     }
-    let ratio = content.style.size.value() / style().body_size.value();
+    let size = content
+        .style
+        .size
+        .expect("markdown headings declare a font size");
+    let ratio = size.value() / style().body_size.value();
     if ratio >= 1.7 {
         Some(1)
     } else if ratio >= 1.45 {
@@ -78,7 +82,7 @@ fn item_is_loose(tree: &NodeTree, item: NodeId) -> bool {
 
 fn push_text(lines: &mut Vec<String>, depth: usize, content: &TextContent) {
     let runs = content.runs().len();
-    let align = align_of(content.style.alignment);
+    let align = align_of(content.style.alignment.unwrap_or_default());
     match heading_level(content) {
         Some(level) => push_line(
             lines,
@@ -179,7 +183,9 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
                         .filter_map(|cell| {
                             tree.children_ids(cell).find_map(|child| {
                                 match tree.get(child).ok()?.kind() {
-                                    NodeKind::Text(content) => Some(content.style.weight == 700),
+                                    NodeKind::Text(content) => {
+                                        Some(content.style.weight == Some(700))
+                                    }
                                     _ => None,
                                 }
                             })
@@ -211,8 +217,10 @@ fn push_node(lines: &mut Vec<String>, depth: usize, app: &TestApp, node: NodeId)
                             depth + 2,
                             format!(
                                 "cell[align={}, w={}, has_text={}]",
-                                text.map(|content| align_of(content.style.alignment))
-                                    .unwrap_or("left"),
+                                text.map(|content| {
+                                    align_of(content.style.alignment.unwrap_or_default())
+                                })
+                                .unwrap_or("left"),
                                 width.value().round() as i64,
                                 u8::from(text.is_some())
                             ),

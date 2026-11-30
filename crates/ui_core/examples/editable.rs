@@ -11,7 +11,7 @@ use ui_core::{
         style::Style,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     text_edit::{EditableSpec, TextEditMetrics, TextEditSnapshot},
     window::{WindowId, WindowOptions},
 };
@@ -39,10 +39,10 @@ fn spec(multiline: bool, label: &'static str, placeholder: &'static str) -> Edit
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0)),
+        text_style: TextStylePatch::new(px(16.0)),
         caret_color: Color::from_rgba8([120, 200, 255, 255]),
         selection_color: Color::from_rgba8([60, 120, 200, 110]),
-        placeholder_color: Color::from_rgba8([120, 128, 140, 255]),
+        placeholder_color: Some(Color::from_rgba8([120, 128, 140, 255])),
         composition_color: Color::from_rgba8([120, 200, 255, 255]),
     }
 }
@@ -79,12 +79,12 @@ fn build_scene(app: &mut App, window: WindowId) -> Scene {
     };
     let target = app.window_mut(window).expect("window exists");
     let tree = target.tree_mut();
-    let _title = NodeBuilder::text("Engine-level editable text", TextStyle::new(px(22.0)))
+    let _title = NodeBuilder::text("Engine-level editable text", TextStylePatch::new(px(22.0)))
         .build(tree, panel)
         .expect("title");
     let _hint = NodeBuilder::text(
         "Click, drag, double-click and type — no ui_kit involved.",
-        TextStyle::new(px(13.0)),
+        TextStylePatch::new(px(13.0)),
     )
     .build(tree, panel)
     .expect("hint");
@@ -104,7 +104,7 @@ fn build_scene(app: &mut App, window: WindowId) -> Scene {
         .expect("spacer");
     let _multiline_label = NodeBuilder::text(
         "Multiline (Enter inserts a newline)",
-        TextStyle::new(px(13.0)),
+        TextStylePatch::new(px(13.0)),
     )
     .build(tree, panel)
     .expect("label");
@@ -116,7 +116,7 @@ fn build_scene(app: &mut App, window: WindowId) -> Scene {
             .expect("multiline");
     let _footer = NodeBuilder::text(
         "engine: selection / caret / placeholder / IME are owned by ui_core",
-        TextStyle::new(px(12.0)),
+        TextStylePatch::new(px(12.0)),
     )
     .build(tree, panel)
     .expect("footer");
@@ -317,7 +317,7 @@ fn run_wrap_probe() -> Result<(), Box<dyn std::error::Error>> {
     });
     let root = app.window(window).expect("window exists").tree().root();
     let mut probe_spec = spec(true, "Wrap probe", "");
-    probe_spec.text_style = TextStyle::new(px(16.0)).with_wrap(TextWrap::BreakWord);
+    probe_spec.text_style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord);
     let node = NodeBuilder::editable_text(probe_spec)
         .id("editable-wrap-probe")
         .style(editable_style(200.0))

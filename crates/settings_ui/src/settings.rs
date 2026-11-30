@@ -15,7 +15,7 @@ use ui_core::{
         style::{PaintSpec, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -131,7 +131,9 @@ impl SettingsPage {
                 .role(Role::FgDefault);
             NodeBuilder::text(
                 i18n::t_smol!(host.translate(), "settings_ui.title"),
-                TextStyle::new(px(20.0)).with_weight(700).with_color(style),
+                TextStylePatch::new(px(20.0))
+                    .with_weight(700)
+                    .with_color(style),
             )
             .id(SmolStr::new_static("SETTINGS_TITLE"))
             .bind_style(move |cx| StylePatch {

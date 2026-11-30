@@ -154,7 +154,7 @@ mod tests {
         };
         let appearance_reader = {
             let theme = handle.clone();
-            NodeBuilder::text("light", ui_core::text::TextStyle::new(px(13.0)))
+            NodeBuilder::text("light", ui_core::text::TextStylePatch::new(px(13.0)))
                 .bind_text(move |cx| match theme.appearance(cx) {
                     Appearance::Light => smol_str::SmolStr::new_static("light"),
                     Appearance::Dark => smol_str::SmolStr::new_static("night"),

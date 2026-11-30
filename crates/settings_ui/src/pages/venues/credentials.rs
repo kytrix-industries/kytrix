@@ -31,7 +31,7 @@ use ui_core::{
         style::{PaintSpec, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -966,7 +966,7 @@ impl CredentialsEditor {
             let error: Signal<Option<SmolStr>> = app.signal_scoped(scope, None);
             let error_theme = theme.clone();
             layout::build_node(app, window, column, move |tree, parent| {
-                NodeBuilder::text(SmolStr::default(), TextStyle::new(px(12.0)))
+                NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(12.0)))
                     .id(kind.error_selector(field))
                     .bind_text(move |cx| cx.read(&error).clone().unwrap_or_default())
                     .bind_style(move |cx| {

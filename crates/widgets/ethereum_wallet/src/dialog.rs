@@ -24,7 +24,7 @@ use ui_core::{
         tree::NodeTree,
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextOverflow, TextStyle},
+    text::{TextOverflow, TextStylePatch},
     window::WindowId,
 };
 use ui_kit::{
@@ -1031,7 +1031,7 @@ impl DialogState {
         build_node(app, window, panel, |tree, panel| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
+                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
             )
             .id(format_smolstr!("{key}:notice"))
             .style(
@@ -1164,7 +1164,7 @@ impl DialogState {
         build_node(app, window, parent, |tree, parent| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
+                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
             )
             .id(format_smolstr!("{key}:heading"))
             .style(StyleBuilder::new().flex_1().min_width_0().build())
@@ -1352,7 +1352,7 @@ impl DialogState {
         build_node(app, window, parent, |tree, parent| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(text_size).with_overflow(TextOverflow::Ellipsis, 2),
+                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 2),
             )
             .style(
                 StyleBuilder::new()
@@ -1454,7 +1454,8 @@ fn build_address_row(
     let text_theme = row_theme;
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(UnifiedSize::Medium.text_size()).with_overflow(TextOverflow::Ellipsis, 1),
+        TextStylePatch::new(UnifiedSize::Medium.text_size())
+            .with_overflow(TextOverflow::Ellipsis, 1),
     )
     .id(format_smolstr!("{key}:row:{index}:address"))
     .style(StyleBuilder::new().flex_1().min_width_0().build())

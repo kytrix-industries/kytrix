@@ -3,7 +3,7 @@ use ui_core::{
     math::{LogicalPoint, LogicalSize, px},
     node::{builder::NodeBuilder, tree::NodeKind},
     paint::{color::Color, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
 };
 
 use super::{
@@ -15,14 +15,14 @@ use crate::{
     theme::{appearance::Appearance, handle::ThemeHandle},
 };
 
-fn assert_underline(style: &TextStyle, color: Color) {
+fn assert_underline(style: &TextStylePatch, color: Color) {
     let markdown = super::style();
     let line = style.decorations().underline.expect("the run underline");
     assert_eq!(line.thickness, markdown.decoration_thickness);
     assert_eq!(line.color, Some(color));
 }
 
-fn assert_background(style: &TextStyle) {
+fn assert_background(style: &TextStylePatch) {
     let markdown = super::style();
     let background = style.background().expect("the run background");
     assert_eq!(background.color, markdown.code_background);
@@ -30,7 +30,7 @@ fn assert_background(style: &TextStyle) {
     assert_eq!(background.padding_x, markdown.background_padding_x);
 }
 
-fn assert_strikethrough(style: &TextStyle) {
+fn assert_strikethrough(style: &TextStylePatch) {
     let markdown = super::style();
     let line = style
         .decorations()
@@ -50,7 +50,7 @@ fn a_deep_emphasis_keeps_the_text_and_drops_the_excess_marks() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].range, 5..6);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(node_count(&app, node.root()), 2);
 }
 
@@ -65,7 +65,7 @@ fn the_deep_nesting_guard_applies_inside_containers() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].range, 5..6);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
 }
 
 #[test]
@@ -101,12 +101,12 @@ fn styles_inside_a_link_are_kept() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].range, 0..1);
-    assert_eq!(runs[0].style.weight, 700);
-    assert_eq!(runs[0].style.color, style().link);
+    assert_eq!(runs[0].style.weight, Some(700));
+    assert_eq!(runs[0].style.color, Some(style().link));
     assert_underline(&runs[0].style, style().link);
     assert_eq!(runs[1].range, 1..3);
-    assert_eq!(runs[1].style.weight, 400);
-    assert_eq!(runs[1].style.color, style().link);
+    assert_eq!(runs[1].style.weight, Some(400));
+    assert_eq!(runs[1].style.color, Some(style().link));
     assert_underline(&runs[1].style, style().link);
 }
 
@@ -131,7 +131,7 @@ fn kbd_marks_the_inline_styles_inside_it() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].range, 0..4);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_underline(&runs[0].style, style().code_foreground);
     assert_background(&runs[0].style);
     assert_eq!(runs[1].range, 4..5);
@@ -386,7 +386,7 @@ fn emphasis_nested_within_the_limit_is_kept() {
     assert_eq!(content[0].text, "a");
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn emphasis_nested_exactly_at_the_limit_is_kept() {
     assert_eq!(content[0].text, "a");
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn emphasis_nested_past_the_limit_keeps_the_text_inside_the_cap() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].range, 0..1);
-    assert_eq!(runs[0].style.weight, 700);
+    assert_eq!(runs[0].style.weight, Some(700));
     assert_eq!(node_count(&app, node.root()), 2);
 }
 
@@ -432,7 +432,7 @@ fn link_style_stops_at_the_end_of_the_link() {
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].range, 0..1);
-    assert_eq!(runs[0].style.color, style().link);
+    assert_eq!(runs[0].style.color, Some(style().link));
     assert_underline(&runs[0].style, style().link);
 }
 
@@ -443,7 +443,7 @@ fn table_cells_keep_their_inline_marks() {
     assert_eq!(content.len(), 6);
     let bold = content[3].runs();
     assert_eq!(bold.len(), 1);
-    assert_eq!(bold[0].style.weight, 700);
+    assert_eq!(bold[0].style.weight, Some(700));
     let code = content[4].runs();
     assert_eq!(code.len(), 1);
     assert_eq!(
@@ -460,11 +460,11 @@ fn heading_style_bolds_every_run() {
     let (app, node) = mount("# *a*");
     let content = texts(&app, node.root());
     assert_eq!(content[0].text, "a");
-    assert_eq!(content[0].style.size, style().body_size * 1.75);
+    assert_eq!(content[0].style.size, Some(style().body_size * 1.75));
     let runs = content[0].runs();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].style.weight, 700);
-    assert_eq!(runs[0].style.slant, ui_core::text::TextSlant::Italic);
+    assert_eq!(runs[0].style.weight, Some(700));
+    assert_eq!(runs[0].style.slant, Some(ui_core::text::TextSlant::Italic));
 }
 
 #[test]
@@ -477,7 +477,7 @@ fn inline_code_uses_monospace_and_the_code_color() {
         runs[0].style.family().map(|family| family.as_str()),
         Some("Consolas")
     );
-    assert_eq!(runs[0].style.color, style().code_foreground);
+    assert_eq!(runs[0].style.color, Some(style().code_foreground));
     let background = runs[0].style.background().expect("the code background");
     assert_eq!(background.color, style().code_background);
 }

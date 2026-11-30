@@ -1636,7 +1636,7 @@ mod tests {
             tree::{LayoutBox, NodeTree},
         },
         paint::style::StylePatch,
-        text::TextStyle,
+        text::TextStylePatch,
     };
 
     fn chain(tree: &mut NodeTree) -> (NodeId, NodeId, NodeId) {
@@ -2071,7 +2071,7 @@ mod tests {
             })
             .build(&mut tree, root)
             .expect("input");
-        let text = NodeBuilder::text("价🌍ab", TextStyle::new(px(12.0)))
+        let text = NodeBuilder::text("价🌍ab", TextStylePatch::new(px(12.0)))
             .build(&mut tree, input)
             .expect("text");
         tree.set_a11y_patch(
@@ -2125,7 +2125,7 @@ mod tests {
     fn empty_text_has_no_grapheme_lengths() {
         let mut tree = NodeTree::new();
         let root = tree.root();
-        let text = NodeBuilder::text("", TextStyle::new(px(12.0)))
+        let text = NodeBuilder::text("", TextStylePatch::new(px(12.0)))
             .build(&mut tree, root)
             .expect("text");
         let mut diagnostics = Vec::new();
@@ -2268,7 +2268,7 @@ mod tests {
             })
             .build(&mut tree, root)
             .expect("input");
-        let text = NodeBuilder::text("价🌍ab", TextStyle::new(px(12.0)))
+        let text = NodeBuilder::text("价🌍ab", TextStylePatch::new(px(12.0)))
             .build(&mut tree, input)
             .expect("text run");
         let selection = crate::a11y::A11yTextSelection {

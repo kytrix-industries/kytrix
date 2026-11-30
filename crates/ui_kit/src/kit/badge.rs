@@ -9,7 +9,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::TextStyle,
+    text::TextStylePatch,
 };
 
 use crate::{
@@ -186,7 +186,7 @@ impl Badge {
         }
         let root = root.build(tree, parent)?;
         let theme_text = self.theme.clone();
-        let mut text = NodeBuilder::text(initial, TextStyle::new(size.text_size()));
+        let mut text = NodeBuilder::text(initial, TextStylePatch::new(size.text_size()));
         if label.is_bound() {
             text = text.bind_text(move |cx| label.read(cx));
         }
@@ -425,7 +425,7 @@ mod tests {
                 assert_eq!(content.text, "72%");
                 assert_eq!(
                     content.style.size,
-                    crate::kit::size::UnifiedSize::Small.text_size()
+                    Some(crate::kit::size::UnifiedSize::Small.text_size())
                 );
             }
             other => panic!("expected Text, got {other:?}"),

@@ -40,13 +40,9 @@ mod tests {
         a11y::A11yRole,
         math::{LogicalRect, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
-        paint::{
-            color::Color,
-            primitive::Primitive,
-            style::{StylePatch, TextStylePatch},
-        },
+        paint::{color::Color, primitive::Primitive, style::StylePatch},
         test_support::app::TestApp,
-        text::TextStyle,
+        text::TextStylePatch,
     };
 
     fn chunk_colors(tree: &NodeTree, node: NodeId) -> Vec<Color> {
@@ -94,7 +90,7 @@ mod tests {
                 )
                 .build(tree, root)
                 .expect("container");
-            let text = NodeBuilder::text("Wide text", TextStyle::new(px(10.0)))
+            let text = NodeBuilder::text("Wide text", TextStylePatch::default())
                 .build(tree, container)
                 .expect("text");
             (container, text)
@@ -120,8 +116,8 @@ mod tests {
         assert!(shaped > 0, "继承字号变化必须触发重整形（shaped={shaped}）");
         let large = text_width(&app, text);
         assert!(
-            large > small * 1.8,
-            "字号 10→20 后文本宽度必须接近翻倍：{small} → {large}"
+            large > small * 1.3,
+            "继承字号 14→20 后文本宽度必须变宽：{small} → {large}"
         );
 
         app.app_mut()
@@ -219,7 +215,7 @@ mod tests {
                 let node = if index < consumers {
                     NodeBuilder::text(
                         smol_str::SmolStr::new_static("consumer"),
-                        TextStyle::new(px(9.0)),
+                        TextStylePatch::new(px(9.0)),
                     )
                 } else {
                     NodeBuilder::boxed()

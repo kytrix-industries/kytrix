@@ -795,10 +795,10 @@ fn opening_a_popup_from_an_editable_cancels_ime_composition() {
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: ui_core::text::TextStyle::new(px(16.0)),
+        text_style: ui_core::text::TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     };
     let node = {
@@ -1518,10 +1518,10 @@ fn escape_during_ime_composition_cancels_it_and_keeps_the_popup() {
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: ui_core::text::TextStyle::new(px(16.0)),
+        text_style: ui_core::text::TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     };
     let node = {
@@ -1731,10 +1731,10 @@ fn closing_a_popup_ends_the_editable_composition() {
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: ui_core::text::TextStyle::new(px(16.0)),
+        text_style: ui_core::text::TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     };
     let mut spec = base_spec(Anchor::WindowRect(rect(100.0, 100.0, 20.0, 20.0)));
@@ -2576,7 +2576,7 @@ fn open_text_popup(app: &mut TestApp) -> PopupId {
                 let tree = app.window_mut(window).expect("window").tree_mut();
                 NodeBuilder::text(
                     "a tooltip style sentence that must wrap onto several lines of text",
-                    ui_core::text::TextStyle::new(px(16.0)),
+                    ui_core::text::TextStylePatch::new(px(16.0)),
                 )
                 .style(StyleBuilder::new().width(px(120.0)).build())
                 .build(tree, node)?;
@@ -6033,7 +6033,7 @@ fn open_glyph_image_popup(app: &mut TestApp, animation: PopupAnimation) -> Popup
             move |app, window, node| {
                 {
                     let tree = app.window_mut(window).expect("window").tree_mut();
-                    NodeBuilder::text("Scale", ui_core::text::TextStyle::new(px(16.0)))
+                    NodeBuilder::text("Scale", ui_core::text::TextStylePatch::new(px(16.0)))
                         .style(StyleBuilder::new().width(px(90.0)).build())
                         .build(tree, node)?;
                 }

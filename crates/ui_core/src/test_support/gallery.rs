@@ -15,7 +15,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     popup::{Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupId, PopupSpec, RestoreFocus},
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 
@@ -105,10 +105,10 @@ fn editable(
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0)),
+        text_style: TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     };
     let tree = app.window_mut(window).expect("window").tree_mut();

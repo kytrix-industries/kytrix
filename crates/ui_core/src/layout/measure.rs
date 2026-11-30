@@ -423,10 +423,10 @@ mod tests {
     fn text_measure_matches_the_committed_layout_for_all_three_available_spaces() {
         use taffy::AvailableSpace;
 
-        use crate::text::{TextContent, TextOverflow, TextStyle};
+        use crate::text::{TextContent, TextOverflow, TextStylePatch};
 
         let mut text = crate::text::context::TextContext::new();
-        let style = TextStyle::new(px(16.0)).with_overflow(TextOverflow::Ellipsis, 2);
+        let style = TextStylePatch::new(px(16.0)).with_overflow(TextOverflow::Ellipsis, 2);
         let content = TextContent::new(
             smol_str::SmolStr::new_static("lorem ipsum dolor sit amet consectetur adipiscing elit"),
             style,

@@ -19,7 +19,7 @@ use ui_core::{
         color::{Color, ColorResolver},
         style::{PaintSpec, StylePatch},
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::{WindowId, WindowOptions},
 };
 
@@ -73,7 +73,7 @@ fn mount_text(fixture: &mut Fixture, count: usize) -> Signal<SmolStr> {
     for index in 0..count {
         let y = index as f32 * 20.0;
         let source = text;
-        let _ = NodeBuilder::text("Kytrix benchmark 0123", TextStyle::new(px(13.0)))
+        let _ = NodeBuilder::text("Kytrix benchmark 0123", TextStylePatch::new(px(13.0)))
             .layout_override(LogicalRect::new(px(0.0), px(y), px(400.0), px(18.0)))
             .bind_text(move |cx| (*cx.read(&source)).clone())
             .build(app.window_mut(*window).expect("window").tree_mut(), root)
@@ -91,7 +91,7 @@ fn mount_text_grid(fixture: &mut Fixture) -> Signal<SmolStr> {
             let source = text;
             let cell = format_smolstr!("{row},{column}");
             let initial = format_smolstr!("{cell} frame a");
-            let _ = NodeBuilder::text(initial, TextStyle::new(px(11.0)))
+            let _ = NodeBuilder::text(initial, TextStylePatch::new(px(11.0)))
                 .layout_override(LogicalRect::new(
                     px(column as f32 * 96.0),
                     px(row as f32 * 14.0),
@@ -690,7 +690,7 @@ fn mount_digit_grid(fixture: &mut Fixture) -> Signal<SmolStr> {
             let source = text;
             let _ = NodeBuilder::text(
                 "1,234.56",
-                TextStyle::new(px(11.0)).with_wrap(ui_core::text::TextWrap::NoWrap),
+                TextStylePatch::new(px(11.0)).with_wrap(ui_core::text::TextWrap::NoWrap),
             )
             .layout_override(LogicalRect::new(
                 px(column as f32 * 96.0),

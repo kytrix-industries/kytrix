@@ -37,7 +37,7 @@ use ui_core::{
         record::FrameRecord,
         snapshot::SnapshotImage,
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::{WindowId, WindowOptions},
 };
 use ui_kit::{
@@ -677,7 +677,7 @@ fn node_patch(app: &App, window: WindowId, node: NodeId) -> Option<StylePatch> {
 fn text_style_color(app: &App, window: WindowId, node: NodeId) -> Option<Color> {
     let target = app.window(window)?;
     match target.tree().get(node).ok()?.kind() {
-        NodeKind::Text(content) => Some(content.style.color),
+        NodeKind::Text(content) => content.style.color,
         _ => None,
     }
 }
@@ -694,7 +694,13 @@ fn text_colors(app: &App, window: WindowId, root: NodeId) -> Vec<(Color, Option<
             continue;
         };
         if let NodeKind::Text(content) = entry.kind() {
-            colors.push((content.style.color, entry.style_patch().foreground));
+            colors.push((
+                content
+                    .style
+                    .color
+                    .expect("text nodes declare their colour"),
+                entry.style_patch().foreground,
+            ));
         }
         stack.extend(tree.children_ids(node).rev());
     }
@@ -723,8 +729,8 @@ fn tree(app: &mut App, window: WindowId) -> &mut NodeTree {
         .tree_mut()
 }
 
-fn text_style(size: f32, weight: u16, color: Color) -> TextStyle {
-    TextStyle::new(px(size))
+fn text_style(size: f32, weight: u16, color: Color) -> TextStylePatch {
+    TextStylePatch::new(px(size))
         .with_weight(weight)
         .with_color(color)
 }
@@ -788,7 +794,7 @@ fn themed_text(
     tree: &mut NodeTree,
     parent: NodeId,
     text: impl Into<SmolStr>,
-    style: TextStyle,
+    style: TextStylePatch,
     role: Role,
     theme: &ThemeHandle,
 ) -> Result<NodeId, ui_core::error::EngineError> {
@@ -3047,7 +3053,9 @@ impl Gallery {
                 &mut failures,
                 appearance,
                 "input.placeholder.color",
-                app.text_edit_placeholder_color(window, built.editable).ok(),
+                app.text_edit_placeholder_color(window, built.editable)
+                    .ok()
+                    .flatten(),
                 input.placeholder,
             );
         }

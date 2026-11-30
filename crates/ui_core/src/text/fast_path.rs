@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 use unicode_linebreak::linebreaks;
 
 use super::{
-    TextAlign, TextDirection, TextStyle,
+    ResolvedTextStyle, TextAlign, TextDirection,
     shape::{GlyphLayout, LayoutGlyph, LayoutGlyphRun, LayoutItem, LayoutLine},
 };
 use crate::math::{LogicalPx, LogicalRect, LogicalSize, px};
@@ -135,7 +135,7 @@ impl SimpleShaped {
     pub(crate) fn layout(
         &self,
         text: SmolStr,
-        style: &TextStyle,
+        style: &ResolvedTextStyle,
         layout_offset: LogicalPx,
         shaped: &std::sync::Arc<crate::text::shape::ShapedText>,
     ) -> GlyphLayout {
@@ -212,15 +212,15 @@ pub(crate) struct DigitFastPath {
 enum FastEntry {
     Ready {
         font: Rc<FastFont>,
-        style: TextStyle,
+        style: ResolvedTextStyle,
     },
     Unsupported {
-        style: TextStyle,
+        style: ResolvedTextStyle,
     },
 }
 
 impl FastEntry {
-    fn style(&self) -> &TextStyle {
+    fn style(&self) -> &ResolvedTextStyle {
         match self {
             Self::Ready { style, .. } | Self::Unsupported { style } => style,
         }
@@ -234,7 +234,7 @@ struct FastKey {
 }
 
 impl FastKey {
-    fn new(font_identity: u64, style: &TextStyle) -> Self {
+    fn new(font_identity: u64, style: &ResolvedTextStyle) -> Self {
         let mut hasher = ahash::AHasher::default();
         style.hash_into(&mut hasher);
         Self {
@@ -277,7 +277,7 @@ impl DigitFastPath {
         family: &parley::FontFamily<'static>,
         font_identity: u64,
         text: &str,
-        style: &TextStyle,
+        style: &ResolvedTextStyle,
     ) -> Option<SimpleShaped> {
         if !self.enabled || text.is_empty() {
             return None;
@@ -390,7 +390,7 @@ enum Ineligible {
     Alphabet,
 }
 
-fn eligibility(text: &str, style: &TextStyle) -> Result<(), Ineligible> {
+fn eligibility(text: &str, style: &ResolvedTextStyle) -> Result<(), Ineligible> {
     if style.direction == TextDirection::Rtl {
         return Err(Ineligible::Rtl);
     }
@@ -443,7 +443,7 @@ fn verify(
     font_cx: &mut parley::FontContext,
     layout_cx: &mut parley::LayoutContext<crate::paint::color::ColorBrush>,
     family: &parley::FontFamily<'static>,
-    style: &TextStyle,
+    style: &ResolvedTextStyle,
 ) -> Option<FastFont> {
     let mut chars: [Option<FastChar>; ALPHABET.len()] = [None; ALPHABET.len()];
     let mut font: Option<parley::FontData> = None;
@@ -515,7 +515,7 @@ fn probe_layout(
     font_cx: &mut parley::FontContext,
     layout_cx: &mut parley::LayoutContext<crate::paint::color::ColorBrush>,
     family: &parley::FontFamily<'static>,
-    style: &TextStyle,
+    style: &ResolvedTextStyle,
     text: &str,
 ) -> Option<parley::Layout<crate::paint::color::ColorBrush>> {
     let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
@@ -611,8 +611,8 @@ mod tests {
         math::px,
         paint::color::ColorBrush,
         text::{
-            FontStack, TextAlign, TextContent, TextDirection, TextFontVariation, TextStyle,
-            TextWrap,
+            FontStack, ResolvedTextStyle, TextAlign, TextContent, TextDirection, TextFontVariation,
+            TextStylePatch, TextWrap,
             context::TextContext,
             shape::{self, family_list},
         },
@@ -646,7 +646,7 @@ mod tests {
         layout_cx: &mut parley::LayoutContext<ColorBrush>,
         family: &parley::FontFamily<'static>,
         text: &str,
-        style: &TextStyle,
+        style: &ResolvedTextStyle,
     ) -> ParleyReference {
         let layout =
             probe_layout(font_cx, layout_cx, family, style, text).expect("探针布局必须能建出来");
@@ -746,7 +746,7 @@ mod tests {
         layout_cx: &mut parley::LayoutContext<ColorBrush>,
         family: &parley::FontFamily<'static>,
         text: &str,
-        style: &TextStyle,
+        style: &ResolvedTextStyle,
     ) -> SimpleShaped {
         fast.try_shape(font_cx, layout_cx, family, 7, text, style)
             .unwrap_or_else(|| panic!("快速路径拒绝了文本 '{text}'：必须显式失败而不是跳过"))
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn eligibility_requires_the_fast_path_alphabet() {
-        let style = TextStyle::new(px(12.0));
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
         assert_eq!(eligibility("1,234.56", &style), Ok(()));
         assert_eq!(
             eligibility("-1.50%", &style),
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn eligibility_rejects_wrap_modes_that_break_inside_a_number() {
-        let style = TextStyle::new(px(12.0));
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
         let assembled: String = ALPHABET.iter().collect();
         for wrap in [TextWrap::BreakWord, TextWrap::Anywhere] {
             assert_eq!(
@@ -838,7 +838,8 @@ mod tests {
 
     #[test]
     fn eligibility_rejects_rtl_paragraphs_and_the_alphabet_has_only_ascii() {
-        let style = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let style =
+            ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0))).with_wrap(TextWrap::NoWrap);
         assert_eq!(
             eligibility("42150", &style.clone().with_direction(TextDirection::Rtl)),
             Err(Ineligible::Rtl),
@@ -866,7 +867,7 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let style = TextStyle::new(px(12.0));
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
         let mut texts: Vec<String> = Vec::with_capacity(ALPHABET.len() * ALPHABET.len() + 8);
         for first in ALPHABET {
             for second in ALPHABET {
@@ -904,9 +905,9 @@ mod tests {
     #[test]
     fn ineligible_reasons_are_counted() {
         let (mut font_cx, mut layout_cx, family) = harness();
-        let style = TextStyle::new(px(12.0));
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
         let mut fast = DigitFastPath::new();
-        let cases: [(&str, TextStyle); 5] = [
+        let cases: [(&str, ResolvedTextStyle); 5] = [
             ("abc", style.clone()),
             ("1 234", style.clone()),
             ("1,234.56", style.clone().with_letter_spacing(px(0.5))),
@@ -937,11 +938,11 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let style = TextStyle::new(px(12.0));
-        let tnum_style = TextStyle::new(px(12.0))
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
+        let tnum_style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)))
             .with_font_features([crate::text::TextFeature::TABULAR_NUMBERS]);
         let mut fast = DigitFastPath::new();
-        let probes: [(&str, &TextStyle); 10] = [
+        let probes: [(&str, &ResolvedTextStyle); 10] = [
             ("0", &style),
             ("1,234.56", &style),
             ("9999999", &style),
@@ -981,9 +982,10 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let style = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let style = TextStylePatch::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let resolved = ResolvedTextStyle::resolve(&style);
         let text = "1,234.56";
-        let content = TextContent::new(text, style.clone());
+        let content = TextContent::new(text, style);
 
         let mut enabled = TextContext::new();
         let fast_shaped = enabled.shape_cached(&content).0;
@@ -1002,7 +1004,7 @@ mod tests {
             "关闭后不得查询 / 命中 / 验证"
         );
 
-        let reference = parley_reference(&mut font_cx, &mut layout_cx, &family, text, &style);
+        let reference = parley_reference(&mut font_cx, &mut layout_cx, &family, text, &resolved);
         let (parley_glyphs, baseline, line_height) = parley_snapshot_glyphs(&parley_shaped);
         assert_eq!(parley_glyphs.len(), reference.glyphs.len(), "字形数");
         for (index, ((id, x, _advance), (reference_id, reference_x))) in parley_glyphs
@@ -1043,7 +1045,7 @@ mod tests {
             &mut layout_cx,
             &family,
             text,
-            &style,
+            &resolved,
         );
         assert_eq!(simple.text_len(), parley_glyphs.len());
         for (index, (id, x, _advance)) in parley_glyphs.iter().enumerate() {
@@ -1098,7 +1100,7 @@ mod tests {
             TextAlign::Justify,
         ];
         for direction in [TextDirection::Auto, TextDirection::Ltr, TextDirection::Rtl] {
-            let style = TextStyle::new(px(12.0))
+            let style = TextStylePatch::new(px(12.0))
                 .with_wrap(TextWrap::NoWrap)
                 .with_direction(direction);
             let content = TextContent::new(text, style);
@@ -1187,7 +1189,7 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let style = TextStyle::new(px(12.0));
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
         let mut fast = DigitFastPath::new();
         for text in ["1 234", "abc", "数字", "1.5 USDT", "1.+"] {
             assert!(
@@ -1217,7 +1219,7 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let style = TextStyle::new(px(12.0));
+        let style = ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0)));
         let font = super::verify(&mut font_cx, &mut layout_cx, &family, &style)
             .expect("host font must pass verification for the digit alphabet");
         let text = "1,234.56-7/8";
@@ -1241,8 +1243,8 @@ mod tests {
             return;
         }
         let mut fast = DigitFastPath::new();
-        let small = TextStyle::new(px(10.0));
-        let large = TextStyle::new(px(22.0));
+        let small = ResolvedTextStyle::resolve(&TextStylePatch::new(px(10.0)));
+        let large = ResolvedTextStyle::resolve(&TextStylePatch::new(px(22.0)));
         let first = shape_fast(
             &mut fast,
             &mut font_cx,
@@ -1278,7 +1280,8 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let style = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let style =
+            ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0))).with_wrap(TextWrap::NoWrap);
         let mut fast = DigitFastPath::new();
         let simple = shape_fast(
             &mut fast,
@@ -1310,7 +1313,8 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let base = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let base =
+            ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0))).with_wrap(TextWrap::NoWrap);
         let doubled = base.clone().with_line_height(2.0);
         let text = "1,234.56";
         let mut fast = DigitFastPath::new();
@@ -1369,7 +1373,8 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let base = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let base =
+            ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0))).with_wrap(TextWrap::NoWrap);
         let condensed = base.clone().with_stretch(75);
         let text = "1,234.56";
         let mut fast = DigitFastPath::new();
@@ -1420,7 +1425,8 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let base = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let base =
+            ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0))).with_wrap(TextWrap::NoWrap);
         let heavy = base
             .clone()
             .with_font_variations([TextFontVariation::new(*b"wght", 700.0)]);
@@ -1473,7 +1479,8 @@ mod tests {
         if !has_system_fonts(&mut font_cx) {
             return;
         }
-        let base = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let base =
+            ResolvedTextStyle::resolve(&TextStylePatch::new(px(12.0))).with_wrap(TextWrap::NoWrap);
         let localized = base.clone().with_locale("zh-Hans");
         let text = "1,234.56";
         let mut fast = DigitFastPath::new();

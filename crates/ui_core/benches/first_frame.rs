@@ -15,7 +15,7 @@ use ui_core::{
     app::App,
     math::{LogicalRect, px},
     node::builder::NodeBuilder,
-    text::{TextDiagnostic, TextStyle, TextWrap},
+    text::{TextDiagnostic, TextStylePatch, TextWrap},
     window::{WindowId, WindowOptions},
 };
 
@@ -37,10 +37,13 @@ fn mount_s1_page(fixture: &mut Fixture) -> (usize, usize) {
     for row in 0..S1_TEXTS {
         let content = format_smolstr!("row {row} value 1,234.56");
         glyph_proxy += content.chars().count();
-        NodeBuilder::text(content, TextStyle::new(px(2.0)).with_wrap(TextWrap::NoWrap))
-            .layout_override(rect(4.0, row as f32 * 3.0, 700.0, 1.5))
-            .build(tree, root)
-            .expect("s1 text");
+        NodeBuilder::text(
+            content,
+            TextStylePatch::new(px(2.0)).with_wrap(TextWrap::NoWrap),
+        )
+        .layout_override(rect(4.0, row as f32 * 3.0, 700.0, 1.5))
+        .build(tree, root)
+        .expect("s1 text");
     }
     (boxes + S1_TEXTS, glyph_proxy)
 }
@@ -50,7 +53,7 @@ fn warm_fixture(handle: &tokio::runtime::Handle) -> Fixture {
     let root = fixture.root();
     NodeBuilder::text(
         SmolStr::new_static("warmup text 0123"),
-        TextStyle::new(px(11.0)).with_wrap(TextWrap::NoWrap),
+        TextStylePatch::new(px(11.0)).with_wrap(TextWrap::NoWrap),
     )
     .layout_override(rect(0.0, 0.0, 200.0, 16.0))
     .build(fixture.tree_mut(), root)

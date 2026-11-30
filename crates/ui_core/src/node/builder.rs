@@ -18,7 +18,7 @@ use crate::{
         geometry::GeometryId,
         style::{PaintSpec, Style, StylePatch},
     },
-    text::{TextContent, TextStyle},
+    text::{TextContent, TextStylePatch},
     text_edit::EditableSpec,
 };
 
@@ -178,7 +178,7 @@ impl NodeBuilder {
     }
 
     #[must_use]
-    pub fn text(text: impl Into<SmolStr>, style: TextStyle) -> Self {
+    pub fn text(text: impl Into<SmolStr>, style: TextStylePatch) -> Self {
         Self {
             kind: NodeKind::Text(Box::new(TextContent::new(text, style))),
             ..Self::boxed()
@@ -632,14 +632,14 @@ mod tests {
     fn text_builder_sets_kind_content_and_no_measure() {
         let mut tree = NodeTree::new();
         let root = tree.root();
-        let node = NodeBuilder::text("label", crate::text::TextStyle::new(px(13.0)))
+        let node = NodeBuilder::text("label", crate::text::TextStylePatch::new(px(13.0)))
             .build(&mut tree, root)
             .expect("挂载成功");
 
         match tree.get(node).expect("存在").kind() {
             NodeKind::Text(content) => {
                 assert_eq!(content.text, "label");
-                assert_eq!(content.style.size, px(13.0));
+                assert_eq!(content.style.size, Some(px(13.0)));
             }
             other => panic!("expected Text, got {other:?}"),
         }
@@ -660,7 +660,7 @@ mod tests {
     fn text_parent_is_debug_assert() {
         let mut tree = NodeTree::new();
         let root = tree.root();
-        let text = NodeBuilder::text("x", crate::text::TextStyle::default())
+        let text = NodeBuilder::text("x", crate::text::TextStylePatch::default())
             .build(&mut tree, root)
             .expect("挂载成功");
 
@@ -671,7 +671,7 @@ mod tests {
     fn bind_text_keeps_the_text_kind_and_marks_paint() {
         let mut tree = NodeTree::new();
         let root = tree.root();
-        let node = NodeBuilder::text("", crate::text::TextStyle::default())
+        let node = NodeBuilder::text("", crate::text::TextStylePatch::default())
             .bind_text(|_cx| smol_str::SmolStr::new_static("dynamic"))
             .build(&mut tree, root)
             .expect("挂载成功");

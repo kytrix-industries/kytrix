@@ -11,7 +11,7 @@ use ui_core::{
     app::App,
     math::{LogicalPx, px},
     paint::color::Color,
-    text::{TextContent, TextStyle},
+    text::{TextContent, TextStylePatch},
 };
 use ui_kit::theme::components::ChartColors;
 
@@ -25,15 +25,15 @@ const READOUT_KEY_WEIGHT: u16 = 700;
 
 const MISSING_VOLUME: &str = "—";
 
-pub(crate) fn style_of(size: LogicalPx, color: Color) -> TextStyle {
-    let mut style = TextStyle::new(size);
-    style.color = color;
+pub(crate) fn style_of(size: LogicalPx, color: Color) -> TextStylePatch {
+    let mut style = TextStylePatch::new(size);
+    style.color = Some(color);
     style
 }
 
 struct CachedTextLine {
     text: SmolStr,
-    style: TextStyle,
+    style: TextStylePatch,
     width: LogicalPx,
 }
 
@@ -56,13 +56,13 @@ impl ChartTextCache {
         &mut self,
         app: &mut App,
         text: &str,
-        style: &TextStyle,
+        style: &TextStylePatch,
     ) -> (TextContent, LogicalPx) {
         let width = self.width(app, text, style);
         (TextContent::new(text, style.clone()), width)
     }
 
-    pub(crate) fn width(&mut self, app: &mut App, text: &str, style: &TextStyle) -> LogicalPx {
+    pub(crate) fn width(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> LogicalPx {
         if let Some(index) = self
             .entries
             .iter()
@@ -310,8 +310,8 @@ fn shape_readout(
 ) -> (Arc<[ReadoutRun]>, f32) {
     let spans = readout_spans(candle, previous, spec.price_tick, spec.volume_unit);
     let muted = style_of(READOUT_FONT_SIZE, spec.muted_color);
-    let key = TextStyle {
-        weight: READOUT_KEY_WEIGHT,
+    let key = TextStylePatch {
+        weight: Some(READOUT_KEY_WEIGHT),
         ..muted.clone()
     };
     let candle_style = style_of(READOUT_FONT_SIZE, spec.candle_color);

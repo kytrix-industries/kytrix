@@ -4,7 +4,7 @@ use smallvec::SmallVec;
 use smol_str::{SmolStr, format_smolstr};
 
 use super::{
-    FontStack, FontStackStatus, TextContent, TextDiagnostic, TextStyle,
+    FontStack, FontStackStatus, ResolvedTextStyle, TextContent, TextDiagnostic,
     cache::{ShapeCache, ShapeKey},
     fast_path::{DigitFastPath, FastPathStats},
     shape::{self, EllipsisGlyphs, ShapedText},
@@ -149,6 +149,7 @@ impl TextContext {
         content: &TextContent,
         allow_fast_path: bool,
     ) -> (Arc<ShapedText>, bool) {
+        let style = ResolvedTextStyle::resolve(&content.style);
         let key = if allow_fast_path {
             ShapeKey::new(content, self.font_stack_version)
         } else {
@@ -156,31 +157,36 @@ impl TextContext {
         };
         if let Some(hit) = self.cache.get(&key)
             && hit.text() == content.text
-            && hit.same_shaping_inputs(&content.style, content.runs())
+            && hit.same_shaping_inputs(&style)
             && hit.normalized_runs() == content.normalized_runs()
             && hit.inline_boxes() == content.inline_boxes.as_ref()
         {
             return (hit, true);
         }
         self.ensure_stack_status();
-        let family = self.family_for(content.style.family());
-        let font_identity = self.font_identity(content.style.family());
+        let family = self.family_for(style.family());
+        let font_identity = self.font_identity(style.family());
         if allow_fast_path
             && content.inline_boxes.is_empty()
             && content.runs().is_empty()
             && content.normalized_runs() == 0
-            && content.style.decorations().is_empty()
-            && content.style.background().is_none()
+            && style.decorations().is_empty()
+            && style.background().is_none()
             && let Some(simple) = self.fast.try_shape(
                 &mut self.font_cx,
                 &mut self.layout_cx,
                 &family,
                 font_identity,
                 &content.text,
-                &content.style,
+                &style,
             )
         {
-            let shaped = Arc::new(ShapedText::simple(content, simple, self.font_stack_version));
+            let shaped = Arc::new(ShapedText::simple(
+                content,
+                &style,
+                simple,
+                self.font_stack_version,
+            ));
             self.cache.insert(key, Arc::clone(&shaped));
             return (shaped, false);
         }
@@ -202,6 +208,7 @@ impl TextContext {
             &mut self.layout_cx,
             &family,
             content,
+            &style,
             self.font_stack_version,
             &run_families,
         ));
@@ -228,7 +235,7 @@ impl TextContext {
         hasher.finish()
     }
 
-    pub(crate) fn ellipsis_for(&mut self, style: &TextStyle) -> Option<Rc<EllipsisGlyphs>> {
+    pub(crate) fn ellipsis_for(&mut self, style: &ResolvedTextStyle) -> Option<Rc<EllipsisGlyphs>> {
         use core::hash::{Hash, Hasher};
 
         if style.overflow() != super::TextOverflow::Ellipsis {
@@ -371,12 +378,13 @@ mod tests {
     use crate::{
         math::px,
         text::{
-            FontStack, FontStackStatus, TextAlign, TextContent, TextDiagnostic, TextStyle, TextWrap,
+            FontStack, FontStackStatus, TextAlign, TextContent, TextDiagnostic, TextStylePatch,
+            TextWrap,
         },
     };
 
     fn content(text: &str) -> TextContent {
-        TextContent::new(text, TextStyle::new(px(16.0)))
+        TextContent::new(text, TextStylePatch::new(px(16.0)))
     }
 
     #[test]
@@ -455,7 +463,7 @@ mod tests {
         }
         let red = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_color(Color::Srgb {
+            TextStylePatch::new(px(13.0)).with_color(Color::Srgb {
                 r: 1.0,
                 g: 0.0,
                 b: 0.0,
@@ -464,7 +472,7 @@ mod tests {
         );
         let green = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_color(Color::Srgb {
+            TextStylePatch::new(px(13.0)).with_color(Color::Srgb {
                 r: 0.0,
                 g: 1.0,
                 b: 0.0,
@@ -473,7 +481,7 @@ mod tests {
         );
         let centered = TextContent::new(
             "1,234.56",
-            TextStyle::new(px(13.0)).with_alignment(TextAlign::Center),
+            TextStylePatch::new(px(13.0)).with_alignment(TextAlign::Center),
         );
         let (first, _) = context.shape_cached(&red);
         let (second, second_hit) = context.shape_cached(&green);
@@ -495,7 +503,7 @@ mod tests {
         }
         let content = TextContent::new(
             "1234567890",
-            TextStyle::new(px(12.0)).with_wrap(TextWrap::BreakWord),
+            TextStylePatch::new(px(12.0)).with_wrap(TextWrap::BreakWord),
         );
         let (shaped, _) = context.shape_cached(&content);
         assert!(
@@ -510,7 +518,7 @@ mod tests {
 
         let no_wrap = TextContent::new(
             "1234567890",
-            TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap),
+            TextStylePatch::new(px(12.0)).with_wrap(TextWrap::NoWrap),
         );
         let (shaped, _) = context.shape_cached(&no_wrap);
         assert!(
@@ -533,7 +541,7 @@ mod tests {
             corner_radius: px(2.0),
             padding_x: px(2.0),
         };
-        let base = TextStyle::new(px(12.0)).with_wrap(TextWrap::NoWrap);
+        let base = TextStylePatch::new(px(12.0)).with_wrap(TextWrap::NoWrap);
         let plain = TextContent::new("1234567890", base.clone());
         let highlighted = TextContent::new("1234567890", base.clone().with_background(highlight));
         let underlined = TextContent::new("1234567890", base.clone().with_underline(px(1.0), None));

@@ -1157,7 +1157,7 @@ mod tests {
             })
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("input");
-        let text = NodeBuilder::text("价🌍ab", crate::text::TextStyle::new(px(12.0)))
+        let text = NodeBuilder::text("价🌍ab", crate::text::TextStylePatch::new(px(12.0)))
             .build(app.window_mut(window).expect("window").tree_mut(), input)
             .expect("text run");
         let _ = app
@@ -1321,10 +1321,10 @@ mod tests {
             })
             .build(app.window_mut(window).expect("window").tree_mut(), root)
             .expect("input");
-        let first = NodeBuilder::text("价格", crate::text::TextStyle::new(px(12.0)))
+        let first = NodeBuilder::text("价格", crate::text::TextStylePatch::new(px(12.0)))
             .build(app.window_mut(window).expect("window").tree_mut(), input)
             .expect("first run");
-        let second = NodeBuilder::text("42", crate::text::TextStyle::new(px(12.0)))
+        let second = NodeBuilder::text("42", crate::text::TextStylePatch::new(px(12.0)))
             .build(app.window_mut(window).expect("window").tree_mut(), input)
             .expect("second run");
         let _ = app
@@ -2000,7 +2000,7 @@ mod tests {
                     ..A11yPatch::default()
                 },
             );
-        let text = NodeBuilder::text("搜索框", crate::text::TextStyle::new(px(12.0)))
+        let text = NodeBuilder::text("搜索框", crate::text::TextStylePatch::new(px(12.0)))
             .build(app.window_mut(window).expect("window").tree_mut(), node)
             .expect("text run");
         let _ = app

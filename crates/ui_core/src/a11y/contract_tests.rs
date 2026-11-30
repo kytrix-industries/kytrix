@@ -12,7 +12,7 @@ use crate::{
     math::px,
     node::{builder::NodeBuilder, id::NodeId},
     paint::color::Color,
-    text::TextStyle,
+    text::TextStylePatch,
     text_edit::EditableSpec,
     window::{WindowId, WindowOptions},
 };
@@ -49,10 +49,10 @@ fn editable_spec(role: A11yRole, multiline: bool, masked: bool) -> EditableSpec 
         disabled: false,
         max_length: None,
         submit: None,
-        text_style: TextStyle::new(px(16.0)),
+        text_style: TextStylePatch::new(px(16.0)),
         caret_color: Color::BLACK,
         selection_color: Color::BLACK,
-        placeholder_color: Color::BLACK,
+        placeholder_color: Some(Color::BLACK),
         composition_color: Color::BLACK,
     }
 }

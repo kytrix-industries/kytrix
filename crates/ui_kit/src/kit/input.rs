@@ -20,7 +20,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::{TextAlign, TextOverflow, TextStylePatch, TextWrap},
     text_edit::{EditableSpec, TextEditMetrics, TextEditSnapshot, TextSelection, sanitize_text},
     window::WindowId,
 };
@@ -210,7 +210,7 @@ pub struct InputNode {
     metrics: Cell<Option<TextEditMetrics>>,
     applied_layout: Cell<Option<LayoutPlan>>,
     applied_colors: Cell<Option<InputColors>>,
-    applied_text_style: RefCell<Option<TextStyle>>,
+    applied_text_style: RefCell<Option<TextStylePatch>>,
     last_placeholder: RefCell<SmolStr>,
     invalid: Cell<bool>,
     submit_on_blur: Cell<bool>,
@@ -399,7 +399,7 @@ pub fn build(
         text_style: text_style(&spec, &size),
         caret_color: Color::TRANSPARENT,
         selection_color: Color::TRANSPARENT,
-        placeholder_color: Color::TRANSPARENT,
+        placeholder_color: Some(Color::TRANSPARENT),
         composition_color: Color::TRANSPARENT,
     };
     let editable = NodeBuilder::editable_text(editable_spec)
@@ -718,11 +718,11 @@ impl InputNode {
             changed = true;
         }
         let mut style = self.text_style();
-        style.color = if self.spec.disabled {
+        style.color = Some(if self.spec.disabled {
             input.foreground.disabled
         } else {
             input.foreground.enabled
-        };
+        });
         let stale = self.applied_text_style.borrow().as_ref() != Some(&style);
         if stale
             && app
@@ -735,7 +735,7 @@ impl InputNode {
         changed
     }
 
-    fn text_style(&self) -> TextStyle {
+    fn text_style(&self) -> TextStylePatch {
         let size = self.theme.tokens().for_size(self.spec.size);
         text_style(&self.spec, &size)
     }
@@ -990,13 +990,13 @@ fn editable_role(spec: &InputSpec) -> A11yRole {
     }
 }
 
-fn text_style(spec: &InputSpec, size: &crate::theme::components::SizeTokens) -> TextStyle {
+fn text_style(spec: &InputSpec, size: &crate::theme::components::SizeTokens) -> TextStylePatch {
     let wrap = if spec.multiline {
         TextWrap::BreakWord
     } else {
         TextWrap::NoWrap
     };
-    TextStyle::new(size.font_size)
+    TextStylePatch::new(size.font_size)
         .with_wrap(wrap)
         .with_alignment(TextAlign::Start)
         .with_overflow(TextOverflow::Clip, 0)
@@ -2457,7 +2457,10 @@ mod tests {
             let window = harness.window();
             let tree = harness.app.app().window(window).expect("窗口").tree();
             match tree.get(harness.node.editable).expect("editable").kind() {
-                NodeKind::Text(content) => content.style.color,
+                NodeKind::Text(content) => content
+                    .style
+                    .color
+                    .expect("input text colour is set by sync_theme"),
                 other => panic!("{other:?}"),
             }
         };
@@ -2698,6 +2701,7 @@ mod tests {
                     .app()
                     .text_edit_placeholder_color(window, harness.node.editable)
                     .expect("the field keeps a placeholder color")
+                    .expect("the placeholder colour is set")
             ),
             light_placeholder,
             "the placeholder color reaches the engine from the light theme"
@@ -2717,6 +2721,7 @@ mod tests {
                     .app()
                     .text_edit_placeholder_color(window, harness.node.editable)
                     .expect("the field keeps a placeholder color")
+                    .expect("the placeholder colour is set")
             ),
             dark_placeholder,
             "the placeholder color follows the dark theme"

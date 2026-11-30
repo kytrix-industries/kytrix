@@ -17,7 +17,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     test_support::app::TestApp,
-    text::{TextOverflow, TextStyle},
+    text::{TextOverflow, TextStylePatch},
     window::WindowOptions,
 };
 
@@ -727,8 +727,8 @@ fn build_color_emoji(app: &mut TestApp, root: NodeId, palette: &Palette) {
     .into_iter()
     .enumerate()
     {
-        let mut style = TextStyle::new(px(48.0));
-        style.color = palette.ink;
+        let mut style = TextStylePatch::new(px(48.0));
+        style.color = Some(palette.ink);
         let rect = LogicalRect::new(px(8.0), px(4.0 + index as f32 * 50.0), px(224.0), px(48.0));
         let _ = NodeBuilder::text(text, style)
             .layout_override(rect)
@@ -754,24 +754,34 @@ fn build_text(app: &mut TestApp, root: NodeId, palette: &Palette) {
     );
     let window = app.window_id();
     let rows = [
-        ("text.plain", "Kytrix 0123", TextStyle::new(px(14.0)), 224.0),
-        ("text.cjk", "你好世界 引擎", TextStyle::new(px(14.0)), 224.0),
+        (
+            "text.plain",
+            "Kytrix 0123",
+            TextStylePatch::new(px(14.0)),
+            224.0,
+        ),
+        (
+            "text.cjk",
+            "你好世界 引擎",
+            TextStylePatch::new(px(14.0)),
+            224.0,
+        ),
         (
             "text.ellipsis",
             "A long single line truncated with an ellipsis",
-            TextStyle::new(px(14.0)).with_overflow(TextOverflow::Ellipsis, 1),
+            TextStylePatch::new(px(14.0)).with_overflow(TextOverflow::Ellipsis, 1),
             140.0,
         ),
         (
             "text.color",
             "Accent colored text",
-            TextStyle::new(px(14.0)).with_color(palette.accent),
+            TextStylePatch::new(px(14.0)).with_color(palette.accent),
             224.0,
         ),
         (
             "text.decorated",
             "Underline and strikethrough",
-            TextStyle::new(px(14.0))
+            TextStylePatch::new(px(14.0))
                 .with_underline(px(1.0), Some(palette.accent))
                 .with_strikethrough(px(1.0), Some(palette.accent)),
             224.0,
@@ -779,7 +789,7 @@ fn build_text(app: &mut TestApp, root: NodeId, palette: &Palette) {
     ];
     for (index, (id, content, mut style, width)) in rows.into_iter().enumerate() {
         if index != 3 {
-            style.color = palette.ink;
+            style.color = Some(palette.ink);
         }
         let rect = LogicalRect::new(px(8.0), px(10.0 + index as f32 * 28.0), px(width), px(24.0));
         let _ = NodeBuilder::text(content, style)
@@ -1162,7 +1172,7 @@ mod tests {
             style::{Clip, PaintSpec},
         },
         test_support::app::TestApp,
-        text::{TextContent, TextStyle},
+        text::{TextContent, TextStylePatch},
         window::WindowOptions,
     };
 
@@ -1605,8 +1615,8 @@ mod tests {
         app
     }
 
-    fn ab_text_style() -> TextStyle {
-        TextStyle::new(px(16.0)).with_color(Color::BLACK)
+    fn ab_text_style() -> TextStylePatch {
+        TextStylePatch::new(px(16.0)).with_color(Color::BLACK)
     }
 
     fn ab_backdrop(app: &mut TestApp, root: NodeId) {

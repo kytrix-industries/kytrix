@@ -8,7 +8,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::style::StylePatch,
-    text::TextStyle,
+    text::TextStylePatch,
 };
 use ui_kit::{
     kit::{
@@ -62,7 +62,7 @@ impl Placeholder {
 
         if let Some(label) = label {
             let theme = cx.theme().clone();
-            NodeBuilder::text(label, TextStyle::new(px(PLACEHOLDER_TEXT_SIZE)))
+            NodeBuilder::text(label, TextStylePatch::new(px(PLACEHOLDER_TEXT_SIZE)))
                 .bind_style(move |read| StylePatch {
                     foreground: Some(theme.role(read, Role::FgMuted)),
                     ..StylePatch::default()
@@ -161,7 +161,7 @@ pub(crate) fn failure_text(
 
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(px(PLACEHOLDER_TEXT_SIZE)),
+        TextStylePatch::new(px(PLACEHOLDER_TEXT_SIZE)),
     )
     .bind_text(move |read| {
         let _language: ui_core::node::signal::SignalRef<LanguageCode> = read.read(&language);

@@ -4,7 +4,7 @@ use ui_core::{
         id::NodeId,
         tree::{NodeKind, NodeTree},
     },
-    text::{TextAlign, TextContent, TextSlant, TextStyle},
+    text::{TextAlign, TextContent, TextSlant, TextStylePatch},
 };
 
 use super::{MarkdownStyle, TestApp, children, mount, style, tree_of};
@@ -78,8 +78,8 @@ fn escape_into(text: &str, out: &mut String) {
 }
 
 fn inline_marks(
-    style: &TextStyle,
-    base: &TextStyle,
+    style: &TextStylePatch,
+    base: &TextStylePatch,
     markdown: &MarkdownStyle,
 ) -> Vec<&'static str> {
     let decorations = style.decorations();
@@ -90,10 +90,10 @@ fn inline_marks(
     if decorations.strikethrough.is_some() {
         tags.push("del");
     }
-    if style.weight == 700 && base.weight != 700 {
+    if style.weight == Some(700) && base.weight != Some(700) {
         tags.push("strong");
     }
-    if style.slant == TextSlant::Italic && base.slant != TextSlant::Italic {
+    if style.slant == Some(TextSlant::Italic) && base.slant != Some(TextSlant::Italic) {
         tags.push("em");
     }
     let kbd = background
@@ -167,12 +167,12 @@ fn emit_inline(content: &TextContent, out: &mut String) {
     }
 }
 
-fn heading_level(style: &TextStyle) -> Option<u8> {
+fn heading_level(style: &TextStylePatch) -> Option<u8> {
     let body = super::style().body_size;
-    if style.weight != 700 {
+    if style.weight != Some(700) {
         return None;
     }
-    let ratio = style.size.value() / body.value();
+    let ratio = style.size.expect("markdown spans declare a size").value() / body.value();
     if ratio >= 1.7 {
         Some(1)
     } else if ratio >= 1.45 {
@@ -199,8 +199,8 @@ fn emit_paragraph(content: &TextContent, out: &mut String) {
         }
         None => {
             match content.style.alignment {
-                TextAlign::Center => out.push_str("<p align=\"center\">"),
-                TextAlign::Right => out.push_str("<p align=\"right\">"),
+                Some(TextAlign::Center) => out.push_str("<p align=\"center\">"),
+                Some(TextAlign::Right) => out.push_str("<p align=\"right\">"),
                 _ => out.push_str("<p>"),
             }
             emit_inline(content, out);
@@ -345,7 +345,7 @@ fn emit_table(app: &TestApp, node: NodeId, out: &mut String) {
             let content = tree
                 .children_ids(cell)
                 .find_map(|child| text_of(app, child));
-            let align = match content.as_ref().map(|value| value.style.alignment) {
+            let align = match content.as_ref().and_then(|value| value.style.alignment) {
                 Some(TextAlign::Center) => " align=\"center\"",
                 Some(TextAlign::Right) => " align=\"right\"",
                 Some(TextAlign::Left) => " align=\"left\"",

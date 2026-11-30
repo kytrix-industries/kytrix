@@ -22,7 +22,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -402,7 +402,7 @@ impl PageView for ProxyTablePage {
         layout::build_node(app, window, empty, move |tree, parent| {
             let size = theme.tokens().medium.font_size;
             let text_theme = theme.clone();
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(size))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(size))
                 .bind_text(move |cx| {
                     if cx.read(&rows).is_empty() {
                         empty_label.clone()
@@ -580,7 +580,7 @@ fn cell_node(
     };
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(size)
+        TextStylePatch::new(size)
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis, 1),
     )

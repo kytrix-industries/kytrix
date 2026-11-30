@@ -1699,7 +1699,7 @@ mod ui_tests {
         node::{builder::NodeBuilder, dependency::ReadCtx, id::NodeId, tree::NodeTree},
         paint::style_builder::StyleBuilder,
         test_support::app::TestApp,
-        text::TextStyle,
+        text::TextStylePatch,
     };
 
     use super::{List, ListOptions, RowFocus, RowHeight, SelectionMode};
@@ -1718,7 +1718,7 @@ mod ui_tests {
     }
 
     fn text_row(tree: &mut NodeTree, parent: NodeId, index: usize) -> Result<(), EngineError> {
-        NodeBuilder::text(format_smolstr!("row{index}"), TextStyle::new(px(12.0)))
+        NodeBuilder::text(format_smolstr!("row{index}"), TextStylePatch::new(px(12.0)))
             .build(tree, parent)?;
         Ok(())
     }
@@ -2607,7 +2607,7 @@ mod ui_tests {
             ListOptions::fixed(px(ROW_EXTENT)).deque(8).keep_on_newest(),
             move |tree, parent, index| {
                 let value = data_rows.borrow().get(index).copied().unwrap_or(0);
-                NodeBuilder::text(format_smolstr!("row{value}"), TextStyle::new(px(12.0)))
+                NodeBuilder::text(format_smolstr!("row{value}"), TextStylePatch::new(px(12.0)))
                     .build(tree, parent)?;
                 Ok(())
             },
@@ -2683,7 +2683,7 @@ mod ui_tests {
                 .keep_on_newest(),
             move |tree, parent, index| {
                 let value = data_rows.borrow().get(index).copied().unwrap_or(0);
-                NodeBuilder::text(format_smolstr!("row{value}"), TextStyle::new(px(12.0)))
+                NodeBuilder::text(format_smolstr!("row{value}"), TextStylePatch::new(px(12.0)))
                     .build(tree, parent)?;
                 Ok(())
             },
@@ -2996,7 +2996,7 @@ mod ui_tests {
             ListOptions::variable(px(26.0)),
             12,
             |tree: &mut NodeTree, parent: NodeId, index: usize| {
-                NodeBuilder::text(format_smolstr!("row{index}"), TextStyle::new(px(12.0)))
+                NodeBuilder::text(format_smolstr!("row{index}"), TextStylePatch::new(px(12.0)))
                     .build(tree, parent)?;
                 Ok::<(), EngineError>(())
             },
@@ -3889,7 +3889,7 @@ mod deque_tests {
         node::{builder::NodeBuilder, tree::NodeTree},
         paint::style_builder::StyleBuilder,
         test_support::app::TestApp,
-        text::TextStyle,
+        text::TextStylePatch,
     };
 
     use super::{List, ListOptions};
@@ -3940,7 +3940,7 @@ mod deque_tests {
             options,
             move |tree, parent, index| {
                 let value = rows.borrow().get(index).copied().unwrap_or(0);
-                NodeBuilder::text(format_smolstr!("row{value}"), TextStyle::new(px(12.0)))
+                NodeBuilder::text(format_smolstr!("row{value}"), TextStylePatch::new(px(12.0)))
                     .build(tree, parent)?;
                 Ok(())
             },
@@ -4136,7 +4136,7 @@ mod deque_tests {
             "list",
             options,
             |tree: &mut NodeTree, parent: ui_core::node::id::NodeId, index: usize| {
-                NodeBuilder::text(format_smolstr!("row{index}"), TextStyle::new(px(12.0)))
+                NodeBuilder::text(format_smolstr!("row{index}"), TextStylePatch::new(px(12.0)))
                     .build(tree, parent)?;
                 Ok::<(), EngineError>(())
             },

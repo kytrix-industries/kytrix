@@ -78,7 +78,7 @@ impl InheritedText {
     pub fn apply_declarations(&mut self, patch: &StylePatch) {
         let inherit = patch.inherit;
         if !inherit.contains(FieldMask::FAMILY)
-            && let Some(family) = &patch.text.family
+            && let Some(family) = patch.text.family()
         {
             self.family = CascadeValue::Value(family.clone());
         }
@@ -93,7 +93,7 @@ impl InheritedText {
             self.weight = CascadeValue::Value(weight);
         }
         if !inherit.contains(FieldMask::STRETCH)
-            && let Some(stretch) = patch.text.stretch
+            && let Some(stretch) = patch.text.stretch()
         {
             self.stretch = CascadeValue::Value(stretch);
         }
@@ -356,7 +356,7 @@ pub fn value_declarations(patch: &StylePatch) -> FieldMask {
     if patch.cursor.is_some() {
         mask |= FieldMask::CURSOR;
     }
-    if patch.text.family.is_some() {
+    if patch.text.family().is_some() {
         mask |= FieldMask::FAMILY;
     }
     if patch.text.size.is_some() {
@@ -365,7 +365,7 @@ pub fn value_declarations(patch: &StylePatch) -> FieldMask {
     if patch.text.weight.is_some() {
         mask |= FieldMask::WEIGHT;
     }
-    if patch.text.stretch.is_some() {
+    if patch.text.stretch().is_some() {
         mask |= FieldMask::STRETCH;
     }
     if patch.text.slant.is_some() {
@@ -393,11 +393,8 @@ mod tests {
     };
     use crate::{
         math::px,
-        paint::{
-            color::Color,
-            style::{StylePatch, TextStylePatch},
-        },
-        text::TextSlant,
+        paint::{color::Color, style::StylePatch},
+        text::{TextSlant, TextStylePatch},
     };
 
     #[test]
@@ -521,15 +518,13 @@ mod tests {
             assert!(FieldMask::INHERITED.contains(field));
         }
         let patch = StylePatch {
-            text: TextStylePatch {
-                family: Some(smol_str::SmolStr::new_static("Inter")),
-                size: Some(px(18.0)),
-                weight: Some(600),
-                stretch: Some(120),
-                slant: Some(TextSlant::Italic),
-                line_height: Some(1.4),
-                letter_spacing: Some(px(0.5)),
-            },
+            text: TextStylePatch::new(px(18.0))
+                .with_family(smol_str::SmolStr::new_static("Inter"))
+                .with_weight(600)
+                .with_stretch(120)
+                .with_slant(TextSlant::Italic)
+                .with_line_height(1.4)
+                .with_letter_spacing(px(0.5)),
             ..StylePatch::default()
         };
         assert_eq!(value_declarations(&patch), FieldMask::TEXT);

@@ -7,6 +7,7 @@ use crate::{
     math::{DevicePixelRatio, LogicalPx, LogicalRect, LogicalSize, px},
     paint::{color::Color, primitive::GlyphQuad},
     resources::ResourceId,
+    style::computed::InheritedText,
 };
 
 pub(crate) mod atlas;
@@ -152,19 +153,19 @@ pub enum TextLineBreak {
     Strict,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct TextStyle {
-    pub size: LogicalPx,
-    pub weight: u16,
-    pub slant: TextSlant,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextStylePatch {
+    pub size: Option<LogicalPx>,
+    pub weight: Option<u16>,
+    pub slant: Option<TextSlant>,
     pub line_height: Option<f32>,
-    pub letter_spacing: LogicalPx,
-    pub color: Color,
-    pub alignment: TextAlign,
-    pub wrap: TextWrap,
-    pub direction: TextDirection,
-    pub overflow: TextOverflow,
-    pub max_lines: u16,
+    pub letter_spacing: Option<LogicalPx>,
+    pub color: Option<Color>,
+    pub alignment: Option<TextAlign>,
+    pub wrap: Option<TextWrap>,
+    pub direction: Option<TextDirection>,
+    pub overflow: Option<TextOverflow>,
+    pub max_lines: Option<u16>,
     pub extras: Option<Box<TextStyleExtras>>,
 }
 
@@ -256,8 +257,301 @@ impl TextFeature {
     }
 }
 
-impl Default for TextStyle {
-    fn default() -> Self {
+impl TextStylePatch {
+    #[must_use]
+    pub fn new(size: LogicalPx) -> Self {
+        Self {
+            size: Some(size),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn family(&self) -> Option<&SmolStr> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.family.as_ref())
+    }
+
+    #[must_use]
+    pub fn font_features(&self) -> Option<&FeatureSet> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.font_features.as_deref())
+    }
+
+    #[must_use]
+    pub fn locale(&self) -> Option<&str> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.locale.as_deref())
+    }
+
+    #[must_use]
+    pub fn font_variations(&self) -> Option<&FontVariationSet> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.font_variations.as_deref())
+    }
+
+    #[must_use]
+    pub fn stretch(&self) -> Option<u16> {
+        self.extras.as_ref().and_then(|extras| extras.stretch)
+    }
+
+    #[must_use]
+    pub fn word_spacing(&self) -> Option<LogicalPx> {
+        self.extras.as_ref().and_then(|extras| extras.word_spacing)
+    }
+
+    #[must_use]
+    pub fn line_break(&self) -> Option<TextLineBreak> {
+        self.extras.as_ref().and_then(|extras| extras.line_break)
+    }
+
+    #[must_use]
+    pub fn max_lines(&self) -> Option<u16> {
+        self.max_lines.filter(|lines| *lines > 0)
+    }
+
+    #[must_use]
+    pub fn decorations(&self) -> TextDecorations {
+        self.extras
+            .as_ref()
+            .map_or_else(TextDecorations::default, |extras| extras.decorations)
+    }
+
+    #[must_use]
+    pub fn background(&self) -> Option<TextBackground> {
+        self.extras.as_ref().and_then(|extras| extras.background)
+    }
+
+    #[must_use]
+    pub fn overflow(&self) -> TextOverflow {
+        self.overflow.unwrap_or_default()
+    }
+
+    pub(crate) fn resolved(&self) -> ResolvedTextStyle {
+        ResolvedTextStyle::resolve(self)
+    }
+
+    pub(crate) fn merge_inherited(&mut self, text: &InheritedText) {
+        use crate::style::computed::CascadeValue;
+
+        if self.size.is_none()
+            && let CascadeValue::Value(size) = text.size
+        {
+            self.size = Some(size);
+        }
+        if self.weight.is_none()
+            && let CascadeValue::Value(weight) = text.weight
+        {
+            self.weight = Some(weight);
+        }
+        if self.slant.is_none()
+            && let CascadeValue::Value(slant) = text.slant
+        {
+            self.slant = Some(slant);
+        }
+        if self.line_height.is_none()
+            && let CascadeValue::Value(line_height) = text.line_height
+            && line_height.is_finite()
+        {
+            self.line_height = Some(line_height);
+        }
+        if self.letter_spacing.is_none()
+            && let CascadeValue::Value(letter_spacing) = text.letter_spacing
+        {
+            self.letter_spacing = Some(letter_spacing);
+        }
+        if self.family().is_none()
+            && let CascadeValue::Value(family) = &text.family
+        {
+            self.extras_mut().family = Some(family.clone());
+        }
+        if self.stretch().is_none()
+            && let CascadeValue::Value(stretch) = text.stretch
+        {
+            self.extras_mut().stretch = Some(stretch);
+        }
+    }
+
+    fn extras_mut(&mut self) -> &mut TextStyleExtras {
+        self.extras
+            .get_or_insert_with(|| Box::new(TextStyleExtras::default()))
+    }
+
+    #[must_use]
+    pub fn with_font_features(mut self, features: impl IntoIterator<Item = TextFeature>) -> Self {
+        let mut combined: Vec<TextFeature> = self
+            .extras
+            .as_ref()
+            .and_then(|extras| extras.font_features.as_ref())
+            .map(|existing| existing.as_slice().to_vec())
+            .unwrap_or_default();
+        combined.extend(features);
+        self.extras_mut().font_features = thin_slice(combined);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_size(mut self, size: LogicalPx) -> Self {
+        self.size = Some(size);
+        self
+    }
+
+    #[must_use]
+    pub fn with_family(mut self, family: impl Into<SmolStr>) -> Self {
+        self.extras_mut().family = Some(family.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_weight(mut self, weight: u16) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_slant(mut self, slant: TextSlant) -> Self {
+        self.slant = Some(slant);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_line_height(mut self, factor: f32) -> Self {
+        self.line_height = Some(factor);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_letter_spacing(mut self, spacing: LogicalPx) -> Self {
+        self.letter_spacing = Some(spacing);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_alignment(mut self, alignment: TextAlign) -> Self {
+        self.alignment = Some(alignment);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_wrap(mut self, wrap: TextWrap) -> Self {
+        self.wrap = Some(wrap);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_direction(mut self, direction: TextDirection) -> Self {
+        self.direction = Some(direction);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_overflow(mut self, overflow: TextOverflow, max_lines: u16) -> Self {
+        self.overflow = Some(overflow);
+        self.max_lines = Some(max_lines);
+        self
+    }
+
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<SmolStr>) -> Self {
+        self.extras_mut().locale = Some(locale.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_font_variations(
+        mut self,
+        variations: impl IntoIterator<Item = TextFontVariation>,
+    ) -> Self {
+        let mut combined: Vec<TextFontVariation> = self
+            .extras
+            .as_ref()
+            .and_then(|extras| extras.font_variations.as_ref())
+            .map(|existing| existing.as_slice().to_vec())
+            .unwrap_or_default();
+        combined.extend(variations);
+        self.extras_mut().font_variations = thin_slice(combined);
+        self
+    }
+
+    #[must_use]
+    pub fn with_stretch(mut self, stretch: u16) -> Self {
+        self.extras_mut().stretch = Some(stretch);
+        self
+    }
+
+    #[must_use]
+    pub fn with_word_spacing(mut self, word_spacing: LogicalPx) -> Self {
+        self.extras_mut().word_spacing = Some(word_spacing);
+        self
+    }
+
+    #[must_use]
+    pub fn with_line_break(mut self, line_break: TextLineBreak) -> Self {
+        self.extras_mut().line_break = Some(line_break);
+        self
+    }
+
+    #[must_use]
+    pub fn with_underline(mut self, thickness: LogicalPx, color: Option<Color>) -> Self {
+        self.extras_mut().decorations.underline = Some(TextDecoration { color, thickness });
+        self
+    }
+
+    #[must_use]
+    pub fn with_strikethrough(mut self, thickness: LogicalPx, color: Option<Color>) -> Self {
+        self.extras_mut().decorations.strikethrough = Some(TextDecoration { color, thickness });
+        self
+    }
+
+    #[must_use]
+    pub fn with_background(mut self, background: TextBackground) -> Self {
+        if background.is_visible() {
+            self.extras_mut().background = Some(background);
+            return self;
+        }
+        let empty = match self.extras.as_deref_mut() {
+            Some(extras) => {
+                extras.background = None;
+                *extras == TextStyleExtras::default()
+            }
+            None => true,
+        };
+        if empty {
+            self.extras = None;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResolvedTextStyle {
+    pub size: LogicalPx,
+    pub weight: u16,
+    pub slant: TextSlant,
+    pub line_height: Option<f32>,
+    pub letter_spacing: LogicalPx,
+    pub color: Color,
+    pub alignment: TextAlign,
+    pub wrap: TextWrap,
+    pub direction: TextDirection,
+    pub overflow: TextOverflow,
+    pub max_lines: u16,
+    pub extras: Option<Box<TextStyleExtras>>,
+    pub runs: Box<[ResolvedTextRun]>,
+}
+
+impl ResolvedTextStyle {
+    pub(crate) fn defaults() -> Self {
         Self {
             size: px(14.0),
             weight: 400,
@@ -271,16 +565,106 @@ impl Default for TextStyle {
             overflow: TextOverflow::Clip,
             max_lines: 0,
             extras: None,
+            runs: Box::new([]),
         }
     }
-}
 
-impl TextStyle {
-    #[must_use]
-    pub fn new(size: LogicalPx) -> Self {
-        Self {
-            size,
-            ..Self::default()
+    pub(crate) fn resolve(patch: &TextStylePatch) -> Self {
+        let mut style = Self::defaults();
+        style.apply(patch);
+        style
+    }
+
+    pub(crate) fn new(patch: &TextStylePatch, runs: &[TextRun]) -> Self {
+        Self::resolve(patch).with_runs(runs)
+    }
+
+    pub(crate) fn resolve_run(&self, patch: &TextStylePatch) -> Self {
+        let mut style = self.clone();
+        style.runs = Box::new([]);
+        style.apply(patch);
+        style
+    }
+
+    pub(crate) fn with_runs(mut self, runs: &[TextRun]) -> Self {
+        let mut resolved: Vec<ResolvedTextRun> = Vec::with_capacity(runs.len());
+        for run in runs {
+            resolved.push(ResolvedTextRun {
+                range: run.range.clone(),
+                style: self.resolve_run(&run.style),
+            });
+        }
+        self.runs = resolved.into_boxed_slice();
+        self
+    }
+
+    fn apply(&mut self, patch: &TextStylePatch) {
+        if let Some(size) = patch.size {
+            self.size = size;
+        }
+        if let Some(weight) = patch.weight {
+            self.weight = weight;
+        }
+        if let Some(slant) = patch.slant {
+            self.slant = slant;
+        }
+        if let Some(line_height) = patch.line_height {
+            self.line_height = Some(line_height);
+        }
+        if let Some(letter_spacing) = patch.letter_spacing {
+            self.letter_spacing = letter_spacing;
+        }
+        if let Some(color) = patch.color {
+            self.color = color;
+        }
+        if let Some(alignment) = patch.alignment {
+            self.alignment = alignment;
+        }
+        if let Some(wrap) = patch.wrap {
+            self.wrap = wrap;
+        }
+        if let Some(direction) = patch.direction {
+            self.direction = direction;
+        }
+        if let Some(overflow) = patch.overflow {
+            self.overflow = overflow;
+        }
+        if let Some(max_lines) = patch.max_lines {
+            self.max_lines = max_lines;
+        }
+        if let Some(source) = &patch.extras {
+            self.apply_extras(source);
+        }
+    }
+
+    fn apply_extras(&mut self, source: &TextStyleExtras) {
+        let target = self.extras.get_or_insert_with(Box::default);
+        if let Some(family) = &source.family {
+            target.family = Some(family.clone());
+        }
+        if let Some(features) = &source.font_features {
+            target.font_features = Some(features.clone());
+        }
+        if let Some(locale) = &source.locale {
+            target.locale = Some(locale.clone());
+        }
+        if let Some(variations) = &source.font_variations {
+            target.font_variations = Some(variations.clone());
+        }
+        if source.stretch.is_some() {
+            target.stretch = source.stretch;
+        }
+        if source.word_spacing.is_some() {
+            target.word_spacing = source.word_spacing;
+        }
+        if source.line_break.is_some() {
+            target.line_break = source.line_break;
+        }
+        if !source.decorations.is_empty() {
+            target.decorations = source.decorations;
+        }
+        if let Some(background) = source.background {
+            target.background = Some(background);
         }
     }
 
@@ -363,156 +747,6 @@ impl TextStyle {
             && self.extras == other.extras
     }
 
-    fn extras_mut(&mut self) -> &mut TextStyleExtras {
-        self.extras
-            .get_or_insert_with(|| Box::new(TextStyleExtras::default()))
-    }
-
-    #[must_use]
-    pub fn with_font_features(mut self, features: impl IntoIterator<Item = TextFeature>) -> Self {
-        let mut combined: Vec<TextFeature> = self
-            .extras
-            .as_ref()
-            .and_then(|extras| extras.font_features.as_ref())
-            .map(|existing| existing.as_slice().to_vec())
-            .unwrap_or_default();
-        combined.extend(features);
-        self.extras_mut().font_features = thin_slice(combined);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_size(mut self, size: LogicalPx) -> Self {
-        self.size = size;
-        self
-    }
-
-    #[must_use]
-    pub fn with_family(mut self, family: impl Into<SmolStr>) -> Self {
-        self.extras_mut().family = Some(family.into());
-        self
-    }
-
-    #[must_use]
-    pub const fn with_weight(mut self, weight: u16) -> Self {
-        self.weight = weight;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_color(mut self, color: Color) -> Self {
-        self.color = color;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_line_height(mut self, factor: f32) -> Self {
-        self.line_height = Some(factor);
-        self
-    }
-
-    #[must_use]
-    pub const fn with_letter_spacing(mut self, spacing: LogicalPx) -> Self {
-        self.letter_spacing = spacing;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_alignment(mut self, alignment: TextAlign) -> Self {
-        self.alignment = alignment;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_wrap(mut self, wrap: TextWrap) -> Self {
-        self.wrap = wrap;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_direction(mut self, direction: TextDirection) -> Self {
-        self.direction = direction;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_overflow(mut self, overflow: TextOverflow, max_lines: u16) -> Self {
-        self.overflow = overflow;
-        self.max_lines = max_lines;
-        self
-    }
-
-    #[must_use]
-    pub fn with_locale(mut self, locale: impl Into<SmolStr>) -> Self {
-        self.extras_mut().locale = Some(locale.into());
-        self
-    }
-
-    #[must_use]
-    pub fn with_font_variations(
-        mut self,
-        variations: impl IntoIterator<Item = TextFontVariation>,
-    ) -> Self {
-        let mut combined: Vec<TextFontVariation> = self
-            .extras
-            .as_ref()
-            .and_then(|extras| extras.font_variations.as_ref())
-            .map(|existing| existing.as_slice().to_vec())
-            .unwrap_or_default();
-        combined.extend(variations);
-        self.extras_mut().font_variations = thin_slice(combined);
-        self
-    }
-
-    #[must_use]
-    pub fn with_stretch(mut self, stretch: u16) -> Self {
-        self.extras_mut().stretch = Some(stretch);
-        self
-    }
-
-    #[must_use]
-    pub fn with_word_spacing(mut self, word_spacing: LogicalPx) -> Self {
-        self.extras_mut().word_spacing = Some(word_spacing);
-        self
-    }
-
-    #[must_use]
-    pub fn with_line_break(mut self, line_break: TextLineBreak) -> Self {
-        self.extras_mut().line_break = Some(line_break);
-        self
-    }
-
-    #[must_use]
-    pub fn with_underline(mut self, thickness: LogicalPx, color: Option<Color>) -> Self {
-        self.extras_mut().decorations.underline = Some(TextDecoration { color, thickness });
-        self
-    }
-
-    #[must_use]
-    pub fn with_strikethrough(mut self, thickness: LogicalPx, color: Option<Color>) -> Self {
-        self.extras_mut().decorations.strikethrough = Some(TextDecoration { color, thickness });
-        self
-    }
-
-    #[must_use]
-    pub fn with_background(mut self, background: TextBackground) -> Self {
-        if background.is_visible() {
-            self.extras_mut().background = Some(background);
-            return self;
-        }
-        let empty = match self.extras.as_deref_mut() {
-            Some(extras) => {
-                extras.background = None;
-                *extras == TextStyleExtras::default()
-            }
-            None => true,
-        };
-        if empty {
-            self.extras = None;
-        }
-        self
-    }
-
     pub(crate) fn hash_into(&self, hasher: &mut ahash::AHasher) {
         use core::hash::Hash;
 
@@ -551,6 +785,117 @@ impl TextStyle {
         }
         self.decorations().hash_into(hasher);
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_wrap(mut self, wrap: TextWrap) -> Self {
+        self.wrap = wrap;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_direction(mut self, direction: TextDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_line_height(mut self, factor: f32) -> Self {
+        self.line_height = Some(factor);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_letter_spacing(mut self, spacing: LogicalPx) -> Self {
+        self.letter_spacing = spacing;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stretch(mut self, stretch: u16) -> Self {
+        self.extras.get_or_insert_with(Box::default).stretch = Some(stretch);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_locale(mut self, locale: impl Into<SmolStr>) -> Self {
+        self.extras.get_or_insert_with(Box::default).locale = Some(locale.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_font_features(
+        mut self,
+        features: impl IntoIterator<Item = TextFeature>,
+    ) -> Self {
+        let extras = self.extras.get_or_insert_with(Box::default);
+        let mut combined: Vec<TextFeature> = extras
+            .font_features
+            .as_ref()
+            .map(|existing| existing.as_slice().to_vec())
+            .unwrap_or_default();
+        combined.extend(features);
+        extras.font_features = thin_slice(combined);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_font_variations(
+        mut self,
+        variations: impl IntoIterator<Item = TextFontVariation>,
+    ) -> Self {
+        let extras = self.extras.get_or_insert_with(Box::default);
+        let mut combined: Vec<TextFontVariation> = extras
+            .font_variations
+            .as_ref()
+            .map(|existing| existing.as_slice().to_vec())
+            .unwrap_or_default();
+        combined.extend(variations);
+        extras.font_variations = thin_slice(combined);
+        self
+    }
+
+    pub(crate) fn color_at(&self, range: &Range<usize>) -> Color {
+        self.runs
+            .iter()
+            .find(|run| run.range.start <= range.start && range.start < run.range.end)
+            .map_or(self.color, |run| run.style.color)
+    }
+
+    pub(crate) fn decorations_at(
+        &self,
+        source: crate::text::shape::StyleSource,
+    ) -> TextDecorations {
+        match source {
+            crate::text::shape::StyleSource::Base => self.decorations(),
+            crate::text::shape::StyleSource::Run(index) => self
+                .runs
+                .get(usize::from(index))
+                .map_or_else(|| self.decorations(), |run| run.style.decorations()),
+        }
+    }
+
+    pub(crate) fn color_for(&self, source: crate::text::shape::StyleSource) -> Color {
+        match source {
+            crate::text::shape::StyleSource::Base => self.color,
+            crate::text::shape::StyleSource::Run(index) => self
+                .runs
+                .get(usize::from(index))
+                .map_or(self.color, |run| run.style.color),
+        }
+    }
+
+    pub(crate) fn background_for(
+        &self,
+        source: crate::text::shape::StyleSource,
+    ) -> Option<TextBackground> {
+        match source {
+            crate::text::shape::StyleSource::Base => self.background(),
+            crate::text::shape::StyleSource::Run(index) => self
+                .runs
+                .get(usize::from(index))
+                .and_then(|run| run.style.background()),
+        }
+    }
 }
 
 pub(crate) fn color_bits(color: Color) -> [u32; 5] {
@@ -573,12 +918,12 @@ pub(crate) fn color_bits(color: Color) -> [u32; 5] {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     pub range: Range<usize>,
-    pub style: TextStyle,
+    pub style: TextStylePatch,
 }
 
 impl TextRun {
     #[must_use]
-    pub fn new(range: Range<usize>, style: TextStyle) -> Self {
+    pub fn new(range: Range<usize>, style: TextStylePatch) -> Self {
         Self { range, style }
     }
 }
@@ -586,7 +931,7 @@ impl TextRun {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextContent {
     pub text: SmolStr,
-    pub style: TextStyle,
+    pub style: TextStylePatch,
     runs: Option<Box<ThinSlice<TextRun>>>,
     normalized_runs: u16,
     pub inline_boxes: Box<[InlineBoxSpec]>,
@@ -594,7 +939,7 @@ pub struct TextContent {
 
 impl TextContent {
     #[must_use]
-    pub fn new(text: impl Into<SmolStr>, style: TextStyle) -> Self {
+    pub fn new(text: impl Into<SmolStr>, style: TextStylePatch) -> Self {
         Self {
             text: text.into(),
             style,
@@ -687,85 +1032,7 @@ impl RunHeader {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ResolvedTextRun {
     pub range: Range<usize>,
-    pub color: Color,
-    pub decorations: TextDecorations,
-    pub background: Option<TextBackground>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ResolvedTextStyle {
-    pub color: Color,
-    pub size: LogicalPx,
-    pub decorations: TextDecorations,
-    pub background: Option<TextBackground>,
-    pub max_lines: Option<u16>,
-    pub overflow: TextOverflow,
-    pub runs: Box<[ResolvedTextRun]>,
-}
-
-impl ResolvedTextStyle {
-    pub(crate) fn new(style: &TextStyle, runs: &[TextRun]) -> Self {
-        Self {
-            color: style.color,
-            size: style.size,
-            decorations: style.decorations(),
-            background: style.background(),
-            max_lines: style.max_lines(),
-            overflow: style.overflow(),
-            runs: runs
-                .iter()
-                .map(|run| ResolvedTextRun {
-                    range: run.range.clone(),
-                    color: run.style.color,
-                    decorations: run.style.decorations(),
-                    background: run.style.background(),
-                })
-                .collect(),
-        }
-    }
-
-    pub(crate) fn color_at(&self, range: &Range<usize>) -> Color {
-        self.runs
-            .iter()
-            .find(|run| run.range.start <= range.start && range.start < run.range.end)
-            .map_or(self.color, |run| run.color)
-    }
-
-    pub(crate) fn decorations_at(
-        &self,
-        source: crate::text::shape::StyleSource,
-    ) -> TextDecorations {
-        match source {
-            crate::text::shape::StyleSource::Base => self.decorations,
-            crate::text::shape::StyleSource::Run(index) => self
-                .runs
-                .get(usize::from(index))
-                .map_or(self.decorations, |run| run.decorations),
-        }
-    }
-
-    pub(crate) fn color_for(&self, source: crate::text::shape::StyleSource) -> Color {
-        match source {
-            crate::text::shape::StyleSource::Base => self.color,
-            crate::text::shape::StyleSource::Run(index) => self
-                .runs
-                .get(usize::from(index))
-                .map_or(self.color, |run| run.color),
-        }
-    }
-
-    pub(crate) fn background_for(
-        &self,
-        source: crate::text::shape::StyleSource,
-    ) -> Option<TextBackground> {
-        match source {
-            crate::text::shape::StyleSource::Base => self.background,
-            crate::text::shape::StyleSource::Run(index) => self
-                .runs
-                .get(usize::from(index))
-                .and_then(|run| run.background),
-        }
-    }
+    pub style: ResolvedTextStyle,
 }
 
 fn normalize_runs(text: &str, runs: impl IntoIterator<Item = TextRun>) -> (Vec<TextRun>, usize) {
@@ -1133,8 +1400,8 @@ mod tests {
     use std::mem::size_of;
 
     use super::{
-        FontStack, InlineAlign, InlineBoxSpec, ShapedLine, ShapedTextLine, TextContent,
-        TextDiagnostic, TextStyle, TextStyleExtras, TextWrap,
+        FontStack, InlineAlign, InlineBoxSpec, ResolvedTextStyle, ShapedLine, ShapedTextLine,
+        TextContent, TextDiagnostic, TextStyleExtras, TextStylePatch, TextWrap,
     };
     use crate::{
         math::{DevicePixelRatio, LogicalSize, px},
@@ -1142,8 +1409,27 @@ mod tests {
     };
 
     #[test]
-    fn text_style_defaults_are_neutral() {
-        let style = TextStyle::default();
+    fn text_style_patch_defaults_to_no_declarations() {
+        let style = TextStylePatch::default();
+
+        assert_eq!(style.size, None);
+        assert_eq!(style.weight, None);
+        assert_eq!(style.slant, None);
+        assert_eq!(style.line_height, None);
+        assert_eq!(style.letter_spacing, None);
+        assert_eq!(style.color, None);
+        assert_eq!(style.alignment, None);
+        assert_eq!(style.wrap, None);
+        assert_eq!(style.direction, None);
+        assert_eq!(style.overflow, None);
+        assert_eq!(style.max_lines, None);
+        assert_eq!(style.extras, None);
+        assert!(style.family().is_none());
+    }
+
+    #[test]
+    fn text_style_resolution_fills_neutral_defaults() {
+        let style = TextStylePatch::default().resolved();
 
         assert_eq!(style.size, px(14.0));
         assert_eq!(style.weight, 400);
@@ -1155,14 +1441,14 @@ mod tests {
     }
 
     #[test]
-    fn text_style_is_value_semantics() {
-        let style = TextStyle::new(px(16.0)).with_weight(700);
+    fn text_style_patch_is_value_semantics() {
+        let style = TextStylePatch::new(px(16.0)).with_weight(700);
         let copy = style.clone();
         let changed = copy.with_color(Color::WHITE);
 
-        assert_eq!(style.weight, 700, "clone must not alias");
-        assert_eq!(style.color, Color::BLACK);
-        assert_eq!(changed.color, Color::WHITE);
+        assert_eq!(style.weight, Some(700), "clone must not alias");
+        assert_eq!(style.color, None);
+        assert_eq!(changed.color, Some(Color::WHITE));
     }
 
     #[test]
@@ -1193,9 +1479,9 @@ mod tests {
 
     #[test]
     fn text_content_equality_is_text_and_style() {
-        let a = TextContent::new("hi", TextStyle::new(px(12.0)));
-        let b = TextContent::new("hi", TextStyle::new(px(12.0)));
-        let c = TextContent::new("hi", TextStyle::new(px(13.0)));
+        let a = TextContent::new("hi", TextStylePatch::new(px(12.0)));
+        let b = TextContent::new("hi", TextStylePatch::new(px(12.0)));
+        let c = TextContent::new("hi", TextStylePatch::new(px(13.0)));
 
         assert_eq!(a, b);
         assert_ne!(a, c);
@@ -1205,10 +1491,10 @@ mod tests {
     fn text_content_runs_are_ordered_and_normalized() {
         use super::TextRun;
 
-        let base = TextContent::new("a界b", TextStyle::new(px(16.0)));
+        let base = TextContent::new("a界b", TextStylePatch::new(px(16.0)));
         assert!(base.runs().is_empty(), "默认无 runs");
 
-        let red = TextStyle::new(px(16.0)).with_color(Color::WHITE);
+        let red = TextStylePatch::new(px(16.0)).with_color(Color::WHITE);
         let content = base.with_runs([
             TextRun::new(0..1, red.clone()),
             TextRun::new(1..2, red.clone()),
@@ -1227,7 +1513,7 @@ mod tests {
         assert_eq!(content.clone(), content, "runs 参与 TextContent 相等性");
         assert_ne!(
             content,
-            TextContent::new("a界b", TextStyle::new(px(16.0))),
+            TextContent::new("a界b", TextStylePatch::new(px(16.0))),
             "有/无 runs 必须可区分"
         );
     }
@@ -1236,9 +1522,9 @@ mod tests {
     fn text_content_clips_runs_to_the_new_text() {
         use super::TextRun;
 
-        let mut content = TextContent::new("abcdef", TextStyle::new(px(16.0))).with_runs([
-            TextRun::new(0..2, TextStyle::new(px(16.0)).with_weight(700)),
-            TextRun::new(2..6, TextStyle::new(px(16.0)).with_weight(800)),
+        let mut content = TextContent::new("abcdef", TextStylePatch::new(px(16.0))).with_runs([
+            TextRun::new(0..2, TextStylePatch::new(px(16.0)).with_weight(700)),
+            TextRun::new(2..6, TextStylePatch::new(px(16.0)).with_weight(800)),
         ]);
         content.text = smol_str::SmolStr::new_static("abc");
         let altered = content.clip_runs_to_text();
@@ -1281,7 +1567,7 @@ mod tests {
 
     #[test]
     fn text_decorations_carry_underline_and_strikethrough_together() {
-        let style = TextStyle::new(px(16.0))
+        let style = TextStylePatch::new(px(16.0))
             .with_underline(px(1.0), None)
             .with_strikethrough(px(2.0), Some(Color::WHITE));
         let decorations = style.decorations();
@@ -1293,12 +1579,12 @@ mod tests {
         assert_eq!(underline.color, None);
         assert_eq!(strikethrough.thickness, px(2.0));
         assert_eq!(strikethrough.color, Some(Color::WHITE));
-        assert!(TextStyle::new(px(16.0)).decorations().is_empty());
+        assert!(TextStylePatch::new(px(16.0)).decorations().is_empty());
     }
 
     #[test]
     fn text_decoration_lives_in_extras() {
-        let plain = TextStyle::new(px(16.0));
+        let plain = TextStylePatch::new(px(16.0));
         assert_eq!(plain.decorations(), super::TextDecorations::default());
         assert_eq!(plain.background(), None);
         let decorated = plain.clone().with_underline(px(1.0), None);
@@ -1308,7 +1594,7 @@ mod tests {
 
     #[test]
     fn text_background_lives_in_extras() {
-        let plain = TextStyle::new(px(16.0));
+        let plain = TextStylePatch::new(px(16.0));
         let background = super::TextBackground {
             color: Color::WHITE,
             corner_radius: px(2.0),
@@ -1368,7 +1654,7 @@ mod tests {
         ] {
             assert!(!background.is_visible(), "{label}必须判为不可见");
         }
-        let plain = TextStyle::new(px(16.0));
+        let plain = TextStylePatch::new(px(16.0));
         assert_eq!(
             plain.clone().with_background(super::TextBackground {
                 color: Color::TRANSPARENT,
@@ -1393,8 +1679,9 @@ mod tests {
 
     #[test]
     fn text_payload_sizes_are_budgeted() {
-        assert_eq!(size_of::<TextStyle>(), 56);
-        assert_eq!(size_of::<TextContent>(), 112);
+        assert_eq!(size_of::<TextStylePatch>(), 72);
+        assert_eq!(size_of::<ResolvedTextStyle>(), 72);
+        assert_eq!(size_of::<TextContent>(), 128);
         assert_eq!(size_of::<InlineBoxSpec>(), 72);
         assert_eq!(size_of::<ShapedLine>(), 80);
         assert_eq!(size_of::<ShapedTextLine>(), 104);
@@ -1437,19 +1724,19 @@ mod tests {
     fn text_style_hash_matches_for_equal_styles_and_differs_otherwise() {
         use std::hash::Hasher;
 
-        let hash = |style: &TextStyle| {
+        let hash = |style: &TextStylePatch| {
             let mut hasher = ahash::AHasher::default();
-            style.hash_into(&mut hasher);
+            style.resolved().hash_into(&mut hasher);
             hasher.finish()
         };
-        let a = TextStyle::new(px(16.0)).with_weight(700);
-        let b = TextStyle::new(px(16.0)).with_weight(700);
-        let c = TextStyle::new(px(16.0)).with_weight(400);
+        let a = TextStylePatch::new(px(16.0)).with_weight(700);
+        let b = TextStylePatch::new(px(16.0)).with_weight(700);
+        let c = TextStylePatch::new(px(16.0)).with_weight(400);
 
         assert_eq!(hash(&a), hash(&b));
         assert_ne!(hash(&a), hash(&c));
 
-        let plain = TextStyle::new(px(16.0));
+        let plain = TextStylePatch::new(px(16.0));
         let underline = plain.clone().with_underline(px(1.0), None);
         let strike = plain.clone().with_strikethrough(px(1.0), None);
         let both = plain

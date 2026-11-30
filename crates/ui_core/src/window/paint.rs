@@ -731,7 +731,7 @@ mod tests {
                 for index in 0..3u32 {
                     let _ = NodeBuilder::text(
                         smol_str::SmolStr::new_static("0"),
-                        crate::text::TextStyle::new(px(12.0)),
+                        crate::text::TextStylePatch::new(px(12.0)),
                     )
                     .layout_override(LogicalRect::new(
                         px(index as f32 * 80.0),

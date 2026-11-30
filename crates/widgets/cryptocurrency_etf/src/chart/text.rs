@@ -4,7 +4,7 @@ use ui_core::{
     app::App,
     math::LogicalPx,
     paint::color::Color,
-    text::{TextAlign, TextContent, TextStyle},
+    text::{TextAlign, TextContent, TextStylePatch},
 };
 
 pub(crate) const TEXT_CACHE_CAPACITY: usize = 128;
@@ -13,7 +13,7 @@ pub(crate) const NOT_A_READING: SmolStr = SmolStr::new_static("--");
 
 struct CachedText {
     text: SmolStr,
-    style: TextStyle,
+    style: TextStylePatch,
     width: LogicalPx,
 }
 
@@ -34,7 +34,7 @@ impl ChartTextCache {
         &mut self,
         app: &mut App,
         text: &str,
-        style: &TextStyle,
+        style: &TextStylePatch,
     ) -> (TextContent, LogicalPx) {
         if let Some(index) = self.index_of(text, style) {
             let entry = self.entries.remove(index);
@@ -47,7 +47,7 @@ impl ChartTextCache {
         (TextContent::new(text, style.clone()), width)
     }
 
-    pub(crate) fn width(&mut self, app: &mut App, text: &str, style: &TextStyle) -> LogicalPx {
+    pub(crate) fn width(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> LogicalPx {
         if let Some(index) = self.index_of(text, style) {
             let entry = self.entries.remove(index);
             let width = entry.width;
@@ -57,13 +57,13 @@ impl ChartTextCache {
         self.measure(app, text, style)
     }
 
-    fn index_of(&self, text: &str, style: &TextStyle) -> Option<usize> {
+    fn index_of(&self, text: &str, style: &TextStylePatch) -> Option<usize> {
         self.entries
             .iter()
             .position(|entry| entry.text == text && entry.style == *style)
     }
 
-    fn measure(&mut self, app: &mut App, text: &str, style: &TextStyle) -> LogicalPx {
+    fn measure(&mut self, app: &mut App, text: &str, style: &TextStylePatch) -> LogicalPx {
         let width = app
             .measure_text(&TextContent::new(text, style.clone()), None)
             .width;
@@ -135,10 +135,14 @@ pub(crate) fn format_header_date(date: Date) -> SmolStr {
     )
 }
 
-pub(crate) fn label_style(font_size: LogicalPx, line_height: LogicalPx, color: Color) -> TextStyle {
-    let mut style = TextStyle::new(font_size);
-    style.color = color;
+pub(crate) fn label_style(
+    font_size: LogicalPx,
+    line_height: LogicalPx,
+    color: Color,
+) -> TextStylePatch {
+    let mut style = TextStylePatch::new(font_size);
+    style.color = Some(color);
     style.line_height = Some(line_height.value() / font_size.value());
-    style.alignment = TextAlign::Left;
+    style.alignment = Some(TextAlign::Left);
     style
 }

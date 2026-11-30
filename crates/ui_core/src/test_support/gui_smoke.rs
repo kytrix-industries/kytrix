@@ -25,7 +25,7 @@ use crate::{
         record::FrameRecord,
         snapshot::SnapshotImage,
     },
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowOptions,
 };
 
@@ -1290,7 +1290,7 @@ fn scenario_click_input_has_ring() -> ScenarioReport {
             text_style: text_style(px(16.0)),
             caret_color: color([230, 230, 230, 255]),
             selection_color: color([60, 120, 220, 255]),
-            placeholder_color: color([120, 120, 120, 255]),
+            placeholder_color: Some(color([120, 120, 120, 255])),
             composition_color: color([60, 120, 220, 255]),
         })
         .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(40.0))),
@@ -1637,11 +1637,11 @@ fn color(rgba: [u8; 4]) -> Color {
     Color::from_rgba8(rgba)
 }
 
-fn text_style(size: LogicalPx) -> TextStyle {
-    TextStyle {
-        size,
-        color: Color::WHITE,
-        ..TextStyle::default()
+fn text_style(size: LogicalPx) -> TextStylePatch {
+    TextStylePatch {
+        size: Some(size),
+        color: Some(Color::WHITE),
+        ..TextStylePatch::default()
     }
 }
 

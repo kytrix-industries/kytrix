@@ -24,7 +24,7 @@ use ui_core::{
         Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation,
         PopupSpec, PopupTier, RestoreFocus,
     },
-    text::{TextOverflow, TextStyle},
+    text::{TextOverflow, TextStylePatch},
     window::WindowId,
 };
 use ui_kit::{
@@ -680,9 +680,9 @@ fn build_row(
             )
             .build(tree, row_node)?
     };
-    let mut name_style = TextStyle::new(UnifiedSize::Small.text_size());
-    name_style.max_lines = 1;
-    name_style.overflow = TextOverflow::Ellipsis;
+    let mut name_style = TextStylePatch::new(UnifiedSize::Small.text_size());
+    name_style.max_lines = Some(1);
+    name_style.overflow = Some(TextOverflow::Ellipsis);
     {
         let tree = app
             .window_mut(window)
@@ -695,9 +695,9 @@ fn build_row(
     if matches!(activity, Some(Activity::Failed)) {
         let failed_theme = theme.clone();
         let failed_translate = translate.clone();
-        let mut failed_style = TextStyle::new(UnifiedSize::Small.text_size());
-        failed_style.max_lines = 1;
-        failed_style.overflow = TextOverflow::Ellipsis;
+        let mut failed_style = TextStylePatch::new(UnifiedSize::Small.text_size());
+        failed_style.max_lines = Some(1);
+        failed_style.overflow = Some(TextOverflow::Ellipsis);
         let tree = app
             .window_mut(window)
             .ok_or(EngineError::UnknownWindow { window })?

@@ -15,7 +15,7 @@ use crate::{
         primitive::{Border, Gradient},
     },
     style::computed::FieldMask,
-    text::TextSlant,
+    text::TextStylePatch,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -396,17 +396,6 @@ impl FromIterator<ShadowSpec> for Shadows {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TextStylePatch {
-    pub family: Option<SmolStr>,
-    pub size: Option<LogicalPx>,
-    pub weight: Option<u16>,
-    pub stretch: Option<u16>,
-    pub slant: Option<TextSlant>,
-    pub line_height: Option<f32>,
-    pub letter_spacing: Option<LogicalPx>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StylePatch {
     pub background: Option<Color>,
     pub foreground: Option<Color>,
@@ -443,10 +432,10 @@ impl StylePatch {
             || self.pointer_events.is_some()
             || self.interactive == Some(false)
             || self.cursor.is_some()
-            || self.text.family.is_some()
+            || self.text.family().is_some()
             || self.text.size.is_some()
             || self.text.weight.is_some()
-            || self.text.stretch.is_some()
+            || self.text.stretch().is_some()
             || self.text.slant.is_some()
             || self.text.line_height.is_some()
             || self.text.letter_spacing.is_some()

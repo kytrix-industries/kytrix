@@ -23,7 +23,7 @@ use ui_core::{
         style::{PaintSpec, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -993,7 +993,7 @@ impl FinancialCalendarWidget {
 
         let countdown_signal = self.countdown.label;
         let countdown_theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(small_font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(small_font_size))
             .id("TEST_FINANCIAL_CALENDAR_COUNTDOWN")
             .bind_text(move |read| read.read(&countdown_signal).clone().unwrap_or_default())
             .bind_style(move |read| {
@@ -1193,8 +1193,8 @@ impl CellSink {
         let language = self.language;
         let translate = self.translate.clone();
         let theme = self.theme.clone();
-        let mut style = TextStyle::new(self.small_font_size);
-        style.weight = 600;
+        let mut style = TextStylePatch::new(self.small_font_size);
+        style.weight = Some(600);
         let cell = NodeBuilder::boxed()
             .id(DAY_SELECTOR)
             .style(
@@ -1278,7 +1278,7 @@ impl CellSink {
         let table = self.table;
         let config = self.config;
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let zone = {
                     let config = read.read(&config);
@@ -1306,7 +1306,7 @@ impl CellSink {
     ) -> Result<(), EngineError> {
         let table = self.table;
         let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.font_size))
+        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
             .bind_text(move |read| {
                 let table = read.read(&table);
                 table.event(row).map_or_else(SmolStr::default, |event| {
@@ -1345,9 +1345,9 @@ impl CellSink {
 
         let name_table = table;
         let name_theme = self.theme.clone();
-        let mut name_style = TextStyle::new(self.font_size);
-        name_style.wrap = TextWrap::NoWrap;
-        name_style.overflow = TextOverflow::Ellipsis;
+        let mut name_style = TextStylePatch::new(self.font_size);
+        name_style.wrap = Some(TextWrap::NoWrap);
+        name_style.overflow = Some(TextOverflow::Ellipsis);
         NodeBuilder::text(SmolStr::default(), name_style)
             .style(StyleBuilder::new().flex_1().min_width_0().build())
             .bind_text(move |read| {
@@ -1364,20 +1364,23 @@ impl CellSink {
             .build(tree, cell)?;
 
         let reference_theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStyle::new(self.small_font_size))
-            .style(StyleBuilder::new().flex_none().min_width_0().build())
-            .bind_text(move |read| {
-                let table = read.read(&table);
-                table
-                    .event(row)
-                    .and_then(|event| event.reference.clone())
-                    .unwrap_or_default()
-            })
-            .bind_style(move |read| StylePatch {
-                foreground: Some(reference_theme.role(read, Role::FgSubtle)),
-                ..StylePatch::default()
-            })
-            .build(tree, cell)?;
+        NodeBuilder::text(
+            SmolStr::default(),
+            TextStylePatch::new(self.small_font_size),
+        )
+        .style(StyleBuilder::new().flex_none().min_width_0().build())
+        .bind_text(move |read| {
+            let table = read.read(&table);
+            table
+                .event(row)
+                .and_then(|event| event.reference.clone())
+                .unwrap_or_default()
+        })
+        .bind_style(move |read| StylePatch {
+            foreground: Some(reference_theme.role(read, Role::FgSubtle)),
+            ..StylePatch::default()
+        })
+        .build(tree, cell)?;
         Ok(())
     }
 }

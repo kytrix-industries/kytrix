@@ -24,7 +24,7 @@ use ui_core::{
         Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation,
         PopupError, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, ShiftPolicy,
     },
-    text::{TextAlign, TextStyle},
+    text::{TextAlign, TextStylePatch},
     window::WindowId,
 };
 
@@ -619,9 +619,9 @@ impl Dialog {
             let title_theme = self.inner.theme.clone();
             let title = self.inner.title;
             let node = NodeBuilder::text(self.inner.config.title.clone(), {
-                let mut style = TextStyle::new(px(TITLE_SIZE));
-                style.weight = 700;
-                style.alignment = TextAlign::Center;
+                let mut style = TextStylePatch::new(px(TITLE_SIZE));
+                style.weight = Some(700);
+                style.alignment = Some(TextAlign::Center);
                 style
             })
             .id(format_smolstr!("{key}:title"))

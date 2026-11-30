@@ -12,7 +12,7 @@ use ui_core::{
         style::{Clip, PaintSpec, Style, StylePatch},
         style_builder::StyleBuilder,
     },
-    text::{TextStyle, TextWrap},
+    text::{TextStylePatch, TextWrap},
     window::WindowId,
 };
 
@@ -507,7 +507,13 @@ fn panel(tree: &mut NodeTree, root: NodeId, rect: LogicalRect, title: &str) -> N
     panel
 }
 
-fn label(tree: &mut NodeTree, parent: NodeId, rect: LogicalRect, content: &str, style: TextStyle) {
+fn label(
+    tree: &mut NodeTree,
+    parent: NodeId,
+    rect: LogicalRect,
+    content: &str,
+    style: TextStylePatch,
+) {
     let _ = NodeBuilder::text(content, style)
         .layout_override(rect)
         .build(tree, parent)
@@ -552,8 +558,8 @@ pub fn trade_text(seq: u32, column: usize) -> SmolStr {
     }
 }
 
-fn mono_style(size: LogicalPx, color: Color) -> TextStyle {
-    TextStyle::new(size)
+fn mono_style(size: LogicalPx, color: Color) -> TextStylePatch {
+    TextStylePatch::new(size)
         .with_family(MONO_FAMILY)
         .with_color(color)
         .with_wrap(TextWrap::NoWrap)

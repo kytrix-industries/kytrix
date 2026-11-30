@@ -52,7 +52,7 @@ mod tests {
     }
 
     fn editable(tree: &mut NodeTree, parent: NodeId, disabled: bool) -> NodeId {
-        use crate::{a11y::A11yRole, math::px, paint::color::Color, text::TextStyle};
+        use crate::{a11y::A11yRole, math::px, paint::color::Color, text::TextStylePatch};
         NodeBuilder::editable_text(crate::text_edit::EditableSpec {
             role: A11yRole::TextInput,
             label: smol_str::SmolStr::new_static(""),
@@ -63,10 +63,10 @@ mod tests {
             disabled,
             max_length: None,
             submit: None,
-            text_style: TextStyle::new(px(16.0)),
+            text_style: TextStylePatch::new(px(16.0)),
             caret_color: Color::BLACK,
             selection_color: Color::BLACK,
-            placeholder_color: Color::BLACK,
+            placeholder_color: Some(Color::BLACK),
             composition_color: Color::BLACK,
         })
         .build(tree, parent)

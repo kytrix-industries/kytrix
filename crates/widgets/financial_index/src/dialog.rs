@@ -24,7 +24,7 @@ use ui_core::{
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
     },
-    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::{TextAlign, TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
 };
 use ui_kit::{
@@ -621,7 +621,7 @@ impl SelectorState {
         let count_translate = translate.clone();
         let count_theme = theme.clone();
         build_node(app, window, search_row, |tree, search| {
-            NodeBuilder::text(SmolStr::default(), TextStyle::new(text_size))
+            NodeBuilder::text(SmolStr::default(), TextStylePatch::new(text_size))
                 .id(format_smolstr!("{key}:count"))
                 .style(
                     StyleBuilder::new()
@@ -727,7 +727,7 @@ impl SelectorState {
         build_node(app, window, footer, |tree, footer| {
             NodeBuilder::text(
                 SmolStr::default(),
-                TextStyle::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
+                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
             )
             .id(format_smolstr!("{key}:selection-error"))
             .style(StyleBuilder::new().width_full().min_width_0().build())
@@ -1278,7 +1278,7 @@ fn build_index_row(
     let mark_code = code.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(UnifiedSize::Small.text_size()),
+        TextStylePatch::new(UnifiedSize::Small.text_size()),
     )
     .id(format_smolstr!("{dialog_key}:row:{code}:mark"))
     .style(
@@ -1300,20 +1300,23 @@ fn build_index_row(
     .build(tree, row)?;
 
     let code_theme = theme.clone();
-    NodeBuilder::text(code.clone(), TextStyle::new(UnifiedSize::Small.text_size()))
-        .id(format_smolstr!("{dialog_key}:row:{code}:code"))
-        .style(StyleBuilder::new().flex_none().build())
-        .bind_style(move |cx| StylePatch {
-            foreground: Some(code_theme.role(cx, Role::FgDefault)),
-            ..StylePatch::default()
-        })
-        .build(tree, row)?;
+    NodeBuilder::text(
+        code.clone(),
+        TextStylePatch::new(UnifiedSize::Small.text_size()),
+    )
+    .id(format_smolstr!("{dialog_key}:row:{code}:code"))
+    .style(StyleBuilder::new().flex_none().build())
+    .bind_style(move |cx| StylePatch {
+        foreground: Some(code_theme.role(cx, Role::FgDefault)),
+        ..StylePatch::default()
+    })
+    .build(tree, row)?;
 
     let name = descriptor.index.name.clone();
     let name_theme = theme.clone();
     NodeBuilder::text(
         SmolStr::default(),
-        TextStyle::new(UnifiedSize::Small.text_size())
+        TextStylePatch::new(UnifiedSize::Small.text_size())
             .with_wrap(TextWrap::NoWrap)
             .with_overflow(TextOverflow::Ellipsis, 1)
             .with_alignment(TextAlign::Right),
@@ -1380,7 +1383,7 @@ fn static_text(
 ) -> Result<NodeId, EngineError> {
     let theme = theme.clone();
     build_node(app, window, parent, move |tree, parent| {
-        NodeBuilder::text(text, TextStyle::new(size).with_wrap(TextWrap::Wrap))
+        NodeBuilder::text(text, TextStylePatch::new(size).with_wrap(TextWrap::Wrap))
             .id(id)
             .style(
                 StyleBuilder::new()

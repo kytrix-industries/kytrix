@@ -11,7 +11,7 @@ use ui_core::{
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, dependency::ReadCtx, id::NodeId, signal::Signal},
     paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStyle,
+    text::TextStylePatch,
     window::WindowId,
 };
 use ui_kit::{
@@ -948,7 +948,7 @@ impl CryptocurrencyEtfWidget {
         let title_theme = theme.clone();
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .bind_text(title)
         .bind_style(move |read| StylePatch {
@@ -958,7 +958,7 @@ impl CryptocurrencyEtfWidget {
         .build(cx.tree_mut(), cell)?;
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Medium.text_size()),
+            TextStylePatch::new(UnifiedSize::Medium.text_size()),
         )
         .bind_text(value)
         .bind_style(move |read| {
@@ -1027,7 +1027,7 @@ impl CryptocurrencyEtfWidget {
         let countdown_theme = theme.clone();
         NodeBuilder::text(
             SmolStr::default(),
-            TextStyle::new(UnifiedSize::Small.text_size()),
+            TextStylePatch::new(UnifiedSize::Small.text_size()),
         )
         .id("TEST_ETF_COUNTDOWN")
         .bind_text(move |read| {
