@@ -316,6 +316,19 @@ mod tests {
     }
 
     #[test]
+    fn taffy_handles_round_trip_through_to_bits() {
+        let mut tree = NodeTree::new();
+        tree.bind_window(crate::window::WindowId::for_test(7));
+        let root = tree.root();
+        let child = add(&mut tree, root, fixed(10.0, 10.0));
+
+        assert_eq!(u64::from(super::to_taffy(child)), child.to_bits());
+        assert_eq!(super::to_engine(&tree, super::to_taffy(child)), child);
+        assert_eq!(super::to_engine(&tree, super::to_taffy(root)), root);
+        assert_eq!(child.window(), Some(crate::window::WindowId::for_test(7)));
+    }
+
+    #[test]
     fn flex_row_places_children_left_to_right() {
         let mut tree = NodeTree::new();
         let root = tree.root();

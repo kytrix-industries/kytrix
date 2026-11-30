@@ -2,7 +2,7 @@ use super::{App, RemoveOutcome, input};
 use crate::{
     error::EngineError,
     node::{dependency::Owner, id::NodeId, signal::SignalScope},
-    window::{Window, WindowId, WindowOptions},
+    window::{MAX_WINDOW_ID, Window, WindowId, WindowOptions},
 };
 
 pub(crate) fn remove_node(
@@ -193,11 +193,12 @@ pub(crate) fn create_window(app: &mut App, mut options: WindowOptions) -> Window
         );
         options.modal = false;
     }
+    assert!(
+        app.next_window_id <= MAX_WINDOW_ID,
+        "window handle space exhausted ({MAX_WINDOW_ID} windows created)"
+    );
     let id = WindowId::from_raw(app.next_window_id);
-    app.next_window_id = app
-        .next_window_id
-        .checked_add(1)
-        .expect("window handle space exhausted (u32::MAX windows created)");
+    app.next_window_id += 1;
     let scope = app.store.new_scope();
     app.window_scopes.insert(id, scope);
     let window = Window::new(id, options);

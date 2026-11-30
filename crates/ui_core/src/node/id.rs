@@ -1,82 +1,96 @@
-use std::{fmt, num::NonZeroU32};
+use std::{fmt, num::NonZeroU64};
 
 use crate::window::WindowId;
 
+const INDEX_BITS: u32 = 28;
+const GENERATION_BITS: u32 = 24;
+const SCOPE_BITS: u32 = 12;
+const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
+const GENERATION_MASK: u64 = (1 << GENERATION_BITS) - 1;
+const SCOPE_MASK: u64 = (1 << SCOPE_BITS) - 1;
+const GENERATION_SHIFT: u32 = INDEX_BITS;
+const SCOPE_SHIFT: u32 = INDEX_BITS + GENERATION_BITS;
+const UNBOUND_SCOPE: u32 = 0;
+
+const MAX_INDEX: u32 = INDEX_MASK as u32;
+const MAX_GENERATION: u32 = GENERATION_MASK as u32;
+
+pub(crate) const MAX_WINDOW_TAG: u32 = SCOPE_MASK as u32;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NodeId {
-    index: u32,
-    scope: u32,
-    generation: NonZeroU32,
-}
+pub struct NodeId(NonZeroU64);
 
 impl NodeId {
+    const fn pack(index: u32, generation: u32, scope: u32) -> Self {
+        assert!(index <= MAX_INDEX, "NodeId 下标超出 28 位空间");
+        assert!(generation != 0, "NodeId 代际 0 是非法编码");
+        assert!(generation <= MAX_GENERATION, "NodeId 代际超出 24 位空间");
+        assert!(scope <= MAX_WINDOW_TAG, "NodeId 窗口 tag 超出 12 位空间");
+        let packed = index as u64
+            | ((generation as u64) << GENERATION_SHIFT)
+            | ((scope as u64) << SCOPE_SHIFT);
+        match NonZeroU64::new(packed) {
+            Some(packed) => Self(packed),
+            None => panic!("NodeId 编码不得为 0"),
+        }
+    }
+
     #[must_use]
     pub const fn index(self) -> u32 {
-        self.index
+        (self.0.get() & INDEX_MASK) as u32
     }
 
     #[must_use]
     pub const fn generation(self) -> u32 {
-        self.generation.get()
+        ((self.0.get() >> GENERATION_SHIFT) & GENERATION_MASK) as u32
     }
 
     #[must_use]
     pub fn window(self) -> Option<WindowId> {
-        (self.scope != UNBOUND_SCOPE).then(|| WindowId::from_raw(self.scope))
+        (self.window_tag() != UNBOUND_SCOPE).then(|| WindowId::from_raw(self.window_tag()))
     }
 
     #[must_use]
     pub const fn window_tag(self) -> u32 {
-        self.scope
+        (self.0.get() >> SCOPE_SHIFT) as u32
     }
 
     #[must_use]
     pub const fn to_bits(self) -> u64 {
-        ((self.generation.get() as u64) << 32) | self.index as u64
+        self.0.get()
     }
 
     #[must_use]
     pub(crate) const fn from_bits(bits: u64) -> Option<Self> {
-        let generation = (bits >> 32) as u32;
-        match NonZeroU32::new(generation) {
-            Some(generation) => Some(Self {
-                index: bits as u32,
-                scope: UNBOUND_SCOPE,
-                generation,
-            }),
-            None => None,
+        match NonZeroU64::new(bits) {
+            Some(packed) if (packed.get() & (GENERATION_MASK << GENERATION_SHIFT)) != 0 => {
+                Some(Self(packed))
+            }
+            _ => None,
         }
     }
 
-    pub(crate) const fn with_window_tag(mut self, scope: u32) -> Self {
-        self.scope = scope;
-        self
+    pub(crate) const fn with_window_tag(self, scope: u32) -> Self {
+        Self::pack(self.index(), self.generation(), scope)
     }
 
     #[cfg(test)]
     pub(crate) const fn for_test(index: u32, generation: u32) -> Self {
-        match NonZeroU32::new(generation) {
-            Some(generation) => Self {
-                index,
-                scope: UNBOUND_SCOPE,
-                generation,
-            },
-            None => panic!("NodeId 的代际不得为 0"),
-        }
+        Self::pack(index, generation, UNBOUND_SCOPE)
     }
 }
 
-const UNBOUND_SCOPE: u32 = 0;
-
 impl fmt::Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.scope == UNBOUND_SCOPE {
-            write!(f, "NodeId(n{}.{})", self.index, self.generation)
+        if self.window_tag() == UNBOUND_SCOPE {
+            write!(f, "NodeId(n{}.{})", self.index(), self.generation())
         } else {
             write!(
                 f,
                 "NodeId(w{}.n{}.{})",
-                self.scope, self.index, self.generation
+                self.window_tag(),
+                self.index(),
+                self.generation()
             )
         }
     }
@@ -95,35 +109,36 @@ pub(crate) trait ArenaKey: Copy {
         let _ = scope;
         self
     }
+
+    fn max_generation() -> u32 {
+        u32::MAX
+    }
 }
 
 impl ArenaKey for NodeId {
     fn from_parts(index: u32, generation: u32) -> Self {
-        let generation =
-            NonZeroU32::new(generation).expect("arena 的代际恒在 1..=u32::MAX（引擎不变量）");
-        Self {
-            index,
-            scope: UNBOUND_SCOPE,
-            generation,
-        }
+        Self::pack(index, generation, UNBOUND_SCOPE)
     }
 
     fn parts(self) -> (u32, u32) {
-        (self.index, self.generation.get())
+        (self.index(), self.generation())
     }
 
     fn scope(self) -> u32 {
-        self.scope
+        self.window_tag()
     }
 
-    fn with_scope(mut self, scope: u32) -> Self {
-        self.scope = scope;
-        self
+    fn with_scope(self, scope: u32) -> Self {
+        self.with_window_tag(scope)
+    }
+
+    fn max_generation() -> u32 {
+        MAX_GENERATION
     }
 }
 
-pub(crate) fn next_generation(generation: u32) -> Option<u32> {
-    generation.checked_add(1)
+pub(crate) fn next_generation(generation: u32, limit: u32) -> Option<u32> {
+    generation.checked_add(1).filter(|next| *next <= limit)
 }
 
 #[derive(Debug)]
@@ -197,7 +212,7 @@ impl<T, K: ArenaKey> Arena<T, K> {
             return None;
         }
         let value = slot.value.take()?;
-        match next_generation(slot.generation) {
+        match next_generation(slot.generation, K::max_generation()) {
             Some(next) => {
                 slot.generation = next;
                 self.free.push(index);
@@ -266,37 +281,108 @@ impl<T, K: ArenaKey> Arena<T, K> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arena, NodeId, next_generation};
+    use super::{Arena, MAX_GENERATION, MAX_INDEX, NodeId, SCOPE_MASK, next_generation};
 
     #[test]
-    fn node_id_is_12_bytes_with_window_scope() {
-        assert_eq!(size_of::<NodeId>(), 12);
-        assert_eq!(size_of::<Option<NodeId>>(), 12);
-    }
-
-    #[test]
-    fn node_id_to_bits_layout() {
-        let id = NodeId::for_test(3, 7);
-
-        assert_eq!(id.to_bits(), (7u64 << 32) | 3);
-        assert_eq!(id.index(), 3);
-        assert_eq!(id.generation(), 7);
+    fn node_id_is_packed_into_eight_bytes() {
         assert_eq!(
             size_of::<NodeId>(),
-            size_of::<u32>() * 3,
-            "index + 窗口 tag + 代际"
+            8,
+            "index 28 位 + 代际 24 位 + 窗口 tag 12 位 = 一个 u64"
+        );
+        assert_eq!(
+            size_of::<Option<NodeId>>(),
+            8,
+            "NonZeroU64 的 niche ⇒ Option<NodeId> 零开销"
         );
     }
 
     #[test]
-    fn node_id_from_bits_roundtrip() {
-        let id = NodeId::for_test(3, 7);
+    fn node_id_fields_sit_at_their_bit_offsets() {
+        let id = NodeId::for_test(3, 7).with_window_tag(5);
+
+        assert_eq!(id.index(), 3);
+        assert_eq!(id.generation(), 7);
+        assert_eq!(id.window_tag(), 5);
+        assert_eq!(id.window(), Some(crate::window::WindowId::for_test(5)));
+        assert_eq!(id.to_bits(), 3 | (7 << 28) | (5 << 52));
+    }
+
+    #[test]
+    fn node_id_uses_all_sixty_four_bits() {
+        let widest = NodeId::for_test(MAX_INDEX, MAX_GENERATION)
+            .with_window_tag(crate::node::id::MAX_WINDOW_TAG);
+
+        assert_eq!(widest.to_bits(), u64::MAX);
+        assert_eq!(
+            (widest.index(), widest.generation(), widest.window_tag()),
+            (MAX_INDEX, MAX_GENERATION, crate::node::id::MAX_WINDOW_TAG)
+        );
+        assert_eq!(NodeId::from_bits(u64::MAX), Some(widest));
+    }
+
+    #[test]
+    fn node_id_from_bits_rejects_the_zero_generation_encoding() {
+        let id = NodeId::for_test(3, 7).with_window_tag(11);
 
         assert_eq!(NodeId::from_bits(id.to_bits()), Some(id));
-        assert_eq!(NodeId::from_bits(3), None, "代际 0 的编码非法");
         assert_eq!(
             NodeId::from_bits(id.to_bits()).map(NodeId::to_bits),
             Some(id.to_bits())
+        );
+        assert_eq!(NodeId::from_bits(0), None);
+        assert_eq!(NodeId::from_bits(1), None, "代际 0 的编码非法");
+        assert_eq!(NodeId::from_bits(MAX_INDEX.into()), None, "只有下标位非零");
+        assert_eq!(
+            NodeId::from_bits(u64::MAX << 52),
+            None,
+            "只有窗口 tag 位非零"
+        );
+    }
+
+    #[test]
+    fn node_id_window_tag_fills_the_window_handle_space() {
+        assert_eq!(
+            u64::from(crate::node::id::MAX_WINDOW_TAG),
+            SCOPE_MASK,
+            "12 位窗口 tag 必须正好是 WindowId 的上限"
+        );
+        assert_eq!(
+            crate::window::MAX_WINDOW_ID,
+            crate::node::id::MAX_WINDOW_TAG
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "下标超出 28 位")]
+    fn node_id_rejects_an_index_beyond_its_bits() {
+        let _ = NodeId::for_test(MAX_INDEX + 1, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "代际 0")]
+    fn node_id_rejects_a_zero_generation() {
+        let _ = NodeId::for_test(1, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "代际超出 24 位")]
+    fn node_id_rejects_a_generation_beyond_its_bits() {
+        let _ = NodeId::for_test(1, MAX_GENERATION + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "窗口 tag 超出 12 位")]
+    fn node_id_rejects_a_window_tag_beyond_its_bits() {
+        let _ = NodeId::for_test(1, 1).with_window_tag(crate::node::id::MAX_WINDOW_TAG + 1);
+    }
+
+    #[test]
+    fn node_id_debug_names_the_window_scope_only_when_bound() {
+        assert_eq!(format!("{:?}", NodeId::for_test(3, 7)), "NodeId(n3.7)");
+        assert_eq!(
+            format!("{:?}", NodeId::for_test(3, 7).with_window_tag(5)),
+            "NodeId(w5.n3.7)"
         );
     }
 
@@ -339,16 +425,28 @@ mod tests {
 
     #[test]
     fn arena_generation_exhaustion_retires_instead_of_wrapping() {
-        assert_eq!(next_generation(1), Some(2));
-        assert_eq!(next_generation(u32::MAX - 1), Some(u32::MAX));
-        assert_eq!(next_generation(u32::MAX), None, "代际空间用尽");
+        assert_eq!(next_generation(1, MAX_GENERATION), Some(2));
+        assert_eq!(
+            next_generation(MAX_GENERATION - 1, MAX_GENERATION),
+            Some(MAX_GENERATION)
+        );
+        assert_eq!(
+            next_generation(MAX_GENERATION, MAX_GENERATION),
+            None,
+            "NodeId 的 24 位代际空间用尽"
+        );
+        assert_eq!(
+            next_generation(u32::MAX, u32::MAX),
+            None,
+            "32 位句柄空间用尽"
+        );
     }
 
     #[test]
     fn retired_slot_never_revives_a_stale_handle() {
         let mut arena: Arena<u32, NodeId> = Arena::new();
         let first = arena.insert_with(|_| 1);
-        let almost = arena.force_generation_for_test(first, u32::MAX);
+        let almost = arena.force_generation_for_test(first, MAX_GENERATION);
 
         assert_eq!(arena.remove(almost), Some(1));
         assert_eq!(arena.get(almost), None, "刚释放的句柄必须失效");

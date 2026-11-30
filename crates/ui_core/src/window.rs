@@ -51,12 +51,18 @@ use crate::{
     },
 };
 
+pub(crate) const MAX_WINDOW_ID: u32 = crate::node::id::MAX_WINDOW_TAG;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowId(u32);
 
 impl WindowId {
     pub(crate) fn from_raw(value: u32) -> Self {
         debug_assert!(value != 0, "WindowId 0 是非法句柄");
+        debug_assert!(
+            value <= MAX_WINDOW_ID,
+            "WindowId 超出 NodeId 的 12 位窗口 tag 空间"
+        );
         Self(value)
     }
 

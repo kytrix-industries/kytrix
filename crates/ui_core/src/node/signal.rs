@@ -635,7 +635,7 @@ impl StateStore {
                 "released id must be the live occupant of its slot"
             );
             slot.value = None;
-            match next_generation(slot.generation) {
+            match next_generation(slot.generation, u32::MAX) {
                 Some(next) => {
                     slot.generation = next;
                     self.free_slots.push(id.index());
@@ -1787,9 +1787,13 @@ mod tests {
     #[test]
     fn window_handle_exhaustion_is_a_diagnostic_panic() {
         let (_rt, mut app) = new_app();
-        app.set_next_window_id_for_test(u32::MAX - 1);
+        app.set_next_window_id_for_test(crate::window::MAX_WINDOW_ID);
         let last = app.create_window(WindowOptions::default());
-        assert_eq!(last.to_bits(), u32::MAX - 1, "最后一个可用句柄");
+        assert_eq!(
+            last.to_bits(),
+            crate::window::MAX_WINDOW_ID,
+            "最后一个可用句柄"
+        );
 
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             app.create_window(WindowOptions::default());

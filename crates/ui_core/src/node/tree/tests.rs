@@ -566,10 +566,14 @@ fn node_and_handle_sizes() {
     );
     assert_eq!(
         size_of::<Option<NodeId>>(),
-        12,
-        "Option<NodeId> 与 NodeId 同尺寸（NonZeroU32 的 niche ⇒ 零开销包装）"
+        8,
+        "Option<NodeId> 与 NodeId 同尺寸（NonZeroU64 的 niche ⇒ 零开销包装）"
     );
-    assert_eq!(size_of::<NodeId>(), 12, "index + 窗口 tag + 代际（R03-7）");
+    assert_eq!(
+        size_of::<NodeId>(),
+        8,
+        "index 28 + 窗口 tag 12 + 代际 24 位压缩（R03-7）；children arena 的每条边就是这个 8 B"
+    );
 }
 
 #[test]
