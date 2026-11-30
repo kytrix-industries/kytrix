@@ -134,11 +134,21 @@ pub(crate) struct LayerOp {
     pub depth: u8,
     pub nested: u16,
     pub bounds: LogicalRect,
+    pub origin: [f32; 2],
+    pub content_epoch: u32,
     pub complete: bool,
     pub content: SmallVec<[LayerContent; 4]>,
 }
 
 impl LayerOp {
+    #[cfg(any(windows, test))]
+    pub(crate) fn absolute_bounds(&self) -> LogicalRect {
+        self.bounds.translate(crate::math::LogicalPoint::new(
+            px(self.origin[0]),
+            px(self.origin[1]),
+        ))
+    }
+
     pub(crate) fn op_count(&self, chunks: &ChunkStore) -> u32 {
         let content = self.content.iter().fold(0u32, |total, content| {
             let ops = chunks
@@ -278,6 +288,11 @@ impl LayerTable {
             }
         }
         self.expire(chains);
+        for op in &mut self.ops {
+            op.content_epoch = chains
+                .effect_node(op.effect)
+                .map_or(op.content_epoch, |node| node.content_epoch);
+        }
     }
 
     fn expire(&mut self, chains: &ChainStore) -> usize {
@@ -414,6 +429,8 @@ mod tests {
             depth: 0,
             nested: 0,
             bounds: bounds(),
+            origin: [0.0, 0.0],
+            content_epoch: 0,
             complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk,
@@ -600,7 +617,17 @@ mod tests {
         let mut table = LayerTable::default();
         table.replace(vec![op]);
         assert!(table.snapshot().is_some(), "首次必须发布整份列表");
-        assert!(table.snapshot().is_none(), "没有变化不得重复发布");
+        table.refresh(&mut chain_store, &chunks, &[]);
+        let synced = table.snapshot();
+        assert!(synced.is_some(), "内容版本从链表同步进层图时必须发布一次");
+        assert_eq!(
+            synced.expect("同步发布")[0].content_epoch,
+            chain_store
+                .effect_node(effect)
+                .expect("effect")
+                .content_epoch
+        );
+        assert!(table.snapshot().is_none(), "同步之后没有变化不得重复发布");
         table.refresh(&mut chain_store, &chunks, &[]);
         assert!(table.snapshot().is_none(), "α 没变 ⇒ 不发布");
     }

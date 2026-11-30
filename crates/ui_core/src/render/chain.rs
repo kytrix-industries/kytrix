@@ -220,7 +220,7 @@ impl ClipItem {
 
     const BOUNDED: u32 = 1;
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) const fn is_unbounded(self) -> bool {
         self.meta[0] == 0
     }
@@ -230,7 +230,7 @@ impl ClipItem {
         self.rect[2] <= 0.0 || self.rect[3] <= 0.0
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) const fn kind(self) -> u8 {
         self.meta[1] as u8
     }
@@ -256,7 +256,7 @@ impl Palettes {
             .unwrap_or([0.0, 0.0])
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) fn clip(&self, id: ClipId) -> ClipItem {
         if id.is_none() {
             return ClipItem::UNBOUNDED;

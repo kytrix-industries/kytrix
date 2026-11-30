@@ -150,6 +150,25 @@ impl LayerPassPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayerContentKey {
+    epoch: u32,
+    origin: [i32; 2],
+    dpr: u32,
+    scroll: u64,
+}
+
+impl LayerContentKey {
+    pub(crate) fn of(layer: &LayerOp, dpr: f32, scroll: u64) -> Self {
+        Self {
+            epoch: layer.content_epoch,
+            origin: layer.target.physical_origin(),
+            dpr: dpr.to_bits(),
+            scroll,
+        }
+    }
+}
+
 pub(crate) fn single_layer_draw<'a>(
     layers: &'a [LayerOp],
     palette: Option<&Palettes>,
@@ -187,10 +206,12 @@ pub(crate) struct LayerTargets {
     heap: ID3D12DescriptorHeap,
     srv_base: u32,
     free_rtv: Vec<u32>,
+    retired_slots: Vec<(u64, u32)>,
     resident: Vec<LayerResident>,
     pool: LayerTargetPool,
-    enabled: bool,
     active: bool,
+    content_draws: u64,
+    content_reuses: u64,
 }
 
 struct LayerResident {
@@ -199,6 +220,7 @@ struct LayerResident {
     slot: u32,
     texture: ID3D12Resource,
     state: D3D12_RESOURCE_STATES,
+    drawn: Option<LayerContentKey>,
 }
 
 impl LayerTargets {
@@ -220,58 +242,125 @@ impl LayerTargets {
             heap,
             srv_base,
             free_rtv,
+            retired_slots: Vec::new(),
             resident: Vec::with_capacity(LAYER_POOL_MAX_TARGETS),
             pool: LayerTargetPool::default(),
-            enabled: false,
             active: false,
+            content_draws: 0,
+            content_reuses: 0,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enable(&mut self) {
-        self.enabled = true;
     }
 
     pub(crate) const fn active(&self) -> bool {
         self.active
     }
 
+    #[cfg(test)]
+    pub(crate) const fn content_draws(&self) -> u64 {
+        self.content_draws
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn content_reuses(&self) -> u64 {
+        self.content_reuses
+    }
+
     pub(crate) fn sync(
         &mut self,
         shared: &SharedGpu,
+        completed: u64,
+        signal: u64,
         layers: &[LayerOp],
-    ) -> Result<bool, EngineError> {
-        if !self.enabled {
-            self.release_all(shared);
-            return Ok(false);
-        }
+    ) -> bool {
+        self.recycle(completed);
         let plan = self.pool.plan_frame(layers);
         if !LayerPassPlan::evaluate(layers, &plan).enabled {
-            self.release_all(shared);
-            return Ok(false);
+            self.release_all(shared, signal);
+            return false;
         }
         for key in &plan.evict {
-            self.evict(shared, *key);
+            self.evict(shared, *key, signal);
         }
         for key in &plan.create {
-            self.create(shared, *key)?;
+            if !self.create(shared, *key) {
+                self.release_all(shared, signal);
+                return false;
+            }
         }
         self.active = true;
-        Ok(true)
+        true
     }
 
-    pub(crate) fn release_all(&mut self, shared: &SharedGpu) {
+    fn recycle(&mut self, completed: u64) {
+        let mut index = 0;
+        while index < self.retired_slots.len() {
+            if self.retired_slots[index].0 <= completed {
+                let (_, slot) = self.retired_slots.swap_remove(index);
+                self.free_rtv.push(slot);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn release_slot(&mut self, slot: u32, signal: u64) {
+        self.retired_slots.push((signal, slot));
+    }
+
+    pub(crate) fn release_all(&mut self, shared: &SharedGpu, signal: u64) {
+        self.active = false;
+        for entry in std::mem::take(&mut self.resident) {
+            let _ = shared.release(entry.handle);
+            self.release_slot(entry.slot, signal);
+        }
+        self.pool.reset();
+    }
+
+    pub(crate) fn release_idle(&mut self, shared: &SharedGpu) {
         self.active = false;
         for entry in std::mem::take(&mut self.resident) {
             let _ = shared.release(entry.handle);
             self.free_rtv.push(entry.slot);
         }
+        self.retired_slots.clear();
         self.pool.reset();
     }
 
     fn resident_of(&self, target: LayerTarget) -> Option<&LayerResident> {
         let key = LayerTargetKey::of(target)?;
         self.resident.iter().find(|entry| entry.key == key)
+    }
+
+    pub(crate) fn needs_content(&self, target: LayerTarget, key: LayerContentKey) -> bool {
+        self.resident_of(target)
+            .is_none_or(|entry| entry.drawn != Some(key))
+    }
+
+    pub(crate) fn content_needs_full_damage(
+        &self,
+        target: LayerTarget,
+        key: LayerContentKey,
+    ) -> bool {
+        self.resident_of(target).is_none_or(|entry| {
+            entry
+                .drawn
+                .is_none_or(|drawn| drawn.origin != key.origin || drawn.dpr != key.dpr)
+        })
+    }
+
+    pub(crate) fn note_content_drawn(&mut self, target: LayerTarget, key: LayerContentKey) {
+        let Some(key_of) = LayerTargetKey::of(target) else {
+            return;
+        };
+        let Some(entry) = self.resident.iter_mut().find(|entry| entry.key == key_of) else {
+            return;
+        };
+        entry.drawn = Some(key);
+        self.content_draws = self.content_draws.saturating_add(1);
+    }
+
+    pub(crate) fn note_content_reused(&mut self) {
+        self.content_reuses = self.content_reuses.saturating_add(1);
     }
 
     pub(crate) fn rtv(
@@ -322,13 +411,14 @@ impl LayerTargets {
         }
     }
 
-    fn create(&mut self, shared: &SharedGpu, key: LayerTargetKey) -> Result<(), EngineError> {
+    fn create(&mut self, shared: &SharedGpu, key: LayerTargetKey) -> bool {
         let Some(slot) = self.free_rtv.pop() else {
-            return Err(EngineError::AppInit {
-                detail: smol_str::SmolStr::new_static("layer target descriptors exhausted"),
-            });
+            return false;
         };
-        let texture = create_target(shared.raw(), key)?;
+        let Ok(texture) = create_target(shared.raw(), key) else {
+            self.free_rtv.push(slot);
+            return false;
+        };
         let handle = shared.allocate(texture.clone());
         let rtv = rtv_handle(shared.raw(), &self.heap, slot);
         create_render_target_view(shared.raw(), &texture, format_of(key.format()), rtv);
@@ -341,17 +431,18 @@ impl LayerTargets {
             slot,
             texture,
             state: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            drawn: None,
         });
-        Ok(())
+        true
     }
 
-    fn evict(&mut self, shared: &SharedGpu, key: LayerTargetKey) {
+    fn evict(&mut self, shared: &SharedGpu, key: LayerTargetKey, signal: u64) {
         let Some(index) = self.resident.iter().position(|entry| entry.key == key) else {
             return;
         };
         let entry = self.resident.swap_remove(index);
         let _ = shared.release(entry.handle);
-        self.free_rtv.push(entry.slot);
+        self.release_slot(entry.slot, signal);
     }
 
     #[cfg(test)]
@@ -483,8 +574,8 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerPassPlan, LayerPoolPlan,
-        LayerTargetKey, LayerTargetPool, LayerTargets, single_layer_draw,
+        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerPassPlan,
+        LayerPoolPlan, LayerTargetKey, LayerTargetPool, LayerTargets, single_layer_draw,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalRect, dp, px},
@@ -507,6 +598,8 @@ mod tests {
             depth,
             nested,
             bounds: target.logical_rect(),
+            origin: [0.0, 0.0],
+            content_epoch: 0,
             complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk: ChunkId::for_test(0, 1),
@@ -772,10 +865,9 @@ mod tests {
             .allocate()
             .expect("window descriptor segment");
         let mut targets = LayerTargets::new(&shared, base).expect("layer targets");
-        targets.enable();
         let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
         assert!(
-            targets.sync(&shared, &first).expect("first sync"),
+            targets.sync(&shared, u64::MAX, 1, &first),
             "单层内容完整时必须激活离屏 pass"
         );
         assert!(targets.active());
@@ -800,19 +892,19 @@ mod tests {
 
         let alpha_only = gpu_ops(&[bucket(64.0, 0.0)], 0.25);
         assert!(
-            targets.sync(&shared, &alpha_only).expect("alpha sync"),
+            targets.sync(&shared, u64::MAX, 1, &alpha_only),
             "α 变仍保持激活"
         );
         assert_eq!(targets.resident(), 1, "α 变不得重建 target");
         assert_eq!(shared.live_resources(), baseline + 1);
 
         let moved = gpu_ops(&[bucket(64.0, 128.0)], 0.25);
-        assert!(targets.sync(&shared, &moved).expect("moved sync"));
+        assert!(targets.sync(&shared, u64::MAX, 1, &moved));
         assert_eq!(targets.resident(), 1, "同尺寸换原点复用 target");
         assert_eq!(shared.live_resources(), baseline + 1);
 
         let resized = gpu_ops(&[bucket(128.0, 0.0)], 0.25);
-        assert!(targets.sync(&shared, &resized).expect("rebucket sync"));
+        assert!(targets.sync(&shared, u64::MAX, 1, &resized));
         assert_eq!(targets.resident(), 1, "桶尺寸变只保留一个 target");
         assert_eq!(targets.resident_bytes(), 128 * 128 * 4);
         assert_eq!(
@@ -822,28 +914,87 @@ mod tests {
         );
 
         let nested = [op(bucket(128.0, 0.0), 0.25, 1, 0)];
-        assert!(!targets.sync(&shared, &nested).expect("nested sync"));
+        assert!(!targets.sync(&shared, u64::MAX, 1, &nested));
         assert!(!targets.active(), "门禁拒绝时必须停用离屏 pass");
         assert_eq!(targets.resident(), 0, "门禁拒绝时必须回退并释放");
         assert_eq!(shared.live_resources(), baseline);
 
-        assert!(targets.sync(&shared, &resized).expect("re-admit sync"));
+        assert!(targets.sync(&shared, u64::MAX, 1, &resized));
         assert_eq!(targets.resident(), 1);
-        targets.release_all(&shared);
+        targets.release_all(&shared, u64::MAX);
         assert_eq!(targets.resident(), 0);
         assert_eq!(shared.live_resources(), baseline, "退出时不得泄漏 target");
     }
 
     #[test]
-    fn disabled_layer_targets_allocate_nothing() {
+    fn an_empty_layer_graph_allocates_nothing() {
+        let _guard = gpu_test_lock();
+        let shared = SharedGpu::new_warp().expect("WARP shared gpu");
+        let baseline = shared.live_resources();
+        let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
+        assert!(!targets.sync(&shared, u64::MAX, 1, &[]));
+        assert!(!targets.active());
+        assert_eq!(targets.resident(), 0, "没有层图时不得分配显存");
+        assert_eq!(shared.live_resources(), baseline);
+    }
+
+    #[test]
+    fn the_content_key_tracks_alpha_free_content_versions() {
+        let _guard = gpu_test_lock();
+        let shared = SharedGpu::new_warp().expect("WARP shared gpu");
+        let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
+        let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
+        assert!(targets.sync(&shared, u64::MAX, 1, &first));
+        let target = first[0].target;
+        let key = LayerContentKey::of(&first[0], 1.0, 7);
+        assert!(
+            targets.needs_content(target, key),
+            "新建 target 必须重画内容"
+        );
+        targets.note_content_drawn(target, key);
+        assert!(!targets.needs_content(target, key), "同版本不得重复画内容");
+        assert_eq!(targets.content_draws(), 1);
+        let alpha_only = LayerContentKey::of(&gpu_ops(&[bucket(64.0, 0.0)], 0.25)[0], 1.0, 7);
+        assert!(
+            !targets.needs_content(target, alpha_only),
+            "α 变化只改合成 quad，内容版本不变"
+        );
+        let scrolled = LayerContentKey::of(&first[0], 1.0, 8);
+        assert!(
+            targets.needs_content(target, scrolled),
+            "层内滚动偏移变化必须重画内容"
+        );
+        let moved = LayerContentKey::of(&gpu_ops(&[bucket(64.0, 128.0)], 0.5)[0], 1.0, 7);
+        assert!(
+            targets.needs_content(target, moved),
+            "target 原点变化必须重画内容（内容在 target 内的位置变了）"
+        );
+        targets.release_idle(&shared);
+        assert_eq!(targets.resident(), 0);
+    }
+
+    #[test]
+    fn reclaimed_descriptors_wait_for_the_in_flight_frames() {
         let _guard = gpu_test_lock();
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let baseline = shared.live_resources();
         let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
         let ops = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
-        assert!(!targets.sync(&shared, &ops).expect("disabled sync"));
-        assert!(!targets.active());
-        assert_eq!(targets.resident(), 0, "离屏 pass 未接线时不得分配显存");
+        for _ in 0..LAYER_POOL_MAX_TARGETS {
+            assert!(targets.sync(&shared, 0, 1, &ops));
+            targets.release_all(&shared, 1);
+        }
+        assert!(
+            !targets.sync(&shared, 0, 1, &ops),
+            "描述符都被在飞帧占用时必须回退，不得覆写"
+        );
+        assert_eq!(shared.live_resources(), baseline, "回退不得泄漏纹理");
+        assert!(
+            targets.sync(&shared, 1, 2, &ops),
+            "在飞帧完成后描述符必须可回收"
+        );
+        assert_eq!(targets.resident(), 1);
+        targets.release_idle(&shared);
         assert_eq!(shared.live_resources(), baseline);
     }
 

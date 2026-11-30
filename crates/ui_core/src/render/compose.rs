@@ -1045,6 +1045,8 @@ mod tests {
             depth: 0,
             nested: 0,
             bounds,
+            origin: [0.0, 0.0],
+            content_epoch: 0,
             complete: true,
             content,
         }

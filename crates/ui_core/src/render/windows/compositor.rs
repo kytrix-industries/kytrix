@@ -98,6 +98,7 @@ pub(crate) struct GpuRenderer {
     buffer_syncs: BufferSyncs,
     op_buckets: OpBuckets,
     palette: Option<Arc<crate::render::chain::Palettes>>,
+    layer_ops: Option<Arc<[crate::render::layer::LayerOp]>>,
     last_sequence: u64,
     scale: f32,
     #[cfg(feature = "perf-probe")]
@@ -253,6 +254,7 @@ impl GpuRenderer {
             buffer_syncs: BufferSyncs::new(),
             op_buckets: OpBuckets::new(),
             palette: None,
+            layer_ops: None,
             last_sequence: 0,
             scale: 1.0,
             #[cfg(feature = "perf-probe")]
@@ -606,7 +608,7 @@ impl Drop for GpuRenderer {
         self.upload.release(&self.shared);
         self.geometry_upload.release(&self.shared);
         self.geometry.release(&self.shared);
-        self.layer_targets.release_all(&self.shared);
+        self.layer_targets.release_idle(&self.shared);
         self.atlas_uploads.release(&self.shared);
         let _ = self.shared.release(self.persist.handle);
     }
@@ -639,6 +641,7 @@ struct FrameRecorder<'a> {
     syncs: &'a mut BufferSyncs,
     buckets: &'a mut OpBuckets,
     palette: &'a mut Option<Arc<crate::render::chain::Palettes>>,
+    layer_ops: &'a mut Option<Arc<[crate::render::layer::LayerOp]>>,
     prime: bool,
 }
 

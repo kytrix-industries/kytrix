@@ -706,6 +706,7 @@ struct LayerRecord {
     target: LayerTarget,
     composite: f32,
     bounds: LogicalRect,
+    origin: LogicalPoint,
     complete: bool,
 }
 
@@ -1068,24 +1069,18 @@ fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usiz
             .get(node.index() as usize)
             .map_or(ChainId::NONE, |slot| slot.chain);
         let effect = context.tree.chains().chain_effect(chain);
-        let Some(bounds) = context.tree.chains().effect_node(effect).map(|effect| {
-            if effect.channel.is_layer() && !effect.target.is_none() {
-                effect
-                    .target
-                    .logical_rect()
-                    .union(effect.content_bounds_local)
-            } else {
-                effect.content_bounds_local
-            }
-        }) else {
+        let Some(node) = context.tree.chains().effect_node(effect) else {
             continue;
         };
+        let bounds = if node.channel.is_layer() && !node.target.is_none() {
+            node.target.logical_rect()
+        } else {
+            node.content_bounds_local.translate(ctx.input.total)
+        };
         if !bounds.is_empty() {
-            context.damage.push_logical(
-                bounds.translate(ctx.input.total),
-                physical_px(1.0),
-                ctx.clip.covering,
-            );
+            context
+                .damage
+                .push_logical(bounds, physical_px(1.0), ctx.clip.covering);
         }
         updates = updates.saturating_add(1);
     }
@@ -1374,7 +1369,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         1.0
     };
     let target = if channel.is_layer() && composite > 0.0 {
-        LayerTarget::bucket(frame.bounds, context.scale)
+        LayerTarget::bucket(frame.bounds.translate(frame.origin), context.scale)
     } else {
         LayerTarget::NONE
     };
@@ -1395,6 +1390,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
             target,
             composite,
             bounds: frame.bounds,
+            origin: frame.origin,
             complete: !frame.baked,
         });
     }
@@ -1502,6 +1498,11 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
     }
     let mut ops = Vec::with_capacity(records.len());
     for (index, record) in records.into_iter().enumerate() {
+        let content_epoch = context
+            .tree
+            .chains()
+            .effect_node(record.effect)
+            .map_or(0, |node| node.content_epoch);
         ops.push(LayerOp {
             effect: record.effect,
             base: record.base,
@@ -1512,6 +1513,8 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             depth: depth[index],
             nested: nested[index],
             bounds: record.bounds,
+            origin: [record.origin.x.value(), record.origin.y.value()],
+            content_epoch,
             complete: record.complete,
             content: std::mem::take(&mut content[index]),
         });
@@ -9700,8 +9703,17 @@ mod tests {
         assert_eq!(layer.nested, 0);
         assert!(!layer.target.is_none(), "Layer 组必须带 target 桶");
         assert!(
-            layer.target.logical_rect().union(layer.bounds) == layer.target.logical_rect(),
-            "桶必须包含组内容包围盒"
+            layer.target.logical_rect().union(layer.absolute_bounds())
+                == layer.target.logical_rect(),
+            "桶必须包含层组的绝对内容包围盒"
+        );
+        assert_eq!(
+            layer.target.origin(),
+            [
+                (layer.absolute_bounds().origin.x.value() / 64.0).floor() * 64.0,
+                (layer.absolute_bounds().origin.y.value() / 64.0).floor() * 64.0
+            ],
+            "target 原点是层组绝对包围盒的 64 px 桶（不是组局部坐标）"
         );
         assert!(
             layer.content[0].translate[0].is_finite() && layer.content[0].translate[1].is_finite()

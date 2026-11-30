@@ -1676,6 +1676,8 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         depth: 0,
         nested: 0,
         bounds,
+        origin: [0.0, 0.0],
+        content_epoch: 0,
         complete: true,
         content: smallvec::SmallVec::from_vec(vec![crate::render::layer::LayerContent {
             chunk: crate::paint::scene::ChunkId::for_test(0, 1),
@@ -1697,11 +1699,9 @@ fn render_layer_composite(
     fill: LayerFill<'_>,
 ) -> super::ReadbackImage {
     let shared = std::sync::Arc::clone(&renderer.shared);
-    renderer.layer_targets.enable();
     renderer
         .layer_targets
-        .sync(&shared, std::slice::from_ref(op))
-        .expect("layer target sync");
+        .sync(&shared, u64::MAX, 1, std::slice::from_ref(op));
     let slot = renderer.stream.acquire_slot();
     assert!(
         renderer
@@ -1836,6 +1836,8 @@ fn render_layer_composite(
             std::slice::from_ref(op),
             scissor,
             true,
+            None,
+            1.0,
         );
         assert_eq!(draws, 1, "单层必须发一个合成 quad");
     }
@@ -2024,6 +2026,8 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         depth: 0,
         nested: 0,
         bounds,
+        origin: [0.0, 0.0],
+        content_epoch: 0,
         complete: true,
         content: chunks
             .iter()
@@ -2052,7 +2056,6 @@ fn the_layer_pass_draws_content_into_the_target_then_composites_at_half_alpha() 
         &[0, 1],
     ))));
     payload.set_layers(Some(std::sync::Arc::from(vec![layer].as_slice())));
-    renderer.layer_targets.enable();
     let mut frame = full_plan((128, 128));
     let mut timings = FrameTimings::new();
     let stats = renderer
@@ -2136,6 +2139,8 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             std::slice::from_ref(&op),
             scissor,
             true,
+            None,
+            1.0,
         );
         assert_eq!(draws, 0, "门禁未启用时不得发合成 quad（回退烘焙）");
     }
@@ -2146,4 +2151,565 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
         [0, 0, 0, 0],
         "禁用路径不得留下任何合成像素"
     );
+}
+
+fn chain_layer_palette(
+    alpha: f32,
+    target: LayerTarget,
+    clip: Option<(LogicalRect, [f32; 4])>,
+) -> (std::sync::Arc<Palettes>, EffectId, ClipId) {
+    use crate::render::chain::{ChainOwn, ChainStore, Channel, ClipNode, EffectNode};
+    let mut chains = ChainStore::new();
+    let clip_chain = clip.map(|(rect, corner_radius)| {
+        chains.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                clip: Some(ClipNode {
+                    parent: ClipId::NONE,
+                    rect,
+                    corner_radius,
+                    flags: 0,
+                }),
+                ..ChainOwn::default()
+            },
+        )
+    });
+    let effect = chains.alloc_effect(EffectNode::new(EffectId::NONE, alpha, 0));
+    chains.extend_chain(
+        ChainId::NONE,
+        ChainOwn {
+            effect: Some(effect),
+            ..ChainOwn::default()
+        },
+    );
+    let clip_id = clip_chain
+        .and_then(|chain| chains.chain_value(chain).map(|chain| chain.clip))
+        .unwrap_or(ClipId::NONE);
+    let _ = chains.set_effect_layer(effect, Channel::Layer, 0, target);
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    (chains.palette_payload(), effect, clip_id)
+}
+
+fn production_layer(
+    effect: EffectId,
+    clip: ClipId,
+    target: LayerTarget,
+    bounds: LogicalRect,
+    origin: [f32; 2],
+    alpha: f32,
+    epoch: u32,
+    complete: bool,
+    chunks: &[crate::paint::scene::ChunkId],
+) -> LayerOp {
+    LayerOp {
+        effect,
+        base: ChainId::NONE,
+        transform: TransformId::NONE,
+        clip,
+        target,
+        composite: alpha,
+        depth: 0,
+        nested: 0,
+        bounds,
+        origin,
+        content_epoch: epoch,
+        complete,
+        content: chunks
+            .iter()
+            .map(|chunk| crate::render::layer::LayerContent {
+                chunk: *chunk,
+                translate: [0.0, 0.0],
+                clips: smallvec::SmallVec::new(),
+            })
+            .collect(),
+    }
+}
+
+fn layer_payload(
+    buffer: &crate::paint::instance::InstanceBuffer,
+    palette: std::sync::Arc<Palettes>,
+    layer: LayerOp,
+) -> FramePayload {
+    let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+    payload.set_palette(Some(palette));
+    payload.set_layers(Some(std::sync::Arc::from(vec![layer].as_slice())));
+    payload
+}
+
+fn submit_frame(
+    renderer: &mut GpuRenderer,
+    index: u32,
+    payload: &FramePayload,
+    plan: FramePlan,
+) -> super::ReadbackImage {
+    let mut frame = plan;
+    let mut timings = FrameTimings::new();
+    renderer
+        .submit_snapshot(
+            FrameIndex::from_raw(index),
+            payload,
+            &mut frame,
+            &mut timings,
+        )
+        .expect("submit layer frame");
+    renderer.readback().expect("readback layer frame")
+}
+
+#[test]
+fn a_layer_bucket_is_anchored_to_the_absolute_page_origin() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((256, 128)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(128.0), px(0.0), px(32.0), px(32.0)),
+            Color::WHITE,
+        )
+    ));
+    scene.set_order(&[chunk]);
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(128.0), px(0.0), px(32.0), px(32.0)),
+        DevicePixelRatio::ONE,
+    );
+    assert_eq!(target.origin(), [128.0, 0.0], "桶原点必须是绝对页坐标");
+    assert_eq!(target.physical_origin(), [128, 0]);
+    let (palette, effect, clip) = chain_layer_palette(1.0, target, None);
+    assert!(scene.set_chunk_effect(chunk, effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = production_layer(
+        effect,
+        clip,
+        target,
+        LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+        [128.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, palette, layer);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((256, 128)));
+    assert_eq!(
+        pixel(&image, 256, 144, 16),
+        [255, 255, 255, 255],
+        "层内容必须落在绝对位置 128..160（组局部原点 0 只用于内容编码）"
+    );
+    assert_eq!(
+        pixel(&image, 256, 16, 16),
+        [0, 0, 0, 0],
+        "组局部原点位置不得出现层内容：target 原点必须是绝对页坐标"
+    );
+    assert_eq!(
+        pixel(&image, 256, 200, 16),
+        [0, 0, 0, 0],
+        "绝对桶右边界之外不得被合成 quad 触碰"
+    );
+}
+
+#[test]
+fn a_layer_composite_applies_its_clip_once_with_rounded_aa() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+            Color::WHITE,
+        )
+    ));
+    scene.set_order(&[chunk]);
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        DevicePixelRatio::ONE,
+    );
+    let rounded = chain_layer_palette(
+        1.0,
+        target,
+        Some((
+            LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+            [8.0; 4],
+        )),
+    );
+    assert!(scene.set_chunk_effect(chunk, rounded.1.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = production_layer(
+        rounded.1,
+        rounded.2,
+        target,
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        [0.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, rounded.0, layer);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
+    assert_eq!(
+        pixel(&image, 128, 16, 16),
+        [255, 255, 255, 255],
+        "圆角 clip 内部必须保留层内容"
+    );
+    assert_eq!(
+        pixel(&image, 128, 40, 16),
+        [0, 0, 0, 0],
+        "层组 clip 之外必须被裁掉（clip 只在合成施加一次）"
+    );
+    assert_eq!(
+        pixel(&image, 128, 1, 1),
+        [0, 0, 0, 0],
+        "圆角外角必须由合成 PS 的 sd_rounded_rect AA 裁掉"
+    );
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let square = chain_layer_palette(
+        1.0,
+        target,
+        Some((
+            LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+            [0.0; 4],
+        )),
+    );
+    let layer = production_layer(
+        square.1,
+        square.2,
+        target,
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        [0.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, square.0, layer);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
+    assert_eq!(
+        pixel(&image, 128, 1, 1),
+        [255, 255, 255, 255],
+        "矩形 clip 不得有圆角 AA（kind=rect 走整数像素判定）"
+    );
+}
+
+#[test]
+fn an_alpha_animation_reuses_the_cached_layer_content() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+            Color::WHITE,
+        )
+    ));
+    scene.set_order(&[chunk]);
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        DevicePixelRatio::ONE,
+    );
+    let (palette, effect, clip) = chain_layer_palette(0.5, target, None);
+    assert!(scene.set_chunk_effect(chunk, effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+    let first = production_layer(
+        effect,
+        clip,
+        target,
+        bounds,
+        [0.0, 0.0],
+        0.5,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), first);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    assert!(
+        (127..=129).contains(&pixel(&image, 64, 16, 16)[3]),
+        "α=0.5 合成后必须约为 0.5，实际 {:?}",
+        pixel(&image, 64, 16, 16)
+    );
+    assert_eq!(renderer.layer_targets.content_draws(), 1);
+    let second = production_layer(
+        effect,
+        clip,
+        target,
+        bounds,
+        [0.0, 0.0],
+        0.25,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), second);
+    let image = submit_frame(&mut renderer, 2, &payload, full_plan((64, 64)));
+    assert!(
+        (63..=65).contains(&pixel(&image, 64, 16, 16)[3]),
+        "α 动画必须只改合成 quad（0.25），实际 {:?}",
+        pixel(&image, 64, 16, 16)
+    );
+    assert_eq!(
+        renderer.layer_targets.content_draws(),
+        1,
+        "α 动画不得重画层内容（缓存命中）"
+    );
+    assert_eq!(renderer.layer_targets.content_reuses(), 1);
+    let damage = DeviceRect::new(dp(0), dp(0), dp(16), dp(64));
+    let third = production_layer(
+        effect,
+        clip,
+        target,
+        bounds,
+        [0.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, palette, third);
+    let image = submit_frame(
+        &mut renderer,
+        3,
+        &payload,
+        partial_plan(&[damage], (64, 64)),
+    );
+    assert_eq!(
+        pixel(&image, 64, 8, 16),
+        [255, 255, 255, 255],
+        "增量帧必须按 damage 重新合成已有 target（α=1 覆盖旧像素）"
+    );
+    assert_eq!(
+        pixel(&image, 64, 24, 16)[3],
+        64,
+        "damage 之外的像素不得被增量帧的合成 quad 触碰"
+    );
+    assert_eq!(renderer.layer_targets.content_reuses(), 2);
+}
+
+#[test]
+fn a_dirty_layer_content_epoch_redraws_the_cached_target() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+            Color::WHITE,
+        )
+    ));
+    scene.set_order(&[chunk]);
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        DevicePixelRatio::ONE,
+    );
+    let (palette, effect, clip) = chain_layer_palette(1.0, target, None);
+    assert!(scene.set_chunk_effect(chunk, effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+    let first = production_layer(
+        effect,
+        clip,
+        target,
+        bounds,
+        [0.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), first);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
+    assert_eq!(pixel(&image, 64, 16, 16), [255, 255, 255, 255]);
+    assert_eq!(renderer.layer_targets.content_draws(), 1);
+    let mut redrawn_scene = ChunkStore::empty();
+    let redrawn = redrawn_scene.new_chunk();
+    assert!(redrawn_scene.push(
+        redrawn,
+        quad(
+            LogicalRect::new(px(32.0), px(32.0), px(32.0), px(32.0)),
+            Color::WHITE,
+        )
+    ));
+    redrawn_scene.set_order(&[redrawn]);
+    assert!(redrawn_scene.set_chunk_effect(redrawn, effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let redrawn_buffer = encode_layer_content(&mut encoder, &redrawn_scene);
+    let dirty = production_layer(
+        effect,
+        clip,
+        target,
+        bounds,
+        [0.0, 0.0],
+        1.0,
+        1,
+        true,
+        &[redrawn],
+    );
+    let payload = layer_payload(redrawn_buffer, palette, dirty);
+    let image = submit_frame(&mut renderer, 2, &payload, full_plan((64, 64)));
+    assert_eq!(
+        renderer.layer_targets.content_draws(),
+        2,
+        "层内容版本变化必须重画 target"
+    );
+    assert_eq!(
+        pixel(&image, 64, 16, 16),
+        [0, 0, 0, 0],
+        "重画必须清掉旧内容（左上角不再有白色）"
+    );
+    assert_eq!(
+        pixel(&image, 64, 40, 40),
+        [255, 255, 255, 255],
+        "新内容必须出现在新位置"
+    );
+}
+
+#[test]
+fn an_incomplete_layer_falls_back_to_baked_per_primitive_alpha() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let scene = overlapping_opaque_quads_scene();
+    let chunks: Vec<_> = scene.order().to_vec();
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        DevicePixelRatio::ONE,
+    );
+    let (palette, effect, clip) = chain_layer_palette(0.5, target, None);
+    let mut scene = scene;
+    for chunk in &chunks {
+        assert!(scene.set_chunk_effect(*chunk, effect.index()));
+    }
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = production_layer(
+        effect,
+        clip,
+        target,
+        LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+        [0.0, 0.0],
+        0.5,
+        0,
+        false,
+        &chunks,
+    );
+    let payload = layer_payload(buffer, palette, layer);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
+    assert!(!renderer.layer_targets.active(), "不完整的层必须回退烘焙");
+    assert_eq!(renderer.layer_targets.content_draws(), 0);
+    let overlap = pixel(&image, 128, 24, 24);
+    assert!(
+        (222..=228).contains(&overlap[0]) && (190..=193).contains(&overlap[3]),
+        "回退路径必须与烘焙逐图元 α 完全一致（0.75 过冲），实际 {overlap:?}"
+    );
+}
+
+#[test]
+fn a_layer_origin_change_escalates_an_incremental_frame_to_full_damage() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+            Color::WHITE,
+        )
+    ));
+    scene.set_order(&[chunk]);
+    let target = LayerTarget::bucket(
+        LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+        DevicePixelRatio::ONE,
+    );
+    let (palette, effect, clip) = chain_layer_palette(1.0, target, None);
+    assert!(scene.set_chunk_effect(chunk, effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
+    let first = production_layer(
+        effect,
+        clip,
+        target,
+        bounds,
+        [0.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[chunk],
+    );
+    let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), first);
+    let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
+    assert_eq!(pixel(&image, 128, 16, 16), [255, 255, 255, 255]);
+    let mut moved_scene = ChunkStore::empty();
+    let moved_chunk = moved_scene.new_chunk();
+    assert!(moved_scene.push(
+        moved_chunk,
+        quad(
+            LogicalRect::new(px(64.0), px(0.0), px(32.0), px(32.0)),
+            Color::WHITE,
+        )
+    ));
+    moved_scene.set_order(&[moved_chunk]);
+    assert!(moved_scene.set_chunk_effect(moved_chunk, effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let moved_buffer = encode_layer_content(&mut encoder, &moved_scene);
+    let moved_target = LayerTarget::bucket(
+        LogicalRect::new(px(64.0), px(0.0), px(32.0), px(32.0)),
+        DevicePixelRatio::ONE,
+    );
+    assert_eq!(moved_target.physical_origin(), [64, 0]);
+    let moved = production_layer(
+        effect,
+        clip,
+        moved_target,
+        bounds,
+        [64.0, 0.0],
+        1.0,
+        0,
+        true,
+        &[moved_chunk],
+    );
+    let payload = layer_payload(moved_buffer, palette, moved);
+    let damage = DeviceRect::new(dp(64), dp(0), dp(96), dp(32));
+    let image = submit_frame(
+        &mut renderer,
+        2,
+        &payload,
+        partial_plan(&[damage], (128, 128)),
+    );
+    assert_eq!(
+        pixel(&image, 128, 16, 16),
+        [0, 0, 0, 0],
+        "target 原点变化必须重建旧位置（合成 quad 绝对 bounds 旧∪新）"
+    );
+    assert_eq!(
+        pixel(&image, 128, 80, 16),
+        [255, 255, 255, 255],
+        "原点变化后内容必须出现在新位置"
+    );
+    assert_eq!(renderer.layer_targets.content_draws(), 2);
 }

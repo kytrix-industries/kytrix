@@ -439,15 +439,16 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 
 | 逻辑资源 | D3D12 | 说明 |
 |---|---|---|
-| `layer`（32 B） | root constants `b1`（8 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 逻辑物理像素的目的矩形；`params.x = α_composite` |
+| `layer`（64 B） | root constants `b1`（16 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, translate_x, translate_y, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)` |
 | layer target（BGRA8 sRGB，1 层） | SRV `t7`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t7)` |
 | 投影 | root constants `b0`（既有 28 DWORD） | 只读 `frame.viewport`，`to_ndc` 与 uber-quad 同一份数学 |
 
 * 拓扑 `TriangleStrip`、4 顶点、`cull = NONE`、无 index 缓冲、无深度/模板、MSAA 关闭，RT 格式与主 pass 相同（`B8G8R8A8_UNORM_SRGB`）。
 * **UV V=0 在 target 顶部**：`uv = corner`，`corner.y = 0` 是目的矩形上边；纹理原点左上、v 向下，**采样处只翻一次、shader 内不二次翻转**。
 * **α 只乘一次**：`out = apply_gamma(texel * layer.params.x)`；层内容在层 pass 里已按组内 α 预乘，合成 quad 不再施加层内或逐 chunk 的量。
-* **采样不乘 `color0`、不做圆角几何**：圆角 AA 由 `ClipPalette` 的单条 `ClipItem` 在合成 PS 施加；本阶段（单层、`depth=0/nested=0`）只做矩形合成。
-* 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；目的矩形直接等于该物理区（1:1 采样，无额外缩放）。
+* **采样不乘 `color0`、不做圆角几何**：圆角 AA 由 `ClipPalette` 的单条 `ClipItem`（`layer.clip`）在合成 PS 施加**一次**；`clip_kind = 0` 无裁剪 / `1` 矩形 / `2` 圆角（`aa_coverage(sd_rounded_rect)`），层组自身的 clip 只在这里出现。
+* **transform 只施加一次**：目的矩形 = `rect + params.yz`，`params.yz` = `TransformPalette[layer.transform] × dpr`（层链自身累积平移，不含层内 chunk 的量）。
+* 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；`bucket` 是**层组绝对设备 bounds** 的 64 px 逻辑桶，目的矩形直接等于该物理区（1:1 采样，无额外缩放）。
 
 ## 8. 图集采样
 

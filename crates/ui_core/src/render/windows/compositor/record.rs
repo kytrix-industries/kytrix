@@ -41,7 +41,7 @@ use crate::{
             device::{AtlasRebuildOutcome, SharedGpu},
             diagnostics,
             hresult::PresentOutcome,
-            layer::{LayerTargets, single_layer_draw},
+            layer::{LayerContentKey, LayerTargets, single_layer_draw},
             pipeline::{GeometryRegistry, LAYER_UNIFORM_DWORDS, Pipeline, SrvHeap},
             swapchain::Swapchain,
         },
@@ -105,6 +105,7 @@ pub(super) fn prime_detached(
             syncs: &mut syncs,
             buckets: &mut buckets,
             palette: &mut renderer.palette,
+            layer_ops: &mut renderer.layer_ops,
             prime: true,
         };
         recorder.record(slot, &payload, &mut frame, &mut timings, Instant::now())?
@@ -260,6 +261,7 @@ fn record_and_submit(
             syncs: &mut renderer.buffer_syncs,
             buckets: &mut renderer.op_buckets,
             palette: &mut renderer.palette,
+            layer_ops: &mut renderer.layer_ops,
             prime: false,
         };
         recorder.record(slot, payload, frame, timings, frame_started)
@@ -315,9 +317,15 @@ pub(super) fn record(
     if let Some(palette) = payload.palette() {
         *recorder.palette = Some(Arc::clone(palette));
     }
+    if let Some(layers) = payload.layers() {
+        *recorder.layer_ops = if layers.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(layers))
+        };
+    }
     let palette = recorder.palette.as_deref();
-    let layers: &[crate::render::layer::LayerOp] =
-        payload.layers().map_or(&[], |layers| layers.as_ref());
+    let layers: &[LayerOp] = recorder.layer_ops.as_deref().unwrap_or(&[]);
 
     timings.push(GpuTimerSample {
         section: Section::Upload,
@@ -336,20 +344,43 @@ pub(super) fn record(
         "FramePlan::fresh must be derived from TargetState (R08-11)"
     );
     let damage = clamp_damage(frame.present_dirty().as_ref(), content);
-    let draw = if plan::requires_full_draw(*frame, damage.as_ref()) {
+    let mut draw = if plan::requires_full_draw(*frame, damage.as_ref()) {
         plan::frame_draw(*recorder.target, Plan::Full, recorder.swapchain.is_some())
     } else {
         plan::frame_draw(*recorder.target, frame.plan(), recorder.swapchain.is_some())
     };
-    let full_frame = matches!(draw, FrameDraw::Full | FrameDraw::Direct);
-    let layer_draw = single_layer_draw(layers, palette, payload.ops()).filter(|_| full_frame);
-    let layers_active = match layer_draw {
-        Some(_) => recorder.layer_targets.sync(recorder.shared, layers)?,
+    let completed = recorder.stream.completed_value();
+    let signal = slot.signal_value;
+    let layer_draw = single_layer_draw(layers, palette, payload.ops());
+    let mut layer_pass = match layer_draw {
+        Some(_) => recorder
+            .layer_targets
+            .sync(recorder.shared, completed, signal, layers),
         None => {
-            recorder.layer_targets.release_all(recorder.shared);
+            recorder.layer_targets.release_all(recorder.shared, signal);
             false
         }
     };
+    let layer_content_key = match (layer_pass, layer_draw) {
+        (true, Some(layer)) => Some(LayerContentKey::of(
+            layer,
+            recorder.scale,
+            layer_scroll_signature(layer, palette, payload),
+        )),
+        _ => None,
+    };
+    let layer_content_redraw = match (layer_draw, layer_content_key) {
+        (Some(layer), Some(key)) => Some((layer.target, key)),
+        _ => None,
+    };
+    if let Some((target, key)) = layer_content_redraw
+        && matches!(draw, FrameDraw::Incremental)
+        && recorder
+            .layer_targets
+            .content_needs_full_damage(target, key)
+    {
+        draw = plan::frame_draw(*recorder.target, Plan::Full, recorder.swapchain.is_some());
+    }
     let scissor_whole = RECT {
         left: 0,
         top: 0,
@@ -357,7 +388,7 @@ pub(super) fn record(
         bottom: content.1 as i32,
     };
     let mut draw_calls = 0u32;
-    let layer_content_draws: u32;
+    let mut layer_content_draws = 0u32;
     let atlas_retired: Vec<GpuResourceHandle>;
     let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
     if !recorder.prime {
@@ -390,28 +421,35 @@ pub(super) fn record(
                 &mut geometry_retired,
             )?;
         }
-        let layer_draws = match layer_draw {
-            Some(layer) if layers_active => begin_layer_passes(
-                LayerPass {
-                    list,
-                    pipeline: recorder.pipeline,
-                    srv_heap,
-                    descriptors: recorder.descriptors.base(),
-                    atlas_generation: recorder.shared.atlas_generation(),
-                    shared: recorder.shared,
-                    layer_targets: recorder.layer_targets,
-                    geometry: recorder.geometry,
-                    palette,
-                    scale: recorder.scale,
-                    slot: slot.index,
-                },
-                payload,
-                layer,
-            ),
-            _ => None,
-        };
-        let layer_pass = layer_draws.is_some();
-        layer_content_draws = layer_draws.unwrap_or(0);
+        if let (Some(layer), Some((target, key))) = (layer_draw, layer_content_redraw) {
+            let needs_content = recorder.layer_targets.needs_content(target, key);
+            if needs_content {
+                let draws = draw_layer_content(
+                    LayerContentPass {
+                        list,
+                        pipeline: recorder.pipeline,
+                        srv_heap,
+                        descriptors: recorder.descriptors.base(),
+                        atlas_generation: recorder.shared.atlas_generation(),
+                        shared: recorder.shared,
+                        layer_targets: recorder.layer_targets,
+                        geometry: recorder.geometry,
+                        palette,
+                        scale: recorder.scale,
+                        slot: slot.index,
+                    },
+                    payload,
+                    layer,
+                );
+                layer_pass = draws.is_some();
+                layer_content_draws = draws.unwrap_or(0);
+                if layer_pass {
+                    recorder.layer_targets.note_content_drawn(target, key);
+                }
+            } else {
+                recorder.layer_targets.note_content_reused();
+            }
+        }
         let main_view = if layer_pass {
             DrawView::unlayered()
         } else {
@@ -467,6 +505,8 @@ pub(super) fn record(
                     layers,
                     scissor_whole,
                     layer_pass,
+                    palette,
+                    recorder.scale,
                 ));
                 transition(
                     list,
@@ -526,6 +566,8 @@ pub(super) fn record(
                     layers,
                     scissor_whole,
                     layer_pass,
+                    palette,
+                    recorder.scale,
                 ));
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
@@ -593,6 +635,8 @@ pub(super) fn record(
                         layers,
                         scissor,
                         layer_pass,
+                        palette,
+                        recorder.scale,
                     ));
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
@@ -1062,7 +1106,7 @@ impl DrawView {
     }
 }
 
-pub(super) struct LayerPass<'a> {
+pub(super) struct LayerContentPass<'a> {
     pub list: &'a ID3D12GraphicsCommandList,
     pub pipeline: &'a Pipeline,
     pub srv_heap: &'a SrvHeap,
@@ -1076,8 +1120,8 @@ pub(super) struct LayerPass<'a> {
     pub slot: usize,
 }
 
-pub(super) fn begin_layer_passes(
-    pass: LayerPass<'_>,
+pub(super) fn draw_layer_content(
+    pass: LayerContentPass<'_>,
     payload: &FramePayload,
     layer: &LayerOp,
 ) -> Option<u32> {
@@ -1143,6 +1187,37 @@ pub(super) fn begin_layer_passes(
     .map(|(draws, _)| draws)
 }
 
+fn layer_scroll_signature(
+    layer: &LayerOp,
+    palette: Option<&Palettes>,
+    payload: &FramePayload,
+) -> u64 {
+    let Some(palette) = palette else {
+        return 0;
+    };
+    let id = layer.effect.index().saturating_add(1);
+    let scroll = payload.scroll();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut hashed = false;
+    for op in payload.ops() {
+        if palette.layer_of(op.effect()) != id {
+            continue;
+        }
+        hashed = true;
+        hash ^= u64::from(op.scroll());
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let offset = scroll
+            .get(op.scroll() as usize)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        for value in offset {
+            hash ^= u64::from(value.to_bits());
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    if hashed { hash } else { 0 }
+}
+
 pub(super) fn draw_layer_composites(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
@@ -1152,6 +1227,8 @@ pub(super) fn draw_layer_composites(
     layers: &[LayerOp],
     scissor: RECT,
     active: bool,
+    palette: Option<&Palettes>,
+    scale: f32,
 ) -> u32 {
     if !active || !layer_targets.active() || layers.is_empty() {
         return 0;
@@ -1171,17 +1248,56 @@ pub(super) fn draw_layer_composites(
         let Some(srv) = layer_targets.srv(shared, layer.target) else {
             continue;
         };
+        let bounds = layer.absolute_bounds();
+        let bounds_px = [
+            (bounds.origin.x.value() * scale).floor() as i32,
+            (bounds.origin.y.value() * scale).floor() as i32,
+            ((bounds.origin.x.value() + bounds.size.width.value()) * scale).ceil() as i32,
+            ((bounds.origin.y.value() + bounds.size.height.value()) * scale).ceil() as i32,
+        ];
+        if bounds_px[0] >= scissor.right
+            || bounds_px[1] >= scissor.bottom
+            || bounds_px[2] <= scissor.left
+            || bounds_px[3] <= scissor.top
+        {
+            continue;
+        }
         let x0 = origin[0] as f32;
         let y0 = origin[1] as f32;
+        let [tx, ty] = palette.map_or([0.0, 0.0], |palette| palette.transform(layer.transform));
+        let clip = palette.map(|palette| palette.clip(layer.clip));
+        let (kind, clip_rect, clip_radius) = match clip {
+            Some(item) if !item.is_unbounded() => {
+                let rounded = item.kind() != 0;
+                (
+                    if rounded { 2.0 } else { 1.0 },
+                    item.rect,
+                    if rounded {
+                        item.corner_radius
+                    } else {
+                        [0.0; 4]
+                    },
+                )
+            }
+            _ => (0.0, [0.0; 4], [0.0; 4]),
+        };
         let words: [f32; LAYER_UNIFORM_DWORDS as usize] = [
             x0,
             y0,
             x0 + size[0] as f32,
             y0 + size[1] as f32,
             layer.composite,
-            0.0,
-            0.0,
-            0.0,
+            tx * scale,
+            ty * scale,
+            kind,
+            clip_rect[0],
+            clip_rect[1],
+            clip_rect[2],
+            clip_rect[3],
+            clip_radius[0],
+            clip_radius[1],
+            clip_radius[2],
+            clip_radius[3],
         ];
         unsafe {
             if !bound {
