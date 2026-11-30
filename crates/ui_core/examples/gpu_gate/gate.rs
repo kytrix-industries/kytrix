@@ -29,6 +29,7 @@ const MAX_MEASURED_FRAMES: u32 = 600;
 const INSTANCE_BYTES: u32 = 128;
 const CLIP_ENTRY_BYTES: u32 = 48;
 const MAX_CLIP_ITEMS: u32 = 9;
+const CLIP_SINGLE_ITEMS: u32 = 1;
 const CLIP_SENTINEL_ENTRIES: u32 = 1;
 const SOLID_BYTES_PX: u32 = 8;
 const SOLID_REGRESSION_PERMILLE: u64 = 1100;
@@ -81,15 +82,17 @@ enum GateVariant {
     Rounded,
     Shadow,
     Clip,
+    ClipSingle,
 }
 
 impl GateVariant {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Solid,
         Self::Quad,
         Self::Rounded,
         Self::Shadow,
         Self::Clip,
+        Self::ClipSingle,
     ];
 
     const fn name(self) -> &'static str {
@@ -99,12 +102,14 @@ impl GateVariant {
             Self::Rounded => "rounded",
             Self::Shadow => "shadow",
             Self::Clip => "clip",
+            Self::ClipSingle => "clip_single",
         }
     }
 
     const fn clip_items(self) -> u32 {
         match self {
             Self::Clip => MAX_CLIP_ITEMS,
+            Self::ClipSingle => CLIP_SINGLE_ITEMS,
             Self::Solid | Self::Quad | Self::Rounded | Self::Shadow => 0,
         }
     }
@@ -116,7 +121,7 @@ impl GateVariant {
     const fn bytes_px(self) -> u32 {
         match self {
             Self::Solid => SOLID_BYTES_PX,
-            Self::Quad | Self::Rounded | Self::Shadow | Self::Clip => {
+            Self::Quad | Self::Rounded | Self::Shadow | Self::Clip | Self::ClipSingle => {
                 INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
             }
         }
@@ -129,6 +134,8 @@ struct Observation {
     draw_calls: Option<u32>,
     instances: Option<u32>,
     solid_draws: Option<u32>,
+    clip_draws: Option<u32>,
+    clip_baked_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
     clip_entries: Option<u32>,
 }
@@ -219,6 +226,15 @@ enum GateError {
     },
     #[error("clip 变体拿不到 clip 条目观测（render 统计为 null）：无法断言真实链 {expected} 项")]
     ClipObservationUnavailable { expected: u32 },
+    #[error(
+        "场景 `{scenario}` 的 clip 路径统计不符：期望 {expected}，实测 clip_draws={clip_draws:?} clip_baked_draws={clip_baked_draws:?}"
+    )]
+    ClipPathMismatch {
+        scenario: SmolStr,
+        expected: &'static str,
+        clip_draws: Option<u32>,
+        clip_baked_draws: Option<u32>,
+    },
     #[error("Canvas 拒绝了第 {depth} 层圆角 clip")]
     ClipPushRejected { depth: u32 },
     #[error(
@@ -368,17 +384,23 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "E15 WARP 相对门禁：每个 overdraw 档 solid 的 gpu_ns_p50 必须 ≤1.1× quad（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
             .to_owned(),
-        "fill sweep 变体集新增 solid（5 变体 × 4 overdraw = 20 组），P0 基线 JSON 的 gpu 段需要重录后才能由 --step bench 逐记录比较"
+        "fill sweep 变体集为 6 个有限变体（solid / quad / rounded / shadow / clip / clip_single）× 4 overdraw = 24 组；P0 基线 JSON 的 gpu 段需要重录后才能由 --step bench 逐记录比较"
             .to_owned(),
         "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
             .to_owned(),
-        "clip 变体断言上传 clip 条目 >= sentinel 1 + 真实链 9（container clip 1 + canvas clip 8）；P3c-1b 起可预合成的 clip 状态会额外驻留单条条目，因此只对下界断言，链深仍由编码器 self_check 精确看守"
+        "clip 变体断言上传 clip 条目 == sentinel 1 + 真实链 9（container clip 1 + canvas clip 8）= 10；clip_single 变体断言 == sentinel 1 + 单条预合成 1 = 2。两者都是精确相等（!= 即红），不再接受额外驻留条目（P1-2 删除了 push_clip 的 eager 孤儿条目）"
+            .to_owned(),
+        "clip 路径统计与条目数联合断言：clip 变体必须 clip_draws=0 且 clip_baked_draws>=1（多圆角嵌套走 ClipBaked 逐条链），clip_single 必须 clip_draws>=1 且 clip_baked_draws=0（单条预合成走 quad_clip PSO）"
+            .to_owned(),
+        "clip_single 是单条预合成 clip 的独立计时档：container 的 Bounds clip + 1 条圆角 canvas clip 合成为 1 条 ClipEntry（48 B），片元只读 1 条；clip 档是 9 链 ClipBaked（最坏 560 B/px）。两档同一 4K 覆盖面积，用于把「48 B 通道 vs 432 B 通道」的差异单独计时"
+            .to_owned(),
+        "平台轴：P3c-1 只在 Windows/D3D12 启用 solid 与 quad_clip PSO；mac/Linux 的三端同批顺延 P6a，rounded/shadow 的插值器化变体顺延 P5（AD-054）。本 example 只测 Windows/D3D12 + WARP"
             .to_owned(),
         "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
             .to_owned(),
         "instances 断言 == overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：三者都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
             .to_owned(),
-        "--frames 默认 30；WARP 上 20 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
+        "--frames 默认 30；WARP 上 24 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
             .to_owned(),
         "adapter=warp 的 gpu_ns 只作同一 WARP 适配器/同一机器上的相对自比：跨机器、跨驱动不可比，P0 不对 WARP 绝对值设 ±10% 门禁（绝对值只对 hardware 适配器有意义）"
             .to_owned(),
@@ -422,6 +444,7 @@ fn measure(
     measured_frames: u32,
 ) -> Result<GateRecord, GateError> {
     ui_core::perf::gate::set_solid_fast_path(variant.uses_solid_fast_path());
+    ui_core::perf::gate::request_clip_table_reset();
     build_scene(app, window, variant, overdraw)?;
     for _ in 0..WARMUP_FRAMES {
         commit_frame(app, window)?;
@@ -473,18 +496,37 @@ fn measure(
             observed: last.draw_calls,
         });
     }
-    if variant == GateVariant::Clip {
+    if matches!(variant, GateVariant::Clip | GateVariant::ClipSingle) {
         let expected = variant.clip_items();
         let total = expected + CLIP_SENTINEL_ENTRIES;
         let observed = last
             .clip_entries
             .ok_or(GateError::ClipObservationUnavailable { expected })?;
-        if observed < total {
+        if observed != total {
             return Err(GateError::ClipChainMismatch {
                 observed,
                 expected,
                 sentinel: CLIP_SENTINEL_ENTRIES,
                 total,
+            });
+        }
+        let (expected_path, path_ok) = match variant {
+            GateVariant::Clip => (
+                "ClipBaked 逐条链（clip_draws=0、clip_baked_draws>=1）",
+                last.clip_draws == Some(0) && last.clip_baked_draws.is_some_and(|baked| baked >= 1),
+            ),
+            GateVariant::ClipSingle => (
+                "单条预合成（clip_draws>=1、clip_baked_draws=0）",
+                last.clip_draws.is_some_and(|draws| draws >= 1) && last.clip_baked_draws == Some(0),
+            ),
+            _ => unreachable!("非 clip 变体不进入路径断言"),
+        };
+        if !path_ok {
+            return Err(GateError::ClipPathMismatch {
+                scenario: name,
+                expected: expected_path,
+                clip_draws: last.clip_draws,
+                clip_baked_draws: last.clip_baked_draws,
             });
         }
     }
@@ -538,6 +580,8 @@ fn observe(app: &App, window: WindowId) -> Observation {
         draw_calls: profile.draw_calls,
         instances: profile.instances,
         solid_draws: profile.solid_draws,
+        clip_draws: profile.clip_draws,
+        clip_baked_draws: profile.clip_baked_draws,
         uploaded_bytes: profile
             .instance_bytes_uploaded
             .zip(profile.geometry_uploaded_bytes)
@@ -638,6 +682,38 @@ fn build_scene(
                 for _ in 0..inner {
                     let _ = canvas.pop_clip();
                 }
+                NodeBuilder::canvas(canvas)
+                    .layout_override(full)
+                    .build(tree, container)
+                    .map_err(GateError::Engine)?;
+            }
+        }
+        GateVariant::ClipSingle => {
+            let mut style = StyleBuilder::new()
+                .size(VIEWPORT.width, VIEWPORT.height)
+                .build();
+            style.clip = Clip::Bounds;
+            let container = NodeBuilder::boxed()
+                .style(style)
+                .build(tree, root)
+                .map_err(GateError::Engine)?;
+            for _ in 0..overdraw {
+                let mut canvas = Canvas::new(full);
+                if !canvas.push_clip(ClipRect {
+                    rect: full,
+                    corner_radius: [px(ROUND_RADIUS); 4],
+                }) {
+                    return Err(GateError::ClipPushRejected { depth: 0 });
+                }
+                canvas.push_quad(Quad {
+                    bounds: full,
+                    corner_radius: [px(ROUND_RADIUS); 4],
+                    paint: QuadPaint::Solid {
+                        fill: Color::WHITE,
+                        border: None,
+                    },
+                });
+                let _ = canvas.pop_clip();
                 NodeBuilder::canvas(canvas)
                     .layout_override(full)
                     .build(tree, container)

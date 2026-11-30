@@ -377,6 +377,17 @@ fn clip_precompose() -> bool {
     }
 }
 
+fn clip_table_reset_requested() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::take_clip_table_reset()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        false
+    }
+}
+
 fn run_bounds(instances: &[GpuPrimitive]) -> DeviceRect {
     instances
         .iter()
@@ -1011,7 +1022,6 @@ fn write_glyph_arenas(
 struct RoundedClip {
     rect: [f32; 4],
     corner_radius: [f32; 4],
-    entry: ClipChainId,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1022,13 +1032,18 @@ struct ComposedClip {
     approximate: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct BuiltChain {
+    head: Option<ClipChainId>,
+    depth: usize,
+}
+
 #[derive(Clone, Debug)]
 struct ClipState {
     rect_aabb: [f32; 4],
     has_rect: bool,
-    rect_entry: Option<ClipChainId>,
     rounded: SmallVec<[RoundedClip; 8]>,
-    composed: Option<ClipChainId>,
+    chain: BuiltChain,
     pending: bool,
 }
 
@@ -1037,34 +1052,22 @@ impl ClipState {
         Self {
             rect_aabb: [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
             has_rect: false,
-            rect_entry: None,
             rounded: SmallVec::new(),
-            composed: None,
+            chain: BuiltChain::default(),
             pending: true,
         }
     }
 
     fn depth(&self) -> usize {
-        self.rounded.len() + usize::from(self.rect_entry.is_some())
-    }
-
-    fn top(&self) -> Option<ClipChainId> {
-        self.rounded
-            .last()
-            .map(|clip| clip.entry)
-            .or(self.rect_entry)
+        self.rounded.len() + usize::from(self.has_rect)
     }
 
     fn chain_head(&self) -> Option<ClipChainId> {
-        self.composed.or_else(|| self.top())
+        self.chain.head
     }
 
     fn chain_depth(&self) -> usize {
-        if self.composed.is_some() {
-            usize::from(CLIP_SINGLE_ITEM_DEPTH as u8)
-        } else {
-            self.depth()
-        }
+        self.chain.depth
     }
 
     fn duplicate_rounded(&self, rect: [f32; 4], corner_radius: [f32; 4]) -> bool {
@@ -1321,7 +1324,9 @@ impl InstanceEncoder {
         self.written_bytes = 0;
         self.scanned_chunks = 0;
         self.colors.clear();
-        let reset = self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT;
+        let forced_reset = clip_table_reset_requested();
+        let reset =
+            forced_reset || self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT;
         if reset {
             self.buffer.reset();
             self.chains.clear();
@@ -2493,12 +2498,9 @@ impl SegmentEncoder<'_> {
             };
             self.state.has_rect = true;
         } else if !self.state.duplicate_rounded(rect, radii) {
-            let parent = self.state.top();
-            let entry = self.chain_entry(parent, ClipKind::Rounded, rect, radii, false);
             self.state.rounded.push(RoundedClip {
                 rect,
                 corner_radius: radii,
-                entry,
             });
         }
         self.state.pending = true;
@@ -2537,7 +2539,10 @@ impl SegmentEncoder<'_> {
                 composed.corner_radius,
                 composed.approximate,
             );
-            self.state.composed = Some(entry);
+            self.state.chain = BuiltChain {
+                head: Some(entry),
+                depth: usize::from(CLIP_SINGLE_ITEM_DEPTH as u8),
+            };
             return;
         }
         let rect_entry = if self.state.has_rect {
@@ -2550,18 +2555,18 @@ impl SegmentEncoder<'_> {
         } else {
             None
         };
-        self.state.rect_entry = rect_entry;
         let mut parent = rect_entry;
         for index in 0..self.state.rounded.len() {
             let (rect, radii) = {
                 let clip = &self.state.rounded[index];
                 (clip.rect, clip.corner_radius)
             };
-            let entry = self.chain_entry(parent, ClipKind::Rounded, rect, radii, false);
-            self.state.rounded[index].entry = entry;
-            parent = Some(entry);
+            parent = Some(self.chain_entry(parent, ClipKind::Rounded, rect, radii, false));
         }
-        self.state.composed = None;
+        self.state.chain = BuiltChain {
+            head: parent,
+            depth: self.state.rounded.len() + usize::from(self.state.has_rect),
+        };
     }
 
     fn chain_entry(
@@ -3125,6 +3130,99 @@ mod tests {
         assert_eq!(instance.params1[3], 2.0, "多层圆角走 ClipBaked 逐条链");
         let head = buffer.clips[instance.params1[0] as usize];
         assert!(head.parent.is_some(), "ClipBaked 链必须保留父项");
+    }
+
+    #[test]
+    fn the_e15_nine_item_chain_uploads_only_sentinel_plus_live_entries() {
+        let mut canvas = Canvas::new(rect(0.0, 0.0, 64.0, 64.0));
+        for depth in 0..8 {
+            assert!(canvas.push_clip(ClipRect {
+                rect: rect(0.0, 0.0, 64.0, 64.0),
+                corner_radius: [px(2.0 + depth as f32); 4],
+            }));
+        }
+        canvas.push_quad(Quad {
+            bounds: rect(0.0, 0.0, 64.0, 64.0),
+            corner_radius: [px(0.0); 4],
+            paint: solid(),
+        });
+        for _ in 0..8 {
+            assert!(canvas.pop_clip());
+        }
+        let scene = scene_with(|scene, chunk| {
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(0.0, 0.0, 64.0, 64.0),
+                    corner_radius: [px(0.0); 4],
+                },
+            );
+            assert!(scene.push(
+                chunk,
+                Primitive::Canvas(CanvasDraw::new(std::sync::Arc::new(canvas)))
+            ));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+        });
+        let buffer = encode(&scene);
+        let instance = buffer.instances[0];
+        assert_eq!(instance.params1[3], 9.0, "容器矩形 + 8 层圆角 = 9 项链");
+        assert_eq!(
+            buffer.clips.len(),
+            10,
+            "E15 的 9 项链只允许哨兵 + 9 条活条目（push_clip 不得预建孤儿条目）"
+        );
+        let mut depth = 0usize;
+        let mut cursor = Some(ClipChainId(instance.params1[0] as u32));
+        while let Some(id) = cursor {
+            depth += 1;
+            cursor = buffer.clips[id.index()].parent;
+        }
+        assert_eq!(depth, 9, "表里的 9 条活条目必须真的挂在实例的 clip 链上");
+    }
+
+    #[test]
+    fn a_rounded_corner_snapped_within_one_pixel_is_marked_approximate() {
+        let scene = scene_with(|scene, chunk| {
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(0.0, 0.0, 200.0, 200.0),
+                    corner_radius: [px(20.0); 4],
+                },
+            );
+            push_clip(
+                scene,
+                chunk,
+                ClipRect {
+                    rect: rect(19.0, 19.0, 162.0, 162.0),
+                    corner_radius: [px(0.0); 4],
+                },
+            );
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+        });
+        let buffer = encode_at(&scene, 1.0);
+        let instance = buffer.instances[0];
+        assert_eq!(instance.params1[3], 1.0, "四角吸附后是单条预合成");
+        let head = ClipChainId(instance.params1[0] as u32);
+        let entry = buffer.clips[head.index()];
+        assert_eq!(entry.kind, ClipKind::Rect, "四角都吸附成直角 scissor");
+        assert_eq!(entry.rect, [19.0, 19.0, 162.0, 162.0]);
+        assert_eq!(entry.parent, None);
+        assert!(
+            entry.is_approximate(),
+            "r - min(dx, dy) = 20 - 19 = 1 px 必须标 rounded_approximate"
+        );
+        let mut uploaded = Vec::new();
+        buffer.write_clips_gpu(&mut uploaded);
+        assert_eq!(
+            uploaded[head.index()].meta[2],
+            super::CLIP_FLAG_ROUNDED_APPROXIMATE,
+            "预合成标记必须真正写进 ClipEntry.meta.z"
+        );
     }
 
     #[test]
@@ -5490,7 +5588,8 @@ mod tests {
     fn clip_state_depth_counts_the_merged_rect_once() {
         let state = ClipState::unbounded();
         assert_eq!(state.depth(), 0);
-        assert!(state.top().is_none());
+        assert!(state.chain_head().is_none());
+        assert_eq!(state.chain_depth(), 0);
     }
 
     fn empty_store() -> crate::paint::geometry_store::GeometryStore {

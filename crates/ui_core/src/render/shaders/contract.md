@@ -466,19 +466,30 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 * **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 的每个实例都满足
   `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.x <= 0`（无边框）、`params0.z == GRADIENT_NONE`、
   `corner_radius == (0,0,0,0)`。不满足则整段回退 uber-quad（**不拆条**，draw 数不变）。
-* **平台轴**：P3c-1a 只在 Windows/D3D12 启用这套 PSO（mac/Linux 仍走 uber-quad，`P3c` 三端同批在 P6a 的 shader 阶段）；
-  片元取数模型对三端的 `ps_main` 仍按本文件 §6 的 128/560 B/px 基线断言，solid 变体的静态断言只针对 HLSL 源码。
+* **平台轴**：P3c-1 只在 Windows/D3D12 启用 solid / quad_clip PSO（`AD-054`）；mac/Linux 仍走 uber-quad
+  （三端同批顺延 **P6a**，rounded/shadow 的插值器化变体顺延 **P5**）。片元取数模型对三端的 `ps_main` 仍按本文件 §6
+  的 128/560 B/px 基线断言，solid 变体的静态断言只针对 HLSL 源码。
 * **像素等价**：两套 PSO 的 `SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5` 与 `aa_coverage`
   的梯度输入逐位相同，因此 solid 批次与 uber-quad 的 solid 分支**逐字节一致**（WARP 逐像素门禁）。
-* **bytes/px 预算（§3.5.3）**：`bytes_px(变体) = 插值基价 8 + Σ 该变体启用的通道`；`基础 8` 就是唯一插值属性
-  `local_px`（float2 = 8 B，`half_size`/`color`/`alpha` 全 `nointerpolation`，不计入插值带宽），实例 SRV、clip 通道
-  的逐像素取数计入 storage，纹理采样**不计入 storage**：
-  `bytes_px(solid) = 8`、`bytes_px(rounded) = 8 + 24 = 32`、`bytes_px(shadow) = 8 + 40 = 48`、
-  `bytes_px(clip) = 8 + 56 = 64`（`ClipEntry` 48 B + 8 B 余量）；**任一 PSO 变体 ≤ 68 B/px**。
-  P3c-1a 只落地 solid 变体（源码静态统计：片元 0 次实例 SRV 读、0 次 clip 读）；`rounded`/`shadow` 的通道预算由
-  P5 插值器化消费，`clip` 的 56 B 由 P3c-1b 的 `ClipPalette` 单条预合成消费。
-* **门禁**：`shader_contract` 的 `PsoVariant` 预算断言（solid ≤8 / rounded ≤32 / shadow ≤48 / clip ≤64 / 任一 ≤68）
-  + solid 片元 0 storage 读的源码静态断言；`gpu_gate` 的 `solid` 4K 场景在 WARP 上 ≤1.1× 同覆盖 `quad` 场景。
+* **bytes/px 账本（P1-1 修复：当前值 / 设计目标分列）**：逐像素取数按 **该变体自己的入口函数实测推导**
+  `当前值 = 实例 SRV 读 × 128 + 本通道 clip 读 × 48 + 插值基价 8`，不再对非 Solid 直接取常量。**设计目标**仍是
+  §3.5.3 的「插值基价 8 + Σ 通道」：`bytes_px(solid) = 8`、`bytes_px(rounded) = 8 + 24 = 32`、
+  `bytes_px(shadow) = 8 + 40 = 48`、`bytes_px(clip) = 8 + 56 = 64`（`ClipEntry` 48 B + 8 B 余量）；
+  **任一 PSO 变体 ≤ 68 B/px**。
+
+  | 变体 | 当前入口（源码静态实测） | 当前 bytes/px | 设计目标 | 落地状态 |
+  |---|---|---|---|---|
+  | solid | `ps_quad_solid`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 8 | Landed（Windows/D3D12） |
+  | rounded | `ps_main`（uber）：1 次实例 SRV = 128 + 基价 8；带 9 层 clip 链时再 +432（最坏 560，P0 基线口径） | **136** | 32 | **P5 未达**（rounded 插值器变体未落地） |
+  | shadow | 同 rounded | **136** | 48 | **P5 未达**（shadow 插值器变体未落地） |
+  | clip | `ps_quad_clip`（Windows）：1 次实例 SRV = 128 + 单条 `ClipEntry` 48 = 176；ClipBaked 回退仍是 9 × 48 = 432（560） | **176** | 64 | Windows 已实现 / **mac/Linux 待 P6a**；实例插值器化 **P5 未达** |
+
+  账本由 `shader_contract` 的 `variant_entry_loads` 实测推导（`PSO_VARIANT_LEDGER` 注册当前值），三条门禁：
+  ① 注册值与实测漂移即红（例如 `ps_main` 多读一次实例 ⇒ rounded 264）；② 状态不是 Landed 的变体必须
+  `当前值 > 目标`（「未落地却声称达标」也红）；③ Landed 变体必须 `当前值 ≤ 目标`。
+* **门禁**：`shader_contract` 的 `PsoVariant` 账本断言（当前值 8/136/136/176、目标 8/32/48/64）+ solid 片元
+  0 storage 读的源码静态断言 + 反向门禁（`ps_main` 多读一次实例即红）；`gpu_gate` 的 `solid` 4K 场景在 WARP 上
+  ≤1.1× 同覆盖 `quad` 场景。
 
 ### clip 变体 PSO（P3c-1b，`quad.hlsl`）
 
@@ -490,10 +501,11 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
 | 入口 | `vs_main` + `ps_quad_clip`（先 `shade_primitive` 出颜色，再乘 `clip_item_mask(world_px, clip_index)`），独立 `quad_clip` PSO |
 | 选择条件 | 该 `FrameOp::Instances` 批次的**每个实例** `params1.w <= 1`（`0` = 无裁剪、`1` = 单条预合成）；任一实例 `params1.w > 1`（`ClipBaked`）整段回退 `ps_main` 的逐条链 |
 | 取数 | `clip_item_mask` **只读 1 条** `ClipEntry`（48 B）：矩形项 = 像素精确 scissor，圆角项 = 一次 `aa_coverage(sd_rounded_rect)`；**不循环、不读 `meta.x`（parent）** |
-| 预合成标记 | `ClipEntry.meta.z` 的 bit0 = `rounded_approximate`（触发时该条条目与旧逐条链的像素差 ≤1 px）；`meta.z` 其它位恒 0，`meta.w` 恒 0 |
-| 像素等价 | `params1.w <= 1` 的实例在 `ps_main`（逐条链，链长 ≤1）与 `ps_quad_clip` 下**逐字节相同**；`ClipBaked` 批次仍走 `ps_main`，像素与 P3c-1a 逐字节一致 |
-| 平台轴 | Windows D3D12 启用 `quad_clip` PSO；mac/Linux 仍用 `ps_main` 的逐条链（预合成后的链长多为 1，语义等价） |
-| bytes/px | clip 通道 = **1 × `ClipEntry` = 48 B**（≤ 通道预算 56）；变体 = `base 8 + 56 = 64`（P3c 目标口径）；实例 SRV 的 128 B 由 P5 插值器化收敛 |
+| 方角 AA | 预合成条目每个角的半径单独给出：半径 > 0 的角走 `aa_coverage(sd_rounded_rect)`；半径 = 0 的角（被矩形 clip 切直的边）走 `clip_rect_scissor` 的**整数像素判定**（`floor(world_px)` 落在 `rect` 内），与旧链「矩形 scissor × 圆角 AA」在该角**逐像素相同**——SDF 在 90° 角会把梯度当 √2，不能用于方角 |
+| 预合成标记 | `ClipEntry.meta.z` 的 bit0 = `rounded_approximate`（`r - min(dx, dy) ≤ 1 px` 的保守吸附，触发时该条条目与旧逐条链的像素差 ≤1 px）；`meta.z` 其它位恒 0，`meta.w` 恒 0 |
+| 像素等价 | `params1.w <= 1` 的实例在 `ps_main`（逐条链，链长 ≤1）与 `ps_quad_clip` 下**逐字节相同**（WARP A/B：单条圆角、直边切割、嵌套矩形）；`ClipBaked` 批次仍走 `ps_main`，与旧链逐字节一致（WARP A/B：多层圆角嵌套） |
+| 平台轴 | Windows D3D12 启用 `quad_clip` PSO；mac/Linux 仍用 `ps_main` 的逐条链（预合成后的链长多为 1，语义等价）——三端同批顺延 **P6a**（`AD-054`） |
+| bytes/px | clip 通道 = **1 × `ClipEntry` = 48 B**（≤ 通道预算 56）；**当前值 = 128 实例 + 48 = 176**（目标 64）；实例 SRV 的 128 B 由 **P5** 插值器化收敛 |
 
 ## 8. 图集采样
 

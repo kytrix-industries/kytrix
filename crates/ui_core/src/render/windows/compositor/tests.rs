@@ -17,8 +17,7 @@ use crate::{
         geometry::{GeometryId, GeometryPipeline, IndexType, Topology},
         instance::{FrameOp, GeometryDrawGpu, InstanceEncoder},
         primitive::{
-            CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Image, PositionedGlyph,
-            Primitive, Quad, QuadPaint,
+            CanvasDraw, GeometryDraw, GlyphRun, Image, PositionedGlyph, Primitive, Quad, QuadPaint,
         },
         scene::ChunkStore,
     },
@@ -3872,15 +3871,20 @@ fn the_solid_fast_path_is_pixel_identical_to_the_uber_quad() {
 }
 
 #[cfg(feature = "perf-probe")]
+use crate::paint::primitive::{ClipOp, ClipRect};
+
+#[cfg(feature = "perf-probe")]
 struct ClipSingleItemReset;
 
 #[cfg(feature = "perf-probe")]
 impl Drop for ClipSingleItemReset {
     fn drop(&mut self) {
         crate::perf::gate::set_clip_single_item(true);
+        crate::perf::gate::set_clip_precompose(true);
     }
 }
 
+#[cfg(feature = "perf-probe")]
 fn clipped_scene(clip: ClipRect, primitive: Primitive) -> ChunkStore {
     let mut scene = ChunkStore::empty();
     let chunk = scene.new_chunk();
@@ -3891,6 +3895,7 @@ fn clipped_scene(clip: ClipRect, primitive: Primitive) -> ChunkStore {
     scene
 }
 
+#[cfg(feature = "perf-probe")]
 fn clipped_rounded_scene() -> ChunkStore {
     clipped_scene(
         ClipRect {
@@ -3908,6 +3913,7 @@ fn clipped_rounded_scene() -> ChunkStore {
     )
 }
 
+#[cfg(feature = "perf-probe")]
 fn rounded_clip_scene() -> ChunkStore {
     clipped_scene(
         ClipRect {
@@ -3925,27 +3931,28 @@ fn rounded_clip_scene() -> ChunkStore {
     )
 }
 
+#[cfg(feature = "perf-probe")]
 fn axis_cut_rounded_clip_scene() -> ChunkStore {
     let mut scene = ChunkStore::empty();
     let chunk = scene.new_chunk();
     assert!(scene.push(
         chunk,
         Primitive::Clip(ClipOp::Push(ClipRect {
-            rect: LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)),
+            rect: LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
             corner_radius: [px(10.0); 4],
         }))
     ));
     assert!(scene.push(
         chunk,
         Primitive::Clip(ClipOp::Push(ClipRect {
-            rect: LogicalRect::new(px(10.0), px(10.0), px(50.0), px(100.0)),
+            rect: LogicalRect::new(px(2.0), px(2.0), px(30.0), px(60.0)),
             corner_radius: [px(0.0); 4],
         }))
     ));
     assert!(scene.push(
         chunk,
         quad(
-            LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)),
+            LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
             Color::srgb(0.2, 0.7, 0.4, 1.0),
         )
     ));
@@ -3955,6 +3962,70 @@ fn axis_cut_rounded_clip_scene() -> ChunkStore {
     scene
 }
 
+#[cfg(feature = "perf-probe")]
+fn nested_rounded_clip_scene() -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    for (rect, radius) in [
+        (LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)), 8.0),
+        (LogicalRect::new(px(6.0), px(6.0), px(52.0), px(52.0)), 6.0),
+    ] {
+        assert!(scene.push(
+            chunk,
+            Primitive::Clip(ClipOp::Push(ClipRect {
+                rect,
+                corner_radius: [px(radius); 4],
+            }))
+        ));
+    }
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+            Color::srgb(0.2, 0.7, 0.4, 1.0),
+        )
+    ));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    scene.set_order(&[chunk]);
+    scene
+}
+
+#[cfg(feature = "perf-probe")]
+fn approximate_clip_scene_at(offset: f32, pad_chunks: u32) -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    for _ in 0..pad_chunks {
+        let _ = scene.new_chunk();
+    }
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        Primitive::Clip(ClipOp::Push(ClipRect {
+            rect: LogicalRect::new(px(offset), px(offset), px(200.0), px(200.0)),
+            corner_radius: [px(20.0); 4],
+        }))
+    ));
+    assert!(scene.push(
+        chunk,
+        Primitive::Clip(ClipOp::Push(ClipRect {
+            rect: LogicalRect::new(px(offset + 19.0), px(offset + 19.0), px(162.0), px(162.0),),
+            corner_radius: [px(0.0); 4],
+        }))
+    ));
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(offset), px(offset), px(200.0), px(200.0)),
+            Color::srgb(0.2, 0.7, 0.4, 1.0),
+        )
+    ));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    scene.set_order(&[chunk]);
+    scene
+}
+
+#[cfg(feature = "perf-probe")]
 fn nested_rect_clip_scene() -> ChunkStore {
     let mut scene = ChunkStore::empty();
     let chunk = scene.new_chunk();
@@ -3988,9 +4059,10 @@ fn submit_clip_pixels(
     renderer: &mut GpuRenderer,
     scene: &ChunkStore,
     frame: u32,
+    precompose: bool,
     single: bool,
-) -> Vec<u8> {
-    crate::perf::gate::set_clip_precompose(single);
+) -> (crate::render::RenderStats, Vec<u8>) {
+    crate::perf::gate::set_clip_precompose(precompose);
     crate::perf::gate::set_clip_single_item(single);
     let mut encoder = InstanceEncoder::new();
     let buffer = encoder
@@ -4003,7 +4075,7 @@ fn submit_clip_pixels(
         .expect("encode");
     let mut frame_plan = full_plan((64, 64));
     let mut timings = FrameTimings::new();
-    renderer
+    let stats = renderer
         .submit_buffer(
             FrameIndex::from_raw(frame),
             buffer,
@@ -4011,7 +4083,8 @@ fn submit_clip_pixels(
             &mut timings,
         )
         .expect("submit");
-    renderer.readback().expect("readback").rgba8
+    let image = renderer.readback().expect("readback");
+    (stats, image.rgba8)
 }
 
 #[cfg(feature = "perf-probe")]
@@ -4022,17 +4095,138 @@ fn the_single_clip_pso_is_pixel_identical_to_the_chain_pso() {
         return;
     };
     let _reset = ClipSingleItemReset;
-    for scene in [
+    for (index, scene) in [
         clipped_rounded_scene(),
         rounded_clip_scene(),
         axis_cut_rounded_clip_scene(),
         nested_rect_clip_scene(),
-    ] {
-        let chained = submit_clip_pixels(&mut renderer, &scene, 1, false);
-        let single = submit_clip_pixels(&mut renderer, &scene, 2, true);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (chained_stats, chained) = submit_clip_pixels(&mut renderer, &scene, 1, false, false);
+        let (single_stats, single) = submit_clip_pixels(&mut renderer, &scene, 2, true, true);
+        let differing = single
+            .iter()
+            .zip(&chained)
+            .enumerate()
+            .filter(|(_, (single, chained))| single != chained)
+            .map(|(index, (single, chained))| {
+                (index / 4 % 64, index / 4 / 64, index % 4, *single, *chained)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            differing.is_empty(),
+            "场景 {index}：单条预合成 clip（新 PSO）与逐条链（旧 PSO）的像素必须逐字节一致，差异 {} 个：{:?}",
+            differing.len(),
+            differing
+        );
         assert_eq!(
-            single, chained,
-            "单条预合成 clip（新 PSO）与逐条链（旧 PSO）的像素必须逐字节一致"
+            chained_stats.clip_draws + chained_stats.clip_baked_draws,
+            1,
+            "场景 {index}：旧链必须走 clip 通道（stats={chained_stats:?}）"
+        );
+        assert_eq!(
+            single_stats.clip_draws, 1,
+            "场景 {index}：新 PSO 仍是一次 clip 通道读取"
+        );
+        assert_eq!(
+            single_stats.approximate_clips, 0,
+            "场景 {index}：没有近似吸附"
         );
     }
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_clip_baked_chain_is_pixel_identical_with_and_without_precompose() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = ClipSingleItemReset;
+    let scene = nested_rounded_clip_scene();
+    let (legacy_stats, legacy) = submit_clip_pixels(&mut renderer, &scene, 1, false, false);
+    let (baked_stats, baked) = submit_clip_pixels(&mut renderer, &scene, 2, true, false);
+    assert_eq!(baked, legacy, "重构后的 ClipBaked 链必须与旧链逐字节一致");
+    assert_eq!(legacy_stats.clip_baked_draws, 1, "旧链是多圆角嵌套");
+    assert_eq!(
+        baked_stats.clip_baked_draws, 1,
+        "重构后仍必须回退 ClipBaked"
+    );
+    assert_eq!(baked_stats.clip_draws, 0, "ClipBaked 不得被单条 PSO 接管");
+    assert_eq!(baked_stats.approximate_clips, 0);
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_approximate_snap_never_moves_a_pixel_by_more_than_one_level() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = ClipSingleItemReset;
+    let scene = approximate_clip_scene_at(0.0, 0);
+    let (chained_stats, chained) = submit_clip_pixels(&mut renderer, &scene, 1, false, false);
+    let (snapped_stats, snapped) = submit_clip_pixels(&mut renderer, &scene, 2, true, true);
+    assert_eq!(chained_stats.approximate_clips, 0, "旧逐条链没有近似标记");
+    assert_eq!(
+        snapped_stats.approximate_clips, 1,
+        "近似条目必须被算作当前帧的活条目"
+    );
+    assert_eq!(snapped_stats.clip_draws, 1, "单条预合成走新 PSO");
+    let max_diff = chained
+        .iter()
+        .zip(&snapped)
+        .map(|(chained, snapped)| chained.abs_diff(*snapped))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "rounded_approximate 的亮度差必须 ≤1 级（实测 {max_diff}）"
+    );
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn approximate_clip_stats_count_only_live_entries() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = ClipSingleItemReset;
+    crate::perf::gate::set_clip_precompose(true);
+    crate::perf::gate::set_clip_single_item(true);
+    let store = crate::paint::geometry_store::GeometryStore::new();
+    let mut encoder = InstanceEncoder::new();
+    let first = approximate_clip_scene_at(0.0, 0);
+    let buffer = encoder
+        .encode(&first, DevicePixelRatio::ONE, resolver(), &store)
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    assert_eq!(stats.approximate_clips, 1, "首帧有 1 条活近似条目");
+
+    let second = approximate_clip_scene_at(4.0, 1);
+    let buffer = encoder
+        .encode(&second, DevicePixelRatio::ONE, resolver(), &store)
+        .expect("re-encode");
+    let stale = buffer
+        .clips()
+        .iter()
+        .filter(|entry| entry.is_approximate())
+        .count();
+    assert_eq!(stale, 2, "编码器不回收旧近似条目：表里应留下 2 条");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(2), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    assert_eq!(
+        stats.approximate_clips, 1,
+        "统计只数当前实例引用的活条目（表里的 2 条中只有 1 条活）"
+    );
 }

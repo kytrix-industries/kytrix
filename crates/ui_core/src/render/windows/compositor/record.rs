@@ -394,8 +394,7 @@ pub(super) fn record(
         recorder.geometry.begin_frame();
     }
     let mut geometry_uploaded_bytes = 0usize;
-    let solid_enabled = solid_fast_path();
-    let instance_bytes: &[u8] = if recorder.prime || !solid_enabled {
+    let instance_bytes: &[u8] = if recorder.prime {
         &[]
     } else {
         recorder.mirror.instances().bytes()
@@ -760,36 +759,22 @@ fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
         && primitive.corner_radius == [0.0; 4]
 }
 
-fn batch_is_solid(bytes: &[u8], start: u32, len: u32) -> bool {
-    batch_entries(bytes, start, len).is_some_and(|entries| {
-        entries
-            .into_iter()
-            .all(|primitive| instance_is_solid(&primitive))
-    })
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchDrawFlags {
+    solid: bool,
+    single_clip: bool,
 }
 
-fn batch_single_clip(bytes: &[u8], start: u32, len: u32) -> bool {
-    batch_entries(bytes, start, len).is_some_and(|entries| {
-        entries
-            .into_iter()
-            .all(|primitive| primitive.params1[3] <= CLIP_SINGLE_ITEM_DEPTH as f32)
-    })
-}
-
-fn batch_clip_state(bytes: &[u8], start: u32, len: u32) -> ClipBatchState {
-    let Some(entries) = batch_entries(bytes, start, len) else {
-        return ClipBatchState::default();
+fn batch_draw_flags(bytes: &[u8], start: u32, len: u32) -> Option<BatchDrawFlags> {
+    let mut flags = BatchDrawFlags {
+        solid: true,
+        single_clip: true,
     };
-    let mut state = ClipBatchState::default();
-    for primitive in entries {
-        if primitive.params1[0] != 0.0 {
-            state.clipped = true;
-        }
-        if primitive.params1[3] > CLIP_SINGLE_ITEM_DEPTH as f32 {
-            state.baked = true;
-        }
+    for primitive in batch_entries(bytes, start, len)? {
+        flags.solid &= instance_is_solid(&primitive);
+        flags.single_clip &= primitive.params1[3] <= CLIP_SINGLE_ITEM_DEPTH as f32;
     }
-    state
+    Some(flags)
 }
 
 fn batch_entries(
@@ -812,41 +797,55 @@ fn batch_entries(
     )
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct ClipBatchState {
-    clipped: bool,
-    baked: bool,
-}
-
 #[cfg(feature = "perf-probe")]
 fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32) {
+    let clips = payload.clips();
     let mut clip_draws = 0u32;
     let mut clip_baked_draws = 0u32;
     let mut clipped_px = 0u64;
+    let mut approximate_heads: Vec<u32> = Vec::new();
     for op in payload.ops() {
         let FrameOp::Instances { start, len, .. } = *op else {
             continue;
         };
-        let clip = batch_clip_state(bytes, start, len);
-        if !clip.clipped {
+        let Some(entries) = batch_entries(bytes, start, len) else {
+            continue;
+        };
+        let mut clipped = false;
+        let mut baked = false;
+        for primitive in entries {
+            clipped |= primitive.params1[0] != 0.0;
+            baked |= primitive.params1[3] > CLIP_SINGLE_ITEM_DEPTH as f32;
+            let head = primitive.params1[0] as u32;
+            if head != 0
+                && clips.get(head as usize).is_some_and(|entry| {
+                    entry.meta[2] & crate::paint::instance::CLIP_FLAG_ROUNDED_APPROXIMATE != 0
+                })
+            {
+                approximate_heads.push(head);
+            }
+        }
+        if !clipped {
             continue;
         }
         let bounds = scrolled_bounds(*op, payload.scroll());
         let area = u64::from(bounds.width().value().max(0) as u32)
             .saturating_mul(u64::from(bounds.height().value().max(0) as u32));
         clipped_px = clipped_px.saturating_add(area);
-        if clip.baked {
+        if baked {
             clip_baked_draws = clip_baked_draws.saturating_add(1);
         } else {
             clip_draws = clip_draws.saturating_add(1);
         }
     }
-    let approximate_clips = payload
-        .clips()
-        .iter()
-        .filter(|entry| entry.meta[2] & crate::paint::instance::CLIP_FLAG_ROUNDED_APPROXIMATE != 0)
-        .count() as u32;
-    (clip_draws, clip_baked_draws, clipped_px, approximate_clips)
+    approximate_heads.sort_unstable();
+    approximate_heads.dedup();
+    (
+        clip_draws,
+        clip_baked_draws,
+        clipped_px,
+        approximate_heads.len() as u32,
+    )
 }
 
 #[derive(Default)]
@@ -1021,13 +1020,12 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
-                let solid = solid_enabled && batch_is_solid(solid_bytes, start, len);
-                let clip = batch_clip_state(solid_bytes, start, len);
+                let flags = batch_draw_flags(solid_bytes, start, len);
+                let solid = solid_enabled && flags.is_some_and(|flags| flags.solid);
                 let single = solid_enabled
                     && clip_single_item()
                     && !solid
-                    && !clip.baked
-                    && batch_single_clip(solid_bytes, start, len);
+                    && flags.is_some_and(|flags| flags.single_clip);
                 let tag = if solid {
                     PsoTag::QuadSolid
                 } else if single {
@@ -1595,7 +1593,7 @@ pub(super) fn draw_root_composite(
 }
 #[cfg(test)]
 mod tests {
-    use super::{batch_is_solid, instance_is_solid};
+    use super::{batch_draw_flags, instance_is_solid};
     use crate::paint::instance::{GRADIENT_NONE, GpuPrimitive, KIND_QUAD, KIND_SHADOW};
 
     fn solid_primitive() -> GpuPrimitive {
@@ -1615,10 +1613,14 @@ mod tests {
         bytemuck::cast_slice(primitives).to_vec()
     }
 
+    fn solid_flags(bytes: &[u8], start: u32, len: u32) -> bool {
+        batch_draw_flags(bytes, start, len).is_some_and(|flags| flags.solid)
+    }
+
     #[test]
     fn a_plain_unrounded_unclipped_quad_is_a_solid_instance() {
         assert!(instance_is_solid(&solid_primitive()));
-        assert!(batch_is_solid(&bytes(&[solid_primitive()]), 0, 1));
+        assert!(solid_flags(&bytes(&[solid_primitive()]), 0, 1));
     }
 
     #[test]
@@ -1650,21 +1652,46 @@ mod tests {
         rounded.corner_radius = [4.0; 4];
         let entries = [solid_primitive(), rounded, solid_primitive()];
         let all = bytes(&entries);
-        assert!(
-            !batch_is_solid(&all, 0, 3),
-            "混入一个圆角实例就必须整体回退"
-        );
-        assert!(batch_is_solid(&all, 0, 1));
-        assert!(!batch_is_solid(&all, 1, 1));
-        assert!(batch_is_solid(&all, 2, 1));
+        assert!(!solid_flags(&all, 0, 3), "混入一个圆角实例就必须整体回退");
+        assert!(solid_flags(&all, 0, 1));
+        assert!(!solid_flags(&all, 1, 1));
+        assert!(solid_flags(&all, 2, 1));
     }
 
     #[test]
     fn a_batch_outside_the_cpu_mirror_image_is_never_solid() {
         let all = bytes(&[solid_primitive()]);
-        assert!(!batch_is_solid(&[], 0, 1), "空镜像必须回退 uber-quad");
-        assert!(!batch_is_solid(&all, 1, 1), "越界实例不得被当作 solid");
-        assert!(!batch_is_solid(&all, 0, 2), "越界长度不得被当作 solid");
-        assert!(!batch_is_solid(&all, 0, 0), "零长度批次不产生 solid draw");
+        assert!(!solid_flags(&[], 0, 1), "空镜像必须回退 uber-quad");
+        assert!(!solid_flags(&all, 1, 1), "越界实例不得被当作 solid");
+        assert!(!solid_flags(&all, 0, 2), "越界长度不得被当作 solid");
+        assert!(!solid_flags(&all, 0, 0), "零长度批次不产生 solid draw");
+    }
+
+    #[test]
+    fn one_batch_scan_reports_the_solid_and_single_clip_conditions() {
+        let mut clipped = solid_primitive();
+        clipped.params1[0] = 1.0;
+        clipped.params1[3] = 1.0;
+        let single = batch_draw_flags(&bytes(&[clipped]), 0, 1).expect("批次必须可读");
+        assert!(!single.solid, "有 clip 索引的批次不得走 solid");
+        assert!(single.single_clip, "链长 1 是单条预合成 clip 条件");
+
+        let mut baked = solid_primitive();
+        baked.params1[0] = 1.0;
+        baked.params1[3] = 2.0;
+        let baked = batch_draw_flags(&bytes(&[baked]), 0, 1).expect("批次必须可读");
+        assert!(!baked.solid);
+        assert!(!baked.single_clip, "链长 > 1 必须回退 uber-quad 的逐条链");
+
+        let mut mixed = solid_primitive();
+        mixed.params1[0] = 1.0;
+        mixed.params1[3] = 2.0;
+        let both = bytes(&[clipped, mixed]);
+        let flags = batch_draw_flags(&both, 0, 2).expect("批次必须可读");
+        assert!(!flags.solid);
+        assert!(
+            !flags.single_clip,
+            "批次内任一链长 > 1 都不得整体切单条 PSO"
+        );
     }
 }
