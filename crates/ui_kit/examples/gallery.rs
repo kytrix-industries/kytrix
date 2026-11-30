@@ -3309,14 +3309,14 @@ impl Gallery {
         let tree = app.window(self.window)?.tree();
         let origin = tree.get(node).ok()?.layout().bounds.origin.y;
         let mut offset = LogicalPx::ZERO;
-        let mut cursor = tree.get(node).ok()?.parent();
+        let mut cursor = tree.parent(node);
         while let Some(current) = cursor {
             if let Some(handle) = app.scroll_handle(self.window, current)
                 && let Some(state) = app.scroll_state(&handle)
             {
                 offset += state.offset.y;
             }
-            cursor = tree.get(current).ok()?.parent();
+            cursor = tree.parent(current);
         }
         Some(origin - offset)
     }
@@ -3347,7 +3347,7 @@ impl Gallery {
             if node == root {
                 return true;
             }
-            cursor = tree.get(node).ok().and_then(|target| target.parent());
+            cursor = tree.parent(node);
         }
         false
     }

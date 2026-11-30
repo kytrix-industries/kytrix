@@ -1,7 +1,7 @@
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{LayoutBox, MaxSize, NodeKind, NodeTree};
+use super::{LayoutBox, MaxSize, NodeTree};
 use crate::{
     error::EngineError,
     layout::{
@@ -233,11 +233,11 @@ pub(crate) fn set_local_layout(tree: &mut NodeTree, node: NodeId, layout: &taffy
         .max(0.0));
     let mut width_changed = false;
     if let Some(target) = tree.arena.get_mut(node) {
-        let text = target.kind.text().is_some();
+        let text = target.kind_tag().is_text();
         width_changed = text
             && target.text_content_width().value().to_bits() != content_width.value().to_bits();
         target.local = local;
-        target.local_border = border;
+        target.set_local_border(border);
         if text {
             target.set_text_content_width(content_width);
         }
@@ -318,7 +318,7 @@ pub(crate) fn place_subtree(
     };
     let hidden =
         parent_hidden || matches!(target.style().inner().display, taffy::style::Display::None);
-    let layout_leaf = target.layout_override().is_some() || target.kind.is_leaf();
+    let layout_leaf = target.layout_override().is_some() || target.kind_tag().is_leaf();
     let children_hidden = hidden || layout_leaf;
     let local = if hidden {
         LogicalRect::default()
@@ -344,10 +344,11 @@ pub(crate) fn place_subtree(
 
     if changed {
         tree.layout_stats.moved += 1;
-        if matches!(
-            tree.arena.get(node).map(|target| &target.kind),
-            Some(NodeKind::Geometry(_))
-        ) {
+        if tree
+            .arena
+            .get(node)
+            .is_some_and(|target| target.kind_tag().is_geometry())
+        {
             tree.geometry_damage_escalation = true;
         }
         let painted = tree
@@ -357,7 +358,7 @@ pub(crate) fn place_subtree(
             target.set_damage(target.damage().union(old.bounds).union(painted));
             target.layout = LayoutBox {
                 bounds: abs,
-                border: target.local_border,
+                border: target.local_border(),
             };
             target.dirty.remove(DirtyFlags::REUSABLE);
         }
@@ -365,7 +366,7 @@ pub(crate) fn place_subtree(
         tree.dirty_settle.insert(node);
         let _ = tree.mark_paint_without_damage(node);
     } else if fresh && let Some(target) = tree.arena.get_mut(node) {
-        target.layout.border = target.local_border;
+        target.layout.border = target.local_border();
     }
 
     let hoisted: SmallVec<[NodeId; 2]> = if tree.hoisted.is_empty() {
@@ -426,19 +427,19 @@ fn expand_hoisted_ancestors(tree: &mut NodeTree) {
         let mut depth = 0;
         let mut cursor = Some(moved_node);
         while let Some(current) = cursor {
-            cursor = tree.arena.get(current).and_then(|target| target.parent);
+            cursor = tree.parent(current);
             if cursor.is_some() {
                 depth += 1;
             }
         }
-        let mut cursor = tree.arena.get(moved_node).and_then(|target| target.parent);
+        let mut cursor = tree.parent(moved_node);
         while let Some(current) = cursor {
             depth -= 1;
             if !seen.insert(current) {
                 break;
             }
             ancestors.push((depth, current));
-            cursor = tree.arena.get(current).and_then(|target| target.parent);
+            cursor = tree.parent(current);
         }
     }
 
@@ -475,7 +476,7 @@ pub(crate) fn recompute_bounds_upwards(tree: &mut NodeTree, from: NodeId) {
             return;
         }
         store_subtree_bounds(tree, current, union);
-        cursor = tree.arena.get(current).and_then(|target| target.parent);
+        cursor = tree.parent(current);
     }
 }
 
@@ -544,7 +545,7 @@ pub(crate) fn invalidate_caches_upwards(tree: &mut NodeTree, node: NodeId) {
         if let Some(cache) = tree.layout_cache.get_mut(&current) {
             cache.clear();
         }
-        cursor = tree.arena.get(current).and_then(|target| target.parent);
+        cursor = tree.parent(current);
     }
 }
 
@@ -561,15 +562,11 @@ pub(crate) fn settle_frame(tree: &mut NodeTree) {
 
 pub(crate) fn bubble_layout(tree: &mut NodeTree, from: NodeId) {
     let mut child = from;
-    while let Some((parent, affects)) = tree
-        .arena
-        .get(child)
-        .map(|target| (target.parent, affects_parent(target)))
-    {
-        if !affects {
+    loop {
+        if !tree.arena.get(child).is_some_and(affects_parent) {
             break;
         }
-        let Some(parent) = parent else {
+        let Some(parent) = tree.parent(child) else {
             break;
         };
         let already = tree

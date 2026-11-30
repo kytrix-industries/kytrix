@@ -946,9 +946,7 @@ mod tests {
             .window(harness.app.window_id())
             .expect("window")
             .tree()
-            .get(first)
-            .expect("tab")
-            .parent()
+            .parent(first)
             .expect("row");
         let row_bounds = harness.app.probe().bounds(row_node).expect("row");
         let first_bounds = harness.app.probe().bounds(first).expect("tab");

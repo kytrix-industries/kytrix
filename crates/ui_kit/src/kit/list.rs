@@ -1133,7 +1133,7 @@ impl List {
             if node == viewport {
                 return None;
             }
-            cursor = tree.get(node).ok().and_then(|target| target.parent());
+            cursor = tree.parent(node);
         }
         None
     }

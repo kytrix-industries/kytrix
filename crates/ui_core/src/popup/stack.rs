@@ -432,7 +432,7 @@ impl PopupStack {
             {
                 return Some(id);
             }
-            cursor = tree.get(current).ok().and_then(|target| target.parent());
+            cursor = tree.parent(current);
         }
         None
     }
@@ -567,7 +567,7 @@ impl PopupStack {
             }) {
                 return Some(id);
             }
-            cursor = tree.get(current).ok().and_then(|target| target.parent());
+            cursor = tree.parent(current);
         }
         None
     }
@@ -590,7 +590,7 @@ impl PopupStack {
                     return Some(id);
                 }
             }
-            cursor = tree.get(current).ok().and_then(|slot| slot.parent());
+            cursor = tree.parent(current);
         }
         None
     }

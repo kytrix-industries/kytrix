@@ -234,6 +234,12 @@ impl<T, K: ArenaKey> Arena<T, K> {
         slot.value.as_mut()
     }
 
+    pub(crate) fn key_at(&self, index: u32) -> Option<K> {
+        let slot = self.slots.get(index as usize)?;
+        slot.value.as_ref()?;
+        Some(K::from_parts(index, slot.generation).with_scope(self.scope))
+    }
+
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.slots.iter_mut().filter_map(|slot| slot.value.as_mut())
     }
@@ -354,6 +360,20 @@ mod tests {
             assert_ne!(next.index(), first.index(), "退休槽位不得被复用");
         }
         assert_eq!(arena.get(first), None, "旧代际的句柄不得复活");
+    }
+
+    #[test]
+    fn arena_key_at_roundtrips_live_slots_only() {
+        let mut arena: Arena<u32, NodeId> = Arena::new();
+        let first = arena.insert_with(|_| 1);
+        let second = arena.insert_with(|_| 2);
+
+        assert_eq!(arena.key_at(first.index()), Some(first));
+        assert_eq!(arena.key_at(second.index()), Some(second));
+        assert_eq!(arena.key_at(9), None, "越界槽位没有键");
+
+        arena.remove(first);
+        assert_eq!(arena.key_at(first.index()), None, "释放后的槽位没有键");
     }
 
     #[test]

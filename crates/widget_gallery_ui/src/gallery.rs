@@ -2582,7 +2582,7 @@ mod tests {
 
         let editable = harness.input_root();
         let tree = harness.app.tree();
-        let mut cursor = tree.get(editable).expect("the search input").parent();
+        let mut cursor = tree.parent(editable);
         let mut ring_host = None;
         while let Some(node) = cursor {
             let target = tree.get(node).expect("the input ancestor");
@@ -2590,7 +2590,7 @@ mod tests {
                 ring_host = Some(node);
                 break;
             }
-            cursor = target.parent();
+            cursor = tree.parent(node);
         }
         assert!(
             ring_host.is_some(),

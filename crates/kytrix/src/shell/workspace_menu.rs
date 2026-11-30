@@ -349,14 +349,14 @@ impl MenuInner {
             if node == content.root {
                 return FocusPosition::Inside;
             }
-            cursor = tree.get(node).ok().and_then(|node| node.parent());
+            cursor = tree.parent(node);
         }
         let mut cursor = Some(content.root);
         while let Some(node) = cursor {
             if node == focused {
                 return FocusPosition::Wrapper;
             }
-            cursor = tree.get(node).ok().and_then(|node| node.parent());
+            cursor = tree.parent(node);
         }
         FocusPosition::Outside
     }
@@ -938,7 +938,7 @@ fn focused_row(app: &App, window: WindowId, list: &List) -> Option<usize> {
         if let Some((index, _)) = mounted.iter().find(|(_, row)| *row == node) {
             return Some(*index);
         }
-        cursor = tree.get(node).ok()?.parent();
+        cursor = tree.parent(node);
     }
     None
 }

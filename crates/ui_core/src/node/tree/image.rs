@@ -30,7 +30,7 @@ pub(crate) fn set_intrinsic(tree: &mut NodeTree, node: NodeId, intrinsic: Logica
             return false;
         };
         let needs_measure = target.measure().is_none();
-        let NodeKind::Image(content) = &mut target.kind else {
+        let Some(NodeKind::Image(content)) = target.kind_mut() else {
             return false;
         };
         if content.intrinsic() == Some(intrinsic) && !needs_measure {
@@ -56,7 +56,7 @@ pub(crate) fn refresh_intrinsics(
         let Ok(target) = tree.get(node) else {
             continue;
         };
-        let Some(content) = target.kind.image() else {
+        let Some(content) = target.kind().image() else {
             continue;
         };
         let Some(id) = content.source().resource() else {
@@ -87,7 +87,7 @@ pub(crate) fn resolve_pending(
         let Ok(target) = tree.get(node) else {
             continue;
         };
-        let Some(content) = target.kind.image() else {
+        let Some(content) = target.kind().image() else {
             continue;
         };
         let ImageSource::Pending(pending) = content.source() else {
@@ -157,7 +157,7 @@ pub(crate) fn prepare_variants(
             None => {}
         }
         if let Some(target) = tree.arena.get_mut(node) {
-            let NodeKind::Image(content) = &mut target.kind else {
+            let Some(NodeKind::Image(content)) = target.kind_mut() else {
                 continue;
             };
             if content.prepared_target() != Some(target_size) {
@@ -181,7 +181,7 @@ pub(crate) fn mark_bitmap_paint(tree: &mut NodeTree, resources: &ResourceCache) 
         let Ok(target) = tree.get(node) else {
             continue;
         };
-        let Some(content) = target.kind.image() else {
+        let Some(content) = target.kind().image() else {
             continue;
         };
         let Some(id) = content.source().resource() else {
@@ -203,7 +203,7 @@ pub(crate) fn set_resource(tree: &mut NodeTree, node: NodeId, resource: Resource
         let Some(target) = tree.arena.get_mut(node) else {
             return false;
         };
-        let NodeKind::Image(content) = &mut target.kind else {
+        let Some(NodeKind::Image(content)) = target.kind_mut() else {
             return false;
         };
         content.set_source(ImageSource::Ready(resource));
@@ -242,7 +242,7 @@ fn collect(tree: &NodeTree, predicate: impl Fn(&ImageContent) -> bool) -> Vec<No
     let mut nodes = Vec::new();
     for node in tree.image_nodes().iter().copied() {
         if let Ok(target) = tree.get(node)
-            && let Some(content) = target.kind.image()
+            && let Some(content) = target.kind().image()
             && predicate(content)
         {
             nodes.push(node);
@@ -262,7 +262,7 @@ fn apply_ready(
         let Some(target) = tree.arena.get_mut(node) else {
             return false;
         };
-        let NodeKind::Image(content) = &mut target.kind else {
+        let Some(NodeKind::Image(content)) = target.kind_mut() else {
             return false;
         };
         content.set_source(ImageSource::Ready(image.id()));

@@ -1122,12 +1122,7 @@ fn the_body_should_mount_the_table_under_its_frame() {
         .outer_node()
         .expect("the table mounted its nodes");
     assert_eq!(
-        fixture
-            .harness
-            .tree()
-            .get(outer)
-            .expect("the table exists")
-            .parent(),
+        fixture.harness.tree().parent(outer),
         Some(frame),
         "the table is built into the frame"
     );

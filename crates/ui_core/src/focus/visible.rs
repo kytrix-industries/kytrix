@@ -49,7 +49,7 @@ pub(crate) fn ring_host(tree: &NodeTree, target: NodeId) -> Option<NodeId> {
         if slot.style_patch().focus_ring.is_some() {
             return Some(node);
         }
-        cursor = slot.parent();
+        cursor = tree.parent(node);
     }
     None
 }

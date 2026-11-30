@@ -91,7 +91,7 @@ pub(crate) fn topmost_trap(window: &Window) -> Option<NodeId> {
         if target.focus_scope().is_some_and(|state| state.spec.trap) {
             return Some(node);
         }
-        cursor = target.parent();
+        cursor = tree.parent(node);
     }
     None
 }
@@ -156,13 +156,13 @@ pub(crate) fn nearest_roving(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
         {
             return Some(current);
         }
-        cursor = target.parent();
+        cursor = tree.parent(current);
     }
     None
 }
 
 fn roving_ancestor(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         let target = tree.get(current).ok()?;
         if let Some(state) = target.focus_scope()
@@ -170,7 +170,7 @@ fn roving_ancestor(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
         {
             return Some(current);
         }
-        cursor = target.parent();
+        cursor = tree.parent(current);
     }
     None
 }

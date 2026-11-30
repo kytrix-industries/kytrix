@@ -992,7 +992,7 @@ mod tests {
                 if node == content {
                     return true;
                 }
-                cursor = tree.get(node).ok().and_then(|target| target.parent());
+                cursor = tree.parent(node);
             }
             false
         }

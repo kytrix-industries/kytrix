@@ -142,7 +142,7 @@ pub(crate) fn scroll_ancestors(
     let mut cursor = Some(from);
     std::iter::from_fn(move || {
         while let Some(node) = cursor {
-            cursor = tree.get(node).ok().and_then(|target| target.parent());
+            cursor = tree.parent(node);
             if let Some(slot) = tree.scroll_slot(node) {
                 return Some((node, slot));
             }
@@ -159,12 +159,12 @@ pub(crate) fn scroll_ancestor(tree: &NodeTree, from: NodeId) -> Option<(NodeId, 
 #[must_use]
 pub(crate) fn ancestor_offset(tree: &NodeTree, node: NodeId) -> LogicalPoint {
     let mut total = LogicalPoint::ZERO;
-    let mut cursor = tree.get(node).ok().and_then(|target| target.parent());
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if let Some(slot) = tree.scroll_slot(current) {
             total = LogicalPoint::new(total.x + slot.offset.x, total.y + slot.offset.y);
         }
-        cursor = tree.get(current).ok().and_then(|target| target.parent());
+        cursor = tree.parent(current);
     }
     total
 }
@@ -191,13 +191,13 @@ pub(crate) fn scroll_candidates(tree: &NodeTree, from: NodeId) -> SmallVec<[Node
             && let Some(target) = follow_proxy_chain(tree, proxy, &mut visited, &mut hops)
         {
             let _ = push_candidate(&mut out, target);
-            cursor = tree.get(target).ok().and_then(|target| target.parent());
+            cursor = tree.parent(target);
             continue;
         }
         if tree.scroll_slot(node).is_some() {
             let _ = push_candidate(&mut out, node);
         }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
+        cursor = tree.parent(node);
     }
     out
 }

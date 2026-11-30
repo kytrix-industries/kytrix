@@ -77,7 +77,7 @@ fn style_pending(tree: &crate::node::tree::NodeTree, node: NodeId) -> bool {
         {
             return true;
         }
-        cursor = target.parent();
+        cursor = tree.parent(current);
     }
     false
 }
@@ -143,10 +143,7 @@ fn ring_is_fully_clipped(
     host: NodeId,
     ring: LogicalRect,
 ) -> bool {
-    let mut cursor = tree
-        .get(host)
-        .ok()
-        .and_then(crate::node::tree::Node::parent);
+    let mut cursor = tree.parent(host);
     while let Some(node) = cursor {
         let Ok(target) = tree.get(node) else {
             return false;
@@ -158,7 +155,7 @@ fn ring_is_fully_clipped(
         {
             return true;
         }
-        cursor = target.parent();
+        cursor = tree.parent(node);
     }
     false
 }

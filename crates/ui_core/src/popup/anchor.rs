@@ -31,7 +31,7 @@ fn clipped_visible_rect(tree: &NodeTree, node: NodeId) -> Option<LogicalRect> {
         return None;
     }
     let mut visible = tree.node_screen_rect(node)?.intersect(viewport_rect(tree));
-    let mut cursor = tree.get(node).ok()?.parent();
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         let target = tree.get(current).ok()?;
         if target.clip() == Clip::Bounds {
@@ -40,7 +40,7 @@ fn clipped_visible_rect(tree: &NodeTree, node: NodeId) -> Option<LogicalRect> {
                 .inset(target.layout().border);
             visible = visible.intersect(clip);
         }
-        cursor = target.parent();
+        cursor = tree.parent(current);
     }
     Some(visible)
 }

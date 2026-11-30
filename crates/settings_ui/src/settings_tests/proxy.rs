@@ -154,7 +154,7 @@ fn is_inside(harness: &Harness, node: NodeId, ancestor: NodeId) -> bool {
         if current == ancestor {
             return true;
         }
-        cursor = tree.get(current).ok().and_then(|entry| entry.parent());
+        cursor = tree.parent(current);
     }
     false
 }

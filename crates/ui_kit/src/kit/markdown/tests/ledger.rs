@@ -362,10 +362,9 @@ fn rebuilding_keeps_the_root_identity_and_the_page_offset() {
 
     assert_eq!(node.root(), root_before);
     let tree = tree_of(&app);
-    let rebuilt = tree.get(root_before).expect("the root survives");
     assert_eq!(tree.children(root_before).len(), 7);
     assert_ne!(tree.children(root_before)[0], first_child_before);
-    assert_eq!(rebuilt.parent(), Some(page));
+    assert_eq!(tree.parent(root_before), Some(page));
     let offset_after = app
         .app()
         .scroll_state(&handle)

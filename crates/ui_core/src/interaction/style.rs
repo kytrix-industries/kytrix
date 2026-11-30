@@ -26,11 +26,11 @@ pub(crate) fn chain(tree: &NodeTree, node: Option<NodeId>) -> Chain {
     let mut chain = Chain::with_capacity(8);
     let mut cursor = node;
     while let Some(current) = cursor {
-        let Ok(slot) = tree.get(current) else {
+        if tree.get(current).is_err() {
             break;
         };
         chain.push(current);
-        cursor = slot.parent();
+        cursor = tree.parent(current);
     }
     chain
 }
@@ -97,14 +97,14 @@ fn chain_difference(
     }
     let mut anchors: SmallVec<[NodeId; 8]> = SmallVec::new();
     for node in changed {
-        let mut cursor = tree.get(node).ok().and_then(|slot| slot.parent());
+        let mut cursor = tree.parent(node);
         let mut covered = false;
         while let Some(ancestor) = cursor {
             if previous.contains(&ancestor) != next.contains(&ancestor) {
                 covered = true;
                 break;
             }
-            cursor = tree.get(ancestor).ok().and_then(|slot| slot.parent());
+            cursor = tree.parent(ancestor);
         }
         if !covered {
             anchors.push(node);

@@ -805,18 +805,10 @@ fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), E
 
 fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx {
     let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
-    let mut cursor = context
-        .tree
-        .get(node)
-        .ok()
-        .and_then(|target| target.parent());
+    let mut cursor = context.tree.parent(node);
     while let Some(current) = cursor {
         chain.push(current);
-        cursor = context
-            .tree
-            .get(current)
-            .ok()
-            .and_then(|target| target.parent());
+        cursor = context.tree.parent(current);
     }
     let mut input = NodePaintInput {
         total: LogicalPoint::ZERO,
@@ -1102,14 +1094,14 @@ fn dedupe_topmost(tree: &mut NodeTree, roots: &mut Vec<NodeId>) {
     }
     let mut kept: Vec<NodeId> = Vec::with_capacity(unique.len());
     for root in unique {
-        let mut cursor = tree.get(root).ok().and_then(|target| target.parent());
+        let mut cursor = tree.parent(root);
         let mut covered = false;
         while let Some(current) = cursor {
             if tree.order_node_marked(current) {
                 covered = true;
                 break;
             }
-            cursor = tree.get(current).ok().and_then(|target| target.parent());
+            cursor = tree.parent(current);
         }
         if !covered {
             kept.push(root);
@@ -1127,14 +1119,14 @@ fn pre_order_cmp(tree: &NodeTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
     let mut cursor = Some(a);
     while let Some(node) = cursor {
         path_a.push(node);
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
+        cursor = tree.parent(node);
     }
     path_a.reverse();
     let mut path_b: SmallVec<[NodeId; 32]> = SmallVec::new();
     let mut cursor = Some(b);
     while let Some(node) = cursor {
         path_b.push(node);
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
+        cursor = tree.parent(node);
     }
     path_b.reverse();
     let common = path_a
@@ -1164,7 +1156,7 @@ fn pre_order_cmp(tree: &NodeTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
 fn insertion_position(tree: &NodeTree, order: &[LaneId], root: NodeId) -> usize {
     let mut cursor = root;
     loop {
-        let Some(parent) = tree.get(cursor).ok().and_then(|target| target.parent()) else {
+        let Some(parent) = tree.parent(cursor) else {
             return order.len();
         };
         let children = tree.children(parent);

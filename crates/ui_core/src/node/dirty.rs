@@ -169,7 +169,7 @@ impl DirtySet {
 }
 
 pub(crate) fn depends_on_children(node: &Node) -> bool {
-    if node.kind().is_leaf() || node.layout_override().is_some() {
+    if node.kind_tag().is_leaf() || node.layout_override().is_some() {
         return false;
     }
     let size = node.style().inner().size;
@@ -521,9 +521,9 @@ mod tests {
             !depends_on_children(tree.get(geometry).expect("存在")),
             "Geometry 是叶子"
         );
-        assert!(tree.get(canvas).expect("存在").kind().is_leaf());
+        assert!(tree.get(canvas).expect("存在").kind_tag().is_leaf());
         assert!(
-            !tree.get(root).expect("存在").kind().is_leaf(),
+            !tree.get(root).expect("存在").kind_tag().is_leaf(),
             "root 是容器"
         );
         assert!(

@@ -112,19 +112,72 @@ pub enum NodeKind {
     Image(Box<ImageContent>),
 }
 
-impl NodeKind {
-    #[must_use]
-    pub(crate) fn is_leaf(&self) -> bool {
-        matches!(
-            self,
-            Self::Canvas(_) | Self::Geometry(_) | Self::Text(_) | Self::Image(_)
-        )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeKindTag {
+    Box,
+    Canvas,
+    Geometry,
+    Text,
+    Image,
+}
+
+impl NodeKindTag {
+    fn of(kind: &NodeKind) -> Self {
+        match kind {
+            NodeKind::Box => Self::Box,
+            NodeKind::Canvas(_) => Self::Canvas,
+            NodeKind::Geometry(_) => Self::Geometry,
+            NodeKind::Text(_) => Self::Text,
+            NodeKind::Image(_) => Self::Image,
+        }
     }
 
     #[must_use]
-    pub(crate) fn is_geometry(&self) -> bool {
-        matches!(self, Self::Geometry(_))
+    pub(crate) fn is_leaf(self) -> bool {
+        !matches!(self, Self::Box)
     }
+
+    #[must_use]
+    pub(crate) fn is_canvas(self) -> bool {
+        matches!(self, Self::Canvas)
+    }
+
+    #[must_use]
+    pub(crate) fn is_geometry(self) -> bool {
+        matches!(self, Self::Geometry)
+    }
+
+    #[must_use]
+    pub(crate) fn is_text(self) -> bool {
+        matches!(self, Self::Text)
+    }
+
+    #[must_use]
+    pub(crate) fn is_image(self) -> bool {
+        matches!(self, Self::Image)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeSlot(u32);
+
+impl NodeSlot {
+    pub(crate) const NONE: Self = Self(u32::MAX);
+
+    pub(crate) const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub(crate) const fn index(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+}
+
+impl NodeKind {
     #[must_use]
     pub(crate) fn text(&self) -> Option<&TextContent> {
         match self {
@@ -189,10 +242,15 @@ pub(crate) const READS_PRESSED: u8 = 0b0000_0100;
 
 std::thread_local! {
     static DEFAULT_STYLE: &'static Style = Box::leak(Box::new(Style::default()));
+    static BOX_KIND: &'static NodeKind = Box::leak(Box::new(NodeKind::Box));
 }
 
 fn default_style() -> &'static Style {
     DEFAULT_STYLE.with(|style| *style)
+}
+
+fn box_kind() -> &'static NodeKind {
+    BOX_KIND.with(|kind| *kind)
 }
 
 enum StyleRef {
@@ -304,8 +362,10 @@ impl NodeAux {
 }
 
 struct NodeCold {
+    kind: NodeKind,
     style: StyleRef,
     aux: Option<Box<NodeAux>>,
+    local_border: LogicalEdges,
 }
 
 impl NodeCold {
@@ -327,22 +387,23 @@ impl NodeCold {
 impl Default for NodeCold {
     fn default() -> Self {
         Self {
+            kind: NodeKind::Box,
             style: StyleRef::Default,
             aux: None,
+            local_border: LogicalEdges::ZERO,
         }
     }
 }
 
 pub struct Node {
     id: NodeId,
-    parent: Option<NodeId>,
+    parent: NodeSlot,
     children: ChildRange,
-    kind: NodeKind,
+    kind: NodeKindTag,
+    dirty: DirtyFlags,
+    laid_out_epoch: u32,
     layout: LayoutBox,
     local: LogicalRect,
-    local_border: LogicalEdges,
-    laid_out_epoch: u32,
-    dirty: DirtyFlags,
     cold: Option<Box<NodeCold>>,
 }
 
@@ -352,7 +413,7 @@ impl fmt::Debug for Node {
             .field("id", &self.id)
             .field("parent", &self.parent)
             .field("children", &self.children)
-            .field("kind", &self.kind)
+            .field("kind", self.kind())
             .field("style", self.style())
             .field("style_patch", self.style_patch())
             .field("bind_style", &self.bind_style().map(|_| "<closure>"))
@@ -366,7 +427,7 @@ impl fmt::Debug for Node {
             .field("text_content_width", &self.text_content_width())
             .field("layout", &self.layout)
             .field("local", &self.local)
-            .field("local_border", &self.local_border)
+            .field("local_border", &self.local_border())
             .field("laid_out_epoch", &self.laid_out_epoch)
             .field("damage", &self.damage())
             .field("lanes", &self.lanes())
@@ -385,6 +446,10 @@ impl Node {
     }
 
     fn cold_mut(&mut self) -> &mut NodeCold {
+        debug_assert!(
+            self.cold.is_some() || self.kind == NodeKindTag::Box,
+            "只有 Box 节点可以在无冷数据时新建 NodeCold"
+        );
         self.cold
             .get_or_insert_with(|| Box::new(NodeCold::default()))
             .as_mut()
@@ -404,12 +469,24 @@ impl Node {
 
     #[must_use]
     pub fn kind(&self) -> &NodeKind {
-        &self.kind
+        match self.cold() {
+            Some(cold) => &cold.kind,
+            None => box_kind(),
+        }
+    }
+
+    fn kind_mut(&mut self) -> Option<&mut NodeKind> {
+        self.cold.as_mut().map(|cold| &mut cold.kind)
+    }
+
+    #[must_use]
+    pub(crate) fn kind_tag(&self) -> NodeKindTag {
+        self.kind
     }
 
     #[must_use]
     pub(crate) fn canvas(&self) -> Option<&Arc<Canvas>> {
-        match &self.kind {
+        match self.kind() {
             NodeKind::Canvas(canvas) => Some(canvas),
             _ => None,
         }
@@ -483,8 +560,21 @@ impl Node {
     }
 
     #[must_use]
-    pub fn parent(&self) -> Option<NodeId> {
+    pub(crate) fn parent_slot(&self) -> NodeSlot {
         self.parent
+    }
+
+    #[must_use]
+    pub(crate) fn local_border(&self) -> LogicalEdges {
+        self.cold()
+            .map_or(LogicalEdges::ZERO, |cold| cold.local_border)
+    }
+
+    pub(crate) fn set_local_border(&mut self, border: LogicalEdges) {
+        if border == LogicalEdges::ZERO && self.cold.is_none() {
+            return;
+        }
+        self.cold_mut().local_border = border;
     }
 
     #[must_use]
@@ -545,7 +635,10 @@ impl Node {
             return;
         }
         cold.aux = None;
-        if cold.style.is_default() {
+        if cold.style.is_default()
+            && cold.local_border == LogicalEdges::ZERO
+            && matches!(cold.kind, NodeKind::Box)
+        {
             self.cold = None;
         }
     }
@@ -912,6 +1005,15 @@ impl NodeTree {
             .get(node)
             .map_or(&[], |target| self.child_arena.slice(target.children))
     }
+    #[must_use]
+    pub(crate) fn parent_slot(&self, node: NodeId) -> Option<NodeSlot> {
+        let slot = self.arena.get(node)?.parent_slot();
+        (!slot.is_none()).then_some(slot)
+    }
+    #[must_use]
+    pub fn parent(&self, node: NodeId) -> Option<NodeId> {
+        self.arena.key_at(self.parent_slot(node)?.index())
+    }
     pub(crate) fn push_child(&mut self, parent: NodeId, child: NodeId) {
         self.compact_children_if_needed();
         let NodeTree {
@@ -1111,7 +1213,7 @@ impl NodeTree {
         let target = self.get(node).ok()?;
         let mut offset = LogicalPoint::ZERO;
         let mut popup_offset = LogicalPoint::ZERO;
-        let mut cursor = target.parent();
+        let mut cursor = self.parent(node);
         while let Some(current) = cursor {
             offset += self
                 .scroll_slot(current)
@@ -1119,7 +1221,7 @@ impl NodeTree {
             if let Some(transform) = self.popup_transform(current) {
                 popup_offset += transform.offset;
             }
-            cursor = self.get(current).ok()?.parent();
+            cursor = self.parent(current);
         }
         Some(target.layout().bounds.translate(LogicalPoint::new(
             -offset.x + popup_offset.x,
@@ -1842,7 +1944,7 @@ impl NodeTree {
             if content::popup_transform(self, current).is_some_and(|transform| transform.blocked) {
                 return true;
             }
-            cursor = self.get(current).ok().and_then(|target| target.parent());
+            cursor = self.parent(current);
         }
         false
     }

@@ -18,7 +18,7 @@ use crate::{
     node::{
         dependency::ReadCtx,
         id::NodeId,
-        tree::{Node, NodeKind, NodeTree},
+        tree::{NodeKind, NodeTree},
     },
     paint::style::Clip,
 };
@@ -734,7 +734,7 @@ fn identity_key(
     {
         return Some(A11yKey::App(key));
     }
-    let parent = tree.get(node).ok()?.parent()?;
+    let parent = tree.parent(node)?;
     let slot = tree.virtual_slot(parent)?;
     let (index, _) = slot.mounted.iter().find(|(_, row)| *row == node)?;
     Some(A11yKey::VirtualRow {
@@ -744,14 +744,14 @@ fn identity_key(
 }
 
 fn virtual_set_position(tree: &NodeTree, node: NodeId) -> Option<(usize, usize)> {
-    let mut cursor = tree.get(node).ok().and_then(|target| target.parent());
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if let Some(slot) = tree.virtual_slot(current)
             && let Some((index, _)) = slot.mounted.iter().find(|(_, row)| *row == node)
         {
             return Some((*index, slot.count));
         }
-        cursor = tree.get(current).ok().and_then(|target| target.parent());
+        cursor = tree.parent(current);
     }
     None
 }
@@ -871,7 +871,7 @@ fn build_table_index(tree: &NodeTree, table: NodeId) -> TableIndex {
             if row_window {
                 let base = next_row;
                 next_row = next_row.saturating_add(slot.count);
-                if tree.get(node).ok().and_then(Node::parent) == Some(table) {
+                if tree.parent(node) == Some(table) {
                     index.children.push(node);
                 }
                 for (item, row) in &slot.mounted {
@@ -885,7 +885,7 @@ fn build_table_index(tree: &NodeTree, table: NodeId) -> TableIndex {
         }
         match declared_role(tree, node) {
             Some(A11yRole::Table | A11yRole::Grid) => {
-                if tree.get(node).ok().and_then(Node::parent) == Some(table) {
+                if tree.parent(node) == Some(table) {
                     index.children.push(node);
                 }
                 continue;
@@ -956,13 +956,13 @@ fn build_tree_index(tree: &NodeTree, root: NodeId) -> TreeIndex {
                 node
             }
             Some(A11yRole::Tree) => {
-                if tree.get(node).ok().and_then(Node::parent) == Some(logical_parent) {
+                if tree.parent(node) == Some(logical_parent) {
                     index.children.entry(logical_parent).or_default().push(node);
                 }
                 continue;
             }
             _ => {
-                if tree.get(node).ok().and_then(Node::parent) == Some(logical_parent) {
+                if tree.parent(node) == Some(logical_parent) {
                     index.children.entry(logical_parent).or_default().push(node);
                 }
                 logical_parent
@@ -987,12 +987,12 @@ fn nearest_ancestor_where(
     node: NodeId,
     predicate: impl Fn(A11yRole) -> bool,
 ) -> Option<NodeId> {
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if declared_role(tree, current).is_some_and(&predicate) {
             return Some(current);
         }
-        cursor = tree.get(current).ok().and_then(Node::parent);
+        cursor = tree.parent(current);
     }
     None
 }
@@ -1004,7 +1004,7 @@ pub(crate) fn nearest_collection_ancestor(tree: &NodeTree, node: NodeId) -> Opti
 }
 
 fn nearest_declared_container(tree: &NodeTree, node: NodeId) -> Option<(NodeId, A11yRole)> {
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if let Some(
             role @ (A11yRole::Table
@@ -1016,7 +1016,7 @@ fn nearest_declared_container(tree: &NodeTree, node: NodeId) -> Option<(NodeId, 
         {
             return Some((current, role));
         }
-        cursor = tree.get(current).ok().and_then(Node::parent);
+        cursor = tree.parent(current);
     }
     None
 }
@@ -1213,9 +1213,7 @@ fn raw_parent_cycle(
 
 pub(crate) fn logical_a11y_parent(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
     let physical = tree
-        .get(node)
-        .ok()
-        .and_then(Node::parent)
+        .parent(node)
         .and_then(|parent| lifted_skip_container(tree, parent));
     let adopted = match declared_role(tree, node) {
         Some(A11yRole::Row) => nearest_ancestor_where(tree, node, |role| {
@@ -1280,21 +1278,21 @@ fn lifted_skip_container(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
         if tree.hit_focus_skip(current) != crate::node::tree::HitFocusSkip::Container {
             return Some(current);
         }
-        cursor = tree.get(current).ok().and_then(Node::parent);
+        cursor = tree.parent(current);
     }
     None
 }
 
 fn tree_collection_root(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
     let mut outermost_item = None;
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         match declared_role(tree, current) {
             Some(A11yRole::Tree) => return Some(current),
             Some(A11yRole::TreeItem) => outermost_item = Some(current),
             _ => {}
         }
-        cursor = tree.get(current).ok().and_then(Node::parent);
+        cursor = tree.parent(current);
     }
     outermost_item
 }
@@ -1382,7 +1380,7 @@ fn logical_physical_children(
 }
 
 fn hidden_by_skipped_ancestors(tree: &NodeTree, node: NodeId, a11y_parent: Option<NodeId>) -> bool {
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if Some(current) == a11y_parent {
             return false;
@@ -1405,7 +1403,7 @@ fn hidden_by_skipped_ancestors(tree: &NodeTree, node: NodeId, a11y_parent: Optio
         {
             return true;
         }
-        cursor = target.parent();
+        cursor = tree.parent(current);
     }
     false
 }
@@ -1426,7 +1424,7 @@ fn hidden_menu_separator(
     if role != A11yRole::Separator {
         return false;
     }
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         let overlay_role = context.overlay(current).and_then(|overlay| overlay.role);
         if overlay_role.is_some_and(|role| matches!(role, A11yRole::Menu | A11yRole::MenuBar))
@@ -1437,7 +1435,7 @@ fn hidden_menu_separator(
         {
             return true;
         }
-        cursor = tree.get(current).ok().and_then(Node::parent);
+        cursor = tree.parent(current);
     }
     false
 }
@@ -1546,7 +1544,7 @@ fn derive_table_semantics(
 }
 
 fn cell_sibling_index(tree: &NodeTree, node: NodeId) -> Option<usize> {
-    let parent = tree.get(node).ok()?.parent()?;
+    let parent = tree.parent(node)?;
     let mut index = 0usize;
     for child in tree.children(parent) {
         if *child == node {

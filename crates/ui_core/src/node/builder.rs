@@ -277,7 +277,7 @@ impl NodeBuilder {
     pub fn build(self, tree: &mut NodeTree, parent: NodeId) -> Result<NodeId, EngineError> {
         let parent_node = tree.get(parent)?;
         debug_assert!(
-            !(parent_node.kind().is_leaf() || parent_node.layout_override().is_some()),
+            !(parent_node.kind_tag().is_leaf() || parent_node.layout_override().is_some()),
             "leaf nodes cannot have children: canvas/geometry/override nodes do not lay out \
              children, so the subtree would never produce layout boxes or pixels"
         );
@@ -394,8 +394,8 @@ mod tests {
             NodeKind::Geometry(id) => assert_eq!(*id, GeometryId::for_test(2, 5)),
             other => panic!("expected Geometry, got {other:?}"),
         }
-        assert!(tree.get(canvas).expect("存在").kind().is_leaf());
-        assert!(tree.get(geometry).expect("存在").kind().is_leaf());
+        assert!(tree.get(canvas).expect("存在").kind_tag().is_leaf());
+        assert!(tree.get(geometry).expect("存在").kind_tag().is_leaf());
     }
 
     #[test]
@@ -427,7 +427,7 @@ mod tests {
             }
             other => panic!("expected Image, got {other:?}"),
         }
-        assert!(target.kind().is_leaf(), "图片是叶子节点");
+        assert!(target.kind_tag().is_leaf(), "图片是叶子节点");
         assert!(
             tree.measure_of(node).is_none(),
             "builder 不伪造与资源不一致的尺寸"
@@ -673,7 +673,7 @@ mod tests {
             .build(&mut tree, root)
             .expect("挂载成功");
 
-        assert!(tree.get(node).expect("存在").kind().is_leaf());
+        assert!(tree.get(node).expect("存在").kind_tag().is_leaf());
         assert!(
             tree.take_bind_text(node).is_some(),
             "bind_text 必须存进节点"

@@ -44,12 +44,12 @@ pub(crate) fn text_caret_rect(
     );
     let mut screen = scroll::to_screen(&window.tree, node, local.translate(origin));
     let mut popup_offset = LogicalPoint::ZERO;
-    let mut cursor = window.tree.get(node)?.parent();
+    let mut cursor = window.tree.parent(node);
     while let Some(current) = cursor {
         if let Some(transform) = window.tree.popup_transform(current) {
             popup_offset += transform.offset;
         }
-        cursor = window.tree.get(current)?.parent();
+        cursor = window.tree.parent(current);
     }
     screen.origin += popup_offset;
     Ok(screen)

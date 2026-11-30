@@ -122,7 +122,7 @@ fn walk_to_focusable(
         if let Some(target) = resolve_delegate(window, node) {
             return Some(target);
         }
-        cursor = window.tree().get(node).ok().and_then(Node::parent);
+        cursor = window.tree().parent(node);
     }
     None
 }
@@ -243,8 +243,8 @@ fn path(tree: &NodeTree, node: NodeId) -> Option<SmallVec<[usize; 16]>> {
     let mut indices: SmallVec<[usize; 16]> = SmallVec::new();
     let mut cursor = node;
     loop {
-        let target = tree.get(cursor).ok()?;
-        let Some(parent) = target.parent() else {
+        tree.get(cursor).ok()?;
+        let Some(parent) = tree.parent(cursor) else {
             break;
         };
         let index = tree

@@ -436,7 +436,7 @@ impl IndicatorPanel {
                 inside = Some(*id);
                 break;
             }
-            current = cx.tree().get(node).ok().and_then(|node| node.parent());
+            current = cx.tree().parent(node);
         }
         let target = inside.filter(|id| {
             let definition = crate::indicator::definition_of(*id);

@@ -14,7 +14,7 @@ use crate::{
     math::{LogicalPoint, LogicalPx, px},
     node::{
         id::NodeId,
-        tree::{Node, NodeKind, NodeTree},
+        tree::{NodeKind, NodeTree},
     },
     popup::{DismissReason, PopupTier},
     window::{Window, WindowId},
@@ -380,7 +380,7 @@ fn normalized_selection_target(tree: &NodeTree, target: NodeId) -> NodeId {
     if !is_text_run(tree, target) {
         return target;
     }
-    let mut cursor = tree.get(target).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(target);
     let mut hops = 0;
     while let Some(parent) = cursor {
         if is_text_input(tree, parent) {
@@ -390,7 +390,7 @@ fn normalized_selection_target(tree: &NodeTree, target: NodeId) -> NodeId {
         if hops >= 2 {
             break;
         }
-        cursor = tree.get(parent).ok().and_then(Node::parent);
+        cursor = tree.parent(parent);
     }
     target
 }

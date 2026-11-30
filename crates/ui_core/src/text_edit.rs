@@ -3274,7 +3274,7 @@ fn ime_cursor_area_visible(tree: &NodeTree, node: NodeId) -> bool {
             Some(value) => value.clamp(0.0, 1.0),
             None => 1.0,
         };
-        cursor = target.parent();
+        cursor = tree.parent(current);
     }
     if opacity <= 0.0 {
         return false;
@@ -3287,7 +3287,7 @@ fn ime_cursor_area_visible(tree: &NodeTree, node: NodeId) -> bool {
         return false;
     }
     let screen = scroll::to_screen(tree, node, bounds);
-    let mut cursor = target.parent();
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         let Ok(ancestor) = tree.get(current) else {
             return false;
@@ -3302,7 +3302,7 @@ fn ime_cursor_area_visible(tree: &NodeTree, node: NodeId) -> bool {
                 return false;
             }
         }
-        cursor = ancestor.parent();
+        cursor = tree.parent(current);
     }
     true
 }

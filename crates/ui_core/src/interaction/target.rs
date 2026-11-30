@@ -13,7 +13,7 @@ pub(crate) fn resolve_cursor(tree: &NodeTree, hover: Option<NodeId>) -> Cursor {
         {
             return shape;
         }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
+        cursor = tree.parent(node);
     }
     Cursor::Default
 }
@@ -30,7 +30,7 @@ pub(crate) fn action_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Ac
         {
             return Some((node, action));
         }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
+        cursor = tree.parent(node);
     }
     None
 }
@@ -47,7 +47,7 @@ pub(crate) fn drag_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Acti
         {
             return Some((node, action));
         }
-        cursor = tree.get(node).ok().and_then(|target| target.parent());
+        cursor = tree.parent(node);
     }
     None
 }

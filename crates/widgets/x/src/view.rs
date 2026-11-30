@@ -460,7 +460,7 @@ impl WidgetView for XWidget {
                     found = Some(url.clone());
                     break;
                 }
-                node = cx.tree().get(current).ok().and_then(|node| node.parent());
+                node = cx.tree().parent(current);
             }
             found
         };
@@ -479,7 +479,7 @@ impl WidgetView for XWidget {
                     found = Some(url.clone());
                     break;
                 }
-                node = cx.tree().get(current).ok().and_then(|node| node.parent());
+                node = cx.tree().parent(current);
             }
             found
         };

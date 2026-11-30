@@ -712,7 +712,7 @@ pub(crate) fn on_key(
                 {
                     scoped_actions.push(action);
                 }
-                cursor = tree.get(scope).ok().and_then(|target| target.parent());
+                cursor = tree.parent(scope);
             }
         }
         if let Some(node) = focused {

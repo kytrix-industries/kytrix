@@ -1569,9 +1569,7 @@ mod tests {
             .window(app.window_id())
             .expect("window")
             .tree()
-            .get(header0)
-            .expect("header cell")
-            .parent()
+            .parent(header0)
             .expect("header row");
         let mounted = table.list().mounted_rows(app.app());
         assert!(mounted.len() < 100, "100 行只挂可见窗口：{}", mounted.len());
@@ -1850,9 +1848,7 @@ mod tests {
             .window(app.window_id())
             .expect("window")
             .tree()
-            .get(header0)
-            .expect("header cell")
-            .parent()
+            .parent(header0)
             .expect("header row");
         assert_eq!(a11y_of(&snapshot, header_row).row_count, Some(3));
         assert_eq!(a11y_of(&snapshot, header0).row_count, Some(3));
@@ -2109,14 +2105,14 @@ mod tests {
         };
         let tree = target.tree();
         let mut total = LogicalPoint::ZERO;
-        let mut cursor = tree.get(node).ok().and_then(|target| target.parent());
+        let mut cursor = tree.parent(node);
         while let Some(current) = cursor {
             if let Some(handle) = app.scroll_handle(window, current)
                 && let Some(state) = app.scroll_state(&handle)
             {
                 total = LogicalPoint::new(total.x + state.offset.x, total.y + state.offset.y);
             }
-            cursor = tree.get(current).ok().and_then(|target| target.parent());
+            cursor = tree.parent(current);
         }
         total
     }
@@ -2348,9 +2344,7 @@ mod tests {
             .window(harness.app.window_id())
             .expect("window")
             .tree()
-            .get(header_cell)
-            .expect("header")
-            .parent()
+            .parent(header_cell)
             .expect("header row");
         assert!(
             harness

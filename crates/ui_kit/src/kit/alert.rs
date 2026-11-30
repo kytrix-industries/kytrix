@@ -894,11 +894,7 @@ mod tests {
             Some(ColorResolver.resolve(danger).components),
             "错误行必须用 danger 前景"
         );
-        let column = tree
-            .get(error)
-            .expect("error")
-            .parent()
-            .expect("error column");
+        let column = tree.parent(error).expect("error column");
         assert_eq!(
             tree.get(column).expect("column").style().inner().gap.height,
             taffy::style::LengthPercentage::length(4.0),

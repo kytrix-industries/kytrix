@@ -194,7 +194,7 @@ pub(crate) fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) 
             return;
         };
         let reads_focus = slot.reads_focus();
-        let parent = slot.parent();
+        let parent = tree.parent(current);
         if reads_focus {
             tree.mark_bind(current);
             tree.mark_paint(current);

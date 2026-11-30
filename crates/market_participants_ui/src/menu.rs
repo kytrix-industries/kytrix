@@ -993,7 +993,7 @@ mod tests {
                 within = true;
                 break;
             }
-            cursor = tree.get(current).ok().and_then(|entry| entry.parent());
+            cursor = tree.parent(current);
         }
         assert!(within, "Tab keeps the focus inside the modal panel");
     }

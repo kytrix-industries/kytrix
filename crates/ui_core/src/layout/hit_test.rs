@@ -411,7 +411,7 @@ fn pick(
             if let Some(transform) = tree.popup_transform(*child) {
                 subtree = subtree.translate(transform.offset);
             }
-            if transforms && child_slot.kind().is_geometry() {
+            if transforms && child_slot.kind_tag().is_geometry() {
                 let transform = tree.geometry_transform(*child);
                 if transform != Transform::IDENTITY {
                     let child_bounds = child_slot.layout().bounds.translate(negate(child_offset));
@@ -448,7 +448,7 @@ fn pick(
         tree.note_hit_test_skip();
         return None;
     }
-    if transforms && slot.kind().is_geometry() {
+    if transforms && slot.kind_tag().is_geometry() {
         let transform = tree.geometry_transform(node);
         if transform != Transform::IDENTITY {
             return hit_transformed(

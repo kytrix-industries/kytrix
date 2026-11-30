@@ -1132,11 +1132,7 @@ impl CoinMarketCapFearAndGreedIndexWidget {
             return Ok(());
         }
         let node = header.node;
-        let parent = cx
-            .tree()
-            .get(node)
-            .ok()
-            .and_then(ui_core::node::tree::Node::parent);
+        let parent = cx.tree().parent(node);
         self.release_header(cx, true);
         match parent {
             Some(parent) if cx.tree().get(parent).is_ok() => self.build_header(parent, cx),

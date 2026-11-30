@@ -68,18 +68,18 @@ pub(crate) fn is_effectively_visible(tree: &NodeTree, node: NodeId) -> bool {
         if !is_visible_locally(tree, candidate) {
             return false;
         }
-        current = tree.arena.get(candidate).and_then(|target| target.parent);
+        current = tree.parent(candidate);
     }
     true
 }
 
 pub(crate) fn is_ancestor(tree: &NodeTree, ancestor: NodeId, node: NodeId) -> bool {
-    let mut cursor = tree.arena.get(node).and_then(|target| target.parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if current == ancestor {
             return true;
         }
-        cursor = tree.arena.get(current).and_then(|target| target.parent);
+        cursor = tree.parent(current);
     }
     false
 }

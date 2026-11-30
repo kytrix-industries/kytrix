@@ -5,7 +5,7 @@ use crate::{
     a11y::{A11yAction, A11yDiagnostic, A11yRole},
     node::{
         id::NodeId,
-        tree::{HitFocusSkip, Node, NodeTree},
+        tree::{HitFocusSkip, NodeTree},
     },
     popup::{HasPopup, PopupEntry, PopupId, PopupStack, PopupState, PopupTier},
 };
@@ -62,10 +62,7 @@ impl A11yPopupContext {
             if self.modal_scope.contains(&current) {
                 return true;
             }
-            cursor = tree
-                .get(current)
-                .ok()
-                .and_then(crate::node::tree::Node::parent);
+            cursor = tree.parent(current);
         }
         false
     }
@@ -255,7 +252,7 @@ pub(crate) fn resolve_parent(tree: &NodeTree, node: NodeId, parent: NodeId) -> O
         if steps > tree.len() {
             return None;
         }
-        cursor = tree.get(cursor).ok().and_then(Node::parent)?;
+        cursor = tree.parent(cursor)?;
     }
     if cursor == node || is_physical_descendant(tree, node, cursor) {
         return None;
@@ -264,12 +261,12 @@ pub(crate) fn resolve_parent(tree: &NodeTree, node: NodeId, parent: NodeId) -> O
 }
 
 pub(crate) fn is_physical_descendant(tree: &NodeTree, ancestor: NodeId, node: NodeId) -> bool {
-    let mut cursor = tree.get(node).ok().and_then(Node::parent);
+    let mut cursor = tree.parent(node);
     while let Some(current) = cursor {
         if current == ancestor {
             return true;
         }
-        cursor = tree.get(current).ok().and_then(Node::parent);
+        cursor = tree.parent(current);
     }
     false
 }

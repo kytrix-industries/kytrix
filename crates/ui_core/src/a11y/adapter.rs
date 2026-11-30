@@ -1444,11 +1444,7 @@ mod tests {
                 assert!(snapshot.full, "首笔必须带 TreeInfo");
             }
             for record in &snapshot.nodes {
-                if let Some(parent_engine) = tree
-                    .get(record.engine)
-                    .ok()
-                    .and_then(crate::node::tree::Node::parent)
-                {
+                if let Some(parent_engine) = tree.parent(record.engine) {
                     assert!(
                         seen.contains(&parent_engine)
                             || snapshot

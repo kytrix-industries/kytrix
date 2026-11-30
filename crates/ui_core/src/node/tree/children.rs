@@ -3,12 +3,12 @@ use crate::node::id::NodeId;
 const MIN_CAPACITY: u32 = 4;
 const COMPACTION_THRESHOLD_SLOTS: usize = 4096;
 const COMPACTION_DEAD_RATIO: usize = 4;
+const UNALLOCATED: u32 = u32::MAX;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChildRange {
     start: u32,
     len: u32,
-    cap: u32,
 }
 
 impl ChildRange {
@@ -17,8 +17,18 @@ impl ChildRange {
     }
 }
 
+impl Default for ChildRange {
+    fn default() -> Self {
+        Self {
+            start: UNALLOCATED,
+            len: 0,
+        }
+    }
+}
+
 pub(crate) struct ChildrenArena {
     slots: Vec<NodeId>,
+    caps: Vec<u32>,
     dead_slots: usize,
     #[cfg(test)]
     relocations: usize,
@@ -28,6 +38,7 @@ impl ChildrenArena {
     pub(crate) fn new() -> Self {
         Self {
             slots: Vec::new(),
+            caps: Vec::new(),
             dead_slots: 0,
             #[cfg(test)]
             relocations: 0,
@@ -35,12 +46,15 @@ impl ChildrenArena {
     }
 
     pub(crate) fn slice(&self, range: ChildRange) -> &[NodeId] {
+        if range.len == 0 {
+            return &[];
+        }
         let start = range.start as usize;
         &self.slots[start..start + range.len()]
     }
 
     pub(crate) fn push(&mut self, range: &mut ChildRange, child: NodeId) {
-        if range.len == range.cap {
+        if range.len == self.capacity(*range) {
             let capacity = growth_capacity(range.len, 1);
             self.relocate(range, capacity, child);
         }
@@ -50,7 +64,7 @@ impl ChildrenArena {
     }
 
     pub(crate) fn insert(&mut self, range: &mut ChildRange, index: usize, child: NodeId) {
-        if range.len == range.cap {
+        if range.len == self.capacity(*range) {
             let capacity = growth_capacity(range.len, 1);
             self.relocate(range, capacity, child);
         }
@@ -62,6 +76,9 @@ impl ChildrenArena {
     }
 
     pub(crate) fn remove(&mut self, range: &mut ChildRange, child: NodeId) -> bool {
+        if range.len == 0 {
+            return false;
+        }
         let start = range.start as usize;
         let end = start + range.len();
         let Some(index) = self.slots[start..end]
@@ -81,7 +98,7 @@ impl ChildrenArena {
             self.release(range);
             return;
         };
-        if items.len() as u32 > range.cap {
+        if items.len() as u32 > self.capacity(*range) {
             let capacity = growth_capacity(range.len, items.len());
             self.relocate(range, capacity, first);
         }
@@ -91,7 +108,11 @@ impl ChildrenArena {
     }
 
     pub(crate) fn release(&mut self, range: &mut ChildRange) {
-        self.dead_slots += range.cap as usize;
+        if range.start != UNALLOCATED {
+            let start = range.start as usize;
+            self.dead_slots += self.caps[start] as usize;
+            self.caps[start] = 0;
+        }
         *range = ChildRange::default();
     }
 
@@ -103,6 +124,7 @@ impl ChildrenArena {
     pub(crate) fn compact<'a>(&mut self, ranges: impl Iterator<Item = &'a mut ChildRange>) {
         let live_slots = self.slots.len().saturating_sub(self.dead_slots);
         let mut slots: Vec<NodeId> = Vec::with_capacity(live_slots);
+        let mut caps: Vec<u32> = Vec::with_capacity(live_slots);
         for range in ranges {
             if range.len == 0 {
                 *range = ChildRange::default();
@@ -111,26 +133,43 @@ impl ChildrenArena {
             let start = u32::try_from(slots.len()).expect("children arena 槽位溢出 u32");
             let old_start = range.start as usize;
             slots.extend_from_slice(&self.slots[old_start..old_start + range.len()]);
+            caps.resize(slots.len(), 0);
+            caps[start as usize] = range.len;
             range.start = start;
-            range.cap = range.len;
         }
         self.slots = slots;
+        self.caps = caps;
         self.dead_slots = 0;
     }
 
+    fn capacity(&self, range: ChildRange) -> u32 {
+        if range.start == UNALLOCATED {
+            return 0;
+        }
+        self.caps[range.start as usize]
+    }
+
     fn relocate(&mut self, range: &mut ChildRange, capacity: u32, fill: NodeId) {
+        let old_cap = self.capacity(*range) as usize;
         let old_start = range.start as usize;
-        let old_cap = range.cap as usize;
         if old_cap > 0 && old_start + old_cap == self.slots.len() {
             self.slots.resize(old_start + capacity as usize, fill);
-            range.cap = capacity;
+            self.caps.resize(self.slots.len(), 0);
+            self.caps[old_start] = capacity;
             return;
         }
         let start = u32::try_from(self.slots.len()).expect("children arena 槽位溢出 u32");
         self.slots.resize((start + capacity) as usize, fill);
-        self.slots
-            .copy_within(old_start..old_start + range.len(), start as usize);
-        self.dead_slots += old_cap;
+        self.caps.resize(self.slots.len(), 0);
+        self.caps[start as usize] = capacity;
+        if range.len > 0 {
+            self.slots
+                .copy_within(old_start..old_start + range.len(), start as usize);
+        }
+        if old_cap > 0 {
+            self.dead_slots += old_cap;
+            self.caps[old_start] = 0;
+        }
         #[cfg(test)]
         {
             if range.len > 0 {
@@ -138,7 +177,6 @@ impl ChildrenArena {
             }
         }
         range.start = start;
-        range.cap = capacity;
     }
 
     #[cfg(test)]

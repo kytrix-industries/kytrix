@@ -16,7 +16,7 @@ use crate::{
     text_edit::EditableSpec,
 };
 
-const NODE_SIZE_MAX: usize = 160;
+const NODE_SIZE_MAX: usize = 92;
 
 fn boxed(tree: &mut NodeTree, parent: NodeId) -> NodeId {
     NodeBuilder::boxed().build(tree, parent).expect("挂载成功")
@@ -29,11 +29,7 @@ fn new_tree_has_root() {
 
     assert_eq!(tree.dfs_ids(), vec![root]);
     assert_eq!(tree.get(root).expect("root 存在").kind(), &NodeKind::Box);
-    assert_eq!(
-        tree.get(root).expect("root 存在").parent(),
-        None,
-        "root 无父"
-    );
+    assert_eq!(tree.parent(root), None, "root 无父");
 }
 
 #[test]
@@ -45,8 +41,8 @@ fn append_child_keeps_dfs_preorder() {
     let b = boxed(&mut tree, root);
 
     assert_eq!(tree.dfs_ids(), vec![root, a, a1, b]);
-    assert_eq!(tree.get(a).expect("存在").parent(), Some(root));
-    assert_eq!(tree.get(a1).expect("存在").parent(), Some(a));
+    assert_eq!(tree.parent(a), Some(root));
+    assert_eq!(tree.parent(a1), Some(a));
 }
 
 #[test]
@@ -65,8 +61,8 @@ fn append_child_reparents_and_splices() {
         vec![root, a, a1, b, b1],
         "DFS 先序：重挂后的子树排在父的末尾，且不重复"
     );
-    assert_eq!(tree.get(b).expect("存在").parent(), Some(a));
-    assert_eq!(tree.get(b1).expect("存在").parent(), Some(b));
+    assert_eq!(tree.parent(b), Some(a));
+    assert_eq!(tree.parent(b1), Some(b));
 }
 
 #[test]
@@ -256,6 +252,15 @@ fn node_and_handle_sizes() {
     println!("size_of::<LayoutBox>() = {}", size_of::<LayoutBox>());
     println!("size_of::<NodeKind>() = {}", size_of::<NodeKind>());
     println!(
+        "size_of::<NodeKindTag>() = {}",
+        size_of::<super::NodeKindTag>()
+    );
+    println!("size_of::<NodeSlot>() = {}", size_of::<super::NodeSlot>());
+    println!(
+        "size_of::<ChildRange>() = {}",
+        size_of::<super::children::ChildRange>()
+    );
+    println!(
         "size_of::<TextContent>() = {}",
         size_of::<crate::text::TextContent>()
     );
@@ -285,20 +290,36 @@ fn node_and_handle_sizes() {
         "size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>() = {}",
         size_of::<Option<Box<crate::a11y::tree::NodeA11y>>>()
     );
+    assert!(
+        node_size <= 92,
+        "Node 必须 ≤92 B（id12 + parent4 + children8 + kind1 + dirty2 + epoch4 + layout32 + local16 + \
+         cold8 + 对齐）；当前 {node_size} B"
+    );
     assert_eq!(
-        node_size, 136,
-        "Node 保持 136 B：StyleRef/NodeAux 全部外移进 cold 分配；当前 {node_size} B"
+        size_of::<super::NodeKindTag>(),
+        1,
+        "NodeKind 标签必须是 1 B（载荷在 NodeCold）"
+    );
+    assert_eq!(
+        size_of::<super::NodeSlot>(),
+        4,
+        "NodeSlot 必须是 4 B（u32 下标，NONE = u32::MAX）"
+    );
+    assert_eq!(
+        size_of::<super::children::ChildRange>(),
+        8,
+        "ChildRange 必须是 start/len 两个 u32（capacity 在 children arena 段头）"
     );
     assert!(
-        size_of::<super::NodeCold>() <= 32,
-        "NodeCold 必须 ≤32 B（StyleRef 默认/自有 + aux 指针）；当前 {} B",
+        size_of::<super::NodeCold>() <= 48,
+        "NodeCold 必须 ≤48 B（kind 载荷 + StyleRef + aux 指针 + local_border）；当前 {} B",
         size_of::<super::NodeCold>()
     );
     assert_eq!(
         size_of::<crate::text::TextContent>(),
         112,
         "TextContent 的尺寸基线（v2.1 E2 的 `runs: Option<Box<ThinSlice>>` +8；E2b 的归一化诊断 \
-         计数 +8。`NodeKind::Text` 装箱持有 TextContent ⇒ Node 恒 136 B，与 TextContent 尺寸无关）"
+         计数 +8。`NodeKind::Text` 装箱进 NodeCold ⇒ Node 尺寸与 TextContent 尺寸无关）"
     );
     assert_eq!(
         size_of::<Option<NodeId>>(),
@@ -584,11 +605,144 @@ fn text_tree(text: &str) -> (NodeTree, NodeId) {
 fn text_kind_is_a_leaf_and_exposes_its_content() {
     let (tree, node) = text_tree("hello");
 
-    assert!(tree.get(node).expect("存在").kind().is_leaf());
+    assert!(tree.get(node).expect("存在").kind_tag().is_leaf());
     let content = tree.text_content(node).expect("文本载荷");
     assert_eq!(content.text, "hello");
     assert!(tree.text_line(node).is_none(), "尚未 shape");
     assert!(tree.text_slot(node).is_none());
+}
+
+#[test]
+fn kind_payload_lives_in_the_cold_allocation() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let text = tree
+        .insert_child(
+            root,
+            NodeSpec::new(
+                NodeKind::Text(Box::new(crate::text::TextContent::new(
+                    SmolStr::new_static("cold"),
+                    crate::text::TextStyle::new(px(16.0)),
+                ))),
+                None,
+                None,
+            ),
+        )
+        .expect("挂载成功");
+
+    assert!(tree.get(text).expect("存在").kind_tag().is_text());
+    match tree.get(text).expect("存在").kind() {
+        NodeKind::Text(content) => assert_eq!(content.text, "cold"),
+        other => panic!("expected Text, got {other:?}"),
+    }
+    assert_eq!(
+        tree.text_content(text).map(|content| content.text.as_str()),
+        Some("cold"),
+        "默认样式不得让 kind 载荷丢失"
+    );
+    assert!(matches!(
+        tree.get(root).expect("存在").kind(),
+        NodeKind::Box
+    ));
+}
+
+#[test]
+fn parent_resolves_through_the_arena_generation() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    assert_eq!(tree.parent(root), None, "根无父");
+    assert_eq!(tree.parent_slot(root), None, "根的 parent 槽位是 NONE");
+
+    let parent = boxed(&mut tree, root);
+    let child = boxed(&mut tree, parent);
+    assert_eq!(tree.parent(parent), Some(root));
+    assert_eq!(tree.parent(child), Some(parent));
+    assert_eq!(
+        tree.parent_slot(child).map(super::NodeSlot::index),
+        Some(parent.index()),
+        "parent 槽位是 arena 下标"
+    );
+
+    tree.remove(parent).expect("卸载父");
+    assert_eq!(tree.parent(child), None, "陈旧句柄没有父");
+    let reused = boxed(&mut tree, root);
+    assert_eq!(reused.index(), parent.index(), "槽位复用");
+    assert_eq!(tree.parent(reused), Some(root));
+    assert_eq!(tree.parent(child), None, "旧代际句柄不得指向新节点的父");
+}
+
+#[test]
+fn parent_ids_carry_the_window_tag() {
+    let mut tree = NodeTree::new();
+    let window = crate::window::WindowId::for_test(7);
+    tree.bind_window(window);
+    let root = tree.root();
+    let child = boxed(&mut tree, root);
+
+    assert_eq!(tree.parent(child), Some(root));
+    assert_eq!(
+        tree.parent(child).and_then(NodeId::window),
+        Some(window),
+        "parent 返回的 NodeId 必须带窗口 tag"
+    );
+}
+
+#[test]
+fn local_border_survives_cold_pruning() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let node = boxed(&mut tree, root);
+    let layout = taffy::Layout {
+        border: taffy::geometry::Rect {
+            left: 2.0,
+            right: 3.0,
+            top: 1.0,
+            bottom: 4.0,
+        },
+        ..taffy::Layout::default()
+    };
+    tree.set_local_layout(node, &layout);
+
+    let expected = LogicalEdges::new(px(1.0), px(3.0), px(4.0), px(2.0));
+    assert_eq!(tree.get(node).expect("存在").local_border(), expected);
+    tree.clear_lane(node);
+    assert_eq!(
+        tree.get(node).expect("存在").local_border(),
+        expected,
+        "冷数据裁剪必须保留 local_border"
+    );
+}
+
+#[test]
+fn children_capacity_is_kept_per_parent_segment() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let parents: Vec<NodeId> = (0..3).map(|_| boxed(&mut tree, root)).collect();
+    let mut kids: Vec<Vec<NodeId>> = vec![Vec::new(); 3];
+    for _ in 0..6 {
+        for (index, parent) in parents.iter().enumerate() {
+            kids[index].push(boxed(&mut tree, *parent));
+            assert_eq!(
+                tree.children(*parent),
+                kids[index].as_slice(),
+                "交错追加：每段只看自己的 capacity"
+            );
+        }
+    }
+
+    let detached = kids[1][2];
+    assert!(tree.detach_child(parents[1], detached));
+    assert_eq!(tree.children(parents[1]).len(), 5);
+    assert_eq!(tree.children(parents[1])[2], kids[1][3]);
+
+    let dead_before = tree.child_arena.arena_stats().1;
+    tree.remove(parents[0]).expect("卸载父");
+    let dead_after = tree.child_arena.arena_stats().1;
+    assert_eq!(
+        dead_after,
+        dead_before + 8,
+        "释放时按段头 capacity（6 子 ⇒ cap 8）记空洞"
+    );
 }
 
 #[test]
@@ -1016,7 +1170,7 @@ fn node_size_after_p06() {
     println!("size_of::<Node>() = {size}");
     assert!(
         size <= NODE_SIZE_MAX,
-        "Node 尺寸上限 160 B（冷字段并入 NodeCold 的单次分配后 136 B；当前 {size} B）"
+        "Node 尺寸上限 92 B（NodeSlot parent + ChildRange 8 B + kind 标签 + local_border 冷化；当前 {size} B）"
     );
 }
 
@@ -1476,11 +1630,11 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
 }
 
 #[test]
-fn child_range_costs_twelve_bytes_per_node() {
+fn child_range_costs_eight_bytes_per_node() {
     assert_eq!(
         size_of::<super::children::ChildRange>(),
-        12,
-        "ChildRange = start/len/cap 三个 u32（capacity 随节点走；段头 capacity 需要 NodeSlot 的 4 B 边，属 P3a-2）"
+        8,
+        "ChildRange = start/len 两个 u32；capacity 在 children arena 段头"
     );
 }
 
@@ -1726,9 +1880,9 @@ fn every_child_id_in_every_segment_is_live_and_points_back_to_its_parent() {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         for child in tree.children(node) {
-            let target = tree.get(*child).expect("段内不得出现陈旧 id");
+            tree.get(*child).expect("段内不得出现陈旧 id");
             assert_eq!(
-                target.parent(),
+                tree.parent(*child),
                 Some(node),
                 "子节点的 parent 必须指回本节点"
             );

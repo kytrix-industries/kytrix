@@ -246,14 +246,12 @@ pub(crate) fn role_by_kind(tree: &NodeTree, node: NodeId, target: &Node) -> A11y
 }
 
 fn is_virtual_row(tree: &NodeTree, node: NodeId) -> bool {
-    tree.get(node)
-        .ok()
-        .and_then(crate::node::tree::Node::parent)
+    tree.parent(node)
         .is_some_and(|parent| tree.virtual_slot(parent).is_some())
 }
 
 fn is_text_run_in_input(tree: &NodeTree, node: NodeId) -> bool {
-    let Some(parent) = tree.get(node).ok().and_then(|target| target.parent()) else {
+    let Some(parent) = tree.parent(node) else {
         return false;
     };
     let Ok(parent_node) = tree.get(parent) else {

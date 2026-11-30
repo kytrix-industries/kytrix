@@ -16,7 +16,7 @@ use crate::{
 };
 
 pub(crate) fn text_content(tree: &NodeTree, node: NodeId) -> Option<&TextContent> {
-    tree.arena.get(node).and_then(|target| target.kind.text())
+    tree.arena.get(node).and_then(|target| target.kind().text())
 }
 
 pub(crate) fn editable(tree: &NodeTree, node: NodeId) -> Option<&crate::text_edit::EditableText> {
@@ -44,7 +44,7 @@ pub(crate) fn set_canvas(
     let Some(target) = tree.arena.get_mut(node) else {
         return false;
     };
-    let NodeKind::Canvas(existing) = &mut target.kind else {
+    let Some(NodeKind::Canvas(existing)) = target.kind_mut() else {
         return false;
     };
     let fresh = Arc::new(canvas);
@@ -83,8 +83,8 @@ pub(crate) fn canvas_geometry_ids(
 
 pub(crate) fn set_text_content(tree: &mut NodeTree, node: NodeId, content: TextContent) -> bool {
     match tree.arena.get_mut(node) {
-        Some(target) => match &mut target.kind {
-            NodeKind::Text(existing) => {
+        Some(target) => match target.kind_mut() {
+            Some(NodeKind::Text(existing)) => {
                 **existing = content;
                 tree.mark_text_dirty(node);
                 true
@@ -614,7 +614,7 @@ pub(crate) fn text_selection_rects(
     let Some(target) = tree.arena.get(node) else {
         return Err(EngineError::StaleNode { node });
     };
-    if target.kind.text().is_none() {
+    if !target.kind_tag().is_text() {
         return Err(EngineError::TextShape {
             node,
             detail: SmolStr::new_static("node is not a text node"),
@@ -642,7 +642,7 @@ pub(crate) fn text_caret_rect(
     let Some(target) = tree.arena.get(node) else {
         return Err(EngineError::StaleNode { node });
     };
-    if target.kind.text().is_none() {
+    if !target.kind_tag().is_text() {
         return Err(EngineError::TextShape {
             node,
             detail: SmolStr::new_static("node is not a text node"),
@@ -731,7 +731,7 @@ pub(crate) fn text_byte_index_at(
     let Some(target) = tree.arena.get(node) else {
         return Err(EngineError::StaleNode { node });
     };
-    if target.kind.text().is_none() {
+    if !target.kind_tag().is_text() {
         return Err(EngineError::StaleNode { node });
     }
     let Some(slot) = tree.text_slot(node) else {
@@ -936,7 +936,7 @@ pub(crate) fn mark_geometry_updated(tree: &mut NodeTree, geometry: GeometryId) -
         let Some(target) = tree.arena.get(node) else {
             continue;
         };
-        let is_canvas = matches!(target.kind(), NodeKind::Canvas(_));
+        let is_canvas = target.kind_tag().is_canvas();
         if is_canvas {
             tree.mark_paint(node);
         } else {
@@ -1069,8 +1069,8 @@ pub(crate) fn paint_state(
     let hidden = matches!(target.style().inner().display, taffy::style::Display::None)
         || target.style_patch().visible == Some(false);
     let needs_screen_bake = matches!(
-        target.kind(),
-        super::NodeKind::Geometry(_) | super::NodeKind::Canvas(_)
+        target.kind_tag(),
+        super::NodeKindTag::Geometry | super::NodeKindTag::Canvas
     );
     let effective_bake = if needs_screen_bake {
         screen_offset
@@ -1359,7 +1359,7 @@ pub(crate) fn is_effectively_interactive(tree: &NodeTree, node: NodeId) -> bool 
         if !is_hittable(tree, current) {
             return false;
         }
-        cursor = tree.arena.get(current).and_then(|target| target.parent);
+        cursor = tree.parent(current);
     }
     true
 }

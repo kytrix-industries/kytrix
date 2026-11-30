@@ -48,7 +48,7 @@ fn remove(
     #[cfg(debug_assertions)]
     {
         let tree = app.windows.get(&window).expect("① 已校验窗口").tree();
-        let mut cursor = tree.get(node).ok().and_then(|target| target.parent());
+        let mut cursor = tree.parent(node);
         while let Some(ancestor) = cursor {
             let removed_row_mounted = tree.virtual_slot(ancestor).is_some_and(|slot| {
                 slot.mounted
@@ -60,7 +60,7 @@ fn remove(
                 "remove_node 删除了虚拟列表的已挂载行：行只能由引擎回收（set_virtual_items / 滚动）。\
                  死 mounted 项会让该条目永不再挂载；请改数据源后调用 set_virtual_items"
             );
-            cursor = tree.get(ancestor).ok().and_then(|target| target.parent());
+            cursor = tree.parent(ancestor);
         }
     }
     if let Some(scope) = scope

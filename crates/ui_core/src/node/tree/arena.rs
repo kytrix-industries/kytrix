@@ -2,7 +2,8 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{
-    HitFocusSkip, LayoutBox, Node, NodeAux, NodeCold, NodeKind, NodeSpec, NodeTree, StyleRef,
+    HitFocusSkip, LayoutBox, Node, NodeAux, NodeCold, NodeKind, NodeKindTag, NodeSlot, NodeSpec,
+    NodeTree, StyleRef,
     children::{ChildRange, ChildrenArena},
     layout::LayoutStats,
 };
@@ -15,7 +16,7 @@ use crate::{
     },
     interaction::NodeInteraction,
     layout::{LayoutOverride, MeasureFn},
-    math::{LogicalEdges, LogicalPoint, LogicalRect},
+    math::{LogicalPoint, LogicalRect},
     node::{
         dependency::ReadCtx,
         dirty::{DirtyFlags, DirtySet},
@@ -32,17 +33,16 @@ pub(crate) fn new() -> NodeTree {
     let mut arena: Arena<Node> = Arena::new();
     let root = arena.insert_with(|id| Node {
         id,
-        parent: None,
+        parent: NodeSlot::NONE,
         children: ChildRange::default(),
-        kind: NodeKind::Box,
+        kind: NodeKindTag::Box,
+        dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        laid_out_epoch: 0,
         layout: LayoutBox::default(),
         local: LogicalRect::default(),
-        local_border: LogicalEdges::ZERO,
-        laid_out_epoch: 0,
-        dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
         cold: Some(Box::new(NodeCold {
             style: StyleRef::new(root_style),
-            aux: None,
+            ..NodeCold::default()
         })),
     });
     let mut dirty_layout = DirtySet::new();
@@ -250,43 +250,36 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
             ..NodeAux::default()
         })
     });
-    let cold = if style.is_default() && aux.is_none() {
+    let kind_tag = NodeKindTag::of(&kind);
+    let cold = if kind_tag == NodeKindTag::Box && style.is_default() && aux.is_none() {
         None
     } else {
-        Some(Box::new(NodeCold { style, aux }))
+        Some(Box::new(NodeCold {
+            kind,
+            style,
+            aux,
+            ..NodeCold::default()
+        }))
     };
     let id = tree.arena.insert_with(move |id| Node {
         id,
-        parent: None,
+        parent: NodeSlot::NONE,
         children: ChildRange::default(),
-        kind,
+        kind: kind_tag,
+        dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        laid_out_epoch: 0,
         layout: LayoutBox::default(),
         local: LogicalRect::default(),
-        local_border: LogicalEdges::ZERO,
-        laid_out_epoch: 0,
-        dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
         cold,
     });
-    if tree
-        .arena
-        .get(id)
-        .is_some_and(|target| target.kind.image().is_some())
-    {
+    if kind_tag.is_image() {
         tree.images_need_refresh = true;
         tree.image_nodes.push(id);
     }
-    if tree
-        .arena
-        .get(id)
-        .is_some_and(|target| matches!(target.kind, NodeKind::Canvas(_)))
-    {
+    if kind_tag.is_canvas() {
         tree.canvas_nodes.push(id);
     }
-    if tree
-        .arena
-        .get(id)
-        .is_some_and(|target| target.kind.text().is_some())
-    {
+    if kind_tag.is_text() {
         tree.text_nodes.push(id);
     }
     tree.layout_cache.remove(&id);
@@ -299,11 +292,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         tree.editable_slots.resize_with(index + 1, || None);
     }
     tree.editable_slots[index] = editable.map(|spec| Box::new(EditableText::new(spec)));
-    if tree
-        .arena
-        .get(id)
-        .is_some_and(|target| target.kind.text().is_some())
-    {
+    if kind_tag.is_text() {
         tree.mark_text_dirty(id);
     }
     if bound {
@@ -353,7 +342,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     tree.dirty_settle.insert(id);
     tree.hoisted.remove(&id);
     if let Some(node) = tree.arena.get_mut(id) {
-        node.parent = Some(parent);
+        node.parent = NodeSlot::from_index(parent.index());
     }
     let position = child_insert_position(tree, parent);
     tree.insert_child_at(parent, position, id);
@@ -385,14 +374,14 @@ pub(crate) fn append_child(
         return Ok(());
     }
 
-    if let Some(old_parent) = tree.get(child)?.parent {
+    if let Some(old_parent) = tree.parent(child) {
         tree.detach_child(old_parent, child);
         tree.mark_structure(old_parent);
         tree.mark_subtree_paint(child);
     }
 
     if let Some(node) = tree.arena.get_mut(child) {
-        node.parent = Some(parent);
+        node.parent = NodeSlot::from_index(parent.index());
     }
     let position = child_insert_position(tree, parent);
     tree.insert_child_at(parent, position, child);
@@ -427,8 +416,7 @@ fn child_insert_position(tree: &NodeTree, parent: NodeId) -> usize {
 
 pub(crate) fn pin_tail_child(tree: &mut NodeTree, node: NodeId) {
     debug_assert!(
-        tree.get(node)
-            .is_ok_and(|target| target.parent() == Some(tree.root)),
+        tree.parent(node) == Some(tree.root),
         "only root children can be pinned to the paint tail"
     );
     if !tree.paint_tail.contains(&node) {
@@ -503,13 +491,13 @@ fn mark_order_a11y(tree: &mut NodeTree, parent: NodeId) {
     if tree.hit_focus_skip(parent) != HitFocusSkip::Container {
         return;
     }
-    let mut cursor = tree.get(parent).ok().and_then(|node| node.parent());
+    let mut cursor = tree.parent(parent);
     while let Some(current) = cursor {
         tree.mark_a11y(current);
         if tree.hit_focus_skip(current) != HitFocusSkip::Container {
             return;
         }
-        cursor = tree.get(current).ok().and_then(|node| node.parent());
+        cursor = tree.parent(current);
     }
 }
 
@@ -520,10 +508,9 @@ pub(crate) fn remove(
     if node == tree.root {
         return Err(EngineError::StaleNode { node });
     }
-    let parent = tree
-        .get(node)?
-        .parent
-        .expect("non-root node always has a parent");
+    let Some(parent) = tree.parent(node) else {
+        return Err(EngineError::StaleNode { node });
+    };
     tree.detach_child(parent, node);
     let parent_own = tree
         .scroll_slot(parent)
@@ -551,7 +538,7 @@ pub(crate) fn remove(
     if block.iter().any(|id| {
         tree.arena
             .get(*id)
-            .is_some_and(|target| matches!(target.kind, NodeKind::Geometry(_)))
+            .is_some_and(|target| target.kind_tag().is_geometry())
     }) {
         tree.geometry_damage_escalation = true;
     }

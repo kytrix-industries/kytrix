@@ -269,7 +269,7 @@ impl ProfileMenu {
                     if current == popup {
                         return true;
                     }
-                    cursor = tree.get(current).ok().and_then(|entry| entry.parent());
+                    cursor = tree.parent(current);
                 }
                 false
             })
@@ -1878,7 +1878,7 @@ mod tests {
             if current == popup {
                 return true;
             }
-            cursor = tree.get(current).ok().and_then(|entry| entry.parent());
+            cursor = tree.parent(current);
         }
         false
     }

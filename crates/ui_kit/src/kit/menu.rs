@@ -890,7 +890,7 @@ impl ItemPanel {
             if let Some((index, _)) = rows.iter().find(|(_, row)| *row == current) {
                 return Some(*index);
             }
-            cursor = tree.get(current).ok().and_then(|target| target.parent());
+            cursor = tree.parent(current);
         }
         None
     }

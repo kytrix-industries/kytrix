@@ -3728,7 +3728,7 @@ mod tests {
             if current == ancestor {
                 return true;
             }
-            cursor = tree.get(current).ok().and_then(|target| target.parent());
+            cursor = tree.parent(current);
         }
         false
     }
