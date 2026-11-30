@@ -13,7 +13,7 @@ pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum LayerFormat {
-    Rgba8,
+    Bgra8,
 }
 
 pub(crate) const LAYER_SPLIT_IDLE_FRAMES: u8 = 8;
@@ -31,7 +31,7 @@ impl LayerTarget {
         origin: [0.0; 2],
         size: [0.0; 2],
         dpr: 0.0,
-        format: LayerFormat::Rgba8,
+        format: LayerFormat::Bgra8,
     };
 
     pub(crate) fn bucket(bounds: LogicalRect, scale: DevicePixelRatio) -> Self {
@@ -55,7 +55,7 @@ impl LayerTarget {
             origin: [x0, y0],
             size: [x1 - x0, y1 - y0],
             dpr: scale.factor(),
-            format: LayerFormat::Rgba8,
+            format: LayerFormat::Bgra8,
         }
     }
 
@@ -96,7 +96,7 @@ impl LayerTarget {
 
     pub(crate) const fn bytes_per_pixel(self) -> u64 {
         match self.format() {
-            LayerFormat::Rgba8 => 4,
+            LayerFormat::Bgra8 => 4,
         }
     }
 
@@ -105,7 +105,7 @@ impl LayerTarget {
         u64::from(width) * u64::from(height) * self.bytes_per_pixel()
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) fn physical_origin(self) -> [i32; 2] {
         let origin = self.origin();
         let dpr = self.dpr();
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(target.origin(), [0.0, 64.0], "桶原点向下取整到 64 px");
         assert_eq!(target.size(), [128.0, 64.0], "桶右/下边界向上取整到 64 px");
         assert_eq!(target.dpr(), 2.0, "DPR 是 target 有效键的一部分");
-        assert_eq!(target.format(), LayerFormat::Rgba8);
+        assert_eq!(target.format(), LayerFormat::Bgra8);
         assert_eq!(
             target.physical_size(),
             [256, 128],

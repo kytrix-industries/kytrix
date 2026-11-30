@@ -226,7 +226,7 @@ impl GpuRenderer {
         let geometry_upload = GeometryUploadArena::new(&shared)?;
         let mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         let timer = GpuTimer::new(&shared, &stream)?;
-        let layer_targets = LayerTargets::new(&shared)?;
+        let layer_targets = LayerTargets::new(&shared, descriptors.base())?;
 
         Ok(Self {
             shared,

@@ -29,17 +29,22 @@ use crate::{
 
 const SLOT_SRVS: u32 = 4;
 const SLOT_COUNT: u32 = MAX_FRAMES_IN_FLIGHT as u32;
-const WINDOW_SRVS: u32 = SLOT_SRVS * SLOT_COUNT;
+pub(crate) const LAYER_SRVS: u32 = 16;
+const WINDOW_SRVS: u32 = SLOT_SRVS * SLOT_COUNT + LAYER_SRVS;
 const ATLAS_SRVS: u32 = 3;
 pub(crate) const ATLAS_GENERATIONS: u8 = 2;
 const ATLAS_DESCRIPTORS: u32 = ATLAS_SRVS * ATLAS_GENERATIONS as u32;
 const SRV_HEAP_CAPACITY: u32 = 2048;
 pub(crate) const MAX_WINDOWS: u32 = (SRV_HEAP_CAPACITY - ATLAS_DESCRIPTORS) / WINDOW_SRVS;
 
+pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 8;
+
 const QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.dxil"));
 const QUAD_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.dxil"));
 const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
 const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
+const LAYER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.dxil"));
+const LAYER_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.ps.dxil"));
 const GEOMETRY_VS_UI: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/geometry.vs_ui.dxil"));
 const GEOMETRY_VS_TEXTURED: &[u8] = include_bytes!(concat!(
@@ -72,6 +77,7 @@ pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
     quad: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
+    layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
     geometry_image: ID3D12PipelineState,
     geometry_glyph: ID3D12PipelineState,
@@ -83,6 +89,8 @@ impl Pipeline {
         let quad_ps = shader(QUAD_PS, "quad.ps.dxil")?;
         let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
         let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
+        let layer_vs = shader(LAYER_VS, "layer.vs.dxil")?;
+        let layer_ps = shader(LAYER_PS, "layer.ps.dxil")?;
         let geometry_vs_ui = shader(GEOMETRY_VS_UI, "geometry.vs_ui.dxil")?;
         let geometry_vs_textured = shader(GEOMETRY_VS_TEXTURED, "geometry.vs_textured.dxil")?;
         let geometry_ps_ui = shader(GEOMETRY_PS_UI, "geometry.ps_ui.dxil")?;
@@ -107,6 +115,16 @@ impl Pipeline {
                 &root_signature,
                 quad_run_vs,
                 quad_run_ps,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                None,
+            )
+        }?;
+        let layer = unsafe {
+            create_pipeline_state(
+                device,
+                &root_signature,
+                layer_vs,
+                layer_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -154,6 +172,7 @@ impl Pipeline {
             root_signature,
             quad,
             quad_run,
+            layer,
             geometry_ui,
             geometry_image,
             geometry_glyph,
@@ -170,6 +189,10 @@ impl Pipeline {
 
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
         &self.quad_run
+    }
+
+    pub(crate) fn layer(&self) -> &ID3D12PipelineState {
+        &self.layer
     }
 
     pub(crate) fn geometry(&self, pipeline: GeometryPipeline) -> &ID3D12PipelineState {
@@ -222,6 +245,25 @@ impl SrvHeap {
 
     pub(crate) fn slot_table(&self, window_base: u32, slot: usize) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.gpu_handle(window_base + slot as u32 * SLOT_SRVS)
+    }
+
+    pub(crate) fn layer_table(&self, window_base: u32, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        debug_assert!(index < LAYER_SRVS, "layer descriptor index out of range");
+        self.gpu_handle(window_base + SLOT_SRVS * SLOT_COUNT + index)
+    }
+
+    pub(crate) fn write_layer(
+        &self,
+        device: &ID3D12Device,
+        window_base: u32,
+        index: u32,
+        texture: &ID3D12Resource,
+    ) {
+        debug_assert!(index < LAYER_SRVS, "layer descriptor index out of range");
+        let descriptor = self.cpu_handle(window_base + SLOT_SRVS * SLOT_COUNT + index);
+        unsafe {
+            device.CreateShaderResourceView(texture, Some(&layer_srv()), descriptor);
+        }
     }
 
     pub(crate) fn write_slot(
@@ -368,6 +410,22 @@ fn texture_srv(kind: AtlasKind, layers: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC 
     }
 }
 
+fn layer_srv() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    }
+}
+
 fn input_element(
     name: &'static CStr,
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -401,9 +459,16 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 0,
         },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: SLOT_SRVS + ATLAS_SRVS,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
     ];
 
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 3];
+    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 5];
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Constants: D3D12_ROOT_CONSTANTS {
@@ -429,6 +494,23 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     };
     parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[3].Anonymous = D3D12_ROOT_PARAMETER_0 {
+        Constants: D3D12_ROOT_CONSTANTS {
+            ShaderRegister: 1,
+            RegisterSpace: 0,
+            Num32BitValues: LAYER_UNIFORM_DWORDS,
+        },
+    };
+    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[4].Anonymous = D3D12_ROOT_PARAMETER_0 {
+        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+            NumDescriptorRanges: 1,
+            pDescriptorRanges: &ranges[2],
+        },
+    };
+    parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -953,8 +1035,8 @@ fn transition_buffer(
 mod tests {
 
     use super::{
-        ATLAS_DESCRIPTORS, ATLAS_GENERATIONS, ATLAS_SRVS, DescriptorArena, Pipeline, SrvHeap,
-        WINDOW_SRVS,
+        ATLAS_DESCRIPTORS, ATLAS_GENERATIONS, ATLAS_SRVS, DescriptorArena, LAYER_SRVS, Pipeline,
+        SLOT_SRVS, SrvHeap, WINDOW_SRVS,
     };
     use crate::{
         math::px,
@@ -969,6 +1051,7 @@ mod tests {
         let pipeline = Pipeline::new(device.raw()).expect("pipeline");
         let _ = pipeline.root_signature();
         let _ = pipeline.quad();
+        let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
     }
 
@@ -1008,6 +1091,23 @@ mod tests {
         assert_ne!(heap.slot_table(first, 0).ptr, generation0.ptr);
         assert_ne!(heap.slot_table(first, 1).ptr, heap.slot_table(first, 0).ptr);
         assert_eq!(ATLAS_GENERATIONS, 2, "C3 的判据建立在恰好两代之上");
+
+        assert_eq!(
+            heap.layer_table(first, 0).ptr - heap.slot_table(first, 0).ptr,
+            u64::from(descriptor_size) * u64::from(SLOT_SRVS * super::SLOT_COUNT),
+            "layer target 描述符段必须紧接在每窗口的帧槽 SRV 之后"
+        );
+        assert_eq!(
+            heap.layer_table(first, 1).ptr - heap.layer_table(first, 0).ptr,
+            u64::from(descriptor_size),
+            "layer 段按 target 池槽位逐个排布"
+        );
+        assert_eq!(LAYER_SRVS, 16, "layer 描述符段 = target 池上限");
+        assert_eq!(
+            WINDOW_SRVS,
+            SLOT_SRVS * super::SLOT_COUNT + LAYER_SRVS,
+            "窗口段必须包含 layer 段"
+        );
 
         arena.free(first);
         assert_eq!(arena.allocate(), Some(first));

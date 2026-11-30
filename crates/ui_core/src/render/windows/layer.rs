@@ -1,6 +1,6 @@
 use windows::Win32::Graphics::{
     Direct3D12::*,
-    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC},
+    Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC},
 };
 
 use crate::{
@@ -8,13 +8,16 @@ use crate::{
     render::{
         layer::{LayerFormat, LayerOp, LayerTarget},
         retire::GpuResourceHandle,
-        windows::device::{SharedGpu, init_error_from},
+        windows::{
+            device::{SharedGpu, init_error_from},
+            pipeline::LAYER_SRVS,
+        },
     },
 };
 
 pub(crate) const LAYER_POOL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-pub(crate) const LAYER_POOL_MAX_TARGETS: usize = 16;
+pub(crate) const LAYER_POOL_MAX_TARGETS: usize = LAYER_SRVS as usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LayerTargetKey {
@@ -127,12 +130,17 @@ pub(crate) struct LayerPassPlan {
 impl LayerPassPlan {
     pub(crate) fn evaluate(layers: &[LayerOp], pool: &LayerPoolPlan) -> Self {
         let mut blocked = layers.is_empty() || pool.over_budget;
+        let mut keys: Vec<LayerTargetKey> = Vec::with_capacity(layers.len());
         for layer in layers {
             let nested = layer.depth > 0 || layer.nested > 0;
             let targetless = layer.composite > 0.0 && layer.target.is_none();
             let alpha_invalid =
                 !(0.0..=1.0).contains(&layer.composite) || !layer.composite.is_finite();
             blocked |= nested || targetless || alpha_invalid;
+            if let Some(key) = LayerTargetKey::of(layer.target) {
+                blocked |= keys.contains(&key);
+                keys.push(key);
+            }
         }
         Self { enabled: !blocked }
     }
@@ -140,6 +148,7 @@ impl LayerPassPlan {
 
 pub(crate) struct LayerTargets {
     heap: ID3D12DescriptorHeap,
+    srv_base: u32,
     free_rtv: Vec<u32>,
     resident: Vec<LayerResident>,
     pool: LayerTargetPool,
@@ -150,10 +159,12 @@ struct LayerResident {
     key: LayerTargetKey,
     handle: GpuResourceHandle,
     slot: u32,
+    texture: ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
 }
 
 impl LayerTargets {
-    pub(crate) fn new(shared: &SharedGpu) -> Result<Self, EngineError> {
+    pub(crate) fn new(shared: &SharedGpu, srv_base: u32) -> Result<Self, EngineError> {
         let heap: ID3D12DescriptorHeap = unsafe {
             shared
                 .raw()
@@ -169,6 +180,7 @@ impl LayerTargets {
         free_rtv.extend((0..LAYER_POOL_MAX_TARGETS as u32).rev());
         Ok(Self {
             heap,
+            srv_base,
             free_rtv,
             resident: Vec::with_capacity(LAYER_POOL_MAX_TARGETS),
             pool: LayerTargetPool::default(),
@@ -179,6 +191,10 @@ impl LayerTargets {
     #[cfg(test)]
     pub(crate) fn enable(&mut self) {
         self.enabled = true;
+    }
+
+    pub(crate) const fn enabled(&self) -> bool {
+        self.enabled
     }
 
     pub(crate) fn sync(
@@ -212,6 +228,59 @@ impl LayerTargets {
         self.pool.reset();
     }
 
+    fn resident_of(&self, target: LayerTarget) -> Option<&LayerResident> {
+        let key = LayerTargetKey::of(target)?;
+        self.resident.iter().find(|entry| entry.key == key)
+    }
+
+    pub(crate) fn rtv(
+        &self,
+        shared: &SharedGpu,
+        target: LayerTarget,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let entry = self.resident_of(target)?;
+        Some(rtv_handle(shared.raw(), &self.heap, entry.slot))
+    }
+
+    pub(crate) fn srv(
+        &self,
+        shared: &SharedGpu,
+        target: LayerTarget,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let entry = self.resident_of(target)?;
+        Some(shared.srv_heap().layer_table(self.srv_base, entry.slot))
+    }
+
+    pub(crate) fn prepare_sample(&mut self, list: &ID3D12GraphicsCommandList) {
+        for entry in &mut self.resident {
+            if entry.state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                continue;
+            }
+            transition_texture(
+                list,
+                &entry.texture,
+                entry.state,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+            entry.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+    }
+
+    pub(crate) fn prepare_render(&mut self, list: &ID3D12GraphicsCommandList) {
+        for entry in &mut self.resident {
+            if entry.state == D3D12_RESOURCE_STATE_RENDER_TARGET {
+                continue;
+            }
+            transition_texture(
+                list,
+                &entry.texture,
+                entry.state,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            entry.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+    }
+
     fn create(&mut self, shared: &SharedGpu, key: LayerTargetKey) -> Result<(), EngineError> {
         let Some(slot) = self.free_rtv.pop() else {
             return Err(EngineError::AppInit {
@@ -222,7 +291,16 @@ impl LayerTargets {
         let handle = shared.allocate(texture.clone());
         let rtv = rtv_handle(shared.raw(), &self.heap, slot);
         create_render_target_view(shared.raw(), &texture, format_of(key.format()), rtv);
-        self.resident.push(LayerResident { key, handle, slot });
+        shared
+            .srv_heap()
+            .write_layer(shared.raw(), self.srv_base, slot, &texture);
+        self.resident.push(LayerResident {
+            key,
+            handle,
+            slot,
+            texture,
+            state: D3D12_RESOURCE_STATE_RENDER_TARGET,
+        });
         Ok(())
     }
 
@@ -248,7 +326,7 @@ impl LayerTargets {
 
 fn format_of(format: LayerFormat) -> DXGI_FORMAT {
     match format {
-        LayerFormat::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        LayerFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     }
 }
 
@@ -313,6 +391,31 @@ fn create_target(
     out.ok_or_else(|| EngineError::AppInit {
         detail: smol_str::SmolStr::new_static("d3d12 layer target missing"),
     })
+}
+
+fn transition_texture(
+    list: &ID3D12GraphicsCommandList,
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: core::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: core::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    unsafe { list.ResourceBarrier(core::slice::from_ref(&barrier)) };
+    unsafe {
+        let transition: &mut D3D12_RESOURCE_TRANSITION_BARRIER = &mut barrier.Anonymous.Transition;
+        core::mem::ManuallyDrop::drop(&mut transition.pResource);
+    }
 }
 
 fn create_render_target_view(
@@ -490,6 +593,14 @@ mod tests {
             op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
         ];
         assert!(!LayerPassPlan::evaluate(&over, &pool.plan_frame(&over)).enabled);
+        let collision = [
+            op(bucket(64.0, 0.0), 0.5, 0, 0),
+            op(bucket(64.0, 128.0), 0.5, 0, 0),
+        ];
+        assert!(
+            !LayerPassPlan::evaluate(&collision, &pool.plan_frame(&collision)).enabled,
+            "同桶的两个层共享同一 target，必须回退烘焙"
+        );
     }
 
     #[test]
@@ -519,7 +630,10 @@ mod tests {
         let _guard = gpu_test_lock();
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let baseline = shared.live_resources();
-        let mut targets = LayerTargets::new(&shared).expect("layer targets");
+        let base = crate::render::windows::pipeline::DescriptorArena::new()
+            .allocate()
+            .expect("window descriptor segment");
+        let mut targets = LayerTargets::new(&shared, base).expect("layer targets");
         targets.enable();
         let first = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
         targets.sync(&shared, &first).expect("first sync");
@@ -529,6 +643,17 @@ mod tests {
             shared.live_resources(),
             baseline + 1,
             "纹理必须登记进资源表"
+        );
+        let target = first[0].target;
+        assert!(
+            targets.rtv(&shared, target).is_some(),
+            "合成的 RTV 必须可绑定"
+        );
+        let srv = targets.srv(&shared, target).expect("合成的层 SRV");
+        assert_ne!(srv.ptr, 0, "层 target 必须写进 SRV 堆的 layer 段");
+        assert!(
+            targets.srv(&shared, bucket(128.0, 0.0)).is_none(),
+            "未驻留的桶没有 SRV"
         );
 
         let alpha_only = gpu_ops(&[bucket(64.0, 0.0)], 0.25);
@@ -568,7 +693,7 @@ mod tests {
         let _guard = gpu_test_lock();
         let shared = SharedGpu::new_warp().expect("WARP shared gpu");
         let baseline = shared.live_resources();
-        let mut targets = LayerTargets::new(&shared).expect("layer targets");
+        let mut targets = LayerTargets::new(&shared, 0).expect("layer targets");
         let ops = gpu_ops(&[bucket(64.0, 0.0)], 0.5);
         targets.sync(&shared, &ops).expect("disabled sync");
         assert_eq!(targets.resident(), 0, "离屏 pass 未接线时不得分配显存");

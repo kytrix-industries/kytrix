@@ -39,7 +39,8 @@ use crate::{
             device::{AtlasRebuildOutcome, SharedGpu},
             diagnostics,
             hresult::PresentOutcome,
-            pipeline::{GeometryRegistry, Pipeline, SrvHeap},
+            layer::LayerTargets,
+            pipeline::{GeometryRegistry, LAYER_UNIFORM_DWORDS, Pipeline, SrvHeap},
             swapchain::Swapchain,
         },
     },
@@ -377,6 +378,7 @@ pub(super) fn record(
                 &mut geometry_retired,
             )?;
         }
+        begin_layer_passes(list, recorder.layer_targets, recorder.shared, layers);
         match draw {
             FrameDraw::Direct => {
                 let swapchain = recorder.swapchain.ok_or_else(|| EngineError::Swapchain {
@@ -417,6 +419,15 @@ pub(super) fn record(
                     palette,
                 )?
                 .0;
+                draw_calls = draw_calls.saturating_add(draw_layer_composites(
+                    list,
+                    recorder.pipeline,
+                    srv_heap,
+                    recorder.layer_targets,
+                    recorder.shared,
+                    layers,
+                    scissor_whole,
+                ));
                 transition(
                     list,
                     &back,
@@ -465,6 +476,15 @@ pub(super) fn record(
                     palette,
                 )?
                 .0;
+                draw_calls = draw_calls.saturating_add(draw_layer_composites(
+                    list,
+                    recorder.pipeline,
+                    srv_heap,
+                    recorder.layer_targets,
+                    recorder.shared,
+                    layers,
+                    scissor_whole,
+                ));
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
                     copy_to_back(list, recorder.persist, &back, CopyExtent::Full)?;
@@ -521,6 +541,15 @@ pub(super) fn record(
                         )?
                         .0,
                     );
+                    draw_calls = draw_calls.saturating_add(draw_layer_composites(
+                        list,
+                        recorder.pipeline,
+                        srv_heap,
+                        recorder.layer_targets,
+                        recorder.shared,
+                        layers,
+                        scissor,
+                    ));
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
                 if let Some(swapchain) = recorder.swapchain {
@@ -895,4 +924,106 @@ pub(super) fn geometry_root(
         [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
     };
     RootUniform::geometry(frame, draw.transform, draw.color, clip_index, rect)
+}
+
+pub(super) fn begin_layer_passes(
+    list: &ID3D12GraphicsCommandList,
+    layer_targets: &mut LayerTargets,
+    shared: &SharedGpu,
+    layers: &[crate::render::layer::LayerOp],
+) -> u32 {
+    if !layer_targets.enabled() || layers.is_empty() {
+        return 0;
+    }
+    layer_targets.prepare_render(list);
+    let mut cleared = 0u32;
+    for layer in layers {
+        if layer.composite <= 0.0 || !layer.composite.is_finite() {
+            continue;
+        }
+        let size = layer.target.physical_size();
+        if size[0] == 0 || size[1] == 0 {
+            continue;
+        }
+        let Some(rtv) = layer_targets.rtv(shared, layer.target) else {
+            continue;
+        };
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: size[0] as f32,
+                Height: size[1] as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: size[0] as i32,
+                bottom: size[1] as i32,
+            }]);
+            list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+        }
+        cleared = cleared.saturating_add(1);
+    }
+    cleared
+}
+
+pub(super) fn draw_layer_composites(
+    list: &ID3D12GraphicsCommandList,
+    pipeline: &Pipeline,
+    srv_heap: &SrvHeap,
+    layer_targets: &mut LayerTargets,
+    shared: &SharedGpu,
+    layers: &[crate::render::layer::LayerOp],
+    scissor: RECT,
+) -> u32 {
+    if !layer_targets.enabled() || layers.is_empty() {
+        return 0;
+    }
+    layer_targets.prepare_sample(list);
+    let mut draws = 0u32;
+    let mut bound = false;
+    for layer in layers {
+        if layer.composite <= 0.0 || !layer.composite.is_finite() {
+            continue;
+        }
+        let origin = layer.target.physical_origin();
+        let size = layer.target.physical_size();
+        if size[0] == 0 || size[1] == 0 {
+            continue;
+        }
+        let Some(srv) = layer_targets.srv(shared, layer.target) else {
+            continue;
+        };
+        let x0 = origin[0] as f32;
+        let y0 = origin[1] as f32;
+        let words: [f32; LAYER_UNIFORM_DWORDS as usize] = [
+            x0,
+            y0,
+            x0 + size[0] as f32,
+            y0 + size[1] as f32,
+            layer.composite,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        unsafe {
+            if !bound {
+                list.SetDescriptorHeaps(&[Some(srv_heap.heap().clone())]);
+                list.SetGraphicsRootSignature(pipeline.root_signature());
+                list.SetPipelineState(pipeline.layer());
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                list.RSSetScissorRects(&[scissor]);
+                bound = true;
+            }
+            list.SetGraphicsRoot32BitConstants(3, LAYER_UNIFORM_DWORDS, words.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(4, srv);
+            list.DrawInstanced(4, 1, 0, 0);
+        }
+        draws = draws.saturating_add(1);
+    }
+    draws
 }

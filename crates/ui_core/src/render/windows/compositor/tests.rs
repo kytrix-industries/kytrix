@@ -1,8 +1,10 @@
+use windows::Win32::{Foundation::RECT, Graphics::Direct3D12::D3D12_VIEWPORT};
+
 use super::{
     GpuRenderer,
     persist::rtv_handle,
     plan::TargetState,
-    record::{geometry_root, root_uniform},
+    record::{bind_frame, draw_layer_composites, draw_ops, geometry_root, root_uniform},
 };
 use crate::{
     error::EngineError,
@@ -20,9 +22,11 @@ use crate::{
         scene::ChunkStore,
     },
     render::{
+        chain::{ChainId, ClipId, EffectId, TransformId},
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,
         frame::FramePayload,
+        layer::{LayerOp, LayerTarget},
         timer::FrameTimings,
     },
     window::FrameIndex,
@@ -1657,5 +1661,396 @@ fn incremental_instance_upload_matches_a_full_upload() {
         pixel(&reference_image, 64, 40, 40),
         [0, 255, 0, 255],
         "绿块必须真的画出来了（否则比较没有意义）"
+    );
+}
+
+fn layer_composite_op(alpha: f32) -> LayerOp {
+    let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
+    LayerOp {
+        effect: EffectId::NONE,
+        base: ChainId::NONE,
+        transform: TransformId::NONE,
+        clip: ClipId::NONE,
+        target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
+        composite: alpha,
+        depth: 0,
+        nested: 0,
+        bounds,
+        content: smallvec::SmallVec::new(),
+    }
+}
+
+enum LayerFill<'a> {
+    ClearOpaque,
+    Reuse,
+    Instances(&'a crate::paint::instance::InstanceBuffer),
+}
+
+fn render_layer_composite(
+    renderer: &mut GpuRenderer,
+    op: &LayerOp,
+    fill: LayerFill<'_>,
+) -> super::ReadbackImage {
+    let shared = std::sync::Arc::clone(&renderer.shared);
+    renderer.layer_targets.enable();
+    renderer
+        .layer_targets
+        .sync(&shared, std::slice::from_ref(op))
+        .expect("layer target sync");
+    let slot = renderer.stream.acquire_slot();
+    assert!(
+        renderer
+            .stream
+            .wait_slot_fence(slot.wait_value)
+            .expect("slot fence")
+            .is_signaled(),
+        "手动录制需要空闲帧槽"
+    );
+    renderer.stream.reset_slot(slot).expect("reset slot");
+    let (width, height) = renderer.buffer();
+    let root = root_uniform(width as f32, height as f32, 1.0);
+    let layer_size = op.target.physical_size();
+    let layer_scissor = RECT {
+        left: 0,
+        top: 0,
+        right: layer_size[0] as i32,
+        bottom: layer_size[1] as i32,
+    };
+    let scissor = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    let payload = match fill {
+        LayerFill::Instances(buffer) => {
+            let payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+            let written = super::upload::write_uploads(
+                &mut renderer.upload,
+                &mut renderer.mirror,
+                &shared,
+                &mut renderer.stream,
+                slot.signal_value,
+                slot.index,
+                &payload,
+            )
+            .expect("layer content upload");
+            shared.srv_heap().write_slot(
+                shared.raw(),
+                renderer.descriptors.base(),
+                slot.index,
+                renderer.upload.slot(slot.index).instances(),
+                written.instances,
+                renderer.upload.slot(slot.index).clips(),
+                written.clips,
+                renderer.upload.slot(slot.index).runs(),
+                written.runs,
+                renderer.upload.slot(slot.index).quads(),
+                written.quads,
+            );
+            Some(payload)
+        }
+        LayerFill::ClearOpaque | LayerFill::Reuse => None,
+    };
+    {
+        let list = renderer.stream.list(slot);
+        let layer_rtv = renderer
+            .layer_targets
+            .rtv(&shared, op.target)
+            .expect("layer rtv");
+        unsafe {
+            list.OMSetRenderTargets(1, Some(&layer_rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: layer_size[0] as f32,
+                Height: layer_size[1] as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[layer_scissor]);
+        }
+        match &payload {
+            Some(payload) => {
+                let layer_root = root_uniform(layer_size[0] as f32, layer_size[1] as f32, 1.0);
+                bind_frame(
+                    list,
+                    shared.pipeline(),
+                    shared.srv_heap(),
+                    renderer.descriptors.base(),
+                    shared.atlas_generation(),
+                    layer_rtv,
+                    slot.index,
+                    layer_root,
+                    (layer_size[0], layer_size[1]),
+                );
+                unsafe { list.RSSetScissorRects(&[layer_scissor]) };
+                draw_ops(
+                    list,
+                    shared.pipeline(),
+                    payload.ops(),
+                    None,
+                    &mut renderer.geometry,
+                    payload,
+                    layer_root,
+                    layer_scissor,
+                    None,
+                )
+                .expect("layer content ops");
+            }
+            None => {
+                if matches!(fill, LayerFill::ClearOpaque) {
+                    unsafe {
+                        list.ClearRenderTargetView(layer_rtv, &[1.0, 1.0, 1.0, 1.0], None);
+                    }
+                }
+            }
+        }
+        unsafe {
+            list.ClearRenderTargetView(renderer.persist.rtv, &[0.0, 0.0, 0.0, 0.0], None);
+        }
+        bind_frame(
+            list,
+            shared.pipeline(),
+            shared.srv_heap(),
+            renderer.descriptors.base(),
+            shared.atlas_generation(),
+            renderer.persist.rtv,
+            slot.index,
+            root,
+            (width, height),
+        );
+        unsafe { list.RSSetScissorRects(&[scissor]) };
+        let draws = draw_layer_composites(
+            list,
+            shared.pipeline(),
+            shared.srv_heap(),
+            &mut renderer.layer_targets,
+            shared.as_ref(),
+            std::slice::from_ref(op),
+            scissor,
+        );
+        assert_eq!(draws, 1, "单层必须发一个合成 quad");
+    }
+    renderer.stream.submit(slot).expect("submit layer frame");
+    renderer.readback().expect("readback layer frame")
+}
+
+fn overlapping_opaque_quads_scene() -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let first = scene.new_chunk();
+    assert!(scene.push(
+        first,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(48.0), px(48.0)),
+            Color::WHITE,
+        )
+    ));
+    let second = scene.new_chunk();
+    assert!(scene.push(
+        second,
+        quad(
+            LogicalRect::new(px(16.0), px(16.0), px(48.0), px(48.0)),
+            Color::WHITE,
+        )
+    ));
+    scene.set_order(&[first, second]);
+    scene
+}
+
+fn encode_layer_content<'a>(
+    encoder: &'a mut InstanceEncoder,
+    scene: &ChunkStore,
+) -> &'a crate::paint::instance::InstanceBuffer {
+    encoder
+        .encode(
+            scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode layer content")
+}
+
+#[test]
+fn the_layer_composite_multiplies_the_group_alpha_exactly_once() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let op = layer_composite_op(0.5);
+    let image = render_layer_composite(&mut renderer, &op, LayerFill::ClearOpaque);
+    let center = pixel(&image, 128, 16, 16);
+    assert!(
+        (185..=190).contains(&center[0]),
+        "层 target 不透明 + α_composite=0.5 ⇒ 0.5（sRGB 编码 ≈ 188），实际 {center:?}"
+    );
+    assert!(
+        (127..=128).contains(&center[3]),
+        "α 只在合成 quad 乘一次（0.5，不是两次的 0.25），实际 {center:?}"
+    );
+    assert_eq!(
+        pixel(&image, 128, 96, 96),
+        [0, 0, 0, 0],
+        "层 target 之外的像素不得被合成 quad 触碰（16,16={:?} 48,16={:?} 16,48={:?}）",
+        pixel(&image, 128, 16, 16),
+        pixel(&image, 128, 48, 16),
+        pixel(&image, 128, 16, 48)
+    );
+}
+
+#[test]
+fn two_opaque_rects_inside_a_layer_composite_to_one_half() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let scene = overlapping_opaque_quads_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let op = layer_composite_op(0.5);
+    let image = render_layer_composite(&mut renderer, &op, LayerFill::Instances(buffer));
+    let overlap = pixel(&image, 128, 24, 24);
+    assert!(
+        (185..=190).contains(&overlap[0]),
+        "层内两个不透明重叠矩形在 target 里仍是 1.0，合成 α=0.5 后必须 ≈0.5（sRGB ≈188），实际 {overlap:?}"
+    );
+    assert!(
+        (127..=128).contains(&overlap[3]),
+        "α_composite 只乘一次：重叠区不得是 0.75，实际 {overlap:?}"
+    );
+    assert_eq!(
+        pixel(&image, 128, 100, 100),
+        [0, 0, 0, 0],
+        "层 target 之外的像素不得被合成 quad 触碰"
+    );
+}
+
+#[test]
+fn baked_per_primitive_alpha_on_two_overlapping_rects_overshoots_to_three_quarters() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((128, 128)) else {
+        return;
+    };
+    let mut scene = ChunkStore::empty();
+    let first = scene.new_chunk();
+    assert!(scene.push(
+        first,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(48.0), px(48.0)),
+            Color::srgb(1.0, 1.0, 1.0, 0.5),
+        )
+    ));
+    let second = scene.new_chunk();
+    assert!(scene.push(
+        second,
+        quad(
+            LogicalRect::new(px(16.0), px(16.0), px(48.0), px(48.0)),
+            Color::srgb(1.0, 1.0, 1.0, 0.5),
+        )
+    ));
+    scene.set_order(&[first, second]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode baked content");
+    let mut frame = full_plan((128, 128));
+    let mut timings = FrameTimings::new();
+    renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit baked frame");
+    let image = renderer.readback().expect("readback baked frame");
+    let overlap = pixel(&image, 128, 24, 24);
+    assert!(
+        (222..=228).contains(&overlap[0]),
+        "逐图元 α 烘焙时 0.5 over 0.5 = 0.75（sRGB ≈225）——这是离屏层要消除的过冲，实际 {overlap:?}"
+    );
+    assert!(
+        (190..=193).contains(&overlap[3]),
+        "烘焙路径 alpha 应为 0.75，实际 {overlap:?}"
+    );
+}
+
+#[test]
+fn a_composite_alpha_change_reuses_the_layer_target() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let half = layer_composite_op(0.5);
+    render_layer_composite(&mut renderer, &half, LayerFill::ClearOpaque);
+    let opaque = layer_composite_op(1.0);
+    let image = render_layer_composite(&mut renderer, &opaque, LayerFill::Reuse);
+    assert_eq!(
+        pixel(&image, 64, 16, 16),
+        [255, 255, 255, 255],
+        "α 动画只改合成 quad，层 target 内容必须原样复用"
+    );
+}
+
+#[test]
+fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let op = layer_composite_op(0.5);
+    let shared = std::sync::Arc::clone(&renderer.shared);
+    let slot = renderer.stream.acquire_slot();
+    assert!(
+        renderer
+            .stream
+            .wait_slot_fence(slot.wait_value)
+            .expect("slot fence")
+            .is_signaled()
+    );
+    renderer.stream.reset_slot(slot).expect("reset slot");
+    let (width, height) = renderer.buffer();
+    let root = root_uniform(width as f32, height as f32, 1.0);
+    let scissor = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+    {
+        let list = renderer.stream.list(slot);
+        unsafe {
+            list.ClearRenderTargetView(renderer.persist.rtv, &[0.0, 0.0, 0.0, 0.0], None);
+        }
+        bind_frame(
+            list,
+            shared.pipeline(),
+            shared.srv_heap(),
+            renderer.descriptors.base(),
+            shared.atlas_generation(),
+            renderer.persist.rtv,
+            slot.index,
+            root,
+            (width, height),
+        );
+        unsafe { list.RSSetScissorRects(&[scissor]) };
+        let draws = draw_layer_composites(
+            list,
+            shared.pipeline(),
+            shared.srv_heap(),
+            &mut renderer.layer_targets,
+            shared.as_ref(),
+            std::slice::from_ref(&op),
+            scissor,
+        );
+        assert_eq!(draws, 0, "门禁未启用时不得发合成 quad（回退烘焙）");
+    }
+    renderer.stream.submit(slot).expect("submit");
+    let image = renderer.readback().expect("readback");
+    assert_eq!(
+        pixel(&image, 64, 16, 16),
+        [0, 0, 0, 0],
+        "禁用路径不得留下任何合成像素"
     );
 }

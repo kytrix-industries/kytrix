@@ -4,9 +4,10 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 17] = [
+const SOURCES: [&str; 18] = [
     "common.hlsl",
     "quad.hlsl",
+    "layer.hlsl",
     "geometry.hlsl",
     "common.metal",
     "quad.metal",
@@ -86,7 +87,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 10] = [
+const CONTRACT_ANCHORS: [&str; 12] = [
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -97,11 +98,15 @@ const CONTRACT_ANCHORS: [&str; 10] = [
     "KIND_COLOR_GLYPH",
     "color_glyph_atlas",
     "draw.clip.w",
+    "layer_target : register(t7)",
+    "layer.params.x",
 ];
 
-const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 12] = [
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [
     ("quad.hlsl", "o.alpha = draw.clip.w;"),
     ("quad.hlsl", "return apply_gamma(color * input.alpha);"),
+    ("layer.hlsl", "cbuffer Layer : register(b1)"),
+    ("layer.hlsl", "return apply_gamma(texel * layer.params.x);"),
     ("geometry.hlsl", "o.alpha = draw.clip.w;"),
     ("quad.metal", "o.alpha = root.draw.clip.w;"),
     ("quad.metal", "float  alpha [[flat]];"),
@@ -129,11 +134,13 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 9] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 11] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
     ("quad.hlsl", "vs_6_2", "vs_run", "quad_run.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_run", "quad_run.ps.dxil"),
+    ("layer.hlsl", "vs_6_2", "vs_layer", "layer.vs.dxil"),
+    ("layer.hlsl", "ps_6_2", "ps_layer", "layer.ps.dxil"),
     ("geometry.hlsl", "vs_6_2", "vs_ui", "geometry.vs_ui.dxil"),
     (
         "geometry.hlsl",
