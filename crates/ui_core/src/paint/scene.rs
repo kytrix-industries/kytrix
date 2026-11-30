@@ -575,6 +575,24 @@ impl ChunkStore {
         self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
+    pub(crate) fn splice_insert(&mut self, at: usize, chunks: &[ChunkId]) {
+        if chunks.is_empty() {
+            return;
+        }
+        debug_assert!(at <= self.order.len(), "splice 锚点越界");
+        self.order.splice(at..at, chunks.iter().copied());
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn splice_remove(&mut self, at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        debug_assert!(at + len <= self.order.len(), "splice 区间越界");
+        self.order.drain(at..at + len);
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+    }
+
     pub(crate) fn clear_order(&mut self) {
         self.order.clear();
         self.order_epoch = self.order_epoch.wrapping_add(1);
@@ -824,6 +842,35 @@ mod tests {
         assert_eq!(store.order_epoch(), 2);
         store.clear_order();
         assert_eq!(store.order_epoch(), 3);
+    }
+
+    #[test]
+    fn order_splices_insert_and_remove_in_place() {
+        let mut store = ChunkStore::empty();
+        let a = store.new_chunk();
+        let b = store.new_chunk();
+        let c = store.new_chunk();
+        let d = store.new_chunk();
+        store.set_order(&[a, b, c]);
+        let epoch = store.order_epoch();
+
+        store.splice_insert(1, &[d]);
+        assert_eq!(store.order(), &[a, d, b, c]);
+        assert_ne!(store.order_epoch(), epoch, "splice 必须递增 order_epoch");
+
+        store.splice_insert(0, &[]);
+        assert_eq!(store.order(), &[a, d, b, c], "空 splice 必须是 no-op");
+
+        let epoch = store.order_epoch();
+        store.splice_remove(2, 1);
+        assert_eq!(store.order(), &[a, d, c]);
+        assert_ne!(store.order_epoch(), epoch, "移除必须递增 order_epoch");
+
+        store.splice_insert(3, &[b]);
+        assert_eq!(store.order(), &[a, d, c, b], "尾部追加是最便宜的 splice");
+
+        store.splice_remove(0, 4);
+        assert!(store.order().is_empty());
     }
 
     #[test]

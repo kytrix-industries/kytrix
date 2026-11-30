@@ -133,7 +133,6 @@ pub(crate) fn paint_frame(
                 full = true;
             }
             let dirty = window.tree.take_paint_work();
-            let structure = window.tree.take_structure_work();
             let focus = FocusPaint {
                 target: window.paint_target(),
                 visible: window.is_active() && window.focus_record().visible(),
@@ -145,9 +144,6 @@ pub(crate) fn paint_frame(
                 damage: &mut window.damage,
                 scale,
                 frame,
-                order_dirty,
-                structure_changed,
-                structure: &structure,
                 removed_chunks: &mut removed,
                 focus,
                 atlases,
@@ -168,7 +164,6 @@ pub(crate) fn paint_frame(
                 }
             };
             window.tree.recycle(dirty);
-            window.tree.recycle(structure);
             full_paint = full;
             paint_report
         }
@@ -558,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structural_frame_rebuilds_the_order_once() {
+    fn a_structural_frame_splices_the_order_once() {
         let runtime = runtime();
         let mut app = App::new(runtime.handle().clone());
         let window = headless_window(&mut app);
@@ -590,25 +585,33 @@ mod tests {
             let tree = app.window_mut(window).expect("窗口存在").tree_mut();
             tile(tree, 40.0)
         };
-        let before = counters(&app, window).order_rebuilds;
+        let before = counters(&app, window);
         frame_once(&mut app, window);
+        let after = counters(&app, window);
         assert_eq!(
-            counters(&app, window).order_rebuilds,
-            before + 1,
-            "新增节点的结构帧只能重建一次 order"
+            after.order_rebuilds, before.order_rebuilds,
+            "新增节点的结构帧不得回退全量重建"
+        );
+        assert_eq!(
+            after.order_splice_roots, 1,
+            "新增节点的结构帧只允许一次锚点 splice"
         );
 
-        let before = counters(&app, window).order_rebuilds;
+        let before = counters(&app, window);
         app.window_mut(window)
             .expect("窗口存在")
             .tree_mut()
             .remove(added)
             .expect("移除节点");
         frame_once(&mut app, window);
+        let after = counters(&app, window);
         assert_eq!(
-            counters(&app, window).order_rebuilds,
-            before + 1,
-            "删除节点的结构帧只能重建一次 order"
+            after.order_rebuilds, before.order_rebuilds,
+            "删除节点的结构帧不得回退全量重建"
+        );
+        assert_eq!(
+            after.order_splice_roots, 1,
+            "删除节点的结构帧只允许一次锚点 splice"
         );
     }
 
@@ -1114,7 +1117,7 @@ mod tests {
         }
 
         #[test]
-        fn a_chunk_released_while_painting_is_published_as_removed() {
+        fn a_cleared_chunk_stays_in_the_order_with_an_empty_payload() {
             let runtime = runtime();
             let mut app = App::new(runtime.handle().clone());
             let window = headless_window(&mut app);
@@ -1147,24 +1150,31 @@ mod tests {
                 );
                 tree.mark_paint(target);
             }
-            let released = frame_once(&mut app, window);
+            let cleared = frame_once(&mut app, window);
             assert!(
-                matches!(released, FrameOutcome::Committed(_)),
-                "释放 chunk 的帧必须提交"
+                matches!(cleared, FrameOutcome::Committed(_)),
+                "清空 chunk 的帧必须提交"
             );
+            let window_ref = app.window(window).expect("窗口");
+            let scene = window_ref.scene();
+            let chunk = window_ref
+                .tree()
+                .chunk_of(target)
+                .expect("空 chunk 必须保留分配");
             assert!(
-                app.window(window).expect("窗口").scene().order().is_empty(),
-                "空 chunk 必须从绘制序里移除"
+                scene
+                    .chunk_primitives(chunk)
+                    .is_some_and(<[Primitive]>::is_empty),
+                "清空后的 chunk 不得留下图元"
             );
-            let record = app
-                .window(window)
-                .expect("窗口")
-                .record()
-                .expect("提交帧必须有记录");
             assert_eq!(
-                record.delta.removed, 1,
-                "paint 释放的 chunk 必须并入 delta.removed（否则 ChunkStore/实例计数漂移）"
+                scene.order(),
+                &[chunk],
+                "空 chunk 必须留在绘制序里（隐藏/清空不改 order 成员）"
             );
+            let record = window_ref.record().expect("提交帧必须有记录");
+            assert_eq!(record.delta.removed, 0, "保留分配的空 chunk 不得发移除通知");
+            assert_eq!(record.delta.chunks, 1, "空 payload 必须随 delta 发布一次");
         }
     }
 

@@ -874,25 +874,327 @@ pub(crate) fn chunk_at(tree: &NodeTree, node: NodeId, index: usize) -> Option<Ch
     tree.chunks.chain(slot.chunk_head).nth(index)
 }
 
+pub(crate) const ORDER_SPLICE_LIMIT: usize = 16;
+
+fn saturating_delta(value: u32, delta: i64) -> u32 {
+    if delta >= 0 {
+        value.saturating_add(u32::try_from(delta).unwrap_or(u32::MAX))
+    } else {
+        value.saturating_sub(u32::try_from(-delta).unwrap_or(u32::MAX))
+    }
+}
+
+fn slot_order_pos(tree: &NodeTree, slot: NodeSlot) -> u32 {
+    tree.render_slots
+        .get(slot.index() as usize)
+        .map_or(0, |render| render.order_pos)
+}
+
+fn slot_own_chunks(tree: &NodeTree, slot: NodeSlot) -> u32 {
+    tree.render_slots
+        .get(slot.index() as usize)
+        .map_or(0, |render| u32::from(render.own_chunks))
+}
+
+fn slot_subtree_chunks(tree: &NodeTree, slot: NodeSlot) -> u32 {
+    tree.render_slots
+        .get(slot.index() as usize)
+        .map_or(0, |render| render.subtree_chunks)
+}
+
+pub(crate) fn order_anchor(tree: &NodeTree, parent: NodeId, index: usize) -> u32 {
+    if index == 0 {
+        let slot = NodeSlot::from(parent);
+        return slot_order_pos(tree, slot) + slot_own_chunks(tree, slot);
+    }
+    let Some(previous) = tree.child_at(parent, index - 1) else {
+        let slot = NodeSlot::from(parent);
+        return slot_order_pos(tree, slot) + slot_subtree_chunks(tree, slot);
+    };
+    let slot = NodeSlot::from(previous);
+    slot_order_pos(tree, slot) + slot_subtree_chunks(tree, slot)
+}
+
+fn order_shift_subtree(tree: &mut NodeTree, slot: NodeSlot, delta: i64) {
+    let mut stack: SmallVec<[NodeSlot; 16]> = SmallVec::new();
+    stack.push(slot);
+    while let Some(current) = stack.pop() {
+        if let Some(render) = tree.render_slots.get_mut(current.index() as usize) {
+            render.order_pos = saturating_delta(render.order_pos, delta);
+        }
+        for child in tree.children_slot(current) {
+            stack.push(*child);
+        }
+    }
+}
+
+fn order_shift_following(tree: &mut NodeTree, slot: NodeSlot, delta: i64) {
+    let count = tree.child_count_slot(slot);
+    for index in 0..count {
+        let child = tree.children_slot(slot)[index];
+        order_shift_subtree(tree, child, delta);
+    }
+    let mut cursor = slot;
+    while let Some(parent) = tree.parent_slot(tree.id_of_slot(cursor)) {
+        let Some(position) = tree
+            .children_slot(parent)
+            .iter()
+            .position(|child| *child == cursor)
+        else {
+            break;
+        };
+        let count = tree.child_count_slot(parent);
+        for index in position + 1..count {
+            let child = tree.children_slot(parent)[index];
+            order_shift_subtree(tree, child, delta);
+        }
+        cursor = parent;
+    }
+}
+
+fn order_shift_after_child(tree: &mut NodeTree, parent: NodeId, from: usize, delta: i64) {
+    let slot = NodeSlot::from(parent);
+    let count = tree.child_count_slot(slot);
+    for index in from..count {
+        let child = tree.children_slot(slot)[index];
+        order_shift_subtree(tree, child, delta);
+    }
+    let mut cursor = slot;
+    while let Some(grandparent) = tree.parent_slot(tree.id_of_slot(cursor)) {
+        let Some(position) = tree
+            .children_slot(grandparent)
+            .iter()
+            .position(|child| *child == cursor)
+        else {
+            break;
+        };
+        let count = tree.child_count_slot(grandparent);
+        for index in position + 1..count {
+            let child = tree.children_slot(grandparent)[index];
+            order_shift_subtree(tree, child, delta);
+        }
+        cursor = grandparent;
+    }
+}
+
+fn order_assign_positions(tree: &mut NodeTree, slot: NodeSlot, cursor: &mut u32) {
+    let own = slot_own_chunks(tree, slot);
+    if let Some(render) = tree.render_slots.get_mut(slot.index() as usize) {
+        render.order_pos = *cursor;
+    }
+    *cursor = cursor.saturating_add(own);
+    let count = tree.child_count_slot(slot);
+    for index in 0..count {
+        let child = tree.children_slot(slot)[index];
+        order_assign_positions(tree, child, cursor);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn order_matches_tree(tree: &NodeTree) -> bool {
+    fn walk(
+        tree: &NodeTree,
+        slot: NodeSlot,
+        cursor: &mut u32,
+        expected: &mut Vec<ChunkId>,
+    ) -> bool {
+        let own = slot_own_chunks(tree, slot);
+        if slot_order_pos(tree, slot) != *cursor {
+            return false;
+        }
+        let head = tree
+            .render_slots
+            .get(slot.index() as usize)
+            .map_or(ChunkId::NONE, |render| render.chunk_head);
+        let mut collected = 0u32;
+        for id in tree.chunks.chain(head) {
+            expected.push(id);
+            collected += 1;
+        }
+        if collected != own {
+            return false;
+        }
+        *cursor = cursor.saturating_add(own);
+        let mut subtree = own;
+        let count = tree.child_count_slot(slot);
+        for index in 0..count {
+            let child = tree.children_slot(slot)[index];
+            if !walk(tree, child, cursor, expected) {
+                return false;
+            }
+            subtree = subtree.saturating_add(slot_subtree_chunks(tree, child));
+        }
+        slot_subtree_chunks(tree, slot) == subtree
+    }
+    let mut expected = Vec::new();
+    let mut cursor = 0u32;
+    walk(tree, tree.root_slot(), &mut cursor, &mut expected)
+        && tree.chunks.order() == expected.as_slice()
+}
+
+fn order_insert_own(tree: &mut NodeTree, node: NodeId, chunks: &[ChunkId]) {
+    if !tree.order_tracking() {
+        return;
+    }
+    let slot = NodeSlot::from(node);
+    let at = slot_order_pos(tree, slot) as usize + slot_own_chunks(tree, slot) as usize;
+    tree.chunks.splice_insert(at, chunks);
+    order_shift_following(tree, slot, chunks.len() as i64);
+    tree.note_order_emission_splice();
+}
+
+fn order_remove_own(tree: &mut NodeTree, node: NodeId, own_index: usize, count: usize) {
+    if !tree.order_tracking() || count == 0 {
+        return;
+    }
+    let slot = NodeSlot::from(node);
+    let at = slot_order_pos(tree, slot) as usize + own_index;
+    tree.chunks.splice_remove(at, count);
+    order_shift_following(tree, slot, -(count as i64));
+    tree.note_order_emission_splice();
+}
+
+pub(crate) fn order_initialize_new_node(
+    tree: &mut NodeTree,
+    node: NodeId,
+    parent: NodeId,
+    index: usize,
+) {
+    if !tree.order_tracking() {
+        tree.request_order_fallback();
+        return;
+    }
+    let at = order_anchor(tree, parent, index);
+    if let Some(render) = tree.render_slots.get_mut(node.index() as usize) {
+        render.order_pos = at;
+    }
+}
+
+pub(crate) fn order_insert_subtree(
+    tree: &mut NodeTree,
+    node: NodeId,
+    parent: NodeId,
+    index: usize,
+    chunks: &[ChunkId],
+) {
+    if !tree.order_tracking() {
+        tree.request_order_fallback();
+        return;
+    }
+    let at = order_anchor(tree, parent, index);
+    tree.chunks.splice_insert(at as usize, chunks);
+    let mut cursor = at;
+    order_assign_positions(tree, NodeSlot::from(node), &mut cursor);
+    order_shift_after_child(tree, parent, index + 1, chunks.len() as i64);
+    tree.note_order_splice();
+}
+
+pub(crate) fn order_remove_subtree(
+    tree: &mut NodeTree,
+    node: NodeId,
+    parent: NodeId,
+    index: usize,
+) {
+    if !tree.order_tracking() {
+        tree.request_order_fallback();
+        return;
+    }
+    let slot = NodeSlot::from(node);
+    let count = slot_subtree_chunks(tree, slot);
+    if count == 0 {
+        return;
+    }
+    let at = slot_order_pos(tree, slot) as usize;
+    tree.chunks.splice_remove(at, count as usize);
+    order_shift_after_child(tree, parent, index + 1, -(count as i64));
+    tree.note_order_splice();
+}
+
+pub(crate) fn order_subtree_chunks(tree: &NodeTree, node: NodeId) -> SmallVec<[ChunkId; 8]> {
+    let mut chunks = SmallVec::new();
+    let mut stack: SmallVec<[NodeSlot; 16]> = SmallVec::new();
+    stack.push(NodeSlot::from(node));
+    while let Some(current) = stack.pop() {
+        let head = tree
+            .render_slots
+            .get(current.index() as usize)
+            .map_or(ChunkId::NONE, |render| render.chunk_head);
+        chunks.extend(tree.chunks.chain(head));
+        for child in tree.children_slot(current).iter().rev() {
+            stack.push(*child);
+        }
+    }
+    chunks
+}
+
+pub(crate) fn order_rebuild_subtree(tree: &mut NodeTree, node: NodeId) {
+    if !tree.order_tracking() {
+        tree.request_order_fallback();
+        return;
+    }
+    let slot = NodeSlot::from(node);
+    let count = slot_subtree_chunks(tree, slot);
+    if count == 0 {
+        return;
+    }
+    let at = slot_order_pos(tree, slot) as usize;
+    let mut chunks: SmallVec<[ChunkId; 8]> = SmallVec::new();
+    fn walk(
+        tree: &mut NodeTree,
+        slot: NodeSlot,
+        cursor: &mut u32,
+        chunks: &mut SmallVec<[ChunkId; 8]>,
+    ) {
+        let own = slot_own_chunks(tree, slot);
+        let head = tree
+            .render_slots
+            .get(slot.index() as usize)
+            .map_or(ChunkId::NONE, |render| render.chunk_head);
+        if let Some(render) = tree.render_slots.get_mut(slot.index() as usize) {
+            render.order_pos = *cursor;
+        }
+        chunks.extend(tree.chunks.chain(head));
+        *cursor = cursor.saturating_add(own);
+        let count = tree.child_count_slot(slot);
+        for index in 0..count {
+            let child = tree.children_slot(slot)[index];
+            walk(tree, child, cursor, chunks);
+        }
+    }
+    let mut cursor = at as u32;
+    walk(tree, slot, &mut cursor, &mut chunks);
+    tree.chunks.splice_remove(at, count as usize);
+    tree.chunks.splice_insert(at, &chunks);
+    tree.note_order_splice();
+}
+
 pub(crate) fn set_chunk_head(tree: &mut NodeTree, node: NodeId, head: ChunkId) {
     let index = node.index() as usize;
-    let Some(slot) = tree.render_slots.get_mut(index) else {
+    let Some(slot) = tree.render_slots.get(index) else {
         return;
     };
     let previous = slot.own_chunks;
     if head.is_none() {
-        slot.chunk_head = ChunkId::NONE;
-        slot.own_chunks = 0;
+        if let Some(slot) = tree.render_slots.get_mut(index) {
+            slot.chunk_head = ChunkId::NONE;
+            slot.own_chunks = 0;
+        }
+        order_remove_own(tree, node, 0, usize::from(previous));
         adjust_subtree_chunks(tree, node, -i64::from(previous));
         return;
     }
     if slot.chunk_head.is_none() {
-        slot.chunk_head = head;
-        slot.own_chunks = 1;
+        order_insert_own(tree, node, &[head]);
+        if let Some(slot) = tree.render_slots.get_mut(index) {
+            slot.chunk_head = head;
+            slot.own_chunks = 1;
+        }
         adjust_subtree_chunks(tree, node, 1);
         return;
     }
-    slot.chunk_head = head;
+    if let Some(slot) = tree.render_slots.get_mut(index) {
+        slot.chunk_head = head;
+    }
 }
 
 pub(crate) fn append_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) {
@@ -901,6 +1203,7 @@ pub(crate) fn append_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) {
         return;
     };
     let head = slot.chunk_head;
+    let own = slot.own_chunks;
     if head.is_none() {
         set_chunk_head(tree, node, id);
         return;
@@ -909,8 +1212,9 @@ pub(crate) fn append_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) {
     if !tree.chunks.set_next(tail, id) {
         return;
     }
+    order_insert_own(tree, node, &[id]);
     if let Some(slot) = tree.render_slots.get_mut(index) {
-        slot.own_chunks = slot.own_chunks.saturating_add(1);
+        slot.own_chunks = own.saturating_add(1);
     }
     adjust_subtree_chunks(tree, node, 1);
 }
@@ -926,6 +1230,7 @@ pub(crate) fn detach_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) -> bo
             .chunks
             .get(id)
             .map_or(ChunkId::NONE, |chunk| chunk.next);
+        order_remove_own(tree, node, 0, 1);
         if let Some(slot) = tree.render_slots.get_mut(index) {
             slot.chunk_head = next;
             slot.own_chunks = slot.own_chunks.saturating_sub(1);
@@ -933,6 +1238,7 @@ pub(crate) fn detach_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) -> bo
         adjust_subtree_chunks(tree, node, -1);
         return true;
     }
+    let mut position = 0usize;
     let mut cursor = head;
     while !cursor.is_none() {
         let Some(chunk) = tree.chunks.get(cursor) else {
@@ -944,12 +1250,14 @@ pub(crate) fn detach_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) -> bo
                 .get(id)
                 .map_or(ChunkId::NONE, |chunk| chunk.next);
             let _ = tree.chunks.set_next(cursor, next);
+            order_remove_own(tree, node, position + 1, 1);
             if let Some(slot) = tree.render_slots.get_mut(index) {
                 slot.own_chunks = slot.own_chunks.saturating_sub(1);
             }
             adjust_subtree_chunks(tree, node, -1);
             return true;
         }
+        position += 1;
         cursor = chunk.next;
     }
     false
@@ -957,14 +1265,17 @@ pub(crate) fn detach_chunk(tree: &mut NodeTree, node: NodeId, id: ChunkId) -> bo
 
 pub(crate) fn clear_render_slot(tree: &mut NodeTree, node: NodeId) {
     let index = node.index() as usize;
-    let Some(slot) = tree.render_slots.get_mut(index) else {
+    let Some(slot) = tree.render_slots.get(index) else {
         return;
     };
     let previous = slot.own_chunks;
-    slot.chunk_head = ChunkId::NONE;
-    slot.own_chunks = 0;
-    slot.bounds_local = LogicalRect::default();
+    if let Some(slot) = tree.render_slots.get_mut(index) {
+        slot.chunk_head = ChunkId::NONE;
+        slot.own_chunks = 0;
+        slot.bounds_local = LogicalRect::default();
+    }
     if previous > 0 {
+        order_remove_own(tree, node, 0, usize::from(previous));
         adjust_subtree_chunks(tree, node, -i64::from(previous));
     }
 }
@@ -985,23 +1296,14 @@ pub(crate) fn release_node_chunks(tree: &mut NodeTree, node: NodeId) -> usize {
         slot.own_chunks = 0;
         slot.bounds_local = LogicalRect::default();
     }
-    if !ids.is_empty() {
-        adjust_subtree_chunks(tree, node, -(ids.len() as i64));
-    }
     ids.len()
 }
 
-fn adjust_subtree_chunks(tree: &mut NodeTree, node: NodeId, delta: i64) {
+pub(crate) fn adjust_subtree_chunks(tree: &mut NodeTree, node: NodeId, delta: i64) {
     let mut cursor = Some(node);
     while let Some(current) = cursor {
         if let Some(slot) = tree.render_slots.get_mut(current.index() as usize) {
-            slot.subtree_chunks = if delta >= 0 {
-                slot.subtree_chunks
-                    .saturating_add(u32::try_from(delta).unwrap_or(u32::MAX))
-            } else {
-                slot.subtree_chunks
-                    .saturating_sub(u32::try_from(-delta).unwrap_or(u32::MAX))
-            };
+            slot.subtree_chunks = saturating_delta(slot.subtree_chunks, delta);
         }
         cursor = tree.parent(current);
     }
@@ -1019,33 +1321,18 @@ fn rebuild_slot_order(
     order: &mut Vec<ChunkId>,
 ) -> u32 {
     let index = slot.index() as usize;
-    let node = tree.id_of_slot(slot);
-    let hidden = tree.get(node).is_ok_and(|target| {
-        matches!(target.style().inner().display, taffy::style::Display::None)
-            || target.style_patch().visible == Some(false)
-    });
     let start = order.len() as u32;
-    if hidden {
-        if let Some(render) = tree.render_slots.get_mut(index) {
-            render.subtree_chunks = 0;
-            render.own_chunks = 0;
-            render.order_pos = start;
-        }
-        return 0;
-    }
     let head = tree
         .render_slots
         .get(index)
         .map_or(ChunkId::NONE, |render| render.chunk_head);
     let mut own = 0u32;
-    if !head.is_none() {
-        for id in tree.chunks.chain(head) {
-            order.push(id);
-            own += 1;
-        }
+    for id in tree.chunks.chain(head) {
+        order.push(id);
+        own += 1;
     }
     let children: SmallVec<[crate::node::id::NodeSlot; 8]> =
-        tree.children(node).iter().copied().collect();
+        tree.children_slot(slot).iter().copied().collect();
     let mut subtree = own;
     for child in children {
         subtree = subtree.saturating_add(rebuild_slot_order(tree, child, order));

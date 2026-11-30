@@ -1115,7 +1115,6 @@ mod tests {
         let _ = tree.take_settle();
         let _ = tree.take_a11y();
         let _ = tree.take_paint_work();
-        let _ = tree.take_structure_work();
         let all = tree.dfs_ids();
         for id in &all {
             tree.clear_bind(*id);
@@ -1127,10 +1126,6 @@ mod tests {
         assert!(tree.take_dirty_bind().is_empty(), "bind 表必须归零");
         assert!(tree.take_a11y().is_empty(), "a11y 表必须归零");
         assert!(tree.take_settle().is_empty(), "settle 表必须归零");
-        assert!(
-            tree.take_structure_work().is_empty(),
-            "structure 表必须归零"
-        );
         for id in &all {
             let flags = dirty(&tree, *id);
             assert!(!flags.contains(DirtyFlags::PAINT), "paint 位必须归零");
@@ -1140,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn structure_work_tracks_parents_and_is_taken() {
+    fn structural_edits_keep_the_render_order_spliced() {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let first = NodeBuilder::boxed()
@@ -1155,18 +1150,26 @@ mod tests {
             .style(auto_style())
             .build(&mut tree, root)
             .expect("挂载成功");
-        assert_eq!(tree.take_structure_work(), vec![root]);
+        for node in [first, second, third] {
+            let chunk = tree.chunks.new_chunk();
+            tree.set_chunk_head(node, chunk);
+        }
+        assert!(
+            tree.order_matches_tree(),
+            "挂载后的绘制序必须与全量前序一致"
+        );
 
         tree.append_child(first, second).expect("重挂成功");
+        assert!(tree.order_matches_tree(), "跨父移动后的绘制序必须一致");
+
         tree.append_child(first, third).expect("重挂成功");
-        assert_eq!(tree.take_structure_work(), vec![root, first]);
-        assert!(tree.take_structure_work().is_empty(), "取完后清空");
+        assert!(tree.order_matches_tree(), "尾插后的绘制序必须一致");
 
         tree.reorder_children(first, &[third, second])
             .expect("重排成功");
-        assert_eq!(tree.take_structure_work(), vec![first]);
+        assert!(tree.order_matches_tree(), "重排后的绘制序必须一致");
 
         tree.remove(first).expect("卸载成功");
-        assert_eq!(tree.take_structure_work(), vec![root]);
+        assert!(tree.order_matches_tree(), "卸载后的绘制序必须一致");
     }
 }

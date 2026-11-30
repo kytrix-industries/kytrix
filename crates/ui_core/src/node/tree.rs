@@ -819,7 +819,6 @@ pub struct NodeTree {
     dirty_a11y: DirtySet,
     dirty_settle: DirtySet,
     moved_nodes: DirtySet,
-    structure_work: DirtySet,
     scroll_containers: Vec<NodeId>,
     virtual_containers: Vec<NodeId>,
     text_dirty: content::TextDirtyQueue,
@@ -833,8 +832,10 @@ pub struct NodeTree {
     geometry_transforms: ahash::HashMap<NodeId, Transform>,
     geometry_chunks: ahash::HashMap<NodeId, SmallVec<[BakedGeometryChunk; 2]>>,
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
-    order_marks: Vec<u32>,
-    order_mark_epoch: u32,
+    order_tracking: bool,
+    order_splices: usize,
+    order_frame_splices: usize,
+    order_fallback: bool,
     permutation_marks: Vec<u32>,
     permutation_epoch: u32,
     scroll_slot_of: Vec<u32>,
@@ -1407,7 +1408,6 @@ impl NodeTree {
         if full_path {
             self.paint_full_frames = self.paint_full_frames.saturating_add(1);
             self.painted_scroll_reg_epoch = self.scroll_reg_epoch;
-            self.structure_work.clear();
         } else {
             self.paint_incremental_frames = self.paint_incremental_frames.saturating_add(1);
         }
@@ -1440,30 +1440,52 @@ impl NodeTree {
         out
     }
 
-    pub(crate) fn begin_order_marks(&mut self) {
-        self.order_mark_epoch = self.order_mark_epoch.wrapping_add(1);
-        if self.order_mark_epoch == 0 {
-            self.order_marks.fill(0);
-            self.order_mark_epoch = 1;
-        }
+    pub(crate) fn begin_order_frame(&mut self) {
+        self.order_tracking = true;
+        self.order_frame_splices = 0;
+        self.order_fallback = false;
     }
 
-    pub(crate) fn mark_order_node(&mut self, node: NodeId) -> bool {
-        let index = node.index() as usize;
-        if self.order_marks.len() <= index {
-            self.order_marks.resize(index + 1, 0);
-        }
-        if self.order_marks[index] == self.order_mark_epoch {
-            return false;
-        }
-        self.order_marks[index] = self.order_mark_epoch;
-        true
+    pub(crate) fn begin_full_paint(&mut self) {
+        self.order_tracking = false;
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn order_node_marked(&self, node: NodeId) -> bool {
-        self.order_marks.get(node.index() as usize).copied() == Some(self.order_mark_epoch)
+    pub(crate) fn order_tracking(&self) -> bool {
+        self.order_tracking
+    }
+
+    pub(crate) fn suspend_order_tracking(&mut self) {
+        self.order_tracking = false;
+    }
+
+    pub(crate) fn note_order_splice(&mut self) {
+        self.order_splices = self.order_splices.saturating_add(1);
+        self.order_frame_splices = self.order_frame_splices.saturating_add(1);
+    }
+
+    pub(crate) fn note_order_emission_splice(&mut self) {
+        self.note_order_splice();
+        if self.order_frame_splices >= content::ORDER_SPLICE_LIMIT && self.order_tracking {
+            self.suspend_order_tracking();
+            self.request_order_fallback();
+        }
+    }
+
+    pub(crate) fn end_order_frame(&mut self) {
+        self.order_tracking = true;
+    }
+
+    pub(crate) fn take_order_splices(&mut self) -> usize {
+        std::mem::take(&mut self.order_splices)
+    }
+
+    pub(crate) fn request_order_fallback(&mut self) {
+        self.order_fallback = true;
+    }
+
+    pub(crate) fn take_order_fallback(&mut self) -> bool {
+        std::mem::take(&mut self.order_fallback)
     }
 
     #[cfg(feature = "test-support")]
@@ -1507,9 +1529,6 @@ impl NodeTree {
     }
     pub(crate) fn take_moved(&mut self) -> Vec<NodeId> {
         dirty::take_moved(self)
-    }
-    pub(crate) fn take_structure_work(&mut self) -> Vec<NodeId> {
-        dirty::take_structure_work(self)
     }
     pub(crate) fn recycle(&mut self, mut buffer: Vec<NodeId>) {
         buffer.clear();
@@ -1833,6 +1852,34 @@ impl NodeTree {
     }
     pub(crate) fn detach_chunk(&mut self, node: NodeId, id: ChunkId) -> bool {
         content::detach_chunk(self, node, id)
+    }
+    pub(crate) fn order_initialize_new_node(&mut self, node: NodeId, parent: NodeId, index: usize) {
+        content::order_initialize_new_node(self, node, parent, index)
+    }
+    pub(crate) fn order_insert_subtree(
+        &mut self,
+        node: NodeId,
+        parent: NodeId,
+        index: usize,
+        chunks: &[ChunkId],
+    ) {
+        content::order_insert_subtree(self, node, parent, index, chunks)
+    }
+    pub(crate) fn order_remove_subtree(&mut self, node: NodeId, parent: NodeId, index: usize) {
+        content::order_remove_subtree(self, node, parent, index)
+    }
+    pub(crate) fn order_subtree_chunks(&self, node: NodeId) -> SmallVec<[ChunkId; 8]> {
+        content::order_subtree_chunks(self, node)
+    }
+    pub(crate) fn order_rebuild_subtree(&mut self, node: NodeId) {
+        content::order_rebuild_subtree(self, node)
+    }
+    pub(crate) fn adjust_subtree_chunks(&mut self, node: NodeId, delta: i64) {
+        content::adjust_subtree_chunks(self, node, delta)
+    }
+    #[cfg(test)]
+    pub(crate) fn order_matches_tree(&self) -> bool {
+        content::order_matches_tree(self)
     }
     pub(crate) fn rebuild_render_order(&mut self) -> Vec<ChunkId> {
         content::rebuild_render_order(self)

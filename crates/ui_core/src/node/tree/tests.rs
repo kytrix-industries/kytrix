@@ -9,6 +9,7 @@ use crate::{
     node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::SignalId},
     paint::{
         color::Color,
+        scene::ChunkId,
         style::{Clip, Style, StylePatch},
         style_builder::StyleBuilder,
     },
@@ -192,7 +193,7 @@ fn remove_clears_the_extent_and_baked_screen_bounds_side_tables() {
 }
 
 #[test]
-fn slot_reuse_resets_subtree_bounds_and_order_marks() {
+fn slot_reuse_resets_subtree_bounds_and_render_slot() {
     let mut tree = NodeTree::new();
     let root = tree.root();
     let parent = NodeBuilder::boxed()
@@ -209,9 +210,9 @@ fn slot_reuse_resets_subtree_bounds_and_order_marks() {
         !tree.subtree_bounds(child).is_empty(),
         "前置：子树包围盒已建立"
     );
-    tree.begin_order_marks();
-    assert!(tree.mark_order_node(child), "前置：order mark 可写入");
-    assert!(tree.order_node_marked(child));
+    let chunk = tree.chunks.new_chunk();
+    tree.set_chunk_head(child, chunk);
+    assert_eq!(tree.render_slots[index].chunk_head, chunk);
 
     tree.remove(child).expect("卸载成功");
 
@@ -221,9 +222,12 @@ fn slot_reuse_resets_subtree_bounds_and_order_marks() {
         "remove 必须重置 subtree_bounds"
     );
     assert_eq!(
-        tree.order_marks.get(index).copied(),
-        Some(0),
-        "remove 必须重置 order_marks"
+        tree.render_slots
+            .get(index)
+            .copied()
+            .map(|slot| slot.chunk_head),
+        Some(ChunkId::NONE),
+        "remove 必须重置 render_slot"
     );
 
     let reused = boxed(&mut tree, parent);
@@ -233,8 +237,8 @@ fn slot_reuse_resets_subtree_bounds_and_order_marks() {
         "复用槽位不得继承 subtree_bounds"
     );
     assert!(
-        !tree.order_node_marked(reused),
-        "复用槽位不得继承 order mark"
+        tree.render_slots[index].chunk_head.is_none(),
+        "复用槽位不得继承 chunk_head"
     );
 }
 
@@ -323,8 +327,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         tree.set_paint_scale(node, 0.95, LogicalPoint::new(px(3.0), px(4.0)));
         tree.set_clip_key(node, (1, None));
         tree.set_scroll_slot(node, 3);
-        tree.begin_order_marks();
-        assert!(tree.mark_order_node(node));
         peak_slots = peak_slots.max(node.index() as usize + 1);
         live.push(node);
         if round % 8 == 0 {
@@ -369,10 +371,14 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         "scroll_slot_of 必须全部归零"
     );
     assert_eq!(
-        tree.order_marks.iter().filter(|mark| **mark != 0).count(),
+        tree.render_slots
+            .iter()
+            .filter(|slot| slot.order_pos != 0 || slot.chunk_head != ChunkId::NONE)
+            .count(),
         0,
-        "order_marks 必须全部归零"
+        "render_slots 必须全部归零"
     );
+    assert_eq!(tree.chunks.order().len(), 0, "全部释放后的绘制序必须为空");
     assert!(
         tree.layout_cache.iter().all(taffy::Cache::is_empty),
         "layout_cache 的所有槽位必须回到空缓存"
@@ -402,7 +408,7 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
             tree.popup_pointer_transparent.capacity(),
         ),
         ("scroll_slot_of", tree.scroll_slot_of.capacity()),
-        ("order_marks", tree.order_marks.capacity()),
+        ("render_slots", tree.render_slots.capacity()),
     ] {
         assert!(
             capacity <= dense_capacity_bound,
@@ -2142,6 +2148,35 @@ fn pinned_tail_children_stay_last_and_new_children_insert_before_them() {
         &[b, c, moved, a],
         "尾部固定项之后的追加仍然插到它之前"
     );
+}
+
+#[test]
+fn pinning_a_painted_tail_child_keeps_the_render_order_consistent() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let a = boxed(&mut tree, root);
+    let b = boxed(&mut tree, root);
+    let c = boxed(&mut tree, root);
+    for node in [a, b, c] {
+        let chunk = tree.chunks.new_chunk();
+        tree.set_chunk_head(node, chunk);
+    }
+    assert!(tree.order_matches_tree(), "前置：三兄弟绘制序一致");
+
+    super::arena::pin_tail_child(&mut tree, a);
+    assert!(
+        tree.order_matches_tree(),
+        "pin_tail 把首子移到尾必须整体 splice"
+    );
+
+    super::arena::pin_tail_child(&mut tree, b);
+    assert!(
+        tree.order_matches_tree(),
+        "连续 pin_tail 必须保持绘制序一致"
+    );
+
+    tree.append_child(root, c).expect("同父移动到尾部");
+    assert!(tree.order_matches_tree(), "同父移动后的绘制序必须一致");
 }
 
 #[test]

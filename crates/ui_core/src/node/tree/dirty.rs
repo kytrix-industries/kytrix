@@ -43,7 +43,6 @@ pub(crate) fn mark_structure(tree: &mut NodeTree, node: NodeId) -> bool {
     ) {
         return false;
     }
-    tree.structure_work.insert(node);
     tree.structure_epoch = tree.structure_epoch.wrapping_add(1);
     tree.bubble_layout(node);
     tree.invalidate_caches_upwards(node);
@@ -336,21 +335,6 @@ pub(crate) fn take_moved(tree: &mut NodeTree) -> Vec<NodeId> {
     out
 }
 
-pub(crate) fn take_structure_work(tree: &mut NodeTree) -> Vec<NodeId> {
-    let NodeTree {
-        dirty_scratch,
-        structure_work,
-        ..
-    } = tree;
-    let mut out = std::mem::take(dirty_scratch);
-    structure_work.take_into(&mut out);
-    #[cfg(feature = "test-support")]
-    for node in &out {
-        tree.note_scanned(*node);
-    }
-    out
-}
-
 #[cfg(test)]
 pub(crate) fn clear_all_dirty_for_test(tree: &mut NodeTree) {
     let mut ids: Vec<NodeId> = Vec::new();
@@ -383,7 +367,6 @@ fn clear_sets(tree: &mut NodeTree) {
     tree.dirty_a11y.clear();
     tree.dirty_settle.clear();
     tree.moved_nodes.clear();
-    tree.structure_work.clear();
 }
 
 #[cfg(test)]

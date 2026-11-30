@@ -37,9 +37,6 @@ pub(crate) struct PaintPass<'a> {
     pub damage: &'a mut DamageAccumulator,
     pub scale: DevicePixelRatio,
     pub frame: DeviceRect,
-    pub order_dirty: bool,
-    pub structure_changed: bool,
-    pub structure: &'a [NodeId],
     pub removed_chunks: &'a mut Vec<ChunkId>,
     pub focus: FocusPaint,
     pub atlases: Option<crate::window::canvas_text::GlyphAtlases>,
@@ -105,9 +102,6 @@ impl PaintPass<'_> {
             .focus
             .target
             .and_then(|target| crate::focus::visible::ring_host(tree, target));
-        let order_dirty = self.order_dirty;
-        let structure_changed = self.structure_changed;
-        let structure = self.structure;
         let removed_chunks = &mut *self.removed_chunks;
         let damage = &mut *self.damage;
         let mut order: Vec<ChunkId> = Vec::new();
@@ -150,8 +144,6 @@ impl PaintPass<'_> {
             emitted: 0,
             chunks_created: 0,
             chunks_cleared: 0,
-            order_touched: Vec::new(),
-            order_splice_roots: 0,
             released_chunks: SmallVec::new(),
             removed_chunks: SmallVec::new(),
             chunk_scratch: Vec::new(),
@@ -159,6 +151,7 @@ impl PaintPass<'_> {
             rebuild_scratch: SmallVec::new(),
         };
         if mode.is_full() {
+            context.tree.begin_full_paint();
             let mut clip = ClipContext::default();
             let root = context.tree.root_slot();
             paint_node(
@@ -176,23 +169,41 @@ impl PaintPass<'_> {
                 },
             )?;
         } else {
-            context.tree.begin_order_marks();
+            context.tree.begin_order_frame();
             paint_dirty(&mut context, dirty)?;
         }
+        let mut order_splices = context.tree.take_order_splices();
         let order_rebuilt = match context.mode {
             PaintMode::Full => {
-                context.tree.set_order(context.order);
-                false
+                let fallback = context.tree.take_order_fallback();
+                if fallback {
+                    let order = context.tree.rebuild_render_order();
+                    context.tree.set_order(&order);
+                    context.tree.note_order_rebuild();
+                    order_splices = 0;
+                    true
+                } else {
+                    context.tree.set_order(context.order);
+                    false
+                }
             }
             PaintMode::Incremental => {
                 perf_guard!(Order);
-                context.apply_order_work(structure, order_dirty, structure_changed, removed_chunks)
+                let fallback = context.tree.take_order_fallback();
+                if fallback {
+                    let order = context.tree.rebuild_render_order();
+                    context.tree.set_order(&order);
+                    context.tree.note_order_rebuild();
+                    order_splices = 0;
+                    true
+                } else {
+                    order_splices > 0
+                }
             }
         };
+        context.tree.end_order_frame();
         removed_chunks.extend(context.removed_chunks.iter().copied());
-        context
-            .tree
-            .note_order_splice_roots(context.order_splice_roots);
+        context.tree.note_order_splice_roots(order_splices);
         let damage = context.damage.finish(frame);
         let visited = context.visited;
         #[cfg(feature = "perf-probe")]
@@ -204,8 +215,8 @@ impl PaintPass<'_> {
         crate::perf::note_paint_counts(visited, emitted);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_order_work(
-            context.order_splice_roots,
-            context.order_touched.len(),
+            order_splices,
+            context.chunks_created,
             context.released_chunks.len(),
             order_rebuilt,
         );
@@ -266,8 +277,6 @@ struct PaintContext<'a> {
     emitted: usize,
     chunks_created: usize,
     chunks_cleared: usize,
-    order_touched: Vec<NodeId>,
-    order_splice_roots: usize,
     released_chunks: SmallVec<[ChunkId; 8]>,
     removed_chunks: SmallVec<[ChunkId; 8]>,
     chunk_scratch: Vec<Primitive>,
@@ -693,6 +702,11 @@ fn paint_node_emit(
         hide_subtree(context, node, clip, total);
         return Ok(None);
     }
+    if context.mode.is_full()
+        && let Some(render) = context.tree.render_slots.get_mut(slot.index() as usize)
+    {
+        render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
+    }
     let (node_slot, node_slot_offset) = if state.needs_screen_bake {
         (0, LogicalPoint::ZERO)
     } else {
@@ -876,12 +890,6 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
 }
 
 impl PaintContext<'_> {
-    fn note_order_touch(&mut self, node: NodeId) {
-        if !self.mode.is_full() && self.tree.mark_order_node(node) {
-            self.order_touched.push(node);
-        }
-    }
-
     fn release_chunk(&mut self, node: NodeId, id: ChunkId, published: bool) {
         let _ = self.tree.detach_chunk(node, id);
         self.tree.chunks.release_chunk(id);
@@ -891,29 +899,6 @@ impl PaintContext<'_> {
                 self.removed_chunks.push(id);
             }
         }
-    }
-
-    fn apply_order_work(
-        &mut self,
-        structure: &[NodeId],
-        order_dirty: bool,
-        structure_changed: bool,
-        removed: &[ChunkId],
-    ) -> bool {
-        if self.order_touched.is_empty()
-            && self.released_chunks.is_empty()
-            && removed.is_empty()
-            && !order_dirty
-            && !structure_changed
-            && structure.is_empty()
-        {
-            return false;
-        }
-        self.order_splice_roots = 0;
-        let rebuilt = self.tree.rebuild_render_order();
-        self.tree.set_order(&rebuilt);
-        self.tree.note_order_rebuild();
-        true
     }
 }
 
@@ -985,6 +970,11 @@ fn hide_subtree(
     let chunk_ids: SmallVec<[ChunkId; 2]> = (0..context.tree.chunk_count(node))
         .filter_map(|index| context.tree.chunk_at(node, index))
         .collect();
+    if context.mode.is_full()
+        && let Some(render) = context.tree.render_slots.get_mut(node.index() as usize)
+    {
+        render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
+    }
     for chunk in chunk_ids {
         if context.mode.is_full() {
             context.order.push(chunk);
@@ -1049,14 +1039,8 @@ fn rebuild_chunk(
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
+    #[cfg(feature = "test-support")]
     let created = existing.is_none();
-    let had_primitives = existing.is_some_and(|chunk| {
-        context
-            .tree
-            .chunks
-            .chunk_primitives(chunk)
-            .is_some_and(|primitives| !primitives.is_empty())
-    });
     let previous_content = painted_content(context.tree, node, context.scale);
     let previous_extent = context.tree.painted_extent(node);
     if let Some(extent) = previous_extent {
@@ -1193,19 +1177,21 @@ fn rebuild_chunk(
     let mut chunk = existing;
     if primitives == 0 {
         context.chunks_cleared += 1;
-        if created || !context.stale_text.contains(&node) {
-            if let Some(chunk) = existing {
-                context.release_chunk(node, chunk, true);
-            }
-            context.tree.clear_render_slot(node);
-        } else if let Some(chunk) = existing {
-            let payload: Arc<[Primitive]> = Arc::from(context.chunk_scratch.as_slice());
-            context
+        if let Some(existing) = existing {
+            let already_empty = context
                 .tree
                 .chunks
-                .update_payload(chunk, payload, slot, bounds, painted);
+                .chunk_primitives(existing)
+                .is_some_and(<[Primitive]>::is_empty);
+            if !already_empty {
+                let payload: Arc<[Primitive]> = Arc::from(context.chunk_scratch.as_slice());
+                context
+                    .tree
+                    .chunks
+                    .update_payload(existing, payload, slot, bounds, painted);
+            }
             if context.mode.is_full() {
-                context.order.push(chunk);
+                context.order.push(existing);
             }
         }
         if !emitter.node_damage.is_empty() {
@@ -1235,8 +1221,6 @@ fn rebuild_chunk(
         context.rebuilt += 1;
         if context.mode.is_full() {
             context.order.push(id);
-        } else if created || !had_primitives {
-            context.note_order_touch(node);
         }
     }
 
@@ -1500,7 +1484,6 @@ fn paint_geometry_node(
             .push(!state.reusable || chunk_missing || !baked_matches);
     }
     context.tree.resize_baked_geometry_chunks(node, desired);
-    let mut created_any = false;
     let mut painted = LogicalRect::default();
     let inner_clips = &clip.rects[..];
     for chunk in 0..desired {
@@ -1596,7 +1579,6 @@ fn paint_geometry_node(
                         .chunks
                         .alloc_payload(payload, 0, chunk_bounds, painted_bounds);
                 context.tree.append_chunk(node, id);
-                created_any = true;
                 id
             }
         };
@@ -1706,9 +1688,6 @@ fn paint_geometry_node(
     context.tree.set_baked_screen_bounds(node, bounds);
     if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
         slot.bounds_local = bounds;
-    }
-    if !context.mode.is_full() && created_any {
-        context.note_order_touch(node);
     }
     Ok(())
 }
@@ -2798,9 +2777,6 @@ mod tests {
         scale: DevicePixelRatio,
         canvas_text:
             ahash::HashMap<crate::node::id::NodeId, crate::window::canvas_text::ResolvedCanvasText>,
-        structure: Vec<crate::node::id::NodeId>,
-        order_dirty: bool,
-        structure_changed: bool,
         removed_chunks: Vec<ChunkId>,
     }
 
@@ -2823,9 +2799,6 @@ mod tests {
                 focused: None,
                 scale,
                 canvas_text: ahash::HashMap::default(),
-                structure: Vec::new(),
-                order_dirty: false,
-                structure_changed: false,
                 removed_chunks: Vec::new(),
             }
         }
@@ -2836,9 +2809,6 @@ mod tests {
 
         fn try_paint(&mut self) -> Result<super::PaintReport, crate::error::EngineError> {
             self.damage.reset(self.scale);
-            self.structure.clear();
-            self.order_dirty = false;
-            self.structure_changed = false;
             self.removed_chunks.clear();
             let geometry = &self.geometry;
             let mut pass = PaintPass {
@@ -2847,9 +2817,6 @@ mod tests {
                 damage: &mut self.damage,
                 scale: self.scale,
                 frame: frame(),
-                order_dirty: false,
-                structure_changed: false,
-                structure: &[],
                 removed_chunks: &mut self.removed_chunks,
                 focus: FocusPaint {
                     target: self.focused,
@@ -2884,9 +2851,6 @@ mod tests {
                 damage: &mut self.damage,
                 scale: self.scale,
                 frame: frame(),
-                order_dirty: self.order_dirty,
-                structure_changed: self.structure_changed,
-                structure: &self.structure,
                 removed_chunks: &mut self.removed_chunks,
                 focus: FocusPaint {
                     target: self.focused,
@@ -2914,16 +2878,11 @@ mod tests {
             self.removed_chunks.clear();
             let removed: Vec<ChunkId> = self.tree.drain_removed_chunks().collect();
             self.removed_chunks.extend(removed);
-            self.structure = self.tree.take_structure_work();
-            self.structure_changed = self.tree.structure_changed();
-            self.order_dirty = self.tree.take_order_dirty();
+            let _ = self.tree.take_order_dirty();
             let dirty = self.tree.take_paint_work();
             let report = self.paint_incremental(&dirty);
             self.tree.recycle(dirty);
-            self.structure.clear();
             self.removed_chunks.clear();
-            self.structure_changed = false;
-            self.order_dirty = false;
             report
         }
 
@@ -6002,7 +5961,7 @@ mod tests {
     }
 
     #[test]
-    fn incremental_new_chunk_rebuilds_the_order() {
+    fn incremental_new_chunk_is_spliced_into_the_order() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let node = NodeBuilder::boxed()
@@ -6037,13 +5996,20 @@ mod tests {
         let report = h.paint_incremental(&[node]);
         assert_eq!(report.rebuilt, 1);
         let chunk = h.tree.chunk_of(node).expect("重新显示必须新建 chunk");
-        assert_eq!(h.order, vec![chunk], "兜底重建的绘制序必须包含新 chunk");
+        assert_eq!(h.order, vec![chunk], "splice 后的绘制序必须包含新 chunk");
         assert_eq!(h.scene().order(), h.order.as_slice());
+        assert!(report.order_rebuilt, "新建 chunk 必须维护绘制序");
         assert_eq!(
             h.tree.paint_counters().order_rebuilds,
-            counters_before.order_rebuilds + 1,
-            "新建 chunk 必须记一次绘制序兜底"
+            counters_before.order_rebuilds,
+            "单条 splice 不得回退全量重建"
         );
+        assert_eq!(
+            h.tree.paint_counters().order_splice_roots,
+            1,
+            "锚点 splice 必须计数"
+        );
+        assert!(h.tree.order_matches_tree());
     }
 
     #[test]
@@ -6968,8 +6934,20 @@ mod tests {
             damage_covers(&damage, overflow),
             "父盒外的子节点背景必须进 damage：{damage:?}"
         );
-        assert!(h.tree.chunk_of(group).is_none(), "组 chunk 应被释放");
-        assert!(h.tree.chunk_of(child).is_none(), "子 chunk 应被释放");
+        assert!(
+            h.tree
+                .chunk_of(group)
+                .and_then(|chunk| h.scene().chunk_primitives(chunk))
+                .is_some_and(<[Primitive]>::is_empty),
+            "组 chunk 必须保留分配但清空图元（空 chunk 留在绘制序）"
+        );
+        assert!(
+            h.tree
+                .chunk_of(child)
+                .and_then(|chunk| h.scene().chunk_primitives(chunk))
+                .is_some_and(<[Primitive]>::is_empty),
+            "子 chunk 必须保留分配但清空图元"
+        );
     }
 
     #[test]
@@ -7631,33 +7609,279 @@ mod tests {
                 .paint(with_white())
                 .build(&mut h.tree, root)
                 .expect("panel");
-            let mut tiles: Vec<NodeId> = (0..4)
+            let side = NodeBuilder::boxed()
+                .style(fixed_style(120.0, 300.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("side");
+            let _sparse = NodeBuilder::boxed()
+                .style(fixed_style(120.0, 100.0))
+                .build(&mut h.tree, panel)
+                .expect("sparse");
+            let mut left: Vec<NodeId> = (0..4)
                 .map(|index| tile(&mut h.tree, panel, index as f32 * 30.0, 0.0))
                 .collect();
+            let mut right: Vec<NodeId> = Vec::new();
+            let mut hidden: Vec<NodeId> = Vec::new();
             layout_all(&mut h.tree);
             h.paint();
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
             for step in 0..100usize {
-                if step % 2 == 0 || tiles.is_empty() {
-                    let node = tile(
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let choice = ((seed >> 33) % 8) as usize;
+                match choice {
+                    0 | 1 => left.push(tile(
                         &mut h.tree,
                         panel,
                         (step % 12) as f32 * 20.0,
                         ((step + 7) % 12) as f32 * 20.0,
-                    );
-                    tiles.push(node);
-                } else {
-                    let index = step % tiles.len();
-                    let node = tiles.remove(index);
-                    h.tree.remove(node).expect("remove");
+                    )),
+                    2 => right.push(tile(&mut h.tree, side, 0.0, step as f32 * 6.0)),
+                    3 if !left.is_empty() => {
+                        let index = (step * 7) % left.len();
+                        let node = left.remove(index);
+                        h.tree.remove(node).expect("删除面板 tile");
+                    }
+                    4 if !right.is_empty() => {
+                        let node = right.remove((step * 3) % right.len());
+                        h.tree.remove(node).expect("删除 side tile");
+                    }
+                    5 if left.len() >= 2 => {
+                        let mut order: Vec<NodeId> = h.tree.children_ids(panel).collect();
+                        let shift = 1 + step % (order.len() - 1);
+                        order.rotate_left(shift);
+                        h.tree.reorder_children(panel, &order).expect("重排");
+                    }
+                    6 if !left.is_empty() => {
+                        let node = left[(step * 5) % left.len()];
+                        h.tree.append_child(side, node).expect("跨父移动");
+                        left.retain(|entry| *entry != node);
+                        right.push(node);
+                    }
+                    7 if !left.is_empty() => {
+                        let node = left[(step * 11) % left.len()];
+                        if hidden.contains(&node) {
+                            hidden.retain(|entry| *entry != node);
+                            h.tree.set_style_patch_for_test(node, StylePatch::default());
+                        } else {
+                            hidden.push(node);
+                            h.tree.set_style_patch_for_test(
+                                node,
+                                StylePatch {
+                                    visible: Some(false),
+                                    ..StylePatch::default()
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 layout_all(&mut h.tree);
                 let report = h.paint_incremental_work();
-                assert!(report.order_rebuilt, "结构编辑必须维护绘制序");
+                assert!(
+                    report.order_rebuilt || choice == 7,
+                    "结构编辑必须维护绘制序（step {step} choice {choice} left {} panel {} rebuilds {} splices {}）",
+                    left.len(),
+                    h.tree.child_count(panel),
+                    h.tree.paint_counters().order_rebuilds,
+                    h.tree.paint_counters().order_splice_roots,
+                );
                 let mut order = Vec::new();
                 assert_render_slots(&h.tree, root, &mut order);
-                assert_eq!(h.tree.chunks.order(), order.as_slice());
-                assert_eq!(h.full_order(), order);
+                assert_eq!(h.tree.chunks.order(), order.as_slice(), "step {step}");
+                assert_eq!(h.full_order(), order, "step {step}");
+                assert!(h.tree.order_matches_tree(), "step {step}");
             }
+        }
+
+        #[test]
+        fn deleting_the_first_middle_and_last_child_splices_the_order() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let panel = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("panel");
+            let first = tile(&mut h.tree, panel, 0.0, 0.0);
+            let middle = tile(&mut h.tree, panel, 30.0, 0.0);
+            let last = tile(&mut h.tree, panel, 60.0, 0.0);
+            let after = tile(&mut h.tree, root, 0.0, 120.0);
+            layout_all(&mut h.tree);
+            h.paint();
+
+            h.tree.remove(first).expect("删除首子");
+            assert!(h.tree.order_matches_tree(), "删除首子后绘制序必须一致");
+            assert_eq!(h.tree.chunks.order().to_vec(), h.full_order());
+
+            h.tree.remove(last).expect("删除尾子");
+            assert!(h.tree.order_matches_tree(), "删除尾子后绘制序必须一致");
+            assert_eq!(h.tree.chunks.order().to_vec(), h.full_order());
+
+            h.tree.remove(middle).expect("删除中间子");
+            assert!(h.tree.order_matches_tree(), "删除中间子后绘制序必须一致");
+            let report = h.paint_incremental_work();
+            assert_eq!(
+                h.order,
+                h.full_order(),
+                "删除后绘制序必须等于全量前序（保留 after）"
+            );
+            assert!(report.order_rebuilt);
+            let _ = after;
+        }
+
+        #[test]
+        fn moving_a_painted_subtree_across_parents_splices_its_chunks() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let left = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("left");
+            let right = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("right");
+            let inner = NodeBuilder::boxed()
+                .style(fixed_style(60.0, 40.0))
+                .paint(with_white())
+                .build(&mut h.tree, left)
+                .expect("inner");
+            let grandchild = tile(&mut h.tree, inner, 0.0, 0.0);
+            layout_all(&mut h.tree);
+            h.paint();
+            assert!(h.tree.order_matches_tree());
+
+            h.tree.append_child(right, inner).expect("跨父移动");
+            assert!(
+                h.tree.order_matches_tree(),
+                "跨父移动必须在 anchor 处拼接整棵子树"
+            );
+            let expected = h.full_order();
+            assert_eq!(h.tree.chunks.order().to_vec(), expected);
+            let position = h
+                .tree
+                .chunks
+                .order()
+                .iter()
+                .position(|chunk| Some(*chunk) == h.tree.chunk_of(inner))
+                .expect("inner chunk");
+            assert_eq!(
+                position,
+                usize::try_from(h.tree.render_slots[inner.index() as usize].order_pos)
+                    .expect("order_pos"),
+                "移动后 order_pos 必须等于实际下标"
+            );
+            let _ = grandchild;
+
+            h.tree.append_child(left, inner).expect("移回原父");
+            assert!(h.tree.order_matches_tree(), "移回原父后绘制序必须一致");
+            h.mark_paint(inner);
+            h.paint_incremental_work();
+            assert_eq!(h.order, h.full_order(), "增量帧后绘制序必须与全量前序一致");
+        }
+
+        #[test]
+        fn hiding_and_showing_a_painted_subtree_keeps_its_chunks_in_the_order() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let panel = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .paint(with_white())
+                .build(&mut h.tree, root)
+                .expect("panel");
+            let child = tile(&mut h.tree, panel, 0.0, 0.0);
+            let sibling = tile(&mut h.tree, root, 0.0, 120.0);
+            layout_all(&mut h.tree);
+            h.paint();
+            let before = h.tree.chunks.order().to_vec();
+            let child_chunk = h.tree.chunk_of(child).expect("child chunk");
+
+            h.tree.set_style_patch_for_test(
+                child,
+                StylePatch {
+                    visible: Some(false),
+                    ..StylePatch::default()
+                },
+            );
+            h.mark_paint(child);
+            h.paint_incremental_work();
+            assert_eq!(
+                h.tree.chunks.order().to_vec(),
+                before,
+                "隐藏 commit 必须把 chunk 留在绘制序里（subtree_chunks 不变）"
+            );
+            assert!(
+                h.scene()
+                    .chunk_primitives(child_chunk)
+                    .is_some_and(<[Primitive]>::is_empty),
+                "隐藏只清空 payload，不释放 chunk"
+            );
+            assert!(h.tree.order_matches_tree());
+
+            h.tree
+                .set_style_patch_for_test(child, StylePatch::default());
+            h.paint_incremental_work();
+            assert_eq!(
+                h.tree.chunks.order().to_vec(),
+                before,
+                "重新显示不得改动绘制序成员"
+            );
+            assert!(
+                h.scene()
+                    .chunk_primitives(child_chunk)
+                    .is_some_and(|primitives| !primitives.is_empty()),
+                "重新显示必须复用原 chunk 重新发射"
+            );
+            assert!(h.tree.order_matches_tree());
+            let _ = sibling;
+        }
+
+        #[test]
+        fn a_no_draw_wrapper_places_children_at_its_subtree_start() {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let wrapper = NodeBuilder::boxed()
+                .style(fixed_style(200.0, 100.0))
+                .build(&mut h.tree, root)
+                .expect("no-draw wrapper");
+            let after = tile(&mut h.tree, root, 0.0, 120.0);
+            layout_all(&mut h.tree);
+            h.paint();
+            assert!(h.tree.chunk_of(wrapper).is_none(), "wrapper 自身无 chunk");
+
+            let first = tile(&mut h.tree, wrapper, 0.0, 0.0);
+            layout_all(&mut h.tree);
+            h.paint_incremental_work();
+            assert!(h.tree.order_matches_tree());
+            let wrapper_start = h.tree.render_slots[wrapper.index() as usize].order_pos;
+            assert_eq!(
+                Some(wrapper_start as usize),
+                h.tree
+                    .chunks
+                    .order()
+                    .iter()
+                    .position(|chunk| Some(*chunk) == h.tree.chunk_of(first)),
+                "NoDraw 父的首子必须落在其子树起点"
+            );
+
+            let before_first = tile(&mut h.tree, wrapper, 30.0, 0.0);
+            h.tree
+                .reorder_children(wrapper, &[before_first, first])
+                .expect("重排");
+            layout_all(&mut h.tree);
+            h.paint_incremental_work();
+            assert!(h.tree.order_matches_tree());
+            assert_eq!(
+                h.tree.render_slots[wrapper.index() as usize].order_pos,
+                wrapper_start,
+                "NoDraw 父的子树起点不得因首子换成新 chunk 而漂移"
+            );
+            let _ = after;
         }
 
         #[test]
@@ -7750,7 +7974,7 @@ mod tests {
         }
 
         #[test]
-        fn a_handful_of_newly_visible_chunks_fall_back_to_one_order_rebuild() {
+        fn a_handful_of_newly_visible_chunks_are_spliced_by_anchor() {
             let mut h = Harness::new();
             let root = h.tree.root();
             let panel = NodeBuilder::boxed()
@@ -7762,16 +7986,25 @@ mod tests {
             layout_all(&mut h.tree);
             h.paint();
             assert_eq!(h.order, h.full_order(), "前置：隐藏节点不进入绘制序");
+            let rebuilds = h.tree.paint_counters().order_rebuilds;
 
             reveal(&mut h, &hidden);
             let report = h.paint_incremental_work();
             assert!(report.order_rebuilt, "新可见 chunk 必须维护绘制序");
-            assert_eq!(h.order, h.full_order(), "回退后绘制序必须与全量前序一致");
+            let expected = h.full_order();
+            assert_eq!(h.order, expected, "splice 后绘制序必须与全量前序一致");
+            assert_eq!(h.scene().order(), expected.as_slice());
             assert_eq!(
                 h.tree.paint_counters().order_splice_roots,
-                0,
-                "首版结构变化统一走全量 order 回退"
+                4,
+                "4 条新可见 chunk 必须逐条锚点 splice"
             );
+            assert_eq!(
+                h.tree.paint_counters().order_rebuilds,
+                rebuilds,
+                "少量结构变化不得回退全量重建"
+            );
+            assert!(h.tree.order_matches_tree());
         }
 
         #[test]
@@ -7787,6 +8020,7 @@ mod tests {
             layout_all(&mut h.tree);
             h.paint();
             assert_eq!(h.order, h.full_order(), "前置：隐藏节点不进入绘制序");
+            let rebuilds = h.tree.paint_counters().order_rebuilds;
 
             reveal(&mut h, &hidden);
             let report = h.paint_incremental_work();
@@ -7795,10 +8029,11 @@ mod tests {
             assert_eq!(h.order, expected, "整序重建后必须与全量前序一致");
             assert_eq!(h.scene().order(), expected.as_slice());
             assert_eq!(
-                h.tree.paint_counters().order_splice_roots,
-                0,
-                "受影响 chunk 数超过阈值必须回退整序重建，不能逐条 splice"
+                h.tree.paint_counters().order_rebuilds,
+                rebuilds + 1,
+                "超过 splice 阈值必须回退一次整序重建"
             );
+            assert!(h.tree.order_matches_tree());
         }
     }
 }

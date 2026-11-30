@@ -860,9 +860,12 @@ fn raising_a_popup_reorders_paint_and_hit_without_a_full_repaint() {
         .paint_counters();
     assert_eq!(counters_after.full_frames, counters_before.full_frames);
     assert_eq!(
-        counters_after.order_rebuilds,
-        counters_before.order_rebuilds + 1,
-        "raise 必须只重建绘制顺序"
+        counters_after.order_rebuilds, counters_before.order_rebuilds,
+        "raise 只能走锚点 splice，不得回退全量重建"
+    );
+    assert_eq!(
+        counters_after.order_splice_roots, 1,
+        "raise 必须记账一次绘制序 splice"
     );
     assert_eq!(
         app.probe().hit(point).map(|hit| hit.node),

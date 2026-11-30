@@ -82,7 +82,6 @@ pub(crate) fn new() -> NodeTree {
         dirty_a11y,
         dirty_settle,
         moved_nodes: DirtySet::new(),
-        structure_work: DirtySet::new(),
         scroll_containers: Vec::new(),
         virtual_containers: Vec::new(),
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
@@ -96,8 +95,10 @@ pub(crate) fn new() -> NodeTree {
         geometry_transforms: ahash::HashMap::default(),
         geometry_chunks: ahash::HashMap::default(),
         geometry_bindings: ahash::HashMap::default(),
-        order_marks: vec![0],
-        order_mark_epoch: 0,
+        order_tracking: true,
+        order_splices: 0,
+        order_frame_splices: 0,
+        order_fallback: false,
         permutation_marks: Vec::new(),
         permutation_epoch: 0,
         scroll_slot_of: vec![0],
@@ -304,6 +305,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     }
     let position = child_insert_position(tree, parent);
     tree.insert_child_at(parent, position, id);
+    tree.order_initialize_new_node(id, parent, position);
     match tree.arena.get(id).map(Node::kind) {
         Some(NodeKind::Geometry(geometry)) => tree.bind_geometry_node(*geometry, id),
         Some(NodeKind::Canvas(canvas)) => {
@@ -392,9 +394,6 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
         *slot = 0;
     }
-    if let Some(slot) = tree.order_marks.get_mut(index) {
-        *slot = 0;
-    }
     if let Some(slot) = tree.render_slots.get_mut(index) {
         slot.reset();
     }
@@ -420,8 +419,9 @@ pub(crate) fn append_child(
         return Ok(());
     }
 
+    let mut moved: Option<SmallVec<[crate::paint::scene::ChunkId; 8]>> = None;
     if let Some(old_parent) = tree.parent(child) {
-        tree.detach_child(old_parent, child);
+        moved = detach_with_order(tree, old_parent, child);
         tree.mark_structure(old_parent);
         tree.mark_subtree_paint(child);
     }
@@ -431,6 +431,7 @@ pub(crate) fn append_child(
     }
     let position = child_insert_position(tree, parent);
     tree.insert_child_at(parent, position, child);
+    attach_with_order(tree, parent, child, position, moved.as_deref());
     if !tree.scroll_containers.is_empty()
         && tree
             .scroll_containers
@@ -441,6 +442,52 @@ pub(crate) fn append_child(
     }
     tree.mark_structure(parent);
     Ok(())
+}
+
+fn detach_with_order(
+    tree: &mut NodeTree,
+    parent: NodeId,
+    child: NodeId,
+) -> Option<SmallVec<[crate::paint::scene::ChunkId; 8]>> {
+    let count = tree
+        .render_slots
+        .get(child.index() as usize)
+        .map_or(0, |slot| slot.subtree_chunks);
+    if count > 0
+        && let Some(index) = child_index(tree, parent, child)
+    {
+        let chunks = tree.order_subtree_chunks(child);
+        tree.order_remove_subtree(child, parent, index);
+        tree.adjust_subtree_chunks(parent, -i64::from(count));
+        let _ = tree.detach_child(parent, child);
+        return Some(chunks);
+    }
+    let _ = tree.detach_child(parent, child);
+    None
+}
+
+fn attach_with_order(
+    tree: &mut NodeTree,
+    parent: NodeId,
+    child: NodeId,
+    position: usize,
+    chunks: Option<&[crate::paint::scene::ChunkId]>,
+) {
+    match chunks {
+        Some(chunks) => {
+            let count = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+            tree.order_insert_subtree(child, parent, position, chunks);
+            tree.adjust_subtree_chunks(parent, i64::from(count));
+        }
+        None => tree.order_initialize_new_node(child, parent, position),
+    }
+}
+
+fn child_index(tree: &NodeTree, parent: NodeId, child: NodeId) -> Option<usize> {
+    let slot = NodeSlot::from(child);
+    tree.children(parent)
+        .iter()
+        .position(|candidate| *candidate == slot)
 }
 
 fn child_insert_position(tree: &NodeTree, parent: NodeId) -> usize {
@@ -467,8 +514,10 @@ pub(crate) fn pin_tail_child(tree: &mut NodeTree, node: NodeId) {
     if !tree.paint_tail.contains(&node) {
         tree.paint_tail.push(node);
     }
-    tree.detach_child(tree.root, node);
+    let moved = detach_with_order(tree, tree.root, node);
     tree.push_child(tree.root, node);
+    let position = tree.child_count(tree.root).saturating_sub(1);
+    attach_with_order(tree, tree.root, node, position, moved.as_deref());
     tree.mark_structure(tree.root);
     tree.mark_order_dirty();
     tree.mark_a11y(tree.root);
@@ -510,11 +559,11 @@ pub(crate) fn reorder_children(
         node.set_damage(node.damage().union(damage));
     }
     tree.replace_children(parent, order);
+    tree.order_rebuild_subtree(parent);
     if order.iter().any(|child| !tree.is_out_of_flow_node(*child)) {
         tree.invalidate_layout(parent);
     }
     tree.mark_order_dirty();
-    tree.structure_work.insert(parent);
     mark_order_a11y(tree, parent);
     let _ = tree.mark_paint_without_damage(parent);
     Ok(())
@@ -582,6 +631,16 @@ pub(crate) fn remove(
     let Some(parent) = tree.parent(node) else {
         return Err(EngineError::StaleNode { node });
     };
+    if let Some(index) = child_index(tree, parent, node) {
+        let count = tree
+            .render_slots
+            .get(node.index() as usize)
+            .map_or(0, |slot| slot.subtree_chunks);
+        tree.order_remove_subtree(node, parent, index);
+        if count > 0 {
+            tree.adjust_subtree_chunks(parent, -i64::from(count));
+        }
+    }
     tree.detach_child(parent, node);
     let parent_own = tree
         .scroll_slot(parent)
