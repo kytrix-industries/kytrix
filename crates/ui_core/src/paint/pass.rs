@@ -1438,9 +1438,10 @@ fn sync_chunk_translate(
     let Some(stored_origin) = context.tree.chunk_origin(node) else {
         return;
     };
+    let animated = context.tree.animated_translate_at(node.index() as usize);
     let translate = LogicalPoint::new(
-        origin.x - (total.x - slot_offset.x),
-        origin.y - (total.y - slot_offset.y),
+        origin.x - (total.x - slot_offset.x) + animated.x,
+        origin.y - (total.y - slot_offset.y) + animated.y,
     );
     let index = context.tree.chunks.chunk_translate(head);
     if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
@@ -1948,7 +1949,13 @@ fn rebuild_chunk(
             NodeKind::Geometry(_) => Content::Box,
         };
         let emit_bake = if external_candidate { origin } else { bake };
-        let bounds = target.layout().bounds.translate(negate(emit_bake));
+        let animated = context.tree.animated_translate_at(node.index() as usize);
+        let emit_bounds = if external_candidate {
+            target.layout().bounds
+        } else {
+            target.layout().bounds.translate(animated)
+        };
+        let bounds = emit_bounds.translate(negate(emit_bake));
         let patch = target.style_patch().clone();
         let spec = target.paint_spec().cloned();
         let node_damage = target.damage().union(previous_content.content);
@@ -2141,7 +2148,11 @@ fn rebuild_chunk(
         && context.tree.chunks.get(id).is_some()
     {
         if external {
-            let translate = LogicalPoint::new(origin.x - bake.x, origin.y - bake.y);
+            let animated = context.tree.animated_translate_at(node.index() as usize);
+            let translate = LogicalPoint::new(
+                origin.x - bake.x + animated.x,
+                origin.y - bake.y + animated.y,
+            );
             let index = match context.tree.chunks.chunk_translate(id) {
                 crate::paint::scene::CHUNK_TRANSLATE_NONE => {
                     context.tree.chains_mut().alloc_translate(translate).index()

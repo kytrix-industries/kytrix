@@ -332,6 +332,19 @@ pub(crate) fn mark_translate_change(tree: &mut NodeTree, node: NodeId) -> bool {
     true
 }
 
+pub(crate) fn note_damage(
+    tree: &mut NodeTree,
+    node: NodeId,
+    damage: crate::math::LogicalRect,
+) -> bool {
+    let Some(target) = tree.arena.get_mut(node) else {
+        return false;
+    };
+    let merged = target.damage().union(damage);
+    target.set_damage(merged);
+    true
+}
+
 pub(crate) fn take_dirty_bind(tree: &mut NodeTree) -> Vec<NodeId> {
     let NodeTree {
         dirty_scratch,

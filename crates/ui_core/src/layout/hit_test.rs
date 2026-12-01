@@ -375,7 +375,11 @@ fn pick(
     if tree.popup_pointer_transparent(node) {
         return None;
     }
-    let bounds = slot.layout().bounds.translate(negate(offset));
+    let bounds = slot
+        .layout()
+        .bounds
+        .translate(negate(offset))
+        .translate(tree.animated_translate_at(node.index() as usize));
     let ancestors = chain;
 
     if matches!(slot.style().inner().display, taffy::style::Display::None) {
@@ -426,6 +430,10 @@ fn pick(
             let mut subtree = tree.subtree_bounds(child).translate(negate(child_offset));
             if let Some(transform) = tree.popup_transform(child) {
                 subtree = subtree.translate(transform.offset);
+            }
+            let child_visual = tree.animated_translate_at(child.index() as usize);
+            if child_visual != LogicalPoint::ZERO {
+                subtree = subtree.union(subtree.translate(child_visual));
             }
             if transforms && child_slot.kind_tag().is_geometry() {
                 let transform = tree.geometry_transform(child);

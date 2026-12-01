@@ -984,6 +984,16 @@ impl NodeTree {
         animation::set_fill(self, node, fill);
     }
     #[must_use]
+    pub(crate) fn animated_translate_at(&self, index: usize) -> LogicalPoint {
+        animation::translate_at(self, index)
+    }
+    pub(crate) fn set_animated_translate(&mut self, node: NodeId, translate: LogicalPoint) -> bool {
+        animation::set_translate(self, node, translate)
+    }
+    pub(crate) fn note_damage(&mut self, node: NodeId, damage: LogicalRect) -> bool {
+        dirty::note_damage(self, node, damage)
+    }
+    #[must_use]
     pub(crate) fn children(&self, node: NodeId) -> &[NodeSlot] {
         self.arena
             .get(node)
@@ -1234,10 +1244,16 @@ impl NodeTree {
             }
             cursor = self.parent(current);
         }
-        Some(target.layout().bounds.translate(LogicalPoint::new(
-            -offset.x + popup_offset.x,
-            -offset.y + popup_offset.y,
-        )))
+        Some(
+            target
+                .layout()
+                .bounds
+                .translate(LogicalPoint::new(
+                    -offset.x + popup_offset.x,
+                    -offset.y + popup_offset.y,
+                ))
+                .translate(self.animated_translate_at(node.index() as usize)),
+        )
     }
 
     pub(crate) fn mark_order_dirty(&mut self) {

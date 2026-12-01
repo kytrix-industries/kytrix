@@ -216,6 +216,7 @@ enum AnimatedFrom {
     Opacity(f32),
     Fill(Option<Color>),
     Length(LogicalPx),
+    Translate(crate::math::LogicalPoint),
 }
 
 enum TransientTrack {

@@ -68,6 +68,8 @@ fn frame_impl(
     super::timer::run_due(app);
     if app.animations.iter().any(|slot| slot.handoff.is_some()) {
         super::animation::sync_compositor_motion(app);
+        super::animation::catch_up_handoffs_on_scale_change(app, window);
+        super::animation::sync_motion_visual(app, window);
     }
     super::animation::dispatch_completions(app);
     if !app.compositor_waker_installed

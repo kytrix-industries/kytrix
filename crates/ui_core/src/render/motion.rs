@@ -16,33 +16,75 @@ pub(crate) struct PaletteSlot {
 pub(crate) const MOTION_EPOCH_BASE: u32 = 1 << 31;
 
 #[derive(Clone, Debug)]
-pub(crate) struct MotionBinding {
-    pub effect: u32,
-    pub alpha: Arc<[PaletteSlot]>,
-    pub linear_up: Arc<[PaletteSlot]>,
+pub(crate) enum MotionBinding {
+    Alpha {
+        effect: u32,
+        alpha: Arc<[PaletteSlot]>,
+        linear_up: Arc<[PaletteSlot]>,
+    },
+    Translate {
+        slot: u32,
+    },
+}
+
+impl MotionBinding {
+    #[cfg(test)]
+    pub(crate) fn effect(&self) -> Option<u32> {
+        match self {
+            Self::Alpha { effect, .. } => Some(*effect),
+            Self::Translate { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MotionValue {
+    Scalar { from: f32, to: f32 },
+    DevicePair { from: [f32; 2], to: [f32; 2] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MotionSample {
+    Scalar(f32),
+    DevicePair([f32; 2]),
+}
+
+impl MotionValue {
+    fn sample(self, eased: f32) -> MotionSample {
+        match self {
+            Self::Scalar { from, to } => MotionSample::Scalar(anim::lerp(from, to, eased)),
+            Self::DevicePair { from, to } => MotionSample::DevicePair([
+                anim::lerp(from[0], to[0], eased).round(),
+                anim::lerp(from[1], to[1], eased).round(),
+            ]),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct MotionTrack {
     pub binding: MotionBinding,
-    pub from: f32,
-    pub to: f32,
+    pub value: MotionValue,
     pub start: Instant,
     pub duration: Duration,
     pub easing: Easing,
 }
 
 impl MotionTrack {
-    pub(crate) fn value_at(&self, now: Instant) -> f32 {
+    fn eased_at(&self, now: Instant) -> Option<f32> {
         if now <= self.start {
-            return self.from;
+            return None;
         }
         let elapsed = now.saturating_duration_since(self.start);
         if elapsed >= self.duration {
-            return self.to;
+            return Some(1.0);
         }
-        let t = anim::progress(elapsed, self.duration);
-        anim::lerp(self.from, self.to, self.easing.sample(t))
+        Some(self.easing.sample(anim::progress(elapsed, self.duration)))
+    }
+
+    pub(crate) fn sample_at(&self, now: Instant) -> MotionSample {
+        self.eased_at(now)
+            .map_or_else(|| self.value.sample(0.0), |eased| self.value.sample(eased))
     }
 
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
@@ -74,10 +116,15 @@ impl MotionTable {
 
     #[cfg(test)]
     pub(crate) fn value_for(&self, effect: u32, now: Instant) -> Option<f32> {
-        self.tracks
-            .iter()
-            .find(|track| track.binding.effect == effect)
-            .map(|track| track.value_at(now))
+        self.tracks.iter().find_map(|track| {
+            if track.binding.effect() != Some(effect) {
+                return None;
+            }
+            match track.sample_at(now) {
+                MotionSample::Scalar(value) => Some(value),
+                MotionSample::DevicePair(_) => None,
+            }
+        })
     }
 
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
@@ -87,16 +134,33 @@ impl MotionTable {
     pub(crate) fn evaluate(&self, now: Instant) -> MotionEvaluation {
         let mut evaluation = MotionEvaluation::default();
         for track in self.tracks.iter() {
-            let value = track.value_at(now);
-            evaluation.values.push((track.binding.effect, value));
-            evaluation.local.push((track.binding.effect, value));
-            for slot in track.binding.alpha.iter() {
-                evaluation.alpha.push((slot.index, slot.base * value));
+            let sample = track.sample_at(now);
+            let active = !track.finished_at(now) || now <= track.start;
+            match (&track.binding, sample) {
+                (
+                    MotionBinding::Alpha {
+                        effect,
+                        alpha,
+                        linear_up,
+                    },
+                    MotionSample::Scalar(value),
+                ) => {
+                    evaluation.values.push((*effect, value));
+                    evaluation.local.push((*effect, value));
+                    for slot in alpha.iter() {
+                        evaluation.alpha.push((slot.index, slot.base * value));
+                    }
+                    for slot in linear_up.iter() {
+                        evaluation.linear_up.push((slot.index, slot.base * value));
+                    }
+                }
+                (MotionBinding::Translate { slot }, MotionSample::DevicePair(value)) => {
+                    evaluation.translates.push((*slot, value));
+                }
+                (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::Translate { .. }, MotionSample::Scalar(_)) => {}
             }
-            for slot in track.binding.linear_up.iter() {
-                evaluation.linear_up.push((slot.index, slot.base * value));
-            }
-            evaluation.active |= !track.finished_at(now) || now <= track.start;
+            evaluation.active |= active;
         }
         evaluation
     }
@@ -105,6 +169,7 @@ impl MotionTable {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MotionEvaluation {
     pub values: SmallVec<[(u32, f32); 4]>,
+    pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
     pub alpha: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
     pub linear_up: SmallVec<[(u32, f32); 8]>,
@@ -112,6 +177,14 @@ pub(crate) struct MotionEvaluation {
 }
 
 impl MotionEvaluation {
+    #[cfg(test)]
+    pub(crate) fn translate_for(&self, slot: u32) -> Option<[f32; 2]> {
+        self.translates
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value)
+    }
+
     #[cfg(test)]
     pub(crate) fn value_for(&self, effect: u32) -> Option<f32> {
         self.values
@@ -121,7 +194,7 @@ impl MotionEvaluation {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.translates.is_empty()
     }
 }
 
@@ -129,11 +202,11 @@ impl MotionEvaluation {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{MotionBinding, MotionTable, MotionTrack, PaletteSlot};
+    use super::{MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue, PaletteSlot};
     use crate::interaction::Easing;
 
     fn binding(effect: u32) -> MotionBinding {
-        MotionBinding {
+        MotionBinding::Alpha {
             effect,
             alpha: vec![
                 PaletteSlot {
@@ -157,10 +230,19 @@ mod tests {
     fn track(from: f32, to: f32, start: Instant, millis: u64) -> MotionTrack {
         MotionTrack {
             binding: binding(3),
-            from,
-            to,
+            value: MotionValue::Scalar { from, to },
             start,
             duration: Duration::from_millis(millis),
+            easing: Easing::Linear,
+        }
+    }
+
+    fn translate_track(slot: u32, from: [f32; 2], to: [f32; 2], start: Instant) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Translate { slot },
+            value: MotionValue::DevicePair { from, to },
+            start,
+            duration: Duration::from_millis(100),
             easing: Easing::Linear,
         }
     }
@@ -169,21 +251,24 @@ mod tests {
     fn the_curve_hits_its_endpoints_and_the_linear_midpoint() {
         let start = Instant::now();
         let track = track(1.0, 0.0, start, 100);
-        assert_eq!(track.value_at(start), 1.0);
+        assert_eq!(track.sample_at(start), MotionSample::Scalar(1.0));
         assert_eq!(
-            track.value_at(start + Duration::from_millis(50)),
-            0.5,
+            track.sample_at(start + Duration::from_millis(50)),
+            MotionSample::Scalar(0.5),
             "线性曲线中点必须是插值中点"
         );
-        assert_eq!(track.value_at(start + Duration::from_millis(100)), 0.0);
         assert_eq!(
-            track.value_at(start + Duration::from_millis(400)),
-            0.0,
+            track.sample_at(start + Duration::from_millis(100)),
+            MotionSample::Scalar(0.0)
+        );
+        assert_eq!(
+            track.sample_at(start + Duration::from_millis(400)),
+            MotionSample::Scalar(0.0),
             "结束后钉在终值"
         );
         assert_eq!(
-            track.value_at(start - Duration::from_millis(5)),
-            1.0,
+            track.sample_at(start - Duration::from_millis(5)),
+            MotionSample::Scalar(1.0),
             "开始前钉在初值"
         );
         assert!(!track.finished_at(start));
@@ -223,5 +308,30 @@ mod tests {
         assert!(table.value_for(0, Instant::now()).is_none());
         assert!(table.evaluate(Instant::now()).is_empty());
         assert!(table.finished_at(Instant::now()));
+    }
+
+    #[test]
+    fn a_translate_track_evaluates_to_whole_device_pixels() {
+        let start = Instant::now();
+        let table = MotionTable::new(
+            vec![translate_track(4, [0.0, 10.0], [100.0, 30.0], start)],
+            3,
+        );
+        let quarter = table.evaluate(start + Duration::from_millis(25));
+        assert_eq!(
+            quarter.translate_for(4),
+            Some([25.0, 15.0]),
+            "设备空间平移必须沿曲线整像素求值"
+        );
+        assert_eq!(quarter.alpha.len(), 0, "平移轨道不得改动 α 槽位");
+        assert_eq!(quarter.values.len(), 0, "平移轨道不得写 α 报告值");
+        let odd = table.evaluate(start + Duration::from_millis(1));
+        assert_eq!(
+            odd.translate_for(4),
+            Some([1.0, 10.0]),
+            "子像素结果必须 round 到整设备像素（与 P6b-1 同口径）"
+        );
+        assert!(table.finished_at(start + Duration::from_millis(100)));
+        assert!(!table.evaluate(start + Duration::from_millis(100)).active);
     }
 }

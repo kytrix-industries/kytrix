@@ -141,6 +141,7 @@ pub(crate) fn dispatch_input_tracked(
     crate::perf::begin_input_action_scope();
     #[cfg(feature = "perf-probe")]
     let repair_started = Instant::now();
+    super::animation::sync_motion_visual(app, window);
     crate::focus::repair::repair(app, window);
     #[cfg(feature = "perf-probe")]
     crate::perf::note_input_action(repair_started.elapsed());

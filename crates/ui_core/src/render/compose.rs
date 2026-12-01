@@ -20,6 +20,7 @@ pub(crate) struct MotionFrame {
     pub payload: FramePayload,
     pub done: bool,
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
+    pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,6 +129,7 @@ impl WindowComposer {
             payload,
             done,
             values: evaluation.values,
+            translates: evaluation.translates,
         })
     }
 

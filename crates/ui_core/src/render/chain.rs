@@ -397,6 +397,15 @@ impl Palettes {
             }
             next.alpha = Arc::from(alpha);
         }
+        if !evaluation.translates.is_empty() {
+            let mut transforms: Vec<[f32; 2]> = self.device_transforms.to_vec();
+            for (slot, value) in evaluation.translates.iter() {
+                if let Some(entry) = transforms.get_mut(*slot as usize) {
+                    *entry = *value;
+                }
+            }
+            next.device_transforms = Arc::from(transforms);
+        }
         next.epoch = epoch;
         Some(Arc::new(next))
     }
@@ -437,6 +446,10 @@ fn full_range(len: usize) -> SmallVec<[Range<u32>; 4]> {
         ranges.push(0..len as u32);
     }
     ranges
+}
+
+pub(crate) fn translate_slot(translate: u32) -> Option<u32> {
+    (translate != NONE).then(|| translate.saturating_add(1))
 }
 
 pub(crate) fn chunk_translate(palette: Option<&Palettes>, translate: u32) -> [f32; 2] {
@@ -1059,7 +1072,7 @@ impl ChainStore {
         if alpha.is_empty() {
             return None;
         }
-        Some(crate::render::motion::MotionBinding {
+        Some(crate::render::motion::MotionBinding::Alpha {
             effect: index,
             alpha: Arc::from(alpha),
             linear_up: Arc::from(linear_up),
@@ -2123,9 +2136,17 @@ mod motion_binding_tests {
         let binding = store
             .motion_binding(outer.index())
             .expect("linear group must be driven by the compositor");
-        assert_eq!(binding.effect, outer.index());
+        let crate::render::motion::MotionBinding::Alpha {
+            effect,
+            alpha,
+            linear_up,
+        } = &binding
+        else {
+            panic!("linear 组必须绑定 α 通道：{binding:?}");
+        };
+        assert_eq!(*effect, outer.index());
         assert_eq!(
-            binding.alpha.as_ref(),
+            alpha.as_ref(),
             &[
                 crate::render::motion::PaletteSlot {
                     index: outer.index(),
@@ -2139,7 +2160,7 @@ mod motion_binding_tests {
             "下层组的 α 必须按外层 local 的比例缩放"
         );
         assert_eq!(
-            binding.linear_up.as_ref(),
+            linear_up.as_ref(),
             &[crate::render::motion::PaletteSlot {
                 index: inner.index(),
                 base: 1.0,
@@ -2173,7 +2194,7 @@ mod motion_binding_tests {
         use crate::{
             interaction::Easing,
             math::DevicePixelRatio,
-            render::motion::{MotionTable, MotionTrack},
+            render::motion::{MotionTable, MotionTrack, MotionValue},
         };
 
         let mut store = ChainStore::new();
@@ -2185,8 +2206,10 @@ mod motion_binding_tests {
         let table = MotionTable::new(
             vec![MotionTrack {
                 binding,
-                from: 0.5,
-                to: 0.25,
+                value: MotionValue::Scalar {
+                    from: 0.5,
+                    to: 0.25,
+                },
                 start,
                 duration: Duration::from_millis(1),
                 easing: Easing::Linear,
@@ -2234,6 +2257,60 @@ mod motion_binding_tests {
         assert!(
             store.motion_binding(effect.index()).is_none(),
             "没有 palette_subtree 标记的组没有调色板通道"
+        );
+    }
+
+    #[test]
+    fn the_translate_patch_only_touches_the_bound_palette_slots() {
+        use crate::{
+            math::{DevicePixelRatio, LogicalPoint, px},
+            render::motion::MotionEvaluation,
+        };
+
+        let mut store = ChainStore::new();
+        let first = store.alloc_translate(LogicalPoint::new(px(10.0), px(20.0)));
+        let second = store.alloc_translate(LogicalPoint::new(px(-4.0), px(6.0)));
+        let scale = DevicePixelRatio::new(2.0).expect("scale");
+        assert!(store.rebuild_palettes(scale));
+        let slots = [
+            super::translate_slot(first.index()).expect("slot"),
+            super::translate_slot(second.index()).expect("slot"),
+        ];
+        assert_eq!(
+            store.palettes().slot_translate(slots[0]),
+            [20.0, 40.0],
+            "调色板出口是设备像素"
+        );
+        let evaluation = MotionEvaluation {
+            translates: smallvec::smallvec![(slots[0], [100.0, 200.0])],
+            ..MotionEvaluation::default()
+        };
+        let patched = store
+            .palettes()
+            .with_motion(&evaluation, 77)
+            .expect("translate patch");
+        assert_eq!(patched.epoch(), 77);
+        assert_eq!(
+            patched.slot_translate(slots[0]),
+            [100.0, 200.0],
+            "绑定的槽位必须换成合成器求值"
+        );
+        assert_eq!(
+            patched.slot_translate(slots[1]),
+            [-8.0, 12.0],
+            "未绑定的槽位必须逐字节保留"
+        );
+        assert_eq!(
+            store.palettes().slot_translate(slots[0]),
+            [20.0, 40.0],
+            "权威调色板不得被 patch 改写"
+        );
+        assert!(
+            store
+                .palettes()
+                .with_motion(&MotionEvaluation::default(), 78)
+                .is_none(),
+            "空求值不得产生新调色板（避免无谓的 GPU 重传）"
         );
     }
 }

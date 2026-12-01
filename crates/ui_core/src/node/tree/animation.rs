@@ -1,10 +1,11 @@
 use super::NodeTree;
-use crate::{node::id::NodeId, paint::color::Color};
+use crate::{math::LogicalPoint, node::id::NodeId, paint::color::Color};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AnimatedPaint {
     pub opacity: f32,
     pub fill: Option<Color>,
+    pub translate: LogicalPoint,
 }
 
 impl Default for AnimatedPaint {
@@ -12,6 +13,7 @@ impl Default for AnimatedPaint {
         Self {
             opacity: 1.0,
             fill: None,
+            translate: LogicalPoint::ZERO,
         }
     }
 }
@@ -19,7 +21,7 @@ impl Default for AnimatedPaint {
 #[cfg(test)]
 impl AnimatedPaint {
     pub(crate) fn is_default(self) -> bool {
-        self.opacity == 1.0 && self.fill.is_none()
+        self.opacity == 1.0 && self.fill.is_none() && self.translate == LogicalPoint::ZERO
     }
 }
 fn grow(tree: &mut NodeTree, index: usize) {
@@ -41,6 +43,10 @@ pub(crate) fn fill_at(tree: &NodeTree, index: usize) -> Option<Color> {
     at(tree, index).fill
 }
 
+pub(crate) fn translate_at(tree: &NodeTree, index: usize) -> LogicalPoint {
+    at(tree, index).translate
+}
+
 pub(crate) fn set_opacity(tree: &mut NodeTree, node: NodeId, value: f32) {
     let index = node.index() as usize;
     grow(tree, index);
@@ -51,6 +57,17 @@ pub(crate) fn set_fill(tree: &mut NodeTree, node: NodeId, value: Option<Color>) 
     let index = node.index() as usize;
     grow(tree, index);
     tree.animated_paint[index].fill = value;
+}
+
+pub(crate) fn set_translate(tree: &mut NodeTree, node: NodeId, value: LogicalPoint) -> bool {
+    let index = node.index() as usize;
+    grow(tree, index);
+    let slot = &mut tree.animated_paint[index];
+    if slot.translate == value {
+        return false;
+    }
+    slot.translate = value;
+    true
 }
 
 pub(crate) fn reset_at(tree: &mut NodeTree, index: usize) {

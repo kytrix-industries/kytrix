@@ -46,6 +46,7 @@ pub(crate) struct MotionReport {
     pub done: bool,
     pub generation: u64,
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
+    pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
 }
 
 impl MotionReport {
@@ -53,6 +54,13 @@ impl MotionReport {
         self.values
             .iter()
             .find(|(index, _)| *index == effect)
+            .map(|(_, value)| *value)
+    }
+
+    pub(crate) fn translate_for(&self, slot: u32) -> Option<[f32; 2]> {
+        self.translates
+            .iter()
+            .find(|(index, _)| *index == slot)
             .map(|(_, value)| *value)
     }
 }
@@ -535,6 +543,7 @@ fn tick_motion(
                 done: frame.done,
                 generation: composer.motion_generation(),
                 values: frame.values.clone(),
+                translates: frame.translates.clone(),
             },
         );
         let request = FrameRequest::from_header(frame.header, frame.payload);
@@ -917,7 +926,7 @@ mod tests {
         });
         delta.motion = Some(Arc::new(crate::render::motion::MotionTable::new(
             vec![crate::render::motion::MotionTrack {
-                binding: crate::render::motion::MotionBinding {
+                binding: crate::render::motion::MotionBinding::Alpha {
                     effect: 0,
                     alpha: Arc::from(vec![crate::render::motion::PaletteSlot {
                         index: 0,
@@ -928,8 +937,7 @@ mod tests {
                         base: 1.0,
                     }]),
                 },
-                from: 1.0,
-                to: 0.0,
+                value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
                 start,
                 duration: Duration::from_millis(60),
                 easing: crate::interaction::Easing::Linear,

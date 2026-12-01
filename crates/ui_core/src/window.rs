@@ -281,6 +281,7 @@ pub struct Window {
     pending_payload: Option<crate::render::compose::ComposedFrame>,
     motion: Option<std::sync::Arc<crate::render::motion::MotionTable>>,
     motion_generation: u64,
+    motion_scale: f32,
     delta_builder: crate::render::delta::DeltaBuilder,
     scroll_slots: Vec<(crate::math::LogicalPoint, DeviceRect)>,
     scroll_slot_nodes: Vec<crate::node::id::NodeId>,
@@ -377,6 +378,7 @@ impl Window {
             pending_payload: None,
             motion: None,
             motion_generation: 0,
+            motion_scale: 1.0,
             delta_builder: crate::render::delta::DeltaBuilder::new(),
             scroll_slots: Vec::new(),
             scroll_slot_nodes: Vec::new(),
@@ -839,7 +841,13 @@ impl Window {
 
     pub(crate) fn set_motion(&mut self, table: std::sync::Arc<crate::render::motion::MotionTable>) {
         self.motion_generation = table.generation();
+        self.motion_scale = self.scale().factor();
         self.motion = Some(table);
+    }
+
+    #[must_use]
+    pub(crate) fn motion_scale_stale(&self) -> bool {
+        self.motion_scale != self.scale().factor()
     }
 
     #[must_use]
