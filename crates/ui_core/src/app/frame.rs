@@ -49,6 +49,7 @@ pub(crate) fn frame(
             profile.atlas_fanout = Some(u32::try_from(app.atlas_fanout).unwrap_or(u32::MAX));
             profile.atlas_epoch_bumps = Some(bumps);
             if let Some(target) = app.window_mut(window) {
+                profile.resubmitted_chunks = Some(target.take_resubmitted_chunks());
                 target.install_frame_profile(profile, committed);
             }
         }

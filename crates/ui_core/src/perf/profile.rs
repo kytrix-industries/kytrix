@@ -153,6 +153,14 @@ pub struct FrameProfile {
     pub atlas: Option<AtlasProfile>,
     pub atlas_fanout: Option<u32>,
     pub atlas_epoch_bumps: Option<u32>,
+    pub resubmitted_chunks: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuTimingsSnapshot {
+    pub upload_cpu_ns: Option<u64>,
+    pub gpu_ns: Option<u64>,
+    pub present_cpu_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

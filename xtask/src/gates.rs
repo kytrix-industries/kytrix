@@ -2213,6 +2213,8 @@ mod tests {
                         .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench"
                         .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench multi_window"
+                        .to_owned(),
                     "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp"
                         .to_owned(),
                 ]

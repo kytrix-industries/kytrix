@@ -2391,6 +2391,9 @@ impl App {
 mod tests;
 
 #[cfg(test)]
+mod multi_window_tests;
+
+#[cfg(test)]
 mod text_edit_tests;
 
 #[cfg(all(test, feature = "test-support"))]

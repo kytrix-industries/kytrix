@@ -562,7 +562,8 @@ pub(crate) fn refresh_text(
         dpi_epochs.insert(window_id, dpi_epoch);
         *text_budget_frames = crate::text::atlas::RasterBudget::DPR_SWITCH_FRAMES as u8;
         if let Some(target) = windows.get_mut(&window_id) {
-            target.tree_mut().invalidate_text_lines();
+            let resubmitted = target.tree_mut().invalidate_text_lines();
+            note_resubmitted_chunks(target, resubmitted);
         }
     }
     raster.set_font_epoch(text.font_epoch());
@@ -1039,8 +1040,13 @@ pub(crate) fn layout_text(
             if *id == window_id {
                 continue;
             }
-            other.tree_mut().invalidate_text_generations();
-            other.tree_mut().mark_canvas_nodes_paint();
+            let resubmitted = {
+                let tree = other.tree_mut();
+                let resubmitted = tree.invalidate_text_generations();
+                tree.mark_canvas_nodes_paint();
+                resubmitted
+            };
+            note_resubmitted_chunks(other, resubmitted);
         }
     }
     if let Err(error) =
@@ -1097,6 +1103,13 @@ pub(crate) fn reload_system_fonts(app: &mut App) -> u32 {
     version
 }
 
+fn note_resubmitted_chunks(window: &mut crate::window::Window, count: usize) {
+    #[cfg(feature = "perf-probe")]
+    window.note_resubmitted_chunks(count);
+    #[cfg(not(feature = "perf-probe"))]
+    let _ = (window, count);
+}
+
 pub(crate) fn repaint_text_if_atlas_changed(app: &mut App) {
     let atlas_epoch = app.glyph_atlas.atlas_epoch();
     let color_atlas_epoch = app.glyph_atlas.color_atlas_epoch();
@@ -1107,9 +1120,14 @@ pub(crate) fn repaint_text_if_atlas_changed(app: &mut App) {
     app.color_atlas_epoch_seen = color_atlas_epoch;
     let mut fanout = 0usize;
     for window in app.windows.values_mut() {
-        let tree = window.tree_mut();
-        fanout += tree.invalidate_text_generations();
-        tree.mark_canvas_nodes_paint();
+        let resubmitted = {
+            let tree = window.tree_mut();
+            let resubmitted = tree.invalidate_text_generations();
+            tree.mark_canvas_nodes_paint();
+            resubmitted
+        };
+        fanout += resubmitted;
+        note_resubmitted_chunks(window, resubmitted);
     }
     app.atlas_fanout = fanout;
     if fanout > 0 {

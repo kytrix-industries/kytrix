@@ -60,6 +60,38 @@ const FIRST_FRAME_PREFIXES: [&str; 1] = ["S1"];
 const FIRST_FRAME_NAMES: [&str; 2] = ["first_frame_window_create", "first_frame_window_resources"];
 const WINDOW_BENCH_PREFIXES: [&str; 1] = ["W0"];
 const WINDOW_BENCH_NAMES: [&str; 0] = [];
+const MULTI_WINDOW_NAMES: [&str; 17] = [
+    "W1_single_window_10k_bulk_frame",
+    "W1_window_a_4k_popup_animation",
+    "W1_window_a_4k_popup_repaint",
+    "W1_window_b_1440p_virtual_list_scroll",
+    "W1_gpu_two_windows_total",
+    "W1_gpu_two_windows_upload",
+    "W1b_four_windows_total_ui_thread",
+    "W2_create_window_cpu",
+    "W2_second_window_first_frame",
+    "W2_window_a_animation_baseline",
+    "W2_window_a_frame_during_create",
+    "W2_window_a_frame_after_destroy",
+    "W2a_window_a_dpi_frame",
+    "W2a_window_b_isolation",
+    "W3_window_a_input_submit_t",
+    "W3_window_b_scroll_frame",
+    "W4_four_windows_static_round",
+];
+const W1_CPU_P50_LIMIT_NS: f64 = 3_000_000.0;
+const W1_CPU_P95_LIMIT_NS: f64 = 4_000_000.0;
+const W1B_P50_LIMIT_NS: f64 = 8_000_000.0;
+const W1B_P95_LIMIT_NS: f64 = 12_000_000.0;
+const W2_FIRST_FRAME_P95_LIMIT_NS: f64 = 10_000_000.0;
+const W2_A_REGRESSION_P95_LIMIT_NS: f64 = 16_700_000.0;
+const W2A_DPI_P95_LIMIT_NS: f64 = 16_700_000.0;
+const W1_CPU_ROWS: [&str; 3] = [
+    "W1_window_a_4k_popup_animation",
+    "W1_window_a_4k_popup_repaint",
+    "W1_window_b_1440p_virtual_list_scroll",
+];
+const MULTI_WINDOW_STAGE_NOTE: &str = "W1/W1b/W2/W2a are CPU absolute gates read from benches/multi_window.rs (no renderer): W1 per-window p50 <= 3 ms / p95 <= 4 ms for the 4K 441-node popup frames and the 1440p 10k virtual-list scroll frame, W1b four-window UI-thread total p50 <= 8 ms / p95 <= 12 ms (P6a-3a hard-gates this CPU row while design Q16=A marks the scenario best effort, so a failure is reported here and adjudicated with the owner instead of being silently dropped), W2 second-window first frame p95 <= 10 ms and the first window's frame regression p95 <= 1 vsync (16.7 ms) with resubmitted chunks == 0, W2a A-window DPI frame p95 <= 1 vsync with A resubmitted chunks > 0 and B resubmitted chunks == 0; the W1 GPU rows are WARP offscreen timestamp records only (the <= 8 ms two-window GPU budget is a hardware-GPU gate, WARP is relative per design 4.5); W2 resource creation (WindowResources worker) and max_windows_per_tick deferral counters are not implemented yet, so the W2 first-frame row excludes resources and the W2a/W1b counter NOTE stays open; W1's per-window CPU/GPU memory caps from the design's 4.3.2 stay owned by the memory/GPU gate package, so multi_window records the shared atlas capacity and the independent per-window targets instead of RSS; W3/W4 rows are recorded as NOTE-only foundations (IME composition commit, per-window a11y modal scope and the shared-device GPU budget need the P6a resource/a11y packages)";
 const E1_SCENE_NAMES: [&str; 3] = [
     "E1_single_color_1k",
     "E1_single_color_10k",
@@ -154,6 +186,7 @@ enum BenchTarget {
     FirstFrame,
     Memory,
     WindowBench,
+    MultiWindow,
     Gpu,
 }
 
@@ -166,6 +199,7 @@ impl BenchTarget {
             Self::FirstFrame => "first_frame",
             Self::Memory => "memory",
             Self::WindowBench => "window_bench",
+            Self::MultiWindow => "multi_window",
             Self::Gpu => "gpu",
         }
     }
@@ -186,6 +220,7 @@ fn expected_scenes() -> Vec<String> {
     expected.extend(SCENE_NAMES.iter().map(|name| (*name).to_owned()));
     expected.extend(FIRST_FRAME_NAMES.iter().map(|name| (*name).to_owned()));
     expected.extend(WINDOW_BENCH_NAMES.iter().map(|name| (*name).to_owned()));
+    expected.extend(MULTI_WINDOW_NAMES.iter().map(|name| (*name).to_owned()));
     expected
 }
 
@@ -279,6 +314,11 @@ fn commands() -> Vec<BenchCommand> {
             target: BenchTarget::WindowBench,
         },
         BenchCommand {
+            label: "bench(ui_core,multi_window)".to_owned(),
+            args: bench_args(&["perf-probe", "automation"], "multi_window"),
+            target: BenchTarget::MultiWindow,
+        },
+        BenchCommand {
             label: "gpu_gate(ui_core,warp)".to_owned(),
             args: [
                 "run",
@@ -334,6 +374,7 @@ struct SceneCounters {
     input_submit_ns: Option<u64>,
     input_action_ns: Option<u64>,
     residual_ns: Option<u64>,
+    resubmitted_chunks: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -636,6 +677,9 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             }
             "residual_ns" => {
                 counters.residual_ns = scene_optional_u64(value, target, "residual_ns")?
+            }
+            "resubmitted" => {
+                counters.resubmitted_chunks = scene_optional_u64(value, target, "resubmitted")?
             }
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
@@ -1989,6 +2033,145 @@ fn glyph_upload_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             _ => report.absolute_missing.push(probe.row),
         }
     }
+    multi_window_absolute_gates(measured, report);
+}
+
+fn push_absolute_p95(
+    report: &mut ComparisonReport,
+    measured: &MeasuredData,
+    name: &'static str,
+    limit: f64,
+) {
+    match absolute_scene_p95(measured, name) {
+        Some(p95) => push_absolute(
+            report,
+            name,
+            "p95",
+            p95,
+            limit,
+            absolute_verdict(p95, limit),
+        ),
+        None => report.absolute_missing.push(name),
+    }
+}
+
+fn push_absolute_resubmitted(
+    report: &mut ComparisonReport,
+    measured: &MeasuredData,
+    scene: &str,
+    row: &'static str,
+    expected: f64,
+    verdict: fn(f64, f64) -> ComparisonVerdict,
+) {
+    match absolute_observation(measured, scene)
+        .and_then(|observation| observation.counters.resubmitted_chunks)
+    {
+        Some(value) => {
+            let value = value as f64;
+            push_absolute(
+                report,
+                row,
+                "resubmitted",
+                value,
+                expected,
+                verdict(value, expected),
+            );
+        }
+        None => report.absolute_missing.push(row),
+    }
+}
+
+fn multi_window_absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
+    for name in W1_CPU_ROWS {
+        push_absolute_p50(report, measured, name, W1_CPU_P50_LIMIT_NS);
+        match absolute_scene_p95(measured, name) {
+            Some(p95) => push_absolute(
+                report,
+                name,
+                "p95",
+                p95,
+                W1_CPU_P95_LIMIT_NS,
+                absolute_verdict(p95, W1_CPU_P95_LIMIT_NS),
+            ),
+            None => report.absolute_missing.push(name),
+        }
+        push_absolute_resubmitted(
+            report,
+            measured,
+            name,
+            match name {
+                "W1_window_a_4k_popup_animation" => "W1 A animation resubmitted",
+                "W1_window_a_4k_popup_repaint" => "W1 A repaint resubmitted",
+                _ => "W1 B scroll resubmitted",
+            },
+            0.0,
+            absolute_equal,
+        );
+    }
+    push_absolute_p50(
+        report,
+        measured,
+        "W1b_four_windows_total_ui_thread",
+        W1B_P50_LIMIT_NS,
+    );
+    push_absolute_p95(
+        report,
+        measured,
+        "W1b_four_windows_total_ui_thread",
+        W1B_P95_LIMIT_NS,
+    );
+    push_absolute_p95(
+        report,
+        measured,
+        "W2_second_window_first_frame",
+        W2_FIRST_FRAME_P95_LIMIT_NS,
+    );
+    for (scene, row) in [
+        (
+            "W2_window_a_frame_during_create",
+            "W2 create-stall A resubmitted",
+        ),
+        (
+            "W2_window_a_frame_after_destroy",
+            "W2 destroy-stall A resubmitted",
+        ),
+    ] {
+        push_absolute_p95(report, measured, scene, W2_A_REGRESSION_P95_LIMIT_NS);
+        push_absolute_resubmitted(report, measured, scene, row, 0.0, absolute_equal);
+    }
+    push_absolute_p95(
+        report,
+        measured,
+        "W2a_window_a_dpi_frame",
+        W2A_DPI_P95_LIMIT_NS,
+    );
+    push_absolute_resubmitted(
+        report,
+        measured,
+        "W2a_window_a_dpi_frame",
+        "W2a A dpi resubmitted",
+        1.0,
+        absolute_at_least,
+    );
+    push_absolute_resubmitted(
+        report,
+        measured,
+        "W2a_window_b_isolation",
+        "W2a B isolation resubmitted",
+        0.0,
+        absolute_equal,
+    );
+    report.stage_notes.push(MULTI_WINDOW_STAGE_NOTE.to_owned());
+    if measured
+        .scenes
+        .iter()
+        .any(|record| record.name == "W1_gpu_two_windows_total")
+    {
+        report.stage_notes.push(
+            "W1_gpu_two_windows_total: WARP offscreen GPU timestamp record for the two-window GPU sum (p50/p95); the design's <= 8 ms two-window GPU budget is a hardware-GPU gate and WARP stays relative-only, so this row is recorded and never hard-gated"
+                .to_owned(),
+        );
+    }
 }
 
 fn compare(
@@ -2901,6 +3084,11 @@ fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
                             .iter()
                             .map(|observation| observation.counters.residual_ns),
                     ),
+                    resubmitted_chunks: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.resubmitted_chunks),
+                    ),
                 },
             }
         })
@@ -3137,7 +3325,10 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                 measured.text_memory = text_memory;
             }
             BenchTarget::Gpu => measured.gpu = parse_gpu_output(text)?,
-            BenchTarget::Scenes | BenchTarget::FirstFrame | BenchTarget::WindowBench => {
+            BenchTarget::Scenes
+            | BenchTarget::FirstFrame
+            | BenchTarget::WindowBench
+            | BenchTarget::MultiWindow => {
                 let lines = parse_scene_output(text, *target)?;
                 if lines.is_empty() {
                     if s3_skip_message(text).is_some() {
@@ -3145,7 +3336,7 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                     }
                     return Err(GateError::BenchNoOutput {
                         target: target.name(),
-                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> styles_ns=<null|n> samples=<n> plus the optional S3 fields period_ns/input_submit_ns/input_action_ns/residual_ns",
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> styles_ns=<null|n> resubmitted=<null|n> samples=<n> plus the optional S3 fields period_ns/input_submit_ns/input_action_ns/residual_ns",
                     });
                 }
                 for line in lines {
@@ -3441,7 +3632,7 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         "bench: criterion is the no-feature anchor (--no-default-features) and is the main gate; criterion_probe is the same benchmark in the perf-probe build and only validates probe overhead".to_owned(),
         format!("bench: the {OVERHEAD_BENCHMARK} probe overhead is sampled separately from the full perf rounds: {OVERHEAD_RECORD_PAIRS} alternating anchor/probe pairs run `cargo bench -p ui_core --no-default-features --bench perf -- {OVERHEAD_BENCHMARK} --save-baseline <pair tag>` and the same with `--features perf-probe --baseline <pair tag>`; each pair contributes criterion's paired change point estimate (or the p50 ratio when that row cannot be parsed) and the gate judges the paired median against +/-{PROBE_OVERHEAD_PERCENT:.0}%. A compare run samples {OVERHEAD_COMPARE_PAIRS} pairs. The full perf rounds only supply the section values and never contribute overhead samples, so one noisy round never decides the gate; the +/-{PROBE_OVERHEAD_PERCENT:.0}% budget is the design noise budget (single full-round pairs were previously observed with 13.8% noise)"),
         format!("bench: every section is the per-name median of {runs} independent bench rounds; the scene `samples` field is the harness sample count summed over the rounds. Scene rows below {SCENE_OBSERVATION_SAMPLES} harness samples (the bench harness marks them as observation-only) and rows below {MIN_STABLE_SAMPLES} samples in any other section can only be explained, never hard-failed"),
-        "bench: scenes/first_frame/window_bench p50/p95/p99 are nearest-rank percentiles over the harness samples; p99 is compared on its own +/-25% budget, while p50/p95 keep the +/-10% fail / +3% explain budget; frame_class must match the recorded class exactly".to_owned(),
+        "bench: scenes/first_frame/window_bench/multi_window p50/p95/p99 are nearest-rank percentiles over the harness samples; p99 is compared on its own +/-25% budget, while p50/p95 keep the +/-10% fail / +3% explain budget; frame_class must match the recorded class exactly".to_owned(),
         format!("bench: the E1 rows (1k/10k/50k single-point color change) are gated absolutely at p50 <= 3/3.5/4 us plus a slope gate (t_50k - t_1k)/49k <= {E1_SLOPE_LIMIT_NS_PER_NODE} ns/node, E5 at p50 <= {E5_P50_LIMIT_NS:.0} us (10k rows, 1 px scroll), and E1 paint_scanned <= {E1_PAINT_SCANNED_PER_DIRTY:.0}x dirty when the SCENE row exports `scanned`; a missing absolute row or count is a failure/NOTE of this step, not a baseline comparison"),
         format!("bench: {E2_STAGE_NOTE}"),
         format!("bench: the P2a text budgets are gated absolutely from the SCENE rows: E7 p50 <= {:.1} ms, E8a <= {:.1} ms, E8b <= {:.1} ms, E4b <= {:.1} ms with the SCENE `complete` field >= {E4B_MIN_COMPLETE_PERCENT:.0}%, and the E17 fanout rows at p50 <= the measured E8b x {E17_P50_FACTOR:.1} with fanout == {E17_FANOUT:.0}, epochs == {E17_EPOCHS:.0} and scanned == {E17_SCANNED:.0}; a missing row or field fails this step", E7_P50_LIMIT_NS / 1e6, E8A_P50_LIMIT_NS / 1e6, E8B_P50_LIMIT_NS / 1e6, E4B_P50_LIMIT_NS / 1e6),
@@ -3456,7 +3647,7 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
         "bench: scene allocation counts are compared with a +20% explain-only budget until P3a owns allocation gating".to_owned(),
         "bench: memory model_ratio is the P0 observed live_bytes / (model bytes per node x nodes) ratio, not the design `f`; allocation_factor stays null until P3a measures it, and build_alloc_calls covers the mount window only".to_owned(),
         "bench: a11y_only_update_10k is the a11y placeholder row: P0 has no a11y producer, so the a11y part of the frame profile is not measured and the row covers the engine CPU path only".to_owned(),
-        "bench: the scenes/first_frame/window_bench harness runs without a renderer, so renderer-dependent fields (GPU timings, uploads, present) are null by construction rather than measured as zero".to_owned(),
+        "bench: the scenes/first_frame/window_bench/multi_window harness runs without a renderer, so renderer-dependent fields (GPU timings, uploads, present) are null by construction rather than measured as zero; multi_window additionally exports `resubmitted` (per-window chunks re-emitted by a DPI/atlas epoch change)".to_owned(),
         "bench: the startup cold tier is n=1 and not OS-cold (the page cache is already warm), so it is recorded as a reference point only".to_owned(),
         format!(
             "bench: measured {} criterion, {} criterion_probe, {} scenes, {} memory and {} gpu entries",
@@ -3559,7 +3750,7 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
     );
     output.line(
         StreamKind::Stdout,
-        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload, the real S3 rows (p95 <= measured period, p99 <= 2x period, residual p95 <= 100 us, and the S3b T p95 <= 0.8 ms read from their `input_submit_ns`) are evaluated from the merged SCENE/memory rows; the headless S3b_* rows are T composition probes only; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload, the real S3 rows (p95 <= measured period, p99 <= 2x period, residual p95 <= 100 us, and the S3b T p95 <= 0.8 ms read from their `input_submit_ns`), the multi-window W1/W1b/W2/W2a CPU rows with their resubmitted-chunk counters, are evaluated from the merged SCENE/memory rows; the headless S3b_* rows are T composition probes only; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
     );
 }
 
@@ -4059,6 +4250,101 @@ mod tests {
                 16_700_000.0,
                 1_000,
             ),
+            scene("W1_single_window_10k_bulk_frame", 412.0, 819.0, 1_077.0, 40),
+            scene(
+                "W1_window_a_4k_popup_animation",
+                2_000_000.0,
+                3_000_000.0,
+                3_500_000.0,
+                40,
+            ),
+            scene(
+                "W1_window_a_4k_popup_repaint",
+                2_100_000.0,
+                3_100_000.0,
+                3_600_000.0,
+                40,
+            ),
+            scene(
+                "W1_window_b_1440p_virtual_list_scroll",
+                2_200_000.0,
+                3_200_000.0,
+                3_700_000.0,
+                40,
+            ),
+            scene(
+                "W1_gpu_two_windows_total",
+                8_697_800.0,
+                12_343_500.0,
+                13_268_100.0,
+                40,
+            ),
+            scene(
+                "W1_gpu_two_windows_upload",
+                69_200.0,
+                132_900.0,
+                158_000.0,
+                40,
+            ),
+            scene(
+                "W1b_four_windows_total_ui_thread",
+                28_500.0,
+                50_222.0,
+                108_727.0,
+                40,
+            ),
+            scene("W2_create_window_cpu", 50_000.0, 100_000.0, 150_000.0, 40),
+            scene(
+                "W2_second_window_first_frame",
+                2_110_200.0,
+                5_751_500.0,
+                12_501_900.0,
+                40,
+            ),
+            scene(
+                "W2_window_a_animation_baseline",
+                3_924.0,
+                5_532.0,
+                8_500.0,
+                40,
+            ),
+            scene(
+                "W2_window_a_frame_during_create",
+                16_700.0,
+                59_600.0,
+                146_300.0,
+                40,
+            ),
+            scene(
+                "W2_window_a_frame_after_destroy",
+                15_600.0,
+                39_700.0,
+                71_600.0,
+                40,
+            ),
+            scene(
+                "W2a_window_a_dpi_frame",
+                83_500.0,
+                202_800.0,
+                1_248_400.0,
+                40,
+            ),
+            scene("W2a_window_b_isolation", 5_800.0, 87_900.0, 1_707_200.0, 40),
+            scene(
+                "W3_window_a_input_submit_t",
+                7_900.0,
+                15_700.0,
+                132_900.0,
+                1_200,
+            ),
+            scene("W3_window_b_scroll_frame", 19_789.0, 40_614.0, 55_779.0, 40),
+            scene(
+                "W4_four_windows_static_round",
+                1_763.0,
+                2_751.0,
+                4_068.0,
+                40,
+            ),
         ]);
         let mut upload = scene("E8b_upload_warp", 900_000.0, 1_000_000.0, 1_100_000.0, 8);
         upload.uploaded_bytes = Some(420_000);
@@ -4114,6 +4400,69 @@ mod tests {
             observation(S3B_CLICK_SCENE, None, None, s3b_probe_counters()),
             observation(S3_MOVE_60HZ_SCENE, None, None, s3_counters()),
             observation(S3_CLICK_60HZ_SCENE, None, None, s3_counters()),
+            observation(
+                "W1_window_a_4k_popup_animation",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W1_window_a_4k_popup_repaint",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W1_window_b_1440p_virtual_list_scroll",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W2_window_a_frame_during_create",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W2_window_a_frame_after_destroy",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W2a_window_a_dpi_frame",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(63),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W2a_window_b_isolation",
+                None,
+                None,
+                SceneCounters {
+                    resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
         ];
         measured.memory.text_slot_bytes = Some(104);
         measured.memory.benchmarks = vec![memory_record("containers_10k", 1_000_000, 1.25)];
@@ -4175,6 +4524,7 @@ mod tests {
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench",
+                "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench multi_window",
                 "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp",
             ]
         );
@@ -5314,7 +5664,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            46
+            65
         );
         assert_eq!(
             absolute_row(&report, E4C_SCENE_NAME, "p50").limit,
@@ -5383,6 +5733,169 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .any(|row| row.name == S3B_MOVE_SCENE || row.name == S3B_CLICK_SCENE),
             "headless S3b_* 行降为分项探针，不再产生绝对门禁行"
         );
+    }
+
+    #[test]
+    fn the_multi_window_absolute_gates_pass_clean_measurements_and_fail_over_limit() {
+        let baseline = recorded_baseline();
+        let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert!(report.absolute_missing.is_empty());
+        assert_eq!(
+            absolute_row(&report, "W1_window_a_4k_popup_animation", "p50").limit,
+            W1_CPU_P50_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W1_window_a_4k_popup_repaint", "p95").limit,
+            W1_CPU_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W1_window_b_1440p_virtual_list_scroll", "p50").limit,
+            W1_CPU_P50_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W1b_four_windows_total_ui_thread", "p50").limit,
+            W1B_P50_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W1b_four_windows_total_ui_thread", "p95").limit,
+            W1B_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W2_second_window_first_frame", "p95").limit,
+            W2_FIRST_FRAME_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W2_window_a_frame_during_create", "p95").limit,
+            W2_A_REGRESSION_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W2a_window_a_dpi_frame", "p95").limit,
+            W2A_DPI_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W1 A animation resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, "W2 create-stall A resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, "W2a A dpi resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, "W2a B isolation resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Pass
+        );
+
+        let mut over = measured_full();
+        set_scene_p50(
+            &mut over,
+            "W1_window_a_4k_popup_animation",
+            W1_CPU_P50_LIMIT_NS + 1.0,
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W1_window_a_4k_popup_animation", "p50").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_scene_p95(
+            &mut over,
+            "W1b_four_windows_total_ui_thread",
+            W1B_P95_LIMIT_NS + 1.0,
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W1b_four_windows_total_ui_thread", "p95").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_scene_p95(
+            &mut over,
+            "W2_second_window_first_frame",
+            W2_FIRST_FRAME_P95_LIMIT_NS + 1.0,
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W2_second_window_first_frame", "p95").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_scene_p95(
+            &mut over,
+            "W2_window_a_frame_after_destroy",
+            W2_A_REGRESSION_P95_LIMIT_NS + 1.0,
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W2_window_a_frame_after_destroy", "p95").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            "W2a_window_b_isolation",
+            SceneCounters {
+                resubmitted_chunks: Some(2),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W2a B isolation resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            "W2a_window_a_dpi_frame",
+            SceneCounters {
+                resubmitted_chunks: Some(0),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W2a A dpi resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            "W2_window_a_frame_during_create",
+            SceneCounters {
+                resubmitted_chunks: Some(1),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W2 create-stall A resubmitted", "resubmitted").verdict,
+            ComparisonVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn the_multi_window_scene_line_parses_the_resubmitted_chunks() {
+        let output = "SCENE W2a_window_a_dpi_frame p50_ns=83500 p95_ns=202800 p99_ns=1248400 frame_class=full uploaded_bytes=null allocs=null scanned=444 emitted=63 fanout=0 epochs=0 pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=100 resubmitted=63 samples=40\nSCENE W2a_window_b_isolation p50_ns=5800 p95_ns=87900 p99_ns=1707200 frame_class=structural uploaded_bytes=null allocs=null scanned=1 emitted=1 fanout=0 epochs=0 pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=100 resubmitted=0 samples=40\n";
+        let lines =
+            parse_scene_output(output, BenchTarget::MultiWindow).expect("multi-window rows parse");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].counters.resubmitted_chunks, Some(63));
+        assert_eq!(lines[1].counters.resubmitted_chunks, Some(0));
+        let legacy = "SCENE W1_single_window_10k_bulk_frame p50_ns=412 p95_ns=819 p99_ns=1077 frame_class=bulk uploaded_bytes=null allocs=0 scanned=null emitted=null fanout=0 epochs=0 pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=0 samples=40\n";
+        let lines =
+            parse_scene_output(legacy, BenchTarget::MultiWindow).expect("legacy row parses");
+        assert_eq!(lines[0].counters.resubmitted_chunks, None);
     }
 
     #[test]

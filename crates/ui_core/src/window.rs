@@ -301,6 +301,8 @@ pub struct Window {
     canvas_text: ahash::HashMap<NodeId, ResolvedCanvasText>,
     timings: FrameTimings,
     full_damage_pending: bool,
+    #[cfg(feature = "perf-probe")]
+    pending_resubmit_chunks: u32,
     #[cfg(feature = "test-support")]
     stats: FrameStats,
     #[cfg(feature = "test-support")]
@@ -395,6 +397,8 @@ impl Window {
             canvas_text_skip_frames: 0,
             timings: FrameTimings::new(),
             full_damage_pending: false,
+            #[cfg(feature = "perf-probe")]
+            pending_resubmit_chunks: 0,
             #[cfg(feature = "test-support")]
             stats: FrameStats::default(),
             #[cfg(feature = "test-support")]
@@ -757,6 +761,25 @@ impl Window {
     #[must_use]
     pub fn frame_profile_at(&self, index: FrameIndex) -> Option<&crate::perf::FrameProfile> {
         self.frame_profiles.at(index)
+    }
+    #[cfg(feature = "perf-probe")]
+    #[must_use]
+    pub fn gpu_timings(&self) -> Option<crate::perf::profile::GpuTimingsSnapshot> {
+        let timings = record::gpu_timings(self)?;
+        Some(crate::perf::profile::GpuTimingsSnapshot {
+            upload_cpu_ns: timings.upload_cpu_ns,
+            gpu_ns: timings.gpu_ns,
+            present_cpu_ns: timings.present_cpu_ns,
+        })
+    }
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn note_resubmitted_chunks(&mut self, count: usize) {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.pending_resubmit_chunks = self.pending_resubmit_chunks.saturating_add(count);
+    }
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn take_resubmitted_chunks(&mut self) -> u32 {
+        core::mem::take(&mut self.pending_resubmit_chunks)
     }
     #[cfg(feature = "perf-probe")]
     pub(crate) fn install_frame_profile(

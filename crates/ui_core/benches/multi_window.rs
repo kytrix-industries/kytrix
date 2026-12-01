@@ -1,0 +1,812 @@
+#[cfg(feature = "test-support")]
+compile_error!("bench 不得带 test-support");
+
+mod common;
+
+use std::time::Instant;
+
+use common::{
+    alloc,
+    fixture::{Fixture, VIEWPORT, mount_boxes as mount_fixture_boxes, runtime},
+    harness::{
+        FrameMetrics, Meter, Reporter, Samples, capture_profile, format_profile, nanos,
+        profile_for, profile_metrics, window_profile,
+    },
+};
+use smol_str::{SmolStr, format_smolstr};
+use ui_core::{
+    app::App,
+    event::{Action, InputEvent, Modifiers},
+    focus::behavior::FocusBehavior,
+    interaction::{ScrollHandle, VirtualList, VirtualListConfig},
+    math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
+    node::{builder::NodeBuilder, id::NodeId, signal::Signal},
+    paint::{
+        color::Color,
+        style::{Clip, PaintSpec, StylePatch},
+        style_builder::StyleBuilder,
+    },
+    text::TextStylePatch,
+    window::{FrameOutcome, WindowId, WindowOptions},
+};
+
+#[global_allocator]
+static ALLOCATOR: alloc::BenchAllocator = alloc::BenchAllocator::new();
+
+const SIZE_4K: LogicalSize = LogicalSize::new(px(3840.0), px(2160.0));
+const SIZE_1440P: LogicalSize = LogicalSize::new(px(2560.0), px(1440.0));
+const SIZE_2K: LogicalSize = LogicalSize::new(px(2048.0), px(1152.0));
+
+const POPUP_NODES: usize = 441;
+const POPUP_COLUMNS: usize = 21;
+const LIST_ITEMS: usize = 10_000;
+const ROW_EXTENT: f32 = 28.0;
+const LIST_OVERSCAN: usize = 8;
+const STATIC_NODES: usize = 1_000;
+const TEXT_NODES: usize = 196;
+const WARMUP_FRAMES: usize = 8;
+const SAMPLES: usize = 40;
+
+fn color(rgba: [u8; 4]) -> Color {
+    Color::from_rgba8(rgba)
+}
+
+fn new_app(handle: &tokio::runtime::Handle) -> App {
+    App::new(handle.clone())
+}
+
+fn add_window(app: &mut App, title: &'static str, size: LogicalSize) -> WindowId {
+    app.create_window(WindowOptions {
+        title: SmolStr::new_static(title),
+        size,
+        ..WindowOptions::default()
+    })
+}
+
+fn frame(app: &mut App, window: WindowId) -> FrameOutcome {
+    app.frame(window).expect("window exists").expect("frame")
+}
+
+fn frame_all(app: &mut App, windows: &[WindowId]) {
+    for window in windows {
+        frame(app, *window);
+    }
+}
+
+fn window_root(app: &App, window: WindowId) -> NodeId {
+    app.window(window).expect("window exists").tree().root()
+}
+
+fn metrics_of(app: &App, window: WindowId) -> FrameMetrics {
+    FrameMetrics::from_profile(profile_for(app, window).as_ref())
+}
+
+fn describe(app: &App, window: WindowId) -> String {
+    profile_for(app, window).map_or_else(
+        || "profile: n/a".to_owned(),
+        |profile| format_profile(&profile),
+    )
+}
+
+fn animation_value(tick: u32) -> f32 {
+    f32::from((tick % 32) as u16) / 32.0
+}
+
+fn animation_color(tick: u32) -> Color {
+    let level = (tick % 32) as u8 * 8;
+    color([level, 0x40, 0x80, 0xFF])
+}
+
+fn mount_panel(
+    app: &mut App,
+    window: WindowId,
+    nodes: usize,
+    with_text: bool,
+) -> (Signal<f32>, Signal<Color>) {
+    let phase = app.signal(0.0_f32);
+    let tint = app.signal(color([0x00, 0x91, 0xFF, 0xFF]));
+    let root = window_root(app, window);
+    let timer = phase;
+    let tree = app.window_mut(window).expect("window exists").tree_mut();
+    let panel = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(64.0), px(64.0), px(3600.0), px(1900.0)))
+        .bind_style(move |cx| StylePatch {
+            opacity: Some((*cx.read(&timer)).mul_add(0.6, 0.35)),
+            ..StylePatch::default()
+        })
+        .build(tree, root)
+        .expect("popup panel");
+    for index in 0..nodes {
+        let x = (index % POPUP_COLUMNS) as f32 * 170.0;
+        let y = (index / POPUP_COLUMNS) as f32 * 90.0;
+        let rect = LogicalRect::new(px(x), px(y), px(160.0), px(80.0));
+        let tree = app.window_mut(window).expect("window exists").tree_mut();
+        if with_text && index % 7 == 0 {
+            NodeBuilder::text(
+                format_smolstr!("popup item {index}"),
+                TextStylePatch::new(px(13.0)),
+            )
+            .layout_override(rect)
+            .build(tree, panel)
+            .expect("popup label");
+        } else {
+            let source = tint;
+            NodeBuilder::boxed()
+                .layout_override(rect)
+                .paint(PaintSpec {
+                    background: color([0x00, 0x91, 0xFF, 0xFF]),
+                    corner_radius: [px(4.0); 4],
+                    ..PaintSpec::default()
+                })
+                .bind_style(move |cx| StylePatch {
+                    background: Some(*cx.read(&source)),
+                    ..StylePatch::default()
+                })
+                .build(tree, panel)
+                .expect("popup box");
+        }
+    }
+    (phase, tint)
+}
+
+fn mount_virtual_list(
+    app: &mut App,
+    window: WindowId,
+    size: LogicalSize,
+    items: usize,
+) -> (NodeId, ScrollHandle) {
+    let root = window_root(app, window);
+    let mut style = StyleBuilder::new()
+        .size(size.width, size.height)
+        .relative()
+        .build();
+    style.clip = Clip::Bounds;
+    let container = NodeBuilder::boxed()
+        .style(style)
+        .build(
+            app.window_mut(window).expect("window exists").tree_mut(),
+            root,
+        )
+        .expect("list container");
+    let list: VirtualList = app
+        .make_virtual_list(
+            window,
+            container,
+            VirtualListConfig {
+                extent: px(ROW_EXTENT),
+                extents: None,
+                overscan: LIST_OVERSCAN,
+                content_width: None,
+            },
+        )
+        .expect("virtual list");
+    app.set_virtual_items(&list, items, |index| {
+        NodeBuilder::boxed()
+            .id(format_smolstr!("w_row_{index}"))
+            .paint(PaintSpec {
+                background: color([0x10, 0x20, 0x30 + (index % 64) as u8, 0xFF]),
+                ..PaintSpec::default()
+            })
+    })
+    .expect("virtual items");
+    let handle = app
+        .scroll_handle(window, container)
+        .expect("virtual list scroll handle");
+    (container, handle)
+}
+
+fn mount_static_boxes(app: &mut App, window: WindowId, count: usize) {
+    let root = window_root(app, window);
+    let tree = app.window_mut(window).expect("window exists").tree_mut();
+    for index in 0..count {
+        let x = (index % 16) as f32 * 120.0;
+        let y = (index / 16) as f32 * 40.0;
+        NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(x), px(y), px(110.0), px(32.0)))
+            .paint(PaintSpec {
+                background: color([(index % 200) as u8, 0x40, 0x80, 0xFF]),
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("static box");
+    }
+}
+
+fn mount_text_grid(app: &mut App, window: WindowId, count: usize) -> Vec<NodeId> {
+    let root = window_root(app, window);
+    let tree = app.window_mut(window).expect("window exists").tree_mut();
+    let mut nodes = Vec::with_capacity(count);
+    for index in 0..count {
+        let x = (index % 14) as f32 * 160.0;
+        let y = (index / 14) as f32 * 40.0;
+        nodes.push(
+            NodeBuilder::text(
+                format_smolstr!("atlas cell {index}"),
+                TextStylePatch::new(px(12.0)),
+            )
+            .layout_override(LogicalRect::new(px(x), px(y), px(150.0), px(32.0)))
+            .build(tree, root)
+            .expect("text cell"),
+        );
+    }
+    nodes
+}
+
+fn mount_focusable_grid(app: &mut App, window: WindowId, count: usize) -> NodeId {
+    let root = window_root(app, window);
+    let tree = app.window_mut(window).expect("window exists").tree_mut();
+    let mut first = None;
+    for index in 0..count {
+        let x = (index % 21) as f32 * 170.0;
+        let y = (index / 21) as f32 * 90.0;
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(x), px(y), px(160.0), px(80.0)))
+            .paint(PaintSpec {
+                background: color([0x30, 0x60 + (index % 32) as u8, 0x90, 0xFF]),
+                ..PaintSpec::default()
+            })
+            .bind_style(|cx| StylePatch {
+                background: cx.hover().within.then_some(color([0x46, 0x52, 0x68, 0xFF])),
+                ..StylePatch::default()
+            })
+            .on_click(Action::custom("focus"))
+            .focus(FocusBehavior::Tab)
+            .build(tree, root)
+            .expect("focusable box");
+        first.get_or_insert(node);
+    }
+    first.expect("at least one focusable node")
+}
+
+fn warm(app: &mut App, windows: &[WindowId]) {
+    for _ in 0..WARMUP_FRAMES {
+        frame_all(app, windows);
+    }
+}
+
+fn w1_single_window_baseline(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut fixture = Fixture::new(handle, VIEWPORT);
+    let _nodes = mount_fixture_boxes(&mut fixture, 10_000);
+    fixture.frames(2);
+    let bulk = Meter::new().measure(|| {
+        fixture.tag_bulk();
+        fixture.frame();
+    });
+    reporter.add_frame(
+        "W1_single_window_10k_bulk_frame",
+        &bulk,
+        profile_metrics(&fixture),
+        &format!(
+            "W1 单窗口基线（10k 节点整帧，无 renderer；用于对照双窗场景）；{}",
+            capture_profile(&fixture)
+        ),
+    );
+    if let Some(profile) = window_profile(&fixture) {
+        println!("# W1 single-window {}", format_profile(&profile));
+    }
+}
+
+fn w1(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut app = new_app(handle);
+    let window_a = add_window(&mut app, "w1-4k", SIZE_4K);
+    let (phase, tint) = mount_panel(&mut app, window_a, POPUP_NODES, false);
+    let window_b = add_window(&mut app, "w1-1440p", SIZE_1440P);
+    let (_, scroll) = mount_virtual_list(&mut app, window_b, SIZE_1440P, LIST_ITEMS);
+    warm(&mut app, &[window_a, window_b]);
+
+    let mut tick = 0u32;
+    let a_frames = Meter::new().measure(|| {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        frame(&mut app, window_a);
+    });
+    reporter.add_frame(
+        "W1_window_a_4k_popup_animation",
+        &a_frames,
+        metrics_of(&app, window_a),
+        &format!(
+            "W1：4K 窗 441 节点弹层 α 动画帧（组 opacity 走 palette/layer 快通道，UI 线程 CPU，无 renderer）；{}",
+            describe(&app, window_a)
+        ),
+    );
+
+    let a_repaint = Meter::new().measure(|| {
+        tick = tick.wrapping_add(1);
+        app.write(&tint, animation_color(tick));
+        frame(&mut app, window_a);
+    });
+    reporter.add_frame(
+        "W1_window_a_4k_popup_repaint",
+        &a_repaint,
+        metrics_of(&app, window_a),
+        &format!(
+            "W1：4K 窗 441 节点弹层逐子节点重绘帧（tint 驱动 441 chunk 重发射，UI 线程 CPU，无 renderer）；{}",
+            describe(&app, window_a)
+        ),
+    );
+
+    let b_frames = Meter::new().measure(|| {
+        app.scroll_by(&scroll, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll");
+        frame(&mut app, window_b);
+    });
+    reporter.add_frame(
+        "W1_window_b_1440p_virtual_list_scroll",
+        &b_frames,
+        metrics_of(&app, window_b),
+        &format!(
+            "W1：1440p 窗 10k 虚拟列表滚动帧（UI 线程 CPU，无 renderer）；{}",
+            describe(&app, window_b)
+        ),
+    );
+    println!(
+        "# W1 data-plane window={} {}",
+        window_a.to_bits(),
+        describe(&app, window_a)
+    );
+    println!(
+        "# W1 data-plane window={} {}",
+        window_b.to_bits(),
+        describe(&app, window_b)
+    );
+}
+
+fn w1b(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut app = new_app(handle);
+    let anim = add_window(&mut app, "w1b-anim-4k", SIZE_4K);
+    let (phase, tint) = mount_panel(&mut app, anim, POPUP_NODES, false);
+    let scroll_a = add_window(&mut app, "w1b-scroll-1440p", SIZE_1440P);
+    let (_, handle_a) = mount_virtual_list(&mut app, scroll_a, SIZE_1440P, LIST_ITEMS);
+    let scroll_b = add_window(&mut app, "w1b-scroll-2k", SIZE_2K);
+    let (_, handle_b) = mount_virtual_list(&mut app, scroll_b, SIZE_2K, LIST_ITEMS);
+    let stat = add_window(&mut app, "w1b-static-2k", SIZE_2K);
+    mount_static_boxes(&mut app, stat, STATIC_NODES);
+    warm(&mut app, &[anim, scroll_a, scroll_b, stat]);
+    assert!(
+        matches!(frame(&mut app, stat), FrameOutcome::Idle),
+        "W1b 静态窗稳定帧必须是 Idle"
+    );
+
+    let mut tick = 0u32;
+    let total = Meter::new().measure(|| {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        app.write(&tint, animation_color(tick));
+        app.scroll_by(&handle_a, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll a");
+        app.inject_input(
+            scroll_a,
+            InputEvent::pointer_move(LogicalPoint::new(px(640.0), px(480.0)), Modifiers::empty()),
+        );
+        app.scroll_by(&handle_b, LogicalPoint::new(px(0.0), px(3.0)))
+            .expect("scroll b");
+        frame_all(&mut app, &[anim, scroll_a, scroll_b, stat]);
+    });
+    reporter.add_frame(
+        "W1b_four_windows_total_ui_thread",
+        &total,
+        FrameMetrics::default(),
+        "W1b：4 窗一回合 UI 线程合计（2 滚动 + 1 动画 + 1 静态帧构建，含一次输入事件派发；max_windows_per_tick 顺延计数未实现，见 NOTE）",
+    );
+    println!(
+        "# W1b windows anim={} scroll1440={} scroll2k={} static={} deferrals_not_implemented=max_windows_per_tick",
+        anim.to_bits(),
+        scroll_a.to_bits(),
+        scroll_b.to_bits(),
+        stat.to_bits()
+    );
+}
+
+fn w2(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut app = new_app(handle);
+    let window_a = add_window(&mut app, "w2-a-4k", SIZE_4K);
+    let (phase, _tint) = mount_panel(&mut app, window_a, POPUP_NODES, true);
+    warm(&mut app, &[window_a]);
+    let mut tick = 0u32;
+    let a_animation = Meter::new().measure(|| {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        frame(&mut app, window_a);
+    });
+    reporter.add_frame(
+        "W2_window_a_animation_baseline",
+        &a_animation,
+        metrics_of(&app, window_a),
+        "W2 基线：无第二窗口时 A 的动画帧 CPU",
+    );
+
+    let mut create_only = Samples::with_capacity(SAMPLES);
+    for index in 0..SAMPLES + WARMUP_FRAMES {
+        let started = Instant::now();
+        let window_b = add_window(&mut app, "w2-create-probe", SIZE_1440P);
+        let created_ns = nanos(started.elapsed());
+        app.close_window(window_b);
+        if index >= WARMUP_FRAMES {
+            create_only.add_ns(created_ns);
+        }
+    }
+    reporter.add_frame(
+        "W2_create_window_cpu",
+        &create_only,
+        FrameMetrics::default(),
+        "W2：App::create_window CPU 登记成本（无 OS 窗口/无 GPU 资源；WindowResources worker 未实现，资源创建不计入）",
+    );
+
+    let mut first_frames = Samples::with_capacity(SAMPLES);
+    let mut during_create = Samples::with_capacity(SAMPLES);
+    let mut after_destroy = Samples::with_capacity(SAMPLES);
+    let mut create_metrics = FrameMetrics::default();
+    let mut destroy_metrics = FrameMetrics::default();
+    for index in 0..SAMPLES + WARMUP_FRAMES {
+        let window_b = add_window(&mut app, "w2-b-1440p", SIZE_1440P);
+        mount_static_boxes(&mut app, window_b, STATIC_NODES);
+        let created = Instant::now();
+        frame(&mut app, window_b);
+        let first_frame = nanos(created.elapsed());
+
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        let during = Instant::now();
+        frame(&mut app, window_a);
+        let during_ns = nanos(during.elapsed());
+        let profile_a = profile_for(&app, window_a).expect("A profile");
+        assert_eq!(
+            profile_a.resubmitted_chunks.unwrap_or(0),
+            0,
+            "W2：创建第二窗口不得让 A 重提交 chunk（index={index}）"
+        );
+
+        app.close_window(window_b);
+        assert_eq!(
+            app.windows().count(),
+            1,
+            "W2：关闭第二窗口后必须只剩 A（index={index}）"
+        );
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        let after = Instant::now();
+        frame(&mut app, window_a);
+        let after_ns = nanos(after.elapsed());
+        let profile_after = profile_for(&app, window_a).expect("A profile");
+        assert_eq!(
+            profile_after.resubmitted_chunks.unwrap_or(0),
+            0,
+            "W2：销毁第二窗口不得让 A 重提交 chunk（index={index}）"
+        );
+
+        if index >= WARMUP_FRAMES {
+            first_frames.add_ns(first_frame);
+            during_create.add_ns(during_ns);
+            after_destroy.add_ns(after_ns);
+            create_metrics = FrameMetrics::from_profile(Some(&profile_a));
+            destroy_metrics = FrameMetrics::from_profile(Some(&profile_after));
+        }
+    }
+    reporter.add_frame(
+        "W2_second_window_first_frame",
+        &first_frames,
+        FrameMetrics::default(),
+        "W2 ①：建窗后首帧 frame() CPU 提交（资源 worker 未实现，资源创建不计入；create_window 本体见 W2_create_window_cpu）",
+    );
+    reporter.add_frame(
+        "W2_window_a_frame_during_create",
+        &during_create,
+        create_metrics,
+        "W2：A 动画中创建 B 后 A 的帧 CPU（无 stall；resubmitted=0）",
+    );
+    reporter.add_frame(
+        "W2_window_a_frame_after_destroy",
+        &after_destroy,
+        destroy_metrics,
+        "W2：A 动画中销毁 B 后 A 的帧 CPU（无 stall；resubmitted=0）",
+    );
+}
+
+fn w2a(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut app = new_app(handle);
+    let window_a = add_window(&mut app, "w2a-a-4k", SIZE_4K);
+    let (_phase, _tint) = mount_panel(&mut app, window_a, POPUP_NODES, true);
+    let window_b = add_window(&mut app, "w2a-b-1440p", SIZE_1440P);
+    let (_, scroll) = mount_virtual_list(&mut app, window_b, SIZE_1440P, LIST_ITEMS);
+    warm(&mut app, &[window_a, window_b]);
+
+    let mut a_frames = Samples::with_capacity(SAMPLES);
+    let mut b_frames = Samples::with_capacity(SAMPLES);
+    let mut a_metrics = FrameMetrics::default();
+    let mut b_metrics = FrameMetrics::default();
+    let mut a_resubmitted = 0u32;
+    let mut b_resubmitted = 0u32;
+    for index in 0..SAMPLES + WARMUP_FRAMES {
+        let ratio = if index % 2 == 0 { 1.0 } else { 2.0 };
+        let dpr = DevicePixelRatio::new(ratio).expect("dpr");
+        app.window_mut(window_a)
+            .expect("window a")
+            .set_device_pixel_ratio(dpr);
+        let started = Instant::now();
+        frame(&mut app, window_a);
+        let a_ns = nanos(started.elapsed());
+        let profile_a = profile_for(&app, window_a).expect("A profile");
+        let a_count = profile_a.resubmitted_chunks.unwrap_or(0);
+        assert!(
+            a_count > 0,
+            "W2a：A 的 DPI 变化必须重提交本窗 chunk（index={index}, count={a_count}）"
+        );
+
+        let b_started = Instant::now();
+        app.scroll_by(&scroll, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll");
+        frame(&mut app, window_b);
+        let b_ns = nanos(b_started.elapsed());
+        let profile_b = profile_for(&app, window_b).expect("B profile");
+        let b_count = profile_b.resubmitted_chunks.unwrap_or(0);
+        assert_eq!(
+            b_count, 0,
+            "W2a：A 的 DPI 变化不得让 B 重提交 chunk（index={index}, count={b_count}）"
+        );
+
+        if index >= WARMUP_FRAMES {
+            a_frames.add_ns(a_ns);
+            b_frames.add_ns(b_ns);
+            a_resubmitted = a_count;
+            b_resubmitted = b_count;
+            a_metrics = FrameMetrics::from_profile(Some(&profile_a));
+            b_metrics = FrameMetrics::from_profile(Some(&profile_b));
+        }
+    }
+    reporter.add_frame(
+        "W2a_window_a_dpi_frame",
+        &a_frames,
+        a_metrics,
+        &format!(
+            "W2a：A 窗 DPI 变化帧 CPU（dpi_epoch+full damage；本窗重提交 chunk 数 {a_resubmitted} > 0）；{}",
+            describe(&app, window_a)
+        ),
+    );
+    reporter.add_frame(
+        "W2a_window_b_isolation",
+        &b_frames,
+        b_metrics,
+        &format!(
+            "W2a：A DPI 变化期间 B 的滚动帧 CPU（B 重提交 chunk 数 {b_resubmitted}，必须为 0）；{}",
+            describe(&app, window_b)
+        ),
+    );
+    println!(
+        "# W2a dpi-isolation a_resubmitted={a_resubmitted} b_resubmitted={b_resubmitted} atlas_epoch={}",
+        app.atlas_epoch()
+    );
+}
+
+#[cfg(feature = "automation")]
+fn w3(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut app = new_app(handle);
+    let window_a = add_window(&mut app, "w3-a-4k", SIZE_4K);
+    let focus_target = mount_focusable_grid(&mut app, window_a, POPUP_NODES);
+    assert!(
+        app.set_focus(window_a, Some(focus_target)),
+        "W3：A 窗必须能把焦点设到目标节点"
+    );
+    let window_b = add_window(&mut app, "w3-b-1440p", SIZE_1440P);
+    let (_, scroll) = mount_virtual_list(&mut app, window_b, SIZE_1440P, LIST_ITEMS);
+    warm(&mut app, &[window_a, window_b]);
+
+    let mut t_samples = Samples::with_capacity(1_000);
+    let mut input_frames = 0usize;
+    for index in 0..1_200usize {
+        let position = LogicalPoint::new(
+            px(80.0 + (index % 21) as f32 * 40.0),
+            px(120.0 + (index % 7) as f32 * 24.0),
+        );
+        app.inject_input(
+            window_a,
+            InputEvent::pointer_move(position, Modifiers::empty()),
+        );
+        frame(&mut app, window_a);
+        let profile = profile_for(&app, window_a).expect("A profile");
+        if profile.input_events > 0 {
+            input_frames += 1;
+            t_samples.add_ns(profile.input_submit_ns);
+        }
+    }
+    assert!(
+        input_frames >= 1_000,
+        "W3：A 的输入帧必须至少 1000 个（实际 {input_frames}）"
+    );
+    reporter.add_frame(
+        "W3_window_a_input_submit_t",
+        &t_samples,
+        metrics_of(&app, window_a),
+        &format!(
+            "W3：A 焦点 + 输入帧 S3b T（dispatch + 帧构建，不含应用逻辑/present/GPU；n={input_frames}）；{}",
+            describe(&app, window_a)
+        ),
+    );
+
+    let b_frames = Meter::new().measure(|| {
+        app.scroll_by(&scroll, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll");
+        frame(&mut app, window_b);
+    });
+    reporter.add_frame(
+        "W3_window_b_scroll_frame",
+        &b_frames,
+        metrics_of(&app, window_b),
+        &format!(
+            "W3：焦点在 A 时 B 的滚动帧 CPU；{}",
+            describe(&app, window_b)
+        ),
+    );
+    println!(
+        "# W3 NOTE: IME 组合态跨窗口 commit（A 组合态 → 焦点移 B 时提交并启用 B 的 IME）在本包未实现，属 P6a a11y/IME 三行；damage 不跨窗与 run_frame_hook 每泵一次由 src/app/multi_window_tests.rs 守护"
+    );
+}
+
+#[cfg(not(feature = "automation"))]
+fn w3(_handle: &tokio::runtime::Handle, _reporter: &mut Reporter) {
+    println!("# W3 NOTE: 需要 automation feature 注入输入；本构建未开启，W3 行缺省");
+}
+
+fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let sizes = [SIZE_4K, SIZE_1440P, SIZE_2K, SIZE_1440P];
+    let mut app = new_app(handle);
+    let mut windows = Vec::with_capacity(sizes.len());
+    for (index, size) in sizes.into_iter().enumerate() {
+        let label: &'static str = match index {
+            0 => "w4-4k",
+            1 => "w4-1440p-a",
+            2 => "w4-2k",
+            _ => "w4-1440p-b",
+        };
+        let window = add_window(&mut app, label, size);
+        let _nodes = mount_text_grid(&mut app, window, TEXT_NODES);
+        println!(
+            "# W4 window={} index={index} text_nodes={TEXT_NODES} viewport={}x{}",
+            window.to_bits(),
+            size.width.value(),
+            size.height.value()
+        );
+        windows.push(window);
+    }
+    for _ in 0..3 {
+        frame_all(&mut app, &windows);
+    }
+    let atlas_epoch = app.atlas_epoch();
+    let atlas_pages = app.atlas_page_count();
+    let mut epochs = Vec::with_capacity(windows.len());
+    let mut atlas_capacity_bytes = 0usize;
+    for window in &windows {
+        let profile = profile_for(&app, *window).expect("W4 profile");
+        let epoch = profile.atlas.map_or(0, |atlas| atlas.atlas_epoch);
+        if let Some(atlas) = profile.atlas {
+            atlas_capacity_bytes = atlas
+                .glyph
+                .capacity_bytes
+                .saturating_add(atlas.color.capacity_bytes);
+        }
+        epochs.push(epoch);
+        println!(
+            "# W4 data-plane window={} atlas_epoch={} pages={} {}",
+            window.to_bits(),
+            epoch,
+            atlas_pages,
+            describe(&app, *window)
+        );
+    }
+    assert!(
+        epochs.iter().all(|epoch| *epoch == atlas_epoch),
+        "W4：4 窗必须共享同一 App 级图集世代（app={atlas_epoch}, windows={epochs:?}）"
+    );
+    assert_eq!(app.windows().count(), windows.len(), "W4：4 窗必须同时存在");
+
+    let round = Meter::new().measure(|| {
+        frame_all(&mut app, &windows);
+    });
+    reporter.add_frame(
+        "W4_four_windows_static_round",
+        &round,
+        FrameMetrics::default(),
+        &format!(
+            "W4：4 窗稳定回合 UI CPU（共享图集 pages={atlas_pages} epoch={atlas_epoch} atlas_capacity={atlas_capacity_bytes}B；每窗独立 damage/target）；内存/GPU 记录见 NOTE"
+        ),
+    );
+    for window in &windows {
+        app.close_window(*window);
+    }
+    assert_eq!(app.windows().count(), 0, "W4：关闭后不得残留窗口");
+    println!(
+        "# W4 NOTE: 每窗 CPU live/RSS 记录由 benches/memory.rs 的 MemoryReport 覆盖（本 bench 只记录共享图集容量 {atlas_capacity_bytes}B 与每窗独立 target/damage）；共享 device/每窗独立 target 的真实 GPU 预算需 WindowResources 资源 worker（P6a 资源包），本 bench 不伪造 GPU 数据"
+    );
+}
+
+#[cfg(windows)]
+fn w1_gpu(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    let mut app = new_app(handle);
+    let window_a = add_window(&mut app, "w1-gpu-4k", SIZE_4K);
+    let (phase, _tint) = mount_panel(&mut app, window_a, POPUP_NODES, true);
+    let window_b = add_window(&mut app, "w1-gpu-1440p", SIZE_1440P);
+    let (_, scroll) = mount_virtual_list(&mut app, window_b, SIZE_1440P, LIST_ITEMS);
+    for window in [window_a, window_b] {
+        if let Err(error) = app
+            .window_mut(window)
+            .expect("window exists")
+            .enable_warp_offscreen_renderer()
+        {
+            println!("# skipped W1_gpu_two_windows_total: WARP 离屏渲染器不可用（{error}）");
+            return;
+        }
+    }
+    let mut tick = 0u32;
+    for _ in 0..WARMUP_FRAMES {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        app.scroll_by(&scroll, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll");
+        frame(&mut app, window_a);
+        frame(&mut app, window_b);
+    }
+    let mut gpu = Samples::with_capacity(SAMPLES);
+    let mut upload = Samples::with_capacity(SAMPLES);
+    for index in 0..SAMPLES + WARMUP_FRAMES {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        app.scroll_by(&scroll, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll");
+        frame(&mut app, window_a);
+        frame(&mut app, window_b);
+        let timings_a = app.window(window_a).expect("window exists").gpu_timings();
+        let timings_b = app.window(window_b).expect("window exists").gpu_timings();
+        if let (Some(timings_a), Some(timings_b)) = (timings_a, timings_b) {
+            let gpu_ns = timings_a.gpu_ns.unwrap_or(0) + timings_b.gpu_ns.unwrap_or(0);
+            let upload_ns =
+                timings_a.upload_cpu_ns.unwrap_or(0) + timings_b.upload_cpu_ns.unwrap_or(0);
+            if index >= WARMUP_FRAMES {
+                gpu.add_ns(gpu_ns);
+                upload.add_ns(upload_ns);
+            }
+        }
+    }
+    if gpu.summary().samples == 0 {
+        println!("# skipped W1_gpu_two_windows_total: WARP 离屏渲染器未回填 GPU 时间戳");
+        return;
+    }
+    reporter.add_frame(
+        "W1_gpu_two_windows_total",
+        &gpu,
+        FrameMetrics::default(),
+        "W1：两窗口合计 GPU（WARP 离屏 timestamp，upload 另列；present 不适用）；相对记录，不作硬门禁",
+    );
+    reporter.add_frame(
+        "W1_gpu_two_windows_upload",
+        &upload,
+        FrameMetrics::default(),
+        "W1：两窗口合计上传段 CPU（WARP 离屏 GpuTimer upload 段）；记录行",
+    );
+}
+
+#[cfg(not(windows))]
+fn w1_gpu(_handle: &tokio::runtime::Handle, _reporter: &mut Reporter) {
+    println!(
+        "# skipped W1_gpu_two_windows_total: 本 bench 的 GPU 记录口径在 Windows WARP 离屏上实现"
+    );
+}
+
+fn main() {
+    let runtime = runtime();
+    let handle = runtime.handle().clone();
+    let mut reporter = Reporter::new();
+
+    w1_single_window_baseline(&handle, &mut reporter);
+    w1(&handle, &mut reporter);
+    w1_gpu(&handle, &mut reporter);
+    w1b(&handle, &mut reporter);
+    w2(&handle, &mut reporter);
+    w2a(&handle, &mut reporter);
+    w3(&handle, &mut reporter);
+    w4(&handle, &mut reporter);
+
+    if reporter.is_empty() {
+        eprintln!("multi_window: 没有产出任何 SCENE 行（不静默通过）");
+        std::process::exit(3);
+    }
+    reporter.print();
+}

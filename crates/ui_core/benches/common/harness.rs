@@ -198,6 +198,7 @@ pub struct FrameMetrics {
     pub glyph_quad_bytes: Option<u64>,
     pub geometry_bytes: Option<u64>,
     pub styles_ns: Option<u64>,
+    pub resubmitted_chunks: Option<u32>,
 }
 
 impl FrameMetrics {
@@ -221,6 +222,7 @@ impl FrameMetrics {
             glyph_quad_bytes: profile.glyph_quad_bytes_uploaded,
             geometry_bytes: profile.geometry_uploaded_bytes,
             styles_ns: Some(profile.styles_ns),
+            resubmitted_chunks: profile.resubmitted_chunks,
             ..Self::default()
         }
     }
@@ -317,7 +319,7 @@ impl Reporter {
                 },
             );
             println!(
-                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} styles_ns={} samples={}",
+                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} styles_ns={} resubmitted={} samples={}",
                 row.label,
                 row.summary.p50_ns,
                 row.summary.p95_ns,
@@ -337,6 +339,7 @@ impl Reporter {
                 format_machine_option(row.metrics.glyph_quad_bytes),
                 format_machine_option(row.metrics.geometry_bytes),
                 format_machine_option(row.metrics.styles_ns),
+                format_machine_option(row.metrics.resubmitted_chunks.map(u64::from)),
                 row.summary.samples,
             );
         }
