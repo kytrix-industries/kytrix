@@ -493,3 +493,207 @@ fn pointer_events_change_produces_no_paint_work_and_no_damage() {
         "pointer_events=false 的子树不再参与命中路由"
     );
 }
+
+fn shadowed_paint() -> PaintSpec {
+    PaintSpec {
+        background: Color::from_rgba8([40, 120, 200, 255]),
+        shadows: crate::paint::style::Shadows::from(crate::paint::style::ShadowSpec {
+            offset: crate::math::LogicalPoint::new(px(0.0), px(4.0)),
+            blur: px(6.0),
+            spread: px(0.0),
+            color: Color::BLACK,
+        }),
+        ..PaintSpec::default()
+    }
+}
+
+fn mount_overlaid(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    rect: LogicalRect,
+    paint: PaintSpec,
+) -> NodeId {
+    NodeBuilder::boxed()
+        .layout_override(rect)
+        .paint(paint)
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("mount")
+}
+
+fn chunk_state(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+) -> Option<(crate::paint::scene::ChunkId, u32)> {
+    let target = app.window(window).expect("window");
+    let chunk = target.tree().chunk_of(node)?;
+    let version = target.scene().chunk_state(chunk)?.0;
+    Some((chunk, version))
+}
+
+fn moved_layout_rect(index: usize, row_offset: f32) -> LogicalRect {
+    let column = (index % 8) as f32;
+    let row = (index / 8) as f32;
+    LogicalRect::new(
+        px(column * 20.0),
+        px(row * 20.0 + row_offset),
+        px(16.0),
+        px(16.0),
+    )
+}
+
+fn damage_covers(record: &crate::test_support::record::FrameRecord, rect: LogicalRect) -> bool {
+    let x = rect.origin.x.value() as i32 + 1;
+    let y = rect.origin.y.value() as i32 + 1;
+    record.damage.iter().any(|damage| {
+        damage.x0.value() <= x
+            && x < damage.x1.value()
+            && damage.y0.value() <= y
+            && y < damage.y1.value()
+    })
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_position_only_move_updates_the_transform_palette_instead_of_re_emitting() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let nodes: Vec<NodeId> = (0..64)
+        .map(|index| {
+            mount_overlaid(
+                &mut app,
+                window,
+                root,
+                moved_layout_rect(index, 0.0),
+                paint(),
+            )
+        })
+        .collect();
+    frame(&mut app, window);
+    let first = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record")
+        .stats;
+    assert_eq!(first.painted_chunks, 64, "首帧必须发射 64 条 chunk");
+    assert_eq!(first.encoded_chunks, 64, "首帧必须编码 64 条 chunk");
+    let before: Vec<Option<(crate::paint::scene::ChunkId, u32)>> = nodes
+        .iter()
+        .map(|node| chunk_state(&app, window, *node))
+        .collect();
+    let translates_before: Vec<Option<crate::math::LogicalPoint>> = before
+        .iter()
+        .map(|state| {
+            let (chunk, _) = state.expect("chunk");
+            let target = app.window(window).expect("window");
+            let index = target.scene().chunk_translate(chunk);
+            target.tree().chains().translate_at(index)
+        })
+        .collect();
+    assert!(
+        translates_before.iter().all(Option::is_some),
+        "Quad-only chunk 必须把位置外提到 TransformPalette"
+    );
+
+    for node in nodes.iter().copied() {
+        let index = nodes
+            .iter()
+            .position(|candidate| *candidate == node)
+            .unwrap_or(0);
+        let moved = moved_layout_rect(index, 120.0);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_layout_override(node, Some(crate::layout::LayoutOverride::new(moved)))
+            .expect("move");
+    }
+    frame(&mut app, window);
+    let target = app.window(window).expect("window");
+    let record = target.record().expect("record");
+    assert_eq!(
+        record.stats.painted_chunks, 0,
+        "仅位置变化不得重发射任何 chunk"
+    );
+    assert_eq!(
+        record.stats.encoded_chunks, 0,
+        "仅位置变化不得重编码任何 chunk"
+    );
+    assert!(!record.damage.is_empty(), "移动必须产生旧∪新 damage");
+    for (position, node) in nodes.iter().copied().enumerate() {
+        let after = chunk_state(&app, window, node).expect("chunk");
+        assert_eq!(
+            before[position].expect("chunk").1,
+            after.1,
+            "chunk 内容版本不得前进"
+        );
+        let translate = target
+            .tree()
+            .chains()
+            .translate_at(target.scene().chunk_translate(after.0))
+            .expect("translate");
+        assert_ne!(
+            Some(translate),
+            translates_before[position],
+            "TransformPalette 的平移必须更新"
+        );
+        assert_eq!(
+            translate,
+            crate::math::LogicalPoint::new(
+                moved_layout_rect(position, 120.0).origin.x,
+                moved_layout_rect(position, 120.0).origin.y
+            ),
+            "translate = 节点绝对原点 − 滚动槽烘焙原点"
+        );
+        assert!(
+            damage_covers(record, moved_layout_rect(position, 0.0)),
+            "damage 必须覆盖旧位置"
+        );
+        assert!(
+            damage_covers(record, moved_layout_rect(position, 120.0)),
+            "damage 必须覆盖新位置"
+        );
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_position_only_move_of_a_baked_chunk_still_re_emits() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let nodes: Vec<NodeId> = (0..64)
+        .map(|index| {
+            mount_overlaid(
+                &mut app,
+                window,
+                root,
+                moved_layout_rect(index, 0.0),
+                shadowed_paint(),
+            )
+        })
+        .collect();
+    frame(&mut app, window);
+    for (index, node) in nodes.iter().copied().enumerate() {
+        let moved = moved_layout_rect(index, 120.0);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_layout_override(node, Some(crate::layout::LayoutOverride::new(moved)))
+            .expect("move");
+    }
+    frame(&mut app, window);
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert_eq!(
+        record.stats.painted_chunks, 64,
+        "带 Shadow 的 chunk 不在外提范围，仍必须逐 chunk 重发射（= 外提前的行为）"
+    );
+    assert_eq!(
+        record.stats.encoded_chunks, 64,
+        "带 Shadow 的 chunk 必须重编码（= 外提前的行为）"
+    );
+}

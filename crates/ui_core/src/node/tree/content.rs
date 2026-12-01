@@ -1287,6 +1287,10 @@ pub(crate) fn release_node_chunks(tree: &mut NodeTree, node: NodeId) -> usize {
     let head = slot.chunk_head;
     let ids: SmallVec<[ChunkId; 2]> = tree.chunks.chain(head).collect();
     for id in ids.iter().copied() {
+        let translate = tree.chunks.chunk_translate(id);
+        if translate != crate::paint::scene::CHUNK_TRANSLATE_NONE {
+            tree.chains.release_translate_at(translate);
+        }
         tree.chunks.release_chunk(id);
         tree.removed_chunks.push(id);
     }
@@ -1294,6 +1298,9 @@ pub(crate) fn release_node_chunks(tree: &mut NodeTree, node: NodeId) -> usize {
         slot.chunk_head = ChunkId::NONE;
         slot.own_chunks = 0;
         slot.bounds_local = LogicalRect::default();
+    }
+    if let Some(origin) = tree.chunk_origins.get_mut(index) {
+        *origin = None;
     }
     ids.len()
 }
@@ -1432,6 +1439,34 @@ pub(crate) fn set_chunk_offset(tree: &mut NodeTree, node: NodeId, offset: Logica
     }
 }
 
+pub(crate) fn chunk_origin(tree: &NodeTree, node: NodeId) -> Option<LogicalPoint> {
+    chunk_origin_at(tree, node.index() as usize)
+}
+
+pub(crate) fn chunk_origin_at(tree: &NodeTree, index: usize) -> Option<LogicalPoint> {
+    tree.chunk_origins.get(index).copied().flatten()
+}
+
+pub(crate) fn set_chunk_origin(tree: &mut NodeTree, node: NodeId, origin: Option<LogicalPoint>) {
+    let index = node.index() as usize;
+    if tree.chunk_origins.len() <= index {
+        tree.chunk_origins.resize_with(index + 1, || None);
+    }
+    tree.chunk_origins[index] = origin;
+}
+
+pub(crate) fn chunk_clip_hash_at(tree: &NodeTree, index: usize) -> u64 {
+    tree.chunk_clip_hashes.get(index).copied().unwrap_or(0)
+}
+
+pub(crate) fn set_chunk_clip_hash(tree: &mut NodeTree, node: NodeId, hash: u64) {
+    let index = node.index() as usize;
+    if tree.chunk_clip_hashes.len() <= index {
+        tree.chunk_clip_hashes.resize(index + 1, 0);
+    }
+    tree.chunk_clip_hashes[index] = hash;
+}
+
 pub(crate) fn set_baked_screen_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) {
     let index = node.index() as usize;
     if tree.baked_screen_bounds.len() <= index {
@@ -1541,11 +1576,14 @@ pub(crate) fn paint_state(
     screen_offset: LogicalPoint,
     bake_offset: LogicalPoint,
     clip_key: (u8, Option<DeviceRect>),
+    clip_hash: u64,
     inherited_opacity: f32,
     paint_scale: (f32, LogicalPoint),
 ) -> Option<super::PaintNodeState> {
     let index = slot.index() as usize;
     let target = tree.arena.get_at(slot.index())?;
+    let origin = target.layout.bounds.origin;
+    let externalized = tree.chunk_origin_at(index).is_some();
     let style = target.style();
     let patch = target.style_patch();
     let display_none = matches!(style.inner().display, taffy::style::Display::None);
@@ -1575,10 +1613,14 @@ pub(crate) fn paint_state(
     let opacity = inherited_opacity * style_alpha * animated_alpha;
     let alpha_local = (style_alpha * animated_alpha).clamp(0.0, 1.0);
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
-        && tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
-        && target.chunk_offset() == effective_bake
         && paint_scale_at(tree, index) == paint_scale
-        && stored_screen_bounds == current_screen_bounds;
+        && stored_screen_bounds == current_screen_bounds
+        && if externalized {
+            tree.chunk_clip_hash_at(index) == clip_hash
+        } else {
+            tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
+                && target.chunk_offset() == effective_bake
+        };
     let clip_bounds = (style.clip == crate::paint::style::Clip::Bounds).then(|| {
         target
             .layout
@@ -1599,6 +1641,7 @@ pub(crate) fn paint_state(
         display_none,
         reusable,
         chunk_head: chunk_of(tree, tree.id_of_slot(slot)),
+        origin,
         geometry,
         children_range: target.children,
         clip_bounds,

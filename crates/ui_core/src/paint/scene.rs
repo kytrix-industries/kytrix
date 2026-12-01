@@ -14,6 +14,8 @@ pub(crate) const CHUNK_RETIRE_FRAMES: u32 = 3;
 
 pub(crate) const CHUNK_EFFECT_NONE: u32 = u32::MAX;
 
+pub(crate) const CHUNK_TRANSLATE_NONE: u32 = u32::MAX;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PrimitiveBuffer {
     primitives: Vec<Primitive>,
@@ -199,6 +201,7 @@ pub struct Chunk {
     pub structure_epoch: u32,
     pub glyph_atlas_epoch: u32,
     pub scroll: u32,
+    pub translate: u32,
     pub canvas_generation: u32,
     pub next: ChunkId,
     pub bounds_local: LogicalRect,
@@ -218,6 +221,7 @@ impl Default for Chunk {
             structure_epoch: 0,
             glyph_atlas_epoch: 0,
             scroll: 0,
+            translate: CHUNK_TRANSLATE_NONE,
             canvas_generation: 0,
             next: ChunkId::NONE,
             bounds_local: LogicalRect::default(),
@@ -232,7 +236,7 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<ChunkId>() == 8);
     assert!(size_of::<RenderSlot>() == 48);
-    assert!(size_of::<Chunk>() == 104);
+    assert!(size_of::<Chunk>() == 112);
 };
 
 #[derive(Debug)]
@@ -522,6 +526,23 @@ impl ChunkStore {
         self.get(id).map_or(0, |chunk| chunk.scroll)
     }
 
+    pub(crate) fn chunk_translate(&self, id: ChunkId) -> u32 {
+        self.get(id)
+            .map_or(CHUNK_TRANSLATE_NONE, |chunk| chunk.translate)
+    }
+
+    pub(crate) fn set_chunk_translate(&mut self, id: ChunkId, translate: u32) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        if chunk.translate == translate {
+            return false;
+        }
+        chunk.translate = translate;
+        self.dirty.push(id);
+        true
+    }
+
     pub(crate) fn chunk_effect(&self, id: ChunkId) -> u32 {
         if self.get(id).is_none() {
             return CHUNK_EFFECT_NONE;
@@ -797,7 +818,7 @@ mod tests {
 
     #[test]
     fn chunk_and_render_slot_sizes_match_design() {
-        assert_eq!(std::mem::size_of::<super::Chunk>(), 104);
+        assert_eq!(std::mem::size_of::<super::Chunk>(), 112);
         assert_eq!(std::mem::size_of::<RenderSlot>(), 48);
         assert_eq!(std::mem::size_of::<ChunkId>(), 8);
     }

@@ -23,6 +23,10 @@ pub(crate) trait ChunkSource {
         0
     }
 
+    fn chunk_translate(&self, _id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::CHUNK_TRANSLATE_NONE
+    }
+
     fn chunk_geometry(
         &self,
         _id: crate::paint::scene::ChunkId,
@@ -57,6 +61,10 @@ impl ChunkSource for crate::paint::scene::ChunkStore {
 
     fn chunk_scroll(&self, id: crate::paint::scene::ChunkId) -> u32 {
         crate::paint::scene::ChunkStore::chunk_scroll(self, id)
+    }
+
+    fn chunk_translate(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::ChunkStore::chunk_translate(self, id)
     }
 
     fn chunk_geometry(
@@ -297,6 +305,7 @@ pub(crate) enum FrameOp {
         len: u32,
         bounds: DeviceRect,
         scroll: u32,
+        translate: u32,
         effect: u32,
     },
     GlyphRun {
@@ -337,6 +346,15 @@ impl FrameOp {
             Self::Instances { effect, .. }
             | Self::GlyphRun { effect, .. }
             | Self::Geometry { effect, .. } => effect,
+        }
+    }
+
+    pub(crate) fn translate(self) -> u32 {
+        match self {
+            Self::Instances { translate, .. } => translate,
+            Self::GlyphRun { .. } | Self::Geometry { .. } => {
+                crate::paint::scene::CHUNK_TRANSLATE_NONE
+            }
         }
     }
 }
@@ -474,6 +492,7 @@ struct ChunkSegment {
     generation: u32,
     version: u32,
     scroll: u32,
+    translate: u32,
     effect: u32,
     start: u32,
     end: u32,
@@ -599,6 +618,8 @@ pub(crate) struct InstanceBuffer {
     clips: Vec<ClipChain>,
     geometry: Vec<GeometryDrawGpu>,
     ops: Vec<FrameOp>,
+    ops_shared: std::sync::Arc<[FrameOp]>,
+    ops_shared_stale: bool,
     segments: Vec<Option<Box<ChunkSegment>>>,
     changed: ChangeSet,
     changed_runs: ChangeSet,
@@ -698,6 +719,8 @@ impl InstanceBuffer {
             clips: Vec::with_capacity(8),
             geometry: Vec::with_capacity(8),
             ops: Vec::with_capacity(16),
+            ops_shared: std::sync::Arc::from([]),
+            ops_shared_stale: false,
             segments: Vec::new(),
             changed: empty(),
             changed_runs: empty(),
@@ -724,6 +747,8 @@ impl InstanceBuffer {
         self.clips.push(CLIP_SENTINEL);
         self.geometry.clear();
         self.ops.clear();
+        self.ops_shared = std::sync::Arc::from([]);
+        self.ops_shared_stale = false;
         self.segments.clear();
         self.changed.clear();
         self.changed_runs.clear();
@@ -789,8 +814,11 @@ impl InstanceBuffer {
             len,
             bounds,
             scroll: 0,
+            translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
             effect: 0,
         });
+        buffer.ops_shared_stale = true;
+        buffer.refresh_ops_shared();
         buffer
     }
 
@@ -828,8 +856,25 @@ impl InstanceBuffer {
         bytemuck::cast_slice(&self.quads)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn ops(&self) -> &[FrameOp] {
         &self.ops
+    }
+
+    pub(crate) fn ops_shared(&self) -> std::sync::Arc<[FrameOp]> {
+        std::sync::Arc::clone(&self.ops_shared)
+    }
+
+    fn refresh_ops_shared(&mut self) {
+        if self.ops_shared_stale {
+            self.ops_shared = std::sync::Arc::from(self.ops.as_slice());
+            self.ops_shared_stale = false;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn instances(&self) -> &[GpuPrimitive] {
+        &self.instances
     }
 
     #[cfg(test)]
@@ -866,21 +911,6 @@ impl InstanceBuffer {
         self.changed.clear();
         self.changed_runs.clear();
         self.changed_quads.clear();
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn live_instances(&self) -> impl Iterator<Item = &[GpuPrimitive]> + '_ {
-        let mut ranges: Vec<std::ops::Range<u32>> = self
-            .segments
-            .iter()
-            .flatten()
-            .filter(|segment| !segment.range().is_empty())
-            .map(|segment| segment.range())
-            .collect();
-        ranges.sort_unstable_by_key(|range| range.start);
-        ranges
-            .into_iter()
-            .map(move |range| &self.instances[range.start as usize..range.end as usize])
     }
 
     fn allocate(&mut self, len: u32) -> std::ops::Range<u32> {
@@ -1365,6 +1395,7 @@ impl InstanceEncoder {
         }
         #[cfg(debug_assertions)]
         self.self_check(order);
+        self.buffer.refresh_ops_shared();
         Ok(&self.buffer)
     }
 
@@ -1493,6 +1524,7 @@ impl InstanceEncoder {
                     continue;
                 };
                 let scroll_slot = source.chunk_scroll(*chunk_id);
+                let translate = source.chunk_translate(*chunk_id);
                 let chunk_effect = source.chunk_effect(*chunk_id);
                 let geometry_chunk = source.chunk_geometry(*chunk_id);
                 let reusable = buffer
@@ -1502,6 +1534,7 @@ impl InstanceEncoder {
                     .is_some_and(|segment| {
                         segment.version == version
                             && segment.scroll == scroll_slot
+                            && segment.translate == translate
                             && segment.effect == chunk_effect
                     });
                 if reusable {
@@ -1538,6 +1571,7 @@ impl InstanceEncoder {
                                 segment.run_range(),
                                 segment.quad_range(),
                                 segment.scroll,
+                                segment.translate,
                                 segment.effect,
                             )
                         });
@@ -1576,6 +1610,7 @@ impl InstanceEncoder {
                             .and_then(Option::as_ref)
                             .is_some_and(|segment| {
                                 segment.effect == chunk_effect
+                                    && segment.translate == translate
                                     && parts_equal(&segment.parts, scratch_parts)
                             });
                     ops_stale |= !parts_unchanged;
@@ -1590,6 +1625,7 @@ impl InstanceEncoder {
                         generation: chunk_id.generation(),
                         version,
                         scroll: scroll_slot,
+                        translate,
                         effect: chunk_effect,
                         start: 0,
                         end: 0,
@@ -1630,6 +1666,7 @@ impl InstanceEncoder {
                 segment.generation = chunk_id.generation();
                 segment.version = version;
                 segment.scroll = scroll_slot;
+                segment.translate = translate;
                 segment.effect = chunk_effect;
                 segment.start = inst_range.start;
                 segment.end = inst_range.start + len;
@@ -1650,12 +1687,15 @@ impl InstanceEncoder {
                     + run_len as usize * GLYPH_RUN_BYTES
                     + quad_len as usize * GLYPH_QUAD_BYTES;
                 if !rebuild_ops {
-                    ops_stale |= previous_ranges.is_none_or(|(inst, runs, quads, scroll, _)| {
-                        inst != inst_range
-                            || runs != run_range
-                            || quads != quad_range
-                            || scroll != scroll_slot
-                    }) || previous_effect != chunk_effect;
+                    ops_stale |= previous_ranges.is_none_or(
+                        |(inst, runs, quads, scroll, prev_translate, _)| {
+                            inst != inst_range
+                                || runs != run_range
+                                || quads != quad_range
+                                || scroll != scroll_slot
+                                || prev_translate != translate
+                        },
+                    ) || previous_effect != chunk_effect;
                 }
                 if rebuild_ops
                     && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
@@ -1673,6 +1713,7 @@ impl InstanceEncoder {
             if rebuild_ops {
                 flush_group(&mut ops, &mut group);
                 buffer.ops = ops;
+                buffer.ops_shared_stale = true;
                 buffer.geometry = geometry_ops;
                 if *encoded_chunks == 0 && *reused_segments > 0 && buffer.needs_compaction() {
                     compact(buffer, order);
@@ -2057,6 +2098,7 @@ struct OpGroup {
     members: u32,
     bounds: DeviceRect,
     scroll: u32,
+    translate: u32,
     effect: u32,
 }
 
@@ -2069,6 +2111,7 @@ impl OpGroup {
             members: 0,
             bounds: DeviceRect::default(),
             scroll: 0,
+            translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
             effect: crate::paint::scene::CHUNK_EFFECT_NONE,
         }
     }
@@ -2097,6 +2140,7 @@ fn append_segment_ops(
                     && group.start + group.len == cursor
                     && group.members < MAX_SEGMENTS_PER_OP
                     && group.scroll == segment.scroll
+                    && group.translate == segment.translate
                     && group.effect == *effect;
                 if group.active && !contiguous {
                     flush_group(ops, group);
@@ -2106,6 +2150,7 @@ fn append_segment_ops(
                         active: true,
                         start: cursor,
                         scroll: segment.scroll,
+                        translate: segment.translate,
                         effect: *effect,
                         ..OpGroup::new()
                     };
@@ -2178,6 +2223,7 @@ fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::ChunkId]
     }
     flush_group(&mut ops, &mut group);
     buffer.ops = ops;
+    buffer.ops_shared_stale = true;
     buffer.geometry = geometry;
 }
 
@@ -2235,6 +2281,7 @@ fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
             len: group.len,
             bounds: group.bounds,
             scroll: group.scroll,
+            translate: group.translate,
             effect: group.effect,
         });
     }

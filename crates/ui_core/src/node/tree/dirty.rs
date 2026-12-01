@@ -322,6 +322,16 @@ pub(crate) fn touch_layout_only(tree: &mut NodeTree, node: NodeId) -> bool {
     true
 }
 
+pub(crate) fn mark_translate_change(tree: &mut NodeTree, node: NodeId) -> bool {
+    let Some(target) = tree.arena.get_mut(node) else {
+        return false;
+    };
+    target.dirty.insert(DirtyFlags::PAINT);
+    tree.dirty_paint.insert(node);
+    tree.dirty_settle.insert(node);
+    true
+}
+
 pub(crate) fn take_dirty_bind(tree: &mut NodeTree) -> Vec<NodeId> {
     let NodeTree {
         dirty_scratch,

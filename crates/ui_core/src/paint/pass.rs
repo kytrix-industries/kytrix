@@ -336,6 +336,67 @@ fn offset_between(total: LogicalPoint, slot_offset: LogicalPoint) -> LogicalPoin
     LogicalPoint::new(total.x - slot_offset.x, total.y - slot_offset.y)
 }
 
+const CLIP_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+const CLIP_HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn clip_hash_mix(hash: u64, value: u32) -> u64 {
+    (hash ^ u64::from(value)).wrapping_mul(CLIP_HASH_PRIME)
+}
+
+fn baked_clip_hash(rects: &[ClipRect], slot: u32, boundary: usize, shift: LogicalPoint) -> u64 {
+    let clips = if slot == 0 {
+        rects
+    } else {
+        &rects[boundary.min(rects.len())..]
+    };
+    let mut hash = clip_hash_mix(CLIP_HASH_OFFSET, clips.len() as u32);
+    for clip in clips {
+        let rect = clip.rect.translate(shift);
+        hash = clip_hash_mix(hash, rect.origin.x.value().to_bits());
+        hash = clip_hash_mix(hash, rect.origin.y.value().to_bits());
+        hash = clip_hash_mix(hash, rect.size.width.value().to_bits());
+        hash = clip_hash_mix(hash, rect.size.height.value().to_bits());
+        for radius in clip.corner_radius {
+            hash = clip_hash_mix(hash, radius.value().to_bits());
+        }
+    }
+    hash
+}
+
+fn chunk_is_quad_image(primitives: &[Primitive]) -> bool {
+    primitives.iter().all(|primitive| {
+        matches!(
+            primitive,
+            Primitive::Quad(_) | Primitive::Image(_) | Primitive::Clip(_)
+        )
+    })
+}
+
+fn shift_primitive(primitive: &mut Primitive, delta: LogicalPoint) {
+    match primitive {
+        Primitive::Quad(quad) => quad.bounds = quad.bounds.translate(delta),
+        Primitive::Image(image) => image.bounds = image.bounds.translate(delta),
+        Primitive::Shadow(shadow) => shadow.rect = shadow.rect.translate(delta),
+        Primitive::Path(path) => path.bounds = path.bounds.translate(delta),
+        Primitive::Clip(ClipOp::Push(clip)) => clip.rect = clip.rect.translate(delta),
+        Primitive::Clip(ClipOp::Pop) | Primitive::Text(_) => {}
+        Primitive::GlyphRun(run) => {
+            for glyph in &mut run.glyphs {
+                glyph.position += delta;
+            }
+        }
+        Primitive::Canvas(draw) => {
+            draw.offset += delta;
+        }
+        Primitive::Geometry(draw) => {
+            draw.transform = draw
+                .transform
+                .then(crate::math::Transform::translate(delta.x, delta.y));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PopupScale {
     factor: f32,
@@ -815,11 +876,22 @@ fn paint_node_emit(
         .filter(|scale| scale.factor != 1.0)
         .or(input.inherited_scale);
     let current_key = clip.key();
+    let chunk_clip_hash = context
+        .tree
+        .chunk_origin_at(slot.index() as usize)
+        .map_or(0, |origin| {
+            let shift = LogicalPoint::new(
+                input.slot_offset.x - origin.x,
+                input.slot_offset.y - origin.y,
+            );
+            baked_clip_hash(&clip.rects, input.slot, input.boundary, shift)
+        });
     let Some(state) = context.tree.paint_state(
         slot,
         total,
         offset_between(total, input.slot_offset),
         current_key,
+        chunk_clip_hash,
         inherited_opacity,
         popup_scale.map_or((1.0, LogicalPoint::ZERO), |scale| {
             (scale.factor, scale.pivot)
@@ -936,6 +1008,22 @@ fn paint_node_emit(
                             context.order.push(chunk);
                         }
                         set_chunk_effect(context, chunk, effect_index);
+                    }
+                    if context
+                        .tree
+                        .chunk_origin_at(slot.index() as usize)
+                        .is_some()
+                    {
+                        let node = context.tree.id_of_slot(slot);
+                        sync_chunk_translate(
+                            context,
+                            node,
+                            head,
+                            state.origin,
+                            total,
+                            input.slot_offset,
+                            clip.covering,
+                        );
                     }
                 }
             }
@@ -1121,11 +1209,19 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
             })
             .filter(|scale| scale.factor != 1.0)
             .or(input.inherited_scale);
+        let ancestor_clip_hash = context.tree.chunk_origin(current).map_or(0, |origin| {
+            let shift = LogicalPoint::new(
+                input.slot_offset.x - origin.x,
+                input.slot_offset.y - origin.y,
+            );
+            baked_clip_hash(&clip.rects, input.slot, input.boundary, shift)
+        });
         let Some(state) = context.tree.paint_state(
             current.into(),
             total,
             offset_between(total, input.slot_offset),
             clip.key(),
+            ancestor_clip_hash,
             opacity,
             scale.map_or((1.0, LogicalPoint::ZERO), |s| (s.factor, s.pivot)),
         ) else {
@@ -1191,6 +1287,10 @@ impl PaintContext<'_> {
     }
 
     fn release_chunk(&mut self, node: NodeId, id: ChunkId, published: bool) {
+        let translate = self.tree.chunks.chunk_translate(id);
+        if translate != crate::paint::scene::CHUNK_TRANSLATE_NONE {
+            self.tree.chains_mut().release_translate_at(translate);
+        }
         let _ = self.tree.detach_chunk(node, id);
         self.tree.chunks.release_chunk(id);
         if !self.mode.is_full() {
@@ -1324,6 +1424,51 @@ fn set_chunk_effect(context: &mut PaintContext<'_>, id: ChunkId, effect: u32) {
     if context.tree.chunks.set_chunk_effect(id, effect) {
         context.tree.chunks.bump_version(id);
     }
+}
+
+fn sync_chunk_translate(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    head: ChunkId,
+    origin: LogicalPoint,
+    total: LogicalPoint,
+    slot_offset: LogicalPoint,
+    clip: Option<DeviceRect>,
+) {
+    let Some(stored_origin) = context.tree.chunk_origin(node) else {
+        return;
+    };
+    let translate = LogicalPoint::new(
+        origin.x - (total.x - slot_offset.x),
+        origin.y - (total.y - slot_offset.y),
+    );
+    let index = context.tree.chunks.chunk_translate(head);
+    if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
+        return;
+    }
+    if context.tree.chains().translate_at(index) == Some(translate) && stored_origin == origin {
+        return;
+    }
+    context.tree.chains_mut().set_translate_at(index, translate);
+    let shift = LogicalPoint::new(origin.x - stored_origin.x, origin.y - stored_origin.y);
+    if let Some(extent) = context.tree.painted_extent(node) {
+        let bounds = extent.layout_bounds();
+        extent.push_damage(context.damage, negate(total), clip);
+        if let Some(moved) = PaintedExtent::new(bounds.translate(shift)) {
+            moved.push_damage(context.damage, negate(total), clip);
+        }
+    }
+    if let Ok(target) = context.tree.get(node) {
+        let damage = target.damage();
+        if !damage.is_empty() {
+            context
+                .damage
+                .push_logical(damage.translate(negate(total)), physical_px(1.0), clip);
+        }
+    }
+    context.tree.set_chunk_origin(node, Some(origin));
+    context.tree.set_chunk_offset(node, origin);
+    context.tree.clear_paint(node);
 }
 
 fn judge_channel(frame: &GroupFrame) -> Channel {
@@ -1721,6 +1866,7 @@ fn hide_node_content(
     context.tree.set_reusable(node);
     context.tree.clear_paint(node);
     context.tree.set_painted_extent(node, None);
+    context.tree.set_chunk_origin(node, None);
     if let Some(bounds) = screen_bounds {
         context.tree.set_baked_screen_bounds(node, bounds);
     }
@@ -1761,6 +1907,11 @@ fn rebuild_chunk(
         extent.push_damage(context.damage, negate(total), clip.covering);
     }
     let bake = offset_between(total, slot_offset);
+    let external_candidate = matches!(
+        context.tree.get(node).map(|target| target.kind()),
+        Ok(NodeKind::Box | NodeKind::Image(_))
+    ) && chain == ChainId::NONE
+        && popup_scale.is_none();
 
     let (
         bounds,
@@ -1774,10 +1925,12 @@ fn rebuild_chunk(
         geometry_transform,
         needs_screen_bake,
         needs_foreground,
+        origin,
     ) = {
         let Ok(target) = context.tree.get(node) else {
             return Ok(());
         };
+        let origin = target.layout().bounds.origin;
         let needs_foreground = match target.kind() {
             NodeKind::Text(_) => true,
             NodeKind::Image(content) => {
@@ -1794,7 +1947,8 @@ fn rebuild_chunk(
             NodeKind::Image(content) => Content::Image((**content).clone()),
             NodeKind::Geometry(_) => Content::Box,
         };
-        let bounds = target.layout().bounds.translate(negate(bake));
+        let emit_bake = if external_candidate { origin } else { bake };
+        let bounds = target.layout().bounds.translate(negate(emit_bake));
         let patch = target.style_patch().clone();
         let spec = target.paint_spec().cloned();
         let node_damage = target.damage().union(previous_content.content);
@@ -1816,6 +1970,7 @@ fn rebuild_chunk(
             geometry_transform,
             needs_screen_bake,
             needs_foreground,
+            origin,
         )
     };
 
@@ -1828,6 +1983,11 @@ fn rebuild_chunk(
     } else {
         &clip.rects[boundary.min(clip.rects.len())..]
     };
+    let clip_shift = if external_candidate {
+        offset_between(total, origin)
+    } else {
+        slot_offset
+    };
     let chunk_scale = popup_scale.map(|scale| PopupScale {
         factor: scale.factor,
         pivot: LogicalPoint::new(
@@ -1835,6 +1995,11 @@ fn rebuild_chunk(
             scale.pivot.y + negate(slot_offset).y,
         ),
     });
+    let (damage_shift, layout_extent_shift) = if external_candidate {
+        (origin - total, origin)
+    } else {
+        (negate(slot_offset), total + negate(slot_offset))
+    };
 
     context.chunk_scratch.clear();
     let mut emitter = PrimitiveEmitter {
@@ -1850,18 +2015,18 @@ fn rebuild_chunk(
         emitted: 0,
         node_damage,
         offset: total,
-        damage_shift: negate(slot_offset),
+        damage_shift,
         focused,
         content_clip,
         geometry_transform,
         opacity: alpha,
         painted: LogicalRect::default(),
-        layout_extent_shift: total + negate(slot_offset),
+        layout_extent_shift,
         popup_scale: chunk_scale,
     };
     for clip_rect in inner_clips {
         let mut baked = *clip_rect;
-        baked.rect = baked.rect.translate(slot_offset);
+        baked.rect = baked.rect.translate(clip_shift);
         emitter.push_clip(context, baked);
     }
     emitter.emit(context);
@@ -1879,14 +2044,35 @@ fn rebuild_chunk(
         context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
     }
 
+    let external = external_candidate && chunk_is_quad_image(&context.chunk_scratch);
+    if external_candidate && !external {
+        let delta = offset_between(origin, bake);
+        for primitive in &mut context.chunk_scratch {
+            shift_primitive(primitive, delta);
+        }
+    }
+    let chunk_clip_hash = external.then(|| {
+        let shift = LogicalPoint::new(slot_offset.x - origin.x, slot_offset.y - origin.y);
+        baked_clip_hash(&clip.rects, slot, boundary, shift)
+    });
+
     let primitives = context.chunk_scratch.len();
     let has_glyphs = context
         .chunk_scratch
         .iter()
         .any(|primitive| matches!(primitive, Primitive::GlyphRun(_)));
     context.tree.set_reusable(node);
+    if external {
+        context.tree.set_chunk_origin(node, Some(origin));
+        context.tree.set_chunk_offset(node, origin);
+        context
+            .tree
+            .set_chunk_clip_hash(node, chunk_clip_hash.unwrap_or(0));
+    } else {
+        context.tree.set_chunk_origin(node, None);
+        context.tree.set_chunk_offset(node, bake);
+    }
     context.tree.set_clip_key(node, clip.key());
-    context.tree.set_chunk_offset(node, bake);
     context.tree.set_paint_scale(
         node,
         popup_scale.map_or(1.0, |scale| scale.factor),
@@ -1954,6 +2140,28 @@ fn rebuild_chunk(
     if let Some(id) = chunk
         && context.tree.chunks.get(id).is_some()
     {
+        if external {
+            let translate = LogicalPoint::new(origin.x - bake.x, origin.y - bake.y);
+            let index = match context.tree.chunks.chunk_translate(id) {
+                crate::paint::scene::CHUNK_TRANSLATE_NONE => {
+                    context.tree.chains_mut().alloc_translate(translate).index()
+                }
+                index => {
+                    context.tree.chains_mut().set_translate_at(index, translate);
+                    index
+                }
+            };
+            context.tree.chunks.set_chunk_translate(id, index);
+        } else {
+            let index = context.tree.chunks.chunk_translate(id);
+            if index != crate::paint::scene::CHUNK_TRANSLATE_NONE {
+                context.tree.chains_mut().release_translate_at(index);
+                context
+                    .tree
+                    .chunks
+                    .set_chunk_translate(id, crate::paint::scene::CHUNK_TRANSLATE_NONE);
+            }
+        }
         let flags = (if needs_screen_bake {
             crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED
         } else {
@@ -3804,13 +4012,24 @@ mod tests {
                 })
                 .expect("child 有背景 quad")
         };
+        let child_bounds = h.tree.get(child).expect("child").layout().bounds;
         assert_eq!(
             quad_bounds(&before),
-            h.tree.get(child).expect("child").layout().bounds,
-            "图元烘焙在容器内容空间（= 布局坐标，不含容器自己的滚动位移）"
+            LogicalRect::from_origin_size(LogicalPoint::ZERO, child_bounds.size),
+            "图元烘焙在节点局部空间（位置由 chunk 的 TransformNode.translate 外提）"
         );
-
         let chunk = h.tree.chunk_of(child).expect("child chunk");
+        let translate = h.scene().chunk_translate(chunk);
+        assert_ne!(
+            translate,
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "Quad-only chunk 必须把节点位置外提到 transform 通道"
+        );
+        assert_eq!(
+            h.tree.chains().translate_at(translate),
+            Some(child_bounds.origin),
+            "chunk translate = 节点绝对原点 − 滚动槽烘焙原点"
+        );
         let version = h.scene().chunk_state(chunk).expect("chunk").0;
         h.tree.scroll_slot_mut(container).expect("slot").offset =
             LogicalPoint::new(px(0.0), px(30.0));
@@ -3838,6 +4057,154 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_quad_only_chunk_externalizes_the_origin_while_shadow_and_text_chunks_stay_baked() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let solid = NodeBuilder::boxed()
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("solid");
+        let shadowed = NodeBuilder::boxed()
+            .paint(shadowed())
+            .build(&mut h.tree, root)
+            .expect("shadowed");
+        let text = spawn_text(
+            &mut h,
+            TextContent::new("ab", TextStylePatch::new(px(16.0))),
+            shaped_line(
+                vec![ShapedTextItem::GlyphRun(glyph_run(Color::BLACK, 0..2, 0.0))],
+                Vec::new(),
+            ),
+        );
+        layout_all(&mut h.tree);
+        h.paint();
+
+        let solid_bounds = h.tree.get(solid).expect("solid node").layout().bounds;
+        let solid_chunk = h.tree.chunk_of(solid).expect("solid chunk");
+        let translate = h.scene().chunk_translate(solid_chunk);
+        assert_ne!(
+            translate,
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "全 Quad 的 chunk 必须外提节点位置"
+        );
+        assert_eq!(
+            h.tree.chains().translate_at(translate),
+            Some(solid_bounds.origin),
+            "translate = 节点绝对原点（无滚动时 bake 为 0）"
+        );
+        let quad_bounds = |node: crate::node::id::NodeId| {
+            chunk_primitives(&h, node)
+                .iter()
+                .find_map(|primitive| match primitive {
+                    Primitive::Quad(quad) => Some(quad.bounds),
+                    _ => None,
+                })
+                .expect("背景 quad")
+        };
+        assert_eq!(
+            quad_bounds(solid),
+            LogicalRect::from_origin_size(LogicalPoint::ZERO, solid_bounds.size),
+            "外提后图元从节点局部原点发射"
+        );
+
+        let shadowed_bounds = h.tree.get(shadowed).expect("shadowed node").layout().bounds;
+        let shadowed_chunk = h.tree.chunk_of(shadowed).expect("shadowed chunk");
+        assert_eq!(
+            h.scene().chunk_translate(shadowed_chunk),
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "带 Shadow 的 chunk 不在外提范围（AA/子像素高风险）"
+        );
+        assert_eq!(
+            quad_bounds(shadowed),
+            shadowed_bounds,
+            "未外提的 chunk 保持位置烘焙（烘焙空间 = 布局绝对坐标 − 滚动位移）"
+        );
+
+        let text_chunk = h.tree.chunk_of(text).expect("text chunk");
+        assert_eq!(
+            h.scene().chunk_translate(text_chunk),
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "含 GlyphRun 的 chunk 保持位置烘焙（混合 kind 不外提）"
+        );
+    }
+
+    #[test]
+    fn a_layout_move_updates_the_chunk_translate_without_re_emitting() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let start = LogicalRect::new(px(40.0), px(30.0), px(20.0), px(10.0));
+        let node = NodeBuilder::boxed()
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("node");
+        set_layout(&mut h.tree, node, start);
+        h.paint();
+        let chunk = h.tree.chunk_of(node).expect("chunk");
+        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let primitives = chunk_primitives(&h, node);
+
+        let moved = LogicalRect::new(px(120.0), px(80.0), px(20.0), px(10.0));
+        set_layout(&mut h.tree, node, moved);
+        assert!(h.tree.mark_translate_change(node), "标记纯位移");
+        let report = h.paint();
+        assert_eq!(report.rebuilt, 0, "仅位置变化不得重发射 chunk");
+        assert_eq!(
+            h.scene().chunk_state(chunk).expect("chunk").0,
+            version,
+            "chunk 内容版本不得前进（否则合成端会重编码）"
+        );
+        assert_eq!(chunk_primitives(&h, node), primitives, "图元字节不得变化");
+        let translate = h.scene().chunk_translate(chunk);
+        assert_eq!(
+            h.tree.chains().translate_at(translate),
+            Some(moved.origin),
+            "palette 平移必须更新到新位置"
+        );
+        let covers = |rect: LogicalRect| {
+            h.damage.rects().iter().any(|damage| {
+                let x = rect.origin.x.value() as i32 + 1;
+                let y = rect.origin.y.value() as i32 + 1;
+                damage.x0.value() <= x
+                    && x < damage.x1.value()
+                    && damage.y0.value() <= y
+                    && y < damage.y1.value()
+            })
+        };
+        assert!(covers(start), "damage 必须覆盖旧位置");
+        assert!(covers(moved), "damage 必须覆盖新位置");
+    }
+
+    #[test]
+    fn a_full_frame_reuses_the_externalized_chunk_after_a_layout_move() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("node");
+        set_layout(
+            &mut h.tree,
+            node,
+            LogicalRect::new(px(40.0), px(30.0), px(20.0), px(10.0)),
+        );
+        h.paint();
+        let chunk = h.tree.chunk_of(node).expect("chunk");
+        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        set_layout(
+            &mut h.tree,
+            node,
+            LogicalRect::new(px(200.0), px(160.0), px(20.0), px(10.0)),
+        );
+        assert!(h.tree.mark_translate_change(node), "标记纯位移");
+        let report = h.paint();
+        assert_eq!(report.rebuilt, 0, "全量帧也不得因纯位移重发射");
+        assert_eq!(
+            h.scene().chunk_state(chunk).expect("chunk").0,
+            version,
+            "全量帧的纯位移不得推进内容版本"
+        );
+    }
     #[test]
     fn geometry_chunk_damage_uses_the_chunk_aabb_and_transform() {
         let chunk = LogicalRect::new(px(0.0), px(0.0), px(200.0), px(200.0));
@@ -6382,11 +6749,13 @@ mod tests {
             _ => panic!("应以 clip push 开始"),
         };
         assert_ne!(first_rect, second_rect, "前缀矩形必须随 clip 容器更新");
+        let origin = h.tree.get(child).expect("child").layout().bounds.origin;
+        let screen_rect = second_rect.translate(origin);
         assert_eq!(
             h.tree.clip_key(child),
             Some((
                 1,
-                Some(DevicePixelRatio::ONE.to_covering_device_rect(second_rect))
+                Some(DevicePixelRatio::ONE.to_covering_device_rect(screen_rect))
             ))
         );
     }

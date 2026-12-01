@@ -404,11 +404,15 @@ impl TestApp {
                 crate::render::DirtyRects::full(),
             );
         }
+        let palette = window.tree().chains().palette_payload();
+        let layers = window.tree().layers().published();
         let image = renderer
             .render_snapshot(
                 window
                     .instance_buffer()
                     .expect("render_snapshot requires an inline (headless) window"),
+                Some(palette),
+                Some(layers),
             )
             .map_err(gpu_error)?;
         Ok(SnapshotImage {

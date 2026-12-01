@@ -1379,7 +1379,9 @@ fn render_snapshot_returns_the_surface_pixels() {
             &crate::paint::geometry_store::GeometryStore::new(),
         )
         .expect("encode");
-    let image = renderer.render_snapshot(buffer).expect("snapshot");
+    let image = renderer
+        .render_snapshot(buffer, None, None)
+        .expect("snapshot");
     assert_eq!((image.width, image.height), (16, 8));
     assert_eq!(image.rgba8.len(), 16 * 8 * 4);
 }
@@ -1697,6 +1699,7 @@ fn composite_plan(op: &LayerOp) -> LayerPlan {
         len: 1,
         bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
         scroll: 0,
+        translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
         effect: op.effect.index(),
     }];
     LayerPlan::new(std::slice::from_ref(op), &palette, &ops, &[], 1.0).expect("层图")

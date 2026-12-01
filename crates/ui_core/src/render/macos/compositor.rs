@@ -25,7 +25,7 @@ use crate::{
     },
     render::{
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
-        chain::Palettes,
+        chain::{Palettes, chunk_translate},
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         damage::MAX_DAMAGE_RECTS,
         frame::{FramePayload, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
@@ -355,8 +355,12 @@ impl GpuRenderer {
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &InstanceBuffer,
+        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     ) -> Result<ReadbackImage, EngineError> {
-        let payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        payload.set_palette(palette);
+        payload.set_layers(layers);
         let mut timings = FrameTimings::new();
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
@@ -1092,11 +1096,12 @@ fn root_uniform(surface: (u32, u32), scale: f32) -> RootUniform {
     RootUniform::frame(surface.0 as f32, surface.1 as f32, scale)
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
+fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]], palette: Option<&Palettes>) -> DeviceRect {
     let offset = crate::paint::instance::scroll_offset(scroll, op);
+    let translate = chunk_translate(palette, op.translate());
     op.bounds().translate(DevicePoint::new(
-        dp(offset[0].round() as i32),
-        dp(offset[1].round() as i32),
+        dp((offset[0] + translate[0]).round() as i32),
+        dp((offset[1] + translate[1]).round() as i32),
     ))
 }
 
@@ -1148,7 +1153,7 @@ fn draw_ops(
                 }
             }
         }
-        if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
+        if !scrolled_bounds(*op, payload.scroll(), palette).overlaps_inclusive(scissor_bounds) {
             continue;
         }
         let alpha = match view.scope {
@@ -1161,7 +1166,11 @@ fn draw_ops(
         };
         match *op {
             FrameOp::Instances {
-                start, len, scroll, ..
+                start,
+                len,
+                scroll,
+                translate,
+                ..
             } => {
                 if len == 0 {
                     continue;
@@ -1172,9 +1181,10 @@ fn draw_ops(
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
+                let base_translate = chunk_translate(palette, translate);
                 let scroll_offset = [
-                    base_scroll[0] + view.offset[0],
-                    base_scroll[1] + view.offset[1],
+                    base_scroll[0] + view.offset[0] + base_translate[0],
+                    base_scroll[1] + view.offset[1] + base_translate[1],
                 ];
                 let uniform = root
                     .with_instance_base(start)

@@ -138,11 +138,19 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
     let Some(buffer) = window.instance_buffer() else {
         panic!("frame_dump requires an inline (headless) window");
     };
-    let instances: Vec<InstanceDump> = buffer
-        .live_instances()
-        .flatten()
-        .map(instance_dump)
-        .collect();
+    let palette = window.tree().chains().palette_payload();
+    let mut instances: Vec<InstanceDump> = Vec::new();
+    for op in buffer.ops() {
+        let FrameOp::Instances { start, len, .. } = *op else {
+            continue;
+        };
+        let translate = crate::render::chain::chunk_translate(Some(&palette), op.translate());
+        for index in start..start.saturating_add(len) {
+            if let Some(instance) = buffer.instances().get(index as usize) {
+                instances.push(instance_dump(instance, translate));
+            }
+        }
+    }
     let record = window.record();
     FrameDump {
         frame_index: record.map_or(0, |record| record.frame_index.get()),
@@ -157,18 +165,28 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
     }
 }
 
-fn instance_dump(instance: &GpuPrimitive) -> InstanceDump {
+fn instance_dump(instance: &GpuPrimitive, translate: [f32; 2]) -> InstanceDump {
     InstanceDump {
         kind: quantize(instance.params1[2]),
         atlas_page: quantize(instance.params1[1]),
-        bounds: instance.bounds,
+        bounds: [
+            instance.bounds[0] + translate[0],
+            instance.bounds[1] + translate[1],
+            instance.bounds[2],
+            instance.bounds[3],
+        ],
         corner_radius: instance.corner_radius,
         color0: instance.color0,
         color1: instance.color1,
         params0: instance.params0,
         clip_index: quantize(instance.params1[0]),
         uv: instance.uv,
-        clip_rect: instance.clip_rect,
+        clip_rect: [
+            instance.clip_rect[0] + translate[0],
+            instance.clip_rect[1] + translate[1],
+            instance.clip_rect[2],
+            instance.clip_rect[3],
+        ],
     }
 }
 
@@ -548,7 +566,7 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.starts_with("frame "), "{first}");
         assert!(first.contains("instances 2"), "{first}");
-        assert!(first.contains("ops 1"), "{first}");
+        assert!(first.contains("ops 2"), "{first}");
         assert!(first.contains("clips 1"), "{first}");
         assert!(first.ends_with('\n'), "{first}");
     }
@@ -592,6 +610,12 @@ mod tests {
             ))
             .paint(PaintSpec {
                 background: Color::WHITE,
+                shadows: crate::paint::style::Shadows::from(crate::paint::style::ShadowSpec {
+                    offset: crate::math::LogicalPoint::new(px(0.0), px(0.0)),
+                    blur: px(1.0),
+                    spread: px(0.0),
+                    color: Color::BLACK,
+                }),
                 ..PaintSpec::default()
             })
             .id("content")

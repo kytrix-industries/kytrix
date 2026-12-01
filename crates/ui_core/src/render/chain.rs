@@ -246,10 +246,21 @@ impl Palettes {
         if id.is_none() {
             return [0.0, 0.0];
         }
+        self.transform_at(id.index())
+    }
+
+    pub(crate) fn transform_at(&self, index: u32) -> [f32; 2] {
+        if index == NONE {
+            return [0.0, 0.0];
+        }
         self.transforms
-            .get(id.index() as usize)
+            .get(index as usize)
             .copied()
             .unwrap_or([0.0, 0.0])
+    }
+
+    pub(crate) fn translate_device(&self, index: u32) -> [f32; 2] {
+        self.transform_at(index)
     }
 
     pub(crate) fn clip(&self, id: ClipId) -> ClipItem {
@@ -354,6 +365,11 @@ fn full_range(len: usize) -> SmallVec<[Range<u32>; 4]> {
         ranges.push(0..len as u32);
     }
     ranges
+}
+
+pub(crate) fn chunk_translate(palette: Option<&Palettes>, translate: u32) -> [f32; 2] {
+    let [x, y] = palette.map_or([0.0, 0.0], |palette| palette.translate_device(translate));
+    [x.round(), y.round()]
 }
 
 #[derive(Debug)]
@@ -656,6 +672,68 @@ impl ChainStore {
     pub(crate) fn effect_is_layer(&self, id: EffectId) -> bool {
         self.effect_node(id)
             .is_some_and(|node| node.channel.is_layer())
+    }
+
+    pub(crate) fn alloc_translate(&mut self, translate: LogicalPoint) -> TransformId {
+        let node = TransformNode {
+            parent: TransformId::NONE,
+            translate,
+        };
+        let (index, generation) = self.transforms.alloc(node, 0);
+        self.dirty = true;
+        TransformId::new(index, generation)
+    }
+
+    pub(crate) fn set_translate(&mut self, id: TransformId, translate: LogicalPoint) -> bool {
+        let Some(node) = self.transforms.get_mut(id.index(), id.generation()) else {
+            return false;
+        };
+        if node.translate == translate {
+            return false;
+        }
+        node.translate = translate;
+        self.dirty = true;
+        true
+    }
+
+    pub(crate) fn release_translate(&mut self, id: TransformId) {
+        if self
+            .transforms
+            .release(id.index(), id.generation())
+            .is_some()
+        {
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn set_translate_at(&mut self, index: u32, translate: LogicalPoint) -> bool {
+        let Some(generation) = self.transforms.generations.get(index as usize).copied() else {
+            return false;
+        };
+        if generation == 0 {
+            return false;
+        }
+        self.set_translate(TransformId::new(index, generation), translate)
+    }
+
+    pub(crate) fn release_translate_at(&mut self, index: u32) {
+        let Some(generation) = self.transforms.generations.get(index as usize).copied() else {
+            return;
+        };
+        if generation == 0 {
+            return;
+        }
+        self.release_translate(TransformId::new(index, generation));
+    }
+
+    pub(crate) fn translate_at(&self, index: u32) -> Option<LogicalPoint> {
+        let generation = self.transforms.generations.get(index as usize).copied()?;
+        if generation == 0 {
+            return None;
+        }
+        self.transforms
+            .get(index, generation)
+            .map(|node| node.translate)
     }
 
     pub(crate) fn clip_parent(&self, id: ClipId) -> Option<ClipId> {
@@ -963,7 +1041,7 @@ impl ChainStore {
         let transforms = self.transforms.live_count();
         let mut palette_transforms: Vec<[f32; 2]> = Vec::with_capacity(transforms);
         for index in 0..self.transforms.slots.len() {
-            palette_transforms.push(self.accumulate_translate(index as u32));
+            palette_transforms.push(self.accumulate_translate(index as u32, scale));
         }
         let clips = self.clips.live_count();
         let mut palette_clips: Vec<ClipItem> = Vec::with_capacity(clips);
@@ -1017,14 +1095,15 @@ impl ChainStore {
         0
     }
 
-    fn accumulate_translate(&self, index: u32) -> [f32; 2] {
+    fn accumulate_translate(&self, index: u32, scale: DevicePixelRatio) -> [f32; 2] {
+        let factor = scale.factor();
         let mut x = 0.0f32;
         let mut y = 0.0f32;
         let mut cursor = index;
         let mut depth = 0u8;
         while let Some(node) = self.transforms.live(cursor) {
-            x += node.translate.x.value();
-            y += node.translate.y.value();
+            x += node.translate.x.value() * factor;
+            y += node.translate.y.value() * factor;
             if node.parent.is_none() || depth >= MAX_CHAIN_DEPTH {
                 break;
             }
@@ -1302,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn the_transform_palette_stays_in_logical_space() {
+    fn the_transform_palette_is_published_in_device_space() {
         let mut store = ChainStore::new();
         let chain = store.extend_chain(
             ChainId::NONE,
@@ -1317,8 +1396,8 @@ mod tests {
         assert!(store.rebuild_palettes(scale));
         assert_eq!(
             store.palettes().transform(transform),
-            [0.0, -7.0],
-            "累积逻辑平移，不外乘 DPR（与现状 (x+t)*f 逐字节一致）"
+            [0.0, -14.0],
+            "与 ClipPalette 同口径：调色板出口是设备像素（逻辑平移 × DPR）"
         );
     }
 

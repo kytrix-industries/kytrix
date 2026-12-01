@@ -207,17 +207,21 @@ pub(crate) fn capture(
             .get(node)
             .map_or(LogicalRect::default(), |target| target.layout().bounds);
         let chunk_primitives = tree.chunks.chunk_primitives(*chunk).unwrap_or(&[]);
+        let chunk_translate = tree
+            .chains()
+            .translate_at(tree.chunks.chunk_translate(*chunk))
+            .unwrap_or(LogicalPoint::ZERO);
         record_primitives(
             chunk_primitives,
             node,
             node_bounds,
-            LogicalPoint::ZERO,
+            chunk_translate,
             resolver,
             &mut primitives,
         );
         for primitive in chunk_primitives {
             if let Primitive::Quad(quad) = primitive {
-                quads.push(quad_record(node, quad, resolver));
+                quads.push(quad_record(node, quad, chunk_translate, resolver));
             }
             if let Primitive::Canvas(draw) = primitive {
                 canvases.push(CanvasRecord {
@@ -327,6 +331,7 @@ fn primitive_kind(
 fn quad_record(
     node: NodeId,
     quad: &crate::paint::primitive::Quad,
+    offset: LogicalPoint,
     resolver: &ColorResolver,
 ) -> QuadRecord {
     let (fill, border, gradient) = match &quad.paint {
@@ -342,7 +347,7 @@ fn quad_record(
     };
     QuadRecord {
         node,
-        bounds: quad.bounds,
+        bounds: quad.bounds.translate(offset),
         corner_radius: quad.corner_radius,
         fill,
         border,

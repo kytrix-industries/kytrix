@@ -723,6 +723,7 @@ pub(crate) struct PaintNodeState {
     pub display_none: bool,
     pub reusable: bool,
     pub chunk_head: Option<ChunkId>,
+    pub origin: LogicalPoint,
 
     pub geometry: Option<GeometryId>,
     pub children_range: ChildRange,
@@ -786,6 +787,8 @@ pub struct NodeTree {
     painted_extents: Vec<Option<PaintedExtent>>,
     popup_transforms: Vec<Option<PopupTransform>>,
     paint_scales: Vec<(f32, LogicalPoint)>,
+    chunk_origins: Vec<Option<LogicalPoint>>,
+    chunk_clip_hashes: Vec<u64>,
     popup_pointer_transparent: Vec<bool>,
     subtree_bounds: Vec<LogicalRect>,
     a11y_slots: Vec<Option<Box<crate::a11y::tree::NodeA11y>>>,
@@ -1395,6 +1398,9 @@ impl NodeTree {
     }
     pub(crate) fn mark_paint_without_damage(&mut self, node: NodeId) -> bool {
         dirty::mark_paint_without_damage(self, node)
+    }
+    pub(crate) fn mark_translate_change(&mut self, node: NodeId) -> bool {
+        dirty::mark_translate_change(self, node)
     }
     pub(crate) fn mark_layout(&mut self, node: NodeId) -> bool {
         dirty::mark_layout(self, node)
@@ -2054,6 +2060,25 @@ impl NodeTree {
     pub(crate) fn set_chunk_offset(&mut self, node: NodeId, offset: LogicalPoint) {
         content::set_chunk_offset(self, node, offset)
     }
+    #[must_use]
+    pub(crate) fn chunk_origin(&self, node: NodeId) -> Option<LogicalPoint> {
+        content::chunk_origin(self, node)
+    }
+    #[must_use]
+    pub(crate) fn chunk_origin_at(&self, index: usize) -> Option<LogicalPoint> {
+        content::chunk_origin_at(self, index)
+    }
+    pub(crate) fn set_chunk_origin(&mut self, node: NodeId, origin: Option<LogicalPoint>) {
+        content::set_chunk_origin(self, node, origin)
+    }
+
+    #[must_use]
+    pub(crate) fn chunk_clip_hash_at(&self, index: usize) -> u64 {
+        content::chunk_clip_hash_at(self, index)
+    }
+    pub(crate) fn set_chunk_clip_hash(&mut self, node: NodeId, hash: u64) {
+        content::set_chunk_clip_hash(self, node, hash)
+    }
     pub(crate) fn set_baked_screen_bounds(&mut self, node: NodeId, bounds: LogicalRect) {
         content::set_baked_screen_bounds(self, node, bounds)
     }
@@ -2110,6 +2135,7 @@ impl NodeTree {
         screen_offset: LogicalPoint,
         bake_offset: LogicalPoint,
         clip_key: (u8, Option<DeviceRect>),
+        clip_hash: u64,
         inherited_opacity: f32,
         paint_scale: (f32, LogicalPoint),
     ) -> Option<PaintNodeState> {
@@ -2119,6 +2145,7 @@ impl NodeTree {
             screen_offset,
             bake_offset,
             clip_key,
+            clip_hash,
             inherited_opacity,
             paint_scale,
         )

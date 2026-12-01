@@ -290,19 +290,23 @@ fn app_registered_geometry_reaches_the_encoder() {
 
 fn chunk_quad_bounds(app: &App, window: WindowId, node: NodeId) -> Vec<LogicalRect> {
     let window = app.window(window).expect("window");
-    let Some(chunk) = window.tree().chunk_of(node) else {
+    let Some(head) = window.tree().chunk_of(node) else {
         return Vec::new();
     };
-    window
-        .scene()
-        .chunk_primitives(chunk)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|primitive| match primitive {
-            Primitive::Quad(quad) => Some(quad.bounds),
-            _ => None,
-        })
-        .collect()
+    let mut bounds = Vec::new();
+    for chunk in window.scene().chain(head) {
+        let translate = window
+            .tree()
+            .chains()
+            .translate_at(window.scene().chunk_translate(chunk))
+            .unwrap_or(LogicalPoint::ZERO);
+        for primitive in window.scene().chunk_primitives(chunk).unwrap_or(&[]) {
+            if let Primitive::Quad(quad) = primitive {
+                bounds.push(quad.bounds.translate(translate));
+            }
+        }
+    }
+    bounds
 }
 
 #[test]

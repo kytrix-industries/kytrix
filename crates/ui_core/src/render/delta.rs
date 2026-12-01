@@ -22,6 +22,7 @@ pub(crate) struct ChunkDelta {
     pub chunk: ChunkId,
     pub version: u32,
     pub scroll: u32,
+    pub translate: u32,
     pub chain: crate::paint::scene::ChainId,
     pub effect: u32,
     pub geometry_chunk: Option<(GeometryId, u32)>,
@@ -328,6 +329,7 @@ impl DeltaBuilder {
             chunk,
             version: chunk_state.version,
             scroll: chunk_state.scroll,
+            translate: chunk_state.translate,
             chain: chunk_state.chain,
             effect: store.chunk_effect(chunk),
             geometry_chunk: store.chunk_geometry(chunk),
@@ -424,6 +426,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
                 stored.payload = Arc::clone(&chunk.primitives);
                 stored.version = chunk.version;
                 stored.scroll = chunk.scroll;
+                stored.translate = chunk.translate;
                 stored.chain = chunk.chain;
             }
         } else {
@@ -433,6 +436,7 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
                     payload: Arc::clone(&chunk.primitives),
                     version: chunk.version,
                     scroll: chunk.scroll,
+                    translate: chunk.translate,
                     chain: chunk.chain,
                     ..Chunk::default()
                 },
@@ -672,6 +676,7 @@ mod tests {
             chunk,
             version,
             scroll: 0,
+            translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
             chain: crate::paint::scene::ChainId::NONE,
             effect: crate::paint::scene::CHUNK_EFFECT_NONE,
             geometry_chunk: None,

@@ -1981,6 +1981,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
             (0, None),
+            0,
             1.0,
             (0.98, pivot),
         )
@@ -1992,6 +1993,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
             (0, None),
+            0,
             1.0,
             (0.98, LogicalPoint::new(px(11.0), px(20.0))),
         )
@@ -2006,6 +2008,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
             (0, None),
+            0,
             1.0,
             (1.0, LogicalPoint::ZERO),
         )

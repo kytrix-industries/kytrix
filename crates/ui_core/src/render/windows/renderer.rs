@@ -300,9 +300,11 @@ impl Renderer {
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &InstanceBuffer,
+        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     ) -> Result<ReadbackImage, EngineError> {
         match &mut self.target {
-            RenderTarget::Offscreen(gpu) => gpu.render_snapshot(buffer),
+            RenderTarget::Offscreen(gpu) => gpu.render_snapshot(buffer, palette, layers),
             RenderTarget::Window(_) => Err(EngineError::AppInit {
                 detail: SmolStr::new_static(
                     "render_snapshot requires an offscreen renderer (window renderer is threaded)",

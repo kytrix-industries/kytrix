@@ -24,11 +24,18 @@ pub(crate) fn compute_layout(
 }
 
 pub(crate) fn invalidate_layout(tree: &mut NodeTree, node: NodeId) -> bool {
+    let reusable = tree
+        .arena
+        .get(node)
+        .is_some_and(|target| target.dirty.contains(DirtyFlags::REUSABLE));
     if !tree.touch(
         node,
         DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
     ) {
         return false;
+    }
+    if reusable && let Some(target) = tree.arena.get_mut(node) {
+        target.dirty.insert(DirtyFlags::REUSABLE);
     }
     tree.bubble_layout(node);
     tree.invalidate_caches_upwards(node);
@@ -380,17 +387,29 @@ pub(crate) fn place_subtree(
         let painted = tree
             .painted_extent(node)
             .map_or_else(LogicalRect::default, |extent| extent.layout_bounds());
+        let translate_only = old.bounds.size == abs.size
+            && tree.chunk_origin(node).is_some()
+            && tree
+                .arena
+                .get(node)
+                .is_some_and(|target| target.dirty.contains(DirtyFlags::REUSABLE));
         if let Some(target) = tree.arena.get_mut(node) {
             target.set_damage(target.damage().union(old.bounds).union(painted));
             target.layout = LayoutBox {
                 bounds: abs,
                 border: target.local_border(),
             };
-            target.dirty.remove(DirtyFlags::REUSABLE);
+            if !translate_only {
+                target.dirty.remove(DirtyFlags::REUSABLE);
+            }
         }
         tree.moved_nodes.insert(node);
         tree.dirty_settle.insert(node);
-        let _ = tree.mark_paint_without_damage(node);
+        if translate_only {
+            tree.mark_translate_change(node);
+        } else {
+            let _ = tree.mark_paint_without_damage(node);
+        }
     } else if fresh && let Some(target) = tree.arena.get_mut(node) {
         target.layout.border = target.local_border();
     }

@@ -70,6 +70,8 @@ pub(crate) fn new() -> NodeTree {
         painted_extents: vec![None],
         popup_transforms: vec![None],
         paint_scales: vec![(1.0, LogicalPoint::ZERO)],
+        chunk_origins: vec![None],
+        chunk_clip_hashes: vec![0],
         popup_pointer_transparent: vec![false],
         subtree_bounds: vec![LogicalRect::default()],
         a11y_slots: vec![None],
@@ -356,6 +358,12 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.painted_extents.len() < len {
         tree.painted_extents.resize_with(len, || None);
     }
+    if tree.chunk_origins.len() < len {
+        tree.chunk_origins.resize_with(len, || None);
+    }
+    if tree.chunk_clip_hashes.len() < len {
+        tree.chunk_clip_hashes.resize(len, 0);
+    }
     if tree.popup_transforms.len() < len {
         tree.popup_transforms.resize_with(len, || None);
     }
@@ -421,6 +429,12 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.paint_scales.get_mut(index) {
         *slot = (1.0, LogicalPoint::ZERO);
+    }
+    if let Some(slot) = tree.chunk_origins.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.chunk_clip_hashes.get_mut(index) {
+        *slot = 0;
     }
     if let Some(slot) = tree.popup_pointer_transparent.get_mut(index) {
         *slot = false;

@@ -45,7 +45,7 @@ pub(crate) struct FramePayload {
     drawn_runs: u32,
     quad_count: u32,
     drawn_quads: u32,
-    ops: Vec<FrameOp>,
+    ops: std::sync::Arc<[FrameOp]>,
     clips: Vec<GpuClipEntry>,
     geometry: Vec<GeometryDrawGpu>,
     scroll: Vec<[f32; 2]>,
@@ -105,8 +105,7 @@ impl FramePayload {
             }
         }
         buffer.clear_changes();
-        buffers.ops.clear();
-        buffers.ops.extend_from_slice(buffer.ops());
+        buffers.ops = buffer.ops_shared();
         buffers.clips.clear();
         buffer.write_clips_gpu(&mut buffers.clips);
         buffers.geometry.clear();
@@ -116,6 +115,7 @@ impl FramePayload {
         let drawn_instances = buffer.len() as u32;
         let drawn_runs = buffer.run_len() as u32;
         let drawn_quads = buffer.quad_len() as u32;
+
         Self {
             chunks: buffers.chunks,
             run_chunks: buffers.run_chunks,
@@ -169,8 +169,7 @@ impl FramePayload {
                 stride: GLYPH_QUAD_BYTES,
             });
         }
-        buffers.ops.clear();
-        buffers.ops.extend_from_slice(buffer.ops());
+        buffers.ops = buffer.ops_shared();
         buffers.clips.clear();
         buffer.write_clips_gpu(&mut buffers.clips);
         buffers.geometry.clear();
@@ -180,6 +179,7 @@ impl FramePayload {
         let drawn_instances = buffer.len() as u32;
         let drawn_runs = buffer.run_len() as u32;
         let drawn_quads = buffer.quad_len() as u32;
+
         Self {
             chunks: buffers.chunks,
             run_chunks: buffers.run_chunks,
@@ -316,7 +316,7 @@ impl FramePayload {
             drawn_runs: 0,
             quad_count: 0,
             drawn_quads: 0,
-            ops: Vec::new(),
+            ops: std::sync::Arc::from([]),
             clips: Vec::new(),
             geometry: Vec::new(),
             scroll: Vec::new(),
@@ -356,7 +356,7 @@ struct PayloadBuffers {
     chunks: Vec<InstanceChunk>,
     run_chunks: Vec<InstanceChunk>,
     quad_chunks: Vec<InstanceChunk>,
-    ops: Vec<FrameOp>,
+    ops: std::sync::Arc<[FrameOp]>,
     clips: Vec<GpuClipEntry>,
     geometry: Vec<GeometryDrawGpu>,
     scroll: Vec<[f32; 2]>,
@@ -381,7 +381,7 @@ impl Drop for FramePayload {
         if self.chunks.capacity() == 0
             && self.run_chunks.capacity() == 0
             && self.quad_chunks.capacity() == 0
-            && self.ops.capacity() == 0
+            && self.ops.is_empty()
             && self.clips.capacity() == 0
             && self.geometry.capacity() == 0
             && self.scroll.capacity() == 0
@@ -397,7 +397,7 @@ impl Drop for FramePayload {
             chunks: std::mem::take(&mut self.chunks),
             run_chunks: std::mem::take(&mut self.run_chunks),
             quad_chunks: std::mem::take(&mut self.quad_chunks),
-            ops: std::mem::take(&mut self.ops),
+            ops: std::mem::replace(&mut self.ops, std::sync::Arc::from([])),
             clips: std::mem::take(&mut self.clips),
             geometry: std::mem::take(&mut self.geometry),
             scroll: std::mem::take(&mut self.scroll),
@@ -1219,7 +1219,7 @@ mod tests {
             drawn_runs: 0,
             quad_count: 0,
             drawn_quads: 0,
-            ops: Vec::new(),
+            ops: std::sync::Arc::from([]),
             clips: Vec::new(),
             geometry: Vec::new(),
             scroll: Vec::new(),

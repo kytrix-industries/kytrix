@@ -461,7 +461,7 @@ impl GpuRenderer {
         self.observed_timings = timings.gpu_timings();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn submit_buffer(
         &mut self,
         index: FrameIndex,
@@ -558,10 +558,15 @@ impl GpuRenderer {
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &InstanceBuffer,
+        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     ) -> Result<ReadbackImage, EngineError> {
+        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        payload.set_palette(palette);
+        payload.set_layers(layers);
         let mut timings = FrameTimings::new();
         let mut frame = FramePlan::new(Plan::Full, true);
-        self.submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)?;
+        self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
         self.readback()
     }
 

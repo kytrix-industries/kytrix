@@ -204,7 +204,7 @@ Metal `buffer(2)` / Vulkan push constants `[0, 112)`）。
 | offset | 字段               | 语义                                                                         |
 |--------|--------------------|------------------------------------------------------------------------------|
 | 0      | `frame.viewport`   | `(w_px, h_px, 2/w_px, 2/h_px)`                                               |
-| 16     | `frame.params`     | `(scale, scroll_x, scroll_y, 0)`；`.x` 只用于 geometry 的逻辑→物理换算，`.yz` 是**合成端滚动偏移**（物理像素；无滚动时恒 0） |
+| 16     | `frame.params`     | `(scale, scroll_x, scroll_y, 0)`；`.x` 只用于 geometry 的逻辑→物理换算，`.yz` 是**合成端位移**（物理像素；滚动偏移 + 本 op 的 `TransformPalette` 节点平移，无位移时恒 0） |
 | 32     | `draw.basis`       | `(m11, m12, m21, m22)`；`x' = m11·x + m21·y + tx`、`y' = m12·x + m22·y + ty` |
 | 48     | `draw.translation` | `(tx, ty, 0, 0)`                                                             |
 | 64     | `draw.color0`      | linear premultiplied（`Ui` 的填充色 / `Textured` 的调制色）                  |
@@ -251,6 +251,29 @@ gl_Position = vec4(to_ndc(world_px + root.frame.params.yz), 0.0, 1.0);  // quad.
    （`append_segment_ops` 在槽位变化时切断合并），否则一个 draw call 会把两组偏移加到同一批顶点；
 3. **hardware scissor 不参与**：`damage` 的 scissor 是屏幕空间的脏矩形（不是 op 的 clip），
    平移顶点后它仍然正确；滚动帧的 damage 取滚动容器的视口（`scroll_damage`）。
+
+**`frame.params.yz` 的第二个分量 = 节点位置（P6b④ layout-translate 外提）**
+
+「全部 op 都是 `Quad`/`Image`」的 chunk 把**节点在父坐标系中的位置**从图元里外提到
+`TransformPalette`，图元以节点局部原点发射：`FrameOp::Instances.translate` 是 `TransformPalette`
+的槽位下标，CPU 在录制该 draw 时把它换算成设备像素并与滚动偏移相加（调色板出口与
+`ClipPalette` 同口径 = 设备像素），shader 仍然只有一次加法：
+
+```
+frame.params.yz = scroll_offset(slot) + TransformPalette[op.translate]   // 物理像素
+```
+
+约束与逐图元位置烘焙逐条等价：
+
+1. **混合 kind 不外提**：含 `GlyphRun`/`Path`/`Canvas`/`Geometry`（以及 `ScreenBaked`）的
+   chunk 仍把位置烘焙进图元（文本/几何的 AA 与子像素依赖烘焙；这是 P6b④ 的适用范围）；
+2. **clip 留在 chunk 局部空间**：外提后 chunk 内的 `Clip` 矩形随图元一起减掉同一个节点原点，
+   片元侧 `clip_mask` 的判定坐标（`quad_world_px`）不参与本通道 ⇒ 裁剪语义不变；
+3. **合并规则**：`FrameOp::Instances` 只在 `scroll` **与** `translate` 都相同时合并相邻段
+   （`append_segment_ops`），一条 draw 只有一个 `frame.params.yz`；
+4. **像素等价**：调色板平移在录制期按整物理像素取整（`round`），节点局部尺寸 × dpr 为整数时
+   与旧「逐图元 `round((local + origin) × dpr)`」逐字节一致（golden 15 份零 diff）；
+   局部尺寸 × dpr 为分数时偏差 ≤1 物理像素（AA 边），见 P6b④ 的逐块解释。
 
 
 **`draw.clip.y` = `instance_base`（实例基址的唯一通道）**
