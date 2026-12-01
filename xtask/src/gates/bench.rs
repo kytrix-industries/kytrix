@@ -100,7 +100,17 @@ const S3B_CLICK_SCENE: &str = "S3b_g7_selector_pointer_click";
 const S3B_P95_LIMIT_NS: f64 = 800_000.0;
 const S3B_120HZ_P95_LIMIT_NS: f64 = 400_000.0;
 const S3B_MIN_SAMPLES: f64 = 1_000.0;
-const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; no pre/commit/present/GPU) over >=1000 injected input frames of the G7 10k selector; p95 <= 0.8 ms at 60 Hz is the gate, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), the 120 Hz p95 <= 0.4 ms row needs a 120 Hz panel and stays a NOTE here, and the end-to-end S3 gate (inject -> present on a real swapchain) is NOT part of this step";
+const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; no pre/commit/present/GPU) over >=1000 injected input frames of the G7 10k selector; p95 <= 0.8 ms at 60 Hz is the gate, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), the 120 Hz p95 <= 0.4 ms row needs a 120 Hz panel and stays a NOTE here, and the end-to-end S3 gate (inject -> present on a real swapchain) is judged by the S3 rows of benches/input_present_latency.rs";
+const S3_SCENE_PREFIX: &str = "S3_";
+const S3_MOVE_60HZ_SCENE: &str = "S3_g7_present_pointer_move_60hz";
+const S3_CLICK_60HZ_SCENE: &str = "S3_g7_present_pointer_click_60hz";
+const S3_MOVE_120HZ_SCENE: &str = "S3_g7_present_pointer_move_120hz";
+const S3_CLICK_120HZ_SCENE: &str = "S3_g7_present_pointer_click_120hz";
+const S3_P95_LIMIT_NS: f64 = 16_700_000.0;
+const S3_P99_LIMIT_NS: f64 = 33_000_000.0;
+const S3_120HZ_P95_LIMIT_NS: f64 = 8_300_000.0;
+const S3_MIN_SAMPLES: f64 = 1_000.0;
+const S3_STAGE_NOTE: &str = "S3 is the end-to-end input latency from the injection timestamp to the frame's on-screen instant on a real window + DComp flip swapchain (waitable + SetMaximumFrameLatency(1), benches/input_present_latency.rs): the row value is the DWM composition boundary reached by DwmFlush right after the frame's Present1 feedback (an upper bound of the flip, error <1 composition period), and the run also prints the DXGI frame-statistics presented_at lower bound, which degenerates to Present1 completion in this path and is therefore not valid as S3 on its own (design §3.6.4 forbids measuring S3 as submit cost without vsync phase); the 60 Hz rows are hard-gated at p95 <= 16.7 ms, p99 <= 33 ms with >= 1000 injected input frames, the 120 Hz p95 <= 8.3 ms row needs a 120 Hz panel and stays a NOTE, and a machine without a real desktop/swapchain prints `SKIP S3` and emits no row, which is reported as a NOTE and never as a pass (no virtual clock may stand in for S3)";
 const TEXT_SLOT_LIMIT_BYTES: f64 = 104.0;
 const TEXT_MEMORY_LIMIT_BYTES_PER_NODE: f64 = 614.4;
 const TEXT_MEMORY_GROWTH_LIMIT_PERCENT: f64 = 5.0;
@@ -246,6 +256,11 @@ fn commands() -> Vec<BenchCommand> {
         BenchCommand {
             label: "bench(ui_core,input_latency)".to_owned(),
             args: bench_args(&["perf-probe", "automation"], "input_latency"),
+            target: BenchTarget::Scenes,
+        },
+        BenchCommand {
+            label: "bench(ui_core,input_present_latency)".to_owned(),
+            args: bench_args(&["perf-probe", "automation"], "input_present_latency"),
             target: BenchTarget::Scenes,
         },
         BenchCommand {
@@ -1673,6 +1688,103 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
                 .p99_ns
                 .map_or_else(|| "n/a".to_owned(), format_duration_ns),
             format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
+        ));
+    }
+    let s3_rows: Vec<&BenchmarkRecord> = measured
+        .scenes
+        .iter()
+        .filter(|record| record.name.starts_with(S3_SCENE_PREFIX))
+        .collect();
+    for scene in [S3_MOVE_60HZ_SCENE, S3_CLICK_60HZ_SCENE] {
+        let Some(record) = s3_rows.iter().find(|record| record.name == scene) else {
+            continue;
+        };
+        let Some(p95) = record.p95_ns else {
+            report.absolute_missing.push(scene);
+            continue;
+        };
+        push_absolute(
+            report,
+            scene,
+            "p95",
+            p95,
+            S3_P95_LIMIT_NS,
+            absolute_verdict(p95, S3_P95_LIMIT_NS),
+        );
+        match record.p99_ns {
+            Some(p99) => push_absolute(
+                report,
+                scene,
+                "p99",
+                p99,
+                S3_P99_LIMIT_NS,
+                absolute_verdict(p99, S3_P99_LIMIT_NS),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        match record.samples.map(f64::from) {
+            Some(samples) => push_absolute(
+                report,
+                scene,
+                "samples",
+                samples,
+                S3_MIN_SAMPLES,
+                absolute_at_least(samples, S3_MIN_SAMPLES),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        report.stage_notes.push(format!(
+            "{scene}: measured S3 p50 {} / p95 {} / p99 {} over {} injected input frames against the 60 Hz gate p95 <= {} and p99 <= {}; {S3_STAGE_NOTE}",
+            record
+                .p50_ns
+                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            format_duration_ns(p95),
+            record
+                .p99_ns
+                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            record
+                .samples
+                .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
+            format_duration_ns(S3_P95_LIMIT_NS),
+            format_duration_ns(S3_P99_LIMIT_NS),
+        ));
+    }
+    let adjudicated = s3_rows
+        .iter()
+        .any(|record| record.name == S3_MOVE_60HZ_SCENE || record.name == S3_CLICK_60HZ_SCENE);
+    if s3_rows.is_empty() {
+        report.stage_notes.push(format!(
+            "S3: this run emitted no S3 row (real window/swapchain unavailable or the bench printed `SKIP S3`), so the end-to-end gate has no measurement and is NOT reported as a pass; {S3_STAGE_NOTE}"
+        ));
+    } else if !adjudicated {
+        let rows = s3_rows
+            .iter()
+            .map(|record| {
+                format!(
+                    "{} p50={} p95={} (n={})",
+                    record.name,
+                    record
+                        .p50_ns
+                        .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+                    record
+                        .p95_ns
+                        .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+                    record
+                        .samples
+                        .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let panel = if s3_rows.iter().any(|record| record.name.ends_with("_120hz")) {
+            "120 Hz (observation only, the p95 <= 8.3 ms acceptance row needs a 120 Hz acceptance run)"
+        } else {
+            "neither 60 Hz nor 120 Hz"
+        };
+        report.stage_notes.push(format!(
+            "S3: the panel is {panel} ({rows}), so the 60 Hz p95 <= {} acceptance rows ({S3_MOVE_60HZ_SCENE} / {S3_CLICK_60HZ_SCENE}) are NOT adjudicated here and the 120 Hz p95 <= {} row ({S3_MOVE_120HZ_SCENE} / {S3_CLICK_120HZ_SCENE}) stays a NOTE; {S3_STAGE_NOTE}",
+            format_duration_ns(S3_P95_LIMIT_NS),
+            format_duration_ns(S3_120HZ_P95_LIMIT_NS),
         ));
     }
     match measured.memory.text_slot_bytes {
@@ -3204,7 +3316,13 @@ fn build_baseline(
 ) -> Result<PerfBaseline, GateError> {
     let criterion = criterion_section(BaselineBuild::NoFeature, &measured.criterion)?;
     let criterion_probe = criterion_section(BaselineBuild::PerfProbe, &measured.criterion_probe)?;
-    let scenes = record_scenes(&measured.scenes)?;
+    let recordable = measured
+        .scenes
+        .iter()
+        .filter(|record| !record.name.starts_with(S3_SCENE_PREFIX))
+        .cloned()
+        .collect::<Vec<_>>();
+    let scenes = record_scenes(&recordable)?;
     let memory = record_memory(&measured.memory)?;
     let gpu = record_gpu(&measured.gpu)?;
     let missing_startup = startup_missing_fields(&previous.startup);
@@ -3319,6 +3437,17 @@ fn absolute_gate_lines(output: &Output) {
             S3B_MOVE_SCENE,
             S3B_CLICK_SCENE,
             format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   s3:        end-to-end input latency p95 <= {} and p99 <= {} for {} and {} with >= {S3_MIN_SAMPLES:.0} injected input frames each on a 60 Hz panel (real window + DComp flip swapchain, on-screen bound = DWM composition boundary after Present1); the 120 Hz p95 <= {} row ({S3_MOVE_120HZ_SCENE} / {S3_CLICK_120HZ_SCENE}) needs a 120 Hz panel and stays a NOTE; {S3_STAGE_NOTE}",
+            format_duration_ns(S3_P95_LIMIT_NS),
+            format_duration_ns(S3_P99_LIMIT_NS),
+            S3_MOVE_60HZ_SCENE,
+            S3_CLICK_60HZ_SCENE,
+            format_duration_ns(S3_120HZ_P95_LIMIT_NS),
         ),
     );
 }
@@ -3904,6 +4033,7 @@ mod tests {
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench perf -- --baseline p0-anchor",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench scenes",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_latency",
+                "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_present_latency",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench",
@@ -5108,6 +5238,145 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             absolute_row(&report, S3B_MOVE_SCENE, "samples").verdict,
             ComparisonVerdict::Fail,
             "S3b 的 p95 必须由 >=1000 帧输入帧算出"
+        );
+    }
+
+    #[test]
+    fn the_s3_real_present_rows_parse_into_the_scene_section() {
+        let output = "SCENE S3_g7_present_pointer_move_60hz p50_ns=17700000 p95_ns=29000000 p99_ns=33000000 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=44000 samples=1000\nSCENE S3_g7_present_pointer_click_60hz p50_ns=18000000 p95_ns=31000000 p99_ns=34000000 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=40000 samples=1000\n";
+        let lines = parse_scene_output(output, BenchTarget::Scenes).expect("the S3 rows parse");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].record.name, S3_MOVE_60HZ_SCENE);
+        assert_eq!(lines[0].record.frame_class.as_deref(), Some("input"));
+        assert_eq!(lines[0].record.samples, Some(1_000));
+        assert_eq!(lines[1].record.name, S3_CLICK_60HZ_SCENE);
+        assert_eq!(lines[1].record.p99_ns, Some(34_000_000.0));
+    }
+
+    #[test]
+    fn the_s3_end_to_end_gate_fails_over_budget_and_under_the_sample_floor() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.scenes.push(scene(
+            S3_MOVE_60HZ_SCENE,
+            17_000_000.0,
+            S3_P95_LIMIT_NS - 1.0,
+            S3_P99_LIMIT_NS - 1.0,
+            1_000,
+        ));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").limit,
+            S3_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "p99").limit,
+            S3_P99_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "samples").verdict,
+            ComparisonVerdict::Pass
+        );
+
+        let mut over = measured_full();
+        over.scenes.push(scene(
+            S3_MOVE_60HZ_SCENE,
+            17_000_000.0,
+            S3_P95_LIMIT_NS + 1.0,
+            S3_P99_LIMIT_NS - 1.0,
+            1_000,
+        ));
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").verdict,
+            ComparisonVerdict::Fail,
+            "S3 p95 超 16.7 ms 必须红"
+        );
+        assert!(report.failures() >= 1);
+
+        let mut over_p99 = measured_full();
+        over_p99.scenes.push(scene(
+            S3_CLICK_60HZ_SCENE,
+            17_000_000.0,
+            S3_P95_LIMIT_NS - 1.0,
+            S3_P99_LIMIT_NS + 1.0,
+            1_000,
+        ));
+        let report = compare(&baseline, &over_p99, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_CLICK_60HZ_SCENE, "p99").verdict,
+            ComparisonVerdict::Fail,
+            "S3 p99 超 33 ms 必须红"
+        );
+
+        let mut few = measured_full();
+        few.scenes.push(scene(
+            S3_CLICK_60HZ_SCENE,
+            17_000_000.0,
+            S3_P95_LIMIT_NS - 1.0,
+            S3_P99_LIMIT_NS - 1.0,
+            999,
+        ));
+        let report = compare(&baseline, &few, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_CLICK_60HZ_SCENE, "samples").verdict,
+            ComparisonVerdict::Fail,
+            "S3 必须由 >=1000 次真实注入算出"
+        );
+    }
+
+    #[test]
+    fn a_missing_s3_row_is_a_note_and_never_a_pass() {
+        let baseline = recorded_baseline();
+        let measured = measured_full();
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            !report
+                .absolute
+                .iter()
+                .any(|row| row.name.starts_with(S3_SCENE_PREFIX)),
+            "无 S3 行时不得伪造绝对门禁行"
+        );
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.starts_with("S3: this run emitted no S3 row")),
+            "S3 skip 必须留下显式 NOTE：{:?}",
+            report.stage_notes
+        );
+    }
+
+    #[test]
+    fn a_120hz_s3_row_is_a_note_and_is_not_adjudicated() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.scenes.push(scene(
+            S3_MOVE_120HZ_SCENE,
+            4_000_000.0,
+            5_000_000.0,
+            6_000_000.0,
+            1_000,
+        ));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            !report
+                .absolute
+                .iter()
+                .any(|row| row.name == S3_MOVE_120HZ_SCENE),
+            "120 Hz 行只做 NOTE，不做绝对门禁"
+        );
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.starts_with("S3: the panel is 120 Hz")),
+            "{:?}",
+            report.stage_notes
         );
     }
 

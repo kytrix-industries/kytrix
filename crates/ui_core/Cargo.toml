@@ -131,6 +131,12 @@ path = "benches/input_latency.rs"
 harness = false
 required-features = ["perf-probe", "automation"]
 
+[[bench]]
+name = "input_present_latency"
+path = "benches/input_present_latency.rs"
+harness = false
+required-features = ["perf-probe", "automation"]
+
 [[example]]
 name = "gpu_gate"
 path = "examples/gpu_gate/main.rs"
