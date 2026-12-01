@@ -13,6 +13,7 @@ pub(crate) struct RenderStats {
     pub solid_draws: u32,
     pub rounded_draws: u32,
     pub shadow_draws: u32,
+    pub clip_interp_draws: u32,
     #[cfg(feature = "perf-probe")]
     pub clip_draws: u32,
     #[cfg(feature = "perf-probe")]

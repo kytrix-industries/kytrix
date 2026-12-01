@@ -100,6 +100,70 @@ float4 ps_quad_clip(VsOut input) : SV_Target {
     return apply_gamma(color * input.alpha);
 }
 
+struct ClipVsOut {
+    float4 position : SV_Position;
+    float2 local_px : TEXCOORD0;
+    nointerpolation float2 center : TEXCOORD1;
+    nointerpolation float2 half_size : TEXCOORD2;
+    nointerpolation float4 radii : TEXCOORD3;
+    nointerpolation float border : TEXCOORD4;
+    nointerpolation float4 color0 : TEXCOORD5;
+    nointerpolation float4 color1 : TEXCOORD6;
+    nointerpolation uint clip_index : TEXCOORD7;
+    nointerpolation float alpha : TEXCOORD8;
+};
+
+ClipVsOut vs_quad_clip_interp(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
+    uint base = (uint)draw.clip.y;
+    GpuPrimitive p = instances[instance_id + base];
+
+    float2 corner = float2((float)(vertex_id & 1u), (float)(vertex_id >> 1));
+    float2 origin = p.bounds.xy;
+    float2 size = max(p.bounds.zw, 0.0);
+    float pad = p.params0.w;
+
+    float2 lo = origin - pad;
+    float2 hi = origin + size + pad;
+
+    if ((uint)p.params1.x != 0u) {
+        lo = max(lo, p.clip_rect.xy - KYTRIX_CLIP_VERTEX_SLACK);
+        hi = min(hi, p.clip_rect.xy + max(p.clip_rect.zw, 0.0) + KYTRIX_CLIP_VERTEX_SLACK);
+        hi = max(hi, lo);
+    }
+
+    float2 world_px = lerp(lo, hi, corner);
+    float2 center = origin + size * 0.5;
+
+    ClipVsOut o;
+    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.local_px = world_px - center;
+    o.center = center;
+    o.half_size = size * 0.5;
+    o.radii = p.corner_radius;
+    o.border = p.params0.x;
+    o.color0 = p.color0;
+    o.color1 = p.color1;
+    o.clip_index = (uint)p.params1.x;
+    o.alpha = draw.clip.w;
+    return o;
+}
+
+float4 ps_quad_clip_interp(ClipVsOut input) : SV_Target {
+    float d_outer = sd_rounded_rect(input.local_px, input.half_size, input.radii);
+    float coverage = aa_coverage(d_outer);
+    float4 color = input.color0 * coverage;
+    float border = input.border;
+    if (border > 0.0) {
+        float4 inner_radii = max(input.radii - border, 0.0);
+        float2 inner_half = max(input.half_size - border, 0.0);
+        float inner = aa_coverage(sd_rounded_rect(input.local_px, inner_half, inner_radii));
+        float ring = max(coverage - inner, 0.0);
+        color += (input.color1 - input.color0 * input.color1.a) * ring;
+    }
+    color *= clip_item_mask(input.local_px + input.center, input.clip_index);
+    return apply_gamma(color * input.alpha);
+}
+
 struct SolidVsOut {
     float4 position : SV_Position;
     float2 local_px : TEXCOORD0;

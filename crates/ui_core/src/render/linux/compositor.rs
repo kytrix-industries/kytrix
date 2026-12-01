@@ -763,6 +763,7 @@ impl GpuRenderer {
                 solid_draws: 0,
                 rounded_draws: 0,
                 shadow_draws: 0,
+                clip_interp_draws: 0,
                 #[cfg(feature = "perf-probe")]
                 clip_draws: 0,
                 #[cfg(feature = "perf-probe")]

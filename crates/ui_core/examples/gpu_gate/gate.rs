@@ -34,6 +34,8 @@ const CLIP_SENTINEL_ENTRIES: u32 = 1;
 const SOLID_BYTES_PX: u32 = 8;
 const ROUNDED_BYTES_PX: u32 = 8;
 const SHADOW_BYTES_PX: u32 = 8;
+const CLIP_INTERP_BYTES_PX: u32 = 56;
+const CLIP_SINGLE_BYTES_PX: u32 = 176;
 const SOLID_REGRESSION_PERMILLE: u64 = 1100;
 const ROUND_RADIUS: f32 = 24.0;
 const SHADOW_BLUR: f32 = 24.0;
@@ -87,10 +89,11 @@ enum GateVariant {
     ShadowUber,
     Clip,
     ClipSingle,
+    ClipInterp,
 }
 
 impl GateVariant {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Solid,
         Self::Quad,
         Self::Rounded,
@@ -99,6 +102,7 @@ impl GateVariant {
         Self::ShadowUber,
         Self::Clip,
         Self::ClipSingle,
+        Self::ClipInterp,
     ];
 
     const fn name(self) -> &'static str {
@@ -111,13 +115,14 @@ impl GateVariant {
             Self::ShadowUber => "shadow_uber",
             Self::Clip => "clip",
             Self::ClipSingle => "clip_single",
+            Self::ClipInterp => "clip_interp",
         }
     }
 
     const fn clip_items(self) -> u32 {
         match self {
             Self::Clip => MAX_CLIP_ITEMS,
-            Self::ClipSingle => CLIP_SINGLE_ITEMS,
+            Self::ClipSingle | Self::ClipInterp => CLIP_SINGLE_ITEMS,
             Self::Solid
             | Self::Quad
             | Self::Rounded
@@ -127,24 +132,26 @@ impl GateVariant {
         }
     }
 
-    const fn fast_paths(self) -> [bool; 4] {
+    const fn fast_paths(self) -> [bool; 5] {
         match self {
-            Self::Solid | Self::Rounded | Self::Shadow | Self::Clip | Self::ClipSingle => {
-                [true, true, true, true]
+            Self::Solid | Self::Rounded | Self::Shadow | Self::Clip | Self::ClipInterp => {
+                [true, true, true, true, true]
             }
-            Self::Quad => [false, false, false, false],
-            Self::RoundedUber => [true, false, true, false],
-            Self::ShadowUber => [true, true, false, false],
+            Self::Quad => [false, false, false, false, false],
+            Self::RoundedUber => [true, false, true, false, true],
+            Self::ShadowUber => [true, true, false, false, true],
+            Self::ClipSingle => [true, true, true, true, false],
         }
     }
 
-    const fn draws(self) -> [u32; 3] {
+    const fn draws(self) -> [u32; 4] {
         match self {
-            Self::Solid => [1, 0, 0],
-            Self::Rounded => [0, 1, 0],
-            Self::Shadow => [0, 0, 1],
+            Self::Solid => [1, 0, 0, 0],
+            Self::Rounded => [0, 1, 0, 0],
+            Self::Shadow => [0, 0, 1, 0],
+            Self::ClipInterp => [0, 0, 0, 1],
             Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip | Self::ClipSingle => {
-                [0, 0, 0]
+                [0, 0, 0, 0]
             }
         }
     }
@@ -154,7 +161,9 @@ impl GateVariant {
             Self::Solid => SOLID_BYTES_PX,
             Self::Rounded => ROUNDED_BYTES_PX,
             Self::Shadow => SHADOW_BYTES_PX,
-            Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip | Self::ClipSingle => {
+            Self::ClipInterp => CLIP_INTERP_BYTES_PX,
+            Self::ClipSingle => CLIP_SINGLE_BYTES_PX,
+            Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip => {
                 INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
             }
         }
@@ -169,6 +178,7 @@ struct Observation {
     solid_draws: Option<u32>,
     rounded_draws: Option<u32>,
     shadow_draws: Option<u32>,
+    clip_interp_draws: Option<u32>,
     clip_draws: Option<u32>,
     clip_baked_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
@@ -190,6 +200,7 @@ struct GateRecord {
     solid_draws: Option<u32>,
     rounded_draws: Option<u32>,
     shadow_draws: Option<u32>,
+    clip_interp_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
     bytes_px: u32,
     samples: u32,
@@ -286,6 +297,14 @@ enum GateError {
         "场景 `{scenario}` 的 rounded_draws={observed:?} 必须是 {expected}（rounded 插值器 PSO 命中证据）"
     )]
     RoundedDrawsMismatch {
+        scenario: SmolStr,
+        observed: Option<u32>,
+        expected: u32,
+    },
+    #[error(
+        "场景 `{scenario}` 的 clip_interp_draws={observed:?} 必须是 {expected}（clip 插值器 PSO 命中证据）"
+    )]
+    ClipInterpDrawsMismatch {
         scenario: SmolStr,
         observed: Option<u32>,
         expected: u32,
@@ -417,6 +436,7 @@ fn check_solid_regression(config: &Config, records: &[GateRecord]) -> Result<(),
             ("solid", "quad"),
             ("rounded", "rounded_uber"),
             ("shadow", "shadow_uber"),
+            ("clip_interp", "clip_single"),
         ] {
             let fast_ns = find(variant)?;
             let reference_ns = find(reference)?;
@@ -440,7 +460,7 @@ fn notes() -> Vec<String> {
     vec![
         "uploaded_bytes 是稳态帧的增量上传：warmup 之后通常为 0；0 只表示稳态没有新上传，不冒充上传门禁（P0 未建持久实例镜像口径）"
             .to_owned(),
-        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX / ROUNDED_BYTES_PX / SHADOW_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量，并与 P3c 账本当前值 / P0 取数基线逐变体比对，两处漂移会红"
+        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX / ROUNDED_BYTES_PX / SHADOW_BYTES_PX / CLIP_INTERP_BYTES_PX / CLIP_SINGLE_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量，并与 P3c 账本当前值 / P0 取数基线逐变体比对，两处漂移会红"
             .to_owned(),
         "solid 变体启用 P3c solid 快路径 PSO（片元 0 次实例 SRV 读、0 次 clip 读，bytes_px=8）；quad 变体用 perf-probe 的 set_solid_fast_path/set_rounded_fast_path/set_shadow_fast_path/set_clip_single_item(false) 强制回退 uber-quad（bytes_px=128）。两者是同一场景、同一覆盖面积下的「新 PSO vs 现有 PSO」对照"
             .to_owned(),
@@ -448,9 +468,9 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "solid_draws / rounded_draws / shadow_draws 断言：solid 档每格恰好 1 条 solid draw、rounded 档恰好 1 条 rounded draw、shadow 档恰好 1 条 shadow draw，其余档全 0——这是快路径真的命中/未命中的实测证据，不只看时间"
             .to_owned(),
-        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
+        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber、clip_interp ≤1.1× clip_single（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
             .to_owned(),
-        "fill sweep 变体集为 8 个有限变体（solid / quad / rounded / shadow / rounded_uber / shadow_uber / clip / clip_single）× 4 overdraw = 32 组；P5 把 rounded/shadow 的计时档补上 uber 对照，P0 基线 JSON 的 gpu 段需要整体重录后才能由 --step bench 逐记录比较"
+        "fill sweep 变体集为 9 个有限变体（solid / quad / rounded / shadow / rounded_uber / shadow_uber / clip / clip_single / clip_interp）× 4 overdraw = 36 组；P5 把 rounded/shadow/clip 的计时档补上对照，P0 基线 JSON 的 gpu 段需要整体重录后才能由 --step bench 逐记录比较"
             .to_owned(),
         "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
             .to_owned(),
@@ -458,15 +478,15 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "clip 路径统计与条目数联合断言：clip 变体必须 clip_draws=0 且 clip_baked_draws>=1（多圆角嵌套走 ClipBaked 逐条链），clip_single 必须 clip_draws>=1 且 clip_baked_draws=0（单条预合成走 quad_clip PSO）"
             .to_owned(),
-        "clip_single 是单条预合成 clip 的独立计时档：container 的 Bounds clip + 1 条圆角 canvas clip 合成为 1 条 ClipEntry（48 B），片元只读 1 条；clip 档是 9 链 ClipBaked（最坏 560 B/px）。两档同一 4K 覆盖面积，用于把「48 B 通道 vs 432 B 通道」的差异单独计时"
+        "clip_single 是单条预合成 clip 的旧 PSO 计时档（插值器关闭，走 quad_clip：128 实例 + 48）；clip_interp 是同一场景、同一覆盖面积的 clip 插值器档（quad_clip_interp：0 实例 + 48 + 8 = 56 B/px）；clip 档是 9 链 ClipBaked（最坏 560 B/px）"
             .to_owned(),
-        "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_rounded、quad_shadow PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
+        "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
             .to_owned(),
         "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
             .to_owned(),
         "instances 断言 == overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：三者都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
             .to_owned(),
-        "--frames 默认 30；WARP 上 24 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
+        "--frames 默认 30；WARP 上 36 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
             .to_owned(),
         "adapter=warp 的 gpu_ns 只作同一 WARP 适配器/同一机器上的相对自比：跨机器、跨驱动不可比，P0 不对 WARP 绝对值设 ±10% 门禁（绝对值只对 hardware 适配器有意义）"
             .to_owned(),
@@ -509,11 +529,18 @@ fn measure(
     coverage_px: u64,
     measured_frames: u32,
 ) -> Result<GateRecord, GateError> {
-    let [solid_path, rounded_path, shadow_path, single_clip_path] = variant.fast_paths();
+    let [
+        solid_path,
+        rounded_path,
+        shadow_path,
+        single_clip_path,
+        clip_interp_path,
+    ] = variant.fast_paths();
     ui_core::perf::gate::set_solid_fast_path(solid_path);
     ui_core::perf::gate::set_rounded_fast_path(rounded_path);
     ui_core::perf::gate::set_shadow_fast_path(shadow_path);
     ui_core::perf::gate::set_clip_single_item(single_clip_path);
+    ui_core::perf::gate::set_clip_interp(clip_interp_path);
     ui_core::perf::gate::request_clip_table_reset();
     build_scene(app, window, variant, overdraw)?;
     for _ in 0..WARMUP_FRAMES {
@@ -556,6 +583,7 @@ fn measure(
         expected_solid_draws,
         expected_rounded_draws,
         expected_shadow_draws,
+        expected_clip_interp_draws,
     ] = variant.draws();
     if last.solid_draws != Some(expected_solid_draws) {
         return Err(GateError::SolidDrawsMismatch {
@@ -578,13 +606,23 @@ fn measure(
             expected: expected_shadow_draws,
         });
     }
+    if last.clip_interp_draws != Some(expected_clip_interp_draws) {
+        return Err(GateError::ClipInterpDrawsMismatch {
+            scenario: name,
+            observed: last.clip_interp_draws,
+            expected: expected_clip_interp_draws,
+        });
+    }
     if last.draw_calls.is_none_or(|calls| calls == 0) {
         return Err(GateError::MissingDrawCalls {
             scenario: name,
             observed: last.draw_calls,
         });
     }
-    if matches!(variant, GateVariant::Clip | GateVariant::ClipSingle) {
+    if matches!(
+        variant,
+        GateVariant::Clip | GateVariant::ClipSingle | GateVariant::ClipInterp
+    ) {
         let expected = variant.clip_items();
         let total = expected + CLIP_SENTINEL_ENTRIES;
         let observed = last
@@ -599,6 +637,11 @@ fn measure(
             });
         }
         let (expected_path, path_ok) = match variant {
+            GateVariant::ClipInterp => (
+                "单条预合成 + 插值器（clip_interp_draws=1、clip_baked_draws=0）",
+                last.clip_interp_draws.is_some_and(|draws| draws >= 1)
+                    && last.clip_baked_draws == Some(0),
+            ),
             GateVariant::Clip => (
                 "ClipBaked 逐条链（clip_draws=0、clip_baked_draws>=1）",
                 last.clip_draws == Some(0) && last.clip_baked_draws.is_some_and(|baked| baked >= 1),
@@ -632,6 +675,7 @@ fn measure(
         solid_draws: last.solid_draws,
         rounded_draws: last.rounded_draws,
         shadow_draws: last.shadow_draws,
+        clip_interp_draws: last.clip_interp_draws,
         uploaded_bytes: last.uploaded_bytes,
         bytes_px: variant.bytes_px(),
         samples,
@@ -672,6 +716,7 @@ fn observe(app: &App, window: WindowId) -> Observation {
         solid_draws: profile.solid_draws,
         rounded_draws: profile.rounded_draws,
         shadow_draws: profile.shadow_draws,
+        clip_interp_draws: profile.clip_interp_draws,
         clip_draws: profile.clip_draws,
         clip_baked_draws: profile.clip_baked_draws,
         uploaded_bytes: profile
@@ -780,7 +825,8 @@ fn build_scene(
                     .map_err(GateError::Engine)?;
             }
         }
-        GateVariant::ClipSingle => {
+
+        GateVariant::ClipSingle | GateVariant::ClipInterp => {
             let mut style = StyleBuilder::new()
                 .size(VIEWPORT.width, VIEWPORT.height)
                 .build();

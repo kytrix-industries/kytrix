@@ -464,6 +464,7 @@ pub(crate) fn apply_observation(
     profile.solid_draws = Some(stats.solid_draws);
     profile.rounded_draws = Some(stats.rounded_draws);
     profile.shadow_draws = Some(stats.shadow_draws);
+    profile.clip_interp_draws = Some(stats.clip_interp_draws);
     profile.clip_draws = Some(stats.clip_draws);
     profile.clip_baked_draws = Some(stats.clip_baked_draws);
     profile.clipped_px = Some(stats.clipped_px);
@@ -1046,6 +1047,7 @@ mod tests {
                 clip_ops: 2,
                 rounded_draws: 0,
                 shadow_draws: 0,
+                clip_interp_draws: 0,
                 frame: Some(current),
             },
             current,
@@ -1161,6 +1163,7 @@ mod tests {
             clip_ops: 2,
             rounded_draws: 0,
             shadow_draws: 0,
+            clip_interp_draws: 0,
             frame: Some(index),
         };
         let timings = GpuTimings {

@@ -660,6 +660,7 @@ pub(super) fn record(
         solid_draws: fast_path_draws.solid,
         rounded_draws: fast_path_draws.rounded,
         shadow_draws: fast_path_draws.shadow,
+        clip_interp_draws: fast_path_draws.clip_interp,
         #[cfg(feature = "perf-probe")]
         clip_draws: clip_stats.0,
         #[cfg(feature = "perf-probe")]
@@ -687,6 +688,10 @@ pub(super) fn record(
     debug_assert!(
         stats.rounded_draws <= stats.draw_calls && stats.shadow_draws <= stats.draw_calls,
         "rounded/shadow 快路径的 draw 数不得超过总 draw 数"
+    );
+    debug_assert!(
+        stats.clip_interp_draws <= stats.draw_calls,
+        "clip 插值器快路径的 draw 数不得超过总 draw 数"
     );
     Ok(RecordedFrame { stats, present })
 }
@@ -733,6 +738,7 @@ enum PsoTag {
     QuadRounded,
     QuadShadow,
     QuadClip,
+    QuadClipInterp,
     QuadRun,
     Geometry(GeometryPipeline),
 }
@@ -781,6 +787,17 @@ fn shadow_fast_path() -> bool {
     }
 }
 
+fn clip_interp_fast_path() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::clip_interp_fast_path()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
+}
+
 fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
     primitive.params1[2] == KIND_QUAD
         && primitive.params1[0] == 0.0
@@ -799,12 +816,20 @@ fn instance_is_shadow(primitive: &GpuPrimitive) -> bool {
     primitive.params1[2] == KIND_SHADOW && primitive.params1[0] == 0.0
 }
 
+fn instance_is_clip_interp(primitive: &GpuPrimitive) -> bool {
+    primitive.params1[2] == KIND_QUAD
+        && primitive.params1[0] != 0.0
+        && primitive.params1[3] <= CLIP_SINGLE_ITEM_DEPTH as f32
+        && primitive.params0[2] == GRADIENT_NONE
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct BatchDrawFlags {
     solid: bool,
     rounded: bool,
     shadow: bool,
     single_clip: bool,
+    clip_interp: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -812,6 +837,7 @@ pub(super) struct FastPathDraws {
     pub solid: u32,
     pub rounded: u32,
     pub shadow: u32,
+    pub clip_interp: u32,
 }
 
 fn batch_draw_flags(bytes: &[u8], start: u32, len: u32) -> Option<BatchDrawFlags> {
@@ -820,12 +846,14 @@ fn batch_draw_flags(bytes: &[u8], start: u32, len: u32) -> Option<BatchDrawFlags
         rounded: true,
         shadow: true,
         single_clip: true,
+        clip_interp: true,
     };
     for primitive in batch_entries(bytes, start, len)? {
         flags.solid &= instance_is_solid(&primitive);
         flags.rounded &= instance_is_rounded(&primitive);
         flags.shadow &= instance_is_shadow(&primitive);
         flags.single_clip &= primitive.params1[3] <= CLIP_SINGLE_ITEM_DEPTH as f32;
+        flags.clip_interp &= instance_is_clip_interp(&primitive);
     }
     Some(flags)
 }
@@ -1081,9 +1109,15 @@ pub(super) fn draw_ops(
                     && !rounded
                     && shadow_fast_path()
                     && flags.is_some_and(|flags| flags.shadow);
+                let clip_interp = !solid
+                    && !rounded
+                    && !shadow
+                    && clip_interp_fast_path()
+                    && flags.is_some_and(|flags| flags.clip_interp);
                 let single = !solid
                     && !rounded
                     && !shadow
+                    && !clip_interp
                     && clip_single_item()
                     && flags.is_some_and(|flags| flags.single_clip);
                 let tag = if solid {
@@ -1092,6 +1126,8 @@ pub(super) fn draw_ops(
                     PsoTag::QuadRounded
                 } else if shadow {
                     PsoTag::QuadShadow
+                } else if clip_interp {
+                    PsoTag::QuadClipInterp
                 } else if single {
                     PsoTag::QuadClip
                 } else {
@@ -1103,6 +1139,9 @@ pub(super) fn draw_ops(
                             PsoTag::QuadSolid => list.SetPipelineState(pipeline.quad_solid()),
                             PsoTag::QuadRounded => list.SetPipelineState(pipeline.quad_rounded()),
                             PsoTag::QuadShadow => list.SetPipelineState(pipeline.quad_shadow()),
+                            PsoTag::QuadClipInterp => {
+                                list.SetPipelineState(pipeline.quad_clip_interp())
+                            }
                             PsoTag::QuadClip => list.SetPipelineState(pipeline.quad_clip()),
                             _ => list.SetPipelineState(pipeline.quad()),
                         }
@@ -1129,6 +1168,8 @@ pub(super) fn draw_ops(
                     fast_path_draws.rounded = fast_path_draws.rounded.saturating_add(1);
                 } else if shadow {
                     fast_path_draws.shadow = fast_path_draws.shadow.saturating_add(1);
+                } else if clip_interp {
+                    fast_path_draws.clip_interp = fast_path_draws.clip_interp.saturating_add(1);
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
@@ -1663,8 +1704,11 @@ pub(super) fn draw_root_composite(
 }
 #[cfg(test)]
 mod tests {
-    use super::{batch_draw_flags, instance_is_rounded, instance_is_shadow, instance_is_solid};
-    use crate::paint::instance::{GRADIENT_NONE, GpuPrimitive, KIND_QUAD, KIND_SHADOW};
+    use super::{
+        batch_draw_flags, instance_is_clip_interp, instance_is_rounded, instance_is_shadow,
+        instance_is_solid,
+    };
+    use crate::paint::instance::{GRADIENT_NONE, GpuPrimitive, KIND_IMAGE, KIND_QUAD, KIND_SHADOW};
 
     fn solid_primitive() -> GpuPrimitive {
         GpuPrimitive {
@@ -1763,6 +1807,55 @@ mod tests {
             !flags.single_clip,
             "批次内任一链长 > 1 都不得整体切单条 PSO"
         );
+    }
+
+    #[test]
+    fn a_clipped_quad_batch_enters_the_clip_interp_variant_only_for_plain_quads() {
+        let mut clipped = rounded_primitive([6.0; 4]);
+        clipped.params0[0] = 2.0;
+        clipped.params1[0] = 1.0;
+        clipped.params1[3] = 1.0;
+        assert!(instance_is_clip_interp(&clipped));
+        let flags = batch_draw_flags(&bytes(&[clipped]), 0, 1).expect("批次必须可读");
+        assert!(
+            flags.clip_interp,
+            "圆角+边框+单条 clip 的 Quad 必须走 clip 插值器"
+        );
+        assert!(flags.single_clip);
+
+        assert!(
+            !instance_is_clip_interp(&rounded_primitive([6.0; 4])),
+            "无 clip 的批次由 rounded/solid 接管"
+        );
+
+        let mut gradient = clipped;
+        gradient.params0[2] = 1.0;
+        assert!(
+            !instance_is_clip_interp(&gradient),
+            "渐变实例不得走 clip 插值器"
+        );
+
+        let mut baked = clipped;
+        baked.params1[3] = 2.0;
+        assert!(
+            !instance_is_clip_interp(&baked),
+            "ClipBaked 链必须回退 uber 的逐条链"
+        );
+
+        let mut image = clipped;
+        image.params1[2] = KIND_IMAGE;
+        assert!(
+            !instance_is_clip_interp(&image),
+            "非 KIND_QUAD 图元不得走 clip 插值器"
+        );
+
+        let mut shadow = clipped;
+        shadow.params1[2] = KIND_SHADOW;
+        assert!(!instance_is_clip_interp(&shadow));
+
+        let mixed = batch_draw_flags(&bytes(&[clipped, gradient]), 0, 2).expect("批次必须可读");
+        assert!(!mixed.clip_interp, "混入渐变实例必须整段回退（不拆条）");
+        assert!(mixed.single_clip, "整段单条 clip 的回退仍是 quad_clip 通道");
     }
 
     fn rounded_primitive(radius: [f32; 4]) -> GpuPrimitive {

@@ -32,7 +32,7 @@ const SCENE_OBSERVATION_SAMPLES: u32 = 40;
 const USER_NOTE_PREFIX: &str = "note: ";
 const GPU_GATE_SCHEMA: &str = "gpu_gate.v1";
 const GPU_MIN_MEASURED_FRAMES: u32 = 30;
-const GPU_VARIANTS: [&str; 8] = [
+const GPU_VARIANTS: [&str; 9] = [
     "solid",
     "quad",
     "rounded",
@@ -41,6 +41,7 @@ const GPU_VARIANTS: [&str; 8] = [
     "shadow_uber",
     "clip",
     "clip_single",
+    "clip_interp",
 ];
 const GPU_OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
 const SCENE_PREFIXES: [&str; 25] = [

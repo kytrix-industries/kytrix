@@ -4110,7 +4110,30 @@ impl Drop for ClipSingleItemReset {
     fn drop(&mut self) {
         crate::perf::gate::set_clip_single_item(true);
         crate::perf::gate::set_clip_precompose(true);
+        crate::perf::gate::set_clip_interp(true);
     }
+}
+
+#[cfg(feature = "perf-probe")]
+fn submit_clip_interp_pixels(
+    renderer: &mut GpuRenderer,
+    scene: &ChunkStore,
+    frame: u32,
+    interp: bool,
+) -> (crate::render::RenderStats, Vec<u8>) {
+    crate::perf::gate::set_clip_precompose(true);
+    crate::perf::gate::set_clip_single_item(true);
+    crate::perf::gate::set_clip_interp(interp);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    submit_buffer_pixels(renderer, buffer, frame)
 }
 
 #[cfg(feature = "perf-probe")]
@@ -4362,6 +4385,40 @@ fn the_single_clip_pso_is_pixel_identical_to_the_chain_pso() {
         assert_eq!(
             single_stats.approximate_clips, 0,
             "场景 {index}：没有近似吸附"
+        );
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_clip_interp_pso_is_pixel_identical_to_the_quad_clip_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = ClipSingleItemReset;
+    for (index, scene) in [
+        nested_rect_clip_scene(),
+        rounded_clip_scene(),
+        axis_cut_rounded_clip_scene(),
+        clipped_rounded_scene(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (fallback_stats, fallback) = submit_clip_interp_pixels(&mut renderer, &scene, 1, false);
+        assert_eq!(
+            fallback_stats.clip_interp_draws, 0,
+            "场景 {index}：关闭插值器时必须回退 quad_clip PSO"
+        );
+        let (interp_stats, interp) = submit_clip_interp_pixels(&mut renderer, &scene, 2, true);
+        assert_eq!(
+            interp_stats.clip_interp_draws, 1,
+            "场景 {index}：单条 clip 的 Quad 批次必须命中 clip 插值器 PSO"
+        );
+        assert_eq!(
+            interp, fallback,
+            "场景 {index}：clip 插值器（ps_quad_clip_interp）与 quad_clip 的像素必须逐字节一致（矩形/圆角/直边切角/嵌套矩形）"
         );
     }
 }

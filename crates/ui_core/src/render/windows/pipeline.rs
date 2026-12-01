@@ -46,6 +46,14 @@ const QUAD_SOLID_VS: &[u8] =
 const QUAD_SOLID_PS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.dxil"));
 const QUAD_CLIP_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip.ps.dxil"));
+const QUAD_CLIP_INTERP_VS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/quad_clip_interp.vs.dxil"
+));
+const QUAD_CLIP_INTERP_PS: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/shaders/quad_clip_interp.ps.dxil"
+));
 const QUAD_ROUNDED_VS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.vs.dxil"));
 const QUAD_ROUNDED_PS: &[u8] =
@@ -93,6 +101,7 @@ pub(crate) struct Pipeline {
     quad_rounded: ID3D12PipelineState,
     quad_shadow: ID3D12PipelineState,
     quad_clip: ID3D12PipelineState,
+    quad_clip_interp: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
     layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
@@ -107,6 +116,8 @@ impl Pipeline {
         let quad_solid_vs = shader(QUAD_SOLID_VS, "quad_solid.vs.dxil")?;
         let quad_solid_ps = shader(QUAD_SOLID_PS, "quad_solid.ps.dxil")?;
         let quad_clip_ps = shader(QUAD_CLIP_PS, "quad_clip.ps.dxil")?;
+        let quad_clip_interp_vs = shader(QUAD_CLIP_INTERP_VS, "quad_clip_interp.vs.dxil")?;
+        let quad_clip_interp_ps = shader(QUAD_CLIP_INTERP_PS, "quad_clip_interp.ps.dxil")?;
         let quad_rounded_vs = shader(QUAD_ROUNDED_VS, "quad_rounded.vs.dxil")?;
         let quad_rounded_ps = shader(QUAD_ROUNDED_PS, "quad_rounded.ps.dxil")?;
         let quad_shadow_vs = shader(QUAD_SHADOW_VS, "quad_shadow.vs.dxil")?;
@@ -183,6 +194,16 @@ impl Pipeline {
                 None,
             )
         }?;
+        let quad_clip_interp = unsafe {
+            create_pipeline_state(
+                device,
+                &root_signature,
+                quad_clip_interp_vs,
+                quad_clip_interp_ps,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                None,
+            )
+        }?;
         let layer = unsafe {
             create_pipeline_state(
                 device,
@@ -239,6 +260,7 @@ impl Pipeline {
             quad_rounded,
             quad_shadow,
             quad_clip,
+            quad_clip_interp,
             quad_run,
             layer,
             geometry_ui,
@@ -269,6 +291,10 @@ impl Pipeline {
 
     pub(crate) fn quad_clip(&self) -> &ID3D12PipelineState {
         &self.quad_clip
+    }
+
+    pub(crate) fn quad_clip_interp(&self) -> &ID3D12PipelineState {
+        &self.quad_clip_interp
     }
 
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
@@ -1138,6 +1164,8 @@ mod tests {
         let _ = pipeline.quad_solid();
         let _ = pipeline.quad_rounded();
         let _ = pipeline.quad_shadow();
+        let _ = pipeline.quad_clip();
+        let _ = pipeline.quad_clip_interp();
         let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
     }

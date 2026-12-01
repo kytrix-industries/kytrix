@@ -8,6 +8,8 @@ static SHADOW_FAST_PATH: AtomicBool = AtomicBool::new(true);
 
 static CLIP_SINGLE_ITEM: AtomicBool = AtomicBool::new(true);
 
+static CLIP_INTERP: AtomicBool = AtomicBool::new(true);
+
 static CLIP_PRECOMPOSE: AtomicBool = AtomicBool::new(true);
 
 static CLIP_TABLE_RESET: AtomicBool = AtomicBool::new(false);
@@ -42,6 +44,14 @@ pub fn set_clip_single_item(enabled: bool) {
 
 pub(crate) fn clip_single_item() -> bool {
     CLIP_SINGLE_ITEM.load(Ordering::Relaxed)
+}
+
+pub fn set_clip_interp(enabled: bool) {
+    CLIP_INTERP.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn clip_interp_fast_path() -> bool {
+    CLIP_INTERP.load(Ordering::Relaxed)
 }
 
 pub fn set_clip_precompose(enabled: bool) {
