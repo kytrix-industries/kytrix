@@ -191,11 +191,22 @@ impl FrameIndex {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentFlip {
+    pub at: Instant,
+    pub present_count: u32,
+    pub present_refresh_count: u32,
+    pub sync_refresh_count: u32,
+    pub sync_qpc_time: i64,
+    pub sync_gpu_time: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FramePresentation {
     pub index: FrameIndex,
     pub published_at: Instant,
     pub completed_at: Instant,
     pub presented_at: Option<Instant>,
+    pub flip: Option<PresentFlip>,
     pub latency: Duration,
 }
 
@@ -258,6 +269,7 @@ pub struct Window {
     canvas_text_pending_frames: u8,
     canvas_text_skip_frames: u8,
     frame_budget: frame_budget::FrameBudget,
+    input_frame_pending: bool,
     scheduler: FrameScheduler,
     composer: Option<WindowComposer>,
     pending_delta: Option<SceneDelta>,
@@ -349,6 +361,7 @@ impl Window {
             dpi_epoch: 0,
             scroll_epoch: 0,
             frame_budget: frame_budget::FrameBudget::default(),
+            input_frame_pending: false,
             scheduler: FrameScheduler::new(),
             composer: Some(WindowComposer::new()),
             pending_delta: None,
@@ -440,6 +453,16 @@ impl Window {
             let _ = self.presentation.pop_front();
         }
         self.presentation.push_back(presentation);
+    }
+
+    pub(crate) fn note_frame_flip(&mut self, index: FrameIndex, flip: PresentFlip) {
+        if let Some(entry) = self
+            .presentation
+            .iter_mut()
+            .find(|entry| entry.index == index)
+        {
+            entry.flip = Some(flip);
+        }
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -643,6 +666,12 @@ impl Window {
     }
     pub(crate) fn frame_budget_admits(&self, now: std::time::Instant, forced: bool) -> bool {
         self.frame_budget.admits(now, forced)
+    }
+    pub(crate) fn note_input_frame_pending(&mut self) {
+        self.input_frame_pending = true;
+    }
+    pub(crate) fn take_input_frame_pending(&mut self) -> bool {
+        core::mem::take(&mut self.input_frame_pending)
     }
     pub(crate) fn note_frame_start(&mut self, now: std::time::Instant) {
         self.frame_budget.note_start(now);

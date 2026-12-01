@@ -312,11 +312,27 @@ pub(crate) fn has_compositor_ticket(window: &Window) -> bool {
 }
 
 pub(crate) fn poll_renderer(window: &mut Window) -> Result<(), EngineError> {
-    let Some(renderer) = window.renderer.as_mut() else {
-        return Ok(());
+    #[cfg(target_os = "windows")]
+    let (feedback, flips) = {
+        let Some(renderer) = window.renderer.as_mut() else {
+            return Ok(());
+        };
+        let feedback = renderer.poll()?;
+        let flips = renderer.take_frame_flips();
+        (feedback, flips)
     };
-    let feedback = renderer.poll()?;
+    #[cfg(not(target_os = "windows"))]
+    let feedback = {
+        let Some(renderer) = window.renderer.as_mut() else {
+            return Ok(());
+        };
+        renderer.poll()?
+    };
     let Some(feedback) = feedback else {
+        #[cfg(target_os = "windows")]
+        for (index, flip) in flips {
+            window.note_frame_flip(index, flip);
+        }
         return Ok(());
     };
     let published_at = feedback
@@ -328,6 +344,7 @@ pub(crate) fn poll_renderer(window: &mut Window) -> Result<(), EngineError> {
         published_at,
         completed_at: feedback.completed_at,
         presented_at: feedback.presented_at,
+        flip: None,
         latency: feedback.latency,
     };
     #[cfg(feature = "test-support")]
@@ -337,6 +354,10 @@ pub(crate) fn poll_renderer(window: &mut Window) -> Result<(), EngineError> {
         record.presented_latency = presentation.publish_to_presented();
     }
     window.note_frame_presentation(presentation);
+    #[cfg(target_os = "windows")]
+    for (index, flip) in flips {
+        window.note_frame_flip(index, flip);
+    }
 
     #[cfg(feature = "hud")]
     super::record::note_completed_frame(window, &feedback);

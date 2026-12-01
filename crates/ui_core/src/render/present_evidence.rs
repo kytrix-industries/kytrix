@@ -155,16 +155,29 @@ pub(crate) fn refresh_period_qpc(
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn presented_qpc_from_frame_statistics(
-    sync_refresh_count: u32,
+const MAX_FLIP_FRAMES_BACK: u32 = 480;
+
+#[cfg(any(windows, test))]
+pub(crate) fn presented_qpc_for_present(
+    present_id: u32,
+    present_count: u32,
     present_refresh_count: u32,
+    sync_refresh_count: u32,
     sync_qpc_time: i64,
     period_qpc: Option<i64>,
 ) -> Option<i64> {
-    let lag = sync_refresh_count.checked_sub(present_refresh_count)?;
-    let offset = match (lag, period_qpc) {
+    if present_id == 0 || present_count == 0 || sync_qpc_time <= 0 {
+        return None;
+    }
+    let frames_back = present_count
+        .checked_sub(present_id)?
+        .checked_add(sync_refresh_count.checked_sub(present_refresh_count)?)?;
+    if frames_back > MAX_FLIP_FRAMES_BACK {
+        return None;
+    }
+    let offset = match (frames_back, period_qpc) {
         (0, _) => 0,
-        (_, Some(period)) if period > 0 => i64::from(lag).checked_mul(period)?,
+        (frames, Some(period)) if period > 0 => i64::from(frames).checked_mul(period)?,
         _ => return None,
     };
     let presented = sync_qpc_time.checked_sub(offset)?;
@@ -434,8 +447,8 @@ mod tests {
     use super::{
         CLOCK_MONOTONIC, CLOCK_REALTIME, FeedbackQueue, IDLE_GRACE, MAX_PRESENTATION_EVENTS,
         MAX_TARGET_LEAD, PacingGate, PresentationInbox, PresentationOutcome, clamp_presented_at,
-        pacing_work, presentation_instant, presented_event_instant,
-        presented_qpc_from_frame_statistics, qpc_instant, refresh_period_qpc,
+        pacing_work, presentation_instant, presented_event_instant, presented_qpc_for_present,
+        qpc_instant, refresh_period_qpc,
     };
     use crate::{render::RenderStats, window::FrameIndex};
 
@@ -896,23 +909,37 @@ mod tests {
     }
 
     #[test]
-    fn frame_statistics_yield_the_presentation_lower_bound() {
+    fn frame_statistics_map_a_present_id_onto_its_vsync_timestamp() {
         const PERIOD: i64 = 166_667;
         assert_eq!(
-            presented_qpc_from_frame_statistics(500, 500, 9_000_000, None),
+            presented_qpc_for_present(500, 500, 500, 500, 9_000_000, None),
             Some(9_000_000)
         );
         assert_eq!(
-            presented_qpc_from_frame_statistics(500, 498, 9_000_000, Some(PERIOD)),
+            presented_qpc_for_present(500, 500, 498, 500, 9_000_000, Some(PERIOD)),
             Some(9_000_000 - 2 * PERIOD)
         );
-        assert!(presented_qpc_from_frame_statistics(498, 500, 9_000_000, None).is_none());
-        assert!(presented_qpc_from_frame_statistics(500, 498, 9_000_000, None).is_none());
-        assert!(presented_qpc_from_frame_statistics(500, 498, 9_000_000, Some(0)).is_none());
-        assert!(
-            presented_qpc_from_frame_statistics(500, 498, i64::MIN + 1, Some(PERIOD)).is_none()
+        assert_eq!(
+            presented_qpc_for_present(498, 500, 500, 500, 9_000_000, Some(PERIOD)),
+            Some(9_000_000 - 2 * PERIOD),
+            "更早的 present id 必须回退相应 vsync 数（统计只会前进，旧帧仍可定位）"
         );
-        assert!(presented_qpc_from_frame_statistics(2, 0, 1, Some(PERIOD)).is_none());
+        assert!(
+            presented_qpc_for_present(501, 500, 500, 500, 9_000_000, Some(PERIOD)).is_none(),
+            "尚未被统计覆盖的 present id 不能映射（那是未来时刻）"
+        );
+        assert!(presented_qpc_for_present(500, 500, 498, 500, 9_000_000, None).is_none());
+        assert!(presented_qpc_for_present(500, 500, 498, 500, 9_000_000, Some(0)).is_none());
+        assert!(
+            presented_qpc_for_present(500, 500, 498, 500, i64::MIN + 1, Some(PERIOD)).is_none()
+        );
+        assert!(presented_qpc_for_present(0, 500, 500, 500, 9_000_000, Some(PERIOD)).is_none());
+        assert!(presented_qpc_for_present(500, 0, 0, 0, 9_000_000, None).is_none());
+        assert!(
+            presented_qpc_for_present(1, 500, 500, 500, 9_000_000, Some(PERIOD)).is_none(),
+            "回退超过 480 帧的统计不可信"
+        );
+        assert!(presented_qpc_for_present(500, 500, 501, 500, 9_000_000, Some(PERIOD)).is_none());
     }
 
     #[test]
@@ -1116,6 +1143,7 @@ mod tests {
             published_at: published,
             completed_at: completed,
             presented_at: None,
+            flip: None,
             latency: Duration::from_millis(2),
         });
         let early = completed

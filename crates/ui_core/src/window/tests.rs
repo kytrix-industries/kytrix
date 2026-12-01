@@ -1,8 +1,8 @@
 #[cfg(windows)]
 use super::frame::surface_change_plan;
 use super::{
-    Decorations, FrameIndex, FrameOutcome, FramePresentation, Window, WindowId, WindowOptions,
-    WindowState, frame::frame_reaches_gpu, surface::covering_surface,
+    Decorations, FrameIndex, FrameOutcome, FramePresentation, PresentFlip, Window, WindowId,
+    WindowOptions, WindowState, frame::frame_reaches_gpu, surface::covering_surface,
 };
 use crate::{
     app::App,
@@ -946,6 +946,7 @@ fn frame_presentations_are_recorded_and_bounded() {
             published_at: base,
             completed_at: base + std::time::Duration::from_millis(1),
             presented_at: Some(base + std::time::Duration::from_millis(3)),
+            flip: None,
             latency: std::time::Duration::from_millis(1),
         });
     }
@@ -981,6 +982,47 @@ fn frame_presentations_are_recorded_and_bounded() {
             .recent_frame_presentations()
             .all(|presentation| presentation.index.get() != 1),
         "被历史挤掉的帧不会被复活"
+    );
+}
+
+#[test]
+fn a_late_flip_evidence_updates_the_presentation_of_its_frame() {
+    let mut window = window();
+    let base = std::time::Instant::now();
+    window.note_frame_presentation(FramePresentation {
+        index: FrameIndex::from_raw(1),
+        published_at: base,
+        completed_at: base + std::time::Duration::from_millis(1),
+        presented_at: None,
+        flip: None,
+        latency: std::time::Duration::from_millis(1),
+    });
+    let flip = PresentFlip {
+        at: base + std::time::Duration::from_millis(20),
+        present_count: 777,
+        present_refresh_count: 12_000,
+        sync_refresh_count: 12_000,
+        sync_qpc_time: 9_000_000,
+        sync_gpu_time: 8_500_000,
+    };
+    window.note_frame_flip(FrameIndex::from_raw(1), flip);
+    assert_eq!(
+        window.last_frame_presentation().expect("本帧").flip,
+        Some(flip),
+        "flip 探针到达后必须补写同一帧的上屏证据"
+    );
+    window.note_frame_flip(
+        FrameIndex::from_raw(2),
+        PresentFlip {
+            present_count: 778,
+            ..flip
+        },
+    );
+    assert!(
+        window
+            .recent_frame_presentations()
+            .all(|presentation| presentation.index.get() != 2),
+        "没有对应呈现记录的 flip 不得凭空造一帧"
     );
 }
 

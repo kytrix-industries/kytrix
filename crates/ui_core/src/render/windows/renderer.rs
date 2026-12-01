@@ -50,8 +50,7 @@ use crate::{
         compositor::{FramePlan, Plan},
         frame::{FrameFeedback, FrameRequest, FrameSink, LatestFrame, MAX_FRAMES_IN_FLIGHT},
         present_evidence::{
-            clamp_presented_at, presented_qpc_from_frame_statistics, qpc_instant,
-            refresh_period_qpc,
+            clamp_presented_at, presented_qpc_for_present, qpc_instant, refresh_period_qpc,
         },
         timer::GpuTimerSample,
         windows::{
@@ -62,7 +61,7 @@ use crate::{
             queue::WaitOutcome,
         },
     },
-    window::FrameIndex,
+    window::{FrameIndex, PresentFlip},
 };
 
 pub(crate) struct Renderer {
@@ -123,6 +122,13 @@ impl Renderer {
         match &self.target {
             RenderTarget::Offscreen(_) => false,
             RenderTarget::Window(window) => window.take_composition_pending(),
+        }
+    }
+
+    pub(crate) fn take_frame_flips(&self) -> Vec<(FrameIndex, PresentFlip)> {
+        match &self.target {
+            RenderTarget::Offscreen(_) => Vec::new(),
+            RenderTarget::Window(window) => window.take_flips(),
         }
     }
 
@@ -411,6 +417,7 @@ impl WindowRenderer {
             composition_rebuild: AtomicBool::new(false),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             atlas_participating: AtomicBool::new(true),
+            flips: Mutex::new(VecDeque::new()),
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -470,6 +477,10 @@ impl WindowRenderer {
 
     fn set_background_color(&self, rgba: [f32; 4]) {
         self.shared.set_background(rgba);
+    }
+
+    fn take_flips(&self) -> Vec<(FrameIndex, PresentFlip)> {
+        self.shared.take_flips()
     }
 
     fn poll(&mut self) -> Result<Option<FrameFeedback>, EngineError> {
@@ -575,6 +586,7 @@ struct Shared {
     composition_rebuild: AtomicBool,
     atlas_pending: [AtomicU32; 3],
     atlas_participating: AtomicBool,
+    flips: Mutex<VecDeque<(FrameIndex, PresentFlip)>>,
 }
 
 unsafe impl Send for Shared {}
@@ -681,6 +693,25 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn publish_flip(&self, index: FrameIndex, flip: PresentFlip) {
+        let mut flips = self
+            .flips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if flips.len() >= MAX_PENDING_FLIPS {
+            let _ = flips.pop_front();
+        }
+        flips.push_back((index, flip));
+    }
+
+    fn take_flips(&self) -> Vec<(FrameIndex, PresentFlip)> {
+        let mut flips = self
+            .flips
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        flips.drain(..).collect()
     }
 
     fn wake(&self) {
@@ -896,6 +927,36 @@ struct FrameStatisticsClock {
     warned: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PresentSample {
+    stats: DXGI_FRAME_STATISTICS,
+    latest: Option<Instant>,
+    period_qpc: Option<i64>,
+    anchor_qpc: i64,
+    anchor: Instant,
+    frequency: i64,
+}
+
+impl PresentSample {
+    fn flip_instant(&self, present_id: u32) -> Option<Instant> {
+        let qpc = presented_qpc_for_present(
+            present_id,
+            self.stats.PresentCount,
+            self.stats.PresentRefreshCount,
+            self.stats.SyncRefreshCount,
+            self.stats.SyncQPCTime,
+            self.period_qpc,
+        )?;
+        qpc_instant(
+            qpc,
+            self.anchor_qpc,
+            self.anchor,
+            Instant::now(),
+            self.frequency,
+        )
+    }
+}
+
 impl FrameStatisticsClock {
     fn new() -> Self {
         let mut frequency = 0i64;
@@ -922,7 +983,7 @@ impl FrameStatisticsClock {
         Some(*self.anchor.get_or_init(|| anchor))
     }
 
-    fn observe(&mut self, stats: Option<DXGI_FRAME_STATISTICS>) -> Option<Instant> {
+    fn observe(&mut self, stats: Option<DXGI_FRAME_STATISTICS>) -> Option<PresentSample> {
         let Some(stats) = stats else {
             self.failures = self.failures.saturating_add(1);
             self.warn_if_unavailable();
@@ -936,20 +997,17 @@ impl FrameStatisticsClock {
             self.period_qpc = Some(period);
         }
         self.last_sync = Some(current);
-        let presented_qpc = presented_qpc_from_frame_statistics(
-            stats.SyncRefreshCount,
-            stats.PresentRefreshCount,
-            stats.SyncQPCTime,
-            self.period_qpc,
-        )?;
         let (anchor_qpc, anchor) = self.anchor()?;
-        qpc_instant(
-            presented_qpc,
+        let mut sample = PresentSample {
+            stats,
+            latest: None,
+            period_qpc: self.period_qpc,
             anchor_qpc,
             anchor,
-            Instant::now(),
-            self.frequency,
-        )
+            frequency: self.frequency,
+        };
+        sample.latest = sample.flip_instant(stats.PresentCount);
+        Some(sample)
     }
 
     fn warn_if_unavailable(&mut self) {
@@ -962,6 +1020,67 @@ impl FrameStatisticsClock {
              FrameFeedback::presented_at stays None (no fabricated timestamps)"
         );
     }
+}
+
+struct FlipAwaiter {
+    index: FrameIndex,
+    present_count: u32,
+    published_at: Instant,
+    requested_at: Instant,
+}
+
+fn publish_frame_flips(
+    awaiting: &mut VecDeque<FlipAwaiter>,
+    sample: Option<PresentSample>,
+    shared: &Shared,
+) {
+    if let Some(sample) = sample {
+        for _ in 0..awaiting.len() {
+            let Some(front) = awaiting.front() else {
+                break;
+            };
+            if front.present_count > sample.stats.PresentCount {
+                break;
+            }
+            let Some(at) = sample.flip_instant(front.present_count) else {
+                break;
+            };
+            let front = awaiting.pop_front().expect("front was checked above");
+            if at < front.published_at {
+                continue;
+            }
+            shared.publish_flip(
+                front.index,
+                PresentFlip {
+                    at,
+                    present_count: front.present_count,
+                    present_refresh_count: sample.stats.PresentRefreshCount,
+                    sync_refresh_count: sample.stats.SyncRefreshCount,
+                    sync_qpc_time: sample.stats.SyncQPCTime,
+                    sync_gpu_time: sample.stats.SyncGPUTime,
+                },
+            );
+        }
+    }
+    let now = Instant::now();
+    while awaiting.front().is_some_and(|front| {
+        now.saturating_duration_since(front.requested_at) > PRESENT_FLIP_TIMEOUT
+    }) {
+        let _ = awaiting.pop_front();
+    }
+}
+
+fn resolve_frame_flips(
+    renderer: &GpuRenderer,
+    statistics: &mut FrameStatisticsClock,
+    awaiting: &mut VecDeque<FlipAwaiter>,
+    shared: &Shared,
+) {
+    if awaiting.is_empty() {
+        return;
+    }
+    let sample = statistics.observe(renderer.frame_statistics());
+    publish_frame_flips(awaiting, sample, shared);
 }
 
 fn device_lost_for_boundary(renderer: Option<&GpuRenderer>) -> bool {
@@ -1167,8 +1286,10 @@ fn run_gpu_loop(
     let mut display_recovery = DisplayRecovery::new();
     let mut force_present = false;
     let mut statistics = FrameStatisticsClock::new();
+    let mut awaiting_flips: VecDeque<FlipAwaiter> = VecDeque::new();
     loop {
         drain_completed(renderer, shared, submitted, &mut statistics);
+        resolve_frame_flips(renderer, &mut statistics, &mut awaiting_flips, shared);
         if shared.shutdown_requested() {
             return Ok(());
         }
@@ -1199,7 +1320,11 @@ fn run_gpu_loop(
             continue;
         }
         if !shared.has_pending_frame() {
-            wait_for_work_or_completion(shared, None)?;
+            if awaiting_flips.is_empty() {
+                wait_for_work_or_completion(shared, None)?;
+            } else {
+                wait_for_work_or_completion(shared, Some(PRESENT_FLIP_POLL))?;
+            }
             continue;
         }
         force_present = false;
@@ -1253,23 +1378,33 @@ fn run_gpu_loop(
                 break;
             }
             match renderer.submit_frame(&request, &mut frame, slot, replace) {
-                Ok((stats, samples)) => {
+                Ok(submission) => {
                     for (index, awaiting) in atlas_awaiting.iter_mut().enumerate() {
                         if std::mem::take(awaiting) {
                             shared.atlas_uploaded(crate::paint::atlas::ATLAS_KINDS[index]);
                         }
                     }
-                    let presented = statistics.observe(renderer.frame_statistics());
+                    let sample = statistics.observe(renderer.frame_statistics());
+                    let presented = sample.and_then(|sample| sample.latest);
                     submitted.push_back(SubmittedFrame {
                         index: request.index,
-                        stats,
-                        samples,
+                        stats: submission.stats,
+                        samples: submission.samples,
                         published_at: request.published_at,
                         presented,
                         signal_value: slot.signal_value,
                         slot: slot.index,
                         surface: request.surface,
                     });
+                    if let Some(present_count) = submission.present_count {
+                        awaiting_flips.push_back(FlipAwaiter {
+                            index: request.index,
+                            present_count,
+                            published_at: request.published_at,
+                            requested_at: Instant::now(),
+                        });
+                    }
+                    publish_frame_flips(&mut awaiting_flips, sample, shared);
                     renderer.set_completion_event(slot.signal_value, shared.completion)?;
                     break;
                 }
@@ -1324,7 +1459,9 @@ fn drain_completed(
         let completed_at = Instant::now();
         let mut presented = frame.presented;
         if submitted.is_empty()
-            && let Some(refreshed) = statistics.observe(renderer.frame_statistics())
+            && let Some(refreshed) = statistics
+                .observe(renderer.frame_statistics())
+                .and_then(|sample| sample.latest)
         {
             presented = Some(presented.map_or(refreshed, |known| known.max(refreshed)));
         }
@@ -1431,6 +1568,9 @@ const DISPLAY_REBUILD_ATTEMPTS: u32 = 5;
 const DISPLAY_REBUILD_BACKOFF: Duration = Duration::from_millis(200);
 const RESIZE_ATTEMPTS: u32 = 2;
 const FULL_RECORD_ATTEMPTS: u32 = 1;
+const MAX_PENDING_FLIPS: usize = 32;
+const PRESENT_FLIP_TIMEOUT: Duration = Duration::from_millis(400);
+const PRESENT_FLIP_POLL: Duration = Duration::from_millis(4);
 
 const JOIN_TIMEOUT_MS: u32 = 250;
 const JOIN_HANG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1501,9 +1641,12 @@ fn unpack_size(packed: u64) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        },
     };
 
     use smol_str::SmolStr;
@@ -1728,6 +1871,7 @@ mod tests {
             composition_rebuild: AtomicBool::new(false),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             atlas_participating: AtomicBool::new(true),
+            flips: Mutex::new(VecDeque::new()),
         })
     }
 

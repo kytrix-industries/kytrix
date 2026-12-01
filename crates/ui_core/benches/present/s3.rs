@@ -22,7 +22,7 @@ use ui_core::{
         style_builder::StyleBuilder,
     },
     text::{TextStylePatch, TextWrap},
-    window::{FramePresentation, WindowId, WindowOptions},
+    window::{FramePresentation, PresentFlip, WindowId, WindowOptions},
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 
@@ -37,7 +37,7 @@ const FALLBACK_PERIOD_NS: u128 = 16_666_667;
 const WAKE_INTERVAL: Duration = Duration::from_millis(1);
 const PRESENT_POLL: Duration = Duration::from_millis(1);
 const SAMPLE_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_UNMEASURED: u32 = 64;
+const DWM_FLUSH_DIAGNOSTIC_FRAMES: u64 = 8;
 const HZ_60_BUCKET: (f32, f32) = (55.0, 65.0);
 const HZ_120_BUCKET: (f32, f32) = (110.0, 130.0);
 const EXIT_OK: i32 = 0;
@@ -166,15 +166,14 @@ impl EventKind {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Sample {
-    total_ns: u64,
+    flip_ns: u64,
     lower_ns: u64,
     submit_ns: u64,
     publish_ns: u64,
     gpu_ns: u64,
-    flush_ns: u64,
+    flip_lag_ns: u64,
     phase_ns: u64,
     wall_ns: u64,
-    input_frame: bool,
 }
 
 struct Run {
@@ -224,6 +223,8 @@ struct Pending {
     recorded: bool,
     deferrals_before: u64,
     phase_ns: u64,
+    dwm_ns: Option<u64>,
+    presentation_seen: bool,
 }
 
 struct Driver {
@@ -240,10 +241,15 @@ struct Driver {
     finished: bool,
     skip_reason: Option<String>,
     failure: Option<String>,
-    unmeasured: u32,
+    resolved_flips: u64,
+    lower_missing: u64,
     discarded: u32,
     deferrals: u64,
     late_presentations: u64,
+    present_count_gaps: u64,
+    last_present_count: Option<u32>,
+    flushes: u64,
+    flush_diagnostics: Vec<u64>,
 }
 
 impl Driver {
@@ -265,10 +271,15 @@ impl Driver {
             finished: false,
             skip_reason: None,
             failure: None,
-            unmeasured: 0,
+            resolved_flips: 0,
+            lower_missing: 0,
             discarded: 0,
             deferrals: 0,
             late_presentations: 0,
+            present_count_gaps: 0,
+            last_present_count: None,
+            flushes: 0,
+            flush_diagnostics: Vec::new(),
         }
     }
 
@@ -324,9 +335,23 @@ impl Driver {
                     .pending
                     .as_ref()
                     .map_or(0, |pending| pending.expect_index);
-                self.failure = Some(format!(
-                    "注入帧 FrameIndex={expect} 在 {SAMPLE_TIMEOUT:?} 内没有 present 完成回执（swapchain 未推进 / 窗口被遮挡 / present 被跳过）"
-                ));
+                let seen = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.presentation_seen);
+                if self.resolved_flips == 0 {
+                    self.skip_reason = Some(format!(
+                        "第一帧 FrameIndex={expect} 在 {SAMPLE_TIMEOUT:?} 内没有拿到 flip 完成证据（GetLastPresentCount 与 DXGI GetFrameStatistics 的 PresentCount/SyncQPCTime 无法关联该帧上屏）⇒ 没有可信的 flip 上屏时间戳，S3 不测（不得伪造）"
+                    ));
+                } else if seen {
+                    self.failure = Some(format!(
+                        "注入帧 FrameIndex={expect} 的 present 回执已到，但 {SAMPLE_TIMEOUT:?} 内没有 flip 完成证据（PresentCount/SyncQPCTime 未确认上屏：DWM 合成停顿 / 该帧被丢弃）"
+                    ));
+                } else {
+                    self.failure = Some(format!(
+                        "注入帧 FrameIndex={expect} 在 {SAMPLE_TIMEOUT:?} 内没有 present 回执（swapchain 未推进 / 该帧没有可发布的像素 / 窗口被遮挡）"
+                    ));
+                }
                 self.finish(app);
                 return;
             }
@@ -371,10 +396,6 @@ impl Driver {
             deadline = deadline.max(floor);
         }
         sleep_until(deadline);
-        let phase_ns =
-            u64::try_from((deadline.saturating_duration_since(anchor)).as_nanos() % self.period_ns)
-                .unwrap_or(0);
-        let _ = phase_ns;
         let deferrals_before = app.frame_budget_deferrals(self.window);
         let expect_index = app
             .frame_index(self.window)
@@ -391,53 +412,85 @@ impl Driver {
                 injected_at.saturating_duration_since(anchor).as_nanos() % self.period_ns,
             )
             .unwrap_or(0),
+            dwm_ns: None,
+            presentation_seen: false,
         });
         app.request_frame_hook();
     }
 
-    fn observe(&mut self, app: &mut App, pending: Pending, presentation: FramePresentation) {
-        self.pending = None;
+    fn observe(&mut self, app: &mut App, mut pending: Pending, presentation: FramePresentation) {
         if presentation.index.get() > pending.expect_index {
             self.late_presentations = self.late_presentations.saturating_add(1);
         }
-        let deferrals = app.frame_budget_deferrals(self.window);
-        let deferral_delta = deferrals.saturating_sub(pending.deferrals_before);
-        self.deferrals = self.deferrals.saturating_add(deferral_delta);
-        let Some(presented_at) = presentation.presented_at else {
-            self.unmeasured = self.unmeasured.saturating_add(1);
-            if self.unmeasured >= MAX_UNMEASURED {
-                self.skip_reason = Some(format!(
-                    "连续 {MAX_UNMEASURED} 帧的 FramePresentation.presented_at 都是 None（IDXGISwapChain::GetFrameStatistics 不可用）⇒ 没有可信的上屏时间戳，S3 不测（不得伪造）"
-                ));
-                self.finish(app);
-            }
+        pending.presentation_seen = true;
+        if pending.dwm_ns.is_none()
+            && !pending.recorded
+            && self.flushes < DWM_FLUSH_DIAGNOSTIC_FRAMES
+        {
+            self.flushes = self.flushes.saturating_add(1);
+            let _ = unsafe { DwmFlush() };
+            let shown_at = Instant::now();
+            let dwm_ns = nanos(shown_at.saturating_duration_since(pending.injected_at));
+            self.flush_diagnostics.push(dwm_ns);
+            pending.dwm_ns = Some(dwm_ns);
+        }
+        let Some(flip) = presentation.flip else {
+            self.pending = Some(pending);
+            std::thread::sleep(PRESENT_POLL);
+            app.request_frame_hook();
             return;
         };
-        if !pending.recorded {
-            self.anchor = Some(presented_at);
-            return;
+        self.pending = None;
+        self.resolved_flips = self.resolved_flips.saturating_add(1);
+        self.finalize(app, pending, presentation, flip);
+    }
+
+    fn finalize(
+        &mut self,
+        app: &mut App,
+        pending: Pending,
+        presentation: FramePresentation,
+        flip: PresentFlip,
+    ) {
+        let deferrals = app.frame_budget_deferrals(self.window);
+        self.deferrals = self
+            .deferrals
+            .saturating_add(deferrals.saturating_sub(pending.deferrals_before));
+        if let Some(previous) = self.last_present_count
+            && flip.present_count != previous.wrapping_add(1)
+        {
+            self.present_count_gaps = self.present_count_gaps.saturating_add(1);
         }
+        self.last_present_count = Some(flip.present_count);
         let profile = app
             .window(self.window)
             .and_then(|window| window.frame_profile_at(presentation.index));
-        let submit_ns = profile.map_or(0, |profile| profile.input_submit_ns);
         let input_frame = profile.is_some_and(|profile| profile.input_events > 0);
-        let polluted = !input_frame;
+        let submit_ns = profile.map_or(0, |profile| profile.input_submit_ns);
+        if !pending.recorded {
+            self.anchor = Some(flip.at);
+            return;
+        }
+        let flip_ns = nanos(flip.at.saturating_duration_since(pending.injected_at));
+        let lower_ns = presentation.presented_at.map_or(0, |at| {
+            nanos(at.saturating_duration_since(pending.injected_at))
+        });
+        if presentation.presented_at.is_none() {
+            self.lower_missing = self.lower_missing.saturating_add(1);
+        }
         let run_index = self.run_index;
         let mut finish_after = false;
         if let Some(run) = self.runs.get_mut(run_index) {
-            if polluted {
+            if !input_frame {
                 run.discarded = run.discarded.saturating_add(1);
                 self.discarded = self.discarded.saturating_add(1);
-                self.anchor = Some(presented_at);
+                self.anchor = Some(flip.at);
                 return;
             }
-            let _ = unsafe { DwmFlush() };
-            let shown_at = Instant::now();
             if run.samples.len() < run.target {
                 run.samples.push(Sample {
-                    total_ns: nanos(shown_at.saturating_duration_since(pending.injected_at)),
-                    lower_ns: nanos(presented_at.saturating_duration_since(pending.injected_at)),
+                    flip_ns,
+                    lower_ns,
                     submit_ns,
                     publish_ns: nanos(
                         presentation
@@ -449,16 +502,17 @@ impl Driver {
                             .completed_at
                             .saturating_duration_since(presentation.published_at),
                     ),
-                    flush_ns: nanos(shown_at.saturating_duration_since(presentation.completed_at)),
+                    flip_lag_ns: nanos(
+                        flip.at.saturating_duration_since(presentation.completed_at),
+                    ),
                     phase_ns: pending.phase_ns,
                     wall_ns: self.last_observe.map_or(0, |at: Instant| {
                         nanos(pending.injected_at.saturating_duration_since(at))
                     }),
-                    input_frame,
                 });
             }
             finish_after = run.samples.len() >= run.target;
-            self.anchor = Some(shown_at);
+            self.anchor = Some(flip.at);
             self.last_observe = Some(Instant::now());
         }
         if finish_after {
@@ -479,10 +533,10 @@ impl Driver {
 
     fn print_header(&self) {
         println!(
-            "# 口径: S3 = 注入时间戳 → 上屏时刻；真实窗口 + DComp flip swapchain（waitable + SetMaximumFrameLatency(1)），上屏时刻 = 该帧 Present1 完成后的 DwmFlush 返回（DWM 合成/vsync 边界，上界，误差 <1 合成周期）；DXGI frame statistics 的 presented_at 作为下界同时报告"
+            "# 口径: S3 = 注入时间戳 → flip 上屏时刻；真实窗口 + DComp flip swapchain（waitable + SetMaximumFrameLatency(1)）。上屏时刻 = Present1 之后 GetLastPresentCount 给出该帧 present id，再由 DXGI_FRAME_STATISTICS 的 (PresentCount, PresentRefreshCount)/(SyncRefreshCount, SyncQPCTime) 把该 present id 映射到物理 vsync 的 QPC 时间（经 QueryPerformanceCounter 锚点换算成 Instant）；DwmFlush 只作为上界诊断在 warmup 帧采样（逐帧 flush 自己会改变 DWM 合成相位、污染被测路径），DXGI presented_at 只保留下界诊断"
         );
         println!(
-            "# 相位: 以最近一次真实上屏锚点（DwmFlush 返回的 DWM 合成边界）为基准，{PHASE_STEPS} 等分 vsync 周期扫描注入相位；两次注入间隔 >= 2 个 vsync 周期，使每次注入都面对已排空 1-deep 的 present 管线（frame latency 1 + waitable），避免自身饱和把样本折叠成 2 个 vsync"
+            "# 相位: 以最近一帧的真实 flip 时刻为锚点，{PHASE_STEPS} 等分 vsync 周期扫描注入相位；两次注入间隔 >= 2 个 vsync 周期，使每次注入都面对已排空 1-deep 的 present 管线（frame latency 1 + waitable），避免自身饱和把样本折叠成 2 个 vsync"
         );
         println!(
             "# 刷新率: measured_hz={} period={}；60 Hz 档由 xtask 判断 p95<=16.7ms / p99<=33ms",
@@ -522,76 +576,84 @@ impl Driver {
 
     fn print_runs(&self) {
         println!(
-            "# 丢弃样本: {discarded}（该帧 FrameProfile 没有 input_events ⇒ 帧预算 pacing 折叠了输入帧，该样本不代表一次干净输入） 累计 deferrals={} unmeasured={} late_presentations={}",
+            "# 丢弃样本: {discarded}（该帧 FrameProfile 没有 input_events ⇒ 输入帧被 pacing 推迟或折叠，该样本不代表一次干净输入） 累计 deferrals={} resolved_flips={} lower_missing={} late_presentations={} present_count_gaps={}",
             self.deferrals,
-            self.unmeasured,
+            self.resolved_flips,
+            self.lower_missing,
             self.late_presentations,
+            self.present_count_gaps,
             discarded = self.discarded,
         );
+        if !self.flush_diagnostics.is_empty() {
+            let flushes = sorted(self.flush_diagnostics.iter().copied());
+            println!(
+                "# DwmFlush 上界诊断(仅 warmup 采样 n={}，逐帧 flush 会改变 DWM 合成相位，不放进测量帧): p50={} min={} max={}",
+                flushes.len(),
+                format_duration(percentile(&flushes, 0.50)),
+                format_duration(flushes.first().copied().unwrap_or(0)),
+                format_duration(flushes.last().copied().unwrap_or(0)),
+            );
+        }
         for run in &self.runs {
             if run.samples.is_empty() {
                 continue;
             }
             let count = run.samples.len();
-            let totals = sorted(run.samples.iter().map(|sample| sample.total_ns));
+            let flips = sorted(run.samples.iter().map(|sample| sample.flip_ns));
             let lowers = sorted(run.samples.iter().map(|sample| sample.lower_ns));
             let submits = sorted(run.samples.iter().map(|sample| sample.submit_ns));
             let publishes = sorted(run.samples.iter().map(|sample| sample.publish_ns));
             let gpus = sorted(run.samples.iter().map(|sample| sample.gpu_ns));
-            let flushes = sorted(run.samples.iter().map(|sample| sample.flush_ns));
-            let p50 = percentile(&totals, 0.50);
-            let p95 = percentile(&totals, 0.95);
-            let p99 = percentile(&totals, 0.99);
+            let lags = sorted(run.samples.iter().map(|sample| sample.flip_lag_ns));
+            let p50 = percentile(&flips, 0.50);
+            let p95 = percentile(&flips, 0.95);
+            let p99 = percentile(&flips, 0.99);
             println!(
-                "# S3 {} n={count} injected={} discarded={} input_frames={} period={}",
+                "# S3 {} n={count} injected={} discarded={} period={}",
                 run.kind.label(),
                 run.injected,
                 run.discarded,
-                run.samples
-                    .iter()
-                    .filter(|sample| sample.input_frame)
-                    .count(),
                 format_duration(u64::try_from(self.period_ns).unwrap_or(u64::MAX)),
             );
             println!(
-                "#   端到端(上界 DwmFlush): p50={} p95={} p99={} max={}",
+                "#   端到端(flip 探针): p50={} p95={} p99={} max={}",
                 format_duration(p50),
                 format_duration(p95),
                 format_duration(p99),
-                format_duration(totals.last().copied().unwrap_or(0)),
+                format_duration(flips.last().copied().unwrap_or(0)),
             );
             println!(
-                "#   端到端(下界 DXGI presented_at): p50={} p95={} p99={}",
+                "#   端到端(下界 DXGI presented_at 诊断): p50={} p95={} p99={}",
                 format_duration(percentile(&lowers, 0.50)),
                 format_duration(percentile(&lowers, 0.95)),
                 format_duration(percentile(&lowers, 0.99)),
             );
             println!(
-                "#   分段 p50/p95: T(注入→提交完成)={}/{} | 提交→发布={}/{} | 发布→GPU完成={}/{} | GPU完成→DwmFlush={}/{}",
+                "#   分段 p50/p95: T(注入→提交完成)={}/{} | 提交→发布={}/{} | 发布→GPU完成={}/{} | GPU完成→flip={}/{}",
                 format_duration(percentile(&submits, 0.50)),
                 format_duration(percentile(&submits, 0.95)),
                 format_duration(percentile(&publishes, 0.50)),
                 format_duration(percentile(&publishes, 0.95)),
                 format_duration(percentile(&gpus, 0.50)),
                 format_duration(percentile(&gpus, 0.95)),
-                format_duration(percentile(&flushes, 0.50)),
-                format_duration(percentile(&flushes, 0.95)),
+                format_duration(percentile(&lags, 0.50)),
+                format_duration(percentile(&lags, 0.95)),
             );
-            if run.kind == EventKind::Move {
+            {
                 let traced: Vec<String> = run
                     .samples
                     .iter()
-                    .take(6)
+                    .take(8)
                     .map(|sample| {
                         format!(
-                            "phase={} wall={} T={} pub={} gpu={} dwell={} total={}",
+                            "phase={} wall={} T={} pub={} gpu={} lag={} total={}",
                             format_duration(sample.phase_ns),
                             format_duration(sample.wall_ns),
                             format_duration(sample.submit_ns),
                             format_duration(sample.publish_ns),
                             format_duration(sample.gpu_ns),
-                            format_duration(sample.flush_ns),
-                            format_duration(sample.total_ns)
+                            format_duration(sample.flip_lag_ns),
+                            format_duration(sample.flip_ns),
                         )
                     })
                     .collect();

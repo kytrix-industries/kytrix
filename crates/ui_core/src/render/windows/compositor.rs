@@ -353,6 +353,14 @@ impl GpuRenderer {
         self.swapchain.as_ref()?.frame_statistics()
     }
 
+    pub(crate) fn last_present_count(&self) -> Option<u32> {
+        debug_assert!(
+            on_gpu_thread(),
+            "present counts may only be observed on the kytrix-d3d12 thread"
+        );
+        self.swapchain.as_ref()?.last_present_count()
+    }
+
     pub(crate) fn set_content_size(&mut self, content: (u32, u32)) -> Result<(), EngineError> {
         let previous_buffer = self.buffer;
         persist::set_content_size(self, content)?;
@@ -480,7 +488,7 @@ impl GpuRenderer {
         frame: &mut FramePlan,
         slot: FrameSlot,
         replace: bool,
-    ) -> Result<(RenderStats, Vec<GpuTimerSample>), timings::FrameSubmitError> {
+    ) -> Result<timings::FrameSubmission, timings::FrameSubmitError> {
         timings::submit_frame(self, request, frame, slot, replace)
     }
 

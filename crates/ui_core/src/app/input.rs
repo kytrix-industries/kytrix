@@ -116,6 +116,9 @@ pub(crate) fn dispatch_input_tracked(
     if !app.windows.contains_key(&window) {
         return (outcome, consumed);
     }
+    if let Some(target) = app.windows.get_mut(&window) {
+        target.note_input_frame_pending();
+    }
     let position = match &event {
         InputEvent::PointerEnter { position, .. }
         | InputEvent::PointerMove { position, .. }

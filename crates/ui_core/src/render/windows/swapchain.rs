@@ -76,6 +76,10 @@ impl Swapchain {
         Some(stats)
     }
 
+    pub(crate) fn last_present_count(&self) -> Option<u32> {
+        unsafe { self.raw.GetLastPresentCount() }.ok()
+    }
+
     pub(crate) fn raw(&self) -> &IDXGISwapChain1 {
         &self.raw
     }

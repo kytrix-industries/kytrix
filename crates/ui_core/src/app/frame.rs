@@ -109,15 +109,22 @@ fn frame_impl(
         .get(&window)
         .is_some_and(|candidate| candidate.needs_frame(wake));
     if !needs_frame {
+        if let Some(target) = app.windows.get_mut(&window) {
+            let _ = target.take_input_frame_pending();
+        }
         note_idle_cpu(app, window, frame_started.elapsed());
         app.record_idle(window);
         return Some(Ok(FrameOutcome::Idle));
     }
     let now = Instant::now();
+    let input_pending = app
+        .windows
+        .get_mut(&window)
+        .is_some_and(Window::take_input_frame_pending);
     let admits = app
         .windows
         .get(&window)
-        .is_none_or(|candidate| candidate.frame_budget_admits(now, forced));
+        .is_none_or(|candidate| candidate.frame_budget_admits(now, forced || input_pending));
     if !admits {
         #[cfg(feature = "perf-probe")]
         crate::perf::note_idle_reason(crate::perf::IdleReason::Deferred);
@@ -132,6 +139,9 @@ fn frame_impl(
         target.note_frame_start(now);
     }
     let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
+        if input_pending && let Some(target) = app.windows.get_mut(&window) {
+            target.note_input_frame_pending();
+        }
         return Some(Ok(FrameOutcome::Idle));
     };
     perf_mark!(Pre, perf_cursor);
@@ -591,7 +601,8 @@ mod tests {
 
     use crate::{
         app::App,
-        math::{LogicalRect, LogicalSize, px},
+        event::{InputEvent, Modifiers},
+        math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::builder::NodeBuilder,
         paint::style::{PaintSpec, StylePatch},
         window::{FrameOutcome, WindowOptions},
@@ -691,6 +702,42 @@ mod tests {
             before,
             "空闲帧不是预算推迟，不得虚增计数"
         );
+    }
+
+    #[test]
+    fn a_pending_input_frame_bypasses_the_frame_budget_while_a_plain_dirty_frame_waits() {
+        let (mut app, window, value) = app_with_bound_node();
+        app.window_mut(window)
+            .expect("窗口存在")
+            .set_frame_budget_test_interval(Duration::from_millis(200));
+
+        assert!(app.write(&value, 255));
+        assert!(committed(app.frame(window)), "首帧必须提交");
+        assert_eq!(app.frame_budget_deferrals(window), 0);
+
+        assert!(app.write(&value, 128));
+        app.dispatch_input_tracked_for_test(
+            window,
+            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
+        );
+        app.request_frame_hook();
+        assert!(
+            committed(app.frame(window)),
+            "本轮有待处理输入 ⇒ 该帧必须立即提交，不得被 pacing 推迟"
+        );
+        assert_eq!(
+            app.frame_budget_deferrals(window),
+            0,
+            "输入帧绕过 budget，不得计一次推迟"
+        );
+
+        assert!(app.write(&value, 64));
+        app.request_frame_hook();
+        assert!(
+            matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
+            "没有输入的脏帧仍必须等 budget"
+        );
+        assert_eq!(app.frame_budget_deferrals(window), 1);
     }
 
     #[test]

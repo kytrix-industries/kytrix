@@ -72,13 +72,19 @@ pub(super) fn finish_sync(
     Ok(())
 }
 
+pub(crate) struct FrameSubmission {
+    pub stats: RenderStats,
+    pub samples: Vec<GpuTimerSample>,
+    pub present_count: Option<u32>,
+}
+
 pub(super) fn submit_frame(
     renderer: &mut GpuRenderer,
     request: &FrameRequest,
     frame: &mut FramePlan,
     slot: FrameSlot,
     replace: bool,
-) -> Result<(RenderStats, Vec<GpuTimerSample>), FrameSubmitError> {
+) -> Result<FrameSubmission, FrameSubmitError> {
     debug_assert!(
         on_gpu_thread(),
         "D3D12 window frames may only be submitted on the kytrix-d3d12 thread"
@@ -105,14 +111,16 @@ pub(super) fn submit_frame(
         !frame.is_full() || recorded.present.is_none(),
         "a full frame must present the whole surface"
     );
-    match outcome {
+    let presented = match outcome {
         PresentOutcome::Presented | PresentOutcome::Clipped => {
             renderer.target.on_presented();
             frame.presented();
+            true
         }
         PresentOutcome::Occluded => {
             diagnostics::occluded_skipped();
             renderer.target.on_present_failed();
+            false
         }
         PresentOutcome::ModeChanged => {
             renderer.target.on_present_failed();
@@ -139,13 +147,17 @@ pub(super) fn submit_frame(
                 ),
             }));
         }
-    }
+    };
     timings.push(GpuTimerSample {
         section: Section::Present,
         cpu_ns: elapsed_ns(present_started),
         gpu_ns: 0,
     });
-    Ok((recorded.stats, timings.samples().to_vec()))
+    Ok(FrameSubmission {
+        stats: recorded.stats,
+        samples: timings.samples().to_vec(),
+        present_count: presented.then(|| renderer.last_present_count()).flatten(),
+    })
 }
 
 pub(super) fn elapsed_ns(started: Instant) -> u64 {
