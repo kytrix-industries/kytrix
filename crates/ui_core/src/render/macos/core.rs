@@ -480,7 +480,10 @@ mod tests {
 
     #[test]
     fn the_pipeline_cache_builds_each_key_once() {
-        use crate::paint::{atlas::AtlasKind, geometry::GeometryPipeline};
+        use crate::{
+            paint::{atlas::AtlasKind, geometry::GeometryPipeline},
+            render::batch::QuadPath,
+        };
 
         let core = GpuCore::shared().expect("metal device");
         let format = MTLPixelFormat::BGRA8Unorm_sRGB;
@@ -489,10 +492,10 @@ mod tests {
             .expect("pipeline set");
         let cached = cached_pipelines(&core);
         assert_eq!(
-            cached, 5,
-            "一套 PSO 是 5 条（quad / quad_run / ui / image / glyph）"
+            cached, 11,
+            "一套 PSO 是 11 条（uber / solid / rounded / shadow / quad_clip / clip_interp / run / run_interp / ui / image / glyph）"
         );
-        assert!(first.distinct_states(), "5 条 PSO 不能是同一个对象");
+        assert!(first.distinct_states(), "11 条 PSO 不能是同一个对象");
         let second = core
             .pipeline_set(format, BlendMode::Premultiplied)
             .expect("pipeline set");
@@ -502,6 +505,23 @@ mod tests {
             "第二次请求不能新增缓存条目"
         );
         assert!(std::ptr::eq(first.quad(), second.quad()), "quad 命中缓存");
+        for path in [
+            QuadPath::Solid,
+            QuadPath::Rounded,
+            QuadPath::Shadow,
+            QuadPath::ClipInterp,
+            QuadPath::QuadClip,
+            QuadPath::Uber,
+        ] {
+            assert!(
+                std::ptr::eq(first.quad_path(path), second.quad_path(path)),
+                "{path:?} 命中缓存"
+            );
+        }
+        assert!(
+            std::ptr::eq(first.quad_run_interp(), second.quad_run_interp()),
+            "run 插值器命中缓存"
+        );
         for pipeline in [
             GeometryPipeline::Ui,
             GeometryPipeline::Textured {

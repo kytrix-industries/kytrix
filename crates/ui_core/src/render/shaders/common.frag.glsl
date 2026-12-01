@@ -32,3 +32,79 @@ float clip_mask(vec2 world_px, uint clip_index, uint clip_depth) {
     }
     return m;
 }
+
+
+float clip_rect_scissor(vec2 world_px, vec4 rect) {
+    vec2 pixel = floor(world_px);
+    vec2 lo = rect.xy;
+    vec2 hi = rect.xy + rect.zw;
+    if (pixel.x < lo.x || pixel.y < lo.y || pixel.x >= hi.x || pixel.y >= hi.y) {
+        return 0.0;
+    }
+    return 1.0;
+}
+
+
+float clip_item_mask(vec2 world_px, uint clip_index) {
+    if (clip_index == 0u) {
+        return 1.0;
+    }
+    ClipEntry e = clips[clip_index];
+    if (e.rect.z <= 0.0 || e.rect.w <= 0.0) {
+        return 0.0;
+    }
+    if (e.meta.y != KYTRIX_CLIP_KIND_ROUNDED) {
+        return clip_rect_scissor(world_px, e.rect);
+    }
+    vec2 half_size = e.rect.zw * 0.5;
+    vec2 p = world_px - (e.rect.xy + half_size);
+    float radius = (p.x > 0.0) ? ((p.y > 0.0) ? e.corner_radius.z : e.corner_radius.y)
+                               : ((p.y > 0.0) ? e.corner_radius.w : e.corner_radius.x);
+    if (radius <= 0.0) {
+        return clip_rect_scissor(world_px, e.rect);
+    }
+    return aa_coverage(sd_rounded_rect(p, half_size, e.corner_radius));
+}
+
+
+vec2 quad_world_px(GpuPrimitive p, vec2 local_px) {
+    vec2 half_size = max(p.bounds.zw, vec2(0.0)) * 0.5;
+    return local_px + p.bounds.xy + half_size;
+}
+
+
+vec4 shade_primitive(GpuPrimitive p, vec2 local_px, vec2 uv) {
+    uint kind = uint(p.params1.z);
+
+    vec2 half_size = max(p.bounds.zw, vec2(0.0)) * 0.5;
+
+    vec4 color;
+    if (kind == KYTRIX_KIND_GLYPH) {
+        float coverage = texture(glyph_atlas, vec3(uv, float(uint(p.params1.y)))).r;
+        color = p.color0 * coverage;
+    } else if (kind == KYTRIX_KIND_COLOR_GLYPH) {
+        vec4 texel = texture(color_glyph_atlas, vec3(uv, float(uint(p.params1.y))));
+        color = vec4(texel.rgb * texel.a, texel.a);
+    } else if (kind == KYTRIX_KIND_IMAGE) {
+        color = texture(image_atlas, vec3(uv, float(uint(p.params1.y)))) * p.color0;
+    } else if (kind == KYTRIX_KIND_SHADOW) {
+        color = p.color0 * analytic_shadow(local_px, half_size, p.corner_radius, p.params0.y);
+    } else {
+        float d_outer = sd_rounded_rect(local_px, half_size, p.corner_radius);
+        float coverage = aa_coverage(d_outer);
+        uint gradient = uint(p.params0.z);
+        vec4 fill = (gradient == KYTRIX_GRADIENT_NONE)
+                        ? p.color0
+                        : gradient_eval(gradient, local_px, half_size, p.color0, p.color1);
+        color = fill * coverage;
+        float border = p.params0.x;
+        if (border > 0.0) {
+            vec4 inner_radii = max(p.corner_radius - border, vec4(0.0));
+            vec2 inner_half = max(half_size - border, vec2(0.0));
+            float inner = aa_coverage(sd_rounded_rect(local_px, inner_half, inner_radii));
+            float ring = max(coverage - inner, 0.0);
+            color += (p.color1 - fill * p.color1.a) * ring;
+        }
+    }
+    return color;
+}

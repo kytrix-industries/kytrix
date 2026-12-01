@@ -9,6 +9,7 @@ use crate::{
         geometry::{GeometryPipeline, Topology},
     },
     render::{
+        batch::QuadPath,
         frame::MAX_FRAMES_IN_FLIGHT,
         linux::device::{Device, init_error},
     },
@@ -30,8 +31,19 @@ const BINDING_COLOR_GLYPH_ATLAS: u32 = 6;
 
 const QUAD_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv");
 const QUAD_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad.ps.spv");
+const QUAD_SOLID_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_solid.vs.spv");
+const QUAD_SOLID_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.spv");
+const QUAD_ROUNDED_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_rounded.vs.spv");
+const QUAD_ROUNDED_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_rounded.ps.spv");
+const QUAD_SHADOW_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_shadow.vs.spv");
+const QUAD_SHADOW_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_shadow.ps.spv");
+const QUAD_CLIP_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_clip.ps.spv");
+const QUAD_CLIP_INTERP_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_clip_interp.vs.spv");
+const QUAD_CLIP_INTERP_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_clip_interp.ps.spv");
 const QUAD_RUN_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.spv");
 const QUAD_RUN_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.spv");
+const QUAD_RUN_INTERP_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.vs.spv");
+const QUAD_RUN_INTERP_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.ps.spv");
 const SPIRV_MAGIC: [u8; 4] = [0x03, 0x02, 0x23, 0x07];
 const SKIPPED: &[u8] = b"KYTRIX-SHADER-SKIPPED";
 
@@ -85,7 +97,13 @@ pub(crate) struct Pipeline {
     pass_clear: vk::RenderPass,
     pass_load: vk::RenderPass,
     quad: vk::Pipeline,
+    quad_solid: vk::Pipeline,
+    quad_rounded: vk::Pipeline,
+    quad_shadow: vk::Pipeline,
+    quad_clip: vk::Pipeline,
+    quad_clip_interp: vk::Pipeline,
     quad_run: vk::Pipeline,
+    quad_run_interp: vk::Pipeline,
     geometry: GeometryPipelines,
     cache: PipelineCache,
 }
@@ -164,29 +182,83 @@ impl Pipeline {
             vk::AttachmentLoadOp::LOAD,
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         )?;
-        let quad = create_quad_pipeline(
-            device.raw(),
-            cache.raw(),
-            layout,
-            pass_clear,
+        let create_quad = |vertex_bytes: &[u8],
+                           vertex_path: &str,
+                           fragment_bytes: &[u8],
+                           fragment_path: &str,
+                           input_assembly: vk::PipelineInputAssemblyStateCreateInfo|
+         -> Result<vk::Pipeline, EngineError> {
+            create_quad_pipeline(
+                device.raw(),
+                cache.raw(),
+                layout,
+                pass_clear,
+                vertex_bytes,
+                vertex_path,
+                fragment_bytes,
+                fragment_path,
+                input_assembly,
+            )
+        };
+        let strip = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let quad = create_quad(
             include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv")),
             QUAD_VS,
             include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.spv")),
             QUAD_PS,
-            vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_STRIP),
+            strip,
         )?;
-        let quad_run = create_quad_pipeline(
-            device.raw(),
-            cache.raw(),
-            layout,
-            pass_clear,
+        let quad_solid = create_quad(
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.vs.spv")),
+            QUAD_SOLID_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.spv")),
+            QUAD_SOLID_PS,
+            strip,
+        )?;
+        let quad_rounded = create_quad(
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.vs.spv")),
+            QUAD_ROUNDED_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.ps.spv")),
+            QUAD_ROUNDED_PS,
+            strip,
+        )?;
+        let quad_shadow = create_quad(
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.vs.spv")),
+            QUAD_SHADOW_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.ps.spv")),
+            QUAD_SHADOW_PS,
+            strip,
+        )?;
+        let quad_clip = create_quad(
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv")),
+            QUAD_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip.ps.spv")),
+            QUAD_CLIP_PS,
+            strip,
+        )?;
+        let quad_clip_interp = create_quad(
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip_interp.vs.spv")),
+            QUAD_CLIP_INTERP_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip_interp.ps.spv")),
+            QUAD_CLIP_INTERP_PS,
+            strip,
+        )?;
+        let list = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let quad_run = create_quad(
             include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.spv")),
             QUAD_RUN_VS,
             include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.spv")),
             QUAD_RUN_PS,
-            vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST),
+            list,
+        )?;
+        let quad_run_interp = create_quad(
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.vs.spv")),
+            QUAD_RUN_INTERP_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.ps.spv")),
+            QUAD_RUN_INTERP_PS,
+            list,
         )?;
         let create_set =
             |topology: vk::PrimitiveTopology| -> Result<GeometryPipelineSet, EngineError> {
@@ -236,7 +308,13 @@ impl Pipeline {
             pass_clear,
             pass_load,
             quad,
+            quad_solid,
+            quad_rounded,
+            quad_shadow,
+            quad_clip,
+            quad_clip_interp,
             quad_run,
+            quad_run_interp,
             geometry,
         })
     }
@@ -265,8 +343,23 @@ impl Pipeline {
         self.quad
     }
 
+    pub(crate) fn quad_path(&self, path: QuadPath) -> vk::Pipeline {
+        match path {
+            QuadPath::Solid => self.quad_solid,
+            QuadPath::Rounded => self.quad_rounded,
+            QuadPath::Shadow => self.quad_shadow,
+            QuadPath::ClipInterp => self.quad_clip_interp,
+            QuadPath::QuadClip => self.quad_clip,
+            QuadPath::Uber => self.quad,
+        }
+    }
+
     pub(crate) fn quad_run(&self) -> vk::Pipeline {
         self.quad_run
+    }
+
+    pub(crate) fn quad_run_interp(&self) -> vk::Pipeline {
+        self.quad_run_interp
     }
 
     pub(crate) fn write_slot(
@@ -370,8 +463,18 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         unsafe {
-            self.device.destroy_pipeline(self.quad, None);
-            self.device.destroy_pipeline(self.quad_run, None);
+            for pipeline in [
+                self.quad,
+                self.quad_solid,
+                self.quad_rounded,
+                self.quad_shadow,
+                self.quad_clip,
+                self.quad_clip_interp,
+                self.quad_run,
+                self.quad_run_interp,
+            ] {
+                self.device.destroy_pipeline(pipeline, None);
+            }
             for set in [self.geometry.list, self.geometry.strip] {
                 self.device.destroy_pipeline(set.ui, None);
                 self.device.destroy_pipeline(set.image, None);

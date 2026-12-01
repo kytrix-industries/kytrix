@@ -467,9 +467,9 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 * **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 的每个实例都满足
   `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.x <= 0`（无边框）、`params0.z == GRADIENT_NONE`、
   `corner_radius == (0,0,0,0)`。不满足则整段回退 uber-quad（**不拆条**，draw 数不变）。
-* **平台轴**：P3c-1 只在 Windows/D3D12 启用 solid / quad_clip PSO（`AD-054`）；mac/Linux 仍走 uber-quad
-  （三端同批顺延 **P6a**；rounded/shadow/clip 的插值器化变体已由 **P5** 在 Windows 落地，见下节）。片元取数模型对三端的 `ps_main` 仍按本文件 §6
-  的 128/560 B/px 基线断言，solid 变体的静态断言只针对 HLSL 源码。
+* **平台轴**：P3c-1 只在 Windows/D3D12 启用 solid / quad_clip PSO（`AD-054`）；mac/Linux 自 **P6a** 起同批启用 `quad_solid` PSO（Metal 入口 `vs_quad_solid`/`ps_quad_solid`，Vulkan 产物 `quad_solid.vs/ps.spv`），
+  三端走同一份批次分类（`render/batch.rs` 的 `QuadPath::select`）。片元取数模型对三端的 `ps_main` 仍按本文件 §6
+  的 128/560 B/px 基线断言；五个 PSO 变体的入口取数由 `shader_contract` 的 `every_pso_variant_is_landed_on_all_three_backends` 逐端断言。
 * **像素等价**：两套 PSO 的 `SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5` 与 `aa_coverage`
   的梯度输入逐位相同，因此 solid 批次与 uber-quad 的 solid 分支**逐字节一致**（WARP 逐像素门禁）。
 * **bytes/px 账本（P1-1 修复：当前值 / 设计目标分列）**：逐像素取数按 **该变体自己的入口函数实测推导**
@@ -480,11 +480,11 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 
   | 变体 | 当前入口（源码静态实测） | 当前 bytes/px | 设计目标 | 落地状态 |
   |---|---|---|---|---|
-  | solid | `ps_quad_solid`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 8 | Landed（Windows/D3D12） |
-  | rounded | `ps_quad_rounded`：0 次实例 SRV、0 次 clip、基价 8（local_px 插值，其余 nointerpolation） | **8** | 32 | Landed（Windows/D3D12；mac/Linux 待 P6a） |
-  | shadow | `ps_quad_shadow`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 48 | Landed（Windows/D3D12；mac/Linux 待 P6a） |
-  | clip | `ps_quad_clip_interp`（Windows）：0 次实例 SRV + 单条 `ClipEntry` 48 + 插值基价 8 = 56；`quad_clip` 回退（渐变/纹理单条）仍是 128 + 48 = 176；ClipBaked 回退仍是 9 × 48 = 432（560） | **56** | 64 | Landed（Windows/D3D12 实例插值器）；**mac/Linux 待 P6a** |
-  | text_run | `ps_run_interp`（Windows）：0 次实例 SRV / 0 次 run 头 / 0 次 quad + 单条 `ClipEntry` 48 + 插值基价 16（local_px 8 + uv 8）= 64；clip0 的 run 批次 16；`quad_run` 回退 40 + 20 + 48 = 108；ClipBaked 回退 40 + 20 + 9 × 48 = 492 | **64** | 64 | Landed（Windows/D3D12 run 插值器）；**mac/Linux 待 P6a** |
+  | solid | `ps_quad_solid`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 8 | Landed（三端：D3D12 / Metal / Vulkan） |
+  | rounded | `ps_quad_rounded`：0 次实例 SRV、0 次 clip、基价 8（local_px 插值，其余 nointerpolation） | **8** | 32 | Landed（三端：D3D12 / Metal / Vulkan） |
+  | shadow | `ps_quad_shadow`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 48 | Landed（三端：D3D12 / Metal / Vulkan） |
+  | clip | `ps_quad_clip_interp`（Windows）：0 次实例 SRV + 单条 `ClipEntry` 48 + 插值基价 8 = 56；`quad_clip` 回退（渐变/纹理单条）仍是 128 + 48 = 176；ClipBaked 回退仍是 9 × 48 = 432（560） | **56** | 64 | Landed（三端：D3D12 / Metal / Vulkan 实例插值器） |
+  | text_run | `ps_run_interp`（Windows）：0 次实例 SRV / 0 次 run 头 / 0 次 quad + 单条 `ClipEntry` 48 + 插值基价 16（local_px 8 + uv 8）= 64；clip0 的 run 批次 16；`quad_run` 回退 40 + 20 + 48 = 108；ClipBaked 回退 40 + 20 + 9 × 48 = 492 | **64** | 64 | Landed（三端：D3D12 / Metal / Vulkan run 插值器） |
 
   账本由 `shader_contract` 的 `variant_entry_loads` 实测推导（`PSO_VARIANT_LEDGER` 注册当前值），三条门禁：
   ① 注册值与实测漂移即红（例如 `ps_quad_rounded` 多读一次实例 ⇒ rounded 136）；② 状态不是 Landed 的变体必须
@@ -494,6 +494,23 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
   多读一次实例或 run 头即红，clip = 184、text_run = 104 超 64）；`gpu_gate`
   的 `solid`/`rounded`/`shadow`/`text_run` 4K 场景在 WARP 上分别 ≤1.1× 同覆盖 `quad`/`rounded_uber`/`shadow_uber`/`text_run_uber` 场景。
 
+### 三端同批的变体入口（P6a，`AD-054`）
+
+五个 PSO 变体自 **P6a** 起三端同批：
+
+| 变体 | D3D12 入口（`quad.hlsl`） | Metal 入口（`quad.metal`） | Vulkan 产物（`build.rs`） |
+|---|---|---|---|
+| solid | `vs_quad_solid` / `ps_quad_solid` | `vs_quad_solid` / `ps_quad_solid` | `quad_solid.vs.spv` / `quad_solid.ps.spv` |
+| rounded | `vs_quad_rounded` / `ps_quad_rounded` | `vs_quad_rounded` / `ps_quad_rounded` | `quad_rounded.vs.spv` / `quad_rounded.ps.spv` |
+| shadow | `vs_quad_shadow` / `ps_quad_shadow` | `vs_quad_shadow` / `ps_quad_shadow` | `quad_shadow.vs.spv` / `quad_shadow.ps.spv` |
+| clip（单条回退） | `vs_main` / `ps_quad_clip` | `vs_main` / `ps_quad_clip` | `quad.vs.spv` / `quad_clip.ps.spv` |
+| clip（实例插值器） | `vs_quad_clip_interp` / `ps_quad_clip_interp` | `vs_quad_clip_interp` / `ps_quad_clip_interp` | `quad_clip_interp.vs.spv` / `quad_clip_interp.ps.spv` |
+| text_run | `vs_run_interp` / `ps_run_interp` | `vs_run_interp` / `ps_run_interp` | `quad_run_interp.vs.spv` / `quad_run_interp.ps.spv` |
+
+* **绑定布局三端不变**：实例 / clip / run / quad 的槽位与图集绑定沿用 §6/§7 —— Metal 的 `buffer(0..4)` / `texture(0..2)` / `sampler(0)` 与 Vulkan 的 binding 0..6 一个字节都不改，新 PSO 只换入口函数（例如 `ps_quad_solid` 的片元不读任何 storage buffer）。
+* **批次分类单一真源**：`render/batch.rs` 的 `batch_draw_flags` / `run_is_interp` / `QuadPath::select`（solid → rounded → shadow → clip_interp → quad_clip → uber）由 D3D12 / Metal / Vulkan 三个录制器共用；整段回退、不拆条，命中数进 `RenderStats.{solid,rounded,shadow,clip_interp,text_run}_draws` 与 `FrameProfile`。
+* **像素等价**：三端变体的 VS 都按顶点率读同一份 `GpuPrimitive`，PS 的 `local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、AA 梯度输入与 uber 分支逐位相同 ⇒ 每个变体批次与其 uber 批次逐字节一致（逐端 golden 在 `tests/golden/{warp,metal-real,lavapipe}`）。
+* **取数门禁**：`shader_contract` 的 `every_pso_variant_is_landed_on_all_three_backends` 逐变体比对 HLSL / MSL / GLSL 的片元入口取数（实例 SRV / run 头 / quad / clip 通道 / 插值字节），任一端多读一次即红。
 ### clip 变体 PSO（P3c-1b，`quad.hlsl`）
 
 CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`（纯矩形取交是精确的；单条圆角项按「保守矩形 + 逐角半径」吸附，
@@ -507,7 +524,7 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
 | 方角 AA | 预合成条目每个角的半径单独给出：半径 > 0 的角走 `aa_coverage(sd_rounded_rect)`；半径 = 0 的角（被矩形 clip 切直的边）走 `clip_rect_scissor` 的**整数像素判定**（`floor(world_px)` 落在 `rect` 内），与旧链「矩形 scissor × 圆角 AA」在该角**逐像素相同**——SDF 在 90° 角会把梯度当 √2，不能用于方角 |
 | 预合成标记 | `ClipEntry.meta.z` 的 bit0 = `rounded_approximate`（`r - min(dx, dy) ≤ 1 px` 的保守吸附，触发时该条条目与旧逐条链的像素差 ≤1 px）；`meta.z` 其它位恒 0，`meta.w` 恒 0 |
 | 像素等价 | `params1.w <= 1` 的实例在 `ps_main`（逐条链，链长 ≤1）与 `ps_quad_clip` 下**逐字节相同**（WARP A/B：单条圆角、直边切割、嵌套矩形）；`ClipBaked` 批次仍走 `ps_main`，与旧链逐字节一致（WARP A/B：多层圆角嵌套） |
-| 平台轴 | Windows D3D12 启用 `quad_clip` PSO；mac/Linux 仍用 `ps_main` 的逐条链（预合成后的链长多为 1，语义等价）——三端同批顺延 **P6a**（`AD-054`） |
+| 平台轴 | 三端启用 `quad_clip` PSO（P6a）：D3D12 `quad_clip.vs/ps.dxil`、Metal `vs_main`+`ps_quad_clip`、Vulkan `quad.vs.spv`+`quad_clip.ps.spv`。分类顺序 solid → rounded → shadow → clip_interp → quad_clip → uber，整段回退不拆条 |
 | bytes/px | clip 通道 = **1 × `ClipEntry` = 48 B**（≤ 通道预算 56）；`quad_clip` 回退的当前值 = 128 实例 + 48 = 176；**主变体 `quad_clip_interp` 当前值 = 0 实例 + 48 + 8 = 56**（目标 64，P5 落地） |
 
 ### clip 插值器 PSO（P5，`quad.hlsl`）
@@ -528,7 +545,7 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
   任一条不满足则整段回退 `quad_clip`（单条但含渐变/纹理）或 `quad`（ClipBaked/多圆角 + 渐变），**不拆条**。
 * **像素等价**：`SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、`aa_coverage` 的梯度输入与
   `quad_world_px`（= `local_px + center`）逐位相同；WARP A/B（矩形/圆角/直边切割/嵌套矩形）与 `quad_clip` **逐字节一致**。
-* **平台轴**：Windows/D3D12 启用 `quad_clip_interp` PSO；mac/Linux 仍走 uber-quad（三端同批顺延 **P6a**）。
+* **平台轴**：三端启用 `quad_clip_interp` PSO（P6a；Metal `vs_quad_clip_interp`/`ps_quad_clip_interp`，Vulkan `quad_clip_interp.vs/ps.spv`）。
 * **bytes/px**：**bytes_px(clip 插值器) = 8 + 48 = 56** ≤ 64 ≤ 68；`quad_clip` 回退仍是 128 + 48 = 176。
 ### rounded 插值器 PSO（P5，`quad.hlsl`）
 
@@ -551,7 +568,7 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
 * **像素等价**：`SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、`aa_coverage` 的梯度输入与
   uber-quad 的 `kind==0` 分支逐位相同（nointerpolation 只是把实例值原样搬进 PS），因此 rounded 批次与 uber-quad
   **逐字节一致**（WARP 逐像素门禁覆盖 AA 边、分数位置、边框、负尺寸防御路径）。
-* **平台轴**：Windows/D3D12 启用 `quad_rounded` PSO；mac/Linux 仍走 uber-quad（三端同批顺延 **P6a**）。
+* **平台轴**：三端启用 `quad_rounded` PSO（P6a；Metal `vs_quad_rounded`/`ps_quad_rounded`，Vulkan `quad_rounded.vs/ps.spv`）。
 * **bytes/px**：0 实例 SRV + 0 clip + 插值基价 8 = **8 B/px**（目标 32，任一 PSO 变体 ≤68）。
 
 ### shadow 插值器 PSO（P5，`quad.hlsl`）
@@ -571,7 +588,7 @@ D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
   则整段回退（**不拆条**）。
 * **像素等价**：`local_px` 与 `half_size` 的顶点公式与 uber-quad 逐位相同，`analytic_shadow` 是同一个函数；
   WARP A/B 覆盖 offset/blur/颜色/正负偏移与 spread 烘焙后的投影盒，**逐字节一致**。
-* **平台轴 / bytes/px**：同 rounded（Windows 启用、mac/Linux 待 P6a；**8 B/px**，目标 48）。
+* **平台轴 / bytes/px**：同 rounded（三端启用；Metal `vs_quad_shadow`/`ps_quad_shadow`、Vulkan `quad_shadow.vs/ps.spv`；**8 B/px**，目标 48）。
 
 ### text run 插值器 PSO（P5，`quad.hlsl`）
 
@@ -596,7 +613,7 @@ D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
   的入参同旧 `ps_run`；`clip_depth == 1` 时 `clip_mask(world_px, index, 1)` 与 `clip_item_mask(world_px, index)`
   逐位等价（单条矩形 = `clip_rect_scissor`，单条圆角 = 一次 `aa_coverage(sd_rounded_rect)`），因此
   WARP A/B（ASCII / CJK / 彩色字形 / 单条矩形与圆角裁剪）与旧 `quad_run` **逐字节一致**。
-* **平台轴**：Windows/D3D12 启用 `quad_run_interp` PSO；mac/Linux 仍用 `ps_run`（三端同批顺延 **P6a**）。
+* **平台轴**：三端启用 `quad_run_interp` PSO（P6a；Metal `vs_run_interp`/`ps_run_interp`，Vulkan `quad_run_interp.vs/ps.spv`）。
 * **bytes/px**：**bytes_px(text run 插值器) = 16 + 48 = 64**（0 实例 / 0 run 头 / 0 quad + 1 条 `ClipEntry` 48 + 基价 16 = local_px 8 + uv 8）；
   无 clip 的 run 批次（`clip_index == 0`）只付基价 **16 B/px**；旧 `quad_run` 回退是 40 + 20 + 48 = **108**（clip0 为 60），
   `ClipBaked` 回退是 40 + 20 + 9 × 48 = **492**。**任一 PSO 变体 ≤ 68 B/px**（text run 的 64 达标）。

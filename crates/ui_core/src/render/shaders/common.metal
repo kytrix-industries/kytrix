@@ -209,6 +209,40 @@ inline float clip_mask(float2 world_px, uint clip_index, uint clip_depth,
 }
 
 
+inline float clip_rect_scissor(float2 world_px, float4 rect) {
+    float2 pixel = floor(world_px);
+    float2 lo = rect.xy;
+    float2 hi = rect.xy + rect.zw;
+    if (pixel.x < lo.x || pixel.y < lo.y || pixel.x >= hi.x || pixel.y >= hi.y) {
+        return 0.0;
+    }
+    return 1.0;
+}
+
+
+inline float clip_item_mask(float2 world_px, uint clip_index,
+                            device const ClipEntry* clips) {
+    if (clip_index == 0u) {
+        return 1.0;
+    }
+    ClipEntry e = clips[clip_index];
+    if (e.rect.z <= 0.0 || e.rect.w <= 0.0) {
+        return 0.0;
+    }
+    if (e.meta.y != KYTRIX_CLIP_KIND_ROUNDED) {
+        return clip_rect_scissor(world_px, e.rect);
+    }
+    float2 half_size = e.rect.zw * 0.5;
+    float2 p = world_px - (e.rect.xy + half_size);
+    float radius = (p.x > 0.0) ? ((p.y > 0.0) ? e.corner_radius.z : e.corner_radius.y)
+                               : ((p.y > 0.0) ? e.corner_radius.w : e.corner_radius.x);
+    if (radius <= 0.0) {
+        return clip_rect_scissor(world_px, e.rect);
+    }
+    return aa_coverage(sd_rounded_rect(p, half_size, e.corner_radius));
+}
+
+
 inline float4 apply_gamma(float4 premultiplied_linear) {
     return premultiplied_linear;
 }

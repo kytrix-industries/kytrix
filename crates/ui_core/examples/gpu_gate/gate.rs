@@ -530,7 +530,7 @@ fn notes() -> Vec<String> {
         "clip_single 是单条预合成 clip 的旧 PSO 计时档（插值器关闭，走 quad_clip：128 实例 + 48）；clip_interp 是同一场景、同一覆盖面积的 clip 插值器档（quad_clip_interp：0 实例 + 48 + 8 = 56 B/px）；clip 档是 9 链 ClipBaked（最坏 560 B/px）".to_owned(),
         "text_run / text_run_uber 是同一份 4K 全屏文本场景（container Bounds clip + 每层一条 160px 段落，run 数按行数出现）：text_run 开 run 插值器（quad_run_interp：0 run 头 + 0 quad + 48 单条 ClipEntry + 16 = 64 B/px），text_run_uber 关插值器（quad_run：40 run 头 + 20 quad + 48 单条 = 108 B/px）；instances 在文本场景里 = glyph run 数（每层至少 1 条），text_run_draws 必须等于 glyph_runs"
             .to_owned(),
-        "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow、quad_run_interp PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
+        "平台轴：P3c-1/P5 的 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow、quad_run_interp PSO 自 P6a 起三端同批（Windows/D3D12、macOS/Metal、Linux/Vulkan 共用 render/batch.rs 的批次分类）。本 example 只在 Windows/D3D12 + WARP 上计时与断言 draw 数"
             .to_owned(),
         "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
             .to_owned(),

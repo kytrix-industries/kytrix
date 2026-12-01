@@ -4,10 +4,7 @@ use super::{
     GpuRenderer,
     persist::rtv_handle,
     plan::TargetState,
-    record::{
-        DrawView, FastPathDraws, bind_frame, draw_ops, draw_root_composite, geometry_root,
-        root_uniform,
-    },
+    record::{DrawView, bind_frame, draw_ops, draw_root_composite, geometry_root, root_uniform},
 };
 use crate::{
     error::EngineError,
@@ -26,6 +23,7 @@ use crate::{
         scene::ChunkStore,
     },
     render::{
+        batch::FastPathDraws,
         chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,

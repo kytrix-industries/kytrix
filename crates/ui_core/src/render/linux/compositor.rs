@@ -34,6 +34,7 @@ use crate::{
     platform::linux::dpi,
     render::{
         RenderStats,
+        batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan},
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         retire::GpuResourceHandle,
@@ -750,7 +751,7 @@ impl GpuRenderer {
         for handle in retired {
             self.sync.retire(slot.signal_value, handle);
         }
-        let (draw_calls, geometry_uploaded_bytes) =
+        let (draw_calls, geometry_uploaded_bytes, fast_path_draws) =
             recorded.map_err(|error| self.classify(error))?;
         #[cfg(not(feature = "perf-probe"))]
         let _ = upload;
@@ -760,11 +761,11 @@ impl GpuRenderer {
                 instances: payload.drawn_instances() + payload.drawn_runs(),
                 glyph_runs: payload.drawn_runs(),
                 glyph_quads: payload.drawn_quads(),
-                solid_draws: 0,
-                rounded_draws: 0,
-                shadow_draws: 0,
-                clip_interp_draws: 0,
-                text_run_draws: 0,
+                solid_draws: fast_path_draws.solid,
+                rounded_draws: fast_path_draws.rounded,
+                shadow_draws: fast_path_draws.shadow,
+                clip_interp_draws: fast_path_draws.clip_interp,
+                text_run_draws: fast_path_draws.text_run,
                 #[cfg(feature = "perf-probe")]
                 clip_draws: 0,
                 #[cfg(feature = "perf-probe")]
@@ -798,7 +799,7 @@ impl GpuRenderer {
         image_index: Option<u32>,
         regions: UploadRegions,
         retired: &mut Vec<GpuResourceHandle>,
-    ) -> Result<(u32, usize), EngineError> {
+    ) -> Result<(u32, usize, FastPathDraws), EngineError> {
         let full = frame.is_full();
         let rebuild = {
             let atlas = shared.atlas();
@@ -850,7 +851,7 @@ impl GpuRenderer {
         regions: UploadRegions,
         retired: &mut Vec<GpuResourceHandle>,
         full: bool,
-    ) -> Result<(u32, usize), EngineError> {
+    ) -> Result<(u32, usize, FastPathDraws), EngineError> {
         let upload_buffer = self.upload.buffer(slot.index);
         let previous = self.written_slots[slot.index];
         if previous != Some((upload_buffer, regions)) {
@@ -882,7 +883,7 @@ impl GpuRenderer {
         let geometry_uploaded_bytes =
             self.geometry
                 .prepare(shared, command, payload.geometry(), retired)?;
-        let (draw_calls, geometry_retired) =
+        let (draw_calls, fast_path_draws, geometry_retired) =
             self.draw(shared, command, slot.index, payload, frame, full)?;
         retired.extend(geometry_retired);
         if let Some(image_index) = image_index {
@@ -900,7 +901,7 @@ impl GpuRenderer {
         self.submit_commands(shared, slot, command, slot.signal_value, image_index)?;
         self.sync.advance(slot);
         self.last_sequence = slot.signal_value;
-        Ok((draw_calls, geometry_uploaded_bytes))
+        Ok((draw_calls, geometry_uploaded_bytes, fast_path_draws))
     }
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn finish_sync(
@@ -1187,8 +1188,11 @@ impl GpuRenderer {
         payload: &FramePayload,
         frame: &FramePlan,
         full: bool,
-    ) -> Result<(u32, Vec<GpuResourceHandle>), EngineError> {
+    ) -> Result<(u32, FastPathDraws, Vec<GpuResourceHandle>), EngineError> {
         let mut draw_calls = 0u32;
+        let mut fast_path_draws = FastPathDraws::default();
+        let solid_bytes = self.mirror.instances().bytes();
+        let run_bytes = self.mirror.runs().bytes();
         let extent = self.extent();
         let clear = vk::ClearValue {
             color: vk::ClearColorValue {
@@ -1269,6 +1273,9 @@ impl GpuRenderer {
                     payload,
                     root,
                     [0, 0, extent.width as i32, extent.height as i32],
+                    solid_bytes,
+                    run_bytes,
+                    &mut fast_path_draws,
                 )?;
             }
             false => {
@@ -1301,6 +1308,9 @@ impl GpuRenderer {
                                 rect.x1.value(),
                                 rect.y1.value(),
                             ],
+                            solid_bytes,
+                            run_bytes,
+                            &mut fast_path_draws,
                         )?);
                     }
                 }
@@ -1311,7 +1321,7 @@ impl GpuRenderer {
             shared.raw().cmd_end_render_pass(command);
         }
         self.geometry.retain_recent(&mut geometry_retired);
-        Ok((draw_calls, geometry_retired))
+        Ok((draw_calls, fast_path_draws, geometry_retired))
     }
 
     fn copy_to_swapchain(
@@ -1881,8 +1891,12 @@ fn draw_ops(
     payload: &FramePayload,
     root: RootUniform,
     scissor: [i32; 4],
+    solid_bytes: &[u8],
+    run_bytes: &[u8],
+    fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let mut draw_calls = 0u32;
+    let gates = fast_path_gates();
     let scissor_bounds = DeviceRect::from_edges(
         dp(scissor[0]),
         dp(scissor[1]),
@@ -1921,12 +1935,13 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(rect)]);
                     }
                 }
+                let path = QuadPath::select(batch_draw_flags(solid_bytes, start, len), gates);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(
                         command,
                         vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.quad(),
+                        pipeline.quad_path(path),
                     );
                     shared.raw().cmd_push_constants(
                         command,
@@ -1944,6 +1959,7 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
                     }
                 }
+                fast_path_draws.note_quad(path);
                 draw_calls = draw_calls.saturating_add(1);
             }
             FrameOp::GlyphRun {
@@ -1980,12 +1996,17 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(rect)]);
                     }
                 }
+                let text_run = gates.text_run && run_is_interp(run_bytes, run).unwrap_or(false);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(
                         command,
                         vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.quad_run(),
+                        if text_run {
+                            pipeline.quad_run_interp()
+                        } else {
+                            pipeline.quad_run()
+                        },
                     );
                     shared.raw().cmd_push_constants(
                         command,
@@ -2003,6 +2024,7 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
                     }
                 }
+                fast_path_draws.note_text_run(text_run);
                 draw_calls = draw_calls.saturating_add(1);
             }
             FrameOp::Geometry {

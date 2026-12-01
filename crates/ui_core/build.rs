@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 18] = [
+const SOURCES: [&str; 29] = [
     "common.hlsl",
     "quad.hlsl",
     "layer.hlsl",
@@ -16,8 +16,19 @@ const SOURCES: [&str; 18] = [
     "common.frag.glsl",
     "quad.vert.glsl",
     "quad.frag.glsl",
+    "quad_clip.frag.glsl",
+    "quad_solid.vert.glsl",
+    "quad_solid.frag.glsl",
+    "quad_rounded.vert.glsl",
+    "quad_rounded.frag.glsl",
+    "quad_shadow.vert.glsl",
+    "quad_shadow.frag.glsl",
+    "quad_clip_interp.vert.glsl",
+    "quad_clip_interp.frag.glsl",
     "quad_run.vert.glsl",
     "quad_run.frag.glsl",
+    "quad_run_interp.vert.glsl",
+    "quad_run_interp.frag.glsl",
     "geometry.ui.vert.glsl",
     "geometry.textured.vert.glsl",
     "geometry.ui.frag.glsl",
@@ -228,11 +239,22 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
     ),
 ];
 
-const VULKAN_ENTRIES: [(&str, &str); 9] = [
+const VULKAN_ENTRIES: [(&str, &str); 20] = [
     ("quad.vert.glsl", "quad.vs.spv"),
     ("quad.frag.glsl", "quad.ps.spv"),
+    ("quad_clip.frag.glsl", "quad_clip.ps.spv"),
+    ("quad_solid.vert.glsl", "quad_solid.vs.spv"),
+    ("quad_solid.frag.glsl", "quad_solid.ps.spv"),
+    ("quad_rounded.vert.glsl", "quad_rounded.vs.spv"),
+    ("quad_rounded.frag.glsl", "quad_rounded.ps.spv"),
+    ("quad_shadow.vert.glsl", "quad_shadow.vs.spv"),
+    ("quad_shadow.frag.glsl", "quad_shadow.ps.spv"),
+    ("quad_clip_interp.vert.glsl", "quad_clip_interp.vs.spv"),
+    ("quad_clip_interp.frag.glsl", "quad_clip_interp.ps.spv"),
     ("quad_run.vert.glsl", "quad_run.vs.spv"),
     ("quad_run.frag.glsl", "quad_run.ps.spv"),
+    ("quad_run_interp.vert.glsl", "quad_run_interp.vs.spv"),
+    ("quad_run_interp.frag.glsl", "quad_run_interp.ps.spv"),
     ("geometry.ui.vert.glsl", "geometry.vs_ui.spv"),
     ("geometry.textured.vert.glsl", "geometry.vs_textured.spv"),
     ("geometry.ui.frag.glsl", "geometry.ps_ui.spv"),
@@ -591,7 +613,7 @@ fn validate_color_glyph_branch(shader_dir: &Path) {
     let hlsl_common = read(&shader_dir.join("common.hlsl"));
     let hlsl_quad = read(&shader_dir.join("quad.hlsl"));
     let glsl_common = read(&shader_dir.join("common.glsl"));
-    let glsl_quad = read(&shader_dir.join("quad.frag.glsl"));
+    let glsl_frag_common = read(&shader_dir.join("common.frag.glsl"));
     let metal_quad = read(&shader_dir.join("quad.metal"));
     for (file, src, anchor, expected) in [
         (
@@ -619,14 +641,14 @@ fn validate_color_glyph_branch(shader_dir: &Path) {
             "彩色字形图集绑定到 binding 6",
         ),
         (
-            "quad.frag.glsl",
-            &glsl_quad,
+            "common.frag.glsl",
+            &glsl_frag_common,
             "texture(color_glyph_atlas",
             "kind=8 分支采样 color_glyph_atlas",
         ),
         (
-            "quad.frag.glsl",
-            &glsl_quad,
+            "common.frag.glsl",
+            &glsl_frag_common,
             "vec4(texel.rgb * texel.a, texel.a)",
             "彩色输出的单次预乘向量",
         ),
