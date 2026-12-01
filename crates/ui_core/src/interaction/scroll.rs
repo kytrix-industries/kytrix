@@ -475,9 +475,18 @@ pub(crate) fn route_wheel(
         let tree = target_window.tree();
         let slot = tree.scroll_slot(target)?;
         let viewport = viewport(tree, target).size;
+        let anchor = target_window
+            .scroll_handoffs()
+            .iter()
+            .find(|handoff| handoff.node == target)
+            .map_or(slot.offset, |handoff| {
+                LogicalPoint::new(px(handoff.slide.to[0]), px(handoff.slide.to[1]))
+            });
+        let mut pending = slot;
+        pending.offset = anchor;
         let requested = request_px(&slot, raw, unit);
-        let application = apply_scroll(&slot, viewport, requested);
-        Some((slot.offset, application))
+        let application = apply_scroll(&pending, viewport, requested);
+        Some((anchor, application))
     }) else {
         clear_scroll_session(app, window);
         return;
@@ -488,7 +497,22 @@ pub(crate) fn route_wheel(
             offset.y + application.applied.y,
         );
         let handle = ScrollHandle::new(window, target);
+        let compositor_owned = app.window(window).is_some_and(|target_window| {
+            crate::app::scroll_motion::eligible(target_window, target)
+        });
+        let from = if compositor_owned {
+            crate::app::scroll_motion::current_visual(app, window, target).unwrap_or(offset)
+        } else {
+            offset
+        };
         let _ = app.scroll_to(&handle, goal);
+        if compositor_owned {
+            let landed = app
+                .window(window)
+                .and_then(|target_window| target_window.tree().scroll_slot(target))
+                .map_or(goal, |slot| slot.offset);
+            crate::app::scroll_motion::begin(app, window, target, from, landed, Instant::now());
+        }
         refresh_hover_under_pointer(app, window);
     }
     let kind = session.map_or(session_kind(phase), |active| active.kind);

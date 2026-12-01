@@ -146,6 +146,7 @@ pub(crate) fn scroll_to(
             return Err(EngineError::NotScrollable { node });
         }
     }
+    crate::app::scroll_motion::cancel(app, window, node);
     let Some(target) = app.windows.get_mut(&window) else {
         return Ok(());
     };
@@ -190,6 +191,7 @@ pub(crate) fn clamp_scroll_offsets(app: &mut App, window: WindowId) -> bool {
     let nodes: SmallVec<[crate::node::id::NodeId; 8]> =
         target.tree().scroll_containers().iter().copied().collect();
     let mut changed = false;
+    let mut clamped: SmallVec<[crate::node::id::NodeId; 8]> = SmallVec::new();
     for node in nodes {
         let Some(slot) = target.tree().scroll_slot(node) else {
             continue;
@@ -212,7 +214,11 @@ pub(crate) fn clamp_scroll_offsets(app: &mut App, window: WindowId) -> bool {
             geometry: true,
             order: false,
         });
+        clamped.push(node);
         changed = true;
+    }
+    for node in clamped {
+        crate::app::scroll_motion::cancel(app, window, node);
     }
     changed
 }

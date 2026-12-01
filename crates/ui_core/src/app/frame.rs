@@ -66,11 +66,15 @@ fn frame_impl(
     #[cfg(feature = "perf-probe")]
     let mut perf_cursor = frame_started;
     super::timer::run_due(app);
+    let motion_completed =
+        crate::render::compositor_thread::compositor().take_motion_completion(window);
     if app.animations.iter().any(|slot| slot.handoff.is_some()) {
-        super::animation::sync_compositor_motion(app);
+        super::animation::sync_compositor_motion(app, motion_completed);
         super::animation::catch_up_handoffs_on_scale_change(app, window);
         super::animation::sync_motion_visual(app, window);
     }
+    super::scroll_motion::sync_completion(app, window, motion_completed);
+    super::scroll_motion::sync_visual(app, window);
     super::animation::dispatch_completions(app);
     if !app.compositor_waker_installed
         && app
@@ -362,6 +366,13 @@ fn frame_impl(
             return None;
         }
     };
+    if app
+        .windows
+        .get_mut(&window)
+        .is_some_and(Window::take_scroll_handoffs_stale)
+    {
+        super::scroll_motion::catch_up_all(app, window);
+    }
     #[cfg(feature = "test-support")]
     {
         let Some(target) = app.windows.get(&window) else {

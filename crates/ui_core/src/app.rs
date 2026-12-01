@@ -16,6 +16,7 @@ mod invalidate;
 pub(crate) mod popup;
 mod resources;
 mod scroll;
+pub(crate) mod scroll_motion;
 mod signal_api;
 mod style_pass;
 mod text_pass;
@@ -148,6 +149,7 @@ pub struct App {
     animations: Vec<AnimationSlot>,
     next_animation: u32,
     next_motion_generation: u64,
+    next_scroll_revision: u64,
     compositor_waker_installed: bool,
     animation_completions: std::collections::VecDeque<AnimationCompletion>,
     animation_complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
@@ -447,6 +449,7 @@ impl App {
             animations: Vec::new(),
             next_animation: 1,
             next_motion_generation: 1,
+            next_scroll_revision: 1,
             compositor_waker_installed: false,
             animation_completions: std::collections::VecDeque::new(),
             animation_complete_handler: None,
@@ -2442,6 +2445,8 @@ mod e17_tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod removal_tests;
+#[cfg(all(test, feature = "test-support", windows))]
+mod scroll_motion_tests;
 
 #[cfg(all(test, feature = "automation"))]
 mod automation_tests;

@@ -73,26 +73,51 @@ pub(crate) struct MotionTrack {
     pub easing: Easing,
 }
 
-impl MotionTrack {
-    fn eased_at(&self, now: Instant) -> Option<f32> {
-        if now <= self.start {
-            return None;
-        }
-        let elapsed = now.saturating_duration_since(self.start);
-        if elapsed >= self.duration {
-            return Some(1.0);
-        }
-        Some(self.easing.sample(anim::progress(elapsed, self.duration)))
-    }
+fn curve_value(now: Instant, start: Instant, duration: Duration, easing: Easing) -> f32 {
+    let elapsed = now.saturating_duration_since(start);
+    easing.sample(anim::progress(elapsed, duration))
+}
 
+impl MotionTrack {
     pub(crate) fn sample_at(&self, now: Instant) -> MotionSample {
-        self.eased_at(now)
-            .map_or_else(|| self.value.sample(0.0), |eased| self.value.sample(eased))
+        self.value
+            .sample(curve_value(now, self.start, self.duration, self.easing))
     }
 
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.start) >= self.duration
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollSlide {
+    pub revision: u64,
+    pub slot: u32,
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+    pub start: Instant,
+    pub duration: Duration,
+    pub easing: Easing,
+}
+
+impl ScrollSlide {
+    pub(crate) fn sample_at(&self, now: Instant) -> [f32; 2] {
+        let eased = curve_value(now, self.start, self.duration, self.easing);
+        [
+            anim::lerp(self.from[0], self.to[0], eased),
+            anim::lerp(self.from[1], self.to[1], eased),
+        ]
+    }
+
+    pub(crate) fn finished_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.duration
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollHandoff {
+    pub node: crate::node::id::NodeId,
+    pub slide: ScrollSlide,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,7 +243,10 @@ impl MotionEvaluation {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue, PaletteSlot};
+    use super::{
+        MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue, PaletteSlot,
+        ScrollSlide,
+    };
     use crate::interaction::Easing;
 
     fn binding(effect: u32) -> MotionBinding {
@@ -376,5 +404,49 @@ mod tests {
         assert_eq!(quarter.values.len(), 0, "缩放轨道不得写 α 报告值");
         assert!(quarter.active);
         assert!(table.finished_at(start + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_scroll_slide_hits_its_endpoints_and_keeps_logical_subpixel_offsets() {
+        let start = Instant::now();
+        let slide = ScrollSlide {
+            revision: 7,
+            slot: 3,
+            from: [0.0, 0.0],
+            to: [0.0, 120.0],
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::Linear,
+        };
+        assert_eq!(
+            slide.sample_at(start),
+            [0.0, 0.0],
+            "开始前钉在初值（滚动偏移是逻辑 px）"
+        );
+        assert_eq!(
+            slide.sample_at(start + Duration::from_millis(25)),
+            [0.0, 30.0],
+            "线性曲线四分之一处 = 四分之一的位移"
+        );
+        assert_eq!(
+            slide.sample_at(start + Duration::from_millis(100)),
+            [0.0, 120.0],
+            "终点精确落在目标偏移（不做整像素 round，与既有滚动口径一致）"
+        );
+        assert_eq!(
+            slide.sample_at(start + Duration::from_millis(400)),
+            [0.0, 120.0]
+        );
+        assert!(!slide.finished_at(start + Duration::from_millis(99)));
+        assert!(slide.finished_at(start + Duration::from_millis(100)));
+        let eased = ScrollSlide {
+            easing: Easing::EaseOutCubic,
+            ..slide
+        };
+        let half = eased.sample_at(start + Duration::from_millis(50))[1];
+        assert!(
+            half > 60.0 && half < 120.0,
+            "ease-out 中段必须领先线性曲线：{half}"
+        );
     }
 }

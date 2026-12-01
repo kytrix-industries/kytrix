@@ -211,6 +211,7 @@ pub(crate) fn paint_frame(
     };
     delta.palette = window.tree.chains_mut().take_palette();
     delta.motion = window.take_motion();
+    delta.scroll_slides = crate::app::scroll_motion::take_slides(window, full_paint);
     {
         perf_guard!(Absorb);
         if let Some(previous) = window.pending_delta.take() {

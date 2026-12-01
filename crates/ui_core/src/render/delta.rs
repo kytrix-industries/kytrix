@@ -58,6 +58,7 @@ pub(crate) struct SceneDelta {
     pub scroll: Vec<ScrollDelta>,
     pub palette: Option<PaletteUpdate>,
     pub motion: Option<Arc<crate::render::motion::MotionTable>>,
+    pub scroll_slides: Option<Arc<[crate::render::motion::ScrollSlide]>>,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
     pub layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     pub full: bool,
@@ -74,6 +75,7 @@ impl SceneDelta {
             scroll: Vec::with_capacity(0),
             palette: None,
             motion: None,
+            scroll_slides: None,
             geometries: Vec::with_capacity(0),
             layers: None,
             full: false,
@@ -91,6 +93,7 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         scroll,
         palette,
         motion,
+        scroll_slides,
         geometries,
         layers,
         full,
@@ -119,6 +122,9 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     };
     if new.motion.is_none() {
         new.motion = motion;
+    }
+    if new.scroll_slides.is_none() {
+        new.scroll_slides = scroll_slides;
     }
     if !new_was_full && !chunks.is_empty() {
         let mut covered: ahash::HashSet<u32> = {
@@ -532,6 +538,25 @@ impl ScrollTable {
             .unwrap_or_else(|| LogicalPoint::new(px(0.0), px(0.0)));
         let factor = scale.factor();
         [(-offset.x * factor).value(), (-offset.y * factor).value()]
+    }
+
+    pub(crate) fn set_offset(&mut self, slot: u32, offset: LogicalPoint) -> bool {
+        let index = slot as usize;
+        if self.offsets.len() <= index {
+            self.offsets
+                .resize(index + 1, LogicalPoint::new(px(0.0), px(0.0)));
+            self.viewports
+                .resize(index + 1, DeviceRect::new(dp(0), dp(0), dp(0), dp(0)));
+        }
+        if self.offsets[index] == offset {
+            return false;
+        }
+        self.offsets[index] = offset;
+        true
+    }
+
+    pub(crate) fn viewport(&self, slot: u32) -> Option<DeviceRect> {
+        self.viewports.get(slot as usize).copied()
     }
 
     pub(crate) fn to_payload(&self, scale: DevicePixelRatio, out: &mut Vec<[f32; 2]>) {
@@ -948,6 +973,37 @@ mod tests {
             offset: LogicalPoint::new(px(0.0), px(y)),
             viewport: DeviceRect::new(dp(0), dp(0), dp(64), dp(64)),
         }
+    }
+
+    #[test]
+    fn the_scroll_table_rewrites_offsets_for_the_compositor_slide() {
+        let scale = DevicePixelRatio::ONE;
+        let viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
+        let mut table = ScrollTable::new();
+        let _ = table.apply(&[scroll_delta(1, 0.0)], scale);
+        assert_eq!(
+            table.viewport(1),
+            Some(viewport),
+            "槽位视口是逐块 damage 的来源"
+        );
+        assert!(table.set_offset(1, LogicalPoint::new(px(0.0), px(30.0))));
+        assert_eq!(
+            table.physical_offset(1, scale),
+            [0.0, -30.0],
+            "滑轨写入的偏移必须直接成为载荷平移量"
+        );
+        assert!(
+            !table.set_offset(1, LogicalPoint::new(px(0.0), px(30.0))),
+            "同值写入必须报告未变化（damage 只覆盖真的动了的那一帧）"
+        );
+        assert!(
+            table.set_offset(2, LogicalPoint::new(px(5.0), px(0.0))),
+            "未出现过的槽位必须按需扩容再写入"
+        );
+        assert_eq!(
+            table.viewport(2),
+            Some(DeviceRect::new(dp(0), dp(0), dp(0), dp(0)))
+        );
     }
 
     #[test]

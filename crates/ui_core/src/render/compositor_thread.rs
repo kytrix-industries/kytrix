@@ -48,6 +48,8 @@ pub(crate) struct MotionReport {
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: smallvec::SmallVec<[(u32, f32); 8]>,
+    pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
+    pub scroll_revision: u64,
 }
 
 impl MotionReport {
@@ -67,6 +69,13 @@ impl MotionReport {
 
     pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
         self.scales
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value)
+    }
+
+    pub(crate) fn scroll_for(&self, slot: u32) -> Option<[f32; 2]> {
+        self.scrolls
             .iter()
             .find(|(index, _)| *index == slot)
             .map(|(_, value)| *value)
@@ -201,6 +210,7 @@ struct CompositorShared {
     running: AtomicBool,
     reports: Mutex<ahash::HashMap<WindowId, MotionReport>>,
     completed: Mutex<Vec<WindowId>>,
+    resets: Mutex<ahash::HashSet<WindowId>>,
     waker: Mutex<Option<Arc<crate::platform::dispatcher::Dispatcher>>>,
 }
 
@@ -259,6 +269,11 @@ impl CompositorShared {
         }
     }
 
+    fn take_resets(&self) -> Vec<WindowId> {
+        let mut resets = self.resets.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *resets).into_iter().collect()
+    }
+
     fn forget_window(&self, window: WindowId) {
         self.reports
             .lock()
@@ -302,6 +317,7 @@ impl CompositorHandle {
                 running: AtomicBool::new(false),
                 reports: Mutex::new(ahash::HashMap::default()),
                 completed: Mutex::new(Vec::new()),
+                resets: Mutex::new(ahash::HashSet::default()),
                 waker: Mutex::new(None),
             }),
         }
@@ -332,20 +348,29 @@ impl CompositorHandle {
             .remove(&window);
     }
 
-    pub(crate) fn take_motion_completion(&self) -> bool {
+    pub(crate) fn take_motion_completion(&self, window: WindowId) -> bool {
         let mut completed = self
             .shared
             .completed
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let any = !completed.is_empty();
-        completed.clear();
-        any
+        match completed.iter().position(|id| *id == window) {
+            Some(index) => {
+                completed.remove(index);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn register(self: &Arc<Self>, window: WindowId, sink: Arc<dyn FrameSink>) {
         self.shared.lock_sinks().insert(window, sink);
         self.shared.forget_window(window);
+        self.shared
+            .resets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(window);
         self.ensure_running();
     }
 
@@ -477,6 +502,9 @@ fn serve(shared: &Arc<CompositorShared>) {
             InboxWait::Timeout => Vec::new(),
             InboxWait::Batch(batch) => batch,
         };
+        for window in shared.take_resets() {
+            composers.remove(&window);
+        }
         if !batch.is_empty() {
             let encoding_started = Instant::now();
             let inbox_latency = batch
@@ -553,6 +581,8 @@ fn tick_motion(
                 values: frame.values.clone(),
                 translates: frame.translates.clone(),
                 scales: frame.scales.clone(),
+                scrolls: frame.scrolls.clone(),
+                scroll_revision: frame.scroll_revision,
             },
         );
         let request = FrameRequest::from_header(frame.header, frame.payload);
@@ -562,6 +592,7 @@ fn tick_motion(
             composer.set_motion(std::sync::Arc::new(
                 crate::render::motion::MotionTable::default(),
             ));
+            composer.set_scroll_slides(std::sync::Arc::from([]));
             shared.complete_motion(window);
         } else {
             let deadline = now + MOTION_FRAME_INTERVAL;

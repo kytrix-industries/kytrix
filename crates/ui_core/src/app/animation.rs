@@ -322,8 +322,8 @@ fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
     sync_motion_table(app, slot.window);
 }
 
-pub(crate) fn sync_compositor_motion(app: &mut App) -> bool {
-    if !crate::render::compositor_thread::compositor().take_motion_completion() {
+pub(crate) fn sync_compositor_motion(app: &mut App, completed: bool) -> bool {
+    if !completed {
         return false;
     }
     let mut windows: Vec<WindowId> = Vec::new();

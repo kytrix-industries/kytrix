@@ -22,6 +22,8 @@ pub(crate) struct MotionFrame {
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: smallvec::SmallVec<[(u32, f32); 8]>,
+    pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
+    pub scroll_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +48,32 @@ pub(crate) struct ComposeStats {
     pub layer_empty_targets: usize,
 }
 
+fn scroll_frame_plan(damage: &crate::render::compositor::DamageRects, surface: (u32, u32)) -> Plan {
+    let width = i32::try_from(surface.0).unwrap_or(i32::MAX);
+    let height = i32::try_from(surface.1).unwrap_or(i32::MAX);
+    let bounds = crate::math::DeviceRect::new(
+        crate::math::dp(0),
+        crate::math::dp(0),
+        crate::math::dp(width),
+        crate::math::dp(height),
+    );
+    let mut rects = crate::render::compositor::DamageRects::new();
+    for rect in damage.as_slice() {
+        let clipped = rect.intersect(bounds);
+        if clipped.is_empty() {
+            continue;
+        }
+        if !rects.push(clipped) {
+            return Plan::Full;
+        }
+    }
+    if rects.is_empty() {
+        return Plan::Full;
+    }
+    rects.coalesce(crate::render::compositor::MAX_DRAW_PASSES);
+    Plan::Partial(rects)
+}
+
 pub(crate) struct WindowComposer {
     encoder: InstanceEncoder,
     chunks: ChunkStore,
@@ -57,6 +85,7 @@ pub(crate) struct WindowComposer {
     image_layers: u32,
     palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
     motion: std::sync::Arc<crate::render::motion::MotionTable>,
+    scroll_slides: std::sync::Arc<[crate::render::motion::ScrollSlide]>,
     motion_epoch: u32,
     last_header: Option<crate::render::delta::FrameHeader>,
     motion_index: u32,
@@ -75,6 +104,7 @@ impl WindowComposer {
             image_layers: u32::MAX,
             palette: None,
             motion: std::sync::Arc::new(crate::render::motion::MotionTable::default()),
+            scroll_slides: std::sync::Arc::from([]),
             motion_epoch: 0,
             last_header: None,
             motion_index: 0,
@@ -82,11 +112,47 @@ impl WindowComposer {
     }
 
     pub(crate) fn motion_active(&self) -> bool {
-        !self.motion.is_empty()
+        !self.motion.is_empty() || !self.scroll_slides.is_empty()
     }
 
     pub(crate) fn motion_generation(&self) -> u64 {
         self.motion.generation()
+    }
+
+    fn apply_scroll_slides(
+        &mut self,
+        now: std::time::Instant,
+    ) -> (
+        smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
+        crate::render::compositor::DamageRects,
+    ) {
+        let mut applied: smallvec::SmallVec<[(u32, [f32; 2]); 4]> = smallvec::SmallVec::new();
+        let mut damage = crate::render::compositor::DamageRects::new();
+        for slide in self.scroll_slides.iter() {
+            let offset = slide.sample_at(now);
+            let logical = crate::math::LogicalPoint::new(
+                crate::math::px(offset[0]),
+                crate::math::px(offset[1]),
+            );
+            applied.push((slide.slot, offset));
+            if !self.scroll.set_offset(slide.slot, logical) {
+                continue;
+            }
+            if let Some(viewport) = self.scroll.viewport(slide.slot)
+                && let Some(rect) = crate::render::delta::scroll_damage(viewport)
+            {
+                let _ = damage.push(rect);
+            }
+        }
+        (applied, damage)
+    }
+
+    fn scroll_slide_revision(&self) -> u64 {
+        self.scroll_slides
+            .iter()
+            .map(|slide| slide.revision)
+            .max()
+            .unwrap_or(0)
     }
 
     fn motion_palette(
@@ -105,12 +171,18 @@ impl WindowComposer {
     }
 
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
-        if self.motion.is_empty() {
+        if !self.motion_active() {
             return None;
         }
         let header = self.last_header?;
         let evaluation = self.motion.evaluate(now);
-        let done = self.motion.finished_at(now);
+        let motion_done = self.motion.finished_at(now);
+        let (scrolls, damage) = self.apply_scroll_slides(now);
+        let done = motion_done
+            && self
+                .scroll_slides
+                .iter()
+                .all(|slide| slide.finished_at(now));
         let palette = self.motion_palette(&evaluation);
         let scale = header.scale;
         let mut scroll = Vec::new();
@@ -123,7 +195,14 @@ impl WindowComposer {
         self.motion_index = self.motion_index.max(header.index.get()).saturating_add(1);
         let mut frame_header = header;
         frame_header.index = crate::window::FrameIndex::at_least_one(self.motion_index);
-        frame_header.plan = Plan::Full;
+        frame_header.plan = if evaluation.values.is_empty()
+            && evaluation.translates.is_empty()
+            && evaluation.scales.is_empty()
+        {
+            scroll_frame_plan(&damage, header.surface)
+        } else {
+            Plan::Full
+        };
         frame_header.published_at = now;
         Some(MotionFrame {
             header: frame_header,
@@ -132,6 +211,8 @@ impl WindowComposer {
             values: evaluation.values,
             translates: evaluation.translates,
             scales: evaluation.scales,
+            scrolls,
+            scroll_revision: self.scroll_slide_revision(),
         })
     }
 
@@ -140,6 +221,13 @@ impl WindowComposer {
         motion: std::sync::Arc<crate::render::motion::MotionTable>,
     ) {
         self.motion = motion;
+    }
+
+    pub(crate) fn set_scroll_slides(
+        &mut self,
+        slides: std::sync::Arc<[crate::render::motion::ScrollSlide]>,
+    ) {
+        self.scroll_slides = slides;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -168,12 +256,9 @@ impl WindowComposer {
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
-        let viewports: Vec<_> = delta
-            .scroll
-            .iter()
-            .filter_map(|scroll| scroll_damage(scroll.viewport))
-            .collect();
-        let plan = push_scroll_damage(delta.header.plan, &viewports);
+        if let Some(slides) = &delta.scroll_slides {
+            self.scroll_slides = std::sync::Arc::clone(slides);
+        }
         let limit_changed = delta.image_layers != self.image_layers;
         if limit_changed {
             self.image_layers = delta.image_layers;
@@ -188,6 +273,18 @@ impl WindowComposer {
         }
         self.motion_index = self.motion_index.max(delta.header.index.get());
         self.encoder.set_palette(self.palette.clone());
+        let now = std::time::Instant::now();
+        let motion_evaluation = self.motion.evaluate(now);
+        let (_, slide_damage) = self.apply_scroll_slides(now);
+        let viewports: Vec<_> = delta
+            .scroll
+            .iter()
+            .filter_map(|scroll| scroll_damage(scroll.viewport))
+            .collect();
+        let plan = push_scroll_damage(
+            push_scroll_damage(delta.header.plan, &viewports),
+            slide_damage.as_slice(),
+        );
         let full = delta.full || limit_changed;
         if full {
             self.encoder.invalidate();
@@ -255,7 +352,6 @@ impl WindowComposer {
         } else {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
-        let motion_evaluation = self.motion.evaluate(std::time::Instant::now());
         let motion_palette = self.motion_palette(&motion_evaluation);
         {
             payload.set_palette(motion_palette);
@@ -595,6 +691,144 @@ mod tests {
             panic!("滚动帧的 damage 必须是 Partial，实际 {:?}", scrolled.plan);
         };
         assert_eq!(rects.as_slice(), &[viewport]);
+    }
+
+    fn slide(slot: u32, to: f32, start: std::time::Instant) -> crate::render::motion::ScrollSlide {
+        crate::render::motion::ScrollSlide {
+            revision: 1,
+            slot,
+            from: [0.0, 0.0],
+            to: [0.0, to],
+            start,
+            duration: std::time::Duration::from_millis(100),
+            easing: crate::interaction::Easing::Linear,
+        }
+    }
+
+    #[test]
+    fn a_scroll_slide_drives_the_payload_offset_and_only_damages_the_viewport() {
+        use std::time::Duration;
+
+        let mut fixture = Fixture::new(4);
+        let sentinel = (
+            LogicalPoint::new(px(0.0), px(0.0)),
+            DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
+        );
+        let viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
+        let start = std::time::Instant::now();
+        let first = fixture.frame(
+            Plan::Full,
+            true,
+            &[sentinel, (LogicalPoint::new(px(0.0), px(0.0)), viewport)],
+        );
+        let composed = fixture.compose(&first);
+        assert_eq!(composed.stats.encoded_chunks, 4);
+
+        let mut delta = fixture.frame(
+            Plan::Partial(DamageRects::new()),
+            false,
+            &[sentinel, (LogicalPoint::new(px(0.0), px(120.0)), viewport)],
+        );
+        delta.scroll_slides = Some(Arc::from(vec![slide(1, 120.0, start)]));
+        let handoff = fixture.compose(&delta);
+        let replay = handoff.payload.scroll()[1];
+        assert!(
+            replay[1] > -8.0,
+            "交棒帧必须重放滑轨起点（不得直接把内容跳到 UI 目标偏移）：{replay:?}"
+        );
+        assert_eq!(
+            handoff.stats.encoded_chunks, 0,
+            "交棒帧只改偏移，不得重编码 chunk"
+        );
+
+        let quarter = fixture
+            .composer
+            .motion_frame(start + Duration::from_millis(25))
+            .expect("滑轨必须自己按 vsync 出帧");
+        assert_eq!(
+            quarter.payload.scroll()[1],
+            [0.0, -30.0],
+            "合成器求值帧的载荷平移量 = −曲线值"
+        );
+        assert!(quarter.payload.chunks().is_empty(), "滑轨帧不得带实例块");
+        assert_eq!(quarter.scrolls.as_slice(), &[(1, [0.0, 30.0])]);
+        assert_eq!(quarter.scroll_revision, 1);
+        assert!(!quarter.done);
+        let Plan::Partial(rects) = quarter.header.plan else {
+            panic!(
+                "滑轨帧的 damage 必须是 Partial，实际 {:?}",
+                quarter.header.plan
+            );
+        };
+        assert_eq!(rects.as_slice(), &[viewport], "滑轨帧只 damage 滚动视口");
+
+        let half = fixture
+            .composer
+            .motion_frame(start + Duration::from_millis(50))
+            .expect("中段帧");
+        assert_eq!(half.payload.scroll()[1], [0.0, -60.0]);
+        let end = fixture
+            .composer
+            .motion_frame(start + Duration::from_millis(100))
+            .expect("终点帧");
+        assert_eq!(
+            end.payload.scroll()[1],
+            [0.0, -120.0],
+            "终点必须精确落在 UI 目标偏移"
+        );
+        assert_eq!(end.scrolls.as_slice(), &[(1, [0.0, 120.0])]);
+        assert!(end.done, "终点帧必须报告完成");
+
+        fixture.composer.set_scroll_slides(Arc::from(Vec::new()));
+        assert!(
+            !fixture.composer.motion_active(),
+            "清空滑轨之后合成器必须停下"
+        );
+        assert!(fixture.composer.motion_frame(start).is_none());
+    }
+
+    #[test]
+    fn a_ui_frame_during_a_slide_keeps_the_compositor_offset() {
+        use std::time::Duration;
+
+        let mut fixture = Fixture::new(3);
+        let sentinel = (
+            LogicalPoint::new(px(0.0), px(0.0)),
+            DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
+        );
+        let viewport = DeviceRect::new(dp(0), dp(0), dp(64), dp(64));
+        let start = std::time::Instant::now();
+        let first = fixture.frame(
+            Plan::Full,
+            true,
+            &[sentinel, (LogicalPoint::new(px(0.0), px(0.0)), viewport)],
+        );
+        let _ = fixture.compose(&first);
+        let mut delta = fixture.frame(
+            Plan::Partial(DamageRects::new()),
+            false,
+            &[sentinel, (LogicalPoint::new(px(0.0), px(120.0)), viewport)],
+        );
+        delta.scroll_slides = Some(Arc::from(vec![slide(1, 120.0, start)]));
+        let _ = fixture.compose(&delta);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let mut ui = fixture.frame(
+            Plan::Partial(DamageRects::new()),
+            false,
+            &[sentinel, (LogicalPoint::new(px(0.0), px(20.0)), viewport)],
+        );
+        ui.scroll_slides = None;
+        let composed = fixture.compose(&ui);
+        let shown = composed.payload.scroll()[1];
+        assert!(
+            shown[1] < -15.0 && shown[1] > -60.0,
+            "UI 帧的陈旧偏移不得把画面拉回去：载荷必须用合成器当前曲线值（实际 {shown:?}）"
+        );
+        assert!(
+            composed.plan != Plan::Idle,
+            "重放的滑轨偏移必须自带视口 damage"
+        );
     }
 
     #[test]
