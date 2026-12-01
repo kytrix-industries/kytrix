@@ -27,7 +27,10 @@ use ui_core::{
         style_builder::StyleBuilder,
     },
     text::TextStylePatch,
-    window::{FrameOutcome, WindowId, WindowOptions},
+    window::{
+        FrameOutcome, WindowId, WindowOptions,
+        resources::{OffscreenBackend, WindowResourceState},
+    },
 };
 
 #[global_allocator]
@@ -46,6 +49,7 @@ const STATIC_NODES: usize = 1_000;
 const TEXT_NODES: usize = 196;
 const WARMUP_FRAMES: usize = 8;
 const SAMPLES: usize = 40;
+const GPU_TARGET_QUERY_REPS: u32 = 1_024;
 
 fn color(rgba: [u8; 4]) -> Color {
     Color::from_rgba8(rgba)
@@ -366,8 +370,10 @@ fn w1b(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         matches!(frame(&mut app, stat), FrameOutcome::Idle),
         "W1b 静态窗稳定帧必须是 Idle"
     );
+    assert_eq!(app.max_windows_per_tick(), 2, "W1b 默认 K=2");
 
     let mut tick = 0u32;
+    let mut deferrals = 0u64;
     let total = Meter::new().measure(|| {
         tick = tick.wrapping_add(1);
         app.write(&phase, animation_value(tick));
@@ -380,21 +386,120 @@ fn w1b(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         );
         app.scroll_by(&handle_b, LogicalPoint::new(px(0.0), px(3.0)))
             .expect("scroll b");
-        frame_all(&mut app, &[anim, scroll_a, scroll_b, stat]);
+        let mut rounds = 0u32;
+        loop {
+            let report = app.frame_tick(false).expect("frame tick");
+            deferrals = deferrals.saturating_add(u64::from(report.deferred));
+            rounds += 1;
+            if report.pending == 0 || rounds >= 8 {
+                break;
+            }
+        }
     });
+    let schedule = app.window_schedule_report();
     reporter.add_frame(
         "W1b_four_windows_total_ui_thread",
         &total,
-        FrameMetrics::default(),
-        "W1b：4 窗一回合 UI 线程合计（2 滚动 + 1 动画 + 1 静态帧构建，含一次输入事件派发；max_windows_per_tick 顺延计数未实现，见 NOTE）",
+        FrameMetrics {
+            deferrals: Some(deferrals),
+            ..FrameMetrics::default()
+        },
+        &format!(
+            "W1b：4 窗一回合 UI 线程合计（2 滚动 + 1 动画 + 1 静态帧构建，含一次输入派发；max_windows_per_tick={} 每拍最多构建 {} 窗，超出者顺延一 tick 并计数；本行按 K 拍数累计到一个完整回合；ticks={} built={} deferrals={}）",
+            schedule.max_windows_per_tick,
+            schedule.max_windows_per_tick,
+            schedule.ticks,
+            schedule.built,
+            schedule.deferrals
+        ),
     );
     println!(
-        "# W1b windows anim={} scroll1440={} scroll2k={} static={} deferrals_not_implemented=max_windows_per_tick",
+        "# W1b windows anim={} scroll1440={} scroll2k={} static={} max_windows_per_tick={} ticks={} built={} deferrals={}",
         anim.to_bits(),
         scroll_a.to_bits(),
         scroll_b.to_bits(),
-        stat.to_bits()
+        stat.to_bits(),
+        schedule.max_windows_per_tick,
+        schedule.ticks,
+        schedule.built,
+        schedule.deferrals
     );
+}
+
+fn worker_ready(app: &mut App, window: WindowId, timeout: std::time::Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        app.poll_window_resources();
+        let report = app
+            .window(window)
+            .expect("window exists")
+            .window_resources();
+        match report.state {
+            WindowResourceState::Ready => return,
+            WindowResourceState::Failed => panic!("W2：资源 worker 创建失败（window={window:?}）"),
+            WindowResourceState::Absent | WindowResourceState::Pending => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "W2：资源 worker 在 {timeout:?} 内未就绪"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn w2_visible(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    const VISIBLE_SAMPLES: usize = 12;
+    const VISIBLE_WARMUP: usize = 2;
+    let mut app = new_app(handle);
+    let window_a = add_window(&mut app, "w2v-a-4k", SIZE_4K);
+    mount_static_boxes(&mut app, window_a, STATIC_NODES);
+    warm(&mut app, &[window_a]);
+
+    let mut visible = Samples::with_capacity(VISIBLE_SAMPLES);
+    let mut ready = Samples::with_capacity(VISIBLE_SAMPLES);
+    let mut state = WindowResourceState::Absent;
+    for index in 0..VISIBLE_SAMPLES + VISIBLE_WARMUP {
+        let started = Instant::now();
+        let window_b = add_window(&mut app, "w2v-b-1440p", SIZE_1440P);
+        mount_static_boxes(&mut app, window_b, STATIC_NODES);
+        app.window_mut(window_b)
+            .expect("window b exists")
+            .request_offscreen_resources(OffscreenBackend::Warp)
+            .expect("W2：资源 worker 必须可启动");
+        worker_ready(&mut app, window_b, std::time::Duration::from_millis(5_000));
+        let ready_ns = nanos(started.elapsed());
+        frame(&mut app, window_b);
+        let visible_ns = nanos(started.elapsed());
+        let report = app.window(window_b).expect("window b").window_resources();
+        state = report.state;
+        app.close_window(window_b);
+        if index >= VISIBLE_WARMUP {
+            visible.add_ns(visible_ns);
+            ready.add_ns(ready_ns);
+        }
+    }
+    let ready_summary = ready.summary();
+    reporter.add_frame(
+        "W2_second_window_first_visible",
+        &visible,
+        FrameMetrics::default(),
+        &format!(
+            "W2 ②：建窗 → 资源 worker 就绪 → 首帧提交（含资源创建；WARP 离屏，state={state:?}；资源就绪 p50={} p95={}）",
+            format_ns(ready_summary.p50_ns),
+            format_ns(ready_summary.p95_ns)
+        ),
+    );
+    println!(
+        "# W2 resources-worker state={state:?} ready_p50_ns={} ready_p95_ns={} visible_p50_ns={} visible_p95_ns={}",
+        ready_summary.p50_ns,
+        ready_summary.p95_ns,
+        visible.summary().p50_ns,
+        visible.summary().p95_ns
+    );
+}
+
+fn format_ns(ns: u64) -> String {
+    format!("{:.3} ms", ns as f64 / 1e6)
 }
 
 fn w2(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
@@ -429,7 +534,7 @@ fn w2(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         "W2_create_window_cpu",
         &create_only,
         FrameMetrics::default(),
-        "W2：App::create_window CPU 登记成本（无 OS 窗口/无 GPU 资源；WindowResources worker 未实现，资源创建不计入）",
+        "W2：App::create_window CPU 登记成本（无 OS 窗口/无 GPU 资源；GPU 资源由 WindowResources worker 创建，见 W2_second_window_first_visible）",
     );
 
     let mut first_frames = Samples::with_capacity(SAMPLES);
@@ -486,7 +591,7 @@ fn w2(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         "W2_second_window_first_frame",
         &first_frames,
         FrameMetrics::default(),
-        "W2 ①：建窗后首帧 frame() CPU 提交（资源 worker 未实现，资源创建不计入；create_window 本体见 W2_create_window_cpu）",
+        "W2 ①：资源 worker 就绪后建窗首帧 frame() CPU 提交（资源创建不计入本行，见 W2_second_window_first_visible；create_window 本体见 W2_create_window_cpu）",
     );
     reporter.add_frame(
         "W2_window_a_frame_during_create",
@@ -667,9 +772,36 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         );
         windows.push(window);
     }
+    for window in &windows {
+        app.window_mut(*window)
+            .expect("window exists")
+            .request_offscreen_resources(OffscreenBackend::Warp)
+            .expect("W4：资源 worker 必须可启动");
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        app.poll_window_resources();
+        let ready = windows.iter().all(|window| {
+            app.window(*window)
+                .expect("window exists")
+                .window_resources()
+                .state
+                == WindowResourceState::Ready
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "W4：4 窗资源 worker 未在 30 s 内就绪"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     for _ in 0..3 {
         frame_all(&mut app, &windows);
     }
+    ui_core::perf::probe::request_atlas_snapshot();
+    frame_all(&mut app, &windows);
     let atlas_epoch = app.atlas_epoch();
     let atlas_pages = app.atlas_page_count();
     let mut epochs = Vec::with_capacity(windows.len());
@@ -698,6 +830,99 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     );
     assert_eq!(app.windows().count(), windows.len(), "W4：4 窗必须同时存在");
 
+    let mut gpu_target_sum = 0u64;
+    let mut gpu_budget_sum = 0u64;
+    for (index, window) in windows.iter().enumerate() {
+        let report = app
+            .window(*window)
+            .expect("window exists")
+            .window_resources();
+        assert!(report.is_ready(), "W4：窗 {index} 资源必须就绪");
+        assert!(
+            report.worker_thread,
+            "W4：窗 {index} 资源必须由 worker 创建"
+        );
+        assert!(
+            report.within_budget(),
+            "W4：窗 {index} GPU target {} B 超预算 {} B（§4.3.2）",
+            report.gpu_target_bytes,
+            report.budget_bytes
+        );
+        assert!(
+            report.ready_latency_ns.is_some(),
+            "W4：窗 {index} 必须记录 worker 就绪延迟"
+        );
+        gpu_target_sum = gpu_target_sum.saturating_add(report.gpu_target_bytes);
+        gpu_budget_sum = gpu_budget_sum.saturating_add(report.budget_bytes);
+        let mut query = Samples::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            for _ in 0..GPU_TARGET_QUERY_REPS {
+                let profiled = app
+                    .window(*window)
+                    .expect("window exists")
+                    .window_resources();
+                std::hint::black_box(profiled);
+            }
+            query.add_ns(nanos(started.elapsed()) / u64::from(GPU_TARGET_QUERY_REPS));
+        }
+        let profile_view = app
+            .window(*window)
+            .expect("window exists")
+            .window_resources();
+        assert_eq!(profile_view.gpu_target_bytes, report.gpu_target_bytes);
+        println!(
+            "# W4 gpu-target window={} index={index} gpu_target_bytes={} budget_bytes={} ready_latency_ns={:?} worker={}",
+            window.to_bits(),
+            report.gpu_target_bytes,
+            report.budget_bytes,
+            report.ready_latency_ns,
+            report.worker_thread
+        );
+        reporter.add_frame(
+            &format!("W4_window_{index}_gpu_target"),
+            &query,
+            FrameMetrics {
+                gpu_bytes: Some(report.gpu_target_bytes),
+                gpu_budget_bytes: Some(report.budget_bytes),
+                ..FrameMetrics::default()
+            },
+            &format!(
+                "W4：窗 {index} GPU target bytes {} ≤ 预算 {}（§4.3.2：3 个 swapchain buffer + persist = 4 surfaces × 4 B/px + mirror/staging + 独占池 96MB；p50 是查询开销，gpu 字节看 gpu_bytes 字段）",
+                report.gpu_target_bytes,
+                report.budget_bytes,
+            ),
+        );
+    }
+
+    let mut rss_query = Samples::with_capacity(SAMPLES);
+    let mut resident = None;
+    for _ in 0..SAMPLES {
+        let started = Instant::now();
+        resident = ui_core::perf::memory::process_resident_sample();
+        rss_query.add_ns(nanos(started.elapsed()));
+    }
+    let resident = resident.expect("W4：进程 RSS 采样必须可用");
+    assert!(resident.resident_bytes > 0, "W4：进程 RSS 不得超过 0");
+    println!(
+        "# W4 rss resident_bytes={} budget_bytes={} within_budget={}",
+        resident.resident_bytes,
+        resident.budget_bytes,
+        resident.within_budget()
+    );
+    reporter.add_frame(
+        "W4_process_resident",
+        &rss_query,
+        FrameMetrics {
+            rss_bytes: Some(resident.resident_bytes),
+            ..FrameMetrics::default()
+        },
+        &format!(
+            "W4：进程 RSS {:.1} MiB（60 MiB 常驻目标绑定产品 subject，proxy bench 只记录不硬门禁；p50 是采样开销）",
+            resident.resident_bytes as f64 / (1_024.0 * 1_024.0)
+        ),
+    );
+
     let round = Meter::new().measure(|| {
         frame_all(&mut app, &windows);
     });
@@ -706,7 +931,7 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         &round,
         FrameMetrics::default(),
         &format!(
-            "W4：4 窗稳定回合 UI CPU（共享图集 pages={atlas_pages} epoch={atlas_epoch} atlas_capacity={atlas_capacity_bytes}B；每窗独立 damage/target）；内存/GPU 记录见 NOTE"
+            "W4：4 窗稳定回合 UI CPU（共享图集 pages={atlas_pages} epoch={atlas_epoch} atlas_capacity={atlas_capacity_bytes}B；每窗独立 damage/target；GPU target 合计 {gpu_target_sum} B / 预算合计 {gpu_budget_sum} B）"
         ),
     );
     for window in &windows {
@@ -714,7 +939,7 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     }
     assert_eq!(app.windows().count(), 0, "W4：关闭后不得残留窗口");
     println!(
-        "# W4 NOTE: 每窗 CPU live/RSS 记录由 benches/memory.rs 的 MemoryReport 覆盖（本 bench 只记录共享图集容量 {atlas_capacity_bytes}B 与每窗独立 target/damage）；共享 device/每窗独立 target 的真实 GPU 预算需 WindowResources 资源 worker（P6a 资源包），本 bench 不伪造 GPU 数据"
+        "# W4 NOTE: 每窗 GPU target bytes 来自 renderer 实际分配（swapchain/persist/layer 池），预算按 §4.3.2 公式；进程 RSS 是 proxy 构建值，60 MiB 目标绑定产品 subject；共享图集容量 {atlas_capacity_bytes}B 只计一次"
     );
 }
 
@@ -790,6 +1015,117 @@ fn w1_gpu(_handle: &tokio::runtime::Handle, _reporter: &mut Reporter) {
     );
 }
 
+#[cfg(windows)]
+fn w1b_gpu(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
+    const GPU_SAMPLES: usize = 8;
+    let mut app = new_app(handle);
+    let anim = add_window(&mut app, "w1bg-anim-4k", SIZE_4K);
+    let (phase, _tint) = mount_panel(&mut app, anim, POPUP_NODES, false);
+    let scroll_a = add_window(&mut app, "w1bg-scroll-1440p", SIZE_1440P);
+    let (_, handle_a) = mount_virtual_list(&mut app, scroll_a, SIZE_1440P, LIST_ITEMS);
+    let scroll_b = add_window(&mut app, "w1bg-scroll-2k", SIZE_2K);
+    let (_, handle_b) = mount_virtual_list(&mut app, scroll_b, SIZE_2K, LIST_ITEMS);
+    let stat = add_window(&mut app, "w1bg-static-2k", SIZE_2K);
+    mount_static_boxes(&mut app, stat, STATIC_NODES);
+    let windows = [anim, scroll_a, scroll_b, stat];
+    for window in windows {
+        if let Err(error) = app
+            .window_mut(window)
+            .expect("window exists")
+            .request_offscreen_resources(OffscreenBackend::Warp)
+        {
+            println!("# skipped W1b_gpu_four_windows_total: WARP 资源 worker 不可用（{error}）");
+            return;
+        }
+    }
+    for window in windows {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            app.poll_window_resources();
+            let report = app
+                .window(window)
+                .expect("window exists")
+                .window_resources();
+            if report.state == WindowResourceState::Ready {
+                break;
+            }
+            if report.state == WindowResourceState::Failed || Instant::now() >= deadline {
+                println!("# skipped W1b_gpu_four_windows_total: WARP 资源 worker 未就绪");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let mut tick = 0u32;
+    for _ in 0..2 {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        app.scroll_by(&handle_a, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll a");
+        app.scroll_by(&handle_b, LogicalPoint::new(px(0.0), px(3.0)))
+            .expect("scroll b");
+        for window in windows {
+            frame(&mut app, window);
+        }
+    }
+    let mut gpu = Samples::with_capacity(GPU_SAMPLES);
+    let mut per_window_bytes = 0u64;
+    for _ in 0..GPU_SAMPLES {
+        tick = tick.wrapping_add(1);
+        app.write(&phase, animation_value(tick));
+        app.scroll_by(&handle_a, LogicalPoint::new(px(0.0), px(7.0)))
+            .expect("scroll a");
+        app.scroll_by(&handle_b, LogicalPoint::new(px(0.0), px(3.0)))
+            .expect("scroll b");
+        for window in windows {
+            frame(&mut app, window);
+        }
+        let mut total = 0u64;
+        per_window_bytes = 0;
+        for window in windows {
+            let target = app.window(window).expect("window exists");
+            if let Some(timings) = target.gpu_timings() {
+                total = total.saturating_add(timings.gpu_ns.unwrap_or(0));
+            }
+            let resources = target.window_resources();
+            assert!(
+                resources.within_budget(),
+                "W1b：窗 {window:?} GPU target {} B 超预算 {} B",
+                resources.gpu_target_bytes,
+                resources.budget_bytes
+            );
+            per_window_bytes = per_window_bytes.saturating_add(resources.gpu_target_bytes);
+        }
+        gpu.add_ns(total);
+    }
+    if gpu.summary().samples == 0 || gpu.summary().p50_ns == 0 {
+        println!("# skipped W1b_gpu_four_windows_total: WARP 离屏渲染器未回填 GPU 时间戳");
+        return;
+    }
+    reporter.add_frame(
+        "W1b_gpu_four_windows_total",
+        &gpu,
+        FrameMetrics::default(),
+        &format!(
+            "W1b：4 窗合计 GPU（WARP 离屏 timestamp；硬件 GPU 预算为 NOTE，WARP 只做相对）；4 窗 GPU target 合计 {} B",
+            per_window_bytes
+        ),
+    );
+    println!(
+        "# W1b gpu-four-windows p50_ns={} p95_ns={} gpu_target_bytes_sum={}",
+        gpu.summary().p50_ns,
+        gpu.summary().p95_ns,
+        per_window_bytes
+    );
+}
+
+#[cfg(not(windows))]
+fn w1b_gpu(_handle: &tokio::runtime::Handle, _reporter: &mut Reporter) {
+    println!(
+        "# skipped W1b_gpu_four_windows_total: 本 bench 的 GPU 记录口径在 Windows WARP 离屏上实现"
+    );
+}
+
 fn main() {
     let runtime = runtime();
     let handle = runtime.handle().clone();
@@ -799,7 +1135,9 @@ fn main() {
     w1(&handle, &mut reporter);
     w1_gpu(&handle, &mut reporter);
     w1b(&handle, &mut reporter);
+    w1b_gpu(&handle, &mut reporter);
     w2(&handle, &mut reporter);
+    w2_visible(&handle, &mut reporter);
     w2a(&handle, &mut reporter);
     w3(&handle, &mut reporter);
     w4(&handle, &mut reporter);

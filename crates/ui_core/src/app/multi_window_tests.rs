@@ -3,6 +3,7 @@ use std::{cell::Cell, rc::Rc};
 
 use crate::{
     app::App,
+    error::EngineError,
     event::Action,
     focus::behavior::FocusBehavior,
     math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
@@ -13,7 +14,10 @@ use crate::{
         style_builder::StyleBuilder,
     },
     text::TextStylePatch,
-    window::{FrameOutcome, WindowId, WindowOptions},
+    window::{
+        FrameOutcome, WindowId, WindowOptions,
+        resources::{OffscreenBackend, WindowResourceState},
+    },
 };
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -685,4 +689,151 @@ fn shared_atlas_glyph_uvs_and_focus_do_not_leak_across_windows() {
     let _scroll = mount_scroll_area(&mut app, window_b);
     assert_eq!(app.focus(window_a).node, Some(focus_a));
     assert_eq!(app.focus(window_b).node, None);
+}
+
+#[test]
+fn the_window_scheduler_builds_at_most_two_windows_per_tick_and_counts_deferrals() {
+    let runtime = runtime();
+    let mut app = App::new(runtime.handle().clone());
+    app.use_engine_clock();
+    let mut windows = Vec::with_capacity(4);
+    for index in 0..4u8 {
+        let window = app.create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("scheduler"),
+            size: LogicalSize::new(px(640.0), px(480.0)),
+            ..WindowOptions::default()
+        });
+        mount_box(
+            &mut app,
+            window,
+            LogicalRect::new(
+                px(8.0 + f32::from(index) * 16.0),
+                px(8.0),
+                px(32.0),
+                px(32.0),
+            ),
+            Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
+        );
+        app.request_repaint(window).expect("repaint");
+        windows.push(window);
+    }
+    let first = app.frame_tick(false).expect("frame tick");
+    assert_eq!(first.built, 2, "max_windows_per_tick=2 每拍最多构建 2 窗");
+    assert_eq!(first.deferred, 2, "其余 2 窗必须顺延一 tick 并计数");
+    let report = app.window_schedule_report();
+    assert_eq!(report.max_windows_per_tick, 2);
+    assert_eq!(report.deferrals, 2);
+    assert!(report.built >= 2);
+    let second = app.frame_tick(false).expect("frame tick");
+    assert!(second.built >= 2, "被顺延的窗口下一拍必须构建");
+    for window in windows {
+        assert!(
+            app.window(window)
+                .expect("window exists")
+                .frame_index()
+                .get()
+                >= 1,
+            "顺延窗口必须在后续 tick 提交帧"
+        );
+    }
+}
+
+#[test]
+fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
+    let runtime = runtime();
+    let mut app = App::new(runtime.handle().clone());
+    app.set_window_gpu_budget(400_000_000);
+    let size = LogicalSize::new(px(3840.0), px(2160.0));
+    let first = app
+        .try_create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("budget-a"),
+            size,
+            ..WindowOptions::default()
+        })
+        .expect("第一个 4K 窗口在 400 MB 预算内");
+    assert_eq!(app.window_gpu_budget_report().windows, 1);
+    let error = app
+        .try_create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("budget-b"),
+            size,
+            ..WindowOptions::default()
+        })
+        .expect_err("第二个 4K 窗口必须超出 400 MB 预算");
+    assert!(matches!(
+        error,
+        EngineError::WindowBudgetExceeded {
+            windows: 1,
+            requested_bytes,
+            limit_bytes: 400_000_000,
+        } if requested_bytes > 0
+    ));
+    assert_eq!(app.windows().count(), 1, "预算拒绝不得注册第二个窗口");
+    assert_eq!(app.max_windows_per_tick(), 2);
+    app.close_window(first);
+}
+
+#[cfg(windows)]
+#[test]
+fn offscreen_resources_go_from_pending_to_ready_through_the_worker_thread() {
+    let runtime = runtime();
+    let mut app = App::new(runtime.handle().clone());
+    app.use_engine_clock();
+    let window = app.create_window(WindowOptions {
+        title: smol_str::SmolStr::new_static("worker"),
+        size: LogicalSize::new(px(800.0), px(600.0)),
+        ..WindowOptions::default()
+    });
+    mount_box(
+        &mut app,
+        window,
+        LogicalRect::new(px(8.0), px(8.0), px(64.0), px(64.0)),
+        Color::from_rgba8([0x30, 0x80, 0xD0, 0xFF]),
+    );
+    app.window_mut(window)
+        .expect("window exists")
+        .request_offscreen_resources(OffscreenBackend::Hardware)
+        .expect("resource worker spawns");
+    let pending = app
+        .window(window)
+        .expect("window exists")
+        .window_resources();
+    assert_eq!(pending.state, WindowResourceState::Pending);
+    assert!(pending.worker_thread, "离屏资源必须由 worker 线程创建");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        app.poll_window_resources();
+        let report = app
+            .window(window)
+            .expect("window exists")
+            .window_resources();
+        if report.state == WindowResourceState::Ready {
+            assert!(
+                report.ready_latency_ns.is_some(),
+                "必须记录 pending -> ready 延迟"
+            );
+            assert!(
+                report.gpu_target_bytes > 0,
+                "离屏 persist target 必须计入每窗 GPU target bytes"
+            );
+            assert!(report.within_budget(), "离屏 GPU target 必须在预算内");
+            break;
+        }
+        assert!(
+            report.state != WindowResourceState::Failed,
+            "硬件离屏资源创建失败（本机 D3D12 不可用）"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "资源 worker 在 20 s 内未就绪"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let started = std::time::Instant::now();
+    app.frame(window).expect("window exists").expect("frame");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "worker 就绪后的首帧不得阻塞在资源创建上"
+    );
+    app.close_window(window);
+    assert_eq!(app.windows().count(), 0, "关闭后必须回收窗口资源");
 }

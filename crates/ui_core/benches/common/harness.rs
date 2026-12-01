@@ -199,6 +199,10 @@ pub struct FrameMetrics {
     pub geometry_bytes: Option<u64>,
     pub styles_ns: Option<u64>,
     pub resubmitted_chunks: Option<u32>,
+    pub deferrals: Option<u64>,
+    pub rss_bytes: Option<u64>,
+    pub gpu_bytes: Option<u64>,
+    pub gpu_budget_bytes: Option<u64>,
 }
 
 impl FrameMetrics {
@@ -319,7 +323,7 @@ impl Reporter {
                 },
             );
             println!(
-                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} styles_ns={} resubmitted={} samples={}",
+                "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class={} uploaded_bytes={} allocs={} scanned={} emitted={} fanout={} epochs={} pending={} complete={} instances={} runs={} quads={} quadB={} geometry={} styles_ns={} resubmitted={} deferrals={} rss_bytes={} gpu_bytes={} gpu_budget={} samples={}",
                 row.label,
                 row.summary.p50_ns,
                 row.summary.p95_ns,
@@ -340,6 +344,10 @@ impl Reporter {
                 format_machine_option(row.metrics.geometry_bytes),
                 format_machine_option(row.metrics.styles_ns),
                 format_machine_option(row.metrics.resubmitted_chunks.map(u64::from)),
+                format_machine_option(row.metrics.deferrals),
+                format_machine_option(row.metrics.rss_bytes),
+                format_machine_option(row.metrics.gpu_bytes),
+                format_machine_option(row.metrics.gpu_budget_bytes),
                 row.summary.samples,
             );
         }

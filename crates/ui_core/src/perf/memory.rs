@@ -27,6 +27,49 @@ pub struct MemoryReport {
     pub free_calls: u64,
 }
 
+pub const PROCESS_RESIDENT_BUDGET_BYTES: u64 = 60 * 1_024 * 1_024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ResidentSample {
+    pub resident_bytes: u64,
+    pub budget_bytes: u64,
+}
+
+impl ResidentSample {
+    #[must_use]
+    pub const fn within_budget(self) -> bool {
+        self.resident_bytes <= self.budget_bytes
+    }
+}
+
+#[must_use]
+pub fn process_resident_sample() -> Option<ResidentSample> {
+    process_resident_bytes().map(|resident_bytes| ResidentSample {
+        resident_bytes,
+        budget_bytes: PROCESS_RESIDENT_BUDGET_BYTES,
+    })
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn process_resident_bytes() -> Option<u64> {
+    use windows::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
+    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) }.ok()?;
+    Some(counters.WorkingSetSize as u64)
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn process_resident_bytes() -> Option<u64> {
+    None
+}
+
 impl MemoryReport {
     #[must_use]
     pub fn delta_from(self, baseline: Self) -> Self {

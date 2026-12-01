@@ -1,17 +1,10 @@
 {
   "meta": {
     "schema_version": 3,
-    "commit": "04d444d972a2fdf9335338adcaa5741d521f489e+dirty",
+    "commit": "bce864a5dc98b81be51fa728a9775fde2db3ebcb+dirty",
     "device": "windows x86_64, 16 logical cores, AMD64 Family 26 Model 68 Stepping 0, AuthenticAMD",
-    "timestamp": "2026-12-01T20:45:37Z",
+    "timestamp": "2026-12-01T22:18:49Z",
     "notes": [
-      "startup: 非 OS-cold、n=1，仅记录（page cache 已热，真实 OS-cold 样本需要重启）",
-      "startup: P0 仅记录，P6a 起设 TTID/TTFD 阈值",
-      "startup: present_basis is decided per sample and this run recorded `mixed` (cold 1/0 and warm 18/12 present/submit). `present` samples carry the real presented timestamp, `submit` samples only the first-submit lower bound",
-      "startup: submit_ns is t1, the first frame submit time, and backs TTID; presented_ns is the first real present time and backs TTFP, so the two are recorded in separate columns",
-      "startup: 31 of 31 samples succeeded and 0 failed after 3 attempts; the gate needs at least 30 valid warm samples",
-      "startup: presented p50/p95 only aggregate `present` samples; submit p50/p95 aggregate every sample",
-      "startup: recorded from a checkout with 54 uncommitted paths, so the commit carries +dirty",
       "bench: criterion p50 is criterion's point estimate (middle of the 95% CI), p95 is the upper bound of the 95% CI; criterion reports no p99, sample count, frame class or allocation count, so those stay null in the criterion sections",
       "bench: criterion is the no-feature anchor (--no-default-features) and is the main gate; criterion_probe is the same benchmark in the perf-probe build and only validates probe overhead",
       "bench: the frame_full_10k probe overhead is sampled separately from the full perf rounds: 15 alternating anchor/probe pairs run `cargo bench -p ui_core --no-default-features --bench perf -- frame_full_10k --save-baseline <pair tag>` and the same with `--features perf-probe --baseline <pair tag>`; each pair contributes criterion's paired change point estimate (or the p50 ratio when that row cannot be parsed) and the gate judges the paired median against +/-5%. A compare run samples 9 pairs. The full perf rounds only supply the section values and never contribute overhead samples, so one noisy round never decides the gate; the +/-5% budget is the design noise budget (single full-round pairs were previously observed with 13.8% noise)",
@@ -34,7 +27,14 @@
       "bench: the scenes/first_frame/window_bench/multi_window harness runs without a renderer, so renderer-dependent fields (GPU timings, uploads, present) are null by construction rather than measured as zero; multi_window additionally exports `resubmitted` (per-window chunks re-emitted by a DPI/atlas epoch change)",
       "bench: the startup cold tier is n=1 and not OS-cold (the page cache is already warm), so it is recorded as a reference point only",
       "bench: measured 25 criterion, 25 criterion_probe, 97 scenes, 10 memory and 44 gpu entries",
-      "bench: the gpu fill sweep ran on `Microsoft Basic Render Driver`; gpu_ns_p50/p95 are D3D12 timestamp query percentiles, bytes_px/coverage_px are static values compared for exact equality, and uploaded_bytes 0 is the steady-state upload count rather than an upload gate"
+      "bench: the gpu fill sweep ran on `Microsoft Basic Render Driver`; gpu_ns_p50/p95 are D3D12 timestamp query percentiles, bytes_px/coverage_px are static values compared for exact equality, and uploaded_bytes 0 is the steady-state upload count rather than an upload gate",
+      "startup: 非 OS-cold、n=1，仅记录（page cache 已热，真实 OS-cold 样本需要重启）",
+      "startup: TTID/TTFD 按设计 §4.2.2 Q1-②/③ 以 warm 档 p95 设阈值（TTID <=150 ms、TTFD <=250 ms；cold 档 n=1 只记录），并按 INV-T6 要求首帧字形完整度 >=90%",
+      "startup: present_basis is decided per sample and this run recorded `submit` (cold 0/1 and warm 0/30 present/submit). `present` samples carry the real presented timestamp, `submit` samples only the first-submit lower bound",
+      "startup: submit_ns is t1, the first frame submit time, and backs TTID; presented_ns is the first real present time and backs TTFP, so the two are recorded in separate columns",
+      "startup: 31 of 31 samples succeeded and 0 failed after 3 attempts; the gate needs at least 30 valid warm samples",
+      "startup: presented p50/p95 only aggregate `present` samples; submit p50/p95 aggregate every sample",
+      "startup: recorded from a checkout with 24 uncommitted paths, so the commit carries +dirty"
     ]
   },
   "criterion": {
@@ -163,7 +163,7 @@
       },
       {
         "name": "text_update_320",
-        "p50_ns": 2034400.0000000002,
+        "p50_ns": 2034400.0,
         "p95_ns": 2117700.0,
         "p99_ns": null,
         "samples": null,
@@ -2096,34 +2096,34 @@
     "reason": "measured through crates/ui_core/examples/startup_probe because kytrix links llama_sys, which the perf gate does not build",
     "samples_ok": 31,
     "samples_failed": 0,
-    "present_basis": "mixed",
+    "present_basis": "submit",
     "first_frame_missing_glyphs": 0,
     "first_frame_total_glyphs": 2000,
     "first_frame_rasterized": 64,
-    "presented_ns": 322729600,
-    "ttid_p95_ns": null,
-    "ttfd_p95_ns": null,
+    "presented_ns": null,
+    "ttid_p95_ns": 248236700,
+    "ttfd_p95_ns": 248236700,
     "cold": {
       "samples": 1,
-      "submit_p50_ns": 314027200,
-      "submit_p95_ns": 314027200,
-      "presented_p50_ns": 322729600,
-      "presented_p95_ns": 322729600,
-      "fully_drawn_p50_ns": null,
-      "fully_drawn_p95_ns": null,
-      "present_samples": 1,
-      "submit_samples": 0
+      "submit_p50_ns": 381934500,
+      "submit_p95_ns": 381934500,
+      "presented_p50_ns": null,
+      "presented_p95_ns": null,
+      "fully_drawn_p50_ns": 381934500,
+      "fully_drawn_p95_ns": 381934500,
+      "present_samples": 0,
+      "submit_samples": 1
     },
     "warm": {
       "samples": 30,
-      "submit_p50_ns": 285141600,
-      "submit_p95_ns": 353908800,
-      "presented_p50_ns": 296876000,
-      "presented_p95_ns": 376248600,
-      "fully_drawn_p50_ns": null,
-      "fully_drawn_p95_ns": null,
-      "present_samples": 18,
-      "submit_samples": 12
+      "submit_p50_ns": 212733300,
+      "submit_p95_ns": 248236700,
+      "presented_p50_ns": null,
+      "presented_p95_ns": null,
+      "fully_drawn_p50_ns": 212733300,
+      "fully_drawn_p95_ns": 248236700,
+      "present_samples": 0,
+      "submit_samples": 30
     }
   }
 }

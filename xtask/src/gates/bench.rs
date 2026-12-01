@@ -60,7 +60,7 @@ const FIRST_FRAME_PREFIXES: [&str; 1] = ["S1"];
 const FIRST_FRAME_NAMES: [&str; 2] = ["first_frame_window_create", "first_frame_window_resources"];
 const WINDOW_BENCH_PREFIXES: [&str; 1] = ["W0"];
 const WINDOW_BENCH_NAMES: [&str; 0] = [];
-const MULTI_WINDOW_NAMES: [&str; 17] = [
+const MULTI_WINDOW_NAMES: [&str; 24] = [
     "W1_single_window_10k_bulk_frame",
     "W1_window_a_4k_popup_animation",
     "W1_window_a_4k_popup_repaint",
@@ -68,8 +68,10 @@ const MULTI_WINDOW_NAMES: [&str; 17] = [
     "W1_gpu_two_windows_total",
     "W1_gpu_two_windows_upload",
     "W1b_four_windows_total_ui_thread",
+    "W1b_gpu_four_windows_total",
     "W2_create_window_cpu",
     "W2_second_window_first_frame",
+    "W2_second_window_first_visible",
     "W2_window_a_animation_baseline",
     "W2_window_a_frame_during_create",
     "W2_window_a_frame_after_destroy",
@@ -78,20 +80,33 @@ const MULTI_WINDOW_NAMES: [&str; 17] = [
     "W3_window_a_input_submit_t",
     "W3_window_b_scroll_frame",
     "W4_four_windows_static_round",
+    "W4_window_0_gpu_target",
+    "W4_window_1_gpu_target",
+    "W4_window_2_gpu_target",
+    "W4_window_3_gpu_target",
+    "W4_process_resident",
 ];
 const W1_CPU_P50_LIMIT_NS: f64 = 3_000_000.0;
 const W1_CPU_P95_LIMIT_NS: f64 = 4_000_000.0;
 const W1B_P50_LIMIT_NS: f64 = 8_000_000.0;
 const W1B_P95_LIMIT_NS: f64 = 12_000_000.0;
+const W1B_MIN_DEFERRALS: f64 = 1.0;
 const W2_FIRST_FRAME_P95_LIMIT_NS: f64 = 10_000_000.0;
+const W2_VISIBLE_P95_LIMIT_NS: f64 = 100_000_000.0;
 const W2_A_REGRESSION_P95_LIMIT_NS: f64 = 16_700_000.0;
 const W2A_DPI_P95_LIMIT_NS: f64 = 16_700_000.0;
+const W4_GPU_TARGET_ROWS: [(&str, &str); 4] = [
+    ("W4_window_0_gpu_target", "W4 window 0 gpu target"),
+    ("W4_window_1_gpu_target", "W4 window 1 gpu target"),
+    ("W4_window_2_gpu_target", "W4 window 2 gpu target"),
+    ("W4_window_3_gpu_target", "W4 window 3 gpu target"),
+];
 const W1_CPU_ROWS: [&str; 3] = [
     "W1_window_a_4k_popup_animation",
     "W1_window_a_4k_popup_repaint",
     "W1_window_b_1440p_virtual_list_scroll",
 ];
-const MULTI_WINDOW_STAGE_NOTE: &str = "W1/W1b/W2/W2a are CPU absolute gates read from benches/multi_window.rs (no renderer): W1 per-window p50 <= 3 ms / p95 <= 4 ms for the 4K 441-node popup frames and the 1440p 10k virtual-list scroll frame, W1b four-window UI-thread total p50 <= 8 ms / p95 <= 12 ms (P6a-3a hard-gates this CPU row while design Q16=A marks the scenario best effort, so a failure is reported here and adjudicated with the owner instead of being silently dropped), W2 second-window first frame p95 <= 10 ms and the first window's frame regression p95 <= 1 vsync (16.7 ms) with resubmitted chunks == 0, W2a A-window DPI frame p95 <= 1 vsync with A resubmitted chunks > 0 and B resubmitted chunks == 0; the W1 GPU rows are WARP offscreen timestamp records only (the <= 8 ms two-window GPU budget is a hardware-GPU gate, WARP is relative per design 4.5); W2 resource creation (WindowResources worker) and max_windows_per_tick deferral counters are not implemented yet, so the W2 first-frame row excludes resources and the W2a/W1b counter NOTE stays open; W1's per-window CPU/GPU memory caps from the design's 4.3.2 stay owned by the memory/GPU gate package, so multi_window records the shared atlas capacity and the independent per-window targets instead of RSS; W3/W4 rows are recorded as NOTE-only foundations (IME composition commit, per-window a11y modal scope and the shared-device GPU budget need the P6a resource/a11y packages)";
+const MULTI_WINDOW_STAGE_NOTE: &str = "W1/W1b/W2/W2a are CPU absolute gates read from benches/multi_window.rs (no renderer): W1 per-window p50 <= 3 ms / p95 <= 4 ms for the 4K 441-node popup frames and the 1440p 10k virtual-list scroll frame, W1b four-window UI-thread total p50 <= 8 ms / p95 <= 12 ms (P6a-3a hard-gates this CPU row while design Q16=A marks the scenario best effort, so a failure is reported here and adjudicated with the owner instead of being silently dropped), W2 second-window first frame p95 <= 10 ms and the first window's frame regression p95 <= 1 vsync (16.7 ms) with resubmitted chunks == 0, W2a A-window DPI frame p95 <= 1 vsync with A resubmitted chunks > 0 and B resubmitted chunks == 0; the W1 GPU rows are WARP offscreen timestamp records only (the <= 8 ms two-window GPU budget is a hardware-GPU gate, WARP is relative per design 4.5); W2 resource creation is now a real worker thread (`Window::request_offscreen_resources` / `WindowResources::pending -> ready`), so W2 has two rows: `W2_second_window_first_frame` is the CPU submit after the resource is ready (design ①, <=10 ms) and `W2_second_window_first_visible` is create -> worker ready -> first committed frame (design ②, <=100 ms); `max_windows_per_tick` is enforced by `App::frame_tick` (K=2, extra dirty windows are deferred one tick and counted; the W1b row carries the `deferrals` machine field and the gate requires at least one K deferral); per-window GPU target bytes are read from the renderer (`W4_window_*_gpu_target`, gated against the design 4.3.2 per-window target budget) and the process working set is recorded as `W4_process_resident` (the 60 MiB resident target binds the product subject, so the proxy value is a NOTE); the WARP GPU rows stay relative records and hardware GPU budgets stay NOTE-only";
 const E1_SCENE_NAMES: [&str; 3] = [
     "E1_single_color_1k",
     "E1_single_color_10k",
@@ -375,6 +390,10 @@ struct SceneCounters {
     input_action_ns: Option<u64>,
     residual_ns: Option<u64>,
     resubmitted_chunks: Option<u64>,
+    deferrals: Option<u64>,
+    rss_bytes: Option<u64>,
+    gpu_bytes: Option<u64>,
+    gpu_budget_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -680,6 +699,12 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             }
             "resubmitted" => {
                 counters.resubmitted_chunks = scene_optional_u64(value, target, "resubmitted")?
+            }
+            "deferrals" => counters.deferrals = scene_optional_u64(value, target, "deferrals")?,
+            "rss_bytes" => counters.rss_bytes = scene_optional_u64(value, target, "rss_bytes")?,
+            "gpu_bytes" => counters.gpu_bytes = scene_optional_u64(value, target, "gpu_bytes")?,
+            "gpu_budget" => {
+                counters.gpu_budget_bytes = scene_optional_u64(value, target, "gpu_budget")?
             }
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
@@ -2126,6 +2151,69 @@ fn multi_window_absolute_gates(measured: &MeasuredData, report: &mut ComparisonR
         "W2_second_window_first_frame",
         W2_FIRST_FRAME_P95_LIMIT_NS,
     );
+    push_absolute_p95(
+        report,
+        measured,
+        "W2_second_window_first_visible",
+        W2_VISIBLE_P95_LIMIT_NS,
+    );
+    match absolute_observation(measured, "W1b_four_windows_total_ui_thread")
+        .and_then(|observation| observation.counters.deferrals)
+    {
+        Some(deferrals) => {
+            let measured = deferrals as f64;
+            push_absolute(
+                report,
+                "W1b_max_windows_per_tick",
+                "deferrals",
+                measured,
+                W1B_MIN_DEFERRALS,
+                absolute_at_least(measured, W1B_MIN_DEFERRALS),
+            );
+        }
+        None => report.absolute_missing.push("W1b_max_windows_per_tick"),
+    }
+    for (scene, row) in W4_GPU_TARGET_ROWS {
+        let observation = absolute_observation(measured, scene);
+        let gpu_bytes = observation.and_then(|observation| observation.counters.gpu_bytes);
+        let budget = observation.and_then(|observation| observation.counters.gpu_budget_bytes);
+        match (gpu_bytes, budget) {
+            (Some(gpu_bytes), Some(budget)) => {
+                let measured = gpu_bytes as f64;
+                let limit = budget as f64;
+                push_absolute(
+                    report,
+                    row,
+                    "gpu_bytes",
+                    measured,
+                    limit,
+                    absolute_verdict(measured, limit),
+                );
+            }
+            _ => report.absolute_missing.push(row),
+        }
+    }
+    match absolute_observation(measured, "W4_process_resident")
+        .and_then(|observation| observation.counters.rss_bytes)
+    {
+        Some(rss) => report.stage_notes.push(format!(
+            "W4 process resident working set = {:.1} MiB (bench/probe proxy build); the design's 60 MiB resident target binds the product subject, so this row is recorded and not hard-gated",
+            rss as f64 / (1024.0 * 1024.0)
+        )),
+        None => report
+            .stage_notes
+            .push("W4 process resident: the bench exported no rss_bytes field".to_owned()),
+    }
+    if measured
+        .scenes
+        .iter()
+        .any(|record| record.name == "W1b_gpu_four_windows_total")
+    {
+        report.stage_notes.push(
+            "W1b_gpu_four_windows_total: WARP offscreen GPU timestamp sum for four windows; the hardware-GPU budget stays a hardware NOTE and WARP is relative-only (design 4.5)"
+                .to_owned(),
+        );
+    }
     for (scene, row) in [
         (
             "W2_window_a_frame_during_create",
@@ -3088,6 +3176,26 @@ fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
                         observations
                             .iter()
                             .map(|observation| observation.counters.resubmitted_chunks),
+                    ),
+                    deferrals: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.deferrals),
+                    ),
+                    rss_bytes: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.rss_bytes),
+                    ),
+                    gpu_bytes: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.gpu_bytes),
+                    ),
+                    gpu_budget_bytes: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.gpu_budget_bytes),
                     ),
                 },
             }
@@ -4349,6 +4457,25 @@ mod tests {
                 4_068.0,
                 40,
             ),
+            scene(
+                "W2_second_window_first_visible",
+                6_338_600.0,
+                7_768_300.0,
+                7_768_300.0,
+                12,
+            ),
+            scene(
+                "W1b_gpu_four_windows_total",
+                3_990_700.0,
+                7_093_600.0,
+                7_093_600.0,
+                8,
+            ),
+            scene("W4_window_0_gpu_target", 55.0, 100.0, 8_700.0, 40),
+            scene("W4_window_1_gpu_target", 55.0, 100.0, 100.0, 40),
+            scene("W4_window_2_gpu_target", 55.0, 100.0, 100.0, 40),
+            scene("W4_window_3_gpu_target", 55.0, 100.0, 100.0, 40),
+            scene("W4_process_resident", 200.0, 300.0, 1_600.0, 40),
         ]);
         let mut upload = scene("E8b_upload_warp", 900_000.0, 1_000_000.0, 1_100_000.0, 8);
         upload.uploaded_bytes = Some(420_000);
@@ -4464,6 +4591,64 @@ mod tests {
                 None,
                 SceneCounters {
                     resubmitted_chunks: Some(0),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W1b_four_windows_total_ui_thread",
+                None,
+                None,
+                SceneCounters {
+                    deferrals: Some(2),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W4_window_0_gpu_target",
+                None,
+                None,
+                SceneCounters {
+                    gpu_bytes: Some(33_177_600),
+                    gpu_budget_bytes: Some(238_550_400),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W4_window_1_gpu_target",
+                None,
+                None,
+                SceneCounters {
+                    gpu_bytes: Some(14_745_600),
+                    gpu_budget_bytes: Some(164_822_400),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W4_window_2_gpu_target",
+                None,
+                None,
+                SceneCounters {
+                    gpu_bytes: Some(9_437_184),
+                    gpu_budget_bytes: Some(143_588_736),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W4_window_3_gpu_target",
+                None,
+                None,
+                SceneCounters {
+                    gpu_bytes: Some(14_745_600),
+                    gpu_budget_bytes: Some(164_822_400),
+                    ..SceneCounters::default()
+                },
+            ),
+            observation(
+                "W4_process_resident",
+                None,
+                None,
+                SceneCounters {
+                    rss_bytes: Some(151_334_912),
                     ..SceneCounters::default()
                 },
             ),
@@ -4985,6 +5170,23 @@ SCENE E7_text_320 p50_ns=600000 p95_ns=700000 p99_ns=800000 frame_class=text upl
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn scene_lines_parse_the_window_budget_and_deferral_fields() {
+        let output = "\
+SCENE W4_window_0_gpu_target p50_ns=55 p95_ns=100 p99_ns=8700 frame_class=null uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=null resubmitted=null deferrals=null rss_bytes=null gpu_bytes=33177600 gpu_budget=238550400 samples=40
+SCENE W4_process_resident p50_ns=200 p95_ns=300 p99_ns=1600 frame_class=null uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=null resubmitted=null deferrals=null rss_bytes=151334912 gpu_bytes=null gpu_budget=null samples=40
+SCENE W1b_four_windows_total_ui_thread p50_ns=124950 p95_ns=160225 p99_ns=211250 frame_class=null uploaded_bytes=null allocs=63 scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=null resubmitted=null deferrals=329 rss_bytes=null gpu_bytes=null gpu_budget=null samples=40
+";
+        let parsed =
+            parse_scene_output(output, BenchTarget::MultiWindow).expect("parse the W fields");
+        assert_eq!(parsed[0].counters.gpu_bytes, Some(33_177_600));
+        assert_eq!(parsed[0].counters.gpu_budget_bytes, Some(238_550_400));
+        assert_eq!(parsed[0].counters.deferrals, None);
+        assert_eq!(parsed[1].counters.rss_bytes, Some(151_334_912));
+        assert_eq!(parsed[2].counters.deferrals, Some(329));
+        assert_eq!(parsed[2].record.allocations, Some(63));
     }
 
     #[test]
@@ -5668,7 +5870,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            65
+            71
         );
         assert_eq!(
             absolute_row(&report, E4C_SCENE_NAME, "p50").limit,
@@ -5770,6 +5972,26 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             W2_FIRST_FRAME_P95_LIMIT_NS
         );
         assert_eq!(
+            absolute_row(&report, "W2_second_window_first_visible", "p95").limit,
+            W2_VISIBLE_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, "W1b_max_windows_per_tick", "deferrals").verdict,
+            ComparisonVerdict::Pass
+        );
+        for row in [
+            "W4 window 0 gpu target",
+            "W4 window 1 gpu target",
+            "W4 window 2 gpu target",
+            "W4 window 3 gpu target",
+        ] {
+            assert_eq!(
+                absolute_row(&report, row, "gpu_bytes").verdict,
+                ComparisonVerdict::Pass,
+                "{row}"
+            );
+        }
+        assert_eq!(
             absolute_row(&report, "W2_window_a_frame_during_create", "p95").limit,
             W2_A_REGRESSION_P95_LIMIT_NS
         );
@@ -5816,6 +6038,39 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         assert_eq!(
             absolute_row(&report, "W1b_four_windows_total_ui_thread", "p95").verdict,
             ComparisonVerdict::Fail
+        );
+
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            "W1b_four_windows_total_ui_thread",
+            SceneCounters {
+                deferrals: Some(0),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W1b_max_windows_per_tick", "deferrals").verdict,
+            ComparisonVerdict::Fail,
+            "max_windows_per_tick 没有顺延计数时必须红"
+        );
+
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            "W4_window_0_gpu_target",
+            SceneCounters {
+                gpu_bytes: Some(238_550_401),
+                gpu_budget_bytes: Some(238_550_400),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W4 window 0 gpu target", "gpu_bytes").verdict,
+            ComparisonVerdict::Fail,
+            "每窗 GPU target bytes 超 §4.3.2 预算必须红"
         );
 
         let mut over = measured_full();

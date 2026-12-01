@@ -239,6 +239,16 @@ pub enum EngineError {
     #[error("window creation failed: {detail}")]
     WindowCreate { detail: SmolStr },
 
+    #[error(
+        "window GPU budget exceeded: creating another window needs {requested_bytes} bytes on top \
+         of the {windows} open window(s), over the {limit_bytes}-byte process budget"
+    )]
+    WindowBudgetExceeded {
+        windows: u32,
+        requested_bytes: u64,
+        limit_bytes: u64,
+    },
+
     #[error("clipboard access failed: {detail}")]
     Clipboard { detail: SmolStr },
     #[error("node {node:?} is not scrollable (make_scroll / Clip::Bounds required)")]

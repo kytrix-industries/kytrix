@@ -1,8 +1,12 @@
 use super::{App, RemoveOutcome, input};
 use crate::{
     error::EngineError,
+    math::DevicePixelRatio,
     node::{dependency::Owner, id::NodeId, signal::SignalScope},
-    window::{MAX_WINDOW_ID, Window, WindowId, WindowOptions},
+    window::{
+        MAX_WINDOW_ID, Window, WindowId, WindowOptions,
+        resources::{FrameTickReport, WindowGpuBudgetReport},
+    },
 };
 
 pub(crate) fn remove_node(
@@ -176,6 +180,104 @@ pub(crate) fn is_input_blocked_by_modal(app: &App, window: WindowId) -> bool {
     app.windows
         .values()
         .any(|candidate| candidate.options().modal && candidate.options().owner == Some(window))
+}
+
+pub(crate) fn try_create_window(
+    app: &mut App,
+    options: WindowOptions,
+) -> Result<WindowId, EngineError> {
+    let estimate =
+        crate::window::resources::window_gpu_estimate_bytes(options.size, DevicePixelRatio::ONE);
+    let windows = u32::try_from(app.windows.len()).unwrap_or(u32::MAX);
+    let current: u64 = app
+        .windows
+        .values()
+        .map(Window::resources_estimate_bytes)
+        .sum();
+    let projected = current
+        .saturating_add(estimate)
+        .saturating_add(crate::window::resources::WINDOW_GPU_SHARED_ATLAS_BYTES);
+    if windows > 0 && projected > app.window_gpu_budget() {
+        return Err(EngineError::WindowBudgetExceeded {
+            windows,
+            requested_bytes: estimate,
+            limit_bytes: app.window_gpu_budget(),
+        });
+    }
+    Ok(create_window(app, options))
+}
+
+pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
+    let windows = u32::try_from(app.windows.len()).unwrap_or(u32::MAX);
+    let estimate_bytes = app
+        .windows
+        .values()
+        .map(Window::resources_estimate_bytes)
+        .sum();
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    let measured_bytes = Some(
+        app.windows
+            .values()
+            .map(crate::window::resources::window_gpu_target_bytes)
+            .sum(),
+    );
+    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    let measured_bytes = None;
+    WindowGpuBudgetReport {
+        windows,
+        estimate_bytes,
+        measured_bytes,
+        shared_atlas_bytes: crate::window::resources::WINDOW_GPU_SHARED_ATLAS_BYTES,
+        limit_bytes: app.window_gpu_budget(),
+    }
+}
+
+pub(crate) fn frame_tick(app: &mut App, force: bool) -> Result<FrameTickReport, EngineError> {
+    app.poll_window_resources();
+    let now = std::time::Instant::now();
+    let mut candidates: Vec<(bool, Option<std::time::Instant>, u32)> = app
+        .windows
+        .iter()
+        .filter(|(_, window)| window.wants_frame())
+        .map(|(id, window)| {
+            (
+                !window.input_frame_pending(),
+                window.frame_budget_next(),
+                id.to_bits(),
+            )
+        })
+        .collect();
+    candidates.sort_unstable();
+    let pending = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+    let max = app.max_windows_per_tick();
+    let mut built = 0u32;
+    let mut deferred = 0u32;
+    for (_, _, bits) in candidates {
+        let id = WindowId::from_raw(bits);
+        if built >= max {
+            if let Some(window) = app.windows.get_mut(&id)
+                && window.frame_budget_admits(now, force)
+            {
+                window.note_window_schedule_deferral();
+                deferred += 1;
+            }
+            continue;
+        }
+        match super::frame::frame(app, id, force) {
+            Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
+            Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
+            Some(Err(error)) => return Err(error),
+        }
+    }
+    app.note_window_schedule_tick(built, deferred, pending.saturating_sub(built));
+    if deferred > 0 {
+        app.request_frame();
+    }
+    Ok(FrameTickReport {
+        built,
+        deferred,
+        pending: pending.saturating_sub(built),
+    })
 }
 
 pub(crate) fn create_window(app: &mut App, mut options: WindowOptions) -> WindowId {

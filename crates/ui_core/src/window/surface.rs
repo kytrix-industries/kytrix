@@ -297,7 +297,19 @@ pub(crate) fn request_composition_rebuild(window: &Window) {
 }
 
 pub(crate) fn set_renderer(window: &mut Window, renderer: Renderer) {
+    let worker_thread = !renderer.resources_ready();
+    attach_renderer(window, renderer, worker_thread);
+}
+
+pub(crate) fn attach_renderer(window: &mut Window, renderer: Renderer, worker_thread: bool) {
+    let ready = renderer.resources_ready();
     window.renderer = Some(renderer);
+    if window.resources.state() == super::resources::WindowResourceState::Absent {
+        window.resources.note_requested(worker_thread);
+    }
+    if ready {
+        window.resources.note_ready();
+    }
     reset_atlas_accounting(window);
 }
 

@@ -289,8 +289,8 @@ impl LayerTargets {
         self.resident.len()
     }
 
-    #[cfg(test)]
-    fn resident_bytes(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn resident_bytes(&self) -> u64 {
         self.resident.iter().map(|entry| entry.key.bytes()).sum()
     }
 }

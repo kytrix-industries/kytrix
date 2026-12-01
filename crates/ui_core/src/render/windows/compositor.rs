@@ -274,6 +274,25 @@ impl GpuRenderer {
         self.surface
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        let surface_bytes = u64::from(self.surface.0) * u64::from(self.surface.1) * 4;
+        let mut total = surface_bytes;
+        for chain in [self.swapchain.as_ref(), self.background_swapchain.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let (width, height) = chain.buffer();
+            total = total.saturating_add(
+                u64::from(width)
+                    * u64::from(height)
+                    * 4
+                    * u64::from(crate::render::windows::swapchain::BUFFER_COUNT),
+            );
+        }
+        total.saturating_add(self.layer_targets.resident_bytes())
+    }
+
     #[cfg(test)]
     pub(crate) fn buffer(&self) -> (u32, u32) {
         self.buffer

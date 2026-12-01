@@ -27,6 +27,13 @@ pub(crate) fn frame(
     window: WindowId,
     forced: bool,
 ) -> Option<Result<FrameOutcome, EngineError>> {
+    if let Some(error) = app
+        .windows
+        .get_mut(&window)
+        .and_then(Window::take_resource_error)
+    {
+        return Some(Err(error));
+    }
     perf_frame_begin!(window);
     app.atlas_fanout = 0;
     let outcome = frame_impl(app, window, forced);

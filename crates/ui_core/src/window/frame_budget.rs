@@ -49,6 +49,10 @@ impl FrameBudget {
             .is_none_or(|next| now + interval / 2 >= next)
     }
 
+    pub(crate) fn next_allowed(&self) -> Option<Instant> {
+        self.next_allowed
+    }
+
     pub(crate) fn note_start(&mut self, now: Instant) {
         self.deferred = false;
         if let Some(interval) = self.interval {

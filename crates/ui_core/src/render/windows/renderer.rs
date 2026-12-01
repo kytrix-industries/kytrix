@@ -96,12 +96,30 @@ impl Renderer {
         background: Color,
     ) -> Result<Self, EngineError> {
         let hwnd = composition::lock(&composition).hwnd_raw();
-        let gpu =
-            GpuRenderer::new_for_composition(composition, size, background_linear(background))?;
         Ok(Self {
-            target: RenderTarget::Window(WindowRenderer::new(gpu, size, hwnd)?),
+            target: RenderTarget::Window(WindowRenderer::spawn(
+                composition,
+                size,
+                background,
+                hwnd,
+            )?),
             error: None,
         })
+    }
+
+    pub(crate) fn resources_ready(&self) -> bool {
+        match &self.target {
+            RenderTarget::Offscreen(_) => true,
+            RenderTarget::Window(window) => window.resources_ready(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
+            RenderTarget::Window(window) => window.target_bytes(),
+        }
     }
 
     pub(crate) fn surface(&self) -> (u32, u32) {
@@ -394,7 +412,12 @@ struct WindowRenderer {
 }
 
 impl WindowRenderer {
-    fn new(gpu: GpuRenderer, size: (u32, u32), hwnd: isize) -> Result<Self, EngineError> {
+    fn spawn(
+        composition: Arc<Mutex<Composition>>,
+        size: (u32, u32),
+        background: Color,
+        hwnd: isize,
+    ) -> Result<Self, EngineError> {
         let work = unsafe { CreateEventW(None, false, false, None) }
             .map_err(|error| init_error_from("CreateEventW(work)", error))?;
         let completion = match unsafe { CreateEventW(None, false, false, None) } {
@@ -419,12 +442,29 @@ impl WindowRenderer {
             composition_rebuild: AtomicBool::new(false),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             atlas_participating: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            target_bytes: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
         });
         let worker = Arc::clone(&shared);
+        let linear = background_linear(background);
         let thread = thread::Builder::new()
             .name("kytrix-d3d12".to_owned())
-            .spawn(move || gpu_loop(gpu, worker))
+            .spawn(move || {
+                let guard = PanicGuard::new(Arc::clone(&worker));
+                let gpu = match GpuRenderer::new_for_composition(composition, surface, linear) {
+                    Ok(gpu) => gpu,
+                    Err(error) => {
+                        worker.publish_error(error);
+                        worker.mark_terminated();
+                        return;
+                    }
+                };
+                guard.disarm();
+                worker.mark_ready();
+                gpu_loop(gpu, worker);
+            })
             .map_err(|error| EngineError::AppInit {
                 detail: format_smolstr!("spawn kytrix-d3d12 thread: {error}"),
             })?;
@@ -440,6 +480,15 @@ impl WindowRenderer {
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             last_published: None,
         })
+    }
+
+    fn resources_ready(&self) -> bool {
+        self.shared.resources_ready()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn target_bytes(&self) -> u64 {
+        self.shared.target_bytes()
     }
 
     fn presented_surface(&self) -> (u32, u32) {
@@ -588,6 +637,9 @@ struct Shared {
     composition_rebuild: AtomicBool,
     atlas_pending: [AtomicU32; 3],
     atlas_participating: AtomicBool,
+    ready: AtomicBool,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    target_bytes: AtomicU64,
     flips: Mutex<VecDeque<(FrameIndex, PresentFlip)>>,
 }
 
@@ -860,6 +912,24 @@ impl Shared {
 
     fn atlas_idle(&self, kind: AtlasKind) -> bool {
         self.atlas_pending[kind.index() as usize].load(Ordering::Acquire) == 0
+    }
+
+    fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn resources_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_target_bytes(&self, bytes: u64) {
+        self.target_bytes.store(bytes, Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn target_bytes(&self) -> u64 {
+        self.target_bytes.load(Ordering::Acquire)
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -1151,6 +1221,8 @@ fn composition_rebuild_exhausted() -> EngineError {
 
 fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
     enter_gpu_thread();
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_target_bytes(renderer.gpu_target_bytes());
     let guard = PanicGuard::new(Arc::clone(&shared));
     let mut renderer = Some(renderer);
     let mut submitted = VecDeque::with_capacity(MAX_FRAMES_IN_FLIGHT);
@@ -1291,6 +1363,8 @@ fn run_gpu_loop(
     let mut awaiting_flips: VecDeque<FlipAwaiter> = VecDeque::new();
     loop {
         drain_completed(renderer, shared, submitted, &mut statistics);
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_target_bytes(renderer.gpu_target_bytes());
         resolve_frame_flips(renderer, &mut statistics, &mut awaiting_flips, shared);
         if shared.shutdown_requested() {
             return Ok(());
@@ -1873,6 +1947,9 @@ mod tests {
             composition_rebuild: AtomicBool::new(false),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             atlas_participating: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            target_bytes: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
         })
     }

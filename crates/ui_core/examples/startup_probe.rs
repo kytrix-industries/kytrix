@@ -152,6 +152,7 @@ impl Args {
 struct FirstFrame {
     index: u32,
     glyphs: usize,
+    missing: usize,
     rasterized: u64,
     profile: FrameProfile,
 }
@@ -172,6 +173,7 @@ struct ProbeState {
     retry_frames: u32,
     committed_frames: u32,
     complete_index: Option<u32>,
+    complete_at: Option<Instant>,
     present_consistent: bool,
     basis: Option<PresentBasis>,
     t1: Option<Instant>,
@@ -199,6 +201,7 @@ impl ProbeState {
             retry_frames: 0,
             committed_frames: 0,
             complete_index: None,
+            complete_at: None,
             present_consistent: true,
             basis: None,
             t1: None,
@@ -270,9 +273,8 @@ impl ProbeState {
             t2_ns,
             presented_ns,
             present_basis: basis,
-            first_frame_missing_glyphs: u64::try_from(self.max_glyphs.saturating_sub(first.glyphs))
-                .unwrap_or(u64::MAX),
-            first_frame_total_glyphs: u64::try_from(self.max_glyphs).unwrap_or(u64::MAX),
+            first_frame_missing_glyphs: u64::try_from(first.missing).unwrap_or(u64::MAX),
+            first_frame_total_glyphs: u64::try_from(first.glyphs).unwrap_or(u64::MAX),
             first_frame_rasterized: first.rasterized,
             committed_frames: self.committed_frames,
             profile: first.profile,
@@ -402,10 +404,13 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
         return;
     }
     let Some((index, profile, glyphs, presentations)) = read_window(app, probe.window) else {
+        let _ = app.request_repaint(probe.window);
+        probe.schedule(app);
         return;
     };
     ui_core::perf::probe::request_atlas_snapshot();
     if index == 0 {
+        let _ = app.request_repaint(probe.window);
         probe.schedule(app);
         return;
     }
@@ -416,6 +421,7 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
         probe.first = Some(FirstFrame {
             index,
             glyphs,
+            missing,
             rasterized,
             profile,
         });
@@ -442,6 +448,7 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
             probe.prev_rasters = rasterized;
             if probe.observed_frames >= MIN_SETTLED_FRAMES && settled {
                 probe.complete_index = Some(index);
+                probe.complete_at = Some(now);
             }
         }
         if probe.complete_index.is_none() {
@@ -479,11 +486,12 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
     let waited = probe
         .first_seen_at
         .map_or(Duration::ZERO, |seen| now.saturating_duration_since(seen));
-    let Some(first_presentation) = presentations
+    let first_presentation = presentations
         .iter()
         .copied()
-        .find(|presentation| presentation.index.get() == first_index)
-    else {
+        .filter(|presentation| presentation.index.get() >= first_index)
+        .min_by_key(|presentation| presentation.index.get());
+    let Some(first_presentation) = first_presentation else {
         if waited >= FEEDBACK_WAIT {
             probe.fail(ProbeError::FrameFeedbackTimeout(FEEDBACK_WAIT));
             let window = probe.window;
@@ -493,30 +501,27 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
         probe.schedule(app);
         return;
     };
-    let Some(complete_presentation) = presentations
+    let complete_presentation = presentations
         .iter()
         .copied()
-        .find(|presentation| presentation.index.get() == complete_index)
-    else {
-        if waited >= FEEDBACK_WAIT {
-            probe.fail(ProbeError::FrameFeedbackTimeout(FEEDBACK_WAIT));
-            let window = probe.window;
-            app.close_window(window);
-            return;
-        }
-        probe.schedule(app);
-        return;
-    };
+        .filter(|presentation| presentation.index.get() >= complete_index)
+        .min_by_key(|presentation| presentation.index.get());
     let first_presented = first_presentation.presented_at.filter(|presented| {
         probe.present_consistent && *presented >= first_presentation.completed_at
     });
-    let complete_presented = complete_presentation.presented_at.filter(|presented| {
-        probe.present_consistent && *presented >= complete_presentation.completed_at
+    let complete_presented = complete_presentation.and_then(|complete_presentation| {
+        complete_presentation.presented_at.filter(|presented| {
+            probe.present_consistent && *presented >= complete_presentation.completed_at
+        })
     });
+    let complete_published = complete_presentation.map_or_else(
+        || probe.complete_at.unwrap_or(first_presentation.published_at),
+        |presentation| presentation.published_at,
+    );
     let (basis, t1, t2) = select_anchor(
         first_presentation.published_at,
         first_presented,
-        complete_presentation.published_at,
+        complete_published,
         complete_presented,
     );
     probe.basis = Some(basis);

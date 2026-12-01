@@ -776,21 +776,10 @@ pub(super) fn retarget_wake(windows: &[NativeWindow], dispatcher: &Arc<Dispatche
 
 pub(super) fn frame_all(
     app: &mut App,
-    windows: &[NativeWindow],
+    _windows: &[NativeWindow],
     force: bool,
 ) -> Result<(), EngineError> {
-    for native in windows {
-        let outcome = if force {
-            app.frame_forced(native.id())
-        } else {
-            app.frame(native.id())
-        };
-        match outcome {
-            None => {}
-            Some(Ok(_)) => {}
-            Some(Err(error)) => return Err(error),
-        }
-    }
+    app.frame_tick(force)?;
     Ok(())
 }
 

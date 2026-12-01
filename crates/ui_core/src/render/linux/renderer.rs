@@ -94,6 +94,15 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn resources_ready(&self) -> bool {
+        true
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        0
+    }
+
     pub(crate) fn note_published_surface(&mut self, surface: (u32, u32)) {
         if let RenderTarget::Window(window) = &mut self.target {
             window.surface = surface;

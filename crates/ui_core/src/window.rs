@@ -5,6 +5,7 @@ mod frame;
 mod frame_budget;
 mod paint;
 pub(crate) mod record;
+pub mod resources;
 mod scale;
 mod surface;
 #[cfg(test)]
@@ -20,9 +21,12 @@ use std::{
 use bytes::Bytes;
 use smol_str::SmolStr;
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use self::resources::WindowResourceReport;
 use self::{
     canvas_text::ResolvedCanvasText,
     frame::{FrameScheduler, FrameState},
+    resources::WindowResources,
     surface::covering_surface,
 };
 #[cfg(feature = "test-support")]
@@ -294,6 +298,9 @@ pub struct Window {
     damage: DamageAccumulator,
     resolver: ColorResolver,
     renderer: Option<Renderer>,
+    resources: WindowResources,
+    resource_worker: Option<resources::ResourceReceiver>,
+    resource_error: Option<EngineError>,
     presentation: VecDeque<FramePresentation>,
     glyph_array: Option<crate::render::AtlasArraySpec>,
     glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
@@ -357,6 +364,7 @@ impl Window {
     pub(crate) fn new(id: WindowId, options: WindowOptions) -> Self {
         let scale = DevicePixelRatio::ONE;
         let surface = covering_surface(options.size, scale);
+        let initial_size = options.size;
         let state = WindowState::for_decorations(options.decorations);
         let mut tree = NodeTree::new();
         tree.bind_window(id);
@@ -395,6 +403,9 @@ impl Window {
             damage: DamageAccumulator::new(scale),
             resolver: ColorResolver,
             renderer: None,
+            resources: WindowResources::new(initial_size, scale),
+            resource_worker: None,
+            resource_error: None,
             presentation: VecDeque::with_capacity(FRAME_PRESENTATION_HISTORY),
             glyph_array: None,
             glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
@@ -1165,6 +1176,44 @@ impl Window {
     #[must_use]
     pub fn offscreen_gpu_adapter_name(&self) -> Option<SmolStr> {
         self.renderer.as_ref()?.offscreen_adapter_name()
+    }
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub fn request_offscreen_resources(
+        &mut self,
+        backend: resources::OffscreenBackend,
+    ) -> Result<(), EngineError> {
+        resources::request_offscreen(self, backend)
+    }
+    pub(crate) fn poll_window_resources(&mut self) {
+        resources::poll(self);
+    }
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[must_use]
+    pub fn window_resources(&self) -> WindowResourceReport {
+        resources::submit_state(self)
+    }
+    pub(crate) fn resources_estimate_bytes(&self) -> u64 {
+        self.resources.estimate_bytes()
+    }
+    pub(crate) fn take_resource_error(&mut self) -> Option<EngineError> {
+        self.resource_error.take()
+    }
+    pub(crate) fn wants_frame(&self) -> bool {
+        self.input_frame_pending || frame::needs_frame(self, false)
+    }
+    #[must_use]
+    pub(crate) fn input_frame_pending(&self) -> bool {
+        self.input_frame_pending
+    }
+    #[must_use]
+    pub(crate) fn frame_budget_next(&self) -> Option<Instant> {
+        self.frame_budget.next_allowed()
+    }
+    pub(crate) fn note_window_schedule_deferral(&mut self) {
+        self.note_frame_budget_deferred();
+    }
+    pub(crate) fn attach_renderer(&mut self, renderer: Renderer, worker_thread: bool) {
+        surface::attach_renderer(self, renderer, worker_thread)
     }
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]

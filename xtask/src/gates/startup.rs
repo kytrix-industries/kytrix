@@ -222,8 +222,20 @@ fn print_thresholds(output: &Output, report: &SampleReport) {
     output.line(
         StreamKind::Stdout,
         &format!(
-            "   INV-T6: first-frame glyph completeness = {} (limit >= {FIRST_FRAME_MIN_COMPLETENESS_PERCENT}%) {}",
+            "   INV-T6: first-frame glyph completeness = {} (limit >= {FIRST_FRAME_MIN_COMPLETENESS_PERCENT}%; missing/total = {}/{}, rasterized = {}) {}",
             completeness.map_or_else(|| "n/a".to_owned(), |percent| format!("{percent}%")),
+            report
+                .samples
+                .first()
+                .map_or(0, |sample| sample.first_frame_missing_glyphs),
+            report
+                .samples
+                .first()
+                .map_or(0, |sample| sample.first_frame_total_glyphs),
+            report
+                .samples
+                .first()
+                .map_or(0, |sample| sample.first_frame_rasterized),
             if completeness_pass { "PASS" } else { "FAIL" }
         ),
     );
@@ -244,10 +256,11 @@ fn first_frame_completeness_percent(sample: &StartupSample) -> u64 {
     if sample.first_frame_total_glyphs == 0 {
         return 100;
     }
-    let rasterized = sample
-        .first_frame_rasterized
+    let missing = sample
+        .first_frame_missing_glyphs
         .min(sample.first_frame_total_glyphs);
-    rasterized.saturating_mul(100) / sample.first_frame_total_glyphs
+    (sample.first_frame_total_glyphs - missing).saturating_mul(100)
+        / sample.first_frame_total_glyphs
 }
 
 fn print_threshold(
@@ -1026,18 +1039,29 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_completeness_is_a_bounded_percentage() {
+    fn the_first_frame_completeness_counts_missing_glyphs_not_rasterized_unique_glyphs() {
         let complete = sample(1_000, 2_000, 3_000);
-        assert_eq!(first_frame_completeness_percent(&complete), 95);
+        assert_eq!(
+            first_frame_completeness_percent(&complete),
+            100,
+            "2000 个绘制字形由 1900 个 rasterized 唯一字形覆盖、missing=0 ⇒ 完整度 100%"
+        );
+        let mut shared = complete.clone();
+        shared.first_frame_rasterized = 64;
+        assert_eq!(
+            first_frame_completeness_percent(&shared),
+            100,
+            "共享字形（64 个唯一字形覆盖 2000 glyph）不得被当成 3% 完整度"
+        );
         let mut missing = complete.clone();
-        missing.first_frame_rasterized = 0;
-        assert_eq!(first_frame_completeness_percent(&missing), 0);
+        missing.first_frame_missing_glyphs = 200;
+        assert_eq!(first_frame_completeness_percent(&missing), 90);
         let mut empty = complete.clone();
         empty.first_frame_total_glyphs = 0;
         empty.first_frame_rasterized = 0;
         assert_eq!(first_frame_completeness_percent(&empty), 100);
         let mut clamped = complete;
-        clamped.first_frame_rasterized = 5_000;
-        assert_eq!(first_frame_completeness_percent(&clamped), 100);
+        clamped.first_frame_missing_glyphs = 5_000;
+        assert_eq!(first_frame_completeness_percent(&clamped), 0);
     }
 }

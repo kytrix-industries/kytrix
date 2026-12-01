@@ -171,6 +171,8 @@ pub struct App {
     batch_depth: u32,
     batch_wake: bool,
     frame_requests: u64,
+    window_schedule: crate::window::resources::WindowSchedule,
+    window_gpu_budget_bytes: u64,
     #[cfg(feature = "test-support")]
     signal_write_calls: u64,
 }
@@ -468,6 +470,10 @@ impl App {
             batch_depth: 0,
             batch_wake: false,
             frame_requests: 0,
+            window_schedule: crate::window::resources::WindowSchedule::new(
+                crate::window::resources::DEFAULT_MAX_WINDOWS_PER_TICK,
+            ),
+            window_gpu_budget_bytes: crate::window::resources::DEFAULT_WINDOW_GPU_BUDGET_BYTES,
             #[cfg(feature = "test-support")]
             signal_write_calls: 0,
         }
@@ -1857,7 +1863,59 @@ impl App {
     }
 
     pub fn create_window(&mut self, options: WindowOptions) -> WindowId {
-        window_set::create_window(self, options)
+        match window_set::try_create_window(self, options) {
+            Ok(id) => id,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    pub fn try_create_window(&mut self, options: WindowOptions) -> Result<WindowId, EngineError> {
+        window_set::try_create_window(self, options)
+    }
+
+    pub fn set_max_windows_per_tick(&mut self, max: u32) {
+        self.window_schedule.set_max_windows_per_tick(max);
+    }
+
+    #[must_use]
+    pub fn max_windows_per_tick(&self) -> u32 {
+        self.window_schedule.max_windows_per_tick()
+    }
+
+    #[must_use]
+    pub fn window_schedule_report(&self) -> crate::window::resources::WindowScheduleReport {
+        self.window_schedule.report()
+    }
+
+    pub fn set_window_gpu_budget(&mut self, bytes: u64) {
+        self.window_gpu_budget_bytes = bytes.max(1);
+    }
+
+    #[must_use]
+    pub fn window_gpu_budget(&self) -> u64 {
+        self.window_gpu_budget_bytes
+    }
+
+    #[must_use]
+    pub fn window_gpu_budget_report(&self) -> crate::window::resources::WindowGpuBudgetReport {
+        window_set::window_gpu_budget_report(self)
+    }
+
+    pub fn frame_tick(
+        &mut self,
+        force: bool,
+    ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
+        window_set::frame_tick(self, force)
+    }
+
+    pub fn poll_window_resources(&mut self) {
+        for window in self.windows.values_mut() {
+            window.poll_window_resources();
+        }
+    }
+
+    pub(crate) fn note_window_schedule_tick(&mut self, built: u32, deferred: u32, pending: u32) {
+        self.window_schedule.note_tick(built, deferred, pending);
     }
 
     #[must_use]

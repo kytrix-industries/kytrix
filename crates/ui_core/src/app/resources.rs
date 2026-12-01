@@ -326,6 +326,7 @@ pub(crate) fn runtime_handle(app: &App) -> &tokio::runtime::Handle {
 
 pub(crate) fn poll_renderers(app: &mut App) -> Result<(), EngineError> {
     for window in app.windows.values_mut() {
+        window.poll_window_resources();
         window.poll_renderer()?;
     }
     Ok(())
