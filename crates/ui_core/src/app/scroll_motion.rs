@@ -74,13 +74,13 @@ pub(crate) fn current_visual(app: &App, window: WindowId, node: NodeId) -> Optio
 }
 
 pub(crate) fn sync_visual(app: &mut App, window: WindowId) {
-    let now = Instant::now();
     let Some(target) = app.windows.get(&window) else {
         return;
     };
     if target.scroll_handoffs().is_empty() {
         return;
     }
+    let now = Instant::now();
     let mut updates: SmallVec<[(NodeId, LogicalPoint); 4]> = SmallVec::new();
     for handoff in target.scroll_handoffs() {
         let value = visual_at(window, handoff, now);

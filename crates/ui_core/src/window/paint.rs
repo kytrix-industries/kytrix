@@ -235,6 +235,7 @@ pub(crate) fn paint_frame(
         Encode,
         super::frame::publish_decision(window, &report, scroll_pending, motion_pending)
     );
+    window.pending_publish = Some(publish);
     if let super::frame::PublishDecision::Publish(_) = publish
         && let Some(composed) = perf_stage!(Encode, compose_inline(window, &delta))?
     {

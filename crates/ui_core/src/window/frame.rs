@@ -132,6 +132,7 @@ pub(crate) fn layout_if_dirty(window: &mut Window) -> Result<Option<LayoutReport
     window.compute_layout().map(Some)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PublishDecision {
     NoPixels,
     NoGpuWork,
@@ -172,20 +173,26 @@ pub(crate) fn commit_frame(
     ticket: FrameTicket,
     report: PaintReport,
 ) -> FrameOutcome {
-    let scroll_pending = window
-        .pending_delta
-        .as_ref()
-        .is_some_and(|delta| !delta.scroll.is_empty());
-    let motion_pending = window
-        .pending_delta
-        .as_ref()
-        .is_some_and(|delta| delta.motion.is_some());
     debug_assert_eq!(
         report.damage.rects,
         window.damage.rects().len(),
         "damage summary and accumulator disagree"
     );
-    let plan = match publish_decision(window, &report, scroll_pending, motion_pending) {
+    let decision = match window.pending_publish.take() {
+        Some(decision) => decision,
+        None => {
+            let scroll_pending = window
+                .pending_delta
+                .as_ref()
+                .is_some_and(|delta| !delta.scroll.is_empty());
+            let motion_pending = window
+                .pending_delta
+                .as_ref()
+                .is_some_and(|delta| delta.motion.is_some());
+            publish_decision(window, &report, scroll_pending, motion_pending)
+        }
+    };
+    let plan = match decision {
         PublishDecision::NoPixels => {
             window.scheduler.abort(ticket);
             release_unpublished(window);

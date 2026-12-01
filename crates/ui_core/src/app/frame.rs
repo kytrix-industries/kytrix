@@ -66,9 +66,19 @@ fn frame_impl(
     #[cfg(feature = "perf-probe")]
     let mut perf_cursor = frame_started;
     super::timer::run_due(app);
-    let motion_completed =
-        crate::render::compositor_thread::compositor().take_motion_completion(window);
-    if app.animations.iter().any(|slot| slot.handoff.is_some()) {
+    let ui_handoff = app.animations.iter().any(|slot| slot.handoff.is_some());
+    let scroll_handoff = app
+        .windows
+        .get(&window)
+        .is_some_and(|target| !target.scroll_handoffs().is_empty());
+    let compositor = crate::render::compositor_thread::compositor();
+    let queued = compositor.take_motion_completion(window);
+    let motion_completed = queued
+        || ((ui_handoff || scroll_handoff)
+            && compositor
+                .motion_report(window)
+                .is_some_and(|report| report.done));
+    if ui_handoff {
         super::animation::sync_compositor_motion(app, motion_completed);
         super::animation::catch_up_handoffs_on_scale_change(app, window);
         super::animation::sync_motion_visual(app, window);
@@ -119,10 +129,19 @@ fn frame_impl(
     app.tick_animations(window);
     let popup_tick = crate::popup::animation::tick(app, window);
     note_popup_frame_work(app, window, popup_tick);
-    perf_stage!(Text, {
-        perf_guard!(TextFanout);
-        app.repaint_text_if_atlas_changed()
+    let (has_text, has_canvas) = app.windows.get(&window).map_or((false, false), |target| {
+        let tree = target.tree();
+        (
+            !tree.text_nodes().is_empty(),
+            !tree.canvas_nodes().is_empty() || !target.canvas_text().is_empty(),
+        )
     });
+    if has_text || has_canvas {
+        perf_stage!(Text, {
+            perf_guard!(TextFanout);
+            app.repaint_text_if_atlas_changed()
+        });
+    }
     let needs_frame = app
         .windows
         .get(&window)
@@ -202,7 +221,7 @@ fn frame_impl(
         }
         return Some(Ok(FrameOutcome::Idle));
     }
-    let text = {
+    let text = if has_text {
         perf_guard!(TextShape);
         match perf_stage!(Text, app.refresh_text(window)) {
             Some(Ok(report)) => report,
@@ -215,6 +234,8 @@ fn frame_impl(
                 return None;
             }
         }
+    } else {
+        crate::text::TextPassReport::default()
     };
     app.refresh_images(window);
     let mut layout = match perf_stage!(
@@ -232,7 +253,7 @@ fn frame_impl(
         }
     };
     app.prepare_image_variants(window);
-    let mut text_layout = {
+    let mut text_layout = if has_text {
         perf_guard!(TextRegen);
         match perf_stage!(Text, app.layout_text(window)) {
             Some(Ok(report)) => report,
@@ -245,22 +266,28 @@ fn frame_impl(
                 return None;
             }
         }
+    } else {
+        crate::text::TextLayoutReport::default()
     };
     perf_stage!(Layout, app.rewindow_virtuals(window));
     let clamped = perf_stage!(Layout, app.clamp_scroll_offsets(window));
     if clamped {
         app.request_frame();
     }
-    let mut resolution = match perf_stage!(Text, app.resolve_canvas_text(window)) {
-        Some(Ok(report)) => report,
-        Some(Err(error)) => {
-            app.abort_frame(window, ticket);
-            return Some(Err(error));
+    let mut resolution = if has_canvas {
+        match perf_stage!(Text, app.resolve_canvas_text(window)) {
+            Some(Ok(report)) => report,
+            Some(Err(error)) => {
+                app.abort_frame(window, ticket);
+                return Some(Err(error));
+            }
+            None => {
+                app.abort_frame(window, ticket);
+                return None;
+            }
         }
-        None => {
-            app.abort_frame(window, ticket);
-            return None;
-        }
+    } else {
+        super::canvas_text::CanvasTextReport::default()
     };
     let mut resolve_rounds = 0usize;
     while resolution.evicted && resolve_rounds < super::text_pass::MAX_LAYOUT_TEXT_PASSES {
@@ -330,11 +357,13 @@ fn frame_impl(
         perf_class!(Text);
     }
     perf_stage!(Layout, crate::focus::reveal::flush_pending(app, window));
-    perf_stage!(Layout, {
-        crate::text_edit::ensure_visible(app, window);
-        crate::text_edit::sync_blink(app, window);
-        crate::text_edit::sync_ime_cursor_area(app, window);
-    });
+    if has_text {
+        perf_stage!(Layout, {
+            crate::text_edit::ensure_visible(app, window);
+            crate::text_edit::sync_blink(app, window);
+            crate::text_edit::sync_ime_cursor_area(app, window);
+        });
+    }
     perf_stage!(Text, {
         perf_guard!(TextUpload);
         app.upload_atlas_pages()

@@ -258,6 +258,7 @@ impl WindowComposer {
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
+        let palette_changed = delta.palette.is_some();
         if let Some(slides) = &delta.scroll_slides {
             self.scroll_slides = std::sync::Arc::clone(slides);
         }
@@ -269,15 +270,21 @@ impl WindowComposer {
         self.last_header = Some(delta.header);
         if let Some(update) = &delta.palette {
             self.palette = Some(std::sync::Arc::clone(&update.values));
+            self.encoder.set_palette(self.palette.clone());
         }
         if let Some(motion) = &delta.motion {
             self.motion = std::sync::Arc::clone(motion);
         }
         self.motion_index = self.motion_index.max(delta.header.index.get());
-        self.encoder.set_palette(self.palette.clone());
-        let now = std::time::Instant::now();
-        let motion_evaluation = self.motion.evaluate(now);
-        let (_, slide_damage) = self.apply_scroll_slides(now);
+        let (motion_evaluation, slide_damage) = if self.motion_active() {
+            let now = std::time::Instant::now();
+            (self.motion.evaluate(now), self.apply_scroll_slides(now).1)
+        } else {
+            (
+                crate::render::motion::MotionEvaluation::default(),
+                crate::render::compositor::DamageRects::new(),
+            )
+        };
         let viewports: Vec<_> = delta
             .scroll
             .iter()
@@ -341,10 +348,12 @@ impl WindowComposer {
         self.scroll.to_payload(scale, &mut scroll_payload);
         let mut scroll_clip = Vec::new();
         self.scroll.viewports_to_payload(&mut scroll_clip);
-        if let Some(palette) = self.palette.clone()
+        if palette_changed
+            && let Some(palette) = self.palette.as_ref()
             && palette.transform_epoch() != self.encoder.ops_transform_epoch()
         {
-            self.encoder.set_palette(Some(palette));
+            self.encoder
+                .set_palette(Some(std::sync::Arc::clone(palette)));
             self.encoder.rebuild_ops(&self.chunks);
         }
         let mut payload = if full {
@@ -354,9 +363,15 @@ impl WindowComposer {
         } else {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
-        let motion_palette = self.motion_palette(&motion_evaluation);
         {
-            payload.set_palette(motion_palette);
+            let palette = if !motion_evaluation.is_empty() {
+                self.motion_palette(&motion_evaluation)
+            } else if palette_changed || full {
+                self.palette.clone()
+            } else {
+                None
+            };
+            payload.set_palette(palette);
             payload.set_bounds_reliable(
                 motion_evaluation.translates.is_empty() && motion_evaluation.scales.is_empty(),
             );
