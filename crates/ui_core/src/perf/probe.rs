@@ -25,12 +25,19 @@ impl IdleReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingInput {
+    dispatch_ns: u64,
+    events: u32,
+}
+
 struct ProbeState {
     open: bool,
     tagged: bool,
     started: Option<Instant>,
     profile: FrameProfile,
     pending_classes: ahash::HashMap<u32, FrameClass>,
+    pending_input: ahash::HashMap<u32, PendingInput>,
     idle_reason: Option<IdleReason>,
     atlas: Option<AtlasProfile>,
     atlas_frames: u32,
@@ -45,6 +52,7 @@ thread_local! {
         started: None,
         profile: FrameProfile::default(),
         pending_classes: ahash::HashMap::default(),
+        pending_input: ahash::HashMap::default(),
         idle_reason: None,
         atlas: None,
         atlas_frames: 0,
@@ -72,6 +80,19 @@ pub(crate) fn forget_window(window: WindowId) {
             return;
         };
         let _ = probe.pending_classes.remove(&window.to_bits());
+        let _ = probe.pending_input.remove(&window.to_bits());
+    });
+}
+
+pub(crate) fn note_input_dispatch(window: WindowId, elapsed: std::time::Duration) {
+    let elapsed = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        let pending = probe.pending_input.entry(window.to_bits()).or_default();
+        pending.dispatch_ns = pending.dispatch_ns.saturating_add(elapsed);
+        pending.events = pending.events.saturating_add(1);
     });
 }
 
@@ -118,9 +139,19 @@ pub(crate) fn begin_frame(window: WindowId) {
             return;
         };
         let tagged = probe.pending_classes.remove(&window.to_bits());
+        let input = probe
+            .pending_input
+            .remove(&window.to_bits())
+            .unwrap_or_default();
         probe.profile = FrameProfile {
             window: window.to_bits(),
-            frame_class: tagged.unwrap_or(FrameClass::Incremental),
+            frame_class: tagged.unwrap_or(if input.events > 0 {
+                FrameClass::Input
+            } else {
+                FrameClass::Incremental
+            }),
+            input_dispatch_ns: input.dispatch_ns,
+            input_events: input.events,
             ..FrameProfile::default()
         };
         probe.tagged = tagged.is_some();
@@ -369,6 +400,18 @@ pub(crate) fn finish(
         let started = probe.started.take()?;
         let mut profile = probe.profile;
         profile.total_ns = elapsed_ns(started);
+        profile.input_submit_ns = if profile.input_events == 0 {
+            0
+        } else {
+            profile.input_dispatch_ns
+                + profile.styles_ns
+                + profile.text_ns
+                + profile.layout_ns
+                + profile.paint_ns
+                + profile.delta_ns
+                + profile.absorb_ns
+                + profile.encode_ns
+        };
         profile.other_ns = profile.total_ns.saturating_sub(profile.summed_segment_ns());
         let idle_reason = probe.idle_reason.take();
         if !committed {
@@ -527,8 +570,8 @@ mod tests {
     use super::{
         ATLAS_SAMPLE_FRAMES, IdleReason, StageGuard, apply_observation, apply_timings,
         atlas_sample_due, attach_atlas, begin_frame, finish, forget_window, mark, note_effect_work,
-        note_elapsed, note_idle_reason, note_instance_reencoded, note_paint_counts, note_stage,
-        promote_class, request_atlas_snapshot, tag_next_frame_class,
+        note_elapsed, note_idle_reason, note_input_dispatch, note_instance_reencoded,
+        note_paint_counts, note_stage, promote_class, request_atlas_snapshot, tag_next_frame_class,
     };
     use crate::{
         app::App,
@@ -778,6 +821,63 @@ mod tests {
         begin_frame(window(1));
         let committed = finish(true, None).expect("next committed frame");
         assert_eq!(committed.frame_class, FrameClass::Incremental);
+    }
+
+    #[test]
+    fn a_latched_input_turn_is_the_next_frame_submit_cost_and_nothing_else() {
+        note_input_dispatch(window(1), Duration::from_micros(40));
+        note_input_dispatch(window(1), Duration::from_micros(20));
+        begin_frame(window(1));
+        note_elapsed(Segment::Pre, Duration::from_micros(900));
+        note_elapsed(Segment::Styles, Duration::from_micros(100));
+        note_elapsed(Segment::Layout, Duration::from_micros(60));
+        note_elapsed(Segment::Paint, Duration::from_micros(200));
+        note_elapsed(Segment::Order, Duration::from_micros(70));
+        note_elapsed(Segment::Delta, Duration::from_micros(80));
+        note_elapsed(Segment::Encode, Duration::from_micros(20));
+        note_elapsed(Segment::Commit, Duration::from_micros(500));
+        let profile = finish(true, None).expect("open frame");
+        assert_eq!(profile.frame_class, FrameClass::Input);
+        assert_eq!(profile.input_events, 2);
+        assert_eq!(profile.input_dispatch_ns, 60_000);
+        assert_eq!(
+            profile.input_submit_ns,
+            60_000 + 100_000 + 60_000 + 200_000 + 80_000 + 20_000,
+            "T 只含 dispatch 与帧构建段（order 嵌套在 paint 内、pre/commit 不进 T）"
+        );
+
+        begin_frame(window(1));
+        let plain = finish(true, None).expect("frame without input");
+        assert_eq!(plain.frame_class, FrameClass::Incremental);
+        assert_eq!(plain.input_events, 0);
+        assert_eq!(plain.input_dispatch_ns, 0);
+        assert_eq!(
+            plain.input_submit_ns, 0,
+            "latch 只属于一帧，无输入帧 T 为 0"
+        );
+    }
+
+    #[test]
+    fn a_window_class_tag_wins_over_the_input_latch_but_keeps_its_cost() {
+        tag_next_frame_class(window(1), FrameClass::Bulk);
+        note_input_dispatch(window(1), Duration::from_micros(25));
+        begin_frame(window(1));
+        note_elapsed(Segment::Styles, Duration::from_micros(50));
+        let profile = finish(true, None).expect("tagged input frame");
+        assert_eq!(profile.frame_class, FrameClass::Bulk);
+        assert_eq!(profile.input_events, 1);
+        assert_eq!(profile.input_submit_ns, 25_000 + 50_000);
+    }
+
+    #[test]
+    fn a_forgotten_window_drops_its_pending_input_latch() {
+        note_input_dispatch(window(7), Duration::from_micros(25));
+        forget_window(window(7));
+        begin_frame(window(7));
+        let profile = finish(true, None).expect("frame without input");
+        assert_eq!(profile.frame_class, FrameClass::Incremental);
+        assert_eq!(profile.input_events, 0);
+        assert_eq!(profile.input_submit_ns, 0);
     }
 
     #[test]

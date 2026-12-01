@@ -46,9 +46,9 @@ const GPU_VARIANTS: [&str; 11] = [
     "text_run_uber",
 ];
 const GPU_OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
-const SCENE_PREFIXES: [&str; 25] = [
+const SCENE_PREFIXES: [&str; 26] = [
     "E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12", "E13", "E14", "E16",
-    "E17", "E18", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8",
+    "E17", "E18", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "S3b",
 ];
 const SCENE_NAMES: [&str; 4] = [
     "absorb_10k_chunk",
@@ -95,6 +95,12 @@ const E17_SCANNED: f64 = 1_000.0;
 const E10_SCENE_NAME: &str = "E10_table_200x8";
 const E10_P50_LIMIT_NS: f64 = 3_000_000.0;
 const E10_STAGE_NOTE: &str = "E10 (table 200x8) is hard-gated at p50 <= 3.0 ms (AD-024): P2b measures 2.88 ms, so AD-014's deferred absolute target lands at <=3.0 ms and the original <=1.7 ms design target moves to P3b; the relative P0 comparison still runs next to this absolute row";
+const S3B_MOVE_SCENE: &str = "S3b_g7_selector_pointer_move";
+const S3B_CLICK_SCENE: &str = "S3b_g7_selector_pointer_click";
+const S3B_P95_LIMIT_NS: f64 = 800_000.0;
+const S3B_120HZ_P95_LIMIT_NS: f64 = 400_000.0;
+const S3B_MIN_SAMPLES: f64 = 1_000.0;
+const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; no pre/commit/present/GPU) over >=1000 injected input frames of the G7 10k selector; p95 <= 0.8 ms at 60 Hz is the gate, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), the 120 Hz p95 <= 0.4 ms row needs a 120 Hz panel and stays a NOTE here, and the end-to-end S3 gate (inject -> present on a real swapchain) is NOT part of this step";
 const TEXT_SLOT_LIMIT_BYTES: f64 = 104.0;
 const TEXT_MEMORY_LIMIT_BYTES_PER_NODE: f64 = 614.4;
 const TEXT_MEMORY_GROWTH_LIMIT_PERCENT: f64 = 5.0;
@@ -235,6 +241,11 @@ fn commands() -> Vec<BenchCommand> {
         BenchCommand {
             label: "bench(ui_core,scenes)".to_owned(),
             args: bench_args(&["perf-probe"], "scenes"),
+            target: BenchTarget::Scenes,
+        },
+        BenchCommand {
+            label: "bench(ui_core,input_latency)".to_owned(),
+            args: bench_args(&["perf-probe", "automation"], "input_latency"),
             target: BenchTarget::Scenes,
         },
         BenchCommand {
@@ -1616,6 +1627,53 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
                 "{E10_SCENE_NAME}: the row is missing from this run, so the AD-024 absolute gate has no measurement; {E10_STAGE_NOTE}"
             ));
         }
+    }
+    for scene in [S3B_MOVE_SCENE, S3B_CLICK_SCENE] {
+        let Some(record) = measured.scenes.iter().find(|record| record.name == scene) else {
+            report.absolute_missing.push(scene);
+            report.stage_notes.push(format!(
+                "{scene}: the row is missing from this run, so the S3b absolute gate has no measurement; {S3B_STAGE_NOTE}"
+            ));
+            continue;
+        };
+        let Some(p95) = record.p95_ns else {
+            report.absolute_missing.push(scene);
+            continue;
+        };
+        push_absolute(
+            report,
+            scene,
+            "p95",
+            p95,
+            S3B_P95_LIMIT_NS,
+            absolute_verdict(p95, S3B_P95_LIMIT_NS),
+        );
+        match record.samples.map(f64::from) {
+            Some(samples) => push_absolute(
+                report,
+                scene,
+                "samples",
+                samples,
+                S3B_MIN_SAMPLES,
+                absolute_at_least(samples, S3B_MIN_SAMPLES),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        report.stage_notes.push(format!(
+            "{scene}: measured T p95 {} against the S3b gate <= {} (n={}, p50 {} and p99 {} recorded only; the 120 Hz p95 <= {} row needs a 120 Hz panel and is NOT adjudicated here); {S3B_STAGE_NOTE}",
+            format_duration_ns(p95),
+            format_duration_ns(S3B_P95_LIMIT_NS),
+            record
+                .samples
+                .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
+            record
+                .p50_ns
+                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            record
+                .p99_ns
+                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
+        ));
     }
     match measured.memory.text_slot_bytes {
         Some(bytes) => {
@@ -3253,6 +3311,16 @@ fn absolute_gate_lines(output: &Output) {
         StreamKind::Stdout,
         &format!("   e10:       {E10_STAGE_NOTE}"),
     );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   s3b:       T p95 <= {} for {} and {} with >= {S3B_MIN_SAMPLES:.0} injected input frames each; T p99 is recorded as a NOTE and the 120 Hz p95 <= {} row needs a 120 Hz panel; {S3B_STAGE_NOTE}",
+            format_duration_ns(S3B_P95_LIMIT_NS),
+            S3B_MOVE_SCENE,
+            S3B_CLICK_SCENE,
+            format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
+        ),
+    );
 }
 
 fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
@@ -3287,7 +3355,7 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
     );
     output.line(
         StreamKind::Stdout,
-        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot and upload gates are evaluated from the merged SCENE/memory rows; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload and S3b input submit T gates are evaluated from the merged SCENE/memory rows; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
     );
 }
 
@@ -3726,6 +3794,8 @@ mod tests {
             scene(E10_SCENE_NAME, 2_960_000.0, 3_100_000.0, 3_300_000.0, 40),
             scene(E17A_SCENE_NAME, 3_000_000.0, 3_300_000.0, 3_500_000.0, 40),
             scene(E17B_SCENE_NAME, 3_200_000.0, 3_500_000.0, 3_700_000.0, 40),
+            scene(S3B_MOVE_SCENE, 4_400.0, 6_100.0, 7_600.0, 1_024),
+            scene(S3B_CLICK_SCENE, 3_000.0, 3_500.0, 4_500.0, 1_024),
         ]);
         let mut upload = scene("E8b_upload_warp", 900_000.0, 1_000_000.0, 1_100_000.0, 8);
         upload.uploaded_bytes = Some(420_000);
@@ -3833,6 +3903,7 @@ mod tests {
                 "cargo bench -p ui_core --no-default-features --bench perf -- --save-baseline p0-anchor",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench perf -- --baseline p0-anchor",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench scenes",
+                "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_latency",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench",
@@ -4929,6 +5000,19 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     }
 
     #[test]
+    fn the_s3b_input_rows_parse_into_the_scene_section() {
+        let output = "SCENE S3b_g7_selector_pointer_move p50_ns=4400 p95_ns=6100 p99_ns=7600 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=242 samples=1024\nSCENE S3b_g7_selector_pointer_click p50_ns=3000 p95_ns=3500 p99_ns=4500 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=178 samples=1024\n";
+        let lines = parse_scene_output(output, BenchTarget::Scenes).expect("the S3b rows parse");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].record.name, S3B_MOVE_SCENE);
+        assert_eq!(lines[0].record.frame_class.as_deref(), Some("input"));
+        assert_eq!(lines[0].record.p95_ns, Some(6_100.0));
+        assert_eq!(lines[0].record.samples, Some(1_024));
+        assert_eq!(lines[1].record.name, S3B_CLICK_SCENE);
+        assert_eq!(lines[1].record.p95_ns, Some(3_500.0));
+    }
+
+    #[test]
     fn the_absolute_p1_and_p2a_gates_pass_clean_measurements() {
         let baseline = recorded_baseline();
         let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
@@ -4940,7 +5024,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            36
+            40
         );
         assert_eq!(
             absolute_row(&report, E4C_SCENE_NAME, "p50").limit,
@@ -4975,6 +5059,56 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             1_000.0
         );
         assert_eq!(absolute_row(&report, "TextSlot", "text_slot").limit, 104.0);
+        assert_eq!(
+            absolute_row(&report, S3B_MOVE_SCENE, "p95").limit,
+            S3B_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S3B_MOVE_SCENE, "p95").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, S3B_CLICK_SCENE, "samples").limit,
+            S3B_MIN_SAMPLES
+        );
+        assert_eq!(
+            absolute_row(&report, S3B_MOVE_SCENE, "samples").verdict,
+            ComparisonVerdict::Pass
+        );
+    }
+
+    #[test]
+    fn the_s3b_input_submit_p95_gate_fails_over_budget_and_under_the_sample_floor() {
+        let baseline = recorded_baseline();
+        for scene_name in [S3B_MOVE_SCENE, S3B_CLICK_SCENE] {
+            let mut measured = measured_full();
+            let record = measured
+                .scenes
+                .iter_mut()
+                .find(|record| record.name == scene_name)
+                .expect("the S3b row exists");
+            record.p95_ns = Some(S3B_P95_LIMIT_NS + 1.0);
+            let report = compare(&baseline, &measured, Some(overhead(0.0)));
+            assert_eq!(
+                absolute_row(&report, scene_name, "p95").verdict,
+                ComparisonVerdict::Fail,
+                "{scene_name}"
+            );
+            assert!(report.failures() >= 1, "{scene_name}");
+        }
+        let mut measured = measured_full();
+        let record = measured
+            .scenes
+            .iter_mut()
+            .find(|record| record.name == S3B_MOVE_SCENE)
+            .expect("the S3b row exists");
+        record.samples = Some(999);
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3B_MOVE_SCENE, "samples").verdict,
+            ComparisonVerdict::Fail,
+            "S3b 的 p95 必须由 >=1000 帧输入帧算出"
+        );
     }
 
     #[test]

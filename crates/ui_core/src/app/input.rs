@@ -109,6 +109,8 @@ pub(crate) fn dispatch_input_tracked(
     window: WindowId,
     event: InputEvent,
 ) -> (InputOutcome, bool) {
+    #[cfg(feature = "perf-probe")]
+    let input_started = Instant::now();
     let mut outcome = InputOutcome::default();
     let mut consumed = false;
     if !app.windows.contains_key(&window) {
@@ -195,6 +197,8 @@ pub(crate) fn dispatch_input_tracked(
         | InputEvent::Rotate { .. }
         | InputEvent::SmartMagnify { .. } => {}
     }
+    #[cfg(feature = "perf-probe")]
+    crate::perf::note_input_dispatch(window, input_started.elapsed());
     (outcome, consumed)
 }
 

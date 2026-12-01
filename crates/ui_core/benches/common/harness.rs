@@ -351,10 +351,13 @@ impl Default for Reporter {
 
 pub fn format_profile(profile: &FrameProfile) -> String {
     format!(
-        "profile: window={} class={} total={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_chunks={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} chunks_new={} chunks_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
+        "profile: window={} class={} total={} input_submit={} input_dispatch={} input_events={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_chunks={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} chunks_new={} chunks_clear={} t_fanout={} t_shape={} t_regen={} t_upload={}",
         profile.window,
         frame_class_name(profile.frame_class),
         format_segment(profile.total_ns),
+        format_segment(profile.input_submit_ns),
+        format_segment(profile.input_dispatch_ns),
+        profile.input_events,
         format_segment(profile.pre_ns),
         format_segment(profile.styles_ns),
         format_segment(profile.text_ns),

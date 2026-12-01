@@ -2415,6 +2415,9 @@ mod image_tests;
 #[cfg(test)]
 mod scoped_tests;
 
+#[cfg(all(test, feature = "perf-probe"))]
+mod input_latency_tests;
+
 #[cfg(all(test, feature = "test-support"))]
 mod e10_tests;
 

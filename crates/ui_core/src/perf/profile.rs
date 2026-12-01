@@ -80,6 +80,9 @@ pub struct FrameProfile {
     pub window: u32,
     pub frame_class: FrameClass,
     pub total_ns: u64,
+    pub input_submit_ns: u64,
+    pub input_dispatch_ns: u64,
+    pub input_events: u32,
     pub pre_ns: u64,
     pub styles_ns: u64,
     pub text_ns: u64,
@@ -210,6 +213,8 @@ pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame
 
 pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, compositor supervise/take_error, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus the frame budget gate and begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps compose_ns/submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
 
+pub const INPUT_SUBMIT_SCOPE: &str = "input_submit_ns is the S3b input frame submit cost T for a frame that latches at least one input event: input_dispatch_ns (hit test + focus + hover/press/cursor + action callbacks of every latched event) plus styles_ns, text_ns, layout_ns, paint_ns, delta_ns, absorb_ns and encode_ns; pre_ns, a11y_ns, focus_ns, paint_prologue_ns, settle_ns, commit_ns (compose/submit/present path), submit_ns and trailing_ns stay outside T, order_ns is nested inside paint_ns, and a frame with input_events == 0 keeps input_submit_ns, input_dispatch_ns and input_events at zero; frame_class ranks the worst work of the frame, so an input frame that also reshapes text is reported under that higher class while input_submit_ns still measures its T";
+
 pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); the sample_* counters are deltas since the previous sample, while total_* and *_epoch are cumulative; perf::probe::request_atlas_snapshot forces the next frame to sample";
 
 pub(crate) const FRAME_PROFILE_HISTORY: usize = 8;
@@ -281,6 +286,9 @@ mod tests {
         assert_eq!(profile.window, 0);
         assert_eq!(profile.frame_class, FrameClass::Idle);
         assert_eq!(profile.total_ns, 0);
+        assert_eq!(profile.input_submit_ns, 0);
+        assert_eq!(profile.input_dispatch_ns, 0);
+        assert_eq!(profile.input_events, 0);
         assert!(profile.gpu_ns.is_none());
     }
 
@@ -316,6 +324,9 @@ mod tests {
             window: 7,
             frame_class: FrameClass::Text,
             total_ns: 1_000,
+            input_submit_ns: 600,
+            input_dispatch_ns: 20,
+            input_events: 2,
             text_ns: 400,
             paint_ns: 200,
             instance_reencoded: Some(3),
@@ -336,6 +347,9 @@ mod tests {
         assert_eq!(json["window"], 7);
         assert_eq!(json["frame_class"], "text");
         assert_eq!(json["total_ns"], 1_000);
+        assert_eq!(json["input_submit_ns"], 600);
+        assert_eq!(json["input_dispatch_ns"], 20);
+        assert_eq!(json["input_events"], 2);
         assert_eq!(json["text_ns"], 400);
         assert_eq!(json["paint_ns"], 200);
         assert_eq!(json["instance_reencoded"], 3);
@@ -400,6 +414,9 @@ mod tests {
             );
         }
         assert_eq!(json["total_ns"], 0);
+        assert_eq!(json["input_submit_ns"], 0);
+        assert_eq!(json["input_dispatch_ns"], 0);
+        assert_eq!(json["input_events"], 0);
     }
 
     #[test]

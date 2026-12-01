@@ -2203,6 +2203,8 @@ mod tests {
                         .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe --bench scenes"
                         .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_latency"
+                        .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame"
                         .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory"
