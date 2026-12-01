@@ -26,8 +26,8 @@ use crate::{
         atlas::AtlasKind,
         geometry::GeometryPipeline,
         instance::{
-            CLIP_SINGLE_ITEM_DEPTH, FrameOp, GRADIENT_NONE, GeometryDrawGpu, GpuPrimitive,
-            KIND_QUAD, KIND_SHADOW, scroll_offset,
+            CLIP_SINGLE_ITEM_DEPTH, FrameOp, GLYPH_RUN_BYTES, GRADIENT_NONE, GeometryDrawGpu,
+            GpuPrimitive, KIND_QUAD, KIND_SHADOW, scroll_offset,
         },
     },
     render::{
@@ -399,6 +399,11 @@ pub(super) fn record(
     } else {
         recorder.mirror.instances().bytes()
     };
+    let run_bytes: &[u8] = if recorder.prime {
+        &[]
+    } else {
+        recorder.mirror.runs().bytes()
+    };
     let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]
     let clip_stats = clip_frame_stats(payload, instance_bytes);
@@ -443,6 +448,7 @@ pub(super) fn record(
                     scale: recorder.scale,
                     slot: slot.index,
                     solid_bytes: instance_bytes,
+                    run_bytes,
                     fast_path_draws: &mut fast_path_draws,
                 },
                 payload,
@@ -500,6 +506,7 @@ pub(super) fn record(
                     palette,
                     recorder.scale,
                     instance_bytes,
+                    run_bytes,
                     &mut fast_path_draws,
                 )?;
                 transition(
@@ -554,6 +561,7 @@ pub(super) fn record(
                     palette,
                     recorder.scale,
                     instance_bytes,
+                    run_bytes,
                     &mut fast_path_draws,
                 )?;
                 if let Some(swapchain) = recorder.swapchain {
@@ -614,6 +622,7 @@ pub(super) fn record(
                         palette,
                         recorder.scale,
                         instance_bytes,
+                        run_bytes,
                         &mut fast_path_draws,
                     )?);
                 }
@@ -661,6 +670,7 @@ pub(super) fn record(
         rounded_draws: fast_path_draws.rounded,
         shadow_draws: fast_path_draws.shadow,
         clip_interp_draws: fast_path_draws.clip_interp,
+        text_run_draws: fast_path_draws.text_run,
         #[cfg(feature = "perf-probe")]
         clip_draws: clip_stats.0,
         #[cfg(feature = "perf-probe")]
@@ -692,6 +702,10 @@ pub(super) fn record(
     debug_assert!(
         stats.clip_interp_draws <= stats.draw_calls,
         "clip 插值器快路径的 draw 数不得超过总 draw 数"
+    );
+    debug_assert!(
+        stats.text_run_draws <= stats.glyph_runs && stats.text_run_draws <= stats.draw_calls,
+        "text run 插值器快路径的 draw 数不得超过字形 run 数与总 draw 数"
     );
     Ok(RecordedFrame { stats, present })
 }
@@ -740,6 +754,7 @@ enum PsoTag {
     QuadClip,
     QuadClipInterp,
     QuadRun,
+    QuadRunInterp,
     Geometry(GeometryPipeline),
 }
 
@@ -798,6 +813,27 @@ fn clip_interp_fast_path() -> bool {
     }
 }
 
+fn text_run_interp_fast_path() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::text_run_interp()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
+}
+
+fn run_is_interp(bytes: &[u8], run: u32) -> Option<bool> {
+    let stride = GLYPH_RUN_BYTES;
+    let begin = (run as usize).checked_mul(stride)?;
+    let meta = bytes.get(begin..begin.checked_add(stride)?)?.get(32..40)?;
+    let head = u32::from_ne_bytes(meta[0..4].try_into().ok()?);
+    let clip_index = head & 0xFFFF;
+    let clip_depth = (head >> 16) & 0xFF;
+    Some(clip_index == 0 || clip_depth <= CLIP_SINGLE_ITEM_DEPTH)
+}
+
 fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
     primitive.params1[2] == KIND_QUAD
         && primitive.params1[0] == 0.0
@@ -838,6 +874,7 @@ pub(super) struct FastPathDraws {
     pub rounded: u32,
     pub shadow: u32,
     pub clip_interp: u32,
+    pub text_run: u32,
 }
 
 fn batch_draw_flags(bytes: &[u8], start: u32, len: u32) -> Option<BatchDrawFlags> {
@@ -997,6 +1034,7 @@ pub(super) fn draw_ops(
     palette: Option<&crate::render::chain::Palettes>,
     view: DrawView,
     solid_bytes: &[u8],
+    run_bytes: &[u8],
     fast_path_draws: &mut FastPathDraws,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
@@ -1222,10 +1260,22 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
+                let text_run =
+                    text_run_interp_fast_path() && run_is_interp(run_bytes, run).unwrap_or(false);
                 unsafe {
-                    if last_pipeline != Some(PsoTag::QuadRun) {
-                        list.SetPipelineState(pipeline.quad_run());
-                        last_pipeline = Some(PsoTag::QuadRun);
+                    let tag = if text_run {
+                        PsoTag::QuadRunInterp
+                    } else {
+                        PsoTag::QuadRun
+                    };
+                    if last_pipeline != Some(tag) {
+                        match tag {
+                            PsoTag::QuadRunInterp => {
+                                list.SetPipelineState(pipeline.quad_run_interp())
+                            }
+                            _ => list.SetPipelineState(pipeline.quad_run()),
+                        }
+                        last_pipeline = Some(tag);
                     }
                     list.SetGraphicsRoot32BitConstants(
                         0,
@@ -1236,6 +1286,9 @@ pub(super) fn draw_ops(
                     if last_topology != Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0) {
                         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                         last_topology = Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0);
+                    }
+                    if text_run {
+                        fast_path_draws.text_run = fast_path_draws.text_run.saturating_add(1);
                     }
                 }
                 unsafe { list.DrawInstanced(6 * quads, 1, 0, 0) };
@@ -1381,6 +1434,7 @@ pub(super) struct LayerContentPass<'a> {
     pub scale: f32,
     pub slot: usize,
     pub solid_bytes: &'a [u8],
+    pub run_bytes: &'a [u8],
     pub fast_path_draws: &'a mut FastPathDraws,
 }
 
@@ -1467,6 +1521,7 @@ pub(super) fn draw_layer_contents(
                         pass.palette,
                         view.range(cursor, boundary),
                         pass.solid_bytes,
+                        pass.run_bytes,
                         &mut *pass.fast_path_draws,
                     )
                     .ok()?
@@ -1497,6 +1552,7 @@ pub(super) fn draw_layer_contents(
                     pass.palette,
                     view.range(cursor, ops.len()),
                     pass.solid_bytes,
+                    pass.run_bytes,
                     &mut *pass.fast_path_draws,
                 )
                 .ok()?
@@ -1598,6 +1654,7 @@ pub(super) fn draw_scene_pass(
     palette: Option<&Palettes>,
     scale: f32,
     solid_bytes: &[u8],
+    run_bytes: &[u8],
     fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let view = if layer_pass {
@@ -1625,6 +1682,7 @@ pub(super) fn draw_scene_pass(
                         palette,
                         view.range(cursor, boundary),
                         solid_bytes,
+                        run_bytes,
                         &mut *fast_path_draws,
                     )?
                     .0,
@@ -1660,6 +1718,7 @@ pub(super) fn draw_scene_pass(
                 palette,
                 view.range(cursor, ops.len()),
                 solid_bytes,
+                run_bytes,
                 &mut *fast_path_draws,
             )?
             .0,
@@ -1706,9 +1765,48 @@ pub(super) fn draw_root_composite(
 mod tests {
     use super::{
         batch_draw_flags, instance_is_clip_interp, instance_is_rounded, instance_is_shadow,
-        instance_is_solid,
+        instance_is_solid, run_is_interp,
     };
-    use crate::paint::instance::{GRADIENT_NONE, GpuPrimitive, KIND_IMAGE, KIND_QUAD, KIND_SHADOW};
+    use crate::paint::instance::{
+        GRADIENT_NONE, GpuGlyphRun, GpuPrimitive, KIND_IMAGE, KIND_QUAD, KIND_SHADOW,
+    };
+
+    fn run_bytes(clip_index: u32, clip_depth: u32) -> Vec<u8> {
+        let run = GpuGlyphRun {
+            color: [0.5, 0.25, 0.125, 1.0],
+            clip_rect: [4.0, 6.0, 32.0, 24.0],
+            meta: [clip_index | (clip_depth << 16), 3],
+        };
+        bytemuck::cast_slice(std::slice::from_ref(&run)).to_vec()
+    }
+
+    #[test]
+    fn a_run_without_a_clip_or_with_a_single_item_takes_the_interp_run_pso() {
+        assert_eq!(run_is_interp(&run_bytes(0, 0), 0), Some(true));
+        assert_eq!(run_is_interp(&run_bytes(7, 1), 0), Some(true));
+        assert_eq!(
+            run_is_interp(&run_bytes(7, 2), 0),
+            Some(false),
+            "ClipBaked（链长 > 1）必须整 run 回退旧 quad_run"
+        );
+        assert_eq!(
+            run_is_interp(&run_bytes(7, 9), 0),
+            Some(false),
+            "9 层链同样回退，不拆条"
+        );
+    }
+
+    #[test]
+    fn a_run_outside_the_cpu_mirror_image_never_takes_the_interp_run_pso() {
+        let runs = run_bytes(0, 0);
+        assert_eq!(run_is_interp(&[], 0), None);
+        assert_eq!(run_is_interp(&runs, 1), None, "越界 run 不得被当作 interp");
+        assert_eq!(
+            run_is_interp(&runs[..39], 0),
+            None,
+            "不足一个 run 头的镜像必须回退"
+        );
+    }
 
     fn solid_primitive() -> GpuPrimitive {
         GpuPrimitive {

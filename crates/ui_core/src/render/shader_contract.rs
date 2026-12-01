@@ -147,6 +147,8 @@ const TYPE_ALIASES: &[(&str, &str)] = &[
     ("uint4", "u4"),
     ("uvec4", "u4"),
     ("ivec4", "u4"),
+    ("uint2", "u2"),
+    ("uvec2", "u2"),
     ("float", "f"),
     ("uint", "u"),
     ("int", "i"),
@@ -562,6 +564,7 @@ enum PsoVariant {
     Rounded,
     Shadow,
     Clip,
+    TextRun,
 }
 
 #[cfg(test)]
@@ -587,7 +590,13 @@ impl VariantLanding {
 
 #[cfg(test)]
 impl PsoVariant {
-    const ALL: [Self; 4] = [Self::Solid, Self::Rounded, Self::Shadow, Self::Clip];
+    const ALL: [Self; 5] = [
+        Self::Solid,
+        Self::Rounded,
+        Self::Shadow,
+        Self::Clip,
+        Self::TextRun,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
@@ -595,6 +604,7 @@ impl PsoVariant {
             Self::Rounded => "rounded",
             Self::Shadow => "shadow",
             Self::Clip => "clip",
+            Self::TextRun => "text_run",
         }
     }
 
@@ -604,6 +614,7 @@ impl PsoVariant {
             Self::Clip => "ps_quad_clip_interp",
             Self::Rounded => "ps_quad_rounded",
             Self::Shadow => "ps_quad_shadow",
+            Self::TextRun => "ps_run_interp",
         }
     }
 
@@ -613,13 +624,14 @@ impl PsoVariant {
             Self::Rounded => 32,
             Self::Shadow => 48,
             Self::Clip => 64,
+            Self::TextRun => 64,
         }
     }
 
     const fn landing(self) -> VariantLanding {
         match self {
             Self::Solid | Self::Rounded | Self::Shadow => VariantLanding::Landed,
-            Self::Clip => VariantLanding::LandedWindowsPendingP6a,
+            Self::Clip | Self::TextRun => VariantLanding::LandedWindowsPendingP6a,
         }
     }
 }
@@ -628,6 +640,8 @@ impl PsoVariant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VariantEntryLoads {
     instance_reads_per_px: u32,
+    glyph_run_reads_per_px: u32,
+    glyph_quad_reads_per_px: u32,
     clip_reads_per_px: u32,
     clip_items_per_px: u32,
     uniform_reads_per_px: u32,
@@ -640,9 +654,12 @@ struct VariantEntryLoads {
 struct PsoVariantBudget {
     variant: PsoVariant,
     instance_reads_per_px: u32,
+    glyph_run_reads_per_px: u32,
+    glyph_quad_reads_per_px: u32,
     clip_reads_per_px: u32,
     clip_items_per_px: u32,
     instance_bytes_px: u32,
+    glyph_bytes_px: u32,
     clip_channel_bytes_px: u32,
     max_chain_bytes_px: u32,
     base_bytes_px: u32,
@@ -661,7 +678,7 @@ struct PsoVariantLedgerEntry {
 }
 
 #[cfg(test)]
-const PSO_VARIANT_LEDGER: [PsoVariantLedgerEntry; 4] = [
+const PSO_VARIANT_LEDGER: [PsoVariantLedgerEntry; 5] = [
     PsoVariantLedgerEntry {
         variant: PsoVariant::Solid,
         current_bytes_px: 8,
@@ -686,6 +703,12 @@ const PSO_VARIANT_LEDGER: [PsoVariantLedgerEntry; 4] = [
         target_bytes_px: 64,
         landing: VariantLanding::LandedWindowsPendingP6a,
     },
+    PsoVariantLedgerEntry {
+        variant: PsoVariant::TextRun,
+        current_bytes_px: 56,
+        target_bytes_px: 64,
+        landing: VariantLanding::LandedWindowsPendingP6a,
+    },
 ];
 
 #[cfg(test)]
@@ -697,33 +720,42 @@ fn pso_variant_budget(
     let instance_bytes_px = loads
         .instance_reads_per_px
         .saturating_mul(model.gpu_primitive_bytes);
+    let glyph_bytes_px = loads
+        .glyph_run_reads_per_px
+        .saturating_mul(model.glyph_run_bytes)
+        .saturating_add(
+            loads
+                .glyph_quad_reads_per_px
+                .saturating_mul(model.glyph_quad_bytes),
+        );
     let chain_bytes_px = loads
         .clip_reads_per_px
         .saturating_mul(loads.clip_items_per_px)
         .saturating_mul(model.clip_entry_bytes);
     let clip_channel_bytes_px = match variant {
-        PsoVariant::Clip => chain_bytes_px,
+        PsoVariant::Clip | PsoVariant::TextRun => chain_bytes_px,
         PsoVariant::Solid | PsoVariant::Rounded | PsoVariant::Shadow => 0,
     };
     let max_chain_bytes_px = match variant {
         PsoVariant::Solid | PsoVariant::Rounded | PsoVariant::Shadow => 0,
         PsoVariant::Clip => model.max_clip_items.saturating_mul(model.clip_entry_bytes),
+        PsoVariant::TextRun => model.max_clip_items.saturating_mul(model.clip_entry_bytes),
     };
-    let base_bytes_px = match variant {
-        PsoVariant::Solid | PsoVariant::Rounded | PsoVariant::Shadow | PsoVariant::Clip => {
-            INTERPOLATED_BASE_BYTES
-        }
-    };
+    let base_bytes_px = INTERPOLATED_BASE_BYTES;
     PsoVariantBudget {
         variant,
         instance_reads_per_px: loads.instance_reads_per_px,
+        glyph_run_reads_per_px: loads.glyph_run_reads_per_px,
+        glyph_quad_reads_per_px: loads.glyph_quad_reads_per_px,
         clip_reads_per_px: loads.clip_reads_per_px,
         clip_items_per_px: loads.clip_items_per_px,
         instance_bytes_px,
+        glyph_bytes_px,
         clip_channel_bytes_px,
         max_chain_bytes_px,
         base_bytes_px,
         current_bytes_px: instance_bytes_px
+            .saturating_add(glyph_bytes_px)
             .saturating_add(clip_channel_bytes_px)
             .saturating_add(base_bytes_px),
         target_bytes_px: variant.target_bytes_px(),
@@ -836,9 +868,14 @@ fn variant_entry_loads(
         PsoVariant::Clip => {
             struct_interpolants_in(source, "ClipVsOut", "sv_position", "nointerpolation")?
         }
+        PsoVariant::TextRun => {
+            struct_interpolants_in(source, "RunInterpVsOut", "sv_position", "nointerpolation")?
+        }
     };
     Ok(VariantEntryLoads {
         instance_reads_per_px: entry_text.matches("instances[").count() as u32,
+        glyph_run_reads_per_px: entry_text.matches("glyph_runs[").count() as u32,
+        glyph_quad_reads_per_px: entry_text.matches("glyph_quads[").count() as u32,
         clip_reads_per_px: clip_reads,
         clip_items_per_px: clip_items,
         uniform_reads_per_px: uniform_reads as u32,
@@ -889,6 +926,8 @@ const PIXEL_LOAD_BASELINE: [PixelLoadBaseline; 4] = [
 struct ShaderPixelLoads {
     gpu_primitive_bytes: u32,
     clip_entry_bytes: u32,
+    glyph_run_bytes: u32,
+    glyph_quad_bytes: u32,
     uniform_bytes: u32,
     interpolant_bytes: u32,
     max_clip_items: u32,
@@ -944,7 +983,7 @@ impl ShaderPixelLoads {
 fn field_bytes(word: &str) -> Option<u32> {
     match alias(word) {
         "v4" | "u4" => Some(16),
-        "v2" => Some(8),
+        "v2" | "u2" => Some(8),
         "f" | "u" | "i" => Some(4),
         _ => None,
     }
@@ -1518,6 +1557,10 @@ fn shader_pixel_loads(source: &ShaderSource) -> Result<ShaderPixelLoads, String>
         .ok_or_else(|| format!("{}: 找不到 GpuPrimitive 结构体", source.language.name()))?;
     let clip_entry_bytes = find("clipentry")
         .ok_or_else(|| format!("{}: 找不到 ClipEntry 结构体", source.language.name()))?;
+    let glyph_run_bytes = find("gpuglyphrun")
+        .ok_or_else(|| format!("{}: 找不到 GpuGlyphRun 结构体", source.language.name()))?;
+    let glyph_quad_bytes = find("gpuglyphquad")
+        .ok_or_else(|| format!("{}: 找不到 GpuGlyphQuad 结构体", source.language.name()))?;
     storage_buffers(source)?;
     let uniform_bytes = uniform_bytes(source, &structs)?;
     let interpolant_bytes = interpolant_bytes(source)?;
@@ -1554,6 +1597,8 @@ fn shader_pixel_loads(source: &ShaderSource) -> Result<ShaderPixelLoads, String>
     Ok(ShaderPixelLoads {
         gpu_primitive_bytes,
         clip_entry_bytes,
+        glyph_run_bytes,
+        glyph_quad_bytes,
         uniform_bytes,
         interpolant_bytes,
         max_clip_items,
@@ -1931,6 +1976,14 @@ mod tests {
             loads.clip_entry_bytes, 48,
             "ClipEntry = float4 + float4 + uint4"
         );
+        assert_eq!(
+            loads.glyph_run_bytes, 40,
+            "GpuGlyphRun = 4 × float2 + uint2"
+        );
+        assert_eq!(
+            loads.glyph_quad_bytes, 20,
+            "GpuGlyphQuad = float × 2 + uint × 3"
+        );
         assert_eq!(loads.uniform_bytes, 112, "Root = FrameUniform 32 + Draw 80");
         assert_eq!(loads.interpolant_bytes, 16, "插值 = local_px 8 + uv 8");
         assert_eq!(loads.max_clip_items, 9, "KYTRIX_MAX_CLIP_ITEMS = 9");
@@ -1986,8 +2039,8 @@ mod tests {
         assert_eq!(PSO_VARIANT_BUDGET_BYTES, 68, "任一 PSO 变体的硬上界");
         assert_eq!(
             PsoVariant::ALL.len(),
-            4,
-            "P3c-1 的有限变体清单：solid / rounded / shadow / clip"
+            5,
+            "P3c/P5 的有限变体清单：solid / rounded / shadow / clip / text_run"
         );
         assert_eq!(PsoVariant::Solid.landing(), VariantLanding::Landed);
         assert_eq!(PsoVariant::Rounded.landing(), VariantLanding::Landed);
@@ -2008,6 +2061,14 @@ mod tests {
         assert!(
             PsoVariant::Clip.landing().label().contains("P6a"),
             "clip 的 mac/Linux 未达必须标 P6a"
+        );
+        assert!(
+            PsoVariant::TextRun.landing().label().contains("P6a"),
+            "text run 的 mac/Linux 未达必须标 P6a"
+        );
+        assert!(
+            !PsoVariant::TextRun.landing().label().contains("P5"),
+            "text run 插值器变体已落地，落地标签不得再声称 P5 未达"
         );
     }
 
@@ -2069,6 +2130,39 @@ mod tests {
             clip.max_chain_bytes_px, 432,
             "ClipBaked 回退的逐条链仍是 9 × 48"
         );
+        let text_run = budget_of(PsoVariant::TextRun);
+        assert_eq!(
+            text_run.instance_reads_per_px, 0,
+            "text run 插值器片元不读实例 SRV"
+        );
+        assert_eq!(
+            text_run.glyph_run_reads_per_px, 0,
+            "text run 插值器片元不得重读 run 头（40 B 必须走顶点率）"
+        );
+        assert_eq!(
+            text_run.glyph_quad_reads_per_px, 0,
+            "text run 插值器片元不得重读 glyph quad（20 B 必须走顶点率）"
+        );
+        assert_eq!(text_run.glyph_bytes_px, 0);
+        assert_eq!(
+            text_run.clip_channel_bytes_px, 48,
+            "单条预合成通道 = 1 × ClipEntry"
+        );
+        assert_eq!(
+            text_run.current_bytes_px, 56,
+            "text run 真实值 = 0 实例/0 run 头/0 quad + 48 单条 ClipEntry + 8 基价"
+        );
+        assert_eq!(
+            text_run.current_bytes_px - text_run.clip_channel_bytes_px,
+            8,
+            "clip0 的 text run 批次只付 8 B/px 基价（无 clip 通道）"
+        );
+        assert_eq!(
+            text_run.max_chain_bytes_px, 432,
+            "ClipBaked 回退的逐条链仍是 9 × 48"
+        );
+        assert_eq!(text_run.target_bytes_px, 64);
+        assert_eq!(text_run.landing, VariantLanding::LandedWindowsPendingP6a);
         for budget in &budgets {
             assert_eq!(budget.target_bytes_px, budget.variant.target_bytes_px());
             assert!(budget.target_bytes_px <= PSO_VARIANT_BUDGET_BYTES);
@@ -2083,7 +2177,7 @@ mod tests {
             .collect();
         assert_eq!(
             derived, registered,
-            "账本注册表必须逐变体记录当前值（solid 8 / rounded 8 / shadow 8 / clip 56）"
+            "账本注册表必须逐变体记录当前值（solid 8 / rounded 8 / shadow 8 / clip 56 / text_run 56）"
         );
     }
 
@@ -2331,6 +2425,128 @@ mod tests {
     }
 
     #[test]
+    fn the_text_run_ps_reads_no_glyph_storage_per_pixel() {
+        let source = hlsl_source();
+        let model = pixel_loads(Language::Hlsl);
+        let loads =
+            variant_entry_loads(&source, PsoVariant::TextRun).expect("text run 片元必须可解析");
+        assert_eq!(
+            loads.glyph_run_reads_per_px, 0,
+            "text run 插值器片元不得读 run 头（VS 逐顶点读一次后走 nointerpolation）"
+        );
+        assert_eq!(
+            loads.glyph_quad_reads_per_px, 0,
+            "text run 插值器片元不得读 glyph quad（几何/UV 由 VS 顶点率解码）"
+        );
+        assert_eq!(
+            loads.instance_reads_per_px, 0,
+            "text run 插值器不读实例 SRV"
+        );
+        assert_eq!(loads.clip_reads_per_px, 1, "每像素最多读一条 ClipEntry");
+        assert_eq!(loads.clip_items_per_px, 1, "clip0/单条 clip，不循环");
+        assert_eq!(
+            loads.texture_samples_per_px, 2,
+            "glyph 与 color glyph 两个采样点"
+        );
+        assert_eq!(loads.uniform_reads_per_px, 0, "text run 片元不读 cbuffer");
+        assert_eq!(
+            loads.interpolant_bytes,
+            2 * INTERPOLATED_BASE_BYTES,
+            "local_px + uv 两个插值属性（16 B）；其余 run/quad 常量全 nointerpolation"
+        );
+        let budget = pso_variant_budget(PsoVariant::TextRun, &loads, &model);
+        assert_eq!(budget.glyph_bytes_px, 0);
+        assert_eq!(budget.clip_channel_bytes_px, 48);
+        assert_eq!(budget.current_bytes_px, 56);
+        assert!(budget.current_bytes_px <= budget.target_bytes_px);
+    }
+
+    #[test]
+    fn an_extra_glyph_run_read_in_the_text_run_ps_breaks_the_p3c_ledger() {
+        let model = pixel_loads(Language::Hlsl);
+        let quad = include_str!("shaders/quad.hlsl")
+            .replace("\r\n", "\n")
+            .replace(
+                "    float2 world_px = input.local_px + input.origin + input.half_size;",
+                "    float2 world_px = input.local_px + input.origin + input.half_size + glyph_runs[0].clip_lo;",
+            );
+        assert_ne!(
+            include_str!("shaders/quad.hlsl").replace("\r\n", "\n"),
+            quad,
+            "变异必须命中 ps_run_interp"
+        );
+        let mutated = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                (
+                    "common.hlsl".to_owned(),
+                    include_str!("shaders/common.hlsl").to_owned(),
+                ),
+                ("quad.hlsl".to_owned(), quad),
+            ],
+        );
+        let budgets = pso_budgets(&mutated, &model);
+        let text_run = budgets
+            .iter()
+            .find(|budget| budget.variant == PsoVariant::TextRun)
+            .copied()
+            .expect("text_run 必须在账本里");
+        assert_eq!(
+            text_run.glyph_run_reads_per_px, 1,
+            "ps_run_interp 重读 run 头必须被账本实测到（不是常量）"
+        );
+        assert_eq!(text_run.glyph_bytes_px, 40, "run 头 = 40 B/px");
+        assert_eq!(
+            text_run.current_bytes_px, 96,
+            "text run 重读 run 头 = 40 + 48 + 8 = 96"
+        );
+        assert!(
+            text_run.current_bytes_px > text_run.target_bytes_px,
+            "重读 run 头后账本必须超目标"
+        );
+        let error = validate_pso_ledger(&budgets).expect_err("账本漂移必须让反向门禁红");
+        assert!(error.contains("text_run"), "{error}");
+    }
+
+    #[test]
+    fn an_extra_glyph_quad_read_in_the_text_run_ps_breaks_the_p3c_ledger() {
+        let model = pixel_loads(Language::Hlsl);
+        let quad = include_str!("shaders/quad.hlsl")
+            .replace("\r\n", "\n")
+            .replace(
+                "    float2 world_px = input.local_px + input.origin + input.half_size;",
+                "    float2 world_px = input.local_px + input.origin + input.half_size + float2(glyph_quads[0].x, 0.0);",
+            );
+        assert_ne!(
+            include_str!("shaders/quad.hlsl").replace("\r\n", "\n"),
+            quad,
+            "变异必须命中 ps_run_interp"
+        );
+        let mutated = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                (
+                    "common.hlsl".to_owned(),
+                    include_str!("shaders/common.hlsl").to_owned(),
+                ),
+                ("quad.hlsl".to_owned(), quad),
+            ],
+        );
+        let budgets = pso_budgets(&mutated, &model);
+        let text_run = budgets
+            .iter()
+            .find(|budget| budget.variant == PsoVariant::TextRun)
+            .copied()
+            .expect("text_run 必须在账本里");
+        assert_eq!(text_run.glyph_quad_reads_per_px, 1);
+        assert_eq!(text_run.glyph_bytes_px, 20, "glyph quad = 20 B/px");
+        assert_eq!(text_run.current_bytes_px, 76);
+        assert!(text_run.current_bytes_px > text_run.target_bytes_px);
+        let error = validate_pso_ledger(&budgets).expect_err("账本漂移必须让反向门禁红");
+        assert!(error.contains("text_run"), "{error}");
+    }
+
+    #[test]
     fn a_solid_ps_that_reads_the_instance_srv_breaks_the_bytes_px_budget() {
         let quad = include_str!("shaders/quad.hlsl")
             .replace("\r\n", "\n")
@@ -2558,6 +2774,16 @@ mod tests {
             instance_bytes + clip_single_items * clip_entry_bytes,
             gpu_gate_constant(gate, "CLIP_SINGLE_BYTES_PX"),
             "gpu_gate 的 clip_single 档（插值器关闭，走 quad_clip 回退）bytes/px = 128 实例 + 48 单条"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "TEXT_RUN_BYTES_PX"),
+            budget_of(PsoVariant::TextRun).current_bytes_px,
+            "gpu_gate 的 text_run 档已切到 run 插值器 PSO，bytes/px 必须等于账本当前值"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "TEXT_RUN_UBER_BYTES_PX"),
+            loads.glyph_run_bytes + loads.glyph_quad_bytes + clip_entry_bytes,
+            "gpu_gate 的 text_run_uber 档（插值器关闭，走旧 quad_run）bytes/px = 40 run 头 + 20 quad + 48 单条 clip"
         );
     }
 

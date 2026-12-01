@@ -1829,6 +1829,7 @@ fn render_layer_composite(
                     None,
                     DrawView::ALL,
                     &[],
+                    &[],
                     &mut FastPathDraws::default(),
                 )
                 .expect("layer content ops");
@@ -4514,5 +4515,275 @@ fn approximate_clip_stats_count_only_live_entries() {
     assert_eq!(
         stats.approximate_clips, 1,
         "统计只数当前实例引用的活条目（表里的 2 条中只有 1 条活）"
+    );
+}
+
+#[cfg(feature = "perf-probe")]
+struct TextRunInterpReset;
+
+#[cfg(feature = "perf-probe")]
+impl Drop for TextRunInterpReset {
+    fn drop(&mut self) {
+        crate::perf::gate::set_text_run_interp(true);
+        crate::perf::gate::set_clip_precompose(true);
+        crate::perf::gate::set_clip_single_item(true);
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+fn text_run_tile(atlas: AtlasKind, origin: (u32, u32), size: u32) -> AtlasTile {
+    let page = super::TEST_ATLAS_PAGE as f32;
+    AtlasTile {
+        atlas,
+        page: 0,
+        u0: origin.0 as f32 / page,
+        v0: origin.1 as f32 / page,
+        u1: (origin.0 + size) as f32 / page,
+        v1: (origin.1 + size) as f32 / page,
+        generation: 0,
+        slot: 0,
+        slot_epoch: 0,
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+fn text_run_glyph(position: (f32, f32), size: (f32, f32), tile: AtlasTile) -> PositionedGlyph {
+    PositionedGlyph {
+        tile,
+        position: LogicalPoint::new(px(position.0), px(position.1)),
+        size: LogicalSize::new(px(size.0), px(size.1)),
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+fn upload_text_run_atlases(renderer: &mut GpuRenderer) {
+    let page = super::TEST_ATLAS_PAGE;
+    let mut glyph = vec![0u8; (page * page) as usize];
+    for y in 1..9u32 {
+        for x in 1..9u32 {
+            glyph[(y * page + x) as usize] = u8::try_from((x + y) * 12).unwrap_or(u8::MAX);
+        }
+    }
+    for y in 1..7u32 {
+        for x in 10..16u32 {
+            glyph[(y * page + x) as usize] =
+                u8::try_from(200 - i32::try_from(x).unwrap_or(0) * 7).unwrap_or(0);
+        }
+    }
+    let rects = crate::render::atlas::DirtyRects::full();
+    renderer.queue_atlas_upload(AtlasKind::Glyph, 0, spec(page, 1), glyph, rects.clone());
+    let mut color = vec![0u8; (page * page * 4) as usize];
+    for y in 1..9u32 {
+        for x in 1..9u32 {
+            let index = ((y * page + x) * 4) as usize;
+            let alpha = if x > 4 { 220 } else { 120 };
+            color[index..index + 4].copy_from_slice(&[0xE0, 0x90, 0x30, alpha]);
+        }
+    }
+    renderer.queue_atlas_upload(AtlasKind::ColorGlyph, 0, spec(page, 1), color, rects);
+}
+
+#[cfg(feature = "perf-probe")]
+fn submit_text_run_pixels(
+    renderer: &mut GpuRenderer,
+    scene: &ChunkStore,
+    frame: u32,
+    interp: bool,
+) -> (crate::render::RenderStats, Vec<u8>) {
+    crate::perf::gate::set_clip_precompose(true);
+    crate::perf::gate::set_clip_single_item(true);
+    crate::perf::gate::set_text_run_interp(interp);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    submit_buffer_pixels(renderer, buffer, frame)
+}
+
+#[cfg(feature = "perf-probe")]
+fn text_run_diff(interp: &[u8], fallback: &[u8]) -> Vec<(usize, u8, u8)> {
+    interp
+        .iter()
+        .zip(fallback)
+        .enumerate()
+        .filter(|(_, (interp, fallback))| interp != fallback)
+        .map(|(index, (interp, fallback))| (index, *interp, *fallback))
+        .collect()
+}
+
+#[cfg(feature = "perf-probe")]
+fn clipped_text_run(glyphs: Vec<PositionedGlyph>, color: Color, radius: f32) -> ChunkStore {
+    clipped_scene(
+        ClipRect {
+            rect: LogicalRect::new(px(4.5), px(3.0), px(44.0), px(36.0)),
+            corner_radius: [px(radius); 4],
+        },
+        Primitive::GlyphRun(GlyphRun { color, glyphs }),
+    )
+}
+
+#[cfg(feature = "perf-probe")]
+fn clip_baked_text_run(glyphs: Vec<PositionedGlyph>, color: Color) -> ChunkStore {
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    for depth in [0u8, 1u8] {
+        assert!(scene.push(
+            chunk,
+            Primitive::Clip(ClipOp::Push(ClipRect {
+                rect: LogicalRect::new(
+                    px(2.0 + f32::from(depth) * 3.0),
+                    px(2.0 + f32::from(depth) * 2.0),
+                    px(48.0 - f32::from(depth) * 4.0),
+                    px(40.0 - f32::from(depth) * 3.0),
+                ),
+                corner_radius: [px(9.0 + f32::from(depth) * 2.0); 4],
+            })),
+        ));
+    }
+    assert!(scene.push(chunk, Primitive::GlyphRun(GlyphRun { color, glyphs })));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+    scene.set_order(&[chunk]);
+    scene
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_text_run_interp_pso_is_pixel_identical_to_the_quad_run_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = TextRunInterpReset;
+    upload_text_run_atlases(&mut renderer);
+    let ascii = vec![
+        text_run_glyph(
+            (4.0, 4.0),
+            (16.0, 16.0),
+            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
+        ),
+        text_run_glyph(
+            (22.0, 6.5),
+            (12.0, 12.0),
+            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
+        ),
+        text_run_glyph(
+            (6.5, 28.0),
+            (18.0, 11.0),
+            text_run_tile(AtlasKind::Glyph, (10, 1), 6),
+        ),
+    ];
+    let cjk = vec![
+        text_run_glyph(
+            (10.0, 8.0),
+            (24.0, 24.0),
+            text_run_tile(AtlasKind::Glyph, (10, 1), 6),
+        ),
+        text_run_glyph(
+            (38.0, 14.5),
+            (20.0, 20.0),
+            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
+        ),
+    ];
+    let color_glyphs = vec![
+        text_run_glyph(
+            (8.0, 8.0),
+            (20.0, 20.0),
+            text_run_tile(AtlasKind::ColorGlyph, (1, 1), 8),
+        ),
+        text_run_glyph(
+            (34.0, 22.0),
+            (16.0, 16.0),
+            text_run_tile(AtlasKind::ColorGlyph, (1, 1), 8),
+        ),
+    ];
+    let scenes = [
+        one_chunk_scene(Primitive::GlyphRun(GlyphRun {
+            color: Color::WHITE,
+            glyphs: ascii.clone(),
+        })),
+        one_chunk_scene(Primitive::GlyphRun(GlyphRun {
+            color: Color::srgb(0.3, 0.6, 0.9, 0.85),
+            glyphs: cjk,
+        })),
+        one_chunk_scene(Primitive::GlyphRun(GlyphRun {
+            color: Color::WHITE,
+            glyphs: color_glyphs.clone(),
+        })),
+        clipped_text_run(ascii.clone(), Color::srgb(0.8, 0.4, 0.2, 0.9), 0.0),
+        clipped_text_run(ascii, Color::WHITE, 12.0),
+        clipped_text_run(color_glyphs, Color::WHITE, 0.0),
+    ];
+    let mut frame = 1u32;
+    for (index, scene) in scenes.iter().enumerate() {
+        let (fallback_stats, fallback) = submit_text_run_pixels(&mut renderer, scene, frame, false);
+        frame = frame.saturating_add(1);
+        assert_eq!(
+            fallback_stats.text_run_draws, 0,
+            "场景 {index}：关闭插值器时必须回退旧 quad_run PSO"
+        );
+        let (interp_stats, interp) = submit_text_run_pixels(&mut renderer, scene, frame, true);
+        frame = frame.saturating_add(1);
+        assert_eq!(
+            interp_stats.text_run_draws, 1,
+            "场景 {index}：单 run 文本批次必须命中 run 插值器 PSO"
+        );
+        assert_eq!(
+            interp_stats.instances, 1,
+            "场景 {index}：一个 glyph run 只算 1 个实例（run 头不走 128 B 实例槽）"
+        );
+        let differing = text_run_diff(&interp, &fallback);
+        assert!(
+            differing.is_empty(),
+            "场景 {index}：run 插值器（ps_run_interp）与旧 quad_run 的像素必须逐字节一致，差异 {} 个：{:?}",
+            differing.len(),
+            &differing[..differing.len().min(8)]
+        );
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn a_clip_baked_text_run_stays_on_the_quad_run_pso_and_matches_the_chain_pixels() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = TextRunInterpReset;
+    upload_text_run_atlases(&mut renderer);
+    let glyphs = vec![
+        text_run_glyph(
+            (6.0, 6.0),
+            (22.0, 22.0),
+            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
+        ),
+        text_run_glyph(
+            (26.5, 24.0),
+            (18.0, 12.0),
+            text_run_tile(AtlasKind::Glyph, (10, 1), 6),
+        ),
+    ];
+    let scene = clip_baked_text_run(glyphs, Color::srgb(0.2, 0.7, 0.5, 0.95));
+    let (fallback_stats, fallback) = submit_text_run_pixels(&mut renderer, &scene, 1, false);
+    let (interp_stats, interp) = submit_text_run_pixels(&mut renderer, &scene, 2, true);
+    assert_eq!(
+        fallback_stats.text_run_draws, 0,
+        "ClipBaked（链长 2）不得被 run 插值器接管"
+    );
+    assert_eq!(
+        interp_stats.text_run_draws, 0,
+        "打开插值器后 ClipBaked run 仍必须整 run 回退（不拆条）"
+    );
+    let differing = text_run_diff(&interp, &fallback);
+    assert!(
+        differing.is_empty(),
+        "ClipBaked run 在开关插值器前后的像素必须逐字节一致，差异 {} 个：{:?}",
+        differing.len(),
+        &differing[..differing.len().min(8)]
     );
 }

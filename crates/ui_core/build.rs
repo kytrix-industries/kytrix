@@ -87,7 +87,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 24] = [
+const CONTRACT_ANCHORS: [&str; 26] = [
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -112,6 +112,8 @@ const CONTRACT_ANCHORS: [&str; 24] = [
     "rounded 插值器 PSO",
     "shadow 插值器 PSO",
     "bytes_px(clip 插值器) = 8 + 48 = 56",
+    "text run 插值器 PSO",
+    "bytes_px(text run 插值器) = 8 + 48 = 56",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [
@@ -146,7 +148,7 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 20] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_quad_clip", "quad_clip.ps.dxil"),
@@ -190,6 +192,18 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 20] = [
     ),
     ("quad.hlsl", "vs_6_2", "vs_run", "quad_run.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_run", "quad_run.ps.dxil"),
+    (
+        "quad.hlsl",
+        "vs_6_2",
+        "vs_run_interp",
+        "quad_run_interp.vs.dxil",
+    ),
+    (
+        "quad.hlsl",
+        "ps_6_2",
+        "ps_run_interp",
+        "quad_run_interp.ps.dxil",
+    ),
     ("layer.hlsl", "vs_6_2", "vs_layer", "layer.vs.dxil"),
     ("layer.hlsl", "ps_6_2", "ps_layer", "layer.ps.dxil"),
     ("geometry.hlsl", "vs_6_2", "vs_ui", "geometry.vs_ui.dxil"),

@@ -10,6 +10,8 @@ static CLIP_SINGLE_ITEM: AtomicBool = AtomicBool::new(true);
 
 static CLIP_INTERP: AtomicBool = AtomicBool::new(true);
 
+static TEXT_RUN_INTERP: AtomicBool = AtomicBool::new(true);
+
 static CLIP_PRECOMPOSE: AtomicBool = AtomicBool::new(true);
 
 static CLIP_TABLE_RESET: AtomicBool = AtomicBool::new(false);
@@ -52,6 +54,14 @@ pub fn set_clip_interp(enabled: bool) {
 
 pub(crate) fn clip_interp_fast_path() -> bool {
     CLIP_INTERP.load(Ordering::Relaxed)
+}
+
+pub fn set_text_run_interp(enabled: bool) {
+    TEXT_RUN_INTERP.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn text_run_interp() -> bool {
+    TEXT_RUN_INTERP.load(Ordering::Relaxed)
 }
 
 pub fn set_clip_precompose(enabled: bool) {

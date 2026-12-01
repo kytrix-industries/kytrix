@@ -117,6 +117,7 @@ pub struct FrameProfile {
     pub rounded_draws: Option<u32>,
     pub shadow_draws: Option<u32>,
     pub clip_interp_draws: Option<u32>,
+    pub text_run_draws: Option<u32>,
     pub clip_draws: Option<u32>,
     pub clip_baked_draws: Option<u32>,
     pub clipped_px: Option<u64>,

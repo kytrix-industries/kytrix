@@ -64,6 +64,10 @@ const QUAD_SHADOW_PS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.ps.dxil"));
 const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
 const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
+const QUAD_RUN_INTERP_VS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.vs.dxil"));
+const QUAD_RUN_INTERP_PS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.ps.dxil"));
 const LAYER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.dxil"));
 const LAYER_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.ps.dxil"));
 const GEOMETRY_VS_UI: &[u8] =
@@ -103,6 +107,7 @@ pub(crate) struct Pipeline {
     quad_clip: ID3D12PipelineState,
     quad_clip_interp: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
+    quad_run_interp: ID3D12PipelineState,
     layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
     geometry_image: ID3D12PipelineState,
@@ -124,6 +129,8 @@ impl Pipeline {
         let quad_shadow_ps = shader(QUAD_SHADOW_PS, "quad_shadow.ps.dxil")?;
         let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
         let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
+        let quad_run_interp_vs = shader(QUAD_RUN_INTERP_VS, "quad_run_interp.vs.dxil")?;
+        let quad_run_interp_ps = shader(QUAD_RUN_INTERP_PS, "quad_run_interp.ps.dxil")?;
         let layer_vs = shader(LAYER_VS, "layer.vs.dxil")?;
         let layer_ps = shader(LAYER_PS, "layer.ps.dxil")?;
         let geometry_vs_ui = shader(GEOMETRY_VS_UI, "geometry.vs_ui.dxil")?;
@@ -150,6 +157,16 @@ impl Pipeline {
                 &root_signature,
                 quad_run_vs,
                 quad_run_ps,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                None,
+            )
+        }?;
+        let quad_run_interp = unsafe {
+            create_pipeline_state(
+                device,
+                &root_signature,
+                quad_run_interp_vs,
+                quad_run_interp_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -262,6 +279,7 @@ impl Pipeline {
             quad_clip,
             quad_clip_interp,
             quad_run,
+            quad_run_interp,
             layer,
             geometry_ui,
             geometry_image,
@@ -299,6 +317,10 @@ impl Pipeline {
 
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
         &self.quad_run
+    }
+
+    pub(crate) fn quad_run_interp(&self) -> &ID3D12PipelineState {
+        &self.quad_run_interp
     }
 
     pub(crate) fn layer(&self) -> &ID3D12PipelineState {
@@ -1166,6 +1188,8 @@ mod tests {
         let _ = pipeline.quad_shadow();
         let _ = pipeline.quad_clip();
         let _ = pipeline.quad_clip_interp();
+        let _ = pipeline.quad_run();
+        let _ = pipeline.quad_run_interp();
         let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
     }

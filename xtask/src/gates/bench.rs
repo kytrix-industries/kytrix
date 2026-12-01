@@ -32,7 +32,7 @@ const SCENE_OBSERVATION_SAMPLES: u32 = 40;
 const USER_NOTE_PREFIX: &str = "note: ";
 const GPU_GATE_SCHEMA: &str = "gpu_gate.v1";
 const GPU_MIN_MEASURED_FRAMES: u32 = 30;
-const GPU_VARIANTS: [&str; 9] = [
+const GPU_VARIANTS: [&str; 11] = [
     "solid",
     "quad",
     "rounded",
@@ -42,6 +42,8 @@ const GPU_VARIANTS: [&str; 9] = [
     "clip",
     "clip_single",
     "clip_interp",
+    "text_run",
+    "text_run_uber",
 ];
 const GPU_OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
 const SCENE_PREFIXES: [&str; 25] = [
@@ -819,7 +821,18 @@ fn parse_gpu_output(output: &str) -> Result<GpuSection, GateError> {
                 name: record.name.clone(),
             });
         }
-        if record.instances != Some(record.overdraw) {
+        let text_run = record.variant == "text_run" || record.variant == "text_run_uber";
+        if text_run {
+            if record
+                .instances
+                .is_none_or(|instances| instances < record.overdraw)
+            {
+                return Err(GateError::RecordGpuRule {
+                    name: record.name.clone(),
+                    rule: "text_run instances >= overdraw",
+                });
+            }
+        } else if record.instances != Some(record.overdraw) {
             return Err(GateError::RecordGpuRule {
                 name: record.name.clone(),
                 rule: "instances == overdraw",
@@ -4595,6 +4608,24 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         assert!(matches!(
             parse_gpu_output(&empty_adapter_name.to_string()),
             Err(GateError::RecordGpuAdapterName)
+        ));
+        let mut text_run_without_runs = fixture.clone();
+        let mut text_records = text_run_without_runs["records"]
+            .as_array()
+            .expect("records")
+            .clone();
+        for record in &mut text_records {
+            if record["variant"] == "text_run" {
+                record["instances"] = json!(0);
+            }
+        }
+        text_run_without_runs["records"] = json!(text_records);
+        assert!(matches!(
+            parse_gpu_output(&text_run_without_runs.to_string()),
+            Err(GateError::RecordGpuRule {
+                rule: "text_run instances >= overdraw",
+                ..
+            })
         ));
         let mut missing_variant = fixture;
         missing_variant["records"] = json!(

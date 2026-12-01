@@ -15,6 +15,7 @@ use ui_core::{
         style::{Clip, PaintSpec, ShadowSpec, Shadows},
         style_builder::StyleBuilder,
     },
+    text::TextStylePatch,
     window::{FrameOutcome, Window, WindowId, WindowOptions},
 };
 
@@ -35,6 +36,10 @@ const SOLID_BYTES_PX: u32 = 8;
 const ROUNDED_BYTES_PX: u32 = 8;
 const SHADOW_BYTES_PX: u32 = 8;
 const CLIP_INTERP_BYTES_PX: u32 = 56;
+const TEXT_RUN_BYTES_PX: u32 = 56;
+const TEXT_RUN_UBER_BYTES_PX: u32 = 108;
+const TEXT_FILL_SIZE: f32 = 160.0;
+const TEXT_FILL: &str = "Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; ";
 const CLIP_SINGLE_BYTES_PX: u32 = 176;
 const SOLID_REGRESSION_PERMILLE: u64 = 1100;
 const ROUND_RADIUS: f32 = 24.0;
@@ -90,10 +95,12 @@ enum GateVariant {
     Clip,
     ClipSingle,
     ClipInterp,
+    TextRun,
+    TextRunUber,
 }
 
 impl GateVariant {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Solid,
         Self::Quad,
         Self::Rounded,
@@ -103,6 +110,8 @@ impl GateVariant {
         Self::Clip,
         Self::ClipSingle,
         Self::ClipInterp,
+        Self::TextRun,
+        Self::TextRunUber,
     ];
 
     const fn name(self) -> &'static str {
@@ -116,13 +125,20 @@ impl GateVariant {
             Self::Clip => "clip",
             Self::ClipSingle => "clip_single",
             Self::ClipInterp => "clip_interp",
+            Self::TextRun => "text_run",
+            Self::TextRunUber => "text_run_uber",
         }
+    }
+
+    const fn is_text_run(self) -> bool {
+        matches!(self, Self::TextRun | Self::TextRunUber)
     }
 
     const fn clip_items(self) -> u32 {
         match self {
             Self::Clip => MAX_CLIP_ITEMS,
             Self::ClipSingle | Self::ClipInterp => CLIP_SINGLE_ITEMS,
+            Self::TextRun | Self::TextRunUber => CLIP_SINGLE_ITEMS,
             Self::Solid
             | Self::Quad
             | Self::Rounded
@@ -132,27 +148,34 @@ impl GateVariant {
         }
     }
 
-    const fn fast_paths(self) -> [bool; 5] {
+    const fn fast_paths(self) -> [bool; 6] {
         match self {
-            Self::Solid | Self::Rounded | Self::Shadow | Self::Clip | Self::ClipInterp => {
-                [true, true, true, true, true]
-            }
-            Self::Quad => [false, false, false, false, false],
-            Self::RoundedUber => [true, false, true, false, true],
-            Self::ShadowUber => [true, true, false, false, true],
-            Self::ClipSingle => [true, true, true, true, false],
+            Self::Solid
+            | Self::Rounded
+            | Self::Shadow
+            | Self::Clip
+            | Self::ClipInterp
+            | Self::TextRun => [true, true, true, true, true, true],
+            Self::Quad | Self::TextRunUber => [false, false, false, false, false, false],
+            Self::RoundedUber => [true, false, true, false, true, false],
+            Self::ShadowUber => [true, true, false, false, true, false],
+            Self::ClipSingle => [true, true, true, true, false, false],
         }
     }
 
-    const fn draws(self) -> [u32; 4] {
+    const fn draws(self) -> [u32; 5] {
         match self {
-            Self::Solid => [1, 0, 0, 0],
-            Self::Rounded => [0, 1, 0, 0],
-            Self::Shadow => [0, 0, 1, 0],
-            Self::ClipInterp => [0, 0, 0, 1],
-            Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip | Self::ClipSingle => {
-                [0, 0, 0, 0]
-            }
+            Self::Solid => [1, 0, 0, 0, 0],
+            Self::Rounded => [0, 1, 0, 0, 0],
+            Self::Shadow => [0, 0, 1, 0, 0],
+            Self::ClipInterp => [0, 0, 0, 1, 0],
+            Self::TextRun => [0, 0, 0, 0, 1],
+            Self::Quad
+            | Self::RoundedUber
+            | Self::ShadowUber
+            | Self::Clip
+            | Self::ClipSingle
+            | Self::TextRunUber => [0, 0, 0, 0, 0],
         }
     }
 
@@ -163,6 +186,8 @@ impl GateVariant {
             Self::Shadow => SHADOW_BYTES_PX,
             Self::ClipInterp => CLIP_INTERP_BYTES_PX,
             Self::ClipSingle => CLIP_SINGLE_BYTES_PX,
+            Self::TextRun => TEXT_RUN_BYTES_PX,
+            Self::TextRunUber => TEXT_RUN_UBER_BYTES_PX,
             Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip => {
                 INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
             }
@@ -179,6 +204,8 @@ struct Observation {
     rounded_draws: Option<u32>,
     shadow_draws: Option<u32>,
     clip_interp_draws: Option<u32>,
+    text_run_draws: Option<u32>,
+    glyph_runs: Option<u32>,
     clip_draws: Option<u32>,
     clip_baked_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
@@ -201,6 +228,8 @@ struct GateRecord {
     rounded_draws: Option<u32>,
     shadow_draws: Option<u32>,
     clip_interp_draws: Option<u32>,
+    text_run_draws: Option<u32>,
+    glyph_runs: Option<u32>,
     uploaded_bytes: Option<u64>,
     bytes_px: u32,
     samples: u32,
@@ -282,6 +311,25 @@ enum GateError {
         expected: &'static str,
         clip_draws: Option<u32>,
         clip_baked_draws: Option<u32>,
+    },
+    #[error(
+        "场景 `{scenario}` 的 text_run_draws={observed:?} 必须是 {expected}（run 插值器 PSO 命中证据）"
+    )]
+    TextRunDrawsMismatch {
+        scenario: SmolStr,
+        observed: Option<u32>,
+        expected: u32,
+    },
+    #[error("场景 `{scenario}` 的 glyph_runs 观测为 null，无法断言 text run 的 run 数")]
+    MissingGlyphRuns { scenario: SmolStr },
+    #[error(
+        "场景 `{scenario}` 的 text run 观测不符：instances={instances:?} glyph_runs={glyph_runs}，每层至少 {expected} 条 run 且 instances 必须等于 run 数"
+    )]
+    TextRunInstancesMismatch {
+        scenario: SmolStr,
+        instances: Option<u32>,
+        glyph_runs: u32,
+        expected: u32,
     },
     #[error("Canvas 拒绝了第 {depth} 层圆角 clip")]
     ClipPushRejected { depth: u32 },
@@ -437,6 +485,7 @@ fn check_solid_regression(config: &Config, records: &[GateRecord]) -> Result<(),
             ("rounded", "rounded_uber"),
             ("shadow", "shadow_uber"),
             ("clip_interp", "clip_single"),
+            ("text_run", "text_run_uber"),
         ] {
             let fast_ns = find(variant)?;
             let reference_ns = find(reference)?;
@@ -460,7 +509,7 @@ fn notes() -> Vec<String> {
     vec![
         "uploaded_bytes 是稳态帧的增量上传：warmup 之后通常为 0；0 只表示稳态没有新上传，不冒充上传门禁（P0 未建持久实例镜像口径）"
             .to_owned(),
-        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX / ROUNDED_BYTES_PX / SHADOW_BYTES_PX / CLIP_INTERP_BYTES_PX / CLIP_SINGLE_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量，并与 P3c 账本当前值 / P0 取数基线逐变体比对，两处漂移会红"
+        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX / ROUNDED_BYTES_PX / SHADOW_BYTES_PX / CLIP_INTERP_BYTES_PX / CLIP_SINGLE_BYTES_PX / TEXT_RUN_BYTES_PX / TEXT_RUN_UBER_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量，并与 P3c 账本当前值 / P0 取数基线逐变体比对，两处漂移会红"
             .to_owned(),
         "solid 变体启用 P3c solid 快路径 PSO（片元 0 次实例 SRV 读、0 次 clip 读，bytes_px=8）；quad 变体用 perf-probe 的 set_solid_fast_path/set_rounded_fast_path/set_shadow_fast_path/set_clip_single_item(false) 强制回退 uber-quad（bytes_px=128）。两者是同一场景、同一覆盖面积下的「新 PSO vs 现有 PSO」对照"
             .to_owned(),
@@ -468,9 +517,9 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "solid_draws / rounded_draws / shadow_draws 断言：solid 档每格恰好 1 条 solid draw、rounded 档恰好 1 条 rounded draw、shadow 档恰好 1 条 shadow draw，其余档全 0——这是快路径真的命中/未命中的实测证据，不只看时间"
             .to_owned(),
-        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber、clip_interp ≤1.1× clip_single（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
+        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber、clip_interp ≤1.1× clip_single、text_run ≤1.1× text_run_uber（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
             .to_owned(),
-        "fill sweep 变体集为 9 个有限变体（solid / quad / rounded / shadow / rounded_uber / shadow_uber / clip / clip_single / clip_interp）× 4 overdraw = 36 组；P5 把 rounded/shadow/clip 的计时档补上对照，P0 基线 JSON 的 gpu 段需要整体重录后才能由 --step bench 逐记录比较"
+        "fill sweep 变体集为 11 个有限变体（solid / quad / rounded / shadow / rounded_uber / shadow_uber / clip / clip_single / clip_interp / text_run / text_run_uber）× 4 overdraw = 44 组；P5 把 rounded/shadow/clip 的计时档补上对照，P0 基线 JSON 的 gpu 段需要整体重录后才能由 --step bench 逐记录比较"
             .to_owned(),
         "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
             .to_owned(),
@@ -478,15 +527,16 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "clip 路径统计与条目数联合断言：clip 变体必须 clip_draws=0 且 clip_baked_draws>=1（多圆角嵌套走 ClipBaked 逐条链），clip_single 必须 clip_draws>=1 且 clip_baked_draws=0（单条预合成走 quad_clip PSO）"
             .to_owned(),
-        "clip_single 是单条预合成 clip 的旧 PSO 计时档（插值器关闭，走 quad_clip：128 实例 + 48）；clip_interp 是同一场景、同一覆盖面积的 clip 插值器档（quad_clip_interp：0 实例 + 48 + 8 = 56 B/px）；clip 档是 9 链 ClipBaked（最坏 560 B/px）"
+        "clip_single 是单条预合成 clip 的旧 PSO 计时档（插值器关闭，走 quad_clip：128 实例 + 48）；clip_interp 是同一场景、同一覆盖面积的 clip 插值器档（quad_clip_interp：0 实例 + 48 + 8 = 56 B/px）；clip 档是 9 链 ClipBaked（最坏 560 B/px）".to_owned(),
+        "text_run / text_run_uber 是同一份 4K 全屏文本场景（container Bounds clip + 每层一条 160px 段落，run 数按行数出现）：text_run 开 run 插值器（quad_run_interp：0 run 头 + 0 quad + 48 单条 ClipEntry + 8 = 56 B/px），text_run_uber 关插值器（quad_run：40 run 头 + 20 quad + 48 单条 = 108 B/px）；instances 在文本场景里 = glyph run 数（每层至少 1 条），text_run_draws 必须等于 glyph_runs"
             .to_owned(),
-        "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
+        "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow、quad_run_interp PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
             .to_owned(),
         "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
             .to_owned(),
-        "instances 断言 == overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：三者都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
+        "实例档 instances 断言 == overdraw、文本档 instances 断言 == glyph_runs 且 >= overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
             .to_owned(),
-        "--frames 默认 30；WARP 上 36 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
+        "--frames 默认 30；WARP 上 44 组 4K sweep 会比硬件慢一个量级，录制基线与正式门禁时才跑满 30 帧"
             .to_owned(),
         "adapter=warp 的 gpu_ns 只作同一 WARP 适配器/同一机器上的相对自比：跨机器、跨驱动不可比，P0 不对 WARP 绝对值设 ±10% 门禁（绝对值只对 hardware 适配器有意义）"
             .to_owned(),
@@ -535,12 +585,14 @@ fn measure(
         shadow_path,
         single_clip_path,
         clip_interp_path,
+        text_run_path,
     ] = variant.fast_paths();
     ui_core::perf::gate::set_solid_fast_path(solid_path);
     ui_core::perf::gate::set_rounded_fast_path(rounded_path);
     ui_core::perf::gate::set_shadow_fast_path(shadow_path);
     ui_core::perf::gate::set_clip_single_item(single_clip_path);
     ui_core::perf::gate::set_clip_interp(clip_interp_path);
+    ui_core::perf::gate::set_text_run_interp(text_run_path);
     ui_core::perf::gate::request_clip_table_reset();
     build_scene(app, window, variant, overdraw)?;
     for _ in 0..WARMUP_FRAMES {
@@ -572,7 +624,19 @@ fn measure(
         scenario: name.clone(),
         samples: timings.len(),
     })?;
-    if last.instances != Some(overdraw) {
+    if variant.is_text_run() {
+        let glyph_runs = last.glyph_runs.ok_or(GateError::MissingGlyphRuns {
+            scenario: name.clone(),
+        })?;
+        if last.instances != Some(glyph_runs) || glyph_runs < overdraw {
+            return Err(GateError::TextRunInstancesMismatch {
+                scenario: name,
+                instances: last.instances,
+                glyph_runs,
+                expected: overdraw,
+            });
+        }
+    } else if last.instances != Some(overdraw) {
         return Err(GateError::InstancesMismatch {
             scenario: name,
             observed: last.instances,
@@ -584,6 +648,7 @@ fn measure(
         expected_rounded_draws,
         expected_shadow_draws,
         expected_clip_interp_draws,
+        expected_text_run_draws,
     ] = variant.draws();
     if last.solid_draws != Some(expected_solid_draws) {
         return Err(GateError::SolidDrawsMismatch {
@@ -613,6 +678,22 @@ fn measure(
             expected: expected_clip_interp_draws,
         });
     }
+    if expected_text_run_draws != 0 {
+        let glyph_runs = last.glyph_runs.unwrap_or(0);
+        if last.text_run_draws != Some(glyph_runs) {
+            return Err(GateError::TextRunDrawsMismatch {
+                scenario: name,
+                observed: last.text_run_draws,
+                expected: glyph_runs,
+            });
+        }
+    } else if last.text_run_draws != Some(0) {
+        return Err(GateError::TextRunDrawsMismatch {
+            scenario: name,
+            observed: last.text_run_draws,
+            expected: 0,
+        });
+    }
     if last.draw_calls.is_none_or(|calls| calls == 0) {
         return Err(GateError::MissingDrawCalls {
             scenario: name,
@@ -621,7 +702,11 @@ fn measure(
     }
     if matches!(
         variant,
-        GateVariant::Clip | GateVariant::ClipSingle | GateVariant::ClipInterp
+        GateVariant::Clip
+            | GateVariant::ClipSingle
+            | GateVariant::ClipInterp
+            | GateVariant::TextRun
+            | GateVariant::TextRunUber
     ) {
         let expected = variant.clip_items();
         let total = expected + CLIP_SENTINEL_ENTRIES;
@@ -650,6 +735,10 @@ fn measure(
                 "单条预合成（clip_draws>=1、clip_baked_draws=0）",
                 last.clip_draws.is_some_and(|draws| draws >= 1) && last.clip_baked_draws == Some(0),
             ),
+            GateVariant::TextRun | GateVariant::TextRunUber => (
+                "文本 run + 单条 clip（quad 侧 clip_draws=0、clip_baked_draws=0、text_run_draws 已单独断言）",
+                last.clip_draws == Some(0) && last.clip_baked_draws == Some(0),
+            ),
             _ => unreachable!("非 clip 变体不进入路径断言"),
         };
         if !path_ok {
@@ -676,6 +765,8 @@ fn measure(
         rounded_draws: last.rounded_draws,
         shadow_draws: last.shadow_draws,
         clip_interp_draws: last.clip_interp_draws,
+        text_run_draws: last.text_run_draws,
+        glyph_runs: last.glyph_runs,
         uploaded_bytes: last.uploaded_bytes,
         bytes_px: variant.bytes_px(),
         samples,
@@ -717,6 +808,8 @@ fn observe(app: &App, window: WindowId) -> Observation {
         rounded_draws: profile.rounded_draws,
         shadow_draws: profile.shadow_draws,
         clip_interp_draws: profile.clip_interp_draws,
+        text_run_draws: profile.text_run_draws,
+        glyph_runs: profile.glyph_runs,
         clip_draws: profile.clip_draws,
         clip_baked_draws: profile.clip_baked_draws,
         uploaded_bytes: profile
@@ -853,6 +946,23 @@ fn build_scene(
                 });
                 let _ = canvas.pop_clip();
                 NodeBuilder::canvas(canvas)
+                    .layout_override(full)
+                    .build(tree, container)
+                    .map_err(GateError::Engine)?;
+            }
+        }
+        GateVariant::TextRun | GateVariant::TextRunUber => {
+            let mut style = StyleBuilder::new()
+                .size(VIEWPORT.width, VIEWPORT.height)
+                .build();
+            style.clip = Clip::Bounds;
+            let container = NodeBuilder::boxed()
+                .style(style)
+                .build(tree, root)
+                .map_err(GateError::Engine)?;
+            let text_style = TextStylePatch::new(px(TEXT_FILL_SIZE)).with_color(Color::WHITE);
+            for _ in 0..overdraw {
+                NodeBuilder::text(TEXT_FILL, text_style.clone())
                     .layout_override(full)
                     .build(tree, container)
                     .map_err(GateError::Engine)?;
