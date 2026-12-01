@@ -30,7 +30,7 @@ use crate::{
     render::{
         RenderStats,
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
-        chain::{Palettes, chunk_translate},
+        chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         frame::{FramePayload, FrameSlot},
         layer::{
@@ -314,6 +314,8 @@ pub(super) fn record(
             written.runs,
             recorder.upload.slot(slot.index).quads(),
             written.quads,
+            recorder.upload.slot(slot.index).palette(),
+            written.palette,
         );
         written
     };
@@ -407,7 +409,7 @@ pub(super) fn record(
     };
     let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]
-    let clip_stats = clip_frame_stats(payload, instance_bytes, palette);
+    let clip_stats = clip_frame_stats(payload, instance_bytes);
     let present;
     {
         let list = recorder.stream.list(slot);
@@ -598,7 +600,7 @@ pub(super) fn record(
                 );
                 recorder
                     .buckets
-                    .build(payload.ops(), &damage, payload.scroll(), palette);
+                    .build(payload.ops(), &damage, payload.scroll());
                 for rect in damage.as_slice() {
                     let scissor = RECT {
                         left: rect.x0.value(),
@@ -760,11 +762,7 @@ enum PsoTag {
 }
 
 #[cfg(feature = "perf-probe")]
-fn clip_frame_stats(
-    payload: &FramePayload,
-    bytes: &[u8],
-    palette: Option<&Palettes>,
-) -> (u32, u32, u64, u32) {
+fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32) {
     let clips = payload.clips();
     let mut clip_draws = 0u32;
     let mut clip_baked_draws = 0u32;
@@ -794,7 +792,7 @@ fn clip_frame_stats(
         if !clipped {
             continue;
         }
-        let bounds = scrolled_bounds(*op, payload.scroll(), palette);
+        let bounds = scrolled_bounds(*op, payload.scroll());
         let area = u64::from(bounds.width().value().max(0) as u32)
             .saturating_mul(u64::from(bounds.height().value().max(0) as u32));
         clipped_px = clipped_px.saturating_add(area);
@@ -830,13 +828,7 @@ impl OpBuckets {
         }
     }
 
-    fn build(
-        &mut self,
-        ops: &[FrameOp],
-        damage: &DamageRects,
-        scroll: &[[f32; 2]],
-        palette: Option<&Palettes>,
-    ) {
+    fn build(&mut self, ops: &[FrameOp], damage: &DamageRects, scroll: &[[f32; 2]]) {
         let rects = damage.as_slice();
         self.buckets.truncate(rects.len());
         self.buckets
@@ -846,7 +838,7 @@ impl OpBuckets {
             slot.0 = *rect;
             slot.1.clear();
             for (index, op) in ops.iter().enumerate() {
-                if scrolled_bounds(*op, scroll, palette).overlaps_inclusive(*rect) {
+                if scrolled_bounds(*op, scroll).overlaps_inclusive(*rect) {
                     slot.1.push(index as u32);
                 }
             }
@@ -868,12 +860,11 @@ impl OpBuckets {
     }
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]], palette: Option<&Palettes>) -> DeviceRect {
+fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
     let offset = scroll_offset(scroll, op);
-    let translate = chunk_translate(palette, op.translate());
     op.bounds().translate(DevicePoint::new(
-        dp((offset[0] + translate[0]).round() as i32),
-        dp((offset[1] + translate[1]).round() as i32),
+        dp(offset[0].round() as i32),
+        dp(offset[1].round() as i32),
     ))
 }
 
@@ -937,7 +928,7 @@ pub(super) fn draw_ops(
                 }
             }
         }
-        if !scrolled_bounds(*op, payload.scroll(), palette).overlaps_inclusive(scissor_bounds) {
+        if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
             continue;
         }
         visited = visited.saturating_add(1);
@@ -951,11 +942,7 @@ pub(super) fn draw_ops(
         };
         match *op {
             FrameOp::Instances {
-                start,
-                len,
-                scroll,
-                translate,
-                ..
+                start, len, scroll, ..
             } => {
                 if len == 0 {
                     continue;
@@ -965,10 +952,9 @@ pub(super) fn draw_ops(
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                let base_translate = chunk_translate(palette, translate);
                 let scroll_offset = [
-                    base_scroll[0] + view.offset[0] + base_translate[0],
-                    base_scroll[1] + view.offset[1] + base_translate[1],
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
                 ];
                 let uniform = root
                     .with_instance_base(start)

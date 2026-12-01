@@ -1320,7 +1320,13 @@ fn uniform_bytes(source: &ShaderSource, structs: &[(String, u32)]) -> Result<u32
 }
 
 #[cfg(test)]
-const REGISTERED_STORAGE_BUFFERS: [&str; 4] = ["instances", "clips", "glyph_runs", "glyph_quads"];
+const REGISTERED_STORAGE_BUFFERS: [&str; 5] = [
+    "instances",
+    "clips",
+    "glyph_runs",
+    "glyph_quads",
+    "transform_palette",
+];
 
 #[cfg(test)]
 fn hlsl_storage_buffers(

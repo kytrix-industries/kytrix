@@ -2040,7 +2040,9 @@ mod tests {
                 &crate::paint::geometry_store::GeometryStore::new(),
             )
             .expect("encode");
-        let image = renderer.render_snapshot(buffer).expect("snapshot");
+        let image = renderer
+            .render_snapshot(buffer, None, None)
+            .expect("snapshot");
         assert_eq!((image.width, image.height), (16, 8));
         assert_eq!(image.rgba8.len(), 16 * 8 * 4);
         assert!(

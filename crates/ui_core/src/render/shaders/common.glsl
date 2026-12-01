@@ -3,6 +3,8 @@
 #define KYTRIX_KIND_IMAGE 2u
 #define KYTRIX_KIND_SHADOW 3u
 #define KYTRIX_KIND_COLOR_GLYPH 8u
+#define KYTRIX_KIND_MASK 0xFFu
+#define KYTRIX_KIND_PAGE_SHIFT 8u
 
 #define KYTRIX_GRADIENT_NONE 0u
 #define KYTRIX_GRADIENT_HORIZONTAL 1u
@@ -79,6 +81,9 @@ layout(std430, set = 0, binding = 1) readonly buffer Clips { ClipEntry clips[]; 
 layout(std430, set = 0, binding = 2) readonly buffer GlyphRuns { GpuGlyphRun glyph_runs[]; };
 layout(std430, set = 0, binding = 3) readonly buffer GlyphQuads { GpuGlyphQuad glyph_quads[]; };
 #ifndef KYTRIX_LAYER_PUSH
+layout(std430, set = 0, binding = 7) readonly buffer TransformPalette { vec2 transform_palette[]; };
+#endif
+#ifndef KYTRIX_LAYER_PUSH
 layout(push_constant) uniform RootPush { FrameUniform frame; GeometryDrawUniform draw; } root;
 #endif
 layout(set = 0, binding = 4) uniform sampler2DArray glyph_atlas;
@@ -89,6 +94,20 @@ float saturate(float x) { return clamp(x, 0.0, 1.0); }
 float lerp(float a, float b, float t) { return mix(a, b, t); }
 vec2 lerp(vec2 a, vec2 b, vec2 t) { return mix(a, b, t); }
 vec4 lerp(vec4 a, vec4 b, float t) { return mix(a, b, t); }
+
+uint primitive_kind(GpuPrimitive p) {
+    return uint(p.params1.z) & KYTRIX_KIND_MASK;
+}
+
+uint primitive_page(GpuPrimitive p) {
+    return uint(p.params1.z) >> KYTRIX_KIND_PAGE_SHIFT;
+}
+
+#ifndef KYTRIX_LAYER_PUSH
+vec2 primitive_translate(GpuPrimitive p) {
+    return transform_palette[uint(p.params1.y)];
+}
+#endif
 
 float glyph_uv_unit(uint value) {
     return float(value) / KYTRIX_GLYPH_UV_UNITS;

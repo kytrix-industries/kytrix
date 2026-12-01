@@ -232,16 +232,53 @@ impl ClipItem {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Palettes {
     transforms: Arc<[[f32; 2]]>,
+    device_transforms: Arc<[[f32; 2]]>,
     clips: Arc<[ClipItem]>,
     effects: Arc<[EffectAlpha]>,
     alpha: Arc<[f32]>,
     layers: Arc<[u32]>,
+    epoch: u32,
+    transform_epoch: u32,
+}
+
+impl Default for Palettes {
+    fn default() -> Self {
+        Self {
+            transforms: Arc::from([]),
+            device_transforms: Arc::from([[0.0, 0.0]]),
+            clips: Arc::from([]),
+            effects: Arc::from([]),
+            alpha: Arc::from([]),
+            layers: Arc::from([]),
+            epoch: 0,
+            transform_epoch: 0,
+        }
+    }
 }
 
 impl Palettes {
+    pub(crate) fn device_transforms(&self) -> &[[f32; 2]] {
+        &self.device_transforms
+    }
+
+    pub(crate) fn slot_translate(&self, slot: u32) -> [f32; 2] {
+        self.device_transforms
+            .get(slot as usize)
+            .copied()
+            .unwrap_or([0.0, 0.0])
+    }
+
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub(crate) fn transform_epoch(&self) -> u32 {
+        self.transform_epoch
+    }
+
     pub(crate) fn transform(&self, id: TransformId) -> [f32; 2] {
         if id.is_none() {
             return [0.0, 0.0];
@@ -257,10 +294,6 @@ impl Palettes {
             .get(index as usize)
             .copied()
             .unwrap_or([0.0, 0.0])
-    }
-
-    pub(crate) fn translate_device(&self, index: u32) -> [f32; 2] {
-        self.transform_at(index)
     }
 
     pub(crate) fn clip(&self, id: ClipId) -> ClipItem {
@@ -309,6 +342,7 @@ impl Palettes {
     pub(crate) fn for_test(content_alpha: &[f32], layers: &[u32]) -> Self {
         Self {
             transforms: Arc::from(Vec::new()),
+            device_transforms: Arc::from([[0.0, 0.0]]),
             clips: Arc::from(Vec::new()),
             effects: content_alpha
                 .iter()
@@ -321,6 +355,8 @@ impl Palettes {
                 .into(),
             alpha: Arc::from(content_alpha.to_vec()),
             layers: Arc::from(layers.to_vec()),
+            epoch: 0,
+            transform_epoch: 0,
         }
     }
 
@@ -368,8 +404,17 @@ fn full_range(len: usize) -> SmallVec<[Range<u32>; 4]> {
 }
 
 pub(crate) fn chunk_translate(palette: Option<&Palettes>, translate: u32) -> [f32; 2] {
-    let [x, y] = palette.map_or([0.0, 0.0], |palette| palette.translate_device(translate));
-    [x.round(), y.round()]
+    match palette {
+        Some(palette) if translate != NONE => palette.slot_translate(translate.saturating_add(1)),
+        _ => [0.0, 0.0],
+    }
+}
+
+fn device_transforms(transforms: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut entries: Vec<[f32; 2]> = Vec::with_capacity(transforms.len() + 1);
+    entries.push([0.0, 0.0]);
+    entries.extend(transforms.iter().map(|[x, y]| [x.round(), y.round()]));
+    entries
 }
 
 #[derive(Debug)]
@@ -567,6 +612,7 @@ pub(crate) struct ChainStore {
     pending: Option<PaletteUpdate>,
     alpha_dirty: SmallVec<[u32; 8]>,
     epoch: u32,
+    transform_epoch: u32,
     dirty: bool,
 }
 
@@ -592,6 +638,7 @@ impl ChainStore {
             pending: None,
             alpha_dirty: SmallVec::new(),
             epoch: 0,
+            transform_epoch: 0,
             dirty: true,
         }
     }
@@ -681,6 +728,7 @@ impl ChainStore {
         };
         let (index, generation) = self.transforms.alloc(node, 0);
         self.dirty = true;
+        self.bump_transform_epoch();
         TransformId::new(index, generation)
     }
 
@@ -693,6 +741,7 @@ impl ChainStore {
         }
         node.translate = translate;
         self.dirty = true;
+        self.bump_transform_epoch();
         true
     }
 
@@ -703,7 +752,12 @@ impl ChainStore {
             .is_some()
         {
             self.dirty = true;
+            self.bump_transform_epoch();
         }
+    }
+
+    fn bump_transform_epoch(&mut self) {
+        self.transform_epoch = self.transform_epoch.wrapping_add(1).max(1);
     }
 
     pub(crate) fn set_translate_at(&mut self, index: u32, translate: LogicalPoint) -> bool {
@@ -987,6 +1041,7 @@ impl ChainStore {
         if let Some(node) = self.transforms.release(id.index(), id.generation()) {
             self.transform_intern.remove(&transform_key(&node));
             self.dirty = true;
+            self.bump_transform_epoch();
         }
     }
 
@@ -1032,6 +1087,8 @@ impl ChainStore {
             self.palettes.alpha = Arc::from(alpha);
             self.alpha_dirty.clear();
             self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.palettes.epoch = self.epoch;
+            self.palettes.transform_epoch = self.transform_epoch;
             self.pending = Some(PaletteUpdate {
                 values: Arc::new(self.palettes.clone()),
                 delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
@@ -1061,12 +1118,15 @@ impl ChainStore {
             palette_layers.push(self.layer_slot(index as u32));
         }
         self.palettes.transforms = Arc::from(palette_transforms);
+        self.palettes.device_transforms = Arc::from(device_transforms(&self.palettes.transforms));
         self.palettes.clips = Arc::from(palette_clips);
         self.palettes.effects = Arc::from(palette_effects);
         self.palettes.alpha = Arc::from(palette_alpha);
         self.palettes.layers = Arc::from(palette_layers);
         self.alpha_dirty.clear();
         self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.palettes.epoch = self.epoch;
+        self.palettes.transform_epoch = self.transform_epoch;
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
             values: Arc::new(self.palettes.clone()),

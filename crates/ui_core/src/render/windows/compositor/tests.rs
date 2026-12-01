@@ -1699,7 +1699,6 @@ fn composite_plan(op: &LayerOp) -> LayerPlan {
         len: 1,
         bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
         scroll: 0,
-        translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
         effect: op.effect.index(),
     }];
     LayerPlan::new(std::slice::from_ref(op), &palette, &ops, &[], 1.0).expect("层图")
@@ -1778,6 +1777,8 @@ fn render_layer_composite(
                 written.runs,
                 renderer.upload.slot(slot.index).quads(),
                 written.quads,
+                renderer.upload.slot(slot.index).palette(),
+                written.palette,
             );
             Some(payload)
         }

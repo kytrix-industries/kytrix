@@ -74,19 +74,19 @@ vec2 quad_world_px(GpuPrimitive p, vec2 local_px) {
 
 
 vec4 shade_primitive(GpuPrimitive p, vec2 local_px, vec2 uv) {
-    uint kind = uint(p.params1.z);
+    uint kind = primitive_kind(p);
 
     vec2 half_size = max(p.bounds.zw, vec2(0.0)) * 0.5;
 
     vec4 color;
     if (kind == KYTRIX_KIND_GLYPH) {
-        float coverage = texture(glyph_atlas, vec3(uv, float(uint(p.params1.y)))).r;
+        float coverage = texture(glyph_atlas, vec3(uv, float(primitive_page(p)))).r;
         color = p.color0 * coverage;
     } else if (kind == KYTRIX_KIND_COLOR_GLYPH) {
-        vec4 texel = texture(color_glyph_atlas, vec3(uv, float(uint(p.params1.y))));
+        vec4 texel = texture(color_glyph_atlas, vec3(uv, float(primitive_page(p))));
         color = vec4(texel.rgb * texel.a, texel.a);
     } else if (kind == KYTRIX_KIND_IMAGE) {
-        color = texture(image_atlas, vec3(uv, float(uint(p.params1.y)))) * p.color0;
+        color = texture(image_atlas, vec3(uv, float(primitive_page(p)))) * p.color0;
     } else if (kind == KYTRIX_KIND_SHADOW) {
         color = p.color0 * analytic_shadow(local_px, half_size, p.corner_radius, p.params0.y);
     } else {

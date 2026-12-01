@@ -28,7 +28,7 @@ use crate::{
     },
 };
 
-const SLOT_SRVS: u32 = 4;
+const SLOT_SRVS: u32 = 5;
 const SLOT_COUNT: u32 = MAX_FRAMES_IN_FLIGHT as u32;
 pub(crate) const LAYER_SRVS: u32 = 16;
 const WINDOW_SRVS: u32 = SLOT_SRVS * SLOT_COUNT + LAYER_SRVS;
@@ -410,6 +410,8 @@ impl SrvHeap {
         run_count: u32,
         quads: &ID3D12Resource,
         quad_count: u32,
+        palette: &ID3D12Resource,
+        palette_count: u32,
     ) {
         let instances_srv = buffer_srv(instance_count.max(1), 128);
         let clips_srv = buffer_srv(clip_count.max(1), 48);
@@ -421,6 +423,7 @@ impl SrvHeap {
             quad_count.max(1),
             u32::try_from(crate::paint::instance::GLYPH_QUAD_BYTES).unwrap_or(u32::MAX),
         );
+        let palette_srv = buffer_srv(palette_count.max(1), 8);
         let first = window_base + slot as u32 * SLOT_SRVS;
         unsafe {
             device.CreateShaderResourceView(
@@ -431,6 +434,11 @@ impl SrvHeap {
             device.CreateShaderResourceView(clips, Some(&clips_srv), self.cpu_handle(first + 1));
             device.CreateShaderResourceView(runs, Some(&runs_srv), self.cpu_handle(first + 2));
             device.CreateShaderResourceView(quads, Some(&quads_srv), self.cpu_handle(first + 3));
+            device.CreateShaderResourceView(
+                palette,
+                Some(&palette_srv),
+                self.cpu_handle(first + 4),
+            );
         }
     }
 

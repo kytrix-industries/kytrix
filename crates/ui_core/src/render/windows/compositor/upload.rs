@@ -59,6 +59,9 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
         let quads = create_upload(shared.raw(), 64 * GLYPH_QUAD_BYTES as u64)?;
         let quad_handle = shared.allocate(quads.clone());
         let quad_ptr = map_upload(&quads)?;
+        let palette = create_upload(shared.raw(), 64 * PALETTE_BYTES as u64)?;
+        let palette_handle = shared.allocate(palette.clone());
+        let palette_ptr = map_upload(&palette)?;
         slots.push(UploadSlot {
             instances,
             instance_handle,
@@ -76,6 +79,11 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
             quad_handle,
             quad_capacity: 64,
             quad_ptr,
+            palette,
+            palette_handle,
+            palette_capacity: 64,
+            palette_ptr,
+            palette_epoch: 0,
         });
     }
     Ok(UploadArena { slots })
@@ -94,6 +102,8 @@ pub(crate) struct GeometryUploadSlot {
 }
 
 const GEOMETRY_STAGING_INITIAL: u32 = 64 * 1024;
+
+const PALETTE_BYTES: usize = 8;
 
 impl GeometryUploadArena {
     pub(crate) fn new(shared: &SharedGpu) -> Result<Self, EngineError> {
@@ -238,6 +248,38 @@ pub(super) fn write_uploads(
         mirror.invalidate(slot);
     }
 
+    let palette = payload.palette();
+    let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
+    if palette_count > arena.slots[slot].palette_capacity {
+        let capacity = palette_count.next_power_of_two().max(64);
+        let resource = create_upload(shared.raw(), u64::from(capacity) * PALETTE_BYTES as u64)?;
+        let handle = shared.allocate(resource.clone());
+        let pointer = map_upload(&resource)?;
+        let old = arena.slots[slot].palette_handle;
+        arena.slots[slot].palette = resource;
+        arena.slots[slot].palette_handle = handle;
+        arena.slots[slot].palette_capacity = capacity;
+        arena.slots[slot].palette_ptr = pointer;
+        arena.slots[slot].palette_epoch = 0;
+        stream.retire(sequence, old);
+    }
+    if let Some(palette) = palette
+        && arena.slots[slot].palette_epoch != palette.epoch()
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                palette.device_transforms().as_ptr().cast::<u8>(),
+                arena.slots[slot].palette_ptr,
+                palette.device_transforms().len() * PALETTE_BYTES,
+            );
+        }
+        arena.slots[slot].palette_epoch = palette.epoch();
+    } else if palette.is_none() {
+        unsafe {
+            std::ptr::write_bytes(arena.slots[slot].palette_ptr, 0, PALETTE_BYTES);
+        }
+    }
+
     mirror.prepare(slot, payload);
     #[cfg(feature = "perf-probe")]
     let uploaded = {
@@ -255,7 +297,8 @@ pub(super) fn write_uploads(
         );
     }
     mirror.finish(slot);
-    let upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
+    let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
+    upload.palette = palette_count;
     #[cfg(feature = "perf-probe")]
     let upload = upload.with_uploaded_bytes(uploaded);
     Ok(upload)

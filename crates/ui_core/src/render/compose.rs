@@ -101,6 +101,10 @@ impl WindowComposer {
             self.image_layers = delta.image_layers;
         }
         self.encoder.set_image_layers(self.image_layers);
+        if let Some(update) = &delta.palette {
+            self.palette = Some(std::sync::Arc::clone(&update.values));
+        }
+        self.encoder.set_palette(self.palette.clone());
         let full = delta.full || limit_changed;
         if full {
             self.encoder.invalidate();
@@ -155,12 +159,12 @@ impl WindowComposer {
         self.scroll.to_payload(scale, &mut scroll_payload);
         let mut scroll_clip = Vec::new();
         self.scroll.viewports_to_payload(&mut scroll_clip);
-        let palette_changed = if let Some(update) = &delta.palette {
-            self.palette = Some(std::sync::Arc::clone(&update.values));
-            true
-        } else {
-            false
-        };
+        if let Some(palette) = self.palette.clone()
+            && palette.transform_epoch() != self.encoder.ops_transform_epoch()
+        {
+            self.encoder.set_palette(Some(palette));
+            self.encoder.rebuild_ops(&self.chunks);
+        }
         let mut payload = if full {
             let payload = FramePayload::full(self.encoder.buffer(), scroll_payload, scroll_clip);
             self.encoder.buffer_mut().clear_changes();
@@ -169,9 +173,7 @@ impl WindowComposer {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
         {
-            if palette_changed || full {
-                payload.set_palette(self.palette.clone());
-            }
+            payload.set_palette(self.palette.clone());
             if delta.layers.is_some() || full {
                 payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
             }

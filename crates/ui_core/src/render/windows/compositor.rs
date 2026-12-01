@@ -718,6 +718,11 @@ struct UploadSlot {
     quad_handle: GpuResourceHandle,
     quad_capacity: u32,
     quad_ptr: *mut u8,
+    palette: ID3D12Resource,
+    palette_handle: GpuResourceHandle,
+    palette_capacity: u32,
+    palette_ptr: *mut u8,
+    palette_epoch: u32,
 }
 
 unsafe impl Send for UploadSlot {}
@@ -737,6 +742,7 @@ impl UploadArena {
             let _ = shared.release(slot.clip_handle);
             let _ = shared.release(slot.run_handle);
             let _ = shared.release(slot.quad_handle);
+            let _ = shared.release(slot.palette_handle);
         }
     }
 
@@ -756,6 +762,10 @@ impl UploadArena {
 impl UploadSlot {
     fn instances(&self) -> &ID3D12Resource {
         &self.instances
+    }
+
+    fn palette(&self) -> &ID3D12Resource {
+        &self.palette
     }
 
     fn clips(&self) -> &ID3D12Resource {

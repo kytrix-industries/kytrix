@@ -116,7 +116,7 @@ const CONTRACT_ANCHORS: [&str; 30] = [
     "KIND_COLOR_GLYPH",
     "color_glyph_atlas",
     "draw.clip.w",
-    "layer_target : register(t7)",
+    "layer_target : register(t8)",
     "layer.params.x",
     "solid 快路径 PSO",
     "bytes_px(solid) = 8",
@@ -634,8 +634,8 @@ fn validate_color_glyph_branch(shader_dir: &Path) {
         (
             "common.hlsl",
             &hlsl_common,
-            "color_glyph_atlas : register(t6)",
-            "彩色字形图集 SRV 注册到 t4",
+            "color_glyph_atlas : register(t7)",
+            "彩色字形图集 SRV 注册到 t7",
         ),
         (
             "quad.hlsl",
@@ -998,12 +998,12 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/render/windows/pipeline.rs",
-        "D3D12 槽位 SRV 数量（instances t0 + clips t1 + runs t2 + quads t3，atlas 表起点 t4）",
-        "const SLOT_SRVS: u32 = 4;",
+        "D3D12 槽位 SRV 数量（instances t0 + clips t1 + runs t2 + quads t3 + palette t4，atlas 表起点 t5）",
+        "const SLOT_SRVS: u32 = 5;",
     ),
     (
         "src/render/windows/pipeline.rs",
-        "D3D12 atlas 描述表覆盖 t2..t4",
+        "D3D12 atlas 描述表从 SLOT_SRVS 起",
         "NumDescriptors: ATLAS_SRVS,",
     ),
     (
@@ -1128,13 +1128,13 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
     ),
     (
         "src/render/shaders/common.hlsl",
-        "D3D12 glyph 图集 SRV t2",
-        "glyph_atlas : register(t4)",
+        "D3D12 glyph 图集 SRV t5",
+        "glyph_atlas : register(t5)",
     ),
     (
         "src/render/shaders/common.hlsl",
-        "D3D12 image 图集 SRV t3",
-        "image_atlas : register(t5)",
+        "D3D12 image 图集 SRV t6",
+        "image_atlas : register(t6)",
     ),
     (
         "src/render/shaders/common.hlsl",
@@ -1170,6 +1170,21 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
         "src/render/shaders/common.hlsl",
         "D3D12 glyph quad SRV t3",
         "glyph_quads : register(t3)",
+    ),
+    (
+        "src/render/shaders/common.hlsl",
+        "D3D12 变换调色板 SRV t4",
+        "transform_palette : register(t4)",
+    ),
+    (
+        "src/render/shaders/common.glsl",
+        "Vulkan 变换调色板 SSBO binding 7",
+        "binding = 7) readonly buffer TransformPalette { vec2 transform_palette[]; }",
+    ),
+    (
+        "src/render/shaders/quad.metal",
+        "Metal 变换调色板 buffer(5)",
+        "device const float2* transform_palette [[buffer(5)]]",
     ),
     (
         "src/render/shaders/quad.metal",
@@ -1229,11 +1244,11 @@ fn validate_atlas_bindings(manifest: &Path) {
             &generations.to_string(),
         );
     }
-    if slot_srvs != 4.0 {
+    if slot_srvs != 5.0 {
         fail(
             d3d12_path,
             "SLOT_SRVS",
-            "4（instances t0 + clips t1 + glyph runs t2 + glyph quads t3，图集表起点 t4）",
+            "5（instances t0 + clips t1 + glyph runs t2 + glyph quads t3 + transform_palette t4，图集表起点 t5）",
             &slot_srvs.to_string(),
         );
     }

@@ -144,9 +144,9 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
         let FrameOp::Instances { start, len, .. } = *op else {
             continue;
         };
-        let translate = crate::render::chain::chunk_translate(Some(&palette), op.translate());
         for index in start..start.saturating_add(len) {
             if let Some(instance) = buffer.instances().get(index as usize) {
+                let translate = palette.slot_translate(instance.params1[1] as u32);
                 instances.push(instance_dump(instance, translate));
             }
         }
@@ -167,8 +167,8 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
 
 fn instance_dump(instance: &GpuPrimitive, translate: [f32; 2]) -> InstanceDump {
     InstanceDump {
-        kind: quantize(instance.params1[2]),
-        atlas_page: quantize(instance.params1[1]),
+        kind: quantize(crate::paint::instance::encoded_kind(instance.params1[2]) as f32),
+        atlas_page: quantize(crate::paint::instance::encoded_page(instance.params1[2]) as f32),
         bounds: [
             instance.bounds[0] + translate[0],
             instance.bounds[1] + translate[1],
@@ -566,7 +566,10 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.starts_with("frame "), "{first}");
         assert!(first.contains("instances 2"), "{first}");
-        assert!(first.contains("ops 2"), "{first}");
+        assert!(
+            first.contains("ops 1"),
+            "相邻同 scroll/effect 的 Quad op 必须合并为一个 draw（P6b-1b）: {first}"
+        );
         assert!(first.contains("clips 1"), "{first}");
         assert!(first.ends_with('\n'), "{first}");
     }

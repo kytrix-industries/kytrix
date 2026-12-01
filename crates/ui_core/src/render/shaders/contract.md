@@ -22,7 +22,7 @@
 | 32      | 16   | `color0`        | 同上                          | **linear premultiplied** sRGB RGBA：实色 / 渐变起色 / 阴影色 / 字形色 / 图片调制色       |
 | 48      | 16   | `color1`        | 同上                          | 渐变终色 **或** 边框色（互斥）；无则全 0                                                 |
 | 64      | 16   | `params0`       | 同上                          | `border_width, shadow_blur, gradient_kind, aa_padding`（物理像素）                       |
-| 80      | 16   | `params1`       | 同上                          | `clip_index, atlas_page, kind, clip_depth`（**整数编码进 f32**）                          |
+| 80      | 16   | `params1`       | 同上                          | `clip_index, transform_slot, kind + (atlas_page << 8), clip_depth`（**整数编码进 f32**）  |
 | 96      | 16   | `uv`            | 同上                          | 图集 tile `u0, v0, u1, v1`（归一化，**用边**，无半纹素偏移）                             |
 | 112     | 16   | `clip_rect`     | 同上                          | clip 链**交集 AABB**（物理浮点，`x, y, w, h`）                                           |
 | **128** | —    | **总计**        | —                             | `size_of == 128`、`align_of == 16`、8 个 `offset_of!` 断言（已落地 `paint/instance.rs`） |
@@ -40,9 +40,16 @@
    收口 `clip_mask` 的循环。链上恒为「至多一条矩形项 + k 条圆角项（k ≤ `KYTRIX_MAX_CLIP_DEPTH`）」，
    因此链长上界是 `KYTRIX_MAX_CLIP_ITEMS = KYTRIX_MAX_CLIP_DEPTH + 1`；**圆角层数**超过
    `KYTRIX_MAX_CLIP_DEPTH` 时编码期直接返回 `EngineError::ClipDepthExceeded`（矩形层不占该预算：
-   轴对齐矩形 clip 求交合并成一条，无损），shader 不会静默少裁。`params1.y` 对非图集 kind 写 0 并忽略；
-   `uv` 对非图集 kind 写 0 并忽略；`color1` 无用途时写 0。
-5. `bounds.zw` 必须 `>= 0` 且有限（编码器保证）；shader 仍取 `max(bounds.zw, 0)` 作为防御性一致。
+   轴对齐矩形 clip 求交合并成一条，无损），shader 不会静默少裁。`uv` 对非图集 kind 写 0 并忽略；
+   `color1` 无用途时写 0。
+5. `params1.y` = **`TransformPalette` 槽位**（`0` = 无平移；`k` = 调色板第 `k` 项，见 §7 `transform_palette`）。
+   「布局位置外提」的 chunk 把节点原点从图元里外提到调色板，图元以节点局部原点发射；顶点 shader **按实例**
+   读一次 `transform_palette[params1.y]`（顶点率，不计 per-pixel storage），与 `frame.params.yz` 相加：
+   `world_px + (transform_palette[params1.y] + frame.params.yz)`。槽位 `0` 的调色板项恒 `(0, 0)`，因此
+   未被外提的 chunk 与 `frame.params.yz` 单加一次**逐位等价**（`+0.0` 不改变任何有限值）。
+6. `params1.z` = **`kind + (atlas_page << 8)`**：低 8 位是 §2 的 `kind`，高 8 位是图集页号。shader 分别用
+   `((uint)params1.z & 0xFF)` 与 `((uint)params1.z >> 8)` 取回；`atlas_page = 0` 时数值与旧布局一致（`kind`）。
+7. `bounds.zw` 必须 `>= 0` 且有限（编码器保证）；shader 仍取 `max(bounds.zw, 0)` 作为防御性一致。
 
 ## 2. `kind` / `atlas_page` / `gradient_kind` / `flags`
 
@@ -56,14 +63,14 @@
 | 保留          | 5     | —                                      | Geometry 实例化表达（v1 走 geometry 通道） |
 | 保留          | 6–7   | —                                      | 应用自定义（v1 不做，F-29）                |
 | `KIND_COLOR_GLYPH` | **8** | `Primitive::GlyphRun`（tile 来自彩色字形图集，每字形 1 实例） | `color = texel.rgb × texel.a`（linear 预乘，**不**乘 `color0`） |
-| 未分配        | ≥9    | —                                      | 保留（`params1.z` 超出上表即非法；shader 无 default 分支语义） |
+| 未分配        | ≥9    | —                                      | 保留（`params1.z & 0xFF` 超出上表即非法；shader 无 default 分支语义） |
 
 `AtlasKind` 的 CPU 索引与上表 `kind` 是两套编号，不要混用：`Glyph = 0` / `Image = 1` /
 `ColorGlyph = 2`（`paint::atlas::AtlasKind`），它是 descriptor 里的图集顺序；实例上真正决定
-FS 采样分支的是 `params1.z` 的 `kind`（`KIND_GLYPH = 1` / `KIND_IMAGE = 2` /
+FS 采样分支的是 `params1.z` 低 8 位的 `kind`（`KIND_GLYPH = 1` / `KIND_IMAGE = 2` /
 `KIND_COLOR_GLYPH = 8`，`KIND_QUAD = 0` / `KIND_SHADOW = 3`）。
 
-`atlas_page`（`params1.y`）：**采样哪张图集由 `params1.z`（`kind`）决定，`.y` 只是该图集
+`atlas_page`（`params1.z` 高 8 位）：**采样哪张图集由 `kind` 决定，页号只是该图集
 texture array 的层号（图集页索引）**。三类图集统一语义：**层号 = `AtlasTile.page`（页 id 全局）**。
 单色字形页与彩色字形页都是按需页表（`paint::atlas::MAX_GLYPH_PAGES = 8`：多页由
 `text::atlas` 的页表分配，页 id 在 App 级全局、跨窗口共享；彩色页独立于单色页、epoch 独立）；
@@ -72,7 +79,7 @@ App 持有字形页表并逐页上传，三端数组层数 = 当前页表页数�
 `MAX_IMAGE_PAGES = 4`），页索引 `0..page_count` 由资源层的多页分配器给出（D-9 多页图集 + LRU）。
 数组按当前页数懒创建、**只增不减**（页数增长时按新层数重建数组 + App 全量重传每个已打开层；
 没有图片时是 1 层的 1×1 占位数组，不占 16 MiB）。`MAX_IMAGE_PAGES` 只是页号 / 待上传槽的上限，
-shader 不读任何上限（层号直接来自 `params1.y`）；对非图集 kind 写 `0` 并忽略。
+shader 不读任何上限（层号直接来自 `params1.z >> 8`）；对非图集 kind 写 `0` 并忽略。
 彩色字形图集的**页内尺寸**与单色字形 / 图片图集共用同一增长策略：边长 512 → 1024 → 2048
 （`ATLAS_PAGE_STEPS`，上限 `MAX_ATLAS_PAGE = 2048`）；满页上限下的内存是
 2048²×4 B = 16 MiB（RGBA8）每页，单色字形图集是 2048²×1 B = 4 MiB（R8）每页。彩色页驱逐/重建与单色
@@ -238,9 +245,9 @@ return apply_gamma(color * input.alpha);                  // 片元最后一步
 本 op 的 `frame.params.yz`，由实例顶点 shader 在**最后一步**（`to_ndc` 之前）加到世界坐标上：
 
 ```hlsl
-o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);  // quad.hlsl
-o.position = float4(to_ndc(world_px + root.frame.params.yz, root.frame), 0.0, 1.0);  // quad.metal
-gl_Position = vec4(to_ndc(world_px + root.frame.params.yz), 0.0, 1.0);  // quad.vert.glsl
+o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);  // quad.hlsl
+o.position = float4(to_ndc(world_px + (p.translate + root.frame.params.yz), root.frame), 0.0, 1.0);  // quad.metal
+gl_Position = vec4(to_ndc(world_px + (transform_palette[p.params1.y] + root.frame.params.yz)), 0.0, 1.0);  // quad.vert.glsl
 ```
 
 三条硬约束：
@@ -255,12 +262,14 @@ gl_Position = vec4(to_ndc(world_px + root.frame.params.yz), 0.0, 1.0);  // quad.
 **`frame.params.yz` 的第二个分量 = 节点位置（P6b④ layout-translate 外提）**
 
 「全部 op 都是 `Quad`/`Image`」的 chunk 把**节点在父坐标系中的位置**从图元里外提到
-`TransformPalette`，图元以节点局部原点发射：`FrameOp::Instances.translate` 是 `TransformPalette`
-的槽位下标，CPU 在录制该 draw 时把它换算成设备像素并与滚动偏移相加（调色板出口与
-`ClipPalette` 同口径 = 设备像素），shader 仍然只有一次加法：
+`TransformPalette`，图元以节点局部原点发射。槽位**逐实例**存在 `params1.y`（`0` = 无平移），
+因此一条 draw call 可以覆盖多个节点原点各不相同的 chunk：录制期只把滚动偏移写进
+`frame.params.yz`，节点平移由顶点 shader 从 `transform_palette` 按实例取（调色板出口与
+`ClipPalette` 同口径 = 整物理像素）：
 
 ```
-frame.params.yz = scroll_offset(slot) + TransformPalette[op.translate]   // 物理像素
+world_px + (transform_palette[params1.y] + frame.params.yz)   // 物理像素
+frame.params.yz = scroll_offset(op.scroll) + view.offset      // 物理像素
 ```
 
 约束与逐图元位置烘焙逐条等价：
@@ -269,8 +278,12 @@ frame.params.yz = scroll_offset(slot) + TransformPalette[op.translate]   // 物�
    chunk 仍把位置烘焙进图元（文本/几何的 AA 与子像素依赖烘焙；这是 P6b④ 的适用范围）；
 2. **clip 留在 chunk 局部空间**：外提后 chunk 内的 `Clip` 矩形随图元一起减掉同一个节点原点，
    片元侧 `clip_mask` 的判定坐标（`quad_world_px`）不参与本通道 ⇒ 裁剪语义不变；
-3. **合并规则**：`FrameOp::Instances` 只在 `scroll` **与** `translate` 都相同时合并相邻段
-   （`append_segment_ops`），一条 draw 只有一个 `frame.params.yz`；
+3. **合并规则**：`FrameOp::Instances` 在相邻段 `scroll`、`effect` **与实例 kind 集合（`kind_bit` 掩码）**
+   都相同时合并（`append_segment_ops`）；槽位（节点平移）**不是**合并条件——它逐实例存在 `params1.y`
+   里，所以一条 draw 只有一个 `frame.params.yz`（滚动）但可以有很多节点平移。kind 集合相同保证
+   `QuadPath::select` 的 PSO 变体选择与拆分前一致（纯 Quad 段仍可进 solid/rounded/shadow 变体，
+   不因混入图集图元而整段退化成 uber）。op 的 `bounds` 是**设备空间**（逐 chunk 局部包围盒 +
+   该 chunk 的调色板平移的并集），因此平移变化时 op 包围盒必须重建（只重建 op，不重编码实例）；
 4. **像素等价**：调色板平移在录制期按整物理像素取整（`round`），节点局部尺寸 × dpr 为整数时
    与旧「逐图元 `round((local + origin) × dpr)`」逐字节一致（golden 15 份零 diff）；
    局部尺寸 × dpr 为分数时偏差 ≤1 物理像素（AA 边），见 P6b④ 的逐块解释。
@@ -310,17 +323,21 @@ API 的硬件实例基址语义**互不相同**：
 | `clips`（48 B 步进）      | SRV `t1`                              | `[[buffer(1)]]`                            | binding 1，std430                         |
 | `glyph_runs`（40 B 步进，P2b） | SRV `t2`（`StructureByteStride=40`） | `device const GpuGlyphRun* [[buffer(3)]]` | binding 2，std430 `readonly buffer` |
 | `glyph_quads`（20 B 步进，P2b） | SRV `t3`（`StructureByteStride=20`） | `device const GpuGlyphQuad* [[buffer(4)]]` | binding 3，std430 `readonly buffer` |
+| `transform_palette`（8 B 步进，P6b-1b） | SRV `t4`（`StructureByteStride=8`） | `device const float2* transform_palette [[buffer(5)]]` | binding 7，std430 `readonly buffer` |
 | `root`（112 B）           | root constants `b0`（28 DWORD）       | `[[buffer(2)]]`                            | push constants `[0, 112)`                 |
-| glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t4`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
-| image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t5`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
-| color glyph 图集（RGBA8 sRGB，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t6`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(2)]]`（`texture2d_array<float>`） | binding 6（combined `sampler2DArray`） |
+| glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t5`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
+| image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t6`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
+| color glyph 图集（RGBA8 sRGB，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t7`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(2)]]`（`texture2d_array<float>`） | binding 6（combined `sampler2DArray`） |
 | sampler                   | static `s0`                           | `[[sampler(0)]]`                           | 同上                                      |
 
-三个图集 SRV 在 descriptor 表中**连续排布**且顺序固定为「单色字形（t4）→ 图片（t5）→ 彩色字形（t6）」，
+三个图集 SRV 在 descriptor 表中**连续排布**且顺序固定为「单色字形（t5）→ 图片（t6）→ 彩色字形（t7）」，
 shader 侧的标识符依次为 `glyph_atlas` / `image_atlas` / `color_glyph_atlas`：
-D3D12 的 slot descriptor table 覆盖 `t0..=t3`（4 个 SRV，`BaseShaderRegister = 0`），atlas descriptor table
-覆盖 `t4..=t6`（3 个 SRV，`BaseShaderRegister = 4`）；Vulkan/Metal 按 binding/texture 索引一一对应
-（Metal 的 root uniform 占 `buffer(2)`，因此 glyph run/quad 顺延到 `buffer(3)/(4)`）。
+D3D12 的 slot descriptor table 覆盖 `t0..=t4`（5 个 SRV：instances/clips/runs/quads/transform_palette，
+`BaseShaderRegister = 0`），atlas descriptor table 覆盖 `t5..=t7`（3 个 SRV，`BaseShaderRegister = SLOT_SRVS = 5`），
+layer target 在 `t8`；Vulkan/Metal 按 binding/texture 索引一一对应
+（Metal 的 root uniform 占 `buffer(2)`，glyph run/quad 顺延到 `buffer(3)/(4)`，`transform_palette` 占 `buffer(5)`）。
+`transform_palette` 是**逐实例顶点率**只读数据（`[f32;2]` = 物理像素平移，槽位 0 恒 `(0,0)`）：每帧上传槽位数
+`= #transform + 1`（10k Quad/Image 节点 ≈ 80 KB），**不进 per-pixel storage**，片元着色器不读它。
 `AtlasKind` 的 CPU 索引（0/1/2）直接等于该顺序，三端无需额外映射表。
 彩色字形图集的纹理视图**必须**声明为 sRGB（`R8G8B8A8_UNORM_SRGB` / `.rgba8Unorm_srgb` / `R8G8B8A8_SRGB`），
 三个图集共享同一个 sampler；字形与彩色字形图集的页号都来自 `AtlasTile.page`（页 id 全局）。
@@ -464,7 +481,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 | 逻辑资源 | D3D12 | 说明 |
 |---|---|---|
 | `layer`（64 B） | root constants `b1`（16 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, translate_x, translate_y, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)` |
-| layer target（BGRA8 sRGB，1 层） | SRV `t7`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t7)` |
+| layer target（BGRA8 sRGB，1 层） | SRV `t8`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t8)` |
 | 投影 | root constants `b0`（既有 28 DWORD） | 只读 `frame.viewport`，`to_ndc` 与 uber-quad 同一份数学 |
 
 * 拓扑 `TriangleStrip`、4 顶点、`cull = NONE`、无 index 缓冲、无深度/模板、MSAA 关闭，RT 格式与主 pass 相同（`B8G8R8A8_UNORM_SRGB`）。
@@ -499,7 +516,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 | 输出 | `apply_gamma(fill × coverage × clip_mask × alpha)` | `apply_gamma(color × coverage × alpha)`（clip_mask ≡ 1 已省） |
 
 * **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 的每个实例都满足
-  `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.x <= 0`（无边框）、`params0.z == GRADIENT_NONE`、
+  `(params1.z & 0xFF) == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.x <= 0`（无边框）、`params0.z == GRADIENT_NONE`、
   `corner_radius == (0,0,0,0)`。不满足则整段回退 uber-quad（**不拆条**，draw 数不变）。
 * **平台轴**：P3c-1 只在 Windows/D3D12 启用 solid / quad_clip PSO（`AD-054`）；mac/Linux 自 **P6a** 起同批启用 `quad_solid` PSO（Metal 入口 `vs_quad_solid`/`ps_quad_solid`，Vulkan 产物 `quad_solid.vs/ps.spv`），
   三端走同一份批次分类（`render/batch.rs` 的 `QuadPath::select`）。片元取数模型对三端的 `ps_main` 仍按本文件 §6
@@ -575,7 +592,7 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
 | 输出 | `apply_gamma(color × clip_item_mask × alpha)` | 同左 |
 
 * **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 每个实例
-  `params1.z == KIND_QUAD`、`params1.x != 0`（有 clip）、`params1.w <= 1`（单条预合成）、`params0.z == GRADIENT_NONE`；
+  `(params1.z & 0xFF) == KIND_QUAD`、`params1.x != 0`（有 clip）、`params1.w <= 1`（单条预合成）、`params0.z == GRADIENT_NONE`；
   任一条不满足则整段回退 `quad_clip`（单条但含渐变/纹理）或 `quad`（ClipBaked/多圆角 + 渐变），**不拆条**。
 * **像素等价**：`SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、`aa_coverage` 的梯度输入与
   `quad_world_px`（= `local_px + center`）逐位相同；WARP A/B（矩形/圆角/直边切割/嵌套矩形）与 `quad_clip` **逐字节一致**。
@@ -595,7 +612,7 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
 | 输出 | `apply_gamma(fill × coverage × clip_mask × alpha)` | `apply_gamma(color × coverage × alpha)`（clip_mask ≡ 1 已省） |
 
 * **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 的每个实例都满足
-  `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.z == GRADIENT_NONE`。边框与任意半径
+  `(params1.z & 0xFF) == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.z == GRADIENT_NONE`。边框与任意半径
   （含全 0、分数、非法域）都由变体保留同一份数学；不满足则整段回退（**不拆条**，draw 数不变）。
   分类顺序：solid → rounded → shadow → quad_clip → uber；solid 与 rounded 互斥（solid 要求半径全 0），
   方角+圆角混批由 rounded 整体接管。
@@ -618,7 +635,7 @@ D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
 | 数学 | `kind==3` 分支：`color0 × analytic_shadow(local_px, half_size, radii, params0.y)` | 同一份 `analytic_shadow`（可分离高斯 + 角部混合，`σ = max(blur×0.5, 0.35)`） |
 | 输出 | `apply_gamma(color × clip_mask × alpha)` | `apply_gamma(color × alpha)`（clip_mask ≡ 1 已省） |
 
-* **选择条件**：整段实例都满足 `params1.z == KIND_SHADOW`、`params1.x == 0`；任一实例有 clip 链或有其它 kind
+* **选择条件**：整段实例都满足 `(params1.z & 0xFF) == KIND_SHADOW`、`params1.x == 0`；任一实例有 clip 链或有其它 kind
   则整段回退（**不拆条**）。
 * **像素等价**：`local_px` 与 `half_size` 的顶点公式与 uber-quad 逐位相同，`analytic_shadow` 是同一个函数；
   WARP A/B 覆盖 offset/blur/颜色/正负偏移与 spread 烘焙后的投影盒，**逐字节一致**。
@@ -657,7 +674,7 @@ D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
 | 项         | 约定                                                                                                                                           |
 |------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | UV         | `AtlasTile::uv()` 的**边**约定；**不加**半纹素偏移；三平台纹理原点都是左上、v 向下，**不做 v 翻转**；UV 的归一化基准是**该 tile 所在页**的尺寸 |
-| 采样       | 图集是 texture array：glyph 与 color glyph 的 `layer = params1.y`（= `AtlasTile.page`）；image 的 `layer = params1.y`（= `AtlasTile.page`）。应用注册的静态纹理几何（`geometry.textured_*`）没有页概念，固定 `layer = 0` |
+| 采样       | 图集是 texture array：glyph 与 color glyph 的 `layer = params1.z >> 8`（= `AtlasTile.page`）；image 的 `layer = params1.z >> 8`（= `AtlasTile.page`）。应用注册的静态纹理几何（`geometry.textured_*`）没有页概念，固定 `layer = 0` |
 | glyph 图集 | `R8_UNORM`（线性覆盖度，**非** sRGB）；`out = color0 × texel.r`（4 分量同乘）                                                                  |
 | color glyph 图集 | `RGBA8` **sRGB**；纹素是 **straight alpha 的 sRGB 编码颜色**（上传方：COLR v0 输出为 sRGB 空间预乘 → CPU 反预乘；sbix/CBDT PNG 输出本就是 straight）；shader 采样后格式解码为 linear，再 `out = vec4(texel.rgb × texel.a, texel.a)` 得到 linear premultiplied。**不乘 `color0`**（彩色 emoji 保留自身颜色，与单色字形路径的 `color0` 乘算不同） |
 | image 图集 | `BGRA8` **sRGB**；纹素是 **linear-premultiplied 后 sRGB 编码**；`out = texel × color0`                                                         |
@@ -667,7 +684,7 @@ D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
 
 **CPU 侧 `AtlasTile`（不进 GPU 字节布局）**：`paint/atlas.rs` 的 `AtlasTile` 是 I2 的**CPU 数据契约**
 （`{ atlas, page, u0, v0, u1, v1, generation }`，v2.1 E1d 起再带分配身份 `slot: u32` / `slot_epoch: u32`）。
-GPU 只消费 `uv()`（上表 UV 行）、`page`（编码进 `params1.y`）与 `atlas`（`params1.z` 的 `kind` 由来）；
+GPU 只消费 `uv()`（上表 UV 行）、`page`（编码进 `params1.z >> 8`）与 `atlas`（`params1.z & 0xFF` 的 `kind` 由来）；
 `slot` / `slot_epoch` 只是 CPU 侧**淘汰检测身份**（`render/atlas.rs` 的 `AtlasAllocator::is_alive`
 用它做 O(1) 判活，供编码期过滤失效字形 run），既不在 `GpuPrimitive` 的 128 B 里，也不出现在任何
 shader / uniform / 顶点布局中。因此 `AtlasTile` 的 CPU 侧尺寸变化（24 → 32 B）**不是**渲染契约变更：

@@ -9,7 +9,7 @@ struct LayerUniform {
 
 cbuffer Layer : register(b1) { LayerUniform layer; };
 
-Texture2D<float4> layer_target : register(t7);
+Texture2D<float4> layer_target : register(t8);
 
 struct LayerVsOut {
     float4 position : SV_Position;

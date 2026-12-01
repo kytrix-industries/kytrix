@@ -6,6 +6,8 @@ using namespace metal;
 #define KYTRIX_KIND_IMAGE 2u
 #define KYTRIX_KIND_SHADOW 3u
 #define KYTRIX_KIND_COLOR_GLYPH 8u
+#define KYTRIX_KIND_MASK 0xFFu
+#define KYTRIX_KIND_PAGE_SHIFT 8u
 
 #define KYTRIX_GRADIENT_NONE 0u
 #define KYTRIX_GRADIENT_HORIZONTAL 1u
@@ -85,6 +87,18 @@ struct RootUniform {
 inline float lerp(float a, float b, float t) { return mix(a, b, t); }
 inline float2 lerp(float2 a, float2 b, float2 t) { return mix(a, b, t); }
 inline float4 lerp(float4 a, float4 b, float t) { return mix(a, b, t); }
+
+inline uint primitive_kind(GpuPrimitive p) {
+    return uint(p.params1.z) & KYTRIX_KIND_MASK;
+}
+
+inline uint primitive_page(GpuPrimitive p) {
+    return uint(p.params1.z) >> KYTRIX_KIND_PAGE_SHIFT;
+}
+
+inline float2 primitive_translate(GpuPrimitive p, device const float2* transform_palette) {
+    return transform_palette[uint(p.params1.y)];
+}
 
 inline float glyph_uv_unit(uint value) {
     return float(value) / KYTRIX_GLYPH_UV_UNITS;

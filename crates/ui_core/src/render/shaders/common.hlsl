@@ -3,6 +3,8 @@
 #define KYTRIX_KIND_IMAGE 2
 #define KYTRIX_KIND_SHADOW 3
 #define KYTRIX_KIND_COLOR_GLYPH 8
+#define KYTRIX_KIND_MASK 0xFFu
+#define KYTRIX_KIND_PAGE_SHIFT 8u
 
 #define KYTRIX_GRADIENT_NONE 0
 #define KYTRIX_GRADIENT_HORIZONTAL 1
@@ -80,11 +82,25 @@ StructuredBuffer<GpuPrimitive> instances : register(t0);
 StructuredBuffer<ClipEntry> clips : register(t1);
 StructuredBuffer<GpuGlyphRun> glyph_runs : register(t2);
 StructuredBuffer<GpuGlyphQuad> glyph_quads : register(t3);
+StructuredBuffer<float2> transform_palette : register(t4);
 
-Texture2DArray<float>  glyph_atlas : register(t4);
-Texture2DArray<float4> image_atlas : register(t5);
-Texture2DArray<float4> color_glyph_atlas : register(t6);
+Texture2DArray<float>  glyph_atlas : register(t5);
+Texture2DArray<float4> image_atlas : register(t6);
+Texture2DArray<float4> color_glyph_atlas : register(t7);
 SamplerState           atlas_sampler : register(s0);
+
+
+uint primitive_kind(GpuPrimitive p) {
+    return (uint)p.params1.z & KYTRIX_KIND_MASK;
+}
+
+uint primitive_page(GpuPrimitive p) {
+    return (uint)p.params1.z >> KYTRIX_KIND_PAGE_SHIFT;
+}
+
+float2 primitive_translate(GpuPrimitive p) {
+    return transform_palette[(uint)p.params1.y];
+}
 
 
 float glyph_uv_unit(uint value) {

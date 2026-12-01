@@ -39,7 +39,7 @@ use crate::{
     render::{
         RenderStats,
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
-        chain::{Palettes, chunk_translate},
+        chain::Palettes,
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan},
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         layer::{
@@ -55,6 +55,8 @@ use crate::{
 };
 
 const UPLOAD_ALIGN: u64 = 256;
+
+const PALETTE_BYTES: usize = 8;
 
 const MAX_SUBOPTIMAL_REBUILDS: u32 = 4;
 
@@ -1786,6 +1788,8 @@ struct UploadSlot {
     run_capacity: u32,
     quad_capacity: u32,
     clip_capacity: u32,
+    palette_capacity: u32,
+    palette_epoch: u32,
     regions: UploadRegions,
 }
 
@@ -1793,7 +1797,7 @@ impl UploadArena {
     fn new(shared: &Arc<SharedGpu>) -> Result<Self, EngineError> {
         let mut slots = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            slots.push(UploadSlot::new(shared, 256, 16, 64, 8)?);
+            slots.push(UploadSlot::new(shared, 256, 16, 64, 8, 64)?);
         }
         Ok(Self {
             shared: Arc::clone(shared),
@@ -1817,15 +1821,19 @@ impl UploadArena {
         let quad_count = payload.quad_count();
         let clips = payload.clips();
         let clip_count = clips.len() as u32;
+        let palette = payload.palette();
+        let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
         let instance_capacity = self.slots[slot].instance_capacity;
         let run_capacity = self.slots[slot].run_capacity;
         let quad_capacity = self.slots[slot].quad_capacity;
         let clip_capacity = self.slots[slot].clip_capacity;
+        let palette_capacity = self.slots[slot].palette_capacity;
         let needs_instances = instance_count > instance_capacity;
         let needs_runs = run_count > run_capacity;
         let needs_quads = quad_count > quad_capacity;
         let needs_clips = clip_count > clip_capacity;
-        if needs_instances || needs_runs || needs_quads || needs_clips {
+        let needs_palette = palette_count > palette_capacity;
+        if needs_instances || needs_runs || needs_quads || needs_clips || needs_palette {
             let replacement = UploadSlot::new(
                 &self.shared,
                 if needs_instances {
@@ -1847,6 +1855,11 @@ impl UploadArena {
                     clip_count.next_power_of_two().max(64)
                 } else {
                     clip_capacity
+                },
+                if needs_palette {
+                    palette_count.next_power_of_two().max(64)
+                } else {
+                    palette_capacity
                 },
             )?;
             let old = std::mem::replace(&mut self.slots[slot], replacement);
@@ -1879,9 +1892,25 @@ impl UploadArena {
                     clips.len() * 48,
                 );
             }
+            if let Some(palette) = palette {
+                let device = palette.device_transforms();
+                if !device.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        device.as_ptr().cast::<u8>(),
+                        base.add(regions.palette as usize),
+                        device.len() * PALETTE_BYTES,
+                    );
+                }
+            } else {
+                std::ptr::write_bytes(base.add(regions.palette as usize), 0, PALETTE_BYTES);
+            }
+        }
+        if let Some(palette) = palette {
+            self.slots[slot].palette_epoch = palette.epoch();
         }
         mirror.finish(slot);
-        let upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
+        let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
+        upload.palette = palette_count;
         #[cfg(feature = "perf-probe")]
         let upload = upload.with_uploaded_bytes(uploaded);
         Ok((upload, regions))
@@ -1901,6 +1930,7 @@ impl UploadSlot {
         run_capacity: u32,
         quad_capacity: u32,
         clip_capacity: u32,
+        palette_capacity: u32,
     ) -> Result<Self, EngineError> {
         let instance_bytes = u64::from(instance_capacity) * 128;
         let run_offset = instance_bytes.div_ceil(UPLOAD_ALIGN) * UPLOAD_ALIGN;
@@ -1910,7 +1940,9 @@ impl UploadSlot {
         let clip_offset = (quad_offset + u64::from(quad_capacity) * GLYPH_QUAD_BYTES as u64)
             .div_ceil(UPLOAD_ALIGN)
             * UPLOAD_ALIGN;
-        let size = clip_offset + u64::from(clip_capacity) * 48;
+        let palette_offset =
+            (clip_offset + u64::from(clip_capacity) * 48).div_ceil(UPLOAD_ALIGN) * UPLOAD_ALIGN;
+        let size = palette_offset + u64::from(palette_capacity) * PALETTE_BYTES as u64;
         let buffer = shared.allocate_buffer(
             size,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -1929,10 +1961,13 @@ impl UploadSlot {
             run_capacity,
             quad_capacity,
             clip_capacity,
+            palette_capacity,
+            palette_epoch: 0,
             regions: UploadRegions {
                 runs: run_offset,
                 quads: quad_offset,
                 clips: clip_offset,
+                palette: palette_offset,
             },
         })
     }
@@ -1951,12 +1986,11 @@ fn scissor_rect(rect: [i32; 4]) -> vk::Rect2D {
     }
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]], palette: Option<&Palettes>) -> DeviceRect {
+fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
     let offset = crate::paint::instance::scroll_offset(scroll, op);
-    let translate = chunk_translate(palette, op.translate());
     op.bounds().translate(DevicePoint::new(
-        dp((offset[0] + translate[0]).round() as i32),
-        dp((offset[1] + translate[1]).round() as i32),
+        dp(offset[0].round() as i32),
+        dp(offset[1].round() as i32),
     ))
 }
 
@@ -2007,7 +2041,7 @@ fn draw_ops(
                 }
             }
         }
-        if !scrolled_bounds(*op, payload.scroll(), palette).overlaps_inclusive(scissor_bounds) {
+        if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
             continue;
         }
         let alpha = match view.scope {
@@ -2020,11 +2054,7 @@ fn draw_ops(
         };
         match *op {
             FrameOp::Instances {
-                start,
-                len,
-                scroll,
-                translate,
-                ..
+                start, len, scroll, ..
             } => {
                 if len == 0 {
                     continue;
@@ -2034,10 +2064,9 @@ fn draw_ops(
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                let base_translate = chunk_translate(palette, translate);
                 let scroll_offset = [
-                    base_scroll[0] + view.offset[0] + base_translate[0],
-                    base_scroll[1] + view.offset[1] + base_translate[1],
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
                 ];
                 let uniform = root
                     .with_instance_base(start)
@@ -3339,7 +3368,7 @@ mod tests {
                     .expect("encode");
                 barrier.wait();
                 let image = renderer
-                    .render_snapshot(buffer)
+                    .render_snapshot(buffer, None, None)
                     .expect("concurrent snapshot");
                 assert_eq!(pixel(&image, 3, 3), [255, 0, 0, 255]);
                 assert_eq!(pixel(&image, 0, 0), [0, 0, 0, 0]);

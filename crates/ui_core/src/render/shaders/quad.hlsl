@@ -34,7 +34,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6, 1e-6));
 
     VsOut o;
-    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
     o.local_px = world_px - center;
     o.uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance_id + base;
@@ -48,19 +48,19 @@ float2 quad_world_px(GpuPrimitive p, VsOut input) {
 }
 
 float4 shade_primitive(GpuPrimitive p, VsOut input) {
-    uint kind = (uint)p.params1.z;
+    uint kind = primitive_kind(p);
 
     float2 half_size = max(p.bounds.zw, 0.0) * 0.5;
 
     float4 color;
     if (kind == KYTRIX_KIND_GLYPH) {
-        float coverage = glyph_atlas.Sample(atlas_sampler, float3(input.uv, (float)(uint)p.params1.y)).r;
+        float coverage = glyph_atlas.Sample(atlas_sampler, float3(input.uv, (float)primitive_page(p))).r;
         color = p.color0 * coverage;
     } else if (kind == KYTRIX_KIND_COLOR_GLYPH) {
-        float4 texel = color_glyph_atlas.Sample(atlas_sampler, float3(input.uv, (float)(uint)p.params1.y));
+        float4 texel = color_glyph_atlas.Sample(atlas_sampler, float3(input.uv, (float)primitive_page(p)));
         color = float4(texel.rgb * texel.a, texel.a);
     } else if (kind == KYTRIX_KIND_IMAGE) {
-        color = image_atlas.Sample(atlas_sampler, float3(input.uv, (float)(uint)p.params1.y))
+        color = image_atlas.Sample(atlas_sampler, float3(input.uv, (float)primitive_page(p)))
                 * p.color0;
     } else if (kind == KYTRIX_KIND_SHADOW) {
         color = p.color0 * analytic_shadow(input.local_px, half_size, p.corner_radius,
@@ -135,7 +135,7 @@ ClipVsOut vs_quad_clip_interp(uint vertex_id : SV_VertexID, uint instance_id : S
     float2 center = origin + size * 0.5;
 
     ClipVsOut o;
-    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
     o.local_px = world_px - center;
     o.center = center;
     o.half_size = size * 0.5;
@@ -187,7 +187,7 @@ SolidVsOut vs_quad_solid(uint vertex_id : SV_VertexID, uint instance_id : SV_Ins
     float2 center = origin + size * 0.5;
 
     SolidVsOut o;
-    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.color = p.color0;
@@ -227,7 +227,7 @@ RoundedVsOut vs_quad_rounded(uint vertex_id : SV_VertexID, uint instance_id : SV
     float2 center = origin + size * 0.5;
 
     RoundedVsOut o;
-    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;
@@ -278,7 +278,7 @@ ShadowVsOut vs_quad_shadow(uint vertex_id : SV_VertexID, uint instance_id : SV_I
     float2 center = origin + size * 0.5;
 
     ShadowVsOut o;
-    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;

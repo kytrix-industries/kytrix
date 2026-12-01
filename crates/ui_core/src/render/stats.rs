@@ -42,6 +42,7 @@ pub(crate) struct InstanceUpload {
     pub runs: u32,
     pub quads: u32,
     pub clips: u32,
+    pub palette: u32,
     #[cfg(feature = "perf-probe")]
     pub instance_bytes: usize,
     #[cfg(feature = "perf-probe")]
@@ -57,6 +58,7 @@ impl InstanceUpload {
             runs,
             quads,
             clips,
+            palette: 0,
             #[cfg(feature = "perf-probe")]
             instance_bytes: 0,
             #[cfg(feature = "perf-probe")]

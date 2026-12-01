@@ -34,7 +34,7 @@ void main() {
     vec2 center = origin + size * 0.5;
     vec2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, vec2(1e-6));
 
-    gl_Position = vec4(to_ndc(world_px + root.frame.params.yz), 0.0, 1.0);
+    gl_Position = vec4(to_ndc(world_px + (primitive_translate(p) + root.frame.params.yz)), 0.0, 1.0);
     v_local_px = world_px - center;
     v_uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     v_instance = instance;

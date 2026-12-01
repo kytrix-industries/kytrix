@@ -3,8 +3,8 @@ use smallvec::SmallVec;
 use crate::{
     error::EngineError,
     math::{
-        DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, PhysicalPx, Transform,
-        dp, px,
+        DevicePixelRatio, DevicePoint, DeviceRect, LogicalPoint, LogicalPx, LogicalRect,
+        PhysicalPx, Transform, dp, px,
     },
     paint::{
         atlas::MAX_IMAGE_PAGES,
@@ -194,6 +194,38 @@ pub(crate) const KIND_SHADOW: f32 = 3.0;
 #[cfg(any(debug_assertions, test))]
 pub(crate) const KIND_COLOR_GLYPH: f32 = 8.0;
 
+pub(crate) const KIND_PAGE_SCALE: f32 = 256.0;
+
+pub(crate) const KIND_MASK: u32 = 0xFF;
+
+pub(crate) const TRANSFORM_SLOT_NONE: f32 = 0.0;
+
+pub(crate) fn kind_page(kind: f32, page: u16) -> f32 {
+    kind + f32::from(page) * KIND_PAGE_SCALE
+}
+
+#[cfg(any(debug_assertions, feature = "test-support"))]
+pub(crate) fn encoded_kind(kind_page: f32) -> u32 {
+    (kind_page as u32) & KIND_MASK
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn encoded_page(kind_page: f32) -> u32 {
+    (kind_page as u32) >> 8
+}
+
+pub(crate) fn transform_slot(translate: u32) -> f32 {
+    if translate == crate::paint::scene::CHUNK_TRANSLATE_NONE {
+        TRANSFORM_SLOT_NONE
+    } else {
+        translate as f32 + 1.0
+    }
+}
+
+fn kind_bit(kind: f32) -> u16 {
+    1u16 << (kind as u32)
+}
+
 pub(crate) const GRADIENT_NONE: f32 = 0.0;
 pub(crate) const GRADIENT_HORIZONTAL: f32 = 1.0;
 pub(crate) const GRADIENT_VERTICAL: f32 = 2.0;
@@ -305,7 +337,6 @@ pub(crate) enum FrameOp {
         len: u32,
         bounds: DeviceRect,
         scroll: u32,
-        translate: u32,
         effect: u32,
     },
     GlyphRun {
@@ -346,15 +377,6 @@ impl FrameOp {
             Self::Instances { effect, .. }
             | Self::GlyphRun { effect, .. }
             | Self::Geometry { effect, .. } => effect,
-        }
-    }
-
-    pub(crate) fn translate(self) -> u32 {
-        match self {
-            Self::Instances { translate, .. } => translate,
-            Self::GlyphRun { .. } | Self::Geometry { .. } => {
-                crate::paint::scene::CHUNK_TRANSLATE_NONE
-            }
         }
     }
 }
@@ -534,6 +556,7 @@ enum SegmentPart {
         len: u32,
         bounds: DeviceRect,
         effect: u32,
+        kinds: u16,
     },
     Glyphs {
         run_offset: u32,
@@ -620,6 +643,7 @@ pub(crate) struct InstanceBuffer {
     ops: Vec<FrameOp>,
     ops_shared: std::sync::Arc<[FrameOp]>,
     ops_shared_stale: bool,
+    ops_transform_epoch: u32,
     segments: Vec<Option<Box<ChunkSegment>>>,
     changed: ChangeSet,
     changed_runs: ChangeSet,
@@ -721,6 +745,7 @@ impl InstanceBuffer {
             ops: Vec::with_capacity(16),
             ops_shared: std::sync::Arc::from([]),
             ops_shared_stale: false,
+            ops_transform_epoch: 0,
             segments: Vec::new(),
             changed: empty(),
             changed_runs: empty(),
@@ -749,6 +774,7 @@ impl InstanceBuffer {
         self.ops.clear();
         self.ops_shared = std::sync::Arc::from([]);
         self.ops_shared_stale = false;
+        self.ops_transform_epoch = 0;
         self.segments.clear();
         self.changed.clear();
         self.changed_runs.clear();
@@ -814,7 +840,6 @@ impl InstanceBuffer {
             len,
             bounds,
             scroll: 0,
-            translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
             effect: 0,
         });
         buffer.ops_shared_stale = true;
@@ -835,8 +860,8 @@ impl InstanceBuffer {
         let mut layers = Vec::new();
         for segment in self.segments.iter().flatten() {
             for instance in &self.instances[segment.start as usize..segment.end as usize] {
-                if instance.params1[2] == KIND_IMAGE {
-                    layers.push(instance.params1[1] as u16);
+                if encoded_kind(instance.params1[2]) == KIND_IMAGE as u32 {
+                    layers.push(encoded_page(instance.params1[2]) as u16);
                 }
             }
         }
@@ -1326,6 +1351,7 @@ pub(crate) struct InstanceEncoder {
     #[cfg(test)]
     fast_encodes: u32,
     image_layers: u32,
+    palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
 }
 
 impl InstanceEncoder {
@@ -1348,9 +1374,26 @@ impl InstanceEncoder {
             scanned_chunks: 0,
             primed: false,
             image_layers: u32::MAX,
+            palette: None,
             #[cfg(test)]
             fast_encodes: 0,
         }
+    }
+
+    pub(crate) fn set_palette(
+        &mut self,
+        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+    ) {
+        self.palette = palette;
+    }
+
+    pub(crate) fn ops_transform_epoch(&self) -> u32 {
+        self.buffer.ops_transform_epoch
+    }
+
+    pub(crate) fn rebuild_ops<S: ChunkSource>(&mut self, source: &S) {
+        build_ops(&mut self.buffer, source.order(), self.palette.as_deref());
+        self.buffer.refresh_ops_shared();
     }
 
     pub(crate) fn set_image_layers(&mut self, layers: u32) {
@@ -1430,6 +1473,7 @@ impl InstanceEncoder {
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<(), EngineError> {
+        let palette = self.palette.clone();
         let ops_stale = self.encode_chunks(
             source,
             ChunkSet {
@@ -1442,11 +1486,11 @@ impl InstanceEncoder {
             geometry,
         )?;
         if ops_stale {
-            build_ops(&mut self.buffer, order);
+            build_ops(&mut self.buffer, order, palette.as_deref());
         }
         if self.encoded_chunks == 0 && !order.is_empty() && self.buffer.needs_compaction() {
             compact(&mut self.buffer, order);
-            build_ops(&mut self.buffer, order);
+            build_ops(&mut self.buffer, order, palette.as_deref());
         }
         self.reused_segments = order.len().saturating_sub(self.encoded_chunks);
         Ok(())
@@ -1483,6 +1527,7 @@ impl InstanceEncoder {
                 reused_segments,
                 written_bytes,
                 scanned_chunks,
+                palette,
                 ..
             } = self;
             *scanned_chunks = chunks.len();
@@ -1549,6 +1594,7 @@ impl InstanceEncoder {
                             &mut group,
                             segment,
                             &buffer.runs,
+                            palette.as_deref(),
                         );
                     }
                     continue;
@@ -1598,8 +1644,10 @@ impl InstanceEncoder {
                         run_start: 0,
                         image_layers: *image_layers,
                         effect: chunk_effect,
+                        transform_slot: TRANSFORM_SLOT_NONE,
+                        kinds: 0,
                     };
-                    encoder.encode_chunk(primitives, geometry_chunk)?;
+                    encoder.encode_chunk(primitives, geometry_chunk, translate)?;
                     *encoded_geometry_chunks += encoder.emitted_geometry_chunks;
                 }
                 if !rebuild_ops {
@@ -1707,6 +1755,7 @@ impl InstanceEncoder {
                         &mut group,
                         segment,
                         &buffer.runs,
+                        palette.as_deref(),
                     );
                 }
             }
@@ -1714,10 +1763,13 @@ impl InstanceEncoder {
                 flush_group(&mut ops, &mut group);
                 buffer.ops = ops;
                 buffer.ops_shared_stale = true;
+                buffer.ops_transform_epoch = palette
+                    .as_ref()
+                    .map_or(0, |palette| palette.transform_epoch());
                 buffer.geometry = geometry_ops;
                 if *encoded_chunks == 0 && *reused_segments > 0 && buffer.needs_compaction() {
                     compact(buffer, order);
-                    build_ops(buffer, order);
+                    build_ops(buffer, order, palette.as_deref());
                 }
             }
         }
@@ -2059,11 +2111,25 @@ impl InstanceEncoder {
             debug_assert_eq!(entry.meta[3], 0, "ClipEntry.meta.w 保留恒 0");
         }
         for segment in buffer.segments.iter().flatten() {
+            let slot = transform_slot(segment.translate);
             for primitive in &buffer.instances[segment.start as usize..segment.end as usize] {
                 let clip_index = primitive.params1[0] as usize;
                 debug_assert!(
                     clip_index < buffer.clips.len(),
                     "instance clip index out of range"
+                );
+                debug_assert_eq!(
+                    primitive.params1[1], slot,
+                    "instance transform slot must match its chunk translate"
+                );
+                debug_assert_eq!(
+                    primitive.params1[2].fract(),
+                    0.0,
+                    "kind | atlas_page 必须是整数值"
+                );
+                debug_assert!(
+                    encoded_kind(primitive.params1[2]) <= KIND_COLOR_GLYPH as u32,
+                    "instance kind out of range"
                 );
                 let mut depth = 0usize;
                 let mut rects = 0usize;
@@ -2098,8 +2164,8 @@ struct OpGroup {
     members: u32,
     bounds: DeviceRect,
     scroll: u32,
-    translate: u32,
     effect: u32,
+    kinds: u16,
 }
 
 impl OpGroup {
@@ -2111,10 +2177,15 @@ impl OpGroup {
             members: 0,
             bounds: DeviceRect::default(),
             scroll: 0,
-            translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
             effect: crate::paint::scene::CHUNK_EFFECT_NONE,
+            kinds: 0,
         }
     }
+}
+
+fn segment_translate(palette: Option<&crate::render::chain::Palettes>, translate: u32) -> [i32; 2] {
+    let [x, y] = crate::render::chain::chunk_translate(palette, translate);
+    [x as i32, y as i32]
 }
 
 fn append_segment_ops(
@@ -2123,15 +2194,18 @@ fn append_segment_ops(
     group: &mut OpGroup,
     segment: &ChunkSegment,
     runs: &[GpuGlyphRun],
+    palette: Option<&crate::render::chain::Palettes>,
 ) {
     let mut cursor = segment.start;
     let mut chunk_counted = false;
+    let [shift_x, shift_y] = segment_translate(palette, segment.translate);
     for part in &segment.parts {
         match part {
             SegmentPart::Instances {
                 len,
                 bounds,
                 effect,
+                kinds,
             } => {
                 if *len == 0 {
                     continue;
@@ -2140,8 +2214,8 @@ fn append_segment_ops(
                     && group.start + group.len == cursor
                     && group.members < MAX_SEGMENTS_PER_OP
                     && group.scroll == segment.scroll
-                    && group.translate == segment.translate
-                    && group.effect == *effect;
+                    && group.effect == *effect
+                    && group.kinds == *kinds;
                 if group.active && !contiguous {
                     flush_group(ops, group);
                 }
@@ -2150,8 +2224,8 @@ fn append_segment_ops(
                         active: true,
                         start: cursor,
                         scroll: segment.scroll,
-                        translate: segment.translate,
                         effect: *effect,
+                        kinds: *kinds,
                         ..OpGroup::new()
                     };
                 }
@@ -2160,7 +2234,9 @@ fn append_segment_ops(
                     chunk_counted = true;
                 }
                 group.len += *len;
-                group.bounds = group.bounds.union(*bounds);
+                group.bounds = group
+                    .bounds
+                    .union(bounds.translate(DevicePoint::new(dp(shift_x), dp(shift_y))));
                 cursor += *len;
             }
             SegmentPart::Glyphs {
@@ -2174,6 +2250,7 @@ fn append_segment_ops(
                 flush_group(ops, group);
                 let run_base = segment.run_start + run_offset;
                 let mut quad = segment.quad_start + quad_offset;
+                let shifted = bounds.translate(DevicePoint::new(dp(shift_x), dp(shift_y)));
                 for index in 0..*run_len {
                     let run = run_base + index;
                     let count = runs[run as usize].meta[GLYPH_RUN_META_QUAD_COUNT_WORD]
@@ -2182,7 +2259,7 @@ fn append_segment_ops(
                         run,
                         quad_base: quad,
                         quads: count,
-                        bounds: *bounds,
+                        bounds: shifted,
                         scroll: segment.scroll,
                         effect: *effect,
                     });
@@ -2197,7 +2274,9 @@ fn append_segment_ops(
                     index,
                     clip_index: part.clip_index,
                     clip_rect: part.clip_rect,
-                    bounds: part.bounds,
+                    bounds: part
+                        .bounds
+                        .translate(DevicePoint::new(dp(shift_x), dp(shift_y))),
                     effect: segment.effect,
                 });
             }
@@ -2205,7 +2284,11 @@ fn append_segment_ops(
     }
 }
 
-fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::ChunkId]) {
+fn build_ops(
+    buffer: &mut InstanceBuffer,
+    order: &[crate::paint::scene::ChunkId],
+    palette: Option<&crate::render::chain::Palettes>,
+) {
     let mut ops = std::mem::take(&mut buffer.ops);
     ops.clear();
     let mut geometry = std::mem::take(&mut buffer.geometry);
@@ -2219,12 +2302,20 @@ fn build_ops(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::ChunkId]
         if segment.generation != chunk_id.generation() {
             continue;
         }
-        append_segment_ops(&mut ops, &mut geometry, &mut group, segment, &buffer.runs);
+        append_segment_ops(
+            &mut ops,
+            &mut geometry,
+            &mut group,
+            segment,
+            &buffer.runs,
+            palette,
+        );
     }
     flush_group(&mut ops, &mut group);
     buffer.ops = ops;
     buffer.ops_shared_stale = true;
     buffer.geometry = geometry;
+    buffer.ops_transform_epoch = palette.map_or(0, |palette| palette.transform_epoch());
 }
 
 fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
@@ -2238,13 +2329,20 @@ fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
                         len: old_len,
                         bounds: old_bounds,
                         effect: old_effect,
+                        kinds: old_kinds,
                     },
                     SegmentPart::Instances {
                         len: new_len,
                         bounds: new_bounds,
                         effect: new_effect,
+                        kinds: new_kinds,
                     },
-                ) => old_len == new_len && old_bounds == new_bounds && old_effect == new_effect,
+                ) => {
+                    old_len == new_len
+                        && old_bounds == new_bounds
+                        && old_effect == new_effect
+                        && old_kinds == new_kinds
+                }
                 (
                     SegmentPart::Glyphs {
                         run_offset: old_run_offset,
@@ -2281,7 +2379,6 @@ fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
             len: group.len,
             bounds: group.bounds,
             scroll: group.scroll,
-            translate: group.translate,
             effect: group.effect,
         });
     }
@@ -2419,6 +2516,8 @@ struct SegmentEncoder<'a> {
     run_start: usize,
     image_layers: u32,
     effect: u32,
+    transform_slot: f32,
+    kinds: u16,
 }
 
 impl SegmentEncoder<'_> {
@@ -2426,8 +2525,11 @@ impl SegmentEncoder<'_> {
         &mut self,
         primitives: &[Primitive],
         chunk_scope: Option<(crate::paint::geometry::GeometryId, u32)>,
+        translate: u32,
     ) -> Result<(), EngineError> {
         self.chunk_scope = chunk_scope;
+        self.transform_slot = transform_slot(translate);
+        self.kinds = 0;
         *self.state = ClipState::unbounded();
         self.saved.clear();
         for primitive in primitives {
@@ -2693,8 +2795,10 @@ impl SegmentEncoder<'_> {
                 len: len as u32,
                 bounds,
                 effect: self.effect,
+                kinds: self.kinds,
             });
             self.run_start = self.instances.len();
+            self.kinds = 0;
         }
     }
 
@@ -2841,13 +2945,19 @@ impl SegmentEncoder<'_> {
                 },
             ),
         };
+        self.kinds |= kind_bit(KIND_QUAD);
         let instance = GpuPrimitive {
             bounds,
             corner_radius: radii,
             color0: color0.to_array(),
             color1: color1.to_array(),
             params0: [border_width, 0.0, gradient, 1.0],
-            params1: [self.clip_index(), 0.0, KIND_QUAD, self.clip_depth()],
+            params1: [
+                self.clip_index(),
+                self.transform_slot,
+                kind_page(KIND_QUAD, 0),
+                self.clip_depth(),
+            ],
             uv: [0.0; 4],
             clip_rect: self.clip_rect(),
         };
@@ -2871,13 +2981,19 @@ impl SegmentEncoder<'_> {
         .map(f32::from);
         let sigma = (blur.value() * SHADOW_SIGMA_SCALE).max(SHADOW_SIGMA_MIN);
         let pad = SHADOW_PAD_SIGMAS * sigma + 1.0;
+        self.kinds |= kind_bit(KIND_SHADOW);
         let instance = GpuPrimitive {
             bounds,
             corner_radius: radii,
             color0: self.colors.resolve(&self.resolver, shadow.color).to_array(),
             color1: [0.0; 4],
             params0: [0.0, blur.value(), GRADIENT_NONE, pad],
-            params1: [self.clip_index(), 0.0, KIND_SHADOW, self.clip_depth()],
+            params1: [
+                self.clip_index(),
+                self.transform_slot,
+                kind_page(KIND_SHADOW, 0),
+                self.clip_depth(),
+            ],
             uv: [0.0; 4],
             clip_rect: self.clip_rect(),
         };
@@ -2900,6 +3016,7 @@ impl SegmentEncoder<'_> {
         let page = image.tile.page.min(MAX_IMAGE_PAGES - 1);
         let bounds = device_bounds(self.scale.to_device_rect(image.bounds.translate(offset)));
         let color0 = self.colors.resolve(&self.resolver, image.modulation);
+        self.kinds |= kind_bit(KIND_IMAGE);
         let instance = GpuPrimitive {
             bounds,
             corner_radius: [0.0; 4],
@@ -2908,8 +3025,8 @@ impl SegmentEncoder<'_> {
             params0: [0.0; 4],
             params1: [
                 self.clip_index(),
-                f32::from(page),
-                KIND_IMAGE,
+                self.transform_slot,
+                kind_page(KIND_IMAGE, page),
                 self.clip_depth(),
             ],
             uv: image.tile.uv(),
@@ -2949,6 +3066,7 @@ impl SegmentEncoder<'_> {
         } else {
             KIND_GLYPH
         };
+        self.kinds |= kind_bit(kind);
         let instance = GpuPrimitive {
             bounds,
             corner_radius: [0.0; 4],
@@ -2957,8 +3075,8 @@ impl SegmentEncoder<'_> {
             params0: [0.0; 4],
             params1: [
                 self.clip_index(),
-                f32::from(glyph.tile.page),
-                kind,
+                self.transform_slot,
+                kind_page(kind, glyph.tile.page),
                 self.clip_depth(),
             ],
             uv: glyph.tile.uv(),
@@ -5619,12 +5737,23 @@ mod tests {
                 ));
             });
             let buffer = encode(&scene);
+            let kind_page = buffer.instances[0].params1[2];
+            assert_eq!(
+                super::encoded_page(kind_page),
+                u32::from(page),
+                "页号必须整数编码进 params1.z 的高 8 位"
+            );
+            assert_eq!(kind_page.fract(), 0.0);
+            assert_eq!(
+                super::encoded_kind(kind_page),
+                super::KIND_IMAGE as u32,
+                "低 8 位仍是 kind"
+            );
             assert_eq!(
                 buffer.instances[0].params1[1],
-                f32::from(page),
-                "页号必须整数编码进 params1.y"
+                super::TRANSFORM_SLOT_NONE,
+                "未外提 layout-translate 的 chunk 槽位恒 0"
             );
-            assert_eq!(buffer.instances[0].params1[1].fract(), 0.0);
         }
     }
 
@@ -6191,7 +6320,73 @@ mod tests {
     }
 
     #[test]
-    fn op_bounds_are_local_and_ops_are_coalesced() {
+    fn ten_thousand_distinct_translates_stay_within_two_hundred_draws() {
+        const NODES: usize = 10_000;
+        let mut chains = crate::render::chain::ChainStore::new();
+        let mut scene = ChunkStore::empty();
+        let mut chunks = Vec::with_capacity(NODES);
+        let mut slots = Vec::with_capacity(NODES);
+        for index in 0..NODES {
+            let chunk = scene.new_chunk();
+            assert!(scene.push(
+                chunk,
+                Primitive::Quad(Quad {
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(10.0), px(20.0)),
+                    corner_radius: [px(0.0); 4],
+                    paint: solid(),
+                })
+            ));
+            let translate = chains.alloc_translate(LogicalPoint::new(
+                px((index % 8) as f32 * 16.0),
+                px((index / 8) as f32 * 24.0),
+            ));
+            assert!(scene.set_chunk_translate(chunk, translate.index()));
+            slots.push(translate.index());
+            chunks.push(chunk);
+        }
+        scene.set_order(&chunks);
+        assert!(chains.rebuild_palettes(scale()));
+        let palette = std::sync::Arc::new(chains.palettes().clone());
+
+        let mut encoder = InstanceEncoder::new();
+        encoder.set_palette(Some(std::sync::Arc::clone(&palette)));
+        let buffer = encoder
+            .encode(&scene, scale(), resolver(), &empty_store())
+            .expect("10k 编码");
+        let mut draws = 0u32;
+        let mut covered = 0u32;
+        for op in buffer.ops() {
+            let super::FrameOp::Instances { start, len, .. } = *op else {
+                panic!("10k Quad 节点只允许实例 op");
+            };
+            draws += 1;
+            covered += len;
+            for instance in &buffer.instances[start as usize..(start + len) as usize] {
+                assert!(
+                    instance.params1[1] != super::TRANSFORM_SLOT_NONE,
+                    "外提 layout-translate 的实例必须带调色板槽位"
+                );
+            }
+        }
+        assert_eq!(covered as usize, NODES, "合并后必须覆盖全部实例");
+        assert_eq!(buffer.ops().len(), draws as usize);
+        assert!(
+            draws <= 200,
+            "10k 个位置各异的 Quad 节点 draw calls 必须 ≤200（实际 {draws}）"
+        );
+        assert!(
+            draws >= (NODES as u32).div_ceil(super::MAX_SEGMENTS_PER_OP),
+            "draw 数不得少于合并上限允许的下界"
+        );
+        assert_eq!(
+            buffer.instances[0].params1[1],
+            super::transform_slot(slots[0]),
+            "实例槽位必须等于 chunk translate 的调色板槽位"
+        );
+    }
+
+    #[test]
+    fn op_bounds_are_device_space_and_ops_are_coalesced() {
         let (scene, _chunks) = grid_scene(200);
         let buffer = encode(&scene);
         let instances_ops: Vec<crate::math::DeviceRect> = buffer
@@ -6223,6 +6418,54 @@ mod tests {
         assert!(
             !first.overlaps_inclusive(damage),
             "顶部 op 与底部 damage 不相交（op 级跳过生效）"
+        );
+    }
+
+    #[test]
+    fn ops_never_merge_across_the_instance_kind_set() {
+        let mut scene = ChunkStore::empty();
+        let mut chunks = Vec::new();
+        for index in 0..3 {
+            let chunk = scene.new_chunk();
+            let primitive = if index == 1 {
+                Primitive::Image(crate::paint::primitive::Image {
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
+                    tile: AtlasTile {
+                        atlas: AtlasKind::Image,
+                        page: 0,
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 1.0,
+                        v1: 1.0,
+                        generation: 1,
+                        slot: 0,
+                        slot_epoch: 0,
+                    },
+                    modulation: Color::WHITE,
+                })
+            } else {
+                Primitive::Quad(Quad {
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
+                    corner_radius: [px(0.0); 4],
+                    paint: solid(),
+                })
+            };
+            assert!(scene.push(chunk, primitive));
+            chunks.push(chunk);
+        }
+        scene.set_order(&chunks);
+        let buffer = encode(&scene);
+        assert_eq!(
+            buffer.ops.len(),
+            3,
+            "同 scroll/effect 但 kind 集合不同（Quad / Image / Quad）不得合并"
+        );
+        assert!(
+            buffer
+                .ops
+                .iter()
+                .all(|op| matches!(op, super::FrameOp::Instances { len: 1, .. })),
+            "每个 op 只含一条同类实例"
         );
     }
 }

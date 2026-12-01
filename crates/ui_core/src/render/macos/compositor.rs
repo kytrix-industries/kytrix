@@ -25,7 +25,7 @@ use crate::{
     },
     render::{
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
-        chain::{Palettes, chunk_translate},
+        chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         damage::MAX_DAMAGE_RECTS,
         frame::{FramePayload, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
@@ -55,6 +55,8 @@ use crate::{
 const ROOT_UNIFORM_BYTES: usize = 112;
 
 const LAYER_UNIFORM_BYTES: usize = LAYER_UNIFORM_DWORDS as usize * 4;
+
+const PALETTE_BYTES: usize = 8;
 
 const TARGET_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 
@@ -934,6 +936,16 @@ struct UploadSlot {
     quads: Retained<ProtocolObject<dyn MTLBuffer>>,
     quad_handle: GpuResourceHandle,
     quad_capacity: u32,
+    palette: Retained<ProtocolObject<dyn MTLBuffer>>,
+    palette_handle: GpuResourceHandle,
+    palette_capacity: u32,
+    palette_epoch: u32,
+}
+
+impl UploadSlot {
+    fn palette(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
+        &self.palette
+    }
 }
 
 impl UploadArena {
@@ -948,6 +960,8 @@ impl UploadArena {
             let run_handle = device.allocate(GpuObject::Buffer(runs.clone()));
             let quads = create_upload(device, 64 * GLYPH_QUAD_BYTES as u64)?;
             let quad_handle = device.allocate(GpuObject::Buffer(quads.clone()));
+            let palette = create_upload(device, 64 * PALETTE_BYTES as u64)?;
+            let palette_handle = device.allocate(GpuObject::Buffer(palette.clone()));
             slots.push(UploadSlot {
                 instances,
                 instance_handle,
@@ -961,6 +975,10 @@ impl UploadArena {
                 quads,
                 quad_handle,
                 quad_capacity: 64,
+                palette,
+                palette_handle,
+                palette_capacity: 64,
+                palette_epoch: 0,
             });
         }
         Ok(Self { slots })
@@ -984,6 +1002,8 @@ impl UploadArena {
         let quad_count = payload.quad_count();
         let clips = payload.clips();
         let clip_count = clips.len() as u32;
+        let palette = payload.palette();
+        let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
         if instance_count > self.slots[slot].instance_capacity {
             let capacity = instance_count.next_power_of_two().max(256);
             let buffer = create_upload(device, u64::from(capacity) * 128)?;
@@ -1027,6 +1047,17 @@ impl UploadArena {
             queue.retire(sequence, old);
             mirror.invalidate(slot);
         }
+        if palette_count > self.slots[slot].palette_capacity {
+            let capacity = palette_count.next_power_of_two().max(64);
+            let buffer = create_upload(device, u64::from(capacity) * PALETTE_BYTES as u64)?;
+            let handle = device.allocate(GpuObject::Buffer(buffer.clone()));
+            let old = self.slots[slot].palette_handle;
+            self.slots[slot].palette = buffer;
+            self.slots[slot].palette_handle = handle;
+            self.slots[slot].palette_capacity = capacity;
+            self.slots[slot].palette_epoch = 0;
+            queue.retire(sequence, old);
+        }
         mirror.prepare(slot, payload);
         #[cfg(feature = "perf-probe")]
         let uploaded = {
@@ -1043,8 +1074,26 @@ impl UploadArena {
             .quads()
             .copy_into(self.slots[slot].quads.contents().as_ptr().cast::<u8>());
         write_upload(&self.slots[slot].clips, bytemuck::cast_slice(clips));
+        if let Some(palette) = palette
+            && self.slots[slot].palette_epoch != palette.epoch()
+        {
+            write_upload(
+                &self.slots[slot].palette,
+                bytemuck::cast_slice(palette.device_transforms()),
+            );
+            self.slots[slot].palette_epoch = palette.epoch();
+        } else if palette.is_none() {
+            unsafe {
+                std::ptr::write_bytes(
+                    self.slots[slot].palette.contents().as_ptr().cast::<u8>(),
+                    0,
+                    PALETTE_BYTES,
+                );
+            }
+        }
         mirror.finish(slot);
-        let upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
+        let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
+        upload.palette = palette_count;
         #[cfg(feature = "perf-probe")]
         let upload = upload.with_uploaded_bytes(uploaded);
         Ok(upload)
@@ -1096,18 +1145,18 @@ fn root_uniform(surface: (u32, u32), scale: f32) -> RootUniform {
     RootUniform::frame(surface.0 as f32, surface.1 as f32, scale)
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]], palette: Option<&Palettes>) -> DeviceRect {
+fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
     let offset = crate::paint::instance::scroll_offset(scroll, op);
-    let translate = chunk_translate(palette, op.translate());
     op.bounds().translate(DevicePoint::new(
-        dp((offset[0] + translate[0]).round() as i32),
-        dp((offset[1] + translate[1]).round() as i32),
+        dp(offset[0].round() as i32),
+        dp(offset[1].round() as i32),
     ))
 }
 
 fn draw_ops(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     instances: &Retained<ProtocolObject<dyn MTLBuffer>>,
+    transform_palette: &Retained<ProtocolObject<dyn MTLBuffer>>,
     payload: &FramePayload,
     instance_count: u32,
     scissor: [i32; 4],
@@ -1135,6 +1184,9 @@ fn draw_ops(
         dp(device_scissor[2]),
         dp(device_scissor[3]),
     );
+    unsafe {
+        encoder.setVertexBuffer_offset_atIndex(Some(transform_palette), 0, 5);
+    }
     for (position, op) in payload.ops().iter().enumerate() {
         if position < view.start || position >= view.end {
             continue;
@@ -1153,7 +1205,7 @@ fn draw_ops(
                 }
             }
         }
-        if !scrolled_bounds(*op, payload.scroll(), palette).overlaps_inclusive(scissor_bounds) {
+        if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
             continue;
         }
         let alpha = match view.scope {
@@ -1166,11 +1218,7 @@ fn draw_ops(
         };
         match *op {
             FrameOp::Instances {
-                start,
-                len,
-                scroll,
-                translate,
-                ..
+                start, len, scroll, ..
             } => {
                 if len == 0 {
                     continue;
@@ -1181,10 +1229,9 @@ fn draw_ops(
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                let base_translate = chunk_translate(palette, translate);
                 let scroll_offset = [
-                    base_scroll[0] + view.offset[0] + base_translate[0],
-                    base_scroll[1] + view.offset[1] + base_translate[1],
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
                 ];
                 let uniform = root
                     .with_instance_base(start)
@@ -1443,6 +1490,7 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
                 draws = draws.saturating_add(draw_ops(
                     &encoder,
                     instances,
+                    bindings.slot.palette(),
                     payload,
                     instance_count,
                     scissor,
@@ -1479,6 +1527,7 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
             draws = draws.saturating_add(draw_ops(
                 &encoder,
                 instances,
+                bindings.slot.palette(),
                 payload,
                 instance_count,
                 scissor,
@@ -1538,6 +1587,7 @@ fn draw_scene(
                 draws = draws.saturating_add(draw_ops(
                     pass.encoder,
                     pass.instances,
+                    pass.bindings.slot.palette(),
                     pass.payload,
                     pass.instance_count,
                     scissor,
@@ -1580,6 +1630,7 @@ fn draw_scene(
         draws = draws.saturating_add(draw_ops(
             pass.encoder,
             pass.instances,
+            pass.bindings.slot.palette(),
             pass.payload,
             pass.instance_count,
             scissor,

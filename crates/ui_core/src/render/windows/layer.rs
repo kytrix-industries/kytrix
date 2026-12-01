@@ -455,7 +455,6 @@ mod tests {
             len: 2,
             bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
             scroll: 0,
-            translate: crate::paint::scene::CHUNK_TRANSLATE_NONE,
             effect,
         }
     }

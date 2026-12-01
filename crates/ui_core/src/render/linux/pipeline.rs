@@ -36,6 +36,7 @@ const BINDING_GLYPH_ATLAS: u32 = 4;
 const BINDING_IMAGE_ATLAS: u32 = 5;
 const BINDING_COLOR_GLYPH_ATLAS: u32 = 6;
 const BINDING_LAYER_TARGET: u32 = 7;
+const BINDING_TRANSFORM_PALETTE: u32 = 7;
 
 const LAYER_VS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.vs.spv");
 const LAYER_PS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.ps.spv");
@@ -63,6 +64,7 @@ pub(crate) struct UploadRegions {
     pub runs: u64,
     pub quads: u64,
     pub clips: u64,
+    pub palette: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +162,11 @@ impl Pipeline {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_TRANSFORM_PALETTE)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
         ];
         let set_layout = unsafe {
             device.raw().create_descriptor_set_layout(
@@ -452,6 +459,10 @@ impl Pipeline {
             .buffer(upload)
             .offset(regions.quads)
             .range(vk::WHOLE_SIZE)];
+        let palette_info = [vk::DescriptorBufferInfo::default()
+            .buffer(upload)
+            .offset(regions.palette)
+            .range(vk::WHOLE_SIZE)];
         let writes = [
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -473,6 +484,11 @@ impl Pipeline {
                 .dst_binding(BINDING_GLYPH_QUADS)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&quad_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(BINDING_TRANSFORM_PALETTE)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&palette_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
