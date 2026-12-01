@@ -1179,12 +1179,12 @@ const ATLAS_BINDING_ANCHORS: &[(&str, &str, &str)] = &[
     (
         "src/render/shaders/common.glsl",
         "Vulkan 变换调色板 SSBO binding 7",
-        "binding = 7) readonly buffer TransformPalette { vec2 transform_palette[]; }",
+        "binding = 7) readonly buffer TransformPalette { vec4 transform_palette[]; }",
     ),
     (
         "src/render/shaders/quad.metal",
         "Metal 变换调色板 buffer(5)",
-        "device const float2* transform_palette [[buffer(5)]]",
+        "device const float4* transform_palette [[buffer(5)]]",
     ),
     (
         "src/render/shaders/quad.metal",

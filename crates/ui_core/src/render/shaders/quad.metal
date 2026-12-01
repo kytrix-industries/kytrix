@@ -12,7 +12,7 @@ vertex QuadVsOut vs_main(uint vertex_id [[vertex_id]],
                          uint instance_id [[instance_id]],
                          device const GpuPrimitive* instances [[buffer(0)]],
                          constant RootUniform& root [[buffer(2)]],
-                         device const float2* transform_palette [[buffer(5)]]) {
+                         device const float4* transform_palette [[buffer(5)]]) {
     uint base = uint(root.draw.clip.y);
     uint instance = instance_id + base;
     GpuPrimitive p = instances[instance];
@@ -38,7 +38,7 @@ vertex QuadVsOut vs_main(uint vertex_id [[vertex_id]],
     float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6));
 
     QuadVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p, transform_palette) + root.frame.params.yz), root.frame), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p, transform_palette)) + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.local_px = world_px - center;
     o.uv = mix(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance;
@@ -133,7 +133,7 @@ vertex SolidVsOut vs_quad_solid(uint vertex_id [[vertex_id]],
                                 uint instance_id [[instance_id]],
                                 device const GpuPrimitive* instances [[buffer(0)]],
                                 constant RootUniform& root [[buffer(2)]],
-                                device const float2* transform_palette [[buffer(5)]]) {
+                                device const float4* transform_palette [[buffer(5)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -148,7 +148,7 @@ vertex SolidVsOut vs_quad_solid(uint vertex_id [[vertex_id]],
     float2 center = origin + size * 0.5;
 
     SolidVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p, transform_palette) + root.frame.params.yz), root.frame), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p, transform_palette)) + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.color = p.color0;
@@ -177,7 +177,7 @@ vertex RoundedVsOut vs_quad_rounded(uint vertex_id [[vertex_id]],
                                     uint instance_id [[instance_id]],
                                     device const GpuPrimitive* instances [[buffer(0)]],
                                     constant RootUniform& root [[buffer(2)]],
-                                    device const float2* transform_palette [[buffer(5)]]) {
+                                    device const float4* transform_palette [[buffer(5)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -192,7 +192,7 @@ vertex RoundedVsOut vs_quad_rounded(uint vertex_id [[vertex_id]],
     float2 center = origin + size * 0.5;
 
     RoundedVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p, transform_palette) + root.frame.params.yz), root.frame), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p, transform_palette)) + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;
@@ -232,7 +232,7 @@ vertex ShadowVsOut vs_quad_shadow(uint vertex_id [[vertex_id]],
                                   uint instance_id [[instance_id]],
                                   device const GpuPrimitive* instances [[buffer(0)]],
                                   constant RootUniform& root [[buffer(2)]],
-                                  device const float2* transform_palette [[buffer(5)]]) {
+                                  device const float4* transform_palette [[buffer(5)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -247,7 +247,7 @@ vertex ShadowVsOut vs_quad_shadow(uint vertex_id [[vertex_id]],
     float2 center = origin + size * 0.5;
 
     ShadowVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p, transform_palette) + root.frame.params.yz), root.frame), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p, transform_palette)) + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;
@@ -279,7 +279,7 @@ vertex ClipVsOut vs_quad_clip_interp(uint vertex_id [[vertex_id]],
                                      uint instance_id [[instance_id]],
                                      device const GpuPrimitive* instances [[buffer(0)]],
                                      constant RootUniform& root [[buffer(2)]],
-                                     device const float2* transform_palette [[buffer(5)]]) {
+                                     device const float4* transform_palette [[buffer(5)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -301,7 +301,7 @@ vertex ClipVsOut vs_quad_clip_interp(uint vertex_id [[vertex_id]],
     float2 center = origin + size * 0.5;
 
     ClipVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p, transform_palette) + root.frame.params.yz), root.frame), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p, transform_palette)) + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.local_px = world_px - center;
     o.center = center;
     o.half_size = size * 0.5;

@@ -42,11 +42,16 @@
    `KYTRIX_MAX_CLIP_DEPTH` 时编码期直接返回 `EngineError::ClipDepthExceeded`（矩形层不占该预算：
    轴对齐矩形 clip 求交合并成一条，无损），shader 不会静默少裁。`uv` 对非图集 kind 写 0 并忽略；
    `color1` 无用途时写 0。
-5. `params1.y` = **`TransformPalette` 槽位**（`0` = 无平移；`k` = 调色板第 `k` 项，见 §7 `transform_palette`）。
+5. `params1.y` = **`TransformPalette` 槽位**（`0` = 无平移且无缩放；`k` = 调色板第 `k` 项，见 §7 `transform_palette`）。
    「布局位置外提」的 chunk 把节点原点从图元里外提到调色板，图元以节点局部原点发射；顶点 shader **按实例**
-   读一次 `transform_palette[params1.y]`（顶点率，不计 per-pixel storage），与 `frame.params.yz` 相加：
-   `world_px + (transform_palette[params1.y] + frame.params.yz)`。槽位 `0` 的调色板项恒 `(0, 0)`，因此
-   未被外提的 chunk 与 `frame.params.yz` 单加一次**逐位等价**（`+0.0` 不改变任何有限值）。
+   读一次 `transform_palette[params1.y]`（顶点率，不计 per-pixel storage；`[f32;4]` = `(tx, ty, sx, sy)`，
+   见 §7），先按**节点局部原点**缩放、再加上平移与 `frame.params.yz`：
+   `world_px * scale + (transform_palette[params1.y].xy + frame.params.yz)`，`scale = transform_palette[params1.y].zw`。
+   槽位 `0` 的调色板项恒 `(0, 0, 1, 1)`，因此未被外提的 chunk 与 `frame.params.yz` 单加一次**逐位等价**
+   （`*1.0` / `+0.0` 不改变任何有限值）。缩放只改屏幕映射：`v_local_px`、`uv`、`clip_rect` 与片元侧
+   `clip_mask` 全部留在**未缩放的烘焙坐标空间**，因此 SDF/圆角/边框/阴影/渐变的 AA 覆盖在屏幕空间恒为
+   1 物理像素宽（`aa_coverage` 用屏幕导数归一），与「按缩放后尺寸重发射」逐像素等价；位置不做取整
+   （缩放轨道不引入新的整像素约束）。
 6. `params1.z` = **`kind + (atlas_page << 8)`**：低 8 位是 §2 的 `kind`，高 8 位是图集页号。shader 分别用
    `((uint)params1.z & 0xFF)` 与 `((uint)params1.z >> 8)` 取回；`atlas_page = 0` 时数值与旧布局一致（`kind`）。
 7. `bounds.zw` 必须 `>= 0` 且有限（编码器保证）；shader 仍取 `max(bounds.zw, 0)` 作为防御性一致。
@@ -247,7 +252,7 @@ return apply_gamma(color * input.alpha);                  // 片元最后一步
 ```hlsl
 o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);  // quad.hlsl
 o.position = float4(to_ndc(world_px + (p.translate + root.frame.params.yz), root.frame), 0.0, 1.0);  // quad.metal
-gl_Position = vec4(to_ndc(world_px + (transform_palette[p.params1.y] + root.frame.params.yz)), 0.0, 1.0);  // quad.vert.glsl
+gl_Position = vec4(to_ndc(apply_transform(world_px, primitive_transform(p)) + root.frame.params.yz), 0.0, 1.0);  // quad.vert.glsl
 ```
 
 三条硬约束：
@@ -262,14 +267,15 @@ gl_Position = vec4(to_ndc(world_px + (transform_palette[p.params1.y] + root.fram
 **`frame.params.yz` 的第二个分量 = 节点位置（P6b④ layout-translate 外提）**
 
 「全部 op 都是 `Quad`/`Image`」的 chunk 把**节点在父坐标系中的位置**从图元里外提到
-`TransformPalette`，图元以节点局部原点发射。槽位**逐实例**存在 `params1.y`（`0` = 无平移），
+`TransformPalette`，图元以节点局部原点发射。槽位**逐实例**存在 `params1.y`（`0` = 无平移无缩放），
 因此一条 draw call 可以覆盖多个节点原点各不相同的 chunk：录制期只把滚动偏移写进
 `frame.params.yz`，节点平移由顶点 shader 从 `transform_palette` 按实例取（调色板出口与
 `ClipPalette` 同口径 = 整物理像素）：
 
 ```
-world_px + (transform_palette[params1.y] + frame.params.yz)   // 物理像素
-frame.params.yz = scroll_offset(op.scroll) + view.offset      // 物理像素
+world_px * transform_palette[params1.y].zw
+       + (transform_palette[params1.y].xy + frame.params.yz)    // 物理像素
+frame.params.yz = scroll_offset(op.scroll) + view.offset        // 物理像素
 ```
 
 约束与逐图元位置烘焙逐条等价：
@@ -323,7 +329,7 @@ API 的硬件实例基址语义**互不相同**：
 | `clips`（48 B 步进）      | SRV `t1`                              | `[[buffer(1)]]`                            | binding 1，std430                         |
 | `glyph_runs`（40 B 步进，P2b） | SRV `t2`（`StructureByteStride=40`） | `device const GpuGlyphRun* [[buffer(3)]]` | binding 2，std430 `readonly buffer` |
 | `glyph_quads`（20 B 步进，P2b） | SRV `t3`（`StructureByteStride=20`） | `device const GpuGlyphQuad* [[buffer(4)]]` | binding 3，std430 `readonly buffer` |
-| `transform_palette`（8 B 步进，P6b-1b） | SRV `t4`（`StructureByteStride=8`） | `device const float2* transform_palette [[buffer(5)]]` | binding 7，std430 `readonly buffer` |
+| `transform_palette`（16 B 步进，P6b-2c） | SRV `t4`（`StructureByteStride=16`） | `device const float4* transform_palette [[buffer(5)]]` | binding 7，std430 `readonly buffer` |
 | `root`（112 B）           | root constants `b0`（28 DWORD）       | `[[buffer(2)]]`                            | push constants `[0, 112)`                 |
 | glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t5`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
 | image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t6`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
@@ -336,8 +342,8 @@ D3D12 的 slot descriptor table 覆盖 `t0..=t4`（5 个 SRV：instances/clips/r
 `BaseShaderRegister = 0`），atlas descriptor table 覆盖 `t5..=t7`（3 个 SRV，`BaseShaderRegister = SLOT_SRVS = 5`），
 layer target 在 `t8`；Vulkan/Metal 按 binding/texture 索引一一对应
 （Metal 的 root uniform 占 `buffer(2)`，glyph run/quad 顺延到 `buffer(3)/(4)`，`transform_palette` 占 `buffer(5)`）。
-`transform_palette` 是**逐实例顶点率**只读数据（`[f32;2]` = 物理像素平移，槽位 0 恒 `(0,0)`）：每帧上传槽位数
-`= #transform + 1`（10k Quad/Image 节点 ≈ 80 KB），**不进 per-pixel storage**，片元着色器不读它。
+`transform_palette` 是**逐实例顶点率**只读数据（`[f32;4]` = `(tx, ty, sx, sy)` 设备平移 + 均匀缩放，槽位 0 恒
+`(0, 0, 1, 1)`）：每帧上传槽位数 `= #transform + 1`（10k Quad/Image 节点 ≈ 160 KB），**不进 per-pixel storage**，片元着色器不读它。
 `AtlasKind` 的 CPU 索引（0/1/2）直接等于该顺序，三端无需额外映射表。
 彩色字形图集的纹理视图**必须**声明为 sRGB（`R8G8B8A8_UNORM_SRGB` / `.rgba8Unorm_srgb` / `R8G8B8A8_SRGB`），
 三个图集共享同一个 sampler；字形与彩色字形图集的页号都来自 `AtlasTile.page`（页 id 全局）。

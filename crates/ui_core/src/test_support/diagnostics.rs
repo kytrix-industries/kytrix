@@ -146,8 +146,8 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
         };
         for index in start..start.saturating_add(len) {
             if let Some(instance) = buffer.instances().get(index as usize) {
-                let translate = palette.slot_translate(instance.params1[1] as u32);
-                instances.push(instance_dump(instance, translate));
+                let transform = palette.slot_transform(instance.params1[1] as u32);
+                instances.push(instance_dump(instance, transform));
             }
         }
     }
@@ -165,15 +165,16 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
     }
 }
 
-fn instance_dump(instance: &GpuPrimitive, translate: [f32; 2]) -> InstanceDump {
+fn instance_dump(instance: &GpuPrimitive, transform: [f32; 4]) -> InstanceDump {
+    let [translate_x, translate_y, scale_x, scale_y] = transform;
     InstanceDump {
         kind: quantize(crate::paint::instance::encoded_kind(instance.params1[2]) as f32),
         atlas_page: quantize(crate::paint::instance::encoded_page(instance.params1[2]) as f32),
         bounds: [
-            instance.bounds[0] + translate[0],
-            instance.bounds[1] + translate[1],
-            instance.bounds[2],
-            instance.bounds[3],
+            instance.bounds[0] * scale_x + translate_x,
+            instance.bounds[1] * scale_y + translate_y,
+            instance.bounds[2] * scale_x,
+            instance.bounds[3] * scale_y,
         ],
         corner_radius: instance.corner_radius,
         color0: instance.color0,
@@ -182,10 +183,10 @@ fn instance_dump(instance: &GpuPrimitive, translate: [f32; 2]) -> InstanceDump {
         clip_index: quantize(instance.params1[0]),
         uv: instance.uv,
         clip_rect: [
-            instance.clip_rect[0] + translate[0],
-            instance.clip_rect[1] + translate[1],
-            instance.clip_rect[2],
-            instance.clip_rect[3],
+            instance.clip_rect[0] * scale_x + translate_x,
+            instance.clip_rect[1] * scale_y + translate_y,
+            instance.clip_rect[2] * scale_x,
+            instance.clip_rect[3] * scale_y,
         ],
     }
 }

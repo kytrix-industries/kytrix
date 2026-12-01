@@ -493,9 +493,30 @@ impl AnimationTarget {
                     )))
                 }
             }
-            Self::Translate(point) | Self::Scale(point) => {
+            Self::Translate(point) => {
                 if point.x.value().is_finite() && point.y.value().is_finite() {
                     Ok(self)
+                } else {
+                    Err(invalid(smol_str::SmolStr::new_static(
+                        "transform components must be finite",
+                    )))
+                }
+            }
+            Self::Scale(point) => {
+                if point.x.value().is_finite() && point.y.value().is_finite() {
+                    if point.x == point.y {
+                        if point.x.value() >= 0.0 {
+                            Ok(self)
+                        } else {
+                            Err(invalid(smol_str::SmolStr::new_static(
+                                "scale must be non-negative",
+                            )))
+                        }
+                    } else {
+                        Err(invalid(smol_str::SmolStr::new_static(
+                            "scale must be uniform on both axes",
+                        )))
+                    }
                 } else {
                     Err(invalid(smol_str::SmolStr::new_static(
                         "transform components must be finite",

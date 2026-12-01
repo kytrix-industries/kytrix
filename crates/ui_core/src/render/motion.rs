@@ -25,6 +25,9 @@ pub(crate) enum MotionBinding {
     Translate {
         slot: u32,
     },
+    Scale {
+        slot: u32,
+    },
 }
 
 impl MotionBinding {
@@ -32,7 +35,7 @@ impl MotionBinding {
     pub(crate) fn effect(&self) -> Option<u32> {
         match self {
             Self::Alpha { effect, .. } => Some(*effect),
-            Self::Translate { .. } => None,
+            Self::Translate { .. } | Self::Scale { .. } => None,
         }
     }
 }
@@ -157,8 +160,12 @@ impl MotionTable {
                 (MotionBinding::Translate { slot }, MotionSample::DevicePair(value)) => {
                     evaluation.translates.push((*slot, value));
                 }
+                (MotionBinding::Scale { slot }, MotionSample::Scalar(value)) => {
+                    evaluation.scales.push((*slot, value));
+                }
                 (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
-                | (MotionBinding::Translate { .. }, MotionSample::Scalar(_)) => {}
+                | (MotionBinding::Translate { .. }, MotionSample::Scalar(_))
+                | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_)) => {}
             }
             evaluation.active |= active;
         }
@@ -170,6 +177,7 @@ impl MotionTable {
 pub(crate) struct MotionEvaluation {
     pub values: SmallVec<[(u32, f32); 4]>,
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
+    pub scales: SmallVec<[(u32, f32); 8]>,
     pub alpha: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
     pub linear_up: SmallVec<[(u32, f32); 8]>,
@@ -186,6 +194,14 @@ impl MotionEvaluation {
     }
 
     #[cfg(test)]
+    pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
+        self.scales
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value)
+    }
+
+    #[cfg(test)]
     pub(crate) fn value_for(&self, effect: u32) -> Option<f32> {
         self.values
             .iter()
@@ -194,7 +210,7 @@ impl MotionEvaluation {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.translates.is_empty()
+        self.values.is_empty() && self.translates.is_empty() && self.scales.is_empty()
     }
 }
 
@@ -241,6 +257,16 @@ mod tests {
         MotionTrack {
             binding: MotionBinding::Translate { slot },
             value: MotionValue::DevicePair { from, to },
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::Linear,
+        }
+    }
+
+    fn scale_track(slot: u32, from: f32, to: f32, start: Instant) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Scale { slot },
+            value: MotionValue::Scalar { from, to },
             start,
             duration: Duration::from_millis(100),
             easing: Easing::Linear,
@@ -333,5 +359,22 @@ mod tests {
         );
         assert!(table.finished_at(start + Duration::from_millis(100)));
         assert!(!table.evaluate(start + Duration::from_millis(100)).active);
+    }
+
+    #[test]
+    fn a_scale_track_evaluates_the_curve_without_touching_the_alpha_report() {
+        let start = Instant::now();
+        let table = MotionTable::new(vec![scale_track(5, 1.0, 2.0, start)], 4);
+        let quarter = table.evaluate(start + Duration::from_millis(25));
+        assert_eq!(
+            quarter.scale_for(5),
+            Some(1.25),
+            "缩放轨道按曲线求值，不做整像素取整"
+        );
+        assert_eq!(quarter.translates.len(), 0, "缩放轨道不得改动平移槽位");
+        assert_eq!(quarter.alpha.len(), 0, "缩放轨道不得改动 α 槽位");
+        assert_eq!(quarter.values.len(), 0, "缩放轨道不得写 α 报告值");
+        assert!(quarter.active);
+        assert!(table.finished_at(start + Duration::from_millis(100)));
     }
 }

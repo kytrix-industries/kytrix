@@ -56,7 +56,9 @@ use crate::{
 
 const UPLOAD_ALIGN: u64 = 256;
 
-const PALETTE_BYTES: usize = 8;
+const PALETTE_BYTES: usize = 16;
+
+const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 const MAX_SUBOPTIMAL_REBUILDS: u32 = 4;
 
@@ -1902,7 +1904,11 @@ impl UploadArena {
                     );
                 }
             } else {
-                std::ptr::write_bytes(base.add(regions.palette as usize), 0, PALETTE_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    PALETTE_IDENTITY.as_ptr().cast::<u8>(),
+                    base.add(regions.palette as usize),
+                    PALETTE_BYTES,
+                );
             }
         }
         if let Some(palette) = palette {
@@ -1962,7 +1968,7 @@ impl UploadSlot {
             quad_capacity,
             clip_capacity,
             palette_capacity,
-            palette_epoch: 0,
+            palette_epoch: u32::MAX,
             regions: UploadRegions {
                 runs: run_offset,
                 quads: quad_offset,

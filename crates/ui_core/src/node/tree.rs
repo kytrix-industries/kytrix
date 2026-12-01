@@ -990,6 +990,13 @@ impl NodeTree {
     pub(crate) fn set_animated_translate(&mut self, node: NodeId, translate: LogicalPoint) -> bool {
         animation::set_translate(self, node, translate)
     }
+    #[must_use]
+    pub(crate) fn animated_scale_at(&self, index: usize) -> f32 {
+        animation::scale_at(self, index)
+    }
+    pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: f32) -> bool {
+        animation::set_scale(self, node, scale)
+    }
     pub(crate) fn note_damage(&mut self, node: NodeId, damage: LogicalRect) -> bool {
         dirty::note_damage(self, node, damage)
     }
@@ -1252,7 +1259,8 @@ impl NodeTree {
                     -offset.x + popup_offset.x,
                     -offset.y + popup_offset.y,
                 ))
-                .translate(self.animated_translate_at(node.index() as usize)),
+                .translate(self.animated_translate_at(node.index() as usize))
+                .scaled_about_origin(self.animated_scale_at(node.index() as usize)),
         )
     }
 

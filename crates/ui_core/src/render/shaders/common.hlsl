@@ -82,7 +82,7 @@ StructuredBuffer<GpuPrimitive> instances : register(t0);
 StructuredBuffer<ClipEntry> clips : register(t1);
 StructuredBuffer<GpuGlyphRun> glyph_runs : register(t2);
 StructuredBuffer<GpuGlyphQuad> glyph_quads : register(t3);
-StructuredBuffer<float2> transform_palette : register(t4);
+StructuredBuffer<float4> transform_palette : register(t4);
 
 Texture2DArray<float>  glyph_atlas : register(t5);
 Texture2DArray<float4> image_atlas : register(t6);
@@ -98,8 +98,12 @@ uint primitive_page(GpuPrimitive p) {
     return (uint)p.params1.z >> KYTRIX_KIND_PAGE_SHIFT;
 }
 
-float2 primitive_translate(GpuPrimitive p) {
+float4 primitive_transform(GpuPrimitive p) {
     return transform_palette[(uint)p.params1.y];
+}
+
+float2 apply_transform(float2 local_px, float4 transform) {
+    return local_px * transform.zw + transform.xy;
 }
 
 

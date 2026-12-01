@@ -665,6 +665,16 @@ point_size_scaled!(LogicalPx);
 
 rect_edges!(LogicalPx);
 
+impl LogicalRect {
+    #[must_use]
+    pub fn scaled_about_origin(self, scale: f32) -> Self {
+        Self {
+            origin: self.origin,
+            size: self.size * scale,
+        }
+    }
+}
+
 point_size!(PhysicalPx);
 
 point_size_scaled!(PhysicalPx);

@@ -50,9 +50,25 @@ fn slot_translate_at(slot: &AnimationSlot, now: Instant) -> Option<LogicalPoint>
     Some(lerp_point(*from, *to, slot.easing.sample(t)))
 }
 
+fn slot_scale_at(slot: &AnimationSlot, now: Instant) -> Option<f32> {
+    let AnimationTrack::Node { target, from, .. } = &slot.track else {
+        return None;
+    };
+    let (AnimationTarget::Scale(to), AnimatedFrom::Scale(from)) = (target, from) else {
+        return None;
+    };
+    let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
+    Some(anim::lerp(*from, to.x.value(), slot.easing.sample(t)))
+}
+
 fn motion_value(window: WindowId, effect: u32) -> Option<f32> {
     let report = crate::render::compositor_thread::compositor().motion_report(window)?;
     report.value_for(effect)
+}
+
+fn motion_scale(window: WindowId, palette_slot: u32) -> Option<f32> {
+    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    report.scale_for(palette_slot)
 }
 
 fn current_motion_value(app: &App, slot: &AnimationSlot) -> Option<f32> {
@@ -61,8 +77,15 @@ fn current_motion_value(app: &App, slot: &AnimationSlot) -> Option<f32> {
         MotionBinding::Alpha { effect, .. } => {
             motion_value(slot.window, *effect).or_else(|| slot_value_at(slot, app.clock))
         }
-        MotionBinding::Translate { .. } => None,
+        MotionBinding::Translate { .. } | MotionBinding::Scale { .. } => None,
     }
+}
+
+fn current_motion_scale(app: &App, slot: &AnimationSlot) -> Option<f32> {
+    let MotionBinding::Scale { slot: palette_slot } = slot.handoff.as_ref()? else {
+        return None;
+    };
+    motion_scale(slot.window, *palette_slot).or_else(|| slot_scale_at(slot, app.clock))
 }
 
 fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
@@ -99,22 +122,27 @@ fn current_motion_translate(app: &App, slot: &AnimationSlot, node: NodeId) -> Op
         .or_else(|| slot_translate_at(slot, app.clock))
 }
 
-fn motion_visual_opacity(app: &App, window: WindowId, node: NodeId) -> Option<f32> {
-    let slot = app.animations.iter().find(|slot| {
+fn node_handoff_slot(app: &App, window: WindowId, node: NodeId) -> Option<&AnimationSlot> {
+    app.animations.iter().find(|slot| {
         slot.window == window
             && slot.handoff.is_some()
             && matches!(&slot.track, AnimationTrack::Node { node: tracked, .. } if *tracked == node)
-    })?;
+    })
+}
+
+fn motion_visual_opacity(app: &App, window: WindowId, node: NodeId) -> Option<f32> {
+    let slot = node_handoff_slot(app, window, node)?;
     current_motion_value(app, slot)
 }
 
 fn motion_visual_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
-    let slot = app.animations.iter().find(|slot| {
-        slot.window == window
-            && slot.handoff.is_some()
-            && matches!(&slot.track, AnimationTrack::Node { node: tracked, .. } if *tracked == node)
-    })?;
+    let slot = node_handoff_slot(app, window, node)?;
     current_motion_translate(app, slot, node)
+}
+
+fn motion_visual_scale(app: &App, window: WindowId, node: NodeId) -> Option<f32> {
+    let slot = node_handoff_slot(app, window, node)?;
+    current_motion_scale(app, slot)
 }
 
 fn translate_device(
@@ -168,6 +196,14 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
                     to: to_device,
                 }
             }
+            (
+                MotionBinding::Scale { .. },
+                AnimationTarget::Scale(to),
+                AnimatedFrom::Scale(from),
+            ) => MotionValue::Scalar {
+                from: *from,
+                to: to.x.value(),
+            },
             _ => continue,
         };
         tracks.push(MotionTrack {
@@ -189,7 +225,8 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
     }
 }
 pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
-    let mut updates: smallvec::SmallVec<[(NodeId, LogicalPoint); 4]> = smallvec::SmallVec::new();
+    let mut translates: smallvec::SmallVec<[(NodeId, LogicalPoint); 4]> = smallvec::SmallVec::new();
+    let mut scales: smallvec::SmallVec<[(NodeId, f32); 4]> = smallvec::SmallVec::new();
     for slot in app.animations.iter() {
         if slot.window != window {
             continue;
@@ -197,19 +234,29 @@ pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
         let AnimationTrack::Node { node, target, .. } = &slot.track else {
             continue;
         };
-        if !matches!(target, AnimationTarget::Translate(_)) {
-            continue;
-        }
-        if let Some(value) = current_motion_translate(app, slot, *node) {
-            updates.push((*node, value));
+        match target {
+            AnimationTarget::Translate(_) => {
+                if let Some(value) = current_motion_translate(app, slot, *node) {
+                    translates.push((*node, value));
+                }
+            }
+            AnimationTarget::Scale(_) => {
+                if let Some(value) = current_motion_scale(app, slot) {
+                    scales.push((*node, value));
+                }
+            }
+            _ => {}
         }
     }
-    if updates.is_empty() {
+    if translates.is_empty() && scales.is_empty() {
         return;
     }
     if let Some(state) = app.windows.get_mut(&window) {
-        for (node, value) in updates {
+        for (node, value) in translates {
             state.tree_mut().set_animated_translate(node, value);
+        }
+        for (node, value) in scales {
+            state.tree_mut().set_animated_scale(node, value);
         }
     }
 }
@@ -258,6 +305,17 @@ fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
                 return;
             };
             let _ = apply_node_target(app, slot.window, *node, AnimationTarget::Translate(value));
+        }
+        AnimationTarget::Scale(_) => {
+            let Some(value) = current_motion_scale(app, slot) else {
+                return;
+            };
+            let _ = apply_node_target(
+                app,
+                slot.window,
+                *node,
+                AnimationTarget::Scale(LogicalPoint::new(px(value), px(value))),
+            );
         }
         _ => return,
     }
@@ -308,6 +366,9 @@ pub(crate) fn sync_compositor_motion(app: &mut App) -> bool {
                     AnimationTarget::Translate(to) => {
                         let _ =
                             apply_node_target(app, window, *node, AnimationTarget::Translate(*to));
+                    }
+                    AnimationTarget::Scale(to) => {
+                        let _ = apply_node_target(app, window, *node, AnimationTarget::Scale(*to));
                     }
                     _ => {}
                 }
@@ -521,16 +582,17 @@ pub(crate) fn animate_node(
         AnimationTarget::Translate(_) => {
             AnimatedFrom::Translate(current_translate(app, window, node))
         }
+        AnimationTarget::Scale(_) => AnimatedFrom::Scale(current_scale(app, window, node)),
         AnimationTarget::Width(_) | AnimationTarget::Height(_) => {
             AnimatedFrom::Length(current_size(tree, node, target))
         }
         AnimationTarget::Padding(_) => AnimatedFrom::Length(current_padding(tree, node)),
         AnimationTarget::Gap(_) => AnimatedFrom::Length(current_gap(tree, node)),
-        AnimationTarget::Scale(_) | AnimationTarget::Rotate(_) | AnimationTarget::Clip(_) => {
+        AnimationTarget::Rotate(_) | AnimationTarget::Clip(_) => {
             return Err(EngineError::AnimationTargetInvalid {
                 node,
                 detail: smol_str::SmolStr::new_static(
-                    "scale, rotation and clip targets need the P6b-2b transform palette channel",
+                    "rotation and clip targets need the P6b-2b transform palette channel",
                 ),
             });
         }
@@ -588,6 +650,15 @@ fn current_translate(app: &App, window: WindowId, node: NodeId) -> LogicalPoint 
         .map_or(LogicalPoint::ZERO, |state| {
             state.tree().animated_translate_at(node.index() as usize)
         })
+}
+
+fn current_scale(app: &App, window: WindowId, node: NodeId) -> f32 {
+    if let Some(value) = motion_visual_scale(app, window, node) {
+        return value;
+    }
+    app.windows.get(&window).map_or(1.0, |state| {
+        state.tree().animated_scale_at(node.index() as usize)
+    })
 }
 
 fn current_fill(tree: &crate::node::tree::NodeTree, node: NodeId) -> Option<Color> {
@@ -655,6 +726,13 @@ fn interpolate(target: AnimationTarget, from: AnimatedFrom, eased: f32) -> Optio
         }
         (AnimationTarget::Translate(to), AnimatedFrom::Translate(from)) => {
             Some(AnimationTarget::Translate(lerp_point(from, to, eased)))
+        }
+        (AnimationTarget::Scale(to), AnimatedFrom::Scale(from)) => {
+            let scale = anim::lerp(from, to.x.value(), eased);
+            Some(AnimationTarget::Scale(LogicalPoint::new(
+                px(scale),
+                px(scale),
+            )))
         }
         (AnimationTarget::Fill(to), AnimatedFrom::Fill(from)) => Some(AnimationTarget::Fill(
             anim::lerp_color(from.unwrap_or(Color::TRANSPARENT), to, eased),
@@ -725,6 +803,35 @@ fn apply_node_target(
             }
             true
         }
+        AnimationTarget::Scale(value) => {
+            let scale = value.x.value();
+            let old = tree.animated_scale_at(node.index() as usize);
+            if old == scale {
+                return true;
+            }
+            let extent = tree.painted_extent(node).map_or_else(
+                || {
+                    tree.get(node)
+                        .map_or(crate::math::LogicalRect::default(), |target| {
+                            target.layout().bounds
+                        })
+                },
+                |extent| extent.layout_bounds(),
+            );
+            tree.set_animated_scale(node, scale);
+            tree.note_damage(
+                node,
+                extent
+                    .scaled_about_origin(old)
+                    .union(extent.scaled_about_origin(scale)),
+            );
+            if tree.chunk_origin(node).is_some() {
+                tree.mark_translate_change(node);
+            } else {
+                tree.mark_paint(node);
+            }
+            true
+        }
         AnimationTarget::Width(value) | AnimationTarget::Height(value) => {
             let Ok(current) = tree.get(node) else {
                 return false;
@@ -756,7 +863,7 @@ fn apply_node_target(
             style.gap(value);
             tree.set_style(node, style).is_ok()
         }
-        AnimationTarget::Scale(_) | AnimationTarget::Rotate(_) | AnimationTarget::Clip(_) => false,
+        AnimationTarget::Rotate(_) | AnimationTarget::Clip(_) => false,
     }
 }
 
@@ -932,6 +1039,7 @@ fn handoff_binding(
     match target {
         AnimationTarget::Opacity(_) => opacity_handoff_binding(app, window, node),
         AnimationTarget::Translate(_) => translate_handoff_binding(app, window, node),
+        AnimationTarget::Scale(_) => scale_handoff_binding(app, window, node),
         _ => None,
     }
 }
@@ -947,7 +1055,7 @@ fn opacity_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<
     tree.chains().motion_binding(effect)
 }
 
-fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
+fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
     let state = app.windows.get(&window)?;
     let tree = state.tree();
     if !matches!(
@@ -970,8 +1078,19 @@ fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Optio
     if tree.chunks.chunk_effect(chunk) != crate::paint::scene::CHUNK_EFFECT_NONE {
         return None;
     }
-    let slot = crate::render::chain::translate_slot(tree.chunks.chunk_translate(chunk))?;
-    Some(MotionBinding::Translate { slot })
+    crate::render::chain::translate_slot(tree.chunks.chunk_translate(chunk))
+}
+
+fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
+    Some(MotionBinding::Translate {
+        slot: palette_transform_slot(app, window, node)?,
+    })
+}
+
+fn scale_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
+    Some(MotionBinding::Scale {
+        slot: palette_transform_slot(app, window, node)?,
+    })
 }
 
 pub(crate) fn sync_clock(app: &mut App) {
@@ -1107,6 +1226,9 @@ mod target_tests {
             AnimationTarget::Opacity(f32::NAN),
             AnimationTarget::Translate(LogicalPoint::new(px(f32::NAN), px(0.0))),
             AnimationTarget::Fill(Color::srgb(f32::INFINITY, 0.0, 0.0, 1.0)),
+            AnimationTarget::Scale(LogicalPoint::new(px(-1.0), px(-1.0))),
+            AnimationTarget::Scale(LogicalPoint::new(px(1.0), px(2.0))),
+            AnimationTarget::Scale(LogicalPoint::new(px(f32::NAN), px(f32::NAN))),
         ] {
             let error = app
                 .app_mut()
@@ -1125,13 +1247,8 @@ mod target_tests {
 
         let error = app
             .app_mut()
-            .animate(
-                window,
-                node,
-                AnimationTarget::Scale(LogicalPoint::new(px(2.0), px(2.0))),
-                spec(),
-            )
-            .expect_err("P4b 之前的 transform 目标必须显式拒绝");
+            .animate(window, node, AnimationTarget::Rotate(0.5), spec())
+            .expect_err("旋转目标仍必须显式拒绝");
         assert!(matches!(error, EngineError::AnimationTargetInvalid { .. }));
     }
 
@@ -1436,7 +1553,7 @@ mod compositor_motion_tests {
     use super::{AnimatedFrom, AnimationTrack};
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing},
-        math::{LogicalRect, px},
+        math::{LogicalPoint, LogicalRect, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{color::Color, scene::CHUNK_EFFECT_NONE, style::PaintSpec},
         render::{
@@ -2388,5 +2505,526 @@ mod compositor_motion_tests {
             crate::math::LogicalPoint::new(px(20.0), px(0.0))
         );
         let _ = node;
+    }
+
+    fn visual_scale(app: &TestApp, node: NodeId) -> f32 {
+        let window = app.window_id();
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .animated_scale_at(node.index() as usize)
+    }
+
+    fn animate_scale(app: &mut TestApp, node: NodeId, to: f32, millis: u64) {
+        let window = app.window_id();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Scale(LogicalPoint::new(px(to), px(to))),
+                AnimationSpec {
+                    duration: Duration::from_millis(millis),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("animate scale");
+    }
+
+    fn reference_scaled_pixels(scale: f32) -> crate::test_support::snapshot::SnapshotImage {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("node");
+        let _ = app.drain().expect("warm frame");
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("settle scale");
+        let _ = app.drain().expect("reference frame");
+        let view = app.app().window(window).expect("window");
+        let surface = view.physical_surface();
+        let dpr = view.device_pixel_ratio();
+        crate::test_support::pixels::render_offscreen(app.app(), view, surface, dpr, &[])
+            .expect("render reference")
+    }
+
+    #[test]
+    fn the_compositor_evaluates_scale_tracks_and_the_ui_goes_idle() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        let hook_calls = Rc::new(Cell::new(0u32));
+        let counted = Rc::clone(&hook_calls);
+        app.app_mut().on_frame(move |_| {
+            counted.set(counted.get() + 1);
+        });
+        app.app_mut().run_frame_hook();
+        let hook_before = hook_calls.get();
+        animate_scale(&mut app, node, 2.0, 2000);
+        assert!(
+            drive_until_handoff(&mut app),
+            "scale 轨道必须交给合成器求值"
+        );
+        let slot = translate_slot_of(&app, node);
+        let ui_scale_at_handoff = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .chains()
+            .palettes()
+            .slot_scale(slot);
+        assert!(
+            (ui_scale_at_handoff - 1.0).abs() < 0.05,
+            "交棒时 UI 权威调色板只应停在最早的一两帧上：{ui_scale_at_handoff}"
+        );
+        let _ = sink.chunked();
+        let frames_at_handoff = sink.frames();
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Idle)),
+            "交棒之后 UI 帧必须是空闲：{outcome:?}"
+        );
+        app.app_mut().run_frame_hook();
+        assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
+        assert!(
+            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            "合成线程必须自己按 vsync 持续出帧（{} -> {}）",
+            frames_at_handoff,
+            sink.frames()
+        );
+        assert!(
+            sink.chunked().is_none(),
+            "缩放动画面不得重传任何 chunk（只改调色板）"
+        );
+        let advanced = sink.palette().expect("动画面必须带调色板");
+        let device = advanced.slot_scale(slot);
+        assert!(
+            device > 1.0 && device < 2.0,
+            "调色板缩放必须沿曲线推进（实际 {device}）"
+        );
+        assert_eq!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .chains()
+                .palettes()
+                .slot_scale(slot),
+            ui_scale_at_handoff,
+            "交棒期间 UI 权威调色板必须冻结（视觉推进全部由合成器完成）"
+        );
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "动画必须收敛到完成"
+        );
+        assert_eq!(
+            crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .expect("report")
+                .scale_for(slot),
+            Some(2.0),
+            "报告终值必须是权威终值"
+        );
+        let completed = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&completed);
+        app.app_mut().on_animation_complete(move |_, _| {
+            observed.set(observed.get() + 1);
+        });
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Committed(_))),
+            "完成通知之后必须跑一帧收敛：{outcome:?}"
+        );
+        assert_eq!(completed.get(), 1, "完成事件只派发一次");
+        assert_eq!(visual_scale(&app, node), 2.0, "收敛后权威缩放必须是终值");
+        assert!(
+            !app.app().needs_continuous_frames(),
+            "收敛之后不得再要求连续帧"
+        );
+    }
+
+    #[test]
+    fn compositor_scale_pixels_match_the_ui_authoritative_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        animate_scale(&mut app, node, 2.0, 4000);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_scale(slot) > 1.3)),
+            "必须先出现中段缩放"
+        );
+        let base = sink.chunked().expect("必须有一帧携带节点 chunk");
+        let surface = sink.surface();
+        let palette = sink.palette().expect("动画面必须带调色板");
+        let scale = palette.slot_scale(slot);
+        assert!(
+            scale > 1.0 && scale < 2.0,
+            "A/B 必须取中段值（实际 {scale}）"
+        );
+        let mut payload = base.payload;
+        payload.set_palette(Some(palette));
+        let motion_pixels =
+            crate::test_support::pixels::render_payload(app.app(), surface, &payload)
+                .expect("render compositor frame");
+        let reference_pixels = reference_scaled_pixels(scale);
+        assert_eq!(
+            motion_pixels.width, reference_pixels.width,
+            "回读尺寸必须一致"
+        );
+        let diff =
+            crate::test_support::pixels::compare_pixels(&motion_pixels, &reference_pixels, &[]);
+        assert_eq!(
+            diff.span, 0,
+            "合成器缩放帧与 UI 权威值帧必须逐像素一致（Δ={} @ {:?}）",
+            diff.span, diff.at
+        );
+        let factor = app
+            .app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio()
+            .factor();
+        app.move_pointer(LogicalPoint::new(px(400.0), px(400.0)));
+        let visual = visual_scale(&app, node);
+        assert!(
+            visual > 1.025,
+            "命中前必须已经从报告同步到视觉缩放（实际 {visual}）"
+        );
+        let far_edge = LogicalPoint::new(px(40.0 * visual - 4.0), px(40.0 * visual - 4.0));
+        assert_eq!(
+            app.probe().hit(far_edge).map(|hit| hit.node),
+            Some(node),
+            "缩放后新增的视觉区域必须命中（点击=视觉）"
+        );
+        let beyond = LogicalPoint::new(px(40.0 * visual + 8.0), px(40.0 * visual + 8.0));
+        assert_ne!(
+            app.probe().hit(beyond).map(|hit| hit.node),
+            Some(node),
+            "视觉包围盒之外不得命中"
+        );
+        let center = LogicalPoint::new(px(20.0 * visual), px(20.0 * visual));
+        assert_eq!(
+            app.probe().hit(center).map(|hit| hit.node),
+            Some(node),
+            "视觉中心必须命中"
+        );
+        let painted = (
+            (20.0 * factor * visual) as u32,
+            (20.0 * factor * visual) as u32,
+        );
+        let clear = ((320.0 * factor) as u32, (320.0 * factor) as u32);
+        let visible = crate::test_support::pixels::pixel(&motion_pixels, painted.0, painted.1);
+        let background = crate::test_support::pixels::pixel(&motion_pixels, clear.0, clear.1);
+        assert_ne!(
+            visible, background,
+            "中段帧必须在视觉位置画出节点（帧不是空的）"
+        );
+        assert_eq!(
+            crate::test_support::pixels::pixel(&motion_pixels, 38, 38),
+            visible,
+            "缩放后新增的视觉区域必须在帧里被填充"
+        );
+    }
+
+    #[test]
+    fn a_scale_down_animation_wins_the_hit_test_over_the_layout_box() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        animate_scale(&mut app, node, 0.5, 4000);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_scale(slot) < 0.8)),
+            "必须先出现中段缩小"
+        );
+        app.move_pointer(LogicalPoint::new(px(400.0), px(400.0)));
+        let visual = visual_scale(&app, node);
+        assert!(
+            visual < 0.8,
+            "命中前必须已经从报告同步到视觉缩放（实际 {visual}）"
+        );
+        let visual_center = LogicalPoint::new(px(20.0 * visual), px(20.0 * visual));
+        assert_eq!(
+            app.probe().hit(visual_center).map(|hit| hit.node),
+            Some(node),
+            "缩小后的视觉中心必须命中"
+        );
+        let layout_only = LogicalPoint::new(px(35.0), px(35.0));
+        assert_ne!(
+            app.probe().hit(layout_only).map(|hit| hit.node),
+            Some(node),
+            "缩小后视觉之外的布局位置不得命中（点击=视觉）"
+        );
+    }
+
+    #[test]
+    fn interrupting_a_scale_track_starts_from_the_reported_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        animate_scale(&mut app, node, 2.0, 4000);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .and_then(|report| report.scale_for(slot))
+                .is_some_and(|value| value > 1.2)),
+            "合成器必须先报告一个中间视觉值"
+        );
+        let reported = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .and_then(|report| report.scale_for(slot))
+            .expect("report");
+        let stale = visual_scale(&app, node);
+        assert!(
+            (stale - reported).abs() > 0.01,
+            "前置条件：报告值已领先 UI 权威快照（tree={stale}, reported={reported}）"
+        );
+        animate_scale(&mut app, node, 1.0, 400);
+        let mut replacement = None;
+        for slot in app.app().animations.iter() {
+            if let AnimationTrack::Node {
+                node: tracked,
+                from: AnimatedFrom::Scale(from),
+                ..
+            } = &slot.track
+                && *tracked == node
+            {
+                replacement = Some(*from);
+            }
+        }
+        let from = replacement.expect("new slot");
+        assert!(
+            (from - reported).abs() < 1e-4,
+            "中断必须从合成器报告的当前视觉值起算（from={from}, reported={reported}）"
+        );
+        let _ = sink;
+    }
+
+    #[test]
+    fn a_dpi_change_during_a_scale_handoff_restarts_from_the_local_curve() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        animate_scale(&mut app, node, 2.0, 4000);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_scale(slot) > 1.1)),
+            "必须先出现中间视觉值"
+        );
+        app.set_dpr(crate::math::DevicePixelRatio::new(2.0).expect("2x"));
+        let _ = app.drain().expect("dpi frame");
+        let expected = app
+            .app()
+            .animations
+            .iter()
+            .find(|slot| slot.window == window)
+            .and_then(|slot| super::slot_scale_at(slot, app.app().clock))
+            .expect("仍有 slot");
+        assert_eq!(
+            visual_scale(&app, node),
+            expected,
+            "DPR 变化必须回落到同曲线本地求值"
+        );
+    }
+
+    #[test]
+    fn a_text_node_scale_animation_falls_back_to_ui_evaluation() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, _node, _sink) = setup();
+        let text = mount_translated_text(&mut app);
+        let _ = app.drain().expect("text frame");
+        animate_scale(&mut app, text, 2.0, 96);
+        drive_frames(&mut app, 6);
+        assert!(
+            app.app().needs_continuous_frames(),
+            "文本 chunk 不得外提给合成器求值（回退 UI 连续出帧）"
+        );
+        let mid = visual_scale(&app, text);
+        assert!(
+            mid > 1.0 && mid < 2.0,
+            "回退路径必须由 UI 逐步求值（实际 {mid}）"
+        );
+        let visual_corner = LogicalPoint::new(px(120.0 * mid - 6.0), px(40.0 * mid - 6.0));
+        assert_eq!(
+            app.probe().hit(visual_corner).map(|hit| hit.node),
+            Some(text),
+            "回退路径的命中必须落在视觉位置（含文本）"
+        );
+        app.advance(Duration::from_millis(110));
+        let _ = app.drain().expect("end frame");
+        assert_eq!(
+            visual_scale(&app, text),
+            2.0,
+            "回退路径必须由 UI 把权威视觉缩放走到终值"
+        );
+        assert!(
+            !app.app().needs_continuous_frames(),
+            "动画结束后不得再要求连续帧"
+        );
+        let layout_only = LogicalPoint::new(px(200.0), px(60.0));
+        assert_eq!(
+            app.probe().hit(layout_only).map(|hit| hit.node),
+            Some(text),
+            "终值视觉包围盒（240×80）之内的位置必须命中"
+        );
+    }
+
+    #[test]
+    fn a_scale_fallback_repaints_incrementally_without_stale_pixels() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(400.0), px(300.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("backdrop");
+        let text = mount_translated_text(&mut app);
+        let _ = app.drain().expect("warm frame");
+        let mut persistent = crate::test_support::pixels::PersistentPixels::new(app.app(), window)
+            .expect("persistent target");
+        assert!(
+            matches!(
+                persistent
+                    .present(app.app(), window)
+                    .expect("first present"),
+                crate::test_support::pixels::PixelFrame::Full(_)
+            ),
+            "首帧必须整帧建立持久目标"
+        );
+        animate_scale(&mut app, text, 2.0, 96);
+        let mut incremental = 0;
+        for step in 0..9 {
+            app.advance(Duration::from_millis(12));
+            let rendered = app.drain().expect("frame").rendered;
+            if !rendered {
+                continue;
+            }
+            let frame = persistent
+                .present(app.app(), window)
+                .expect("present frame");
+            let pixels = match &frame {
+                crate::test_support::pixels::PixelFrame::Incremental { pixels, .. } => {
+                    incremental += 1;
+                    pixels
+                }
+                crate::test_support::pixels::PixelFrame::Full(pixels) => pixels,
+                crate::test_support::pixels::PixelFrame::Idle => continue,
+            };
+            let baseline = app.read_pixels().expect("baseline readback");
+            let diff = crate::test_support::pixels::compare_pixels(&baseline, pixels, &[]);
+            assert!(
+                diff.span <= 1,
+                "回退路径第 {step} 帧的增量像素必须与整帧基线一致：span={} at {:?}",
+                diff.span,
+                diff.at
+            );
+        }
+        assert!(incremental > 0, "回退路径的动画帧必须走增量 damage 通路");
+    }
+
+    #[test]
+    fn a_node_with_children_scale_animation_stays_on_the_ui_path() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, _node, _sink) = setup();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let parent = NodeBuilder::boxed()
+            .style(
+                crate::paint::style_builder::StyleBuilder::new()
+                    .absolute()
+                    .left(px(200.0))
+                    .top(px(200.0))
+                    .size(px(60.0), px(60.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("parent");
+        NodeBuilder::boxed()
+            .style(
+                crate::paint::style_builder::StyleBuilder::new()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .size(px(10.0), px(10.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::BLACK,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                parent,
+            )
+            .expect("child");
+        let _ = app.drain().expect("warm frame");
+        animate_scale(&mut app, parent, 2.0, 100);
+        assert!(
+            app.app_mut()
+                .animations
+                .iter()
+                .all(|slot| slot.handoff.is_none()),
+            "有子节点时子树视觉不在单个 chunk 内 ⇒ 不得交棒"
+        );
+        drive_frames(&mut app, 6);
+        assert!(
+            app.app().needs_continuous_frames(),
+            "有子节点时回退 UI 连续出帧"
+        );
+        let mid = visual_scale(&app, parent);
+        assert!(
+            mid > 1.0 && mid < 2.0,
+            "回退路径必须由 UI 逐步求值（实际 {mid}）"
+        );
+        app.advance(Duration::from_millis(110));
+        let _ = app.drain().expect("end frame");
+        assert_eq!(visual_scale(&app, parent), 2.0);
     }
 }

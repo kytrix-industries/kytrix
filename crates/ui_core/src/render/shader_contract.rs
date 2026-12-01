@@ -370,6 +370,7 @@ pub const MATH_FUNCTIONS: &[&str] = &[
     "clip_mask",
     "glyph_uv_unit",
     "glyph_quad",
+    "apply_transform",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

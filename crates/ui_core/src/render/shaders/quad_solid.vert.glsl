@@ -23,7 +23,7 @@ void main() {
     vec2 world_px = lerp(lo, hi, corner);
     vec2 center = origin + size * 0.5;
 
-    gl_Position = vec4(to_ndc(world_px + (primitive_translate(p) + root.frame.params.yz)), 0.0, 1.0);
+    gl_Position = vec4(to_ndc(apply_transform(world_px, primitive_transform(p)) + root.frame.params.yz), 0.0, 1.0);
     v_local_px = world_px - center;
     v_half_size = size * 0.5;
     v_color = p.color0;

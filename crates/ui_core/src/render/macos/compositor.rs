@@ -56,7 +56,9 @@ const ROOT_UNIFORM_BYTES: usize = 112;
 
 const LAYER_UNIFORM_BYTES: usize = LAYER_UNIFORM_DWORDS as usize * 4;
 
-const PALETTE_BYTES: usize = 8;
+const PALETTE_BYTES: usize = 16;
+
+const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 const TARGET_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 
@@ -978,7 +980,7 @@ impl UploadArena {
                 palette,
                 palette_handle,
                 palette_capacity: 64,
-                palette_epoch: 0,
+                palette_epoch: u32::MAX,
             });
         }
         Ok(Self { slots })
@@ -1055,7 +1057,7 @@ impl UploadArena {
             self.slots[slot].palette = buffer;
             self.slots[slot].palette_handle = handle;
             self.slots[slot].palette_capacity = capacity;
-            self.slots[slot].palette_epoch = 0;
+            self.slots[slot].palette_epoch = u32::MAX;
             queue.retire(sequence, old);
         }
         mirror.prepare(slot, payload);
@@ -1084,9 +1086,9 @@ impl UploadArena {
             self.slots[slot].palette_epoch = palette.epoch();
         } else if palette.is_none() {
             unsafe {
-                std::ptr::write_bytes(
+                std::ptr::copy_nonoverlapping(
+                    PALETTE_IDENTITY.as_ptr().cast::<u8>(),
                     self.slots[slot].palette.contents().as_ptr().cast::<u8>(),
-                    0,
                     PALETTE_BYTES,
                 );
             }

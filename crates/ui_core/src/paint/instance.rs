@@ -2188,6 +2188,18 @@ fn segment_translate(palette: Option<&crate::render::chain::Palettes>, translate
     [x as i32, y as i32]
 }
 
+fn map_bounds(bounds: DeviceRect, scale: f32, shift: [i32; 2]) -> DeviceRect {
+    if scale == 1.0 {
+        return bounds.translate(DevicePoint::new(dp(shift[0]), dp(shift[1])));
+    }
+    DeviceRect::from_edges(
+        dp((bounds.x0.value() as f32 * scale).floor() as i32 + shift[0]),
+        dp((bounds.y0.value() as f32 * scale).floor() as i32 + shift[1]),
+        dp((bounds.x1.value() as f32 * scale).ceil() as i32 + shift[0]),
+        dp((bounds.y1.value() as f32 * scale).ceil() as i32 + shift[1]),
+    )
+}
+
 fn append_segment_ops(
     ops: &mut Vec<FrameOp>,
     geometry: &mut Vec<GeometryDrawGpu>,
@@ -2198,7 +2210,8 @@ fn append_segment_ops(
 ) {
     let mut cursor = segment.start;
     let mut chunk_counted = false;
-    let [shift_x, shift_y] = segment_translate(palette, segment.translate);
+    let shift = segment_translate(palette, segment.translate);
+    let scale = crate::render::chain::chunk_scale(palette, segment.translate);
     for part in &segment.parts {
         match part {
             SegmentPart::Instances {
@@ -2234,9 +2247,7 @@ fn append_segment_ops(
                     chunk_counted = true;
                 }
                 group.len += *len;
-                group.bounds = group
-                    .bounds
-                    .union(bounds.translate(DevicePoint::new(dp(shift_x), dp(shift_y))));
+                group.bounds = group.bounds.union(map_bounds(*bounds, scale, shift));
                 cursor += *len;
             }
             SegmentPart::Glyphs {
@@ -2250,7 +2261,7 @@ fn append_segment_ops(
                 flush_group(ops, group);
                 let run_base = segment.run_start + run_offset;
                 let mut quad = segment.quad_start + quad_offset;
-                let shifted = bounds.translate(DevicePoint::new(dp(shift_x), dp(shift_y)));
+                let shifted = map_bounds(*bounds, scale, shift);
                 for index in 0..*run_len {
                     let run = run_base + index;
                     let count = runs[run as usize].meta[GLYPH_RUN_META_QUAD_COUNT_WORD]
@@ -2274,9 +2285,7 @@ fn append_segment_ops(
                     index,
                     clip_index: part.clip_index,
                     clip_rect: part.clip_rect,
-                    bounds: part
-                        .bounds
-                        .translate(DevicePoint::new(dp(shift_x), dp(shift_y))),
+                    bounds: map_bounds(part.bounds, scale, shift),
                     effect: segment.effect,
                 });
             }

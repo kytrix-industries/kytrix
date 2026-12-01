@@ -81,7 +81,7 @@ layout(std430, set = 0, binding = 1) readonly buffer Clips { ClipEntry clips[]; 
 layout(std430, set = 0, binding = 2) readonly buffer GlyphRuns { GpuGlyphRun glyph_runs[]; };
 layout(std430, set = 0, binding = 3) readonly buffer GlyphQuads { GpuGlyphQuad glyph_quads[]; };
 #ifndef KYTRIX_LAYER_PUSH
-layout(std430, set = 0, binding = 7) readonly buffer TransformPalette { vec2 transform_palette[]; };
+layout(std430, set = 0, binding = 7) readonly buffer TransformPalette { vec4 transform_palette[]; };
 #endif
 #ifndef KYTRIX_LAYER_PUSH
 layout(push_constant) uniform RootPush { FrameUniform frame; GeometryDrawUniform draw; } root;
@@ -104,8 +104,12 @@ uint primitive_page(GpuPrimitive p) {
 }
 
 #ifndef KYTRIX_LAYER_PUSH
-vec2 primitive_translate(GpuPrimitive p) {
+vec4 primitive_transform(GpuPrimitive p) {
     return transform_palette[uint(p.params1.y)];
+}
+
+vec2 apply_transform(vec2 local_px, vec4 transform) {
+    return local_px * transform.zw + transform.xy;
 }
 #endif
 

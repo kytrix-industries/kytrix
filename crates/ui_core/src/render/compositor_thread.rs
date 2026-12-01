@@ -47,6 +47,7 @@ pub(crate) struct MotionReport {
     pub generation: u64,
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
+    pub scales: smallvec::SmallVec<[(u32, f32); 8]>,
 }
 
 impl MotionReport {
@@ -59,6 +60,13 @@ impl MotionReport {
 
     pub(crate) fn translate_for(&self, slot: u32) -> Option<[f32; 2]> {
         self.translates
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value)
+    }
+
+    pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
+        self.scales
             .iter()
             .find(|(index, _)| *index == slot)
             .map(|(_, value)| *value)
@@ -544,6 +552,7 @@ fn tick_motion(
                 generation: composer.motion_generation(),
                 values: frame.values.clone(),
                 translates: frame.translates.clone(),
+                scales: frame.scales.clone(),
             },
         );
         let request = FrameRequest::from_header(frame.header, frame.payload);

@@ -360,6 +360,7 @@ mod tests {
         TransformNode {
             parent: TransformId::NONE,
             translate: LogicalPoint::new(px(x), px(y)),
+            scale: 1.0,
         }
     }
 

@@ -96,8 +96,12 @@ inline uint primitive_page(GpuPrimitive p) {
     return uint(p.params1.z) >> KYTRIX_KIND_PAGE_SHIFT;
 }
 
-inline float2 primitive_translate(GpuPrimitive p, device const float2* transform_palette) {
+inline float4 primitive_transform(GpuPrimitive p, device const float4* transform_palette) {
     return transform_palette[uint(p.params1.y)];
+}
+
+inline float2 apply_transform(float2 local_px, float4 transform) {
+    return local_px * transform.zw + transform.xy;
 }
 
 inline float glyph_uv_unit(uint value) {

@@ -404,6 +404,24 @@ struct PopupScale {
 }
 
 impl PopupScale {
+    fn then(self, inner: Self) -> Self {
+        let factor = self.factor * inner.factor;
+        if (1.0 - factor).abs() <= f32::EPSILON {
+            return self;
+        }
+        let residual = self.pivot.x.value() * (1.0 - self.factor)
+            + inner.pivot.x.value() * self.factor * (1.0 - inner.factor);
+        let residual_y = self.pivot.y.value() * (1.0 - self.factor)
+            + inner.pivot.y.value() * self.factor * (1.0 - inner.factor);
+        Self {
+            factor,
+            pivot: LogicalPoint::new(
+                px(residual / (1.0 - factor)),
+                px(residual_y / (1.0 - factor)),
+            ),
+        }
+    }
+
     fn point(self, point: LogicalPoint) -> LogicalPoint {
         LogicalPoint::new(
             px(self.pivot.x.value() + self.factor * (point.x - self.pivot.x).value()),
@@ -1024,6 +1042,7 @@ fn paint_node_emit(
                             input.slot_offset,
                             clip.covering,
                         );
+                        sync_chunk_scale(context, node, head, total, clip.covering);
                     }
                 }
             }
@@ -1469,6 +1488,42 @@ fn sync_chunk_translate(
     }
     context.tree.set_chunk_origin(node, Some(origin));
     context.tree.set_chunk_offset(node, origin);
+    context.tree.clear_paint(node);
+}
+
+fn sync_chunk_scale(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    head: ChunkId,
+    total: LogicalPoint,
+    clip: Option<DeviceRect>,
+) {
+    let scale = context.tree.animated_scale_at(node.index() as usize);
+    let index = context.tree.chunks.chunk_translate(head);
+    if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
+        return;
+    }
+    let previous = context.tree.chains().scale_at(index).unwrap_or(1.0);
+    if previous == scale {
+        return;
+    }
+    context.tree.chains_mut().set_scale_at(index, scale);
+    if let Some(extent) = context.tree.painted_extent(node) {
+        let bounds = extent.layout_bounds();
+        for value in [previous, scale] {
+            if let Some(painted) = PaintedExtent::new(bounds.scaled_about_origin(value)) {
+                painted.push_damage(context.damage, negate(total), clip);
+            }
+        }
+    }
+    if let Ok(target) = context.tree.get(node) {
+        let damage = target.damage();
+        if !damage.is_empty() {
+            context
+                .damage
+                .push_logical(damage.translate(negate(total)), physical_px(1.0), clip);
+        }
+    }
     context.tree.clear_paint(node);
 }
 
@@ -1995,13 +2050,25 @@ fn rebuild_chunk(
     } else {
         slot_offset
     };
-    let chunk_scale = popup_scale.map(|scale| PopupScale {
-        factor: scale.factor,
-        pivot: LogicalPoint::new(
-            scale.pivot.x + negate(slot_offset).x,
-            scale.pivot.y + negate(slot_offset).y,
-        ),
+    let animated_scale = context.tree.animated_scale_at(node.index() as usize);
+    let bake_scale = (!external_candidate && animated_scale != 1.0).then(|| PopupScale {
+        factor: animated_scale,
+        pivot: LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
     });
+    let chunk_scale = match (
+        popup_scale.map(|scale| PopupScale {
+            factor: scale.factor,
+            pivot: LogicalPoint::new(
+                scale.pivot.x + negate(slot_offset).x,
+                scale.pivot.y + negate(slot_offset).y,
+            ),
+        }),
+        bake_scale,
+    ) {
+        (Some(outer), Some(inner)) => Some(outer.then(inner)),
+        (outer, None) => outer,
+        (None, Some(inner)) => Some(inner),
+    };
     let (damage_shift, layout_extent_shift) = if external_candidate {
         (origin - total, origin)
     } else {
@@ -2056,6 +2123,16 @@ fn rebuild_chunk(
         let delta = offset_between(origin, bake);
         for primitive in &mut context.chunk_scratch {
             shift_primitive(primitive, delta);
+        }
+    }
+    if external_candidate && !external && animated_scale != 1.0 {
+        let scale = PopupScale {
+            factor: animated_scale,
+            pivot: LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
+        };
+        for primitive in &mut context.chunk_scratch {
+            let owned = std::mem::replace(primitive, Primitive::Clip(ClipOp::Pop));
+            *primitive = scale.primitive(owned);
         }
     }
     let chunk_clip_hash = external.then(|| {
@@ -2163,6 +2240,10 @@ fn rebuild_chunk(
                 }
             };
             context.tree.chunks.set_chunk_translate(id, index);
+            context
+                .tree
+                .chains_mut()
+                .set_scale_at(index, animated_scale);
         } else {
             let index = context.tree.chunks.chunk_translate(id);
             if index != crate::paint::scene::CHUNK_TRANSLATE_NONE {

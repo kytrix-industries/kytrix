@@ -83,7 +83,7 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
             palette_handle,
             palette_capacity: 64,
             palette_ptr,
-            palette_epoch: 0,
+            palette_epoch: u32::MAX,
         });
     }
     Ok(UploadArena { slots })
@@ -103,7 +103,9 @@ pub(crate) struct GeometryUploadSlot {
 
 const GEOMETRY_STAGING_INITIAL: u32 = 64 * 1024;
 
-const PALETTE_BYTES: usize = 8;
+const PALETTE_BYTES: usize = 16;
+
+const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl GeometryUploadArena {
     pub(crate) fn new(shared: &SharedGpu) -> Result<Self, EngineError> {
@@ -260,7 +262,7 @@ pub(super) fn write_uploads(
         arena.slots[slot].palette_handle = handle;
         arena.slots[slot].palette_capacity = capacity;
         arena.slots[slot].palette_ptr = pointer;
-        arena.slots[slot].palette_epoch = 0;
+        arena.slots[slot].palette_epoch = u32::MAX;
         stream.retire(sequence, old);
     }
     if let Some(palette) = palette
@@ -276,7 +278,11 @@ pub(super) fn write_uploads(
         arena.slots[slot].palette_epoch = palette.epoch();
     } else if palette.is_none() {
         unsafe {
-            std::ptr::write_bytes(arena.slots[slot].palette_ptr, 0, PALETTE_BYTES);
+            std::ptr::copy_nonoverlapping(
+                PALETTE_IDENTITY.as_ptr().cast::<u8>(),
+                arena.slots[slot].palette_ptr,
+                PALETTE_BYTES,
+            );
         }
     }
 

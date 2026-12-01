@@ -34,7 +34,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6, 1e-6));
 
     VsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p)) + frame.params.yz), 0.0, 1.0);
     o.local_px = world_px - center;
     o.uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance_id + base;
@@ -135,7 +135,7 @@ ClipVsOut vs_quad_clip_interp(uint vertex_id : SV_VertexID, uint instance_id : S
     float2 center = origin + size * 0.5;
 
     ClipVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p)) + frame.params.yz), 0.0, 1.0);
     o.local_px = world_px - center;
     o.center = center;
     o.half_size = size * 0.5;
@@ -187,7 +187,7 @@ SolidVsOut vs_quad_solid(uint vertex_id : SV_VertexID, uint instance_id : SV_Ins
     float2 center = origin + size * 0.5;
 
     SolidVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p)) + frame.params.yz), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.color = p.color0;
@@ -227,7 +227,7 @@ RoundedVsOut vs_quad_rounded(uint vertex_id : SV_VertexID, uint instance_id : SV
     float2 center = origin + size * 0.5;
 
     RoundedVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p)) + frame.params.yz), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;
@@ -278,7 +278,7 @@ ShadowVsOut vs_quad_shadow(uint vertex_id : SV_VertexID, uint instance_id : SV_I
     float2 center = origin + size * 0.5;
 
     ShadowVsOut o;
-    o.position = float4(to_ndc(world_px + (primitive_translate(p) + frame.params.yz)), 0.0, 1.0);
+    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p)) + frame.params.yz), 0.0, 1.0);
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;
