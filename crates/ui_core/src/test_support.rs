@@ -8,5 +8,6 @@ pub mod gui_smoke;
 pub mod pixels;
 pub mod probe;
 pub mod record;
+pub mod reference_raster;
 pub mod script;
 pub mod snapshot;

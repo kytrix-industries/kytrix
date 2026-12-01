@@ -89,6 +89,12 @@ pub enum SnapshotScene {
     Text,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceCoverage {
+    Covered,
+    NonGoal(&'static str),
+}
+
 impl SnapshotScene {
     pub const ALL: [Self; 9] = [
         Self::Shapes,
@@ -101,6 +107,19 @@ impl SnapshotScene {
         Self::ColorEmoji,
         Self::Text,
     ];
+
+    #[must_use]
+    pub fn reference_coverage(self) -> ReferenceCoverage {
+        match self {
+            Self::Shapes | Self::Shadow | Self::Colors | Self::Clip | Self::ClipSubpixel => {
+                ReferenceCoverage::Covered
+            }
+            Self::Gradient => ReferenceCoverage::NonGoal("gradient"),
+            Self::Image => ReferenceCoverage::NonGoal("image"),
+            Self::Text => ReferenceCoverage::NonGoal("text"),
+            Self::ColorEmoji => ReferenceCoverage::NonGoal("color emoji"),
+        }
+    }
 
     #[must_use]
     pub fn token(self) -> &'static str {
@@ -270,6 +289,11 @@ impl Tolerance {
 
     pub const GEOMETRY: Self = Self {
         per_channel: 2,
+        max_mismatch_ppm: 0,
+    };
+
+    pub const ONE_LSB: Self = Self {
+        per_channel: 1,
         max_mismatch_ppm: 0,
     };
 

@@ -75,6 +75,12 @@ name = "snapshot"
 path = "tests/snapshot.rs"
 required-features = ["test-support"]
 
+# P6b-4：参考光栅后端 vs GPU 回读的逐像素等价门禁（Quad/Shadow/Clip）。
+[[test]]
+name = "reference_raster"
+path = "tests/reference_raster.rs"
+required-features = ["test-support"]
+
 # P14：L1 布局/命中的跨模块集成断言（`TestApp` + `Probe`）。
 [[test]]
 name = "layout"

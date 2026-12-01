@@ -1481,6 +1481,7 @@ mod tests {
 
     use super::{has_animations, needs_continuous_frames};
     use crate::{
+        app::App,
         interaction::{AnimatedValue, AnimationSpec, Easing},
         math::{LogicalRect, LogicalSize, px},
         node::builder::NodeBuilder,

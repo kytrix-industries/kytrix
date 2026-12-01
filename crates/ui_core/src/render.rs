@@ -13,6 +13,8 @@ pub(crate) mod geometry_upload;
 pub(crate) mod layer;
 pub(crate) mod motion;
 pub(crate) mod present_evidence;
+#[cfg(feature = "test-support")]
+pub(crate) mod ref_raster;
 pub(crate) mod retire;
 #[cfg(test)]
 mod shader_contract;
