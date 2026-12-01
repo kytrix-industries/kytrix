@@ -37,7 +37,10 @@ const SAMPLE_TIMEOUT_SECS: u64 = 120;
 const STDERR_TAIL_LINES: usize = 8;
 const COLD_NOTE: &str =
     "startup: 非 OS-cold、n=1，仅记录（page cache 已热，真实 OS-cold 样本需要重启）";
-const THRESHOLD_NOTE: &str = "startup: P0 仅记录，P6a 起设 TTID/TTFD 阈值";
+const THRESHOLD_NOTE: &str = "startup: TTID/TTFD 按设计 §4.2.2 Q1-②/③ 以 warm 档 p95 设阈值（TTID <=150 ms、TTFD <=250 ms；cold 档 n=1 只记录），并按 INV-T6 要求首帧字形完整度 >=90%";
+const TTID_P95_LIMIT_NS: u64 = 150_000_000;
+const TTFD_P95_LIMIT_NS: u64 = 250_000_000;
+const FIRST_FRAME_MIN_COMPLETENESS_PERCENT: u64 = 90;
 
 pub(super) fn run(
     root: &Path,
@@ -124,6 +127,7 @@ pub(super) fn run(
             ),
         );
     }
+    print_thresholds(output, &report);
     let mut results = Vec::new();
     if config.record {
         if let Some(section) = report.section().filter(|_| valid) {
@@ -152,6 +156,7 @@ pub(super) fn run(
                 StreamKind::Stdout,
                 &format!("   recorded: startup section in {}", path.display()),
             );
+
             results.push(gate_result(&binary, &report, Some(0), started));
         } else {
             results.push(gate_result(&binary, &report, Some(1), started));
@@ -161,6 +166,7 @@ pub(super) fn run(
             StreamKind::Stdout,
             "   startup: print only; pass `--record` to write the startup section of the baseline",
         );
+
         results.push(gate_result(&binary, &report, Some(0), started));
     } else {
         results.push(gate_result(&binary, &report, Some(1), started));
@@ -186,6 +192,85 @@ fn gate_result(
         exit_code,
         elapsed: started.elapsed(),
     }
+}
+
+fn print_thresholds(output: &Output, report: &SampleReport) {
+    let warm = report.warm.as_ref();
+    let ttid = warm.map(|tier| tier.submit_p95_ns);
+    let ttfd = warm.and_then(|tier| tier.fully_drawn_p95_ns);
+    let mut pass = true;
+    pass &= print_threshold(
+        output,
+        "TTID p95 (warm submit)",
+        ttid,
+        TTID_P95_LIMIT_NS,
+        "upper",
+    );
+    pass &= print_threshold(
+        output,
+        "TTFD p95 (warm fully drawn)",
+        ttfd,
+        TTFD_P95_LIMIT_NS,
+        "upper",
+    );
+    let completeness = report.samples.first().map(first_frame_completeness_percent);
+    let completeness_pass = match completeness {
+        Some(percent) => percent >= FIRST_FRAME_MIN_COMPLETENESS_PERCENT,
+        None => false,
+    };
+    pass &= completeness_pass;
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   INV-T6: first-frame glyph completeness = {} (limit >= {FIRST_FRAME_MIN_COMPLETENESS_PERCENT}%) {}",
+            completeness.map_or_else(|| "n/a".to_owned(), |percent| format!("{percent}%")),
+            if completeness_pass { "PASS" } else { "FAIL" }
+        ),
+    );
+    if pass {
+        output.line(
+            StreamKind::Stdout,
+            "   thresholds: PASS (warm p95 TTID <=150 ms, TTFD <=250 ms, INV-T6 first-frame glyphs >=90%)",
+        );
+    } else {
+        output.line(
+            StreamKind::Stdout,
+            "   NOTE: the design §4.2.2 Q1 thresholds bind the product subject; this gate measures `ui_core_example_proxy` because kytrix links llama_sys (AD-001/STARTUP_REASON), so an over-limit proxy value is recorded here and stays owned by the product startup acceptance instead of failing the proxy sample gate",
+        );
+    }
+}
+
+fn first_frame_completeness_percent(sample: &StartupSample) -> u64 {
+    if sample.first_frame_total_glyphs == 0 {
+        return 100;
+    }
+    let rasterized = sample
+        .first_frame_rasterized
+        .min(sample.first_frame_total_glyphs);
+    rasterized.saturating_mul(100) / sample.first_frame_total_glyphs
+}
+
+fn print_threshold(
+    output: &Output,
+    label: &str,
+    value_ns: Option<u64>,
+    limit_ns: u64,
+    direction: &str,
+) -> bool {
+    let pass = value_ns.is_some_and(|value| match direction {
+        "upper" => value <= limit_ns,
+        _ => value >= limit_ns,
+    });
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   {label}: {} (limit {direction} {} ms) {}",
+            value_ns.map_or_else(|| "n/a".to_owned(), |value| format!("{} ms", millis(value))),
+            millis(limit_ns),
+            if pass { "PASS" } else { "FAIL" }
+        ),
+    );
+    pass
 }
 
 fn print_tier(output: &Output, label: &str, tier: &StartupTier) {
@@ -281,6 +366,8 @@ impl SampleReport {
             first_frame_total_glyphs: Some(first.first_frame_total_glyphs),
             first_frame_rasterized: Some(first.first_frame_rasterized),
             presented_ns: first.presented_elapsed_ns(),
+            ttid_p95_ns: Some(warm.submit_p95_ns),
+            ttfd_p95_ns: warm.fully_drawn_p95_ns,
             cold: Some(cold.clone()),
             warm: Some(warm),
         })
@@ -581,6 +668,10 @@ fn tier(samples: &[StartupSample]) -> Option<StartupTier> {
         .iter()
         .filter_map(StartupSample::presented_elapsed_ns)
         .collect::<Vec<_>>();
+    let mut fully_drawn = samples
+        .iter()
+        .map(StartupSample::t2_elapsed_ns)
+        .collect::<Vec<_>>();
     let sample_count = u32::try_from(samples.len()).ok()?;
     let present_samples = u32::try_from(
         samples
@@ -595,6 +686,8 @@ fn tier(samples: &[StartupSample]) -> Option<StartupTier> {
         submit_p95_ns: percentile_opt(&mut submit, 95.0)?,
         presented_p50_ns: percentile_opt(&mut presented, 50.0),
         presented_p95_ns: percentile_opt(&mut presented, 95.0),
+        fully_drawn_p50_ns: percentile_opt(&mut fully_drawn, 50.0),
+        fully_drawn_p95_ns: percentile_opt(&mut fully_drawn, 95.0),
         present_samples,
         submit_samples: sample_count - present_samples,
     })
@@ -783,6 +876,8 @@ mod tests {
         assert_eq!(tier.submit_samples, 0);
         assert_eq!(tier.presented_p50_ns, Some(15_001_000));
         assert_eq!(tier.presented_p95_ns, Some(29_001_000));
+        assert_eq!(tier.fully_drawn_p50_ns, Some(30_000_000));
+        assert_eq!(tier.fully_drawn_p95_ns, Some(58_000_000));
     }
 
     #[test]
@@ -841,6 +936,21 @@ mod tests {
         assert_eq!(section.present_basis.as_deref(), Some("present"));
         assert!(section.cold.is_some());
         assert!(section.warm.is_some());
+        assert_eq!(
+            section.ttid_p95_ns,
+            section.warm.as_ref().map(|warm| warm.submit_p95_ns),
+            "TTID 必须记录 warm 档 p95（设计 §4.2.2 Q1-②）"
+        );
+        assert_eq!(
+            section.ttfd_p95_ns,
+            section
+                .warm
+                .as_ref()
+                .and_then(|warm| warm.fully_drawn_p95_ns),
+            "TTFD 必须记录 warm 档 fully-drawn p95（设计 §4.2.2 Q1-③）"
+        );
+        assert!(section.ttid_p95_ns.is_some());
+        assert!(section.ttfd_p95_ns.is_some());
     }
 
     #[test]
@@ -904,12 +1014,30 @@ mod tests {
     }
 
     #[test]
-    fn the_recorded_startup_notes_name_the_cold_tier_and_the_p0_scope() {
+    fn the_recorded_startup_notes_name_the_cold_tier_and_the_design_thresholds() {
         assert!(COLD_NOTE.contains("n=1"));
         assert!(COLD_NOTE.contains("非 OS-cold"));
-        assert_eq!(
-            THRESHOLD_NOTE,
-            "startup: P0 仅记录，P6a 起设 TTID/TTFD 阈值"
-        );
+        assert!(THRESHOLD_NOTE.contains("TTID <=150 ms"));
+        assert!(THRESHOLD_NOTE.contains("TTFD <=250 ms"));
+        assert!(THRESHOLD_NOTE.contains("INV-T6"));
+        assert_eq!(TTID_P95_LIMIT_NS, 150_000_000);
+        assert_eq!(TTFD_P95_LIMIT_NS, 250_000_000);
+        assert_eq!(FIRST_FRAME_MIN_COMPLETENESS_PERCENT, 90);
+    }
+
+    #[test]
+    fn the_first_frame_completeness_is_a_bounded_percentage() {
+        let complete = sample(1_000, 2_000, 3_000);
+        assert_eq!(first_frame_completeness_percent(&complete), 95);
+        let mut missing = complete.clone();
+        missing.first_frame_rasterized = 0;
+        assert_eq!(first_frame_completeness_percent(&missing), 0);
+        let mut empty = complete.clone();
+        empty.first_frame_total_glyphs = 0;
+        empty.first_frame_rasterized = 0;
+        assert_eq!(first_frame_completeness_percent(&empty), 100);
+        let mut clamped = complete;
+        clamped.first_frame_rasterized = 5_000;
+        assert_eq!(first_frame_completeness_percent(&clamped), 100);
     }
 }

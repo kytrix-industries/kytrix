@@ -14,7 +14,7 @@ use crate::{
     node::{
         id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
-        tree::{BakedGeometryChunk, NodeKind, NodeTree, PaintNodeState},
+        tree::{BakedGeometryChunk, NodeKind, NodeTree},
     },
     paint::{
         color::Color,
@@ -870,27 +870,29 @@ fn paint_node_emit(
         group = alpha_local != 1.0 && context.mode.is_full();
         (chain, effect, palette, in_layer, alpha)
     };
-    let stamp = state.opacity;
     let effect_index = if palette {
         context.tree.chains().chain_effect_index(chain)
     } else {
         crate::paint::scene::CHUNK_EFFECT_NONE
     };
+    let (node_slot, node_slot_offset) = if state.needs_screen_bake {
+        (0, LogicalPoint::ZERO)
+    } else {
+        (input.slot, input.slot_offset)
+    };
+    let reusable = state.reusable
+        && state.chunk_head.is_none_or(|id| {
+            context.tree.chunks.chunk_scroll(id) == node_slot
+                && context.tree.chunks.get(id).is_some_and(|chunk| {
+                    chunk.chain == chain && chunk.baked_alpha.to_bits() == alpha.to_bits()
+                })
+        });
     if !hidden {
         if context.mode.is_full()
             && let Some(render) = context.tree.render_slots.get_mut(slot.index() as usize)
         {
             render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
         }
-        let (node_slot, node_slot_offset) = if state.needs_screen_bake {
-            (0, LogicalPoint::ZERO)
-        } else {
-            (input.slot, input.slot_offset)
-        };
-        let reusable = state.reusable
-            && state
-                .chunk_head
-                .is_none_or(|id| context.tree.chunks.chunk_scroll(id) == node_slot);
         if group {
             start_group(context, effect, chain, total);
         }
@@ -907,12 +909,11 @@ fn paint_node_emit(
             paint_geometry_node(
                 context,
                 node,
-                &state,
+                reusable,
                 geometry,
                 clip,
                 total,
                 alpha,
-                stamp,
                 chain,
                 popup_scale,
             )?;
@@ -965,7 +966,6 @@ fn paint_node_emit(
                 node_slot_offset,
                 input.boundary,
                 alpha,
-                stamp,
                 chain,
                 popup_scale,
                 effect_index,
@@ -1748,7 +1748,6 @@ fn rebuild_chunk(
     slot_offset: LogicalPoint,
     boundary: usize,
     alpha: f32,
-    stamp: f32,
     chain: ChainId,
     popup_scale: Option<PopupScale>,
     effect: u32,
@@ -1888,7 +1887,6 @@ fn rebuild_chunk(
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
     context.tree.set_chunk_offset(node, bake);
-    context.tree.set_paint_opacity(node, stamp);
     context.tree.set_paint_scale(
         node,
         popup_scale.map_or(1.0, |scale| scale.factor),
@@ -1972,14 +1970,7 @@ fn rebuild_chunk(
             .tree
             .chunks
             .set_structure_epoch(id, context.tree.structure_epoch());
-        context.tree.chunks.set_baked_scale(
-            id,
-            if needs_screen_bake {
-                popup_scale.map_or(1.0, |scale| scale.factor)
-            } else {
-                0.0
-            },
-        );
+        context.tree.chunks.set_baked_alpha(id, alpha);
         if let Ok(target) = context.tree.get(node) {
             context
                 .tree
@@ -2140,12 +2131,11 @@ fn clear_geometry_chunks(
 fn paint_geometry_node(
     context: &mut PaintContext<'_>,
     node: NodeId,
-    state: &PaintNodeState,
+    reusable: bool,
     geometry_id: crate::paint::geometry::GeometryId,
     clip: &ClipContext,
     total: LogicalPoint,
     alpha: f32,
-    stamp: f32,
     chain: ChainId,
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
@@ -2167,7 +2157,7 @@ fn paint_geometry_node(
         geometry_transform,
         bake,
     } = node_state;
-    let node_damage = if state.reusable {
+    let node_damage = if reusable {
         node_damage
     } else {
         let painted = painted_content(context.tree, node, context.scale);
@@ -2193,7 +2183,6 @@ fn paint_geometry_node(
             geometry_transform,
             bake,
         );
-        context.tree.set_paint_opacity(node, stamp);
         context.tree.set_paint_scale(
             node,
             popup_scale.map_or(1.0, |scale| scale.factor),
@@ -2215,7 +2204,7 @@ fn paint_geometry_node(
             .is_some_and(|baked| baked.revision == revision);
         context
             .rebuild_scratch
-            .push(!state.reusable || chunk_missing || !baked_matches);
+            .push(!reusable || chunk_missing || !baked_matches);
     }
     context.tree.resize_baked_geometry_chunks(node, desired);
     let mut painted = LogicalRect::default();
@@ -2322,6 +2311,7 @@ fn paint_geometry_node(
             .chunks
             .set_chunk_geometry(id, Some((geometry_id, chunk as u32)));
         context.tree.chunks.set_chain(id, chain);
+        context.tree.chunks.set_baked_alpha(id, alpha);
         context
             .tree
             .chunks
@@ -2414,7 +2404,6 @@ fn paint_geometry_node(
     context.tree.set_reusable(node);
     context.tree.set_clip_key(node, clip.key());
     context.tree.set_chunk_offset(node, bake);
-    context.tree.set_paint_opacity(node, stamp);
     context.tree.set_paint_scale(
         node,
         popup_scale.map_or(1.0, |scale| scale.factor),
@@ -7807,6 +7796,62 @@ mod tests {
             "几何块 chunk 版本不变（I3；没有写回戳时这里会被重建）"
         );
         assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
+    }
+
+    #[test]
+    fn a_geometry_chunk_rebakes_when_the_baked_alpha_changes() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 60.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let geometry_id = h.geometry.insert(long_geometry(3)).expect("几何");
+        let geometry = NodeBuilder::geometry(geometry_id)
+            .style(fixed_style(30.0, 30.0))
+            .build(&mut h.tree, group)
+            .expect("geometry");
+        layout_all(&mut h.tree);
+        let _ = h.tree.set_style_patch_for_test(
+            group,
+            StylePatch {
+                opacity: Some(0.5),
+                ..StylePatch::default()
+            },
+        );
+        let _ = h.paint();
+        let geometry_color = |h: &Harness| {
+            chunk_primitives(h, geometry)
+                .iter()
+                .find_map(|primitive| match primitive {
+                    Primitive::Geometry(draw) => Some(draw.color),
+                    _ => None,
+                })
+                .expect("几何图元")
+        };
+        assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
+        let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
+        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+
+        let _ = h.tree.set_style_patch_for_test(
+            group,
+            StylePatch {
+                opacity: Some(0.25),
+                ..StylePatch::default()
+            },
+        );
+        let report = h.paint_incremental_work();
+        assert!(
+            report.rebuilt >= 2,
+            "组 α 数值变化必须重发射组根与烘焙进颜色的几何 chunk（实际 {}）",
+            report.rebuilt
+        );
+        assert!(
+            h.scene().chunk_state(chunk).expect("chunk").0 > version,
+            "几何 chunk 的 baked_alpha 变化必须进入复用键"
+        );
+        assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.25));
     }
 
     #[test]

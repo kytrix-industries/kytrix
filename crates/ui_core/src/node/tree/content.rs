@@ -1577,7 +1577,6 @@ pub(crate) fn paint_state(
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
         && tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
         && target.chunk_offset() == effective_bake
-        && target.paint_opacity() == opacity
         && paint_scale_at(tree, index) == paint_scale
         && stored_screen_bounds == current_screen_bounds;
     let clip_bounds = (style.clip == crate::paint::style::Clip::Bounds).then(|| {
@@ -1653,12 +1652,6 @@ pub(crate) fn try_mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
     }
     tree.chains_mut().set_effect_alpha(effect, next);
     dirty::mark_effect_fx(tree, node)
-}
-
-pub(crate) fn set_paint_opacity(tree: &mut NodeTree, node: NodeId, opacity: f32) {
-    if let Some(target) = tree.arena.get_mut(node) {
-        target.set_paint_opacity(opacity);
-    }
 }
 
 pub(crate) fn set_paint_scale(tree: &mut NodeTree, node: NodeId, scale: f32, pivot: LogicalPoint) {

@@ -277,6 +277,8 @@ impl PerfBaseline {
                 first_frame_total_glyphs: None,
                 first_frame_rasterized: None,
                 presented_ns: None,
+                ttid_p95_ns: None,
+                ttfd_p95_ns: None,
                 cold: None,
                 warm: None,
             },
@@ -464,6 +466,8 @@ pub(super) struct StartupSection {
     pub first_frame_total_glyphs: Option<u64>,
     pub first_frame_rasterized: Option<u64>,
     pub presented_ns: Option<u64>,
+    pub ttid_p95_ns: Option<u64>,
+    pub ttfd_p95_ns: Option<u64>,
     pub cold: Option<StartupTier>,
     pub warm: Option<StartupTier>,
 }
@@ -475,6 +479,8 @@ pub(super) struct StartupTier {
     pub submit_p95_ns: u64,
     pub presented_p50_ns: Option<u64>,
     pub presented_p95_ns: Option<u64>,
+    pub fully_drawn_p50_ns: Option<u64>,
+    pub fully_drawn_p95_ns: Option<u64>,
     pub present_samples: u32,
     pub submit_samples: u32,
 }
@@ -606,6 +612,8 @@ mod tests {
             submit_p95_ns: 7_000_000,
             presented_p50_ns: Some(6_100_000),
             presented_p95_ns: Some(7_100_000),
+            fully_drawn_p50_ns: Some(7_500_000),
+            fully_drawn_p95_ns: Some(8_500_000),
             present_samples: 20,
             submit_samples: 10,
         }
@@ -637,6 +645,8 @@ mod tests {
             submit_p95_ns: 8_000_000,
             presented_p50_ns: Some(9_000_000),
             presented_p95_ns: Some(9_000_000),
+            fully_drawn_p50_ns: Some(10_000_000),
+            fully_drawn_p95_ns: Some(10_000_000),
             present_samples: 1,
             submit_samples: 0,
         });

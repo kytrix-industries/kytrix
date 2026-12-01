@@ -612,7 +612,7 @@ App
 |---|---|---|---|
 | **INV-D1** | Node 树是拓扑/布局/内容/交互/a11y 的唯一真源；L2/S1 不含 `parent`/`children` 指针，任何拓扑查询回 L1 | 两份真源 → 静默不一致 | `RenderSlot`/`Chunk` 类型不出现 `NodeId` 字段；代码评审 + 类型系统 |
 | **INV-D2** | L2/S1 只由 paint 阶段写；palette 是 paint 末尾的派生快照；compose/encode 只读 | 合成线程读到半更新状态 | `&mut RenderTable` 只在 paint 入口出现；encode 取 `&RenderTable` + `&Palettes` |
-| **INV-D3** | chunk 内图元坐标在「chunk 局部逻辑空间」；scroll offset、popup offset、组 α **不得**烘焙进图元；**唯一白名单**：`Primitive::Canvas` 与 screen-baked `Geometry`（带 `Chunk.baked_scale`，其父组 scale 变化时强制重发射该 chunk） | 属性动画必须重发射 chunk（回到现状） | `Primitive` 只用 `LogicalPx` 局部坐标类型；编码器断言 `scroll==0 \|\| 图元无偏移`；golden 覆盖「Canvas + popup scale」 |
+| **INV-D3** | chunk 内图元坐标在「chunk 局部逻辑空间」；scroll offset、popup offset、组 α **不得**烘焙进图元；**唯一白名单**：`Primitive::Canvas` 与 screen-baked `Geometry`（设备空间烘焙保留，烘焙 α 记在 `Chunk.baked_alpha`，其父组 scale/α 变化时强制重发射该 chunk） | 属性动画必须重发射 chunk（回到现状） | `Primitive` 只用 `LogicalPx` 局部坐标类型；编码器断言 `scroll==0 \|\| 图元无偏移`；golden 覆盖「Canvas + popup scale」 |
 | **INV-D4** | chunk payload 用 `Arc<[Primitive]>` 跨帧/跨线程共享，任何时刻不存在第二份可变副本；`Chunk`/`Primitive` 必须 `Send + Sync`（`static_assert`） | 回到 `to_vec()` 三份副本（§5.2） | `Chunk.payload` 为 `Arc`；delta 结构体禁止出现 `Vec<Primitive>`；`fn assert_send_sync<T: Send + Sync>()` |
 | **INV-D5** | paint 只处理脏集合；脏集合必须闭合：任何受影响的 chunk 要么在 `dirty_chunks`，要么在其「结构 DFS 覆盖的子树」内 | 残影 / 欠绘制 | 反向门禁（§4.6）：故意漏标一位 → 测试必须红 |
 | **INV-D6** | 结构变化（增删/重排/可见性翻转/成组边界）在**一帧内原子**完成：要么 `force_full`，要么按显式 DFS + `subtree_chunks` 锚点批量处理，并断言 `order`/`chunk` 一致 | order 与 chunk 错位 → 绘制顺序错 | `debug_assert!(order_is_consistent())` + 持久像素门禁 |
@@ -801,12 +801,12 @@ holes: Vec<(u32, u32)>,  // (start, cap) 空洞，供 compact
 |---|---|---|
 | `Node.id`、`Node.parent`、`Node.children: Vec<NodeId>` | `node/tree.rs:182-184` | 槽位即 id；`parent`/`ChildRange` 进 `NodeHot` |
 | `Node.style: Box<Style>`、`style_patch`、`bind_style`、`measure`、`hit_shape`、`layout_override`、`focus`、`paint`、`content_offset`、`text_bind`、`text_measured_size`、`text_content_width`、`damage`、`lanes`、`deps`、`reads`、`dirty`、`interaction`、`lane_offset` | `node/tree.rs:181-211` | `NodeHot`（dirty/chain/layout/local）+ `NodeCold`（其余） |
-| `Node.paint_opacity` | `node/tree.rs:210` | **`EffectNode.alpha_local` —— 字段删除时点 = P6a**（P6a 的三端对齐之后，唯一真源 §5.2 P4b/P6a + §7-Q9）。P4b 的 4b-2 只删除 **Windows 渲染路径**上对它的使用；mac/Linux 由 `Capabilities::layer_pass == false` 继续用它走现状逐图元 α（语义完整、动画继续）。4b-1 脚手架 PR 两平台都保留该字段与现状语义 |
+| `Node.paint_opacity` | `node/tree.rs:210` | **P6a-3b 已删除**：palette chunk 的 α 只经 `EffectNode`/palette（chunk 图元恒按 α=1 发射）；screen-baked chunk 的烘焙 α 记在 `Chunk.baked_alpha` 作为 chunk 内容键（复用判据 = `chunk.chain` + `chunk.baked_alpha`），不再回写 `Node` |
 | `layout_cache: ahash::HashMap<NodeId, taffy::Cache>` | `node/tree.rs:433` | `Vec<taffy::Cache>` |
-| `baked_screen_bounds` | `node/tree.rs:438` | **不新增字段**：由 `Chunk.baked_scale × Chunk.bounds_local` 推导（仅 `flags.ScreenBaked` 的 chunk 有效）；若实测需要旧值参与 damage，则在 `removed_chunks` 快照里带一份 `LogicalRect`，不放进 `Chunk` |
+| `baked_screen_bounds` | `node/tree.rs:438` | **保留侧表**（P6a-3b 现状）：screen-baked chunk 的旧设备 bounds 参与 damage/reuse；不放进 `Chunk` |
 | `painted_extents` | `node/tree.rs:439` | `Chunk.painted_bounds_local`（paint 写，含阴影/AA 外扩） |
 | `popup_transforms` | `node/tree.rs:440` | 三拆分：`PopupFx{opacity,scale}` → S1（`EffectNode`/`TransformNode`；**`opacity` 不是直接写 `alpha_local`，而是 `alpha_local` 的一个因子**，与 `StylePatch.opacity` 相乘，见 §3.3.1）；`PopupHit{offset,blocked}` → L1（`NodeHot.flags` + `NodeInteraction`）；`pivot` → L1（settle 状态） |
-| `paint_scales` | `node/tree.rs`（13 侧表之一） | `Chunk.baked_scale` |
+| `paint_scales` | `node/tree.rs`（13 侧表之一） | **保留侧表**（P6a-3b 现状：scale/pivot 是 chunk 复用键）；烘焙 α 由 `Chunk.baked_alpha` 承担 |
 | `scroll_slot_of` | 同上 | **`Chain.scroll: ScrollId`** |
 | `Primitive::Clip(ClipOp)` 与 push/pop 栈 | `paint/primitive.rs:14-24`（9 变体之一） | **删除**：clip 改 `ClipPalette` + `ClipNode` 平表（§3.2.3、§3.3.4）；`rg` 断言见 §3.7.4 |
 | `Node.lanes` 的 `SmallVec<[LaneId;2]>` | `node/tree.rs:204` | `RenderSlot.chunk_head` + `Chunk.next` |
@@ -852,7 +852,7 @@ struct Chunk {                                    // 104 B
     next: ChunkId,                                 // 8   同节点多 chunk 链
     bounds_local: LogicalRect,                     // 16  内容包围盒（chunk 局部）
     painted_bounds_local: LogicalRect,             // 16  含阴影/AA 外扩的包围盒（damage 用）
-    baked_scale: f32,                              // 4   screen-baked 专用（Canvas/Geometry），0 = 未烘焙
+    baked_alpha: f32,                              // 4   烘焙进图元颜色的 α（palette chunk 恒 1.0；screen-baked chunk 参与复用键）
     flags: u32,                                    // 4   ScreenBaked / ClipBaked / HasGlyphs / Reusable…
 }
 ```
@@ -864,7 +864,7 @@ struct Chunk {                                    // 104 B
 3. **代际 id**：`ChunkId = {index: u32, generation: u32}`，释放后槽位延迟 ≥3 帧（`MAX_FRAMES_IN_FLIGHT`）复用且 generation +1；`SceneDelta.absorb` 必须做**代际校验 + 按 slot 的 O(n+m) 合并**（§3.6.2），杜绝「旧 delta 配新 buffer」。
 4. **不可变**：`payload` 一旦发布不再修改；内容变化 = 新 `Arc` + `version+1`。这让「上一帧 chunk 列表」天然可保留（Blink 的 display item cache / subsequence cache 语义，`research-web.md` §7 第 1 条）。
 5. **`glyph_atlas_epoch` 只对含字形的 chunk 生效**：`GlyphQuad` 的 `page/uv` 只在同一图集世代内有效；**仅当 `flags.HasGlyphs` 时**才比较 `Chunk.glyph_atlas_epoch != App.atlas_epoch` ⇒ 该 chunk 进 `dirty_chunks`（发射时重解析 UV）。非文本 chunk 的该字段恒为 0、**不参与比较** ⇒ 一次页表换代只重发射「含字形的 chunk」（由 `text_nodes` 索引扇出），不会让 10k 个非文本 chunk 全部过期。**E17 的规模写死为「10k chunk 中 1k 文本」**（§4.2.1），并带两条子断言：① 该帧进 `dirty_chunks` 的**恰好是那 1k 个 `HasGlyphs` chunk**；② **9k 个非文本 chunk 不进 `dirty_chunks`**（`dirty_chunks.len() == 1000`）。
-6. **screen-baked 白名单**：`Primitive::Canvas` 与 `GeometryDraw`（`paint/pass.rs:574,874,958` 按设备 scale+偏移烘焙）保留烘焙，但必须写 `flags.ScreenBaked` + `baked_scale`；其**祖先组的 scale 变化**不走 palette 快通道，而是强制重发射该 chunk（§3.2.4）。
+6. **screen-baked 白名单**：`Primitive::Canvas` 与 `GeometryDraw`（`paint/pass.rs:574,874,958` 按设备 scale+偏移烘焙）保留烘焙，但必须写 `flags.ScreenBaked` + `Chunk.baked_alpha`（图元颜色里实际乘过的 α，palette chunk 恒 1.0）；chunk 复用键 = `chunk.chain` + `chunk.baked_alpha` + `paint_scales` 侧表，其**祖先组的 scale/α 变化**不走 palette 快通道，而是强制重发射该 chunk（§3.2.4）。
 
 ### 3.2.3 属性链：Transform / Clip / Effect / Scroll + Chain + 调色板
 

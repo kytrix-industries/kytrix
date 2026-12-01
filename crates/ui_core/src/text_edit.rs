@@ -1416,6 +1416,11 @@ impl EditableText {
         self.apply_edit(range, inserted, kind, AfterEdit::CollapsedAtRaw(caret))
     }
 
+    fn commit_pending_composition(&mut self) -> Option<bool> {
+        let fragment = self.composition.as_ref()?.text.clone();
+        self.composition_commit(&fragment, None)
+    }
+
     fn cancel_composition(&mut self) -> Option<bool> {
         let display_changed = self.drop_composition()?;
         self.bump_generation();
@@ -3356,11 +3361,36 @@ fn ime_cursor_request(app: &App, window: WindowId, node: NodeId) -> Option<(Node
     Some((node, byte_index))
 }
 
-pub(crate) fn cancel_composition_on_focus_loss(app: &mut App, window: WindowId) {
+pub(crate) fn commit_composition_on_focus_loss(app: &mut App, window: WindowId) {
     let Some(node) = app.focus(window).node else {
         return;
     };
-    let _ = cancel_composition(app, window, node);
+    let _ = commit_pending_composition(app, window, node);
+}
+
+fn commit_pending_composition(
+    app: &mut App,
+    window: WindowId,
+    node: NodeId,
+) -> Result<bool, EngineError> {
+    let result = {
+        let target = app
+            .window_mut(window)
+            .ok_or(EngineError::UnknownWindow { window })?;
+        let tree = target.tree_mut();
+        validate_node(tree, window, node)?;
+        let Some(editable) = tree.editable_mut(node) else {
+            return Err(EngineError::TextEditNotAvailable { node });
+        };
+        match editable.commit_pending_composition() {
+            Some(display_changed) => CommitResult::changed(
+                display_changed.then(|| SmolStr::new(editable.display_text())),
+                editable.spec().text_style.clone(),
+            ),
+            None => CommitResult::none(),
+        }
+    };
+    commit_result(app, window, node, result)
 }
 
 pub(crate) fn handle_text(app: &mut App, window: WindowId, text: &str) -> bool {

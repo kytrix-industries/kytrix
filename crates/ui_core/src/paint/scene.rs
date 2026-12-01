@@ -203,7 +203,7 @@ pub struct Chunk {
     pub next: ChunkId,
     pub bounds_local: LogicalRect,
     pub painted_bounds_local: LogicalRect,
-    pub baked_scale: f32,
+    pub baked_alpha: f32,
     pub flags: u32,
 }
 
@@ -222,7 +222,7 @@ impl Default for Chunk {
             next: ChunkId::NONE,
             bounds_local: LogicalRect::default(),
             painted_bounds_local: LogicalRect::default(),
-            baked_scale: 0.0,
+            baked_alpha: 1.0,
             flags: 0,
         }
     }
@@ -401,9 +401,9 @@ impl ChunkStore {
         }
     }
 
-    pub(crate) fn set_baked_scale(&mut self, id: ChunkId, scale: f32) {
+    pub(crate) fn set_baked_alpha(&mut self, id: ChunkId, alpha: f32) {
         if let Some(chunk) = self.get_mut(id) {
-            chunk.baked_scale = scale;
+            chunk.baked_alpha = alpha;
         }
     }
 

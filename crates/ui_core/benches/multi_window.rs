@@ -637,7 +637,7 @@ fn w3(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         ),
     );
     println!(
-        "# W3 NOTE: IME 组合态跨窗口 commit（A 组合态 → 焦点移 B 时提交并启用 B 的 IME）在本包未实现，属 P6a a11y/IME 三行；damage 不跨窗与 run_frame_hook 每泵一次由 src/app/multi_window_tests.rs 守护"
+        "# W3 NOTE: IME 组合态跨窗 commit 已实现（src/text_edit.rs 的 commit_composition_on_focus_loss：A 组合中切 B ⇒ A 提交 preedit 且文本/caret 一致、B 启用 IME），由 src/app/text_edit_tests.rs 的 w3_ime_composition_commits_and_the_ime_follows_the_focused_window 守护；damage 不跨窗与 run_frame_hook 每泵一次由 src/app/multi_window_tests.rs 守护；A 的端到端 S3（真实 present）不在本 bench 的 CPU 口径内，属 input_present_latency 的 NOTE"
     );
 }
 

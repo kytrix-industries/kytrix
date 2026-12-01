@@ -895,7 +895,7 @@ pub(crate) fn click_count(
 pub(crate) fn on_window_focus_lost(app: &mut App, window: WindowId) {
     app.held_keys.remove(&window);
     app.consumed_keys.remove(&window);
-    crate::text_edit::cancel_composition_on_focus_loss(app, window);
+    crate::text_edit::commit_composition_on_focus_loss(app, window);
     crate::popup::dismiss::window_deactivated(app, window);
     scroll::clear_scroll_session(app, window);
     if app

@@ -227,7 +227,7 @@ return apply_gamma(color * input.alpha);                  // 片元最后一步
 | 语义 | premultiplied 颜色的**全部 4 个通道**各乘一次；不得只乘 `color0`（边框/渐变/阴影/图片调制都在同一 premultiplied 颜色里） |
 | 施加点 | 顶点写入 + 片元最后一步（`clip_mask` 之后、`apply_gamma` 之内）；**位置不变**（不参与 `to_ndc`、不参与 `local_px`、不参与 clip 判定） |
 | 默认值 | `RootUniform::frame` 恒写 1.0 ⇒ 无组 / 非 Windows 端（逐图元烘焙 α）的像素与引入该通道前逐字节一致 |
-| 与烘焙的关系 | 同一 α 只施加一次：`layer_pass == true` 的 chunk 发射期不再把 α 乘进图元颜色，α 只经本通道；`layer_pass == false` 的端仍按现状烘焙，本通道恒 1.0 |
+| 与烘焙的关系 | 同一 α 只施加一次：palette chunk（`EffectNode` 带 `EFFECT_FLAG_LAYER_PASS`）发射期不再把 α 乘进图元颜色，α 只经本通道；screen-baked chunk（`flags.ScreenBaked`：Canvas/GeometryDraw 的设备空间烘焙）仍按现状把 α 烘焙进图元颜色，本通道恒 1.0。三端同一条规则（P6a 已删除 `Capabilities::layer_pass` 平台轴） |
 | 模板 | 三端同一条链：`draw.clip.w` → flat 插值器 → 片元末尾乘一次；`flat`/`nointerpolation` 保证插值不改值 |
 
 

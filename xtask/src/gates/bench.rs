@@ -4052,6 +4052,8 @@ mod tests {
             submit_p95_ns: 7_000_000,
             presented_p50_ns: Some(6_100_000),
             presented_p95_ns: Some(7_100_000),
+            fully_drawn_p50_ns: Some(7_500_000),
+            fully_drawn_p95_ns: Some(8_500_000),
             present_samples: samples,
             submit_samples: 0,
         }
@@ -4070,6 +4072,8 @@ mod tests {
             first_frame_total_glyphs: Some(2_000),
             first_frame_rasterized: Some(1_900),
             presented_ns: Some(9_000_000),
+            ttid_p95_ns: Some(7_000_000),
+            ttfd_p95_ns: Some(8_500_000),
             cold: Some(startup_tier(1)),
             warm: Some(startup_tier(30)),
         }

@@ -3690,7 +3690,7 @@ fn switching_focus_between_editables_cancels_the_first_composition() {
 }
 
 #[test]
-fn window_focus_loss_cancels_the_composition() {
+fn window_focus_loss_commits_the_composition() {
     let (_rt, mut app, window) = new_app();
     let node = mount_editable(
         &mut app,
@@ -3710,8 +3710,94 @@ fn window_focus_loss_cancels_the_composition() {
     app.dispatch(window, Event::WindowFocusChanged { active: false });
     let snapshot = snapshot_of(&app, window, node);
     assert!(!snapshot.composing);
-    assert_eq!(display_mirror(&app, window, node), "abcd");
-    assert_eq!(snapshot.selection.range(), 4..4, "组合起点在文本末尾");
+    assert_eq!(
+        display_mirror(&app, window, node),
+        "abcdni",
+        "焦点转移必须提交组合文本而不是丢弃"
+    );
+    assert_eq!(text_of(&app, window, node), "abcdni");
+    assert_eq!(
+        snapshot.selection.range(),
+        6..6,
+        "caret 必须与提交后的文本一致"
+    );
+    assert!(composition_of(&app, window, node).is_none());
+}
+
+#[test]
+fn w3_ime_composition_commits_and_the_ime_follows_the_focused_window() {
+    let (_rt, mut app, window_a) = new_app();
+    let window_b = app.create_window(WindowOptions::default());
+    let node_a = mount_editable(
+        &mut app,
+        window_a,
+        spec(TextStylePatch::new(px(16.0)), false),
+        None,
+        "abcd",
+    );
+    let node_b = mount_editable(
+        &mut app,
+        window_b,
+        spec(TextStylePatch::new(px(16.0)), false),
+        None,
+        "wxyz",
+    );
+    frame(&mut app, window_b);
+    frame(&mut app, window_a);
+    assert!(preedit(
+        &mut app,
+        window_a,
+        "ni",
+        None,
+        smallvec::SmallVec::new(),
+        None,
+    ));
+    assert!(snapshot_of(&app, window_a, node_a).composing);
+    assert_eq!(
+        app.window(window_a).expect("A").ime_cursor_node(),
+        Some(node_a),
+        "组合期 A 持有 IME 光标请求"
+    );
+
+    app.window_focus_gained(window_b);
+    app.window_focus_lost(window_a);
+
+    let snapshot_a = snapshot_of(&app, window_a, node_a);
+    assert!(!snapshot_a.composing, "切窗必须结束 A 的组合态");
+    assert_eq!(display_mirror(&app, window_a, node_a), "abcdni");
+    assert_eq!(text_of(&app, window_a, node_a), "abcdni");
+    assert_eq!(
+        snapshot_a.selection.range(),
+        6..6,
+        "A 提交后的 caret 必须与文本一致"
+    );
+    assert_eq!(
+        app.window(window_a).expect("A").ime_cursor_node(),
+        None,
+        "A 失焦后必须清掉 IME 光标请求"
+    );
+
+    assert_eq!(
+        app.focus(window_b).node,
+        Some(node_b),
+        "B 的输入框必须保持焦点（每窗口一份焦点）"
+    );
+    assert!(app.ime_enabled(window_b), "B 必须启用 IME");
+    frame(&mut app, window_b);
+    assert_eq!(
+        app.window(window_b).expect("B").ime_cursor_node(),
+        Some(node_b),
+        "B 的聚焦输入框必须启用 IME 光标请求"
+    );
+    assert!(
+        app.ime_cursor_area(window_b).expect("B 窗口存在").is_some(),
+        "B 必须提交 IME 光标区"
+    );
+    assert_eq!(
+        app.ime_cursor_area(window_a).expect("A 窗口存在"),
+        None,
+        "A 的 IME 光标区不得残留"
+    );
 }
 
 #[test]

@@ -302,7 +302,6 @@ struct NodeAux {
     deps: Option<Box<SmallVec<[SignalId; 8]>>>,
     interaction: Option<Box<NodeInteraction>>,
     chunk_offset: LogicalPoint,
-    paint_opacity: f32,
 }
 
 impl Default for NodeAux {
@@ -324,7 +323,6 @@ impl Default for NodeAux {
             deps: None,
             interaction: None,
             chunk_offset: LogicalPoint::ZERO,
-            paint_opacity: 1.0,
         }
     }
 }
@@ -400,7 +398,6 @@ impl fmt::Debug for Node {
             .field("dirty", &self.dirty)
             .field("interaction", &self.interaction())
             .field("chunk_offset", &self.chunk_offset())
-            .field("paint_opacity", &self.paint_opacity())
             .finish()
     }
 }
@@ -713,18 +710,6 @@ impl Node {
             return;
         }
         self.aux_mut().chunk_offset = offset;
-    }
-
-    #[must_use]
-    pub(crate) fn paint_opacity(&self) -> f32 {
-        self.aux().map_or(1.0, |aux| aux.paint_opacity)
-    }
-
-    pub(crate) fn set_paint_opacity(&mut self, opacity: f32) {
-        if opacity == 1.0 && self.aux().is_none() {
-            return;
-        }
-        self.aux_mut().paint_opacity = opacity;
     }
 
     fn accumulate_damage(&mut self) {
@@ -2115,9 +2100,6 @@ impl NodeTree {
     #[cfg(test)]
     pub(crate) fn clip_key(&self, node: NodeId) -> Option<(u8, Option<DeviceRect>)> {
         content::clip_key(self, node)
-    }
-    pub(crate) fn set_paint_opacity(&mut self, node: NodeId, opacity: f32) {
-        content::set_paint_opacity(self, node, opacity)
     }
     pub(crate) fn set_paint_scale(&mut self, node: NodeId, scale: f32, pivot: LogicalPoint) {
         content::set_paint_scale(self, node, scale, pivot)
