@@ -21,6 +21,8 @@ use crate::{
 
 pub(crate) const COMPOSITOR_THREAD_NAME: &str = "kytrix-compositor";
 
+pub(crate) const MOTION_FRAME_INTERVAL: Duration = Duration::from_micros(8_333);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CompositorCounters {
     pub frames: u64,
@@ -29,6 +31,7 @@ pub(crate) struct CompositorCounters {
     pub reused_segments: usize,
     pub inbox_latency: Duration,
     pub encode: Duration,
+    pub motion_frames: u64,
 }
 
 impl CompositorCounters {
@@ -38,9 +41,31 @@ impl CompositorCounters {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct MotionReport {
+    pub done: bool,
+    pub generation: u64,
+    pub values: smallvec::SmallVec<[(u32, f32); 4]>,
+}
+
+impl MotionReport {
+    pub(crate) fn value_for(&self, effect: u32) -> Option<f32> {
+        self.values
+            .iter()
+            .find(|(index, _)| *index == effect)
+            .map(|(_, value)| *value)
+    }
+}
+
 pub(crate) struct CompositorInbox {
     state: Mutex<InboxState>,
     condvar: Condvar,
+}
+
+pub(crate) enum InboxWait {
+    Batch(Vec<(WindowId, SceneDelta)>),
+    Timeout,
+    Closed,
 }
 
 struct InboxState {
@@ -87,19 +112,43 @@ impl CompositorInbox {
         Some(covered)
     }
 
-    pub(crate) fn take_blocking(&self) -> Option<Vec<(WindowId, SceneDelta)>> {
+    pub(crate) fn take_until(&self, deadline: Option<Instant>) -> InboxWait {
         let mut state = self.lock();
         loop {
             if state.closed {
-                return None;
+                return InboxWait::Closed;
             }
             if !state.pending.is_empty() {
-                return Some(std::mem::take(&mut state.pending));
+                return InboxWait::Batch(std::mem::take(&mut state.pending));
             }
-            state = self
-                .condvar
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = match deadline {
+                None => self
+                    .condvar
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return InboxWait::Timeout;
+                    }
+                    let (guard, outcome) = self
+                        .condvar
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if outcome.timed_out() && guard.pending.is_empty() {
+                        return InboxWait::Timeout;
+                    }
+                    guard
+                }
+            };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_blocking(&self) -> Option<Vec<(WindowId, SceneDelta)>> {
+        match self.take_until(None) {
+            InboxWait::Batch(batch) => Some(batch),
+            InboxWait::Timeout | InboxWait::Closed => None,
         }
     }
 
@@ -134,15 +183,14 @@ struct CompositorShared {
     counters: Mutex<CompositorCounters>,
     error: Mutex<Option<EngineError>>,
     running: AtomicBool,
+    reports: Mutex<ahash::HashMap<WindowId, MotionReport>>,
+    completed: Mutex<Vec<WindowId>>,
+    waker: Mutex<Option<Arc<crate::platform::dispatcher::Dispatcher>>>,
 }
 
 impl CompositorShared {
     fn lock_sinks(&self) -> MutexGuard<'_, ahash::HashMap<WindowId, Arc<dyn FrameSink>>> {
         self.sinks.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn take_batch(&self) -> Option<Vec<(WindowId, SceneDelta)>> {
-        self.inbox.take_blocking()
     }
 
     fn publish_frame(&self, window: WindowId, request: FrameRequest) -> bool {
@@ -161,6 +209,49 @@ impl CompositorShared {
         counters.reused_segments = stats.reused_segments;
         counters.inbox_latency = inbox_latency;
         counters.encode = encode;
+    }
+
+    fn note_motion_frame(&self) {
+        let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        counters.motion_frames = counters.motion_frames.saturating_add(1);
+    }
+
+    fn store_report(&self, window: WindowId, report: MotionReport) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(window, report);
+    }
+
+    fn complete_motion(&self, window: WindowId) {
+        let mut completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !completed.contains(&window) {
+            completed.push(window);
+        }
+        drop(completed);
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn forget_window(&self, window: WindowId) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&window);
+        self.completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id| *id != window);
     }
 
     fn take_error(&self) -> Option<EngineError> {
@@ -193,12 +284,52 @@ impl CompositorHandle {
                 counters: Mutex::new(CompositorCounters::default()),
                 error: Mutex::new(None),
                 running: AtomicBool::new(false),
+                reports: Mutex::new(ahash::HashMap::default()),
+                completed: Mutex::new(Vec::new()),
+                waker: Mutex::new(None),
             }),
         }
     }
 
+    pub(crate) fn set_waker(&self, waker: Arc<crate::platform::dispatcher::Dispatcher>) {
+        *self
+            .shared
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
+
+    pub(crate) fn motion_report(&self, window: WindowId) -> Option<MotionReport> {
+        self.shared
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&window)
+            .cloned()
+    }
+
+    pub(crate) fn clear_motion_report(&self, window: WindowId) {
+        self.shared
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&window);
+    }
+
+    pub(crate) fn take_motion_completion(&self) -> bool {
+        let mut completed = self
+            .shared
+            .completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let any = !completed.is_empty();
+        completed.clear();
+        any
+    }
+
     pub(crate) fn register(self: &Arc<Self>, window: WindowId, sink: Arc<dyn FrameSink>) {
         self.shared.lock_sinks().insert(window, sink);
+        self.shared.forget_window(window);
         self.ensure_running();
     }
 
@@ -208,6 +339,7 @@ impl CompositorHandle {
             sinks.remove(&window);
             sinks.is_empty()
         };
+        self.shared.forget_window(window);
         if empty {
             self.shutdown();
         }
@@ -322,50 +454,103 @@ fn run(shared: Arc<CompositorShared>) {
 
 fn serve(shared: &Arc<CompositorShared>) {
     let mut composers: ahash::HashMap<WindowId, WindowComposer> = ahash::HashMap::default();
+    let mut motion_deadline: Option<Instant> = None;
     loop {
-        let Some(batch) = shared.take_batch() else {
-            break;
+        let batch = match shared.inbox.take_until(motion_deadline) {
+            InboxWait::Closed => break,
+            InboxWait::Timeout => Vec::new(),
+            InboxWait::Batch(batch) => batch,
         };
-        let encoding_started = Instant::now();
-        let inbox_latency = batch
-            .iter()
-            .map(|(_, delta)| delta.header.published_at)
-            .min()
-            .map_or(Duration::ZERO, |published| {
-                encoding_started.saturating_duration_since(published)
-            });
-        let mut last_stats: Option<ComposeStats> = None;
-        for (window, delta) in batch {
-            let composer = composers.entry(window).or_insert_with(WindowComposer::new);
-            match composer.compose(&delta, crate::paint::color::ColorResolver) {
-                Ok(composed) => {
-                    last_stats = Some(composed.stats);
-                    let request = FrameRequest::from_header(delta.header, composed.payload);
-                    shared.publish_frame(window, request);
-                }
-                Err(error) => {
-                    shared.set_error(error);
-                    composers.remove(&window);
+        if !batch.is_empty() {
+            let encoding_started = Instant::now();
+            let inbox_latency = batch
+                .iter()
+                .map(|(_, delta)| delta.header.published_at)
+                .min()
+                .map_or(Duration::ZERO, |published| {
+                    encoding_started.saturating_duration_since(published)
+                });
+            let mut last_stats: Option<ComposeStats> = None;
+            for (window, delta) in batch {
+                let composer = composers.entry(window).or_insert_with(WindowComposer::new);
+                match composer.compose(&delta, crate::paint::color::ColorResolver) {
+                    Ok(composed) => {
+                        last_stats = Some(composed.stats);
+                        let request = FrameRequest::from_header(delta.header, composed.payload);
+                        shared.publish_frame(window, request);
+                    }
+                    Err(error) => {
+                        shared.set_error(error);
+                        composers.remove(&window);
+                    }
                 }
             }
+            let encode = encoding_started.elapsed();
+            let retired: Vec<WindowId> = {
+                let sinks = shared.lock_sinks();
+                composers
+                    .keys()
+                    .copied()
+                    .filter(|window| sinks.get(window).is_none_or(|sink| !sink.is_alive()))
+                    .collect()
+            };
+            for window in retired {
+                composers.remove(&window);
+            }
+            if let Some(stats) = last_stats {
+                shared.record((stats, inbox_latency, encode));
+            }
         }
-        let encode = encoding_started.elapsed();
-        let retired: Vec<WindowId> = {
-            let sinks = shared.lock_sinks();
-            composers
-                .keys()
-                .copied()
-                .filter(|window| sinks.get(window).is_none_or(|sink| !sink.is_alive()))
-                .collect()
-        };
-        for window in retired {
-            composers.remove(&window);
-        }
-        if let Some(stats) = last_stats {
-            shared.record((stats, inbox_latency, encode));
-        }
+        motion_deadline = tick_motion(shared, &mut composers);
     }
     composers.clear();
+}
+
+fn tick_motion(
+    shared: &Arc<CompositorShared>,
+    composers: &mut ahash::HashMap<WindowId, WindowComposer>,
+) -> Option<Instant> {
+    let windows: Vec<WindowId> = composers
+        .iter()
+        .filter(|(_, composer)| composer.motion_active())
+        .map(|(window, _)| *window)
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let mut next: Option<Instant> = None;
+    for window in windows {
+        let Some(composer) = composers.get_mut(&window) else {
+            continue;
+        };
+        let Some(frame) = composer.motion_frame(now) else {
+            let deadline = now + MOTION_FRAME_INTERVAL;
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            continue;
+        };
+        shared.store_report(
+            window,
+            MotionReport {
+                done: frame.done,
+                generation: composer.motion_generation(),
+                values: frame.values.clone(),
+            },
+        );
+        let request = FrameRequest::from_header(frame.header, frame.payload);
+        shared.publish_frame(window, request);
+        shared.note_motion_frame();
+        if frame.done {
+            composer.set_motion(std::sync::Arc::new(
+                crate::render::motion::MotionTable::default(),
+            ));
+            shared.complete_motion(window);
+        } else {
+            let deadline = now + MOTION_FRAME_INTERVAL;
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        }
+    }
+    next
 }
 
 pub(crate) struct CompositorTicket {
@@ -388,7 +573,7 @@ impl Drop for CompositorTicket {
 mod tests {
     use std::{
         sync::{
-            Arc, PoisonError,
+            Arc, Mutex, PoisonError,
             atomic::{AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -400,6 +585,7 @@ mod tests {
     use crate::{
         math::{DevicePixelRatio, DeviceRect, dp, px},
         render::{
+            chain::Palettes,
             compositor::{DamageRects, Plan},
             delta::{FrameHeader, SceneDelta},
         },
@@ -667,6 +853,182 @@ mod tests {
         fn is_alive(&self) -> bool {
             true
         }
+    }
+
+    #[derive(Default)]
+    struct MotionSink {
+        frames: Mutex<Vec<(Vec<f32>, usize)>>,
+        epochs: Mutex<Vec<u32>>,
+    }
+
+    impl MotionSink {
+        fn frames(&self) -> Vec<(Vec<f32>, usize)> {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn count(&self) -> usize {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+    }
+
+    impl FrameSink for MotionSink {
+        fn submit(&self, request: FrameRequest) -> bool {
+            let alphas = request
+                .payload
+                .palette()
+                .map(|palette| palette.alphas().to_vec())
+                .unwrap_or_default();
+            let chunks = request.payload.chunks().len();
+            self.epochs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(
+                    request
+                        .payload
+                        .palette()
+                        .map_or(0, |palette| palette.epoch()),
+                );
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((alphas, chunks));
+            true
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    fn motion_window_delta(window: WindowId, start: Instant) -> SceneDelta {
+        let mut delta = SceneDelta::empty(header(1));
+        delta.header.window = window;
+        delta.full = true;
+        let palettes = Palettes::for_test(&[1.0], &[1]);
+        delta.palette = Some(crate::render::chain::PaletteUpdate {
+            values: Arc::new(palettes),
+            delta: crate::render::chain::PaletteDelta::default(),
+        });
+        delta.motion = Some(Arc::new(crate::render::motion::MotionTable::new(
+            vec![crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding {
+                    effect: 0,
+                    alpha: Arc::from(vec![crate::render::motion::PaletteSlot {
+                        index: 0,
+                        base: 1.0,
+                    }]),
+                    linear_up: Arc::from(vec![crate::render::motion::PaletteSlot {
+                        index: 0,
+                        base: 1.0,
+                    }]),
+                },
+                from: 1.0,
+                to: 0.0,
+                start,
+                duration: Duration::from_millis(60),
+                easing: crate::interaction::Easing::Linear,
+            }],
+            1,
+        )));
+        delta
+    }
+
+    #[test]
+    fn motion_frames_follow_the_curve_without_any_new_delta() {
+        let handle = Arc::new(CompositorHandle::new());
+        let sink = Arc::new(MotionSink::default());
+        let window = WindowId::from_raw(31);
+        handle.register(window, sink.clone());
+        let start = Instant::now();
+        handle
+            .publish(motion_window_delta(window, start))
+            .expect("publish");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.count() < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let frames = sink.frames();
+        let counters = handle.counters();
+        handle.unregister(window);
+        assert!(
+            counters.motion_frames >= 3,
+            "计数器必须记录动画帧（实际 {}）",
+            counters.motion_frames
+        );
+        assert!(
+            frames.len() >= 4,
+            "一次 delta 之后合成线程必须自己按 vsync 求值出帧（实际 {} 帧）",
+            frames.len()
+        );
+        let motion: Vec<f32> = frames
+            .iter()
+            .skip(1)
+            .filter_map(|(alphas, _)| alphas.first().copied())
+            .collect();
+        assert!(
+            motion.windows(2).all(|pair| pair[1] <= pair[0]),
+            "调色板 α 必须沿曲线单调下降：{motion:?}"
+        );
+        assert!(
+            motion.iter().any(|alpha| *alpha < 0.999),
+            "中间帧必须真的插值：{motion:?}"
+        );
+        assert!(
+            motion.iter().any(|alpha| *alpha > 0.001),
+            "不能只出终点帧：{motion:?}"
+        );
+        for (_, chunks) in &frames {
+            assert_eq!(*chunks, 0, "动画面不得重传任何 chunk");
+        }
+        let epochs = sink
+            .epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            epochs
+                .iter()
+                .skip(1)
+                .all(|epoch| *epoch >= crate::render::motion::MOTION_EPOCH_BASE),
+            "动画帧的 palette epoch 必须落在高半区（不能与 UI epoch 撞号）：{epochs:?}"
+        );
+        assert!(
+            epochs.windows(2).skip(1).all(|pair| pair[0] != pair[1]),
+            "每个动画帧都必须换 epoch（否则 GPU 不重传调色板）"
+        );
+    }
+
+    #[test]
+    fn a_finished_motion_track_reports_completion_and_stops() {
+        let handle = Arc::new(CompositorHandle::new());
+        let sink = Arc::new(MotionSink::default());
+        let window = WindowId::from_raw(32);
+        handle.register(window, sink.clone());
+        handle
+            .publish(motion_window_delta(window, Instant::now()))
+            .expect("publish");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle
+            .motion_report(window)
+            .is_some_and(|report| report.done)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let report = handle.motion_report(window).expect("must report");
+        assert!(report.done, "到终点必须报告 done");
+        assert_eq!(report.value_for(0), Some(0.0), "报告值必须是终值");
+        let settled = sink.count();
+        std::thread::sleep(Duration::from_millis(40));
+        let after = sink.count();
+        handle.unregister(window);
+        assert_eq!(after, settled, "结束之后不得继续出动画帧");
     }
 
     #[test]

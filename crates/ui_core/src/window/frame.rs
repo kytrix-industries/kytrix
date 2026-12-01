@@ -142,9 +142,16 @@ pub(crate) fn publish_decision(
     window: &Window,
     report: &PaintReport,
     scroll_pending: bool,
+    motion_pending: bool,
 ) -> PublishDecision {
-    let has_pixels =
-        report.rebuilt > 0 || report.damage.full || report.damage.rects > 0 || scroll_pending;
+    if motion_pending {
+        return PublishDecision::Publish(Plan::Full);
+    }
+    let has_pixels = report.rebuilt > 0
+        || report.damage.full
+        || report.damage.rects > 0
+        || scroll_pending
+        || motion_pending;
     if !has_pixels {
         return PublishDecision::NoPixels;
     }
@@ -169,12 +176,16 @@ pub(crate) fn commit_frame(
         .pending_delta
         .as_ref()
         .is_some_and(|delta| !delta.scroll.is_empty());
+    let motion_pending = window
+        .pending_delta
+        .as_ref()
+        .is_some_and(|delta| delta.motion.is_some());
     debug_assert_eq!(
         report.damage.rects,
         window.damage.rects().len(),
         "damage summary and accumulator disagree"
     );
-    let plan = match publish_decision(window, &report, scroll_pending) {
+    let plan = match publish_decision(window, &report, scroll_pending, motion_pending) {
         PublishDecision::NoPixels => {
             window.scheduler.abort(ticket);
             release_unpublished(window);
@@ -271,13 +282,15 @@ pub(crate) fn submit_gpu(
     #[cfg(target_os = "macos")]
     renderer.set_layer_scale(surface, window.scale.factor());
     window.timings.reset(index);
-    if let Some(sink) = renderer.frame_sink() {
-        if window.compositor_ticket.is_none() {
-            window.compositor_ticket = Some(CompositorTicket::new(window.id()));
-            crate::render::compositor_thread::compositor().register(window.id(), sink);
-            window.composer = None;
-            window.pending_payload = None;
-        }
+    if let Some(sink) = renderer.frame_sink()
+        && window.compositor_ticket.is_none()
+    {
+        window.compositor_ticket = Some(CompositorTicket::new(window.id()));
+        crate::render::compositor_thread::compositor().register(window.id(), sink);
+        window.composer = None;
+        window.pending_payload = None;
+    }
+    if window.compositor_ticket.is_some() {
         if let Some(mut delta) = window.pending_delta.take() {
             perf_stage!(Compose, {
                 fill_header(&mut delta, window, index, plan, surface);

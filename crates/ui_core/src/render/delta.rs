@@ -57,6 +57,7 @@ pub(crate) struct SceneDelta {
     pub order: Option<Arc<[ChunkId]>>,
     pub scroll: Vec<ScrollDelta>,
     pub palette: Option<PaletteUpdate>,
+    pub motion: Option<Arc<crate::render::motion::MotionTable>>,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
     pub layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     pub full: bool,
@@ -72,6 +73,7 @@ impl SceneDelta {
             order: None,
             scroll: Vec::with_capacity(0),
             palette: None,
+            motion: None,
             geometries: Vec::with_capacity(0),
             layers: None,
             full: false,
@@ -88,6 +90,7 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         order,
         scroll,
         palette,
+        motion,
         geometries,
         layers,
         full,
@@ -114,6 +117,9 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         (Some(fresh), None) => Some(fresh),
         (None, older) => older,
     };
+    if new.motion.is_none() {
+        new.motion = motion;
+    }
     if !new_was_full && !chunks.is_empty() {
         let mut covered: ahash::HashSet<u32> = {
             let mut set = ahash::HashSet::default();

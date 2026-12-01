@@ -50,6 +50,20 @@ pub fn render_offscreen(
     readback(&mut renderer)
 }
 
+#[cfg(test)]
+pub(crate) fn render_payload(
+    app: &App,
+    size: (u32, u32),
+    payload: &FramePayload,
+) -> Result<SnapshotImage, EngineError> {
+    let mut renderer = offscreen_gpu(size)?;
+    upload_atlases(app, &mut renderer);
+    let mut frame = FramePlan::new(Plan::Full, true);
+    let mut timings = FrameTimings::new();
+    renderer.submit_snapshot(FrameIndex::from_raw(1), payload, &mut frame, &mut timings)?;
+    readback(&mut renderer)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PixelFrame {
     Idle,

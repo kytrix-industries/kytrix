@@ -183,6 +183,11 @@ impl FrameIndex {
         self.0
     }
 
+    pub(crate) const fn at_least_one(value: u32) -> Self {
+        assert!(value >= 1, "FrameIndex 0 从未提交");
+        Self(value)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn from_raw(value: u32) -> Self {
         debug_assert!(value >= 1, "FrameIndex 0 从未提交");
@@ -274,6 +279,8 @@ pub struct Window {
     composer: Option<WindowComposer>,
     pending_delta: Option<SceneDelta>,
     pending_payload: Option<crate::render::compose::ComposedFrame>,
+    motion: Option<std::sync::Arc<crate::render::motion::MotionTable>>,
+    motion_generation: u64,
     delta_builder: crate::render::delta::DeltaBuilder,
     scroll_slots: Vec<(crate::math::LogicalPoint, DeviceRect)>,
     scroll_slot_nodes: Vec<crate::node::id::NodeId>,
@@ -368,6 +375,8 @@ impl Window {
             composer: Some(WindowComposer::new()),
             pending_delta: None,
             pending_payload: None,
+            motion: None,
+            motion_generation: 0,
             delta_builder: crate::render::delta::DeltaBuilder::new(),
             scroll_slots: Vec::new(),
             scroll_slot_nodes: Vec::new(),
@@ -824,6 +833,43 @@ impl Window {
     }
     #[cfg(feature = "test-support")]
     pub fn detach_composer(&mut self) {
+        self.composer = None;
+        self.pending_payload = None;
+    }
+
+    pub(crate) fn set_motion(&mut self, table: std::sync::Arc<crate::render::motion::MotionTable>) {
+        self.motion_generation = table.generation();
+        self.motion = Some(table);
+    }
+
+    #[must_use]
+    pub(crate) fn motion_generation(&self) -> u64 {
+        self.motion_generation
+    }
+
+    pub(crate) fn take_motion(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::render::motion::MotionTable>> {
+        self.motion.take()
+    }
+
+    #[must_use]
+    pub(crate) fn compositor_owns_frames(&self) -> bool {
+        self.compositor_ticket.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_compositor_sink(
+        &mut self,
+        sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,
+    ) {
+        if self.compositor_ticket.is_some() {
+            return;
+        }
+        self.compositor_ticket = Some(crate::render::compositor_thread::CompositorTicket::new(
+            self.id,
+        ));
+        crate::render::compositor_thread::compositor().register(self.id, sink);
         self.composer = None;
         self.pending_payload = None;
     }

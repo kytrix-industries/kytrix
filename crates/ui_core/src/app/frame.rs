@@ -66,7 +66,19 @@ fn frame_impl(
     #[cfg(feature = "perf-probe")]
     let mut perf_cursor = frame_started;
     super::timer::run_due(app);
+    if app.animations.iter().any(|slot| slot.handoff.is_some()) {
+        super::animation::sync_compositor_motion(app);
+    }
     super::animation::dispatch_completions(app);
+    if !app.compositor_waker_installed
+        && app
+            .windows
+            .get(&window)
+            .is_some_and(Window::compositor_owns_frames)
+    {
+        app.install_compositor_waker();
+        app.compositor_waker_installed = true;
+    }
     if !app.windows.contains_key(&window) {
         return None;
     }

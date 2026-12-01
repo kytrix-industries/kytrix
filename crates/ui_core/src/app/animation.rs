@@ -11,6 +11,7 @@ use crate::{
     math::{LogicalPx, px},
     node::{id::NodeId, signal::SignalId},
     paint::{color::Color, style::Style},
+    render::motion::{MotionBinding, MotionTable, MotionTrack},
     window::WindowId,
 };
 
@@ -20,15 +21,154 @@ fn queue_completion(app: &mut App, id: AnimationId, kind: AnimationEndKind) {
     app.dispatcher.wake();
 }
 
+fn slot_value_at(slot: &AnimationSlot, now: Instant) -> Option<f32> {
+    let AnimationTrack::Node { target, from, .. } = &slot.track else {
+        return None;
+    };
+    let (AnimationTarget::Opacity(to), AnimatedFrom::Opacity(from)) = (target, from) else {
+        return None;
+    };
+    let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
+    Some(anim::lerp(*from, *to, slot.easing.sample(t)))
+}
+
+fn motion_value(window: WindowId, effect: u32) -> Option<f32> {
+    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    report.value_for(effect)
+}
+
+fn current_motion_value(app: &App, slot: &AnimationSlot) -> Option<f32> {
+    let binding = slot.handoff.as_ref()?;
+    motion_value(slot.window, binding.effect).or_else(|| slot_value_at(slot, app.clock))
+}
+
+fn motion_visual_opacity(app: &App, window: WindowId, node: NodeId) -> Option<f32> {
+    let slot = app.animations.iter().find(|slot| {
+        slot.window == window
+            && slot.handoff.is_some()
+            && matches!(&slot.track, AnimationTrack::Node { node: tracked, .. } if *tracked == node)
+    })?;
+    current_motion_value(app, slot)
+}
+
+pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
+    let mut tracks: Vec<MotionTrack> = Vec::new();
+    for slot in app.animations.iter() {
+        if slot.window != window {
+            continue;
+        }
+        let Some(binding) = slot.handoff.as_ref() else {
+            continue;
+        };
+        let AnimationTrack::Node { target, from, .. } = &slot.track else {
+            continue;
+        };
+        let (AnimationTarget::Opacity(to), AnimatedFrom::Opacity(from)) = (target, from) else {
+            continue;
+        };
+        tracks.push(MotionTrack {
+            binding: binding.clone(),
+            from: *from,
+            to: *to,
+            start: slot.start,
+            duration: slot.duration,
+            easing: slot.easing,
+        });
+    }
+    let generation = app.next_motion_generation;
+    app.next_motion_generation = app.next_motion_generation.wrapping_add(1).max(1);
+    if let Some(state) = app.windows.get_mut(&window) {
+        state.set_motion(std::sync::Arc::new(MotionTable::new(tracks, generation)));
+    }
+    if !app.compositor_waker_installed {
+        app.install_compositor_waker();
+        app.compositor_waker_installed = true;
+    }
+}
+
+fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
+    if slot.handoff.is_none() {
+        return;
+    }
+    let Some(value) = current_motion_value(app, slot) else {
+        return;
+    };
+    let AnimationTrack::Node { node, target, .. } = &slot.track else {
+        return;
+    };
+    if !matches!(target, AnimationTarget::Opacity(_)) {
+        return;
+    }
+    let _ = apply_node_target(app, slot.window, *node, AnimationTarget::Opacity(value));
+    sync_motion_table(app, slot.window);
+}
+
+pub(crate) fn sync_compositor_motion(app: &mut App) -> bool {
+    if !crate::render::compositor_thread::compositor().take_motion_completion() {
+        return false;
+    }
+    let mut windows: Vec<WindowId> = Vec::new();
+    for slot in app.animations.iter() {
+        if slot.handoff.is_some() && !windows.contains(&slot.window) {
+            windows.push(slot.window);
+        }
+    }
+    let mut converged = false;
+    for window in windows {
+        let Some(report) = crate::render::compositor_thread::compositor().motion_report(window)
+        else {
+            continue;
+        };
+        if !report.done {
+            continue;
+        }
+        let current_generation = app
+            .windows
+            .get(&window)
+            .map_or(0, crate::window::Window::motion_generation);
+        if report.generation != current_generation {
+            continue;
+        }
+        let slots = std::mem::take(&mut app.animations);
+        let mut keep = Vec::with_capacity(slots.len());
+        let mut finished = Vec::new();
+        for mut slot in slots {
+            if slot.handoff.is_none() || slot.window != window {
+                keep.push(slot);
+                continue;
+            }
+            slot.handoff = None;
+            if let AnimationTrack::Node { node, target, .. } = &slot.track
+                && let AnimationTarget::Opacity(to) = target
+            {
+                let _ = apply_node_target(app, window, *node, AnimationTarget::Opacity(*to));
+            }
+            finished.push(AnimationId::new(slot.window, slot.id));
+        }
+        app.animations = keep;
+        crate::render::compositor_thread::compositor().clear_motion_report(window);
+        sync_motion_table(app, window);
+        for id in finished {
+            queue_completion(app, id, AnimationEndKind::Finished);
+            converged = true;
+        }
+    }
+    converged
+}
+
 fn take_same_target_slots(app: &mut App, track: &AnimationTrack) -> Vec<AnimationId> {
     let mut replaced = Vec::new();
-    app.animations.retain(|slot| {
-        let hit = slot.track.same_target(track);
-        if hit {
+    let slots = std::mem::take(&mut app.animations);
+    let mut keep = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if slot.track.same_target(track) {
+            catch_up_handoff(app, &slot);
             replaced.push(AnimationId::new(slot.window, slot.id));
+        } else {
+            keep.push(slot);
         }
-        !hit
-    });
+    }
+    app.animations = keep;
     replaced
 }
 
@@ -53,13 +193,17 @@ pub(crate) fn dispatch_completions(app: &mut App) {
 
 pub(crate) fn release_scope_animations(app: &mut App, signals: &[SignalId]) {
     let mut released = Vec::new();
-    app.animations.retain(|slot| {
-        let hit = slot.track.targets_any(signals);
-        if hit {
+    let slots = std::mem::take(&mut app.animations);
+    let mut keep = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if slot.track.targets_any(signals) {
+            catch_up_handoff(app, &slot);
             released.push(AnimationId::new(slot.window, slot.id));
+        } else {
+            keep.push(slot);
         }
-        !hit
-    });
+    }
+    app.animations = keep;
     for id in released {
         queue_completion(app, id, AnimationEndKind::Released);
     }
@@ -77,6 +221,7 @@ pub(crate) fn cancel_node_animations(
 ) -> usize {
     let mut count = 0usize;
     let mut cancelled: Vec<AnimationId> = Vec::new();
+    let mut motion_dirty = false;
     app.animations.retain_mut(|slot| {
         if slot.window != window {
             return true;
@@ -92,11 +237,15 @@ pub(crate) fn cancel_node_animations(
         if alive {
             true
         } else {
+            motion_dirty |= slot.handoff.take().is_some();
             cancelled.push(AnimationId::new(slot.window, slot.id));
             count += 1;
             false
         }
     });
+    if motion_dirty {
+        sync_motion_table(app, window);
+    }
     for id in cancelled {
         queue_completion(app, id, AnimationEndKind::Removed);
     }
@@ -158,6 +307,7 @@ pub(crate) fn animate_values(
         start: app.clock,
         duration: spec.duration,
         easing: spec.easing,
+        handoff: None,
     });
     app.request_frame();
     for id in replaced {
@@ -197,7 +347,7 @@ pub(crate) fn animate_node(
     tree.get(node)
         .map_err(|_| EngineError::StaleNode { node })?;
     let from = match target {
-        AnimationTarget::Opacity(_) => AnimatedFrom::Opacity(current_opacity(tree, node)),
+        AnimationTarget::Opacity(_) => AnimatedFrom::Opacity(current_opacity(app, window, node)),
         AnimationTarget::Fill(_) => AnimatedFrom::Fill(current_fill(tree, node)),
         AnimationTarget::Width(_) | AnimationTarget::Height(_) => {
             AnimatedFrom::Length(current_size(tree, node, target))
@@ -232,6 +382,7 @@ pub(crate) fn animate_node(
         start: app.clock,
         duration: spec.duration,
         easing: spec.easing,
+        handoff: None,
     });
     app.request_frame();
     for id in replaced {
@@ -240,7 +391,13 @@ pub(crate) fn animate_node(
     Ok(animation)
 }
 
-fn current_opacity(tree: &crate::node::tree::NodeTree, node: NodeId) -> f32 {
+fn current_opacity(app: &App, window: WindowId, node: NodeId) -> f32 {
+    if let Some(value) = motion_visual_opacity(app, window, node) {
+        return value;
+    }
+    let Some(tree) = app.windows.get(&window).map(|state| state.tree()) else {
+        return 1.0;
+    };
     let animated = tree.animated_opacity_at(node.index() as usize);
     if animated != 1.0 {
         return animated;
@@ -432,13 +589,17 @@ fn settle_immediately(app: &mut App, track: &AnimationTrack, window: WindowId, i
 pub(crate) fn cancel_animation(app: &mut App, id: &AnimationId) -> bool {
     let before = app.animations.len();
     let mut cancelled = Vec::new();
-    app.animations.retain(|slot| {
-        let hit = slot.window == id.window() && slot.id == id.generation();
-        if hit {
+    let slots = std::mem::take(&mut app.animations);
+    let mut keep = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if slot.window == id.window() && slot.id == id.generation() {
+            catch_up_handoff(app, &slot);
             cancelled.push(AnimationId::new(slot.window, slot.id));
+        } else {
+            keep.push(slot);
         }
-        !hit
-    });
+    }
+    app.animations = keep;
     for id in cancelled {
         queue_completion(app, id, AnimationEndKind::Cancelled);
     }
@@ -455,7 +616,7 @@ pub(crate) fn has_animations(app: &App) -> bool {
 }
 
 pub(crate) fn needs_continuous_frames(app: &App) -> bool {
-    app.has_animations()
+    has_animations(app) && app.animations.iter().any(|slot| slot.handoff.is_none())
 }
 
 pub(crate) fn mark_nodes_paint(app: &mut App, window: WindowId, nodes: &[NodeId]) {
@@ -471,18 +632,35 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
     if !app.animations_running(window) {
         return;
     }
+    let compositor = app
+        .windows
+        .get(&window)
+        .is_some_and(crate::window::Window::compositor_owns_frames);
     let now = app.clock;
     let slots = std::mem::take(&mut app.animations);
     let mut keep = Vec::with_capacity(slots.len());
     let mut finished: Vec<AnimationId> = Vec::new();
-    for slot in slots {
+    let mut motion_dirty = false;
+    for mut slot in slots {
         if slot.window != window {
+            keep.push(slot);
+            continue;
+        }
+        if slot.handoff.is_some() {
             keep.push(slot);
             continue;
         }
         let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
         let eased = slot.easing.sample(t);
         let mut alive = true;
+        let opacity_node = match &slot.track {
+            AnimationTrack::Node {
+                node,
+                target: AnimationTarget::Opacity(_),
+                ..
+            } => Some(*node),
+            _ => None,
+        };
         match &slot.track {
             AnimationTrack::Transient { target, nodes } => {
                 match target {
@@ -516,17 +694,45 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
         if !alive {
             continue;
         }
+        if t < 1.0
+            && compositor
+            && let Some(node) = opacity_node
+            && let Some(binding) = handoff_binding(app, window, node)
+        {
+            slot.handoff = Some(binding);
+            motion_dirty = true;
+            keep.push(slot);
+            continue;
+        }
         if t < 1.0 {
+            if opacity_node.is_some() {
+                app.request_frame();
+            }
             keep.push(slot);
         } else {
             finished.push(AnimationId::new(slot.window, slot.id));
         }
     }
     app.animations = keep;
+    if motion_dirty {
+        sync_motion_table(app, window);
+        app.request_frame();
+    }
     for id in finished {
         queue_completion(app, id, AnimationEndKind::Finished);
     }
     dispatch_completions(app);
+}
+
+fn handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
+    let state = app.windows.get(&window)?;
+    let tree = state.tree();
+    let chunk = tree.chunk_of(node)?;
+    let effect = tree.chunks.chunk_effect(chunk);
+    if effect == crate::paint::scene::CHUNK_EFFECT_NONE {
+        return None;
+    }
+    tree.chains().motion_binding(effect)
 }
 
 pub(crate) fn sync_clock(app: &mut App) {
@@ -921,7 +1127,6 @@ mod tests {
 
     use super::{has_animations, needs_continuous_frames};
     use crate::{
-        app::App,
         interaction::{AnimatedValue, AnimationSpec, Easing},
         math::{LogicalRect, LogicalSize, px},
         node::builder::NodeBuilder,
@@ -976,5 +1181,402 @@ mod tests {
             !needs_continuous_frames(&app),
             "动画结束 + HUD 可见 ⇒ 仍然不需要连续帧"
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support", windows))]
+mod compositor_motion_tests {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc, Mutex, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use super::{AnimatedFrom, AnimationTrack};
+    use crate::{
+        interaction::{AnimationSpec, AnimationTarget, Easing},
+        math::{LogicalRect, px},
+        node::{builder::NodeBuilder, id::NodeId},
+        paint::{color::Color, scene::CHUNK_EFFECT_NONE, style::PaintSpec},
+        render::{
+            chain::Palettes,
+            frame::{FrameRequest, FrameSink},
+        },
+        test_support::app::TestApp,
+        window::FrameOutcome,
+    };
+
+    #[derive(Default)]
+    struct MotionSink {
+        frames: AtomicUsize,
+        alphas: Mutex<Vec<f32>>,
+        palette: Mutex<Option<Arc<Palettes>>>,
+        chunked: Mutex<Option<FrameRequest>>,
+        surface: Mutex<Option<((u32, u32), f32)>>,
+    }
+
+    impl MotionSink {
+        fn frames(&self) -> usize {
+            self.frames.load(Ordering::Acquire)
+        }
+
+        fn alphas(&self) -> Vec<f32> {
+            self.alphas
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn palette(&self) -> Option<Arc<Palettes>> {
+            self.palette
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn chunked(&self) -> Option<FrameRequest> {
+            self.chunked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        }
+
+        fn surface(&self) -> (u32, u32) {
+            self.surface
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .expect("submitted frame")
+                .0
+        }
+    }
+
+    impl FrameSink for MotionSink {
+        fn submit(&self, request: FrameRequest) -> bool {
+            let alpha = request.payload.palette().map_or(1.0, |palette| {
+                palette.alphas().first().copied().unwrap_or(1.0)
+            });
+            self.alphas
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(alpha);
+            *self.palette.lock().unwrap_or_else(PoisonError::into_inner) =
+                request.payload.palette().cloned();
+            *self.surface.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((request.surface, request.scale));
+            if !request.payload.chunks().is_empty() {
+                *self.chunked.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
+            }
+            self.frames.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        predicate()
+    }
+
+    fn setup() -> (TestApp, NodeId, Arc<MotionSink>) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .enable_offscreen_renderer()
+            .expect("offscreen renderer");
+        let sink = Arc::new(MotionSink::default());
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .attach_compositor_sink(sink.clone());
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("node");
+        let _ = app.drain().expect("warm frame");
+        (app, node, sink)
+    }
+
+    fn animate_opacity(app: &mut TestApp, node: NodeId, to: f32, millis: u64) {
+        let window = app.window_id();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Opacity(to),
+                AnimationSpec {
+                    duration: Duration::from_millis(millis),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("animate");
+    }
+
+    fn drive_until_handoff(app: &mut TestApp) -> bool {
+        let window = app.window_id();
+        for _ in 0..12 {
+            app.app_mut().advance_clock(Duration::from_millis(16));
+            let _ = app.app_mut().frame_forced(window).expect("window");
+            if !app.app().needs_continuous_frames() {
+                let _ = app.app_mut().frame_forced(window).expect("window");
+                return true;
+            }
+        }
+        false
+    }
+
+    fn effect_of(app: &TestApp, node: NodeId) -> u32 {
+        let window = app.window_id();
+        let tree = app.app().window(window).expect("window").tree();
+        tree.chunk_of(node)
+            .map_or(CHUNK_EFFECT_NONE, |chunk| tree.chunks.chunk_effect(chunk))
+    }
+
+    #[test]
+    fn the_compositor_evaluates_opacity_tracks_and_the_ui_goes_idle() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        let hook_calls = Rc::new(Cell::new(0u32));
+        let counted = Rc::clone(&hook_calls);
+        app.app_mut().on_frame(move |_| {
+            counted.set(counted.get() + 1);
+        });
+        app.app_mut().run_frame_hook();
+        let hook_before = hook_calls.get();
+        animate_opacity(&mut app, node, 0.25, 400);
+        assert!(
+            drive_until_handoff(&mut app),
+            "opacity 轨道必须交给合成器求值"
+        );
+        let effect = effect_of(&app, node);
+        assert_ne!(effect, CHUNK_EFFECT_NONE, "交棒前必须已经建立调色板组");
+        let frames_at_handoff = sink.frames();
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Idle)),
+            "交棒之后 UI 帧必须是空闲（动画不再唤醒 UI）：{outcome:?}"
+        );
+        app.app_mut().run_frame_hook();
+        assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
+        assert!(
+            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            "合成线程必须自己按 vsync 持续出帧（{} -> {}）",
+            frames_at_handoff,
+            sink.frames()
+        );
+        let alphas = sink.alphas();
+        let motion: Vec<f32> = alphas.iter().copied().filter(|a| *a < 0.999).collect();
+        assert!(motion.len() >= 2, "必须出现多个中间值帧：{alphas:?}");
+        assert!(
+            motion.windows(2).all(|pair| pair[1] <= pair[0]),
+            "调色板 α 单调下降：{motion:?}"
+        );
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "动画必须收敛到完成"
+        );
+        let report = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .expect("report");
+        assert_eq!(
+            report.value_for(effect),
+            Some(0.25),
+            "报告终值必须是权威终值"
+        );
+        let completed = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&completed);
+        app.app_mut().on_animation_complete(move |_, _| {
+            observed.set(observed.get() + 1);
+        });
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Committed(_))),
+            "完成通知之后必须跑一帧收敛：{outcome:?}"
+        );
+        assert_eq!(completed.get(), 1, "完成事件只派发一次");
+        let tree = app.app().window(window).expect("window").tree();
+        assert!(
+            (tree.chains().palettes().alpha(effect) - 0.25).abs() < 1e-4,
+            "收敛后权威调色板必须停在终值：{}",
+            tree.chains().palettes().alpha(effect)
+        );
+        assert!(
+            !app.app().needs_continuous_frames(),
+            "收敛之后不得再要求连续帧"
+        );
+    }
+
+    #[test]
+    fn interrupting_a_compositor_track_starts_from_the_reported_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, _sink) = setup();
+        let window = app.window_id();
+        animate_opacity(&mut app, node, 0.1, 2000);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        let effect = effect_of(&app, node);
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .and_then(|report| report.value_for(effect))
+                .is_some_and(|value| value < 0.95)),
+            "合成器必须先报告一个中间视觉值"
+        );
+        let reported = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .and_then(|report| report.value_for(effect))
+            .expect("report");
+        let stale = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .animated_opacity_at(node.index() as usize);
+        assert_ne!(reported, stale, "前置条件：报告值已领先 UI 权威快照");
+        animate_opacity(&mut app, node, 1.0, 400);
+        let mut replacement = None;
+        for slot in app.app().animations.iter() {
+            if let AnimationTrack::Node {
+                node: tracked,
+                from: AnimatedFrom::Opacity(from),
+                ..
+            } = &slot.track
+                && *tracked == node
+            {
+                replacement = Some(*from);
+            }
+        }
+        let from = replacement.expect("new slot");
+        assert!(
+            (from - reported).abs() < 1e-4,
+            "中断必须从合成器报告的当前视觉值起算（from={from}, reported={reported}）"
+        );
+    }
+
+    fn reference_pixels(
+        app: &mut TestApp,
+        opacity: f32,
+    ) -> (crate::test_support::snapshot::SnapshotImage, NodeId) {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("node");
+        let _ = app.drain().expect("warm frame");
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Opacity(opacity),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("settle");
+        let _ = app.drain().expect("reference frame");
+        let view = app.app().window(window).expect("window");
+        let surface = view.physical_surface();
+        let scale = view.device_pixel_ratio();
+        let image =
+            crate::test_support::pixels::render_offscreen(app.app(), view, surface, scale, &[])
+                .expect("render reference");
+        (image, node)
+    }
+
+    #[test]
+    fn compositor_motion_pixels_match_the_ui_authoritative_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        animate_opacity(&mut app, node, 0.5, 80);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "动画必须收敛"
+        );
+        let base = sink.chunked().expect("必须有一帧携带节点 chunk");
+        let surface = sink.surface();
+        let palette = sink.palette().expect("动画面必须带调色板");
+        let mut payload = base.payload;
+        payload.set_palette(Some(palette));
+        let motion_pixels =
+            crate::test_support::pixels::render_payload(app.app(), surface, &payload)
+                .expect("render compositor frame");
+
+        let mut reference = TestApp::new();
+        let (reference_pixels, reference_node) = reference_pixels(&mut reference, 0.5);
+        assert_eq!(
+            motion_pixels.width, reference_pixels.width,
+            "回读尺寸必须一致"
+        );
+        let diff =
+            crate::test_support::pixels::compare_pixels(&motion_pixels, &reference_pixels, &[]);
+        assert_eq!(
+            diff.span, 0,
+            "合成器求值帧与 UI 权威值帧必须逐像素一致（Δ={} @ {:?}）",
+            diff.span, diff.at
+        );
+
+        let probe = app.probe();
+        let inside = crate::math::LogicalPoint::new(px(20.0), px(20.0));
+        let outside = crate::math::LogicalPoint::new(px(60.0), px(60.0));
+        assert_eq!(
+            probe.hit(inside).map(|hit| hit.node),
+            Some(node),
+            "命中点必须落在视觉节点上"
+        );
+        assert_ne!(
+            probe.hit(outside).map(|hit| hit.node),
+            Some(node),
+            "节点像素之外不得命中"
+        );
+        let _ = reference_node;
+        let scale = app
+            .app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio()
+            .factor();
+        let node_center = ((20.0 * scale) as u32, (20.0 * scale) as u32);
+        let background = ((60.0 * scale) as u32, (60.0 * scale) as u32);
+        let visible =
+            crate::test_support::pixels::pixel(&motion_pixels, node_center.0, node_center.1);
+        let clear = crate::test_support::pixels::pixel(&motion_pixels, background.0, background.1);
+        assert_ne!(visible, clear, "半透明节点像素必须与背景不同（帧不是空的）");
     }
 }

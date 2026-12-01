@@ -15,6 +15,13 @@ pub(crate) struct ComposedFrame {
     pub stats: ComposeStats,
 }
 
+pub(crate) struct MotionFrame {
+    pub header: crate::render::delta::FrameHeader,
+    pub payload: FramePayload,
+    pub done: bool,
+    pub values: smallvec::SmallVec<[(u32, f32); 4]>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ComposeStats {
     pub encoded_chunks: usize,
@@ -47,6 +54,10 @@ pub(crate) struct WindowComposer {
     stats: ComposeStats,
     image_layers: u32,
     palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+    motion: std::sync::Arc<crate::render::motion::MotionTable>,
+    motion_epoch: u32,
+    last_header: Option<crate::render::delta::FrameHeader>,
+    motion_index: u32,
 }
 
 impl WindowComposer {
@@ -61,7 +72,70 @@ impl WindowComposer {
             stats: ComposeStats::default(),
             image_layers: u32::MAX,
             palette: None,
+            motion: std::sync::Arc::new(crate::render::motion::MotionTable::default()),
+            motion_epoch: 0,
+            last_header: None,
+            motion_index: 0,
         }
+    }
+
+    pub(crate) fn motion_active(&self) -> bool {
+        !self.motion.is_empty()
+    }
+
+    pub(crate) fn motion_generation(&self) -> u64 {
+        self.motion.generation()
+    }
+
+    fn motion_palette(
+        &mut self,
+        evaluation: &crate::render::motion::MotionEvaluation,
+    ) -> Option<std::sync::Arc<crate::render::chain::Palettes>> {
+        let base = self.palette.as_ref()?;
+        if evaluation.is_empty() {
+            return Some(std::sync::Arc::clone(base));
+        }
+        self.motion_epoch = self.motion_epoch.wrapping_add(1).max(1);
+        base.with_motion(
+            evaluation,
+            crate::render::motion::MOTION_EPOCH_BASE.wrapping_add(self.motion_epoch),
+        )
+    }
+
+    pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
+        if self.motion.is_empty() {
+            return None;
+        }
+        let header = self.last_header?;
+        let evaluation = self.motion.evaluate(now);
+        let done = self.motion.finished_at(now);
+        let palette = self.motion_palette(&evaluation);
+        let scale = header.scale;
+        let mut scroll = Vec::new();
+        self.scroll.to_payload(scale, &mut scroll);
+        let mut scroll_clip = Vec::new();
+        self.scroll.viewports_to_payload(&mut scroll_clip);
+        let mut payload =
+            FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll, scroll_clip);
+        payload.set_palette(palette);
+        self.motion_index = self.motion_index.max(header.index.get()).saturating_add(1);
+        let mut frame_header = header;
+        frame_header.index = crate::window::FrameIndex::at_least_one(self.motion_index);
+        frame_header.plan = Plan::Full;
+        frame_header.published_at = now;
+        Some(MotionFrame {
+            header: frame_header,
+            payload,
+            done,
+            values: evaluation.values,
+        })
+    }
+
+    pub(crate) fn set_motion(
+        &mut self,
+        motion: std::sync::Arc<crate::render::motion::MotionTable>,
+    ) {
+        self.motion = motion;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -101,9 +175,14 @@ impl WindowComposer {
             self.image_layers = delta.image_layers;
         }
         self.encoder.set_image_layers(self.image_layers);
+        self.last_header = Some(delta.header);
         if let Some(update) = &delta.palette {
             self.palette = Some(std::sync::Arc::clone(&update.values));
         }
+        if let Some(motion) = &delta.motion {
+            self.motion = std::sync::Arc::clone(motion);
+        }
+        self.motion_index = self.motion_index.max(delta.header.index.get());
         self.encoder.set_palette(self.palette.clone());
         let full = delta.full || limit_changed;
         if full {
@@ -172,8 +251,10 @@ impl WindowComposer {
         } else {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
+        let motion_evaluation = self.motion.evaluate(std::time::Instant::now());
+        let motion_palette = self.motion_palette(&motion_evaluation);
         {
-            payload.set_palette(self.palette.clone());
+            payload.set_palette(motion_palette);
             if delta.layers.is_some() || full {
                 payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
             }

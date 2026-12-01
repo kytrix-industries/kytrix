@@ -364,6 +364,42 @@ impl Palettes {
     pub(crate) fn alphas(&self) -> &[f32] {
         &self.alpha
     }
+
+    pub(crate) fn with_motion(
+        &self,
+        evaluation: &crate::render::motion::MotionEvaluation,
+        epoch: u32,
+    ) -> Option<Arc<Self>> {
+        if evaluation.is_empty() {
+            return None;
+        }
+        let mut next = self.clone();
+        if !evaluation.local.is_empty() || !evaluation.linear_up.is_empty() {
+            let mut effects: Vec<EffectAlpha> = self.effects.to_vec();
+            for (index, value) in evaluation.local.iter() {
+                if let Some(effect) = effects.get_mut(*index as usize) {
+                    effect.local = *value;
+                }
+            }
+            for (index, value) in evaluation.linear_up.iter() {
+                if let Some(effect) = effects.get_mut(*index as usize) {
+                    effect.linear_up = *value;
+                }
+            }
+            next.effects = Arc::from(effects);
+        }
+        if !evaluation.alpha.is_empty() {
+            let mut alpha: Vec<f32> = self.alpha.to_vec();
+            for (index, value) in evaluation.alpha.iter() {
+                if let Some(slot) = alpha.get_mut(*index as usize) {
+                    *slot = *value;
+                }
+            }
+            next.alpha = Arc::from(alpha);
+        }
+        next.epoch = epoch;
+        Some(Arc::new(next))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -939,6 +975,95 @@ impl ChainStore {
 
     pub(crate) fn chain_effect_index(&self, id: ChainId) -> u32 {
         self.chain_effect(id).index()
+    }
+
+    fn effect_has_linear_ancestor(&self, candidate: u32, own: u32) -> bool {
+        let Some(generation) = self.effects.generations.get(candidate as usize).copied() else {
+            return false;
+        };
+        if generation == 0 || candidate == own {
+            return false;
+        }
+        let Some(node) = self.effects.get(candidate, generation) else {
+            return false;
+        };
+        let mut cursor = node.parent;
+        let mut depth = 0u8;
+        while depth < MAX_CHAIN_DEPTH {
+            if cursor.is_none() {
+                return false;
+            }
+            if cursor.index() == own {
+                return true;
+            }
+            let Some(parent) = self.effects.get(cursor.index(), cursor.generation()) else {
+                return false;
+            };
+            if parent.channel.is_layer() {
+                return false;
+            }
+            cursor = parent.parent;
+            depth = depth.saturating_add(1);
+        }
+        false
+    }
+
+    pub(crate) fn motion_binding(
+        &self,
+        index: u32,
+    ) -> Option<crate::render::motion::MotionBinding> {
+        let generation = self.effects.generations.get(index as usize).copied()?;
+        if generation == 0 {
+            return None;
+        }
+        let node = self.effects.get(index, generation)?;
+        if node.channel.is_layer() || node.flags & EFFECT_FLAG_PALETTE_SUBTREE == 0 {
+            return None;
+        }
+        let local = node.alpha_local;
+        if !(local > 0.0 && local < 1.0) {
+            return None;
+        }
+        let slots = self.effects.slots.len();
+        let mut alpha: Vec<crate::render::motion::PaletteSlot> = Vec::with_capacity(2);
+        let mut linear_up: Vec<crate::render::motion::PaletteSlot> = Vec::with_capacity(2);
+        for candidate in 0..slots as u32 {
+            let Some(candidate_generation) =
+                self.effects.generations.get(candidate as usize).copied()
+            else {
+                break;
+            };
+            let Some(candidate_node) = self.effects.get(candidate, candidate_generation) else {
+                continue;
+            };
+            let involved = candidate == index || self.effect_has_linear_ancestor(candidate, index);
+            if !involved {
+                continue;
+            }
+            if candidate_node.channel.is_layer() {
+                return None;
+            }
+            let accumulated = self.alpha_accumulated(candidate);
+            alpha.push(crate::render::motion::PaletteSlot {
+                index: candidate,
+                base: accumulated / local,
+            });
+            if candidate != index {
+                let linear = self.alpha_at(candidate).linear_up;
+                linear_up.push(crate::render::motion::PaletteSlot {
+                    index: candidate,
+                    base: linear / local,
+                });
+            }
+        }
+        if alpha.is_empty() {
+            return None;
+        }
+        Some(crate::render::motion::MotionBinding {
+            effect: index,
+            alpha: Arc::from(alpha),
+            linear_up: Arc::from(linear_up),
+        })
     }
 
     fn intern_transform_owned(&mut self, node: TransformNode) -> TransformId {
@@ -1964,5 +2089,151 @@ mod tests {
         assert!(update.delta.effects.is_empty());
         assert_eq!(store.effect_alpha_content(EffectId::NONE), 1.0);
         assert_eq!(store.effect_channel(EffectId::NONE), None);
+    }
+}
+
+#[cfg(test)]
+mod motion_binding_tests {
+    use super::{ChainId, ChainOwn, ChainStore, Channel, EffectId, EffectNode, LayerTarget};
+
+    fn group(store: &mut ChainStore, parent_chain: ChainId, alpha: f32) -> (EffectId, ChainId) {
+        let parent = store.chain_effect(parent_chain);
+        let node = EffectNode::new(
+            parent,
+            alpha,
+            crate::render::chain::EFFECT_FLAG_LAYER_PASS
+                | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE,
+        );
+        let effect = store.alloc_effect(node);
+        let chain = store.extend_chain(
+            parent_chain,
+            ChainOwn {
+                effect: Some(effect),
+                ..ChainOwn::default()
+            },
+        );
+        (effect, chain)
+    }
+
+    #[test]
+    fn a_linear_group_binds_itself_and_its_linear_descendants() {
+        let mut store = ChainStore::new();
+        let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
+        let (inner, _) = group(&mut store, outer_chain, 0.5);
+        let binding = store
+            .motion_binding(outer.index())
+            .expect("linear group must be driven by the compositor");
+        assert_eq!(binding.effect, outer.index());
+        assert_eq!(
+            binding.alpha.as_ref(),
+            &[
+                crate::render::motion::PaletteSlot {
+                    index: outer.index(),
+                    base: 1.0,
+                },
+                crate::render::motion::PaletteSlot {
+                    index: inner.index(),
+                    base: 0.5,
+                },
+            ],
+            "下层组的 α 必须按外层 local 的比例缩放"
+        );
+        assert_eq!(
+            binding.linear_up.as_ref(),
+            &[crate::render::motion::PaletteSlot {
+                index: inner.index(),
+                base: 1.0,
+            }],
+            "自身 linear_up 不含自己的 local，只有下层组需要重算"
+        );
+    }
+
+    #[test]
+    fn a_layer_group_or_a_layer_descendant_refuses_the_binding() {
+        let mut store = ChainStore::new();
+        let (layer, _) = group(&mut store, ChainId::NONE, 0.5);
+        assert!(store.set_effect_layer(layer, Channel::Layer, 0, LayerTarget::NONE));
+        assert!(
+            store.motion_binding(layer.index()).is_none(),
+            "Layer 组的合成 α 烘焙在 LayerOp 里，调色板快通道不可用"
+        );
+        let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
+        let (inner, _) = group(&mut store, outer_chain, 0.5);
+        assert!(store.set_effect_layer(inner, Channel::Layer, 0, LayerTarget::NONE));
+        assert!(
+            store.motion_binding(outer.index()).is_none(),
+            "含 Layer 下层的 Linear 组不得交棒（层合成 α 需要重新烘焙）"
+        );
+    }
+
+    #[test]
+    fn the_compositor_palette_patch_matches_a_rebuilt_authoritative_palette() {
+        use std::time::{Duration, Instant};
+
+        use crate::{
+            interaction::Easing,
+            math::DevicePixelRatio,
+            render::motion::{MotionTable, MotionTrack},
+        };
+
+        let mut store = ChainStore::new();
+        let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
+        let (inner, _) = group(&mut store, outer_chain, 0.5);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let binding = store.motion_binding(outer.index()).expect("binding");
+        let start = Instant::now();
+        let table = MotionTable::new(
+            vec![MotionTrack {
+                binding,
+                from: 0.5,
+                to: 0.25,
+                start,
+                duration: Duration::from_millis(1),
+                easing: Easing::Linear,
+            }],
+            7,
+        );
+        let evaluation = table.evaluate(start + Duration::from_millis(1));
+        let patched = store
+            .palettes()
+            .with_motion(&evaluation, 99)
+            .expect("light patch");
+        assert_eq!(patched.epoch(), 99, "epoch 必须变（否则 GPU 不重传）");
+        assert!(store.set_effect_alpha(outer, 0.25));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let authoritative = store.palettes();
+        assert_eq!(patched.effects().len(), authoritative.effects().len());
+        for (index, (left, right)) in patched
+            .effects()
+            .iter()
+            .zip(authoritative.effects().iter())
+            .enumerate()
+        {
+            assert!(
+                (left.local - right.local).abs() < 1e-6,
+                "槽 {index} local: {} vs {}",
+                left.local,
+                right.local
+            );
+            assert!(
+                (left.linear_up - right.linear_up).abs() < 1e-6,
+                "槽 {index} linear_up: {} vs {}",
+                left.linear_up,
+                right.linear_up
+            );
+        }
+        assert_eq!(patched.alpha[outer.index() as usize], 0.25);
+        assert_eq!(patched.alpha[inner.index() as usize], 0.125);
+        assert_eq!(patched.alpha, authoritative.alpha);
+    }
+
+    #[test]
+    fn a_group_outside_the_palette_subtree_refuses_the_binding() {
+        let mut store = ChainStore::new();
+        let effect = store.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, 0));
+        assert!(
+            store.motion_binding(effect.index()).is_none(),
+            "没有 palette_subtree 标记的组没有调色板通道"
+        );
     }
 }

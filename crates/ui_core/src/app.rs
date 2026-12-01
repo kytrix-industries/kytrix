@@ -147,6 +147,8 @@ pub struct App {
     last_click: Option<ClickRecord>,
     animations: Vec<AnimationSlot>,
     next_animation: u32,
+    next_motion_generation: u64,
+    compositor_waker_installed: bool,
     animation_completions: std::collections::VecDeque<AnimationCompletion>,
     animation_complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
     dispatching_animation_completions: bool,
@@ -194,6 +196,7 @@ struct AnimationSlot {
     start: Instant,
     duration: Duration,
     easing: Easing,
+    handoff: Option<crate::render::motion::MotionBinding>,
 }
 
 enum AnimationTrack {
@@ -441,6 +444,8 @@ impl App {
             last_click: None,
             animations: Vec::new(),
             next_animation: 1,
+            next_motion_generation: 1,
+            compositor_waker_installed: false,
             animation_completions: std::collections::VecDeque::new(),
             animation_complete_handler: None,
             dispatching_animation_completions: false,
@@ -461,6 +466,11 @@ impl App {
             #[cfg(feature = "test-support")]
             signal_write_calls: 0,
         }
+    }
+
+    pub(crate) fn install_compositor_waker(&self) {
+        crate::render::compositor_thread::compositor()
+            .set_waker(std::sync::Arc::clone(&self.dispatcher));
     }
 
     pub fn on_frame(&mut self, hook: impl FnMut(&mut App) + 'static) {
@@ -1786,6 +1796,7 @@ impl App {
         animation::animations_running(self, window)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_animations(&self) -> bool {
         animation::has_animations(self)
     }

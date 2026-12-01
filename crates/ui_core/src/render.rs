@@ -11,6 +11,7 @@ pub(crate) mod delta;
 pub(crate) mod frame;
 pub(crate) mod geometry_upload;
 pub(crate) mod layer;
+pub(crate) mod motion;
 pub(crate) mod present_evidence;
 pub(crate) mod retire;
 #[cfg(test)]

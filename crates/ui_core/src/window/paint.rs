@@ -210,6 +210,7 @@ pub(crate) fn paint_frame(
         delta
     };
     delta.palette = window.tree.chains_mut().take_palette();
+    delta.motion = window.take_motion();
     {
         perf_guard!(Absorb);
         if let Some(previous) = window.pending_delta.take() {
@@ -218,6 +219,7 @@ pub(crate) fn paint_frame(
     }
     delta.image_layers = window.image_drawable_layers;
     let scroll_pending = !delta.scroll.is_empty();
+    let motion_pending = delta.motion.is_some();
     #[cfg(feature = "test-support")]
     {
         report.delta = DeltaRecord {
@@ -230,7 +232,7 @@ pub(crate) fn paint_frame(
     }
     let publish = perf_stage!(
         Encode,
-        super::frame::publish_decision(window, &report, scroll_pending)
+        super::frame::publish_decision(window, &report, scroll_pending, motion_pending)
     );
     if let super::frame::PublishDecision::Publish(_) = publish
         && let Some(composed) = perf_stage!(Encode, compose_inline(window, &delta))?
