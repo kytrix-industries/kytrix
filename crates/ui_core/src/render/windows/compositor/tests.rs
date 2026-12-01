@@ -4,7 +4,10 @@ use super::{
     GpuRenderer,
     persist::rtv_handle,
     plan::TargetState,
-    record::{DrawView, bind_frame, draw_ops, draw_root_composite, geometry_root, root_uniform},
+    record::{
+        DrawView, FastPathDraws, bind_frame, draw_ops, draw_root_composite, geometry_root,
+        root_uniform,
+    },
 };
 use crate::{
     error::EngineError,
@@ -18,6 +21,7 @@ use crate::{
         instance::{FrameOp, GeometryDrawGpu, InstanceEncoder},
         primitive::{
             CanvasDraw, GeometryDraw, GlyphRun, Image, PositionedGlyph, Primitive, Quad, QuadPaint,
+            Shadow,
         },
         scene::ChunkStore,
     },
@@ -1825,7 +1829,7 @@ fn render_layer_composite(
                     None,
                     DrawView::ALL,
                     &[],
-                    &mut 0u32,
+                    &mut FastPathDraws::default(),
                 )
                 .expect("layer content ops");
             }
@@ -3731,7 +3735,7 @@ fn a_solid_batch_takes_the_solid_fast_path_pso() {
 }
 
 #[test]
-fn a_rounded_batch_stays_on_the_uber_quad_pso() {
+fn a_rounded_batch_takes_the_rounded_fast_path_pso() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
@@ -3753,6 +3757,61 @@ fn a_rounded_batch_stays_on_the_uber_quad_pso() {
         .expect("submit");
     assert_eq!(stats.draw_calls, 1);
     assert_eq!(stats.solid_draws, 0, "圆角批次不得走 solid 快路径");
+    assert_eq!(
+        stats.rounded_draws, 1,
+        "无 clip、无渐变的圆角批次必须走 rounded 插值器 PSO"
+    );
+    assert_eq!(stats.shadow_draws, 0);
+    let image = renderer.readback().expect("readback");
+    assert_eq!(
+        pixel(&image, 64, 8, 8),
+        [0, 0, 0, 0],
+        "圆角外的四角像素必须完全透明"
+    );
+    assert_eq!(pixel(&image, 64, 24, 20), [255, 127, 64, 255]);
+}
+
+#[test]
+fn a_shadow_batch_takes_the_shadow_fast_path_pso() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let scene = one_chunk_scene(Primitive::Shadow(Shadow {
+        rect: LogicalRect::new(px(16.0), px(16.0), px(24.0), px(24.0)),
+        offset: LogicalPoint::new(px(0.0), px(0.0)),
+        blur: px(4.0),
+        color: Color::srgb(0.0, 0.0, 0.0, 0.5),
+        corner_radius: [px(4.0); 4],
+    }));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    assert_eq!(stats.draw_calls, 1);
+    assert_eq!(stats.shadow_draws, 1, "无 clip 的阴影批次必须走 shadow PSO");
+    assert_eq!(stats.rounded_draws, 0);
+    let image = renderer.readback().expect("readback");
+    let center_alpha = pixel(&image, 64, 28, 28)[3];
+    assert!(
+        (120..=135).contains(&center_alpha),
+        "解析阴影在矩形内部接近满覆盖 × 0.5 α（实测 {center_alpha}）"
+    );
+    assert_eq!(
+        pixel(&image, 64, 2, 2),
+        [0, 0, 0, 0],
+        "阴影几何（3σ+1 pad）之外必须完全透明"
+    );
 }
 
 #[test]
@@ -3805,37 +3864,45 @@ fn a_mixed_instance_batch_falls_back_to_the_uber_quad_pso() {
     assert_eq!(stats.draw_calls, 1, "合并后的单个实例 op 只画一次");
     assert_eq!(
         stats.solid_draws, 0,
-        "混批（含圆角实例）必须整体回退 uber-quad，不得拆条改变 draw 数"
+        "混批（含圆角实例）必须整体回退，不得拆条改变 draw 数"
     );
+    assert_eq!(
+        stats.rounded_draws, 1,
+        "无 clip/无渐变的方角+圆角混批由 rounded 插值器变体整体接管（同一次 draw）"
+    );
+    assert_eq!(stats.shadow_draws, 0);
 }
 
 #[cfg(feature = "perf-probe")]
-struct SolidFastPathReset;
+const QUAD_FAST_PATHS: [bool; 4] = [true, true, true, true];
 
 #[cfg(feature = "perf-probe")]
-impl Drop for SolidFastPathReset {
+const QUAD_UBER_PATHS: [bool; 4] = [false, false, false, false];
+
+#[cfg(feature = "perf-probe")]
+fn set_quad_fast_paths([solid, rounded, shadow, single_clip]: [bool; 4]) {
+    crate::perf::gate::set_solid_fast_path(solid);
+    crate::perf::gate::set_rounded_fast_path(rounded);
+    crate::perf::gate::set_shadow_fast_path(shadow);
+    crate::perf::gate::set_clip_single_item(single_clip);
+}
+
+#[cfg(feature = "perf-probe")]
+struct QuadFastPathReset;
+
+#[cfg(feature = "perf-probe")]
+impl Drop for QuadFastPathReset {
     fn drop(&mut self) {
-        crate::perf::gate::set_solid_fast_path(true);
+        set_quad_fast_paths(QUAD_FAST_PATHS);
     }
 }
 
 #[cfg(feature = "perf-probe")]
-fn submit_solid_pixels(
+fn submit_buffer_pixels(
     renderer: &mut GpuRenderer,
-    scene: &ChunkStore,
+    buffer: &crate::paint::instance::InstanceBuffer,
     frame: u32,
-    solid: bool,
-) -> (u32, Vec<u8>) {
-    crate::perf::gate::set_solid_fast_path(solid);
-    let mut encoder = InstanceEncoder::new();
-    let buffer = encoder
-        .encode(
-            scene,
-            DevicePixelRatio::ONE,
-            resolver(),
-            &crate::paint::geometry_store::GeometryStore::new(),
-        )
-        .expect("encode");
+) -> (crate::render::RenderStats, Vec<u8>) {
     let mut frame_plan = full_plan((64, 64));
     let mut timings = FrameTimings::new();
     let stats = renderer
@@ -3847,7 +3914,72 @@ fn submit_solid_pixels(
         )
         .expect("submit");
     let image = renderer.readback().expect("readback");
-    (stats.solid_draws, image.rgba8)
+    (stats, image.rgba8)
+}
+
+#[cfg(feature = "perf-probe")]
+fn submit_fast_path_pixels(
+    renderer: &mut GpuRenderer,
+    scene: &ChunkStore,
+    frame: u32,
+    fast_paths: [bool; 4],
+) -> (crate::render::RenderStats, Vec<u8>) {
+    set_quad_fast_paths(fast_paths);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    submit_buffer_pixels(renderer, buffer, frame)
+}
+
+#[cfg(feature = "perf-probe")]
+fn rounded_fractional_quad_scene() -> ChunkStore {
+    one_chunk_scene(Primitive::Quad(Quad {
+        bounds: LogicalRect::new(px(8.5), px(8.25), px(20.75), px(13.5)),
+        corner_radius: [px(5.5), px(2.25), px(7.75), px(0.5)],
+        paint: QuadPaint::Solid {
+            fill: Color::srgb(0.2, 0.4, 0.8, 0.75),
+            border: None,
+        },
+    }))
+}
+
+#[cfg(feature = "perf-probe")]
+fn rounded_bordered_quad_scene() -> ChunkStore {
+    one_chunk_scene(Primitive::Quad(Quad {
+        bounds: LogicalRect::new(px(6.0), px(6.0), px(40.0), px(28.0)),
+        corner_radius: [px(10.0), px(4.0), px(10.0), px(4.0)],
+        paint: QuadPaint::Solid {
+            fill: Color::srgb(0.1, 0.2, 0.3, 0.6),
+            border: Some(Border {
+                width: px(3.0),
+                color: Color::srgb(0.9, 0.1, 0.1, 0.8),
+            }),
+        },
+    }))
+}
+
+#[cfg(feature = "perf-probe")]
+fn negative_rounded_raw_buffer() -> crate::paint::instance::InstanceBuffer {
+    let primitive = crate::paint::instance::GpuPrimitive {
+        bounds: [24.0, 24.0, -18.0, -12.0],
+        corner_radius: [5.0; 4],
+        color0: [0.25, 0.5, 1.0, 0.8],
+        color1: [0.0; 4],
+        params0: [0.0, 0.0, crate::paint::instance::GRADIENT_NONE, 6.0],
+        params1: [0.0, 0.0, crate::paint::instance::KIND_QUAD, 0.0],
+        uv: [0.0; 4],
+        clip_rect: [0.0, 0.0, 1.0e30, 1.0e30],
+    };
+    crate::paint::instance::InstanceBuffer::from_raw_instances(
+        vec![primitive],
+        DeviceRect::new(dp(0), dp(0), dp(64), dp(64)),
+    )
 }
 
 #[cfg(feature = "perf-probe")]
@@ -3857,12 +3989,13 @@ fn the_solid_fast_path_is_pixel_identical_to_the_uber_quad() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let _reset = SolidFastPathReset;
+    let _reset = QuadFastPathReset;
     for scene in [solid_quad_scene(), fractional_solid_quad_scene()] {
-        let (uber_solid_draws, uber) = submit_solid_pixels(&mut renderer, &scene, 1, false);
-        assert_eq!(uber_solid_draws, 0);
-        let (solid_solid_draws, solid) = submit_solid_pixels(&mut renderer, &scene, 2, true);
-        assert_eq!(solid_solid_draws, 1);
+        let (uber_stats, uber) = submit_fast_path_pixels(&mut renderer, &scene, 1, QUAD_UBER_PATHS);
+        assert_eq!(uber_stats.solid_draws, 0);
+        let (solid_stats, solid) =
+            submit_fast_path_pixels(&mut renderer, &scene, 2, QUAD_FAST_PATHS);
+        assert_eq!(solid_stats.solid_draws, 1);
         assert_eq!(
             solid, uber,
             "solid 快路径与 uber-quad 的像素必须逐字节一致（含分数位置的 AA 边缘）"
@@ -3871,7 +4004,103 @@ fn the_solid_fast_path_is_pixel_identical_to_the_uber_quad() {
 }
 
 #[cfg(feature = "perf-probe")]
-use crate::paint::primitive::{ClipOp, ClipRect};
+#[test]
+fn the_rounded_fast_path_is_pixel_identical_to_the_uber_quad() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = QuadFastPathReset;
+    for (index, scene) in [
+        rounded_quad_scene(),
+        rounded_fractional_quad_scene(),
+        rounded_bordered_quad_scene(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (uber_stats, uber) = submit_fast_path_pixels(&mut renderer, &scene, 1, QUAD_UBER_PATHS);
+        assert_eq!(uber_stats.rounded_draws, 0);
+        let (rounded_stats, rounded) =
+            submit_fast_path_pixels(&mut renderer, &scene, 2, QUAD_FAST_PATHS);
+        assert_eq!(
+            rounded_stats.rounded_draws, 1,
+            "场景 {index}：rounded 批次必须命中插值器 PSO"
+        );
+        assert_eq!(
+            rounded, uber,
+            "场景 {index}：rounded PSO 与 uber-quad 的像素必须逐字节一致（AA 边/分数位置/边框）"
+        );
+    }
+    let buffer = negative_rounded_raw_buffer();
+    set_quad_fast_paths(QUAD_UBER_PATHS);
+    let (uber_stats, uber) = submit_buffer_pixels(&mut renderer, &buffer, 3);
+    assert_eq!(uber_stats.rounded_draws, 0);
+    set_quad_fast_paths(QUAD_FAST_PATHS);
+    let (rounded_stats, rounded) = submit_buffer_pixels(&mut renderer, &buffer, 4);
+    assert_eq!(rounded_stats.rounded_draws, 1);
+    assert_eq!(
+        rounded, uber,
+        "负尺寸实例：rounded PSO 与 uber-quad 的像素必须逐字节一致"
+    );
+}
+
+#[cfg(feature = "perf-probe")]
+fn shadow_quad_scene(offset: (f32, f32), blur: f32, radius: f32, color: Color) -> ChunkStore {
+    one_chunk_scene(Primitive::Shadow(Shadow {
+        rect: LogicalRect::new(px(10.0), px(10.0), px(30.0), px(24.0)),
+        offset: LogicalPoint::new(px(offset.0), px(offset.1)),
+        blur: px(blur),
+        color,
+        corner_radius: [px(radius); 4],
+    }))
+}
+
+#[cfg(feature = "perf-probe")]
+fn shadow_spread_quad_scene() -> ChunkStore {
+    one_chunk_scene(Primitive::Shadow(Shadow {
+        rect: LogicalRect::new(px(7.0), px(7.0), px(36.0), px(30.0)),
+        offset: LogicalPoint::new(px(0.0), px(0.0)),
+        blur: px(4.0),
+        color: Color::srgb(0.05, 0.05, 0.2, 0.9),
+        corner_radius: [px(9.0); 4],
+    }))
+}
+
+#[cfg(feature = "perf-probe")]
+#[test]
+fn the_shadow_fast_path_is_pixel_identical_to_the_uber_quad() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let _reset = QuadFastPathReset;
+    for (index, scene) in [
+        shadow_quad_scene((4.5, -2.25), 6.0, 6.0, Color::srgb(0.1, 0.2, 0.3, 0.8)),
+        shadow_quad_scene((0.0, 0.0), 30.0, 0.0, Color::srgb(0.0, 0.0, 0.0, 0.5)),
+        shadow_quad_scene((-3.5, 2.5), 2.0, 12.0, Color::srgb(0.2, 0.6, 0.3, 1.0)),
+        shadow_spread_quad_scene(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (uber_stats, uber) = submit_fast_path_pixels(&mut renderer, &scene, 1, QUAD_UBER_PATHS);
+        assert_eq!(uber_stats.shadow_draws, 0);
+        let (shadow_stats, shadow) =
+            submit_fast_path_pixels(&mut renderer, &scene, 2, QUAD_FAST_PATHS);
+        assert_eq!(
+            shadow_stats.shadow_draws, 1,
+            "场景 {index}：shadow 批次必须命中插值器 PSO"
+        );
+        assert_eq!(
+            shadow, uber,
+            "场景 {index}：shadow PSO 与 uber-quad 的像素必须逐字节一致（offset/blur/spread/颜色）"
+        );
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+use crate::paint::primitive::{Border, ClipOp, ClipRect};
 
 #[cfg(feature = "perf-probe")]
 struct ClipSingleItemReset;

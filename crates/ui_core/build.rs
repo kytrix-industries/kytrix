@@ -87,7 +87,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 20] = [
+const CONTRACT_ANCHORS: [&str; 22] = [
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -108,6 +108,8 @@ const CONTRACT_ANCHORS: [&str; 20] = [
     "任一 PSO 变体 ≤ 68 B/px",
     "clip 变体 PSO",
     "clip_item_mask",
+    "rounded 插值器 PSO",
+    "shadow 插值器 PSO",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [
@@ -142,12 +144,36 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 14] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 18] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_quad_clip", "quad_clip.ps.dxil"),
     ("quad.hlsl", "vs_6_2", "vs_quad_solid", "quad_solid.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_quad_solid", "quad_solid.ps.dxil"),
+    (
+        "quad.hlsl",
+        "vs_6_2",
+        "vs_quad_rounded",
+        "quad_rounded.vs.dxil",
+    ),
+    (
+        "quad.hlsl",
+        "ps_6_2",
+        "ps_quad_rounded",
+        "quad_rounded.ps.dxil",
+    ),
+    (
+        "quad.hlsl",
+        "vs_6_2",
+        "vs_quad_shadow",
+        "quad_shadow.vs.dxil",
+    ),
+    (
+        "quad.hlsl",
+        "ps_6_2",
+        "ps_quad_shadow",
+        "quad_shadow.ps.dxil",
+    ),
     ("quad.hlsl", "vs_6_2", "vs_run", "quad_run.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_run", "quad_run.ps.dxil"),
     ("layer.hlsl", "vs_6_2", "vs_layer", "layer.vs.dxil"),

@@ -467,7 +467,7 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
   `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.x <= 0`（无边框）、`params0.z == GRADIENT_NONE`、
   `corner_radius == (0,0,0,0)`。不满足则整段回退 uber-quad（**不拆条**，draw 数不变）。
 * **平台轴**：P3c-1 只在 Windows/D3D12 启用 solid / quad_clip PSO（`AD-054`）；mac/Linux 仍走 uber-quad
-  （三端同批顺延 **P6a**，rounded/shadow 的插值器化变体顺延 **P5**）。片元取数模型对三端的 `ps_main` 仍按本文件 §6
+  （三端同批顺延 **P6a**；rounded/shadow 的插值器化变体已由 **P5** 在 Windows 落地，见下节）。片元取数模型对三端的 `ps_main` 仍按本文件 §6
   的 128/560 B/px 基线断言，solid 变体的静态断言只针对 HLSL 源码。
 * **像素等价**：两套 PSO 的 `SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5` 与 `aa_coverage`
   的梯度输入逐位相同，因此 solid 批次与 uber-quad 的 solid 分支**逐字节一致**（WARP 逐像素门禁）。
@@ -480,16 +480,16 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
   | 变体 | 当前入口（源码静态实测） | 当前 bytes/px | 设计目标 | 落地状态 |
   |---|---|---|---|---|
   | solid | `ps_quad_solid`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 8 | Landed（Windows/D3D12） |
-  | rounded | `ps_main`（uber）：1 次实例 SRV = 128 + 基价 8；带 9 层 clip 链时再 +432（最坏 560，P0 基线口径） | **136** | 32 | **P5 未达**（rounded 插值器变体未落地） |
-  | shadow | 同 rounded | **136** | 48 | **P5 未达**（shadow 插值器变体未落地） |
-  | clip | `ps_quad_clip`（Windows）：1 次实例 SRV = 128 + 单条 `ClipEntry` 48 = 176；ClipBaked 回退仍是 9 × 48 = 432（560） | **176** | 64 | Windows 已实现 / **mac/Linux 待 P6a**；实例插值器化 **P5 未达** |
+  | rounded | `ps_quad_rounded`：0 次实例 SRV、0 次 clip、基价 8（local_px 插值，其余 nointerpolation） | **8** | 32 | Landed（Windows/D3D12；mac/Linux 待 P6a） |
+  | shadow | `ps_quad_shadow`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 48 | Landed（Windows/D3D12；mac/Linux 待 P6a） |
+  | clip | `ps_quad_clip`（Windows）：1 次实例 SRV = 128 + 单条 `ClipEntry` 48 = 176；ClipBaked 回退仍是 9 × 48 = 432（560） | **176** | 64 | Windows 已实现 / **mac/Linux 待 P6a**；clip 的实例插值器化未落地 |
 
   账本由 `shader_contract` 的 `variant_entry_loads` 实测推导（`PSO_VARIANT_LEDGER` 注册当前值），三条门禁：
-  ① 注册值与实测漂移即红（例如 `ps_main` 多读一次实例 ⇒ rounded 264）；② 状态不是 Landed 的变体必须
+  ① 注册值与实测漂移即红（例如 `ps_quad_rounded` 多读一次实例 ⇒ rounded 136）；② 状态不是 Landed 的变体必须
   `当前值 > 目标`（「未落地却声称达标」也红）；③ Landed 变体必须 `当前值 ≤ 目标`。
-* **门禁**：`shader_contract` 的 `PsoVariant` 账本断言（当前值 8/136/136/176、目标 8/32/48/64）+ solid 片元
-  0 storage 读的源码静态断言 + 反向门禁（`ps_main` 多读一次实例即红）；`gpu_gate` 的 `solid` 4K 场景在 WARP 上
-  ≤1.1× 同覆盖 `quad` 场景。
+* **门禁**：`shader_contract` 的 `PsoVariant` 账本断言（当前值 8/8/8/176、目标 8/32/48/64）+ solid/rounded/shadow
+  片元 0 storage 读的源码静态断言 + 反向门禁（`ps_quad_rounded` / `ps_quad_shadow` 多读一次实例即红）；`gpu_gate`
+  的 `solid`/`rounded`/`shadow` 4K 场景在 WARP 上分别 ≤1.1× 同覆盖 `quad`/`rounded_uber`/`shadow_uber` 场景。
 
 ### clip 变体 PSO（P3c-1b，`quad.hlsl`）
 
@@ -505,7 +505,50 @@ CPU 侧在编码期把 op 的整条 clip 链**预合成为单条** `ClipEntry`�
 | 预合成标记 | `ClipEntry.meta.z` 的 bit0 = `rounded_approximate`（`r - min(dx, dy) ≤ 1 px` 的保守吸附，触发时该条条目与旧逐条链的像素差 ≤1 px）；`meta.z` 其它位恒 0，`meta.w` 恒 0 |
 | 像素等价 | `params1.w <= 1` 的实例在 `ps_main`（逐条链，链长 ≤1）与 `ps_quad_clip` 下**逐字节相同**（WARP A/B：单条圆角、直边切割、嵌套矩形）；`ClipBaked` 批次仍走 `ps_main`，与旧链逐字节一致（WARP A/B：多层圆角嵌套） |
 | 平台轴 | Windows D3D12 启用 `quad_clip` PSO；mac/Linux 仍用 `ps_main` 的逐条链（预合成后的链长多为 1，语义等价）——三端同批顺延 **P6a**（`AD-054`） |
-| bytes/px | clip 通道 = **1 × `ClipEntry` = 48 B**（≤ 通道预算 56）；**当前值 = 128 实例 + 48 = 176**（目标 64）；实例 SRV 的 128 B 由 **P5** 插值器化收敛 |
+| bytes/px | clip 通道 = **1 × `ClipEntry` = 48 B**（≤ 通道预算 56）；**当前值 = 128 实例 + 48 = 176**（目标 64）；实例 SRV 的 128 B 未随 P5 收敛（P5 只落 rounded/shadow），仍需后续插值器化 |
+
+### rounded 插值器 PSO（P5，`quad.hlsl`）
+
+`kind = 0`、无 clip 链、`gradient_kind == NONE` 的整段 Quad 批次走独立 PSO（入口 `vs_quad_rounded` /
+`ps_quad_rounded`，D3D12 产物 `quad_rounded.vs.dxil` / `quad_rounded.ps.dxil`）。与 uber-quad 的差别**只在片元取数**：
+
+| 项 | uber-quad（`vs_main`/`ps_main`） | rounded 插值器（`vs_quad_rounded`/`ps_quad_rounded`） |
+|---|---|---|
+| bounds/radii/border/颜色 | 片元每像素从 `instances[flat instance]` 重新读 128 B | VS 逐顶点读一次（顶点率，每 quad 1 次，不计 per-pixel storage），再以 `nointerpolation` 交给 PS |
+| 片元读实例 SRV | 每像素 1 次（128 B） | **0 次**：`local_px` 插值（8 B），`half_size`/`radii`/`border`/`color0`/`color1`/`alpha` 全 `nointerpolation` |
+| 片元读 clip 链 | `clip_mask` 最多 9 × 48 B | **不做**（批次要求 `params1.x == 0`） |
+| 数学 | `kind==0` 分支：`sd_rounded_rect` + `aa_coverage` + `gradient_eval`（NONE）+ 可选边框环 | 同一份 `sd_rounded_rect`（真实 radii）+ `aa_coverage` + 方角/圆角边框环；**无**渐变分支 |
+| 输出 | `apply_gamma(fill × coverage × clip_mask × alpha)` | `apply_gamma(color × coverage × alpha)`（clip_mask ≡ 1 已省） |
+
+* **选择条件（CPU 侧，`render/windows/compositor/record.rs`）**：整段 `FrameOp::Instances` 的每个实例都满足
+  `params1.z == KIND_QUAD`、`params1.x == 0`（无 clip 链）、`params0.z == GRADIENT_NONE`。边框与任意半径
+  （含全 0、分数、非法域）都由变体保留同一份数学；不满足则整段回退（**不拆条**，draw 数不变）。
+  分类顺序：solid → rounded → shadow → quad_clip → uber；solid 与 rounded 互斥（solid 要求半径全 0），
+  方角+圆角混批由 rounded 整体接管。
+* **像素等价**：`SV_Position`、`local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、`aa_coverage` 的梯度输入与
+  uber-quad 的 `kind==0` 分支逐位相同（nointerpolation 只是把实例值原样搬进 PS），因此 rounded 批次与 uber-quad
+  **逐字节一致**（WARP 逐像素门禁覆盖 AA 边、分数位置、边框、负尺寸防御路径）。
+* **平台轴**：Windows/D3D12 启用 `quad_rounded` PSO；mac/Linux 仍走 uber-quad（三端同批顺延 **P6a**）。
+* **bytes/px**：0 实例 SRV + 0 clip + 插值基价 8 = **8 B/px**（目标 32，任一 PSO 变体 ≤68）。
+
+### shadow 插值器 PSO（P5，`quad.hlsl`）
+
+`kind = 3`（`KIND_SHADOW`）、无 clip 链的整段 Shadow 批次走独立 PSO（入口 `vs_quad_shadow` / `ps_quad_shadow`，
+D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
+
+| 项 | uber-quad（`vs_main`/`ps_main`） | shadow 插值器（`vs_quad_shadow`/`ps_quad_shadow`） |
+|---|---|---|
+| bounds/radii/blur/颜色 | 片元每像素从 `instances[flat instance]` 重新读 128 B | VS 逐顶点读一次，再以 `nointerpolation` 交给 PS |
+| 片元读实例 SRV | 每像素 1 次（128 B） | **0 次**：`local_px` 插值（8 B），`half_size`/`radii`/`blur`/`color`/`alpha` 全 `nointerpolation` |
+| 片元读 clip 链 | `clip_mask` 最多 9 × 48 B | **不做**（批次要求 `params1.x == 0`） |
+| 数学 | `kind==3` 分支：`color0 × analytic_shadow(local_px, half_size, radii, params0.y)` | 同一份 `analytic_shadow`（可分离高斯 + 角部混合，`σ = max(blur×0.5, 0.35)`） |
+| 输出 | `apply_gamma(color × clip_mask × alpha)` | `apply_gamma(color × alpha)`（clip_mask ≡ 1 已省） |
+
+* **选择条件**：整段实例都满足 `params1.z == KIND_SHADOW`、`params1.x == 0`；任一实例有 clip 链或有其它 kind
+  则整段回退（**不拆条**）。
+* **像素等价**：`local_px` 与 `half_size` 的顶点公式与 uber-quad 逐位相同，`analytic_shadow` 是同一个函数；
+  WARP A/B 覆盖 offset/blur/颜色/正负偏移与 spread 烘焙后的投影盒，**逐字节一致**。
+* **平台轴 / bytes/px**：同 rounded（Windows 启用、mac/Linux 待 P6a；**8 B/px**，目标 48）。
 
 ## 8. 图集采样
 

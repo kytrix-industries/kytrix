@@ -2,6 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static SOLID_FAST_PATH: AtomicBool = AtomicBool::new(true);
 
+static ROUNDED_FAST_PATH: AtomicBool = AtomicBool::new(true);
+
+static SHADOW_FAST_PATH: AtomicBool = AtomicBool::new(true);
+
 static CLIP_SINGLE_ITEM: AtomicBool = AtomicBool::new(true);
 
 static CLIP_PRECOMPOSE: AtomicBool = AtomicBool::new(true);
@@ -14,6 +18,22 @@ pub fn set_solid_fast_path(enabled: bool) {
 
 pub(crate) fn solid_fast_path() -> bool {
     SOLID_FAST_PATH.load(Ordering::Relaxed)
+}
+
+pub fn set_rounded_fast_path(enabled: bool) {
+    ROUNDED_FAST_PATH.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn rounded_fast_path() -> bool {
+    ROUNDED_FAST_PATH.load(Ordering::Relaxed)
+}
+
+pub fn set_shadow_fast_path(enabled: bool) {
+    SHADOW_FAST_PATH.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn shadow_fast_path() -> bool {
+    SHADOW_FAST_PATH.load(Ordering::Relaxed)
 }
 
 pub fn set_clip_single_item(enabled: bool) {

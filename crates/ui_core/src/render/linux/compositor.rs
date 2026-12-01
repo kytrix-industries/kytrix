@@ -761,6 +761,8 @@ impl GpuRenderer {
                 glyph_runs: payload.drawn_runs(),
                 glyph_quads: payload.drawn_quads(),
                 solid_draws: 0,
+                rounded_draws: 0,
+                shadow_draws: 0,
                 #[cfg(feature = "perf-probe")]
                 clip_draws: 0,
                 #[cfg(feature = "perf-probe")]

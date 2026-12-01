@@ -137,6 +137,99 @@ float4 ps_quad_solid(SolidVsOut input) : SV_Target {
     return apply_gamma(input.color * coverage * input.alpha);
 }
 
+struct RoundedVsOut {
+    float4 position : SV_Position;
+    float2 local_px : TEXCOORD0;
+    nointerpolation float2 half_size : TEXCOORD1;
+    nointerpolation float4 radii : TEXCOORD2;
+    nointerpolation float border : TEXCOORD3;
+    nointerpolation float4 color0 : TEXCOORD4;
+    nointerpolation float4 color1 : TEXCOORD5;
+    nointerpolation float alpha : TEXCOORD6;
+};
+
+RoundedVsOut vs_quad_rounded(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
+    uint base = (uint)draw.clip.y;
+    GpuPrimitive p = instances[instance_id + base];
+
+    float2 corner = float2((float)(vertex_id & 1u), (float)(vertex_id >> 1));
+    float2 origin = p.bounds.xy;
+    float2 size = max(p.bounds.zw, 0.0);
+    float pad = p.params0.w;
+
+    float2 lo = origin - pad;
+    float2 hi = origin + size + pad;
+    float2 world_px = lerp(lo, hi, corner);
+    float2 center = origin + size * 0.5;
+
+    RoundedVsOut o;
+    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.local_px = world_px - center;
+    o.half_size = size * 0.5;
+    o.radii = p.corner_radius;
+    o.border = p.params0.x;
+    o.color0 = p.color0;
+    o.color1 = p.color1;
+    o.alpha = draw.clip.w;
+    return o;
+}
+
+float4 ps_quad_rounded(RoundedVsOut input) : SV_Target {
+    float d_outer = sd_rounded_rect(input.local_px, input.half_size, input.radii);
+    float coverage = aa_coverage(d_outer);
+    float4 color = input.color0 * coverage;
+    float border = input.border;
+    if (border > 0.0) {
+        float4 inner_radii = max(input.radii - border, 0.0);
+        float2 inner_half = max(input.half_size - border, 0.0);
+        float inner = aa_coverage(sd_rounded_rect(input.local_px, inner_half, inner_radii));
+        float ring = max(coverage - inner, 0.0);
+        color += (input.color1 - input.color0 * input.color1.a) * ring;
+    }
+    return apply_gamma(color * input.alpha);
+}
+
+struct ShadowVsOut {
+    float4 position : SV_Position;
+    float2 local_px : TEXCOORD0;
+    nointerpolation float2 half_size : TEXCOORD1;
+    nointerpolation float4 radii : TEXCOORD2;
+    nointerpolation float blur : TEXCOORD3;
+    nointerpolation float4 color : TEXCOORD4;
+    nointerpolation float alpha : TEXCOORD5;
+};
+
+ShadowVsOut vs_quad_shadow(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
+    uint base = (uint)draw.clip.y;
+    GpuPrimitive p = instances[instance_id + base];
+
+    float2 corner = float2((float)(vertex_id & 1u), (float)(vertex_id >> 1));
+    float2 origin = p.bounds.xy;
+    float2 size = max(p.bounds.zw, 0.0);
+    float pad = p.params0.w;
+
+    float2 lo = origin - pad;
+    float2 hi = origin + size + pad;
+    float2 world_px = lerp(lo, hi, corner);
+    float2 center = origin + size * 0.5;
+
+    ShadowVsOut o;
+    o.position = float4(to_ndc(world_px + frame.params.yz), 0.0, 1.0);
+    o.local_px = world_px - center;
+    o.half_size = size * 0.5;
+    o.radii = p.corner_radius;
+    o.blur = p.params0.y;
+    o.color = p.color0;
+    o.alpha = draw.clip.w;
+    return o;
+}
+
+float4 ps_quad_shadow(ShadowVsOut input) : SV_Target {
+    float4 color = input.color * analytic_shadow(input.local_px, input.half_size,
+                                                input.radii, input.blur);
+    return apply_gamma(color * input.alpha);
+}
+
 struct RunVsOut {
     float4 position : SV_Position;
     float2 local_px : TEXCOORD0;

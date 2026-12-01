@@ -32,7 +32,16 @@ const SCENE_OBSERVATION_SAMPLES: u32 = 40;
 const USER_NOTE_PREFIX: &str = "note: ";
 const GPU_GATE_SCHEMA: &str = "gpu_gate.v1";
 const GPU_MIN_MEASURED_FRAMES: u32 = 30;
-const GPU_VARIANTS: [&str; 6] = ["solid", "quad", "rounded", "shadow", "clip", "clip_single"];
+const GPU_VARIANTS: [&str; 8] = [
+    "solid",
+    "quad",
+    "rounded",
+    "shadow",
+    "rounded_uber",
+    "shadow_uber",
+    "clip",
+    "clip_single",
+];
 const GPU_OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
 const SCENE_PREFIXES: [&str; 25] = [
     "E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12", "E13", "E14", "E16",

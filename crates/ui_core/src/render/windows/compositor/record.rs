@@ -27,7 +27,7 @@ use crate::{
         geometry::GeometryPipeline,
         instance::{
             CLIP_SINGLE_ITEM_DEPTH, FrameOp, GRADIENT_NONE, GeometryDrawGpu, GpuPrimitive,
-            KIND_QUAD, scroll_offset,
+            KIND_QUAD, KIND_SHADOW, scroll_offset,
         },
     },
     render::{
@@ -399,7 +399,7 @@ pub(super) fn record(
     } else {
         recorder.mirror.instances().bytes()
     };
-    let mut solid_draws = 0u32;
+    let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]
     let clip_stats = clip_frame_stats(payload, instance_bytes);
     let present;
@@ -443,7 +443,7 @@ pub(super) fn record(
                     scale: recorder.scale,
                     slot: slot.index,
                     solid_bytes: instance_bytes,
-                    solid_draws: &mut solid_draws,
+                    fast_path_draws: &mut fast_path_draws,
                 },
                 payload,
                 layers,
@@ -500,7 +500,7 @@ pub(super) fn record(
                     palette,
                     recorder.scale,
                     instance_bytes,
-                    &mut solid_draws,
+                    &mut fast_path_draws,
                 )?;
                 transition(
                     list,
@@ -554,7 +554,7 @@ pub(super) fn record(
                     palette,
                     recorder.scale,
                     instance_bytes,
-                    &mut solid_draws,
+                    &mut fast_path_draws,
                 )?;
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
@@ -614,7 +614,7 @@ pub(super) fn record(
                         palette,
                         recorder.scale,
                         instance_bytes,
-                        &mut solid_draws,
+                        &mut fast_path_draws,
                     )?);
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
@@ -657,7 +657,9 @@ pub(super) fn record(
         instances: payload.drawn_instances() + payload.drawn_runs(),
         glyph_runs: payload.drawn_runs(),
         glyph_quads: payload.drawn_quads(),
-        solid_draws,
+        solid_draws: fast_path_draws.solid,
+        rounded_draws: fast_path_draws.rounded,
+        shadow_draws: fast_path_draws.shadow,
         #[cfg(feature = "perf-probe")]
         clip_draws: clip_stats.0,
         #[cfg(feature = "perf-probe")]
@@ -681,6 +683,10 @@ pub(super) fn record(
     debug_assert!(
         stats.solid_draws <= stats.draw_calls,
         "solid 快路径的 draw 数不得超过总 draw 数"
+    );
+    debug_assert!(
+        stats.rounded_draws <= stats.draw_calls && stats.shadow_draws <= stats.draw_calls,
+        "rounded/shadow 快路径的 draw 数不得超过总 draw 数"
     );
     Ok(RecordedFrame { stats, present })
 }
@@ -724,6 +730,8 @@ pub(super) fn bind_frame(
 enum PsoTag {
     Quad,
     QuadSolid,
+    QuadRounded,
+    QuadShadow,
     QuadClip,
     QuadRun,
     Geometry(GeometryPipeline),
@@ -751,6 +759,28 @@ fn solid_fast_path() -> bool {
     }
 }
 
+fn rounded_fast_path() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::rounded_fast_path()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
+}
+
+fn shadow_fast_path() -> bool {
+    #[cfg(feature = "perf-probe")]
+    {
+        crate::perf::gate::shadow_fast_path()
+    }
+    #[cfg(not(feature = "perf-probe"))]
+    {
+        true
+    }
+}
+
 fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
     primitive.params1[2] == KIND_QUAD
         && primitive.params1[0] == 0.0
@@ -759,19 +789,42 @@ fn instance_is_solid(primitive: &GpuPrimitive) -> bool {
         && primitive.corner_radius == [0.0; 4]
 }
 
+fn instance_is_rounded(primitive: &GpuPrimitive) -> bool {
+    primitive.params1[2] == KIND_QUAD
+        && primitive.params1[0] == 0.0
+        && primitive.params0[2] == GRADIENT_NONE
+}
+
+fn instance_is_shadow(primitive: &GpuPrimitive) -> bool {
+    primitive.params1[2] == KIND_SHADOW && primitive.params1[0] == 0.0
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct BatchDrawFlags {
     solid: bool,
+    rounded: bool,
+    shadow: bool,
     single_clip: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FastPathDraws {
+    pub solid: u32,
+    pub rounded: u32,
+    pub shadow: u32,
 }
 
 fn batch_draw_flags(bytes: &[u8], start: u32, len: u32) -> Option<BatchDrawFlags> {
     let mut flags = BatchDrawFlags {
         solid: true,
+        rounded: true,
+        shadow: true,
         single_clip: true,
     };
     for primitive in batch_entries(bytes, start, len)? {
         flags.solid &= instance_is_solid(&primitive);
+        flags.rounded &= instance_is_rounded(&primitive);
+        flags.shadow &= instance_is_shadow(&primitive);
         flags.single_clip &= primitive.params1[3] <= CLIP_SINGLE_ITEM_DEPTH as f32;
     }
     Some(flags)
@@ -916,7 +969,7 @@ pub(super) fn draw_ops(
     palette: Option<&crate::render::chain::Palettes>,
     view: DrawView,
     solid_bytes: &[u8],
-    solid_draws: &mut u32,
+    fast_path_draws: &mut FastPathDraws,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
     let mut visited = 0u32;
@@ -1022,12 +1075,23 @@ pub(super) fn draw_ops(
                 }
                 let flags = batch_draw_flags(solid_bytes, start, len);
                 let solid = solid_enabled && flags.is_some_and(|flags| flags.solid);
-                let single = solid_enabled
+                let rounded =
+                    !solid && rounded_fast_path() && flags.is_some_and(|flags| flags.rounded);
+                let shadow = !solid
+                    && !rounded
+                    && shadow_fast_path()
+                    && flags.is_some_and(|flags| flags.shadow);
+                let single = !solid
+                    && !rounded
+                    && !shadow
                     && clip_single_item()
-                    && !solid
                     && flags.is_some_and(|flags| flags.single_clip);
                 let tag = if solid {
                     PsoTag::QuadSolid
+                } else if rounded {
+                    PsoTag::QuadRounded
+                } else if shadow {
+                    PsoTag::QuadShadow
                 } else if single {
                     PsoTag::QuadClip
                 } else {
@@ -1037,6 +1101,8 @@ pub(super) fn draw_ops(
                     if last_pipeline != Some(tag) {
                         match tag {
                             PsoTag::QuadSolid => list.SetPipelineState(pipeline.quad_solid()),
+                            PsoTag::QuadRounded => list.SetPipelineState(pipeline.quad_rounded()),
+                            PsoTag::QuadShadow => list.SetPipelineState(pipeline.quad_shadow()),
                             PsoTag::QuadClip => list.SetPipelineState(pipeline.quad_clip()),
                             _ => list.SetPipelineState(pipeline.quad()),
                         }
@@ -1058,7 +1124,11 @@ pub(super) fn draw_ops(
                     unsafe { list.RSSetScissorRects(&[scissor]) };
                 }
                 if solid {
-                    *solid_draws = solid_draws.saturating_add(1);
+                    fast_path_draws.solid = fast_path_draws.solid.saturating_add(1);
+                } else if rounded {
+                    fast_path_draws.rounded = fast_path_draws.rounded.saturating_add(1);
+                } else if shadow {
+                    fast_path_draws.shadow = fast_path_draws.shadow.saturating_add(1);
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
@@ -1270,7 +1340,7 @@ pub(super) struct LayerContentPass<'a> {
     pub scale: f32,
     pub slot: usize,
     pub solid_bytes: &'a [u8],
-    pub solid_draws: &'a mut u32,
+    pub fast_path_draws: &'a mut FastPathDraws,
 }
 
 pub(super) fn draw_layer_contents(
@@ -1356,7 +1426,7 @@ pub(super) fn draw_layer_contents(
                         pass.palette,
                         view.range(cursor, boundary),
                         pass.solid_bytes,
-                        &mut *pass.solid_draws,
+                        &mut *pass.fast_path_draws,
                     )
                     .ok()?
                     .0,
@@ -1386,7 +1456,7 @@ pub(super) fn draw_layer_contents(
                     pass.palette,
                     view.range(cursor, ops.len()),
                     pass.solid_bytes,
-                    &mut *pass.solid_draws,
+                    &mut *pass.fast_path_draws,
                 )
                 .ok()?
                 .0,
@@ -1487,7 +1557,7 @@ pub(super) fn draw_scene_pass(
     palette: Option<&Palettes>,
     scale: f32,
     solid_bytes: &[u8],
-    solid_draws: &mut u32,
+    fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let view = if layer_pass {
         DrawView::unlayered()
@@ -1514,7 +1584,7 @@ pub(super) fn draw_scene_pass(
                         palette,
                         view.range(cursor, boundary),
                         solid_bytes,
-                        &mut *solid_draws,
+                        &mut *fast_path_draws,
                     )?
                     .0,
                 );
@@ -1549,7 +1619,7 @@ pub(super) fn draw_scene_pass(
                 palette,
                 view.range(cursor, ops.len()),
                 solid_bytes,
-                &mut *solid_draws,
+                &mut *fast_path_draws,
             )?
             .0,
         );
@@ -1593,7 +1663,7 @@ pub(super) fn draw_root_composite(
 }
 #[cfg(test)]
 mod tests {
-    use super::{batch_draw_flags, instance_is_solid};
+    use super::{batch_draw_flags, instance_is_rounded, instance_is_shadow, instance_is_solid};
     use crate::paint::instance::{GRADIENT_NONE, GpuPrimitive, KIND_QUAD, KIND_SHADOW};
 
     fn solid_primitive() -> GpuPrimitive {
@@ -1693,5 +1763,112 @@ mod tests {
             !flags.single_clip,
             "批次内任一链长 > 1 都不得整体切单条 PSO"
         );
+    }
+
+    fn rounded_primitive(radius: [f32; 4]) -> GpuPrimitive {
+        let mut primitive = solid_primitive();
+        primitive.corner_radius = radius;
+        primitive
+    }
+
+    fn shadow_primitive() -> GpuPrimitive {
+        let mut primitive = solid_primitive();
+        primitive.params0 = [0.0, 12.0, GRADIENT_NONE, 7.0];
+        primitive.params1 = [0.0, 0.0, KIND_SHADOW, 0.0];
+        primitive
+    }
+
+    #[test]
+    fn a_clip_free_gradient_free_quad_is_a_rounded_instance() {
+        let rounded = rounded_primitive([6.0; 4]);
+        assert!(instance_is_rounded(&rounded));
+        assert!(!instance_is_solid(&rounded));
+        assert!(!solid_flags(&bytes(&[rounded]), 0, 1));
+        let flags = batch_draw_flags(&bytes(&[rounded]), 0, 1).expect("批次必须可读");
+        assert!(flags.rounded);
+        let bordered = {
+            let mut primitive = rounded_primitive([6.0; 4]);
+            primitive.params0[0] = 2.0;
+            primitive
+        };
+        assert!(
+            instance_is_rounded(&bordered),
+            "边框由 nointerpolation 变体承载"
+        );
+        assert!(
+            instance_is_rounded(&solid_primitive()),
+            "方角实例也可走 rounded 变体"
+        );
+        let negative = {
+            let mut primitive = rounded_primitive([6.0; 4]);
+            primitive.bounds[2] = -12.0;
+            primitive.bounds[3] = -4.0;
+            primitive
+        };
+        assert!(
+            instance_is_rounded(&negative),
+            "负尺寸实例的分类只看 kind/clip/gradient"
+        );
+    }
+
+    #[test]
+    fn gradient_and_clipped_quads_do_not_enter_the_rounded_variant() {
+        let mut gradient = rounded_primitive([6.0; 4]);
+        gradient.params0[2] = 1.0;
+        assert!(!instance_is_rounded(&gradient));
+        let mut clipped = rounded_primitive([6.0; 4]);
+        clipped.params1[0] = 1.0;
+        assert!(!instance_is_rounded(&clipped));
+        let mut shadow = shadow_primitive();
+        shadow.corner_radius = [6.0; 4];
+        assert!(!instance_is_rounded(&shadow));
+        let glyph = {
+            let mut primitive = rounded_primitive([6.0; 4]);
+            primitive.params1[2] = 1.0;
+            primitive
+        };
+        assert!(
+            !instance_is_rounded(&glyph),
+            "非 KIND_QUAD 不得走 rounded 变体"
+        );
+    }
+
+    #[test]
+    fn an_unclipped_shadow_instance_enters_the_shadow_variant() {
+        let shadow = shadow_primitive();
+        assert!(instance_is_shadow(&shadow));
+        assert!(!instance_is_solid(&shadow));
+        assert!(
+            batch_draw_flags(&bytes(&[shadow]), 0, 1)
+                .expect("批次")
+                .shadow
+        );
+        let mut clipped = shadow_primitive();
+        clipped.params1[0] = 1.0;
+        clipped.params1[3] = 1.0;
+        assert!(
+            !instance_is_shadow(&clipped),
+            "有 clip 链的阴影走 uber/clip 变体"
+        );
+        assert!(!instance_is_shadow(&solid_primitive()));
+    }
+
+    #[test]
+    fn a_mixed_batch_only_takes_a_variant_when_every_instance_matches() {
+        let rounded = rounded_primitive([6.0; 4]);
+        let shadow = shadow_primitive();
+        let mixed = bytes(&[rounded, shadow]);
+        let flags = batch_draw_flags(&mixed, 0, 2).expect("批次必须可读");
+        assert!(!flags.solid);
+        assert!(!flags.rounded, "混入阴影实例不得整体切 rounded PSO");
+        assert!(!flags.shadow, "混入圆角实例不得整体切 shadow PSO");
+        assert!(flags.single_clip, "无 clip 的混合批次仍可走单条 clip 通道");
+        let all_rounded = bytes(&[rounded, rounded_primitive([3.0; 4])]);
+        let flags = batch_draw_flags(&all_rounded, 0, 2).expect("批次必须可读");
+        assert!(flags.rounded, "整段圆角（含不同半径）必须走 rounded PSO");
+        let solid_and_rounded = bytes(&[solid_primitive(), rounded]);
+        let flags = batch_draw_flags(&solid_and_rounded, 0, 2).expect("批次必须可读");
+        assert!(!flags.solid);
+        assert!(flags.rounded, "方角与圆角混批由 rounded 变体整体接管");
     }
 }

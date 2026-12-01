@@ -568,7 +568,6 @@ enum PsoVariant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VariantLanding {
     Landed,
-    PendingP5,
     PendingP5AndP6a,
 }
 
@@ -577,7 +576,6 @@ impl VariantLanding {
     const fn label(self) -> &'static str {
         match self {
             Self::Landed => "已落地（Windows/D3D12）",
-            Self::PendingP5 => "P5 未达（rounded/shadow 插值器变体未落地，当前走 uber ps_main）",
             Self::PendingP5AndP6a => "Windows 已实现 / P5 实例插值器未达 · mac/Linux 待 P6a",
         }
     }
@@ -604,7 +602,8 @@ impl PsoVariant {
         match self {
             Self::Solid => "ps_quad_solid",
             Self::Clip => "ps_quad_clip",
-            Self::Rounded | Self::Shadow => "ps_main",
+            Self::Rounded => "ps_quad_rounded",
+            Self::Shadow => "ps_quad_shadow",
         }
     }
 
@@ -619,8 +618,7 @@ impl PsoVariant {
 
     const fn landing(self) -> VariantLanding {
         match self {
-            Self::Solid => VariantLanding::Landed,
-            Self::Rounded | Self::Shadow => VariantLanding::PendingP5,
+            Self::Solid | Self::Rounded | Self::Shadow => VariantLanding::Landed,
             Self::Clip => VariantLanding::PendingP5AndP6a,
         }
     }
@@ -672,15 +670,15 @@ const PSO_VARIANT_LEDGER: [PsoVariantLedgerEntry; 4] = [
     },
     PsoVariantLedgerEntry {
         variant: PsoVariant::Rounded,
-        current_bytes_px: 136,
+        current_bytes_px: 8,
         target_bytes_px: 32,
-        landing: VariantLanding::PendingP5,
+        landing: VariantLanding::Landed,
     },
     PsoVariantLedgerEntry {
         variant: PsoVariant::Shadow,
-        current_bytes_px: 136,
+        current_bytes_px: 8,
         target_bytes_px: 48,
-        landing: VariantLanding::PendingP5,
+        landing: VariantLanding::Landed,
     },
     PsoVariantLedgerEntry {
         variant: PsoVariant::Clip,
@@ -708,10 +706,8 @@ fn pso_variant_budget(
         PsoVariant::Solid | PsoVariant::Rounded | PsoVariant::Shadow => 0,
     };
     let max_chain_bytes_px = match variant {
-        PsoVariant::Solid => 0,
-        PsoVariant::Rounded | PsoVariant::Shadow | PsoVariant::Clip => {
-            model.max_clip_items.saturating_mul(model.clip_entry_bytes)
-        }
+        PsoVariant::Solid | PsoVariant::Rounded | PsoVariant::Shadow => 0,
+        PsoVariant::Clip => model.max_clip_items.saturating_mul(model.clip_entry_bytes),
     };
     let base_bytes_px = match variant {
         PsoVariant::Clip => 0,
@@ -830,7 +826,13 @@ fn variant_entry_loads(
         PsoVariant::Solid => {
             struct_interpolants_in(source, "SolidVsOut", "sv_position", "nointerpolation")?
         }
-        PsoVariant::Rounded | PsoVariant::Shadow | PsoVariant::Clip => interpolant_bytes(source)?,
+        PsoVariant::Rounded => {
+            struct_interpolants_in(source, "RoundedVsOut", "sv_position", "nointerpolation")?
+        }
+        PsoVariant::Shadow => {
+            struct_interpolants_in(source, "ShadowVsOut", "sv_position", "nointerpolation")?
+        }
+        PsoVariant::Clip => interpolant_bytes(source)?,
     };
     Ok(VariantEntryLoads {
         instance_reads_per_px: entry_text.matches("instances[").count() as u32,
@@ -1985,12 +1987,16 @@ mod tests {
             "P3c-1 的有限变体清单：solid / rounded / shadow / clip"
         );
         assert_eq!(PsoVariant::Solid.landing(), VariantLanding::Landed);
-        assert_eq!(PsoVariant::Rounded.landing(), VariantLanding::PendingP5);
-        assert_eq!(PsoVariant::Shadow.landing(), VariantLanding::PendingP5);
+        assert_eq!(PsoVariant::Rounded.landing(), VariantLanding::Landed);
+        assert_eq!(PsoVariant::Shadow.landing(), VariantLanding::Landed);
         assert_eq!(PsoVariant::Clip.landing(), VariantLanding::PendingP5AndP6a);
         assert!(
-            PsoVariant::Rounded.landing().label().contains("P5"),
-            "rounded/shadow 的插值器未达必须标 P5"
+            !PsoVariant::Rounded.landing().label().contains("P5"),
+            "rounded 插值器变体已落地，落地标签不得再声称 P5 未达"
+        );
+        assert!(
+            !PsoVariant::Shadow.landing().label().contains("P5"),
+            "shadow 插值器变体已落地，落地标签不得再声称 P5 未达"
         );
         assert!(
             PsoVariant::Clip.landing().label().contains("P6a"),
@@ -2016,22 +2022,25 @@ mod tests {
         assert_eq!(solid.max_chain_bytes_px, 0, "solid 批次按条件不得有 clip");
         assert!(solid.landing.landed());
         let rounded = budget_of(PsoVariant::Rounded);
-        assert_eq!(rounded.instance_reads_per_px, 1);
-        assert_eq!(rounded.instance_bytes_px, 128);
+        assert_eq!(rounded.instance_reads_per_px, 0, "rounded 片元不读实例 SRV");
+        assert_eq!(rounded.instance_bytes_px, 0);
         assert_eq!(rounded.clip_channel_bytes_px, 0, "rounded 行只计自身通道");
         assert_eq!(
-            rounded.max_chain_bytes_px, 432,
-            "ps_main 逐条 clip 链的最坏读 = 9 × 48"
+            rounded.max_chain_bytes_px, 0,
+            "rounded 变体的批次条件要求 params1.x == 0，不存在 clip 链回退"
         );
         assert_eq!(
-            rounded.current_bytes_px, 136,
-            "uber 链真实值 = 128 实例 + 8 基价"
+            rounded.current_bytes_px, 8,
+            "插值器化 rounded 真实值 = 0 实例 + 8 基价"
         );
         assert_eq!(rounded.target_bytes_px, 32);
-        assert_eq!(rounded.landing, VariantLanding::PendingP5);
+        assert_eq!(rounded.landing, VariantLanding::Landed);
         let shadow = budget_of(PsoVariant::Shadow);
-        assert_eq!(shadow.current_bytes_px, 136);
+        assert_eq!(shadow.instance_reads_per_px, 0, "shadow 片元不读实例 SRV");
+        assert_eq!(shadow.current_bytes_px, 8);
         assert_eq!(shadow.target_bytes_px, 48);
+        assert_eq!(shadow.max_chain_bytes_px, 0);
+        assert_eq!(shadow.landing, VariantLanding::Landed);
         let clip = budget_of(PsoVariant::Clip);
         assert_eq!(clip.instance_bytes_px, 128);
         assert_eq!(
@@ -2062,23 +2071,23 @@ mod tests {
             .collect();
         assert_eq!(
             derived, registered,
-            "账本注册表必须逐变体记录当前值（solid 8 / rounded 136 / shadow 136 / clip 176）"
+            "账本注册表必须逐变体记录当前值（solid 8 / rounded 8 / shadow 8 / clip 176）"
         );
     }
 
     #[test]
-    fn an_extra_instance_read_in_ps_main_breaks_the_p3c_ledger() {
+    fn an_extra_instance_read_in_the_rounded_ps_breaks_the_p3c_ledger() {
         let model = pixel_loads(Language::Hlsl);
         let quad = include_str!("shaders/quad.hlsl")
             .replace("\r\n", "\n")
             .replace(
-                "    float4 color = shade_primitive(p, input);\n    color *= clip_mask",
-                "    float4 color = shade_primitive(p, input);\n    color += instances[input.instance].bounds.x;\n    color *= clip_mask",
+                "    float4 color = input.color0 * coverage;\n    float border = input.border;",
+                "    float4 color = input.color0 * coverage + instances[0].color0;\n    float border = input.border;",
             );
         assert_ne!(
             include_str!("shaders/quad.hlsl").replace("\r\n", "\n"),
             quad,
-            "变异必须命中 ps_main"
+            "变异必须命中 ps_quad_rounded"
         );
         let mutated = ShaderSource::new(
             Language::Hlsl,
@@ -2097,17 +2106,53 @@ mod tests {
             .copied()
             .expect("rounded 必须在账本里");
         assert_eq!(
-            rounded.instance_reads_per_px, 2,
-            "ps_main 多读一次实例必须被账本实测到（不是常量）"
+            rounded.instance_reads_per_px, 1,
+            "ps_quad_rounded 多读一次实例必须被账本实测到（不是常量）"
         );
-        assert_eq!(rounded.instance_bytes_px, 256);
-        assert_eq!(rounded.current_bytes_px, 264, "rounded = 2 × 128 + 8");
+        assert_eq!(rounded.instance_bytes_px, 128);
+        assert_eq!(rounded.current_bytes_px, 136, "rounded = 1 × 128 + 8");
         assert!(
             rounded.current_bytes_px > rounded.target_bytes_px,
             "多读一次实例后账本必须超目标"
         );
         let error = validate_pso_ledger(&budgets).expect_err("账本漂移必须让反向门禁红");
         assert!(error.contains("rounded"), "{error}");
+    }
+
+    #[test]
+    fn an_extra_instance_read_in_the_shadow_ps_breaks_the_p3c_ledger() {
+        let model = pixel_loads(Language::Hlsl);
+        let quad = include_str!("shaders/quad.hlsl")
+            .replace("\r\n", "\n")
+            .replace(
+                "    float4 color = input.color * analytic_shadow(",
+                "    float4 color = (input.color + instances[0].color1) * analytic_shadow(",
+            );
+        assert_ne!(
+            include_str!("shaders/quad.hlsl").replace("\r\n", "\n"),
+            quad,
+            "变异必须命中 ps_quad_shadow"
+        );
+        let mutated = ShaderSource::new(
+            Language::Hlsl,
+            vec![
+                (
+                    "common.hlsl".to_owned(),
+                    include_str!("shaders/common.hlsl").to_owned(),
+                ),
+                ("quad.hlsl".to_owned(), quad),
+            ],
+        );
+        let budgets = pso_budgets(&mutated, &model);
+        let shadow = budgets
+            .iter()
+            .find(|budget| budget.variant == PsoVariant::Shadow)
+            .copied()
+            .expect("shadow 必须在账本里");
+        assert_eq!(shadow.instance_reads_per_px, 1);
+        assert_eq!(shadow.current_bytes_px, 136);
+        let error = validate_pso_ledger(&budgets).expect_err("账本漂移必须让反向门禁红");
+        assert!(error.contains("shadow"), "{error}");
     }
 
     #[test]
@@ -2128,6 +2173,45 @@ mod tests {
             loads.interpolant_bytes, INTERPOLATED_BASE_BYTES,
             "只有 local_px 是插值属性（8 B）；half_size/color/alpha 全 nointerpolation"
         );
+    }
+
+    #[test]
+    fn the_rounded_and_shadow_ps_read_no_storage_bytes_per_pixel() {
+        let source = hlsl_source();
+        for variant in [PsoVariant::Rounded, PsoVariant::Shadow] {
+            let loads = variant_entry_loads(&source, variant)
+                .unwrap_or_else(|error| panic!("{} 片元必须可解析：{error}", variant.name()));
+            assert_eq!(
+                loads.instance_reads_per_px,
+                0,
+                "{} 片元不得读实例 SRV（插值器是唯一来源）",
+                variant.name()
+            );
+            assert_eq!(
+                loads.clip_reads_per_px,
+                0,
+                "{} 片元不得读 clip 链（批次要求 params1.x == 0）",
+                variant.name()
+            );
+            assert_eq!(
+                loads.texture_samples_per_px,
+                0,
+                "{} 片元不采样纹理",
+                variant.name()
+            );
+            assert_eq!(
+                loads.uniform_reads_per_px,
+                0,
+                "{} 片元不读 cbuffer（位置只在 VS 读 frame.params.yz）",
+                variant.name()
+            );
+            assert_eq!(
+                loads.interpolant_bytes,
+                INTERPOLATED_BASE_BYTES,
+                "{} 只有 local_px 是插值属性（8 B），其余全 nointerpolation",
+                variant.name()
+            );
+        }
     }
 
     #[test]
@@ -2360,7 +2444,7 @@ mod tests {
         let clip_entry_bytes = gpu_gate_constant(gate, "CLIP_ENTRY_BYTES");
         let max_clip_items = gpu_gate_constant(gate, "MAX_CLIP_ITEMS");
         let clip_single_items = gpu_gate_constant(gate, "CLIP_SINGLE_ITEMS");
-        for variant in PixelLoadVariant::ALL {
+        for variant in [PixelLoadVariant::Quad, PixelLoadVariant::Clip] {
             let clip_items = match variant {
                 PixelLoadVariant::Clip => max_clip_items,
                 PixelLoadVariant::Quad | PixelLoadVariant::Rounded | PixelLoadVariant::Shadow => 0,
@@ -2370,7 +2454,7 @@ mod tests {
             assert_eq!(
                 gate_bytes_px,
                 baseline.bytes_px,
-                "gpu_gate 的 bytes_px 算式（variant={}）必须与 shader_contract 基线一致",
+                "gpu_gate 的 uber bytes_px 算式（variant={}）必须与 shader_contract 基线一致",
                 variant.name()
             );
         }
@@ -2388,6 +2472,16 @@ mod tests {
             gpu_gate_constant(gate, "SOLID_BYTES_PX"),
             budget_of(PsoVariant::Solid).current_bytes_px,
             "gpu_gate 的 solid bytes/px 必须等于 P3c 账本当前值"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "ROUNDED_BYTES_PX"),
+            budget_of(PsoVariant::Rounded).current_bytes_px,
+            "gpu_gate 的 rounded 档已切到插值器 PSO，bytes/px 必须等于账本当前值"
+        );
+        assert_eq!(
+            gpu_gate_constant(gate, "SHADOW_BYTES_PX"),
+            budget_of(PsoVariant::Shadow).current_bytes_px,
+            "gpu_gate 的 shadow 档已切到插值器 PSO，bytes/px 必须等于账本当前值"
         );
         assert_eq!(
             instance_bytes + clip_single_items * clip_entry_bytes,

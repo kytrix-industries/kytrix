@@ -32,6 +32,8 @@ const MAX_CLIP_ITEMS: u32 = 9;
 const CLIP_SINGLE_ITEMS: u32 = 1;
 const CLIP_SENTINEL_ENTRIES: u32 = 1;
 const SOLID_BYTES_PX: u32 = 8;
+const ROUNDED_BYTES_PX: u32 = 8;
+const SHADOW_BYTES_PX: u32 = 8;
 const SOLID_REGRESSION_PERMILLE: u64 = 1100;
 const ROUND_RADIUS: f32 = 24.0;
 const SHADOW_BLUR: f32 = 24.0;
@@ -81,16 +83,20 @@ enum GateVariant {
     Quad,
     Rounded,
     Shadow,
+    RoundedUber,
+    ShadowUber,
     Clip,
     ClipSingle,
 }
 
 impl GateVariant {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Solid,
         Self::Quad,
         Self::Rounded,
         Self::Shadow,
+        Self::RoundedUber,
+        Self::ShadowUber,
         Self::Clip,
         Self::ClipSingle,
     ];
@@ -101,6 +107,8 @@ impl GateVariant {
             Self::Quad => "quad",
             Self::Rounded => "rounded",
             Self::Shadow => "shadow",
+            Self::RoundedUber => "rounded_uber",
+            Self::ShadowUber => "shadow_uber",
             Self::Clip => "clip",
             Self::ClipSingle => "clip_single",
         }
@@ -110,18 +118,43 @@ impl GateVariant {
         match self {
             Self::Clip => MAX_CLIP_ITEMS,
             Self::ClipSingle => CLIP_SINGLE_ITEMS,
-            Self::Solid | Self::Quad | Self::Rounded | Self::Shadow => 0,
+            Self::Solid
+            | Self::Quad
+            | Self::Rounded
+            | Self::Shadow
+            | Self::RoundedUber
+            | Self::ShadowUber => 0,
         }
     }
 
-    const fn uses_solid_fast_path(self) -> bool {
-        !matches!(self, Self::Quad)
+    const fn fast_paths(self) -> [bool; 4] {
+        match self {
+            Self::Solid | Self::Rounded | Self::Shadow | Self::Clip | Self::ClipSingle => {
+                [true, true, true, true]
+            }
+            Self::Quad => [false, false, false, false],
+            Self::RoundedUber => [true, false, true, false],
+            Self::ShadowUber => [true, true, false, false],
+        }
+    }
+
+    const fn draws(self) -> [u32; 3] {
+        match self {
+            Self::Solid => [1, 0, 0],
+            Self::Rounded => [0, 1, 0],
+            Self::Shadow => [0, 0, 1],
+            Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip | Self::ClipSingle => {
+                [0, 0, 0]
+            }
+        }
     }
 
     const fn bytes_px(self) -> u32 {
         match self {
             Self::Solid => SOLID_BYTES_PX,
-            Self::Quad | Self::Rounded | Self::Shadow | Self::Clip | Self::ClipSingle => {
+            Self::Rounded => ROUNDED_BYTES_PX,
+            Self::Shadow => SHADOW_BYTES_PX,
+            Self::Quad | Self::RoundedUber | Self::ShadowUber | Self::Clip | Self::ClipSingle => {
                 INSTANCE_BYTES + self.clip_items() * CLIP_ENTRY_BYTES
             }
         }
@@ -134,6 +167,8 @@ struct Observation {
     draw_calls: Option<u32>,
     instances: Option<u32>,
     solid_draws: Option<u32>,
+    rounded_draws: Option<u32>,
+    shadow_draws: Option<u32>,
     clip_draws: Option<u32>,
     clip_baked_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
@@ -153,6 +188,8 @@ struct GateRecord {
     draw_calls: Option<u32>,
     instances: Option<u32>,
     solid_draws: Option<u32>,
+    rounded_draws: Option<u32>,
+    shadow_draws: Option<u32>,
     uploaded_bytes: Option<u64>,
     bytes_px: u32,
     samples: u32,
@@ -246,12 +283,30 @@ enum GateError {
         expected: u32,
     },
     #[error(
-        "WARP 相对回归：solid overdraw={overdraw} 的 p50={solid_ns}ns 超过 quad（现有 uber-quad 路径）p50={quad_ns}ns 的 1.1×"
+        "场景 `{scenario}` 的 rounded_draws={observed:?} 必须是 {expected}（rounded 插值器 PSO 命中证据）"
     )]
-    SolidRegression {
+    RoundedDrawsMismatch {
+        scenario: SmolStr,
+        observed: Option<u32>,
+        expected: u32,
+    },
+    #[error(
+        "场景 `{scenario}` 的 shadow_draws={observed:?} 必须是 {expected}（shadow 插值器 PSO 命中证据）"
+    )]
+    ShadowDrawsMismatch {
+        scenario: SmolStr,
+        observed: Option<u32>,
+        expected: u32,
+    },
+    #[error(
+        "WARP 相对回归：{variant} overdraw={overdraw} 的 p50={fast_ns}ns 超过 {reference}（同场景 uber 路径）p50={reference_ns}ns 的 1.1×"
+    )]
+    FastPathRegression {
+        variant: &'static str,
+        reference: &'static str,
         overdraw: u32,
-        solid_ns: u64,
-        quad_ns: u64,
+        fast_ns: u64,
+        reference_ns: u64,
     },
     #[error("gpu_gate 记录里缺少 `{name}`：solid 变体的 WARP 相对回归无法判定")]
     MissingRecord { name: SmolStr },
@@ -358,15 +413,24 @@ fn check_solid_regression(config: &Config, records: &[GateRecord]) -> Result<(),
                     name: format_smolstr!("{variant}_overdraw_{overdraw}"),
                 })
         };
-        let solid_ns = find("solid")?;
-        let quad_ns = find("quad")?;
-        if u128::from(solid_ns) * 1000 > u128::from(quad_ns) * u128::from(SOLID_REGRESSION_PERMILLE)
-        {
-            return Err(GateError::SolidRegression {
-                overdraw,
-                solid_ns,
-                quad_ns,
-            });
+        for (variant, reference) in [
+            ("solid", "quad"),
+            ("rounded", "rounded_uber"),
+            ("shadow", "shadow_uber"),
+        ] {
+            let fast_ns = find(variant)?;
+            let reference_ns = find(reference)?;
+            if u128::from(fast_ns) * 1000
+                > u128::from(reference_ns) * u128::from(SOLID_REGRESSION_PERMILLE)
+            {
+                return Err(GateError::FastPathRegression {
+                    variant,
+                    reference,
+                    overdraw,
+                    fast_ns,
+                    reference_ns,
+                });
+            }
         }
     }
     Ok(())
@@ -376,15 +440,17 @@ fn notes() -> Vec<String> {
     vec![
         "uploaded_bytes 是稳态帧的增量上传：warmup 之后通常为 0；0 只表示稳态没有新上传，不冒充上传门禁（P0 未建持久实例镜像口径）"
             .to_owned(),
-        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量并逐变体比对基线，两处漂移会红"
+        "bytes_px 由本 example 的 INSTANCE_BYTES / CLIP_ENTRY_BYTES / MAX_CLIP_ITEMS / SOLID_BYTES_PX / ROUNDED_BYTES_PX / SHADOW_BYTES_PX 计算（render 模块私有，example 无法运行时读 shader_contract）；shader_contract 的单测 the_gpu_gate_constants_match_the_shader_model 用 include_str! 解析本文件常量，并与 P3c 账本当前值 / P0 取数基线逐变体比对，两处漂移会红"
             .to_owned(),
-        "solid 变体启用 P3c solid 快路径 PSO（片元 0 次实例 SRV 读、0 次 clip 读，bytes_px=8）；quad 变体用 perf-probe 的 set_solid_fast_path(false) 强制回退 uber-quad（bytes_px=128）。两者是同一场景、同一覆盖面积下的「新 PSO vs 现有 PSO」对照"
+        "solid 变体启用 P3c solid 快路径 PSO（片元 0 次实例 SRV 读、0 次 clip 读，bytes_px=8）；quad 变体用 perf-probe 的 set_solid_fast_path/set_rounded_fast_path/set_shadow_fast_path/set_clip_single_item(false) 强制回退 uber-quad（bytes_px=128）。两者是同一场景、同一覆盖面积下的「新 PSO vs 现有 PSO」对照"
             .to_owned(),
-        "solid_draws 断言：solid 变体每格恰好 1 条 solid draw，其余变体 0——这是快路径真的命中/未命中的实测证据，不只看时间"
+        "rounded / shadow 档走 P5 的插值器 PSO（ps_quad_rounded / ps_quad_shadow，片元 0 次实例 SRV 读、0 次 clip 读，bytes_px=8）；rounded_uber / shadow_uber 是同场景的 uber-quad 对照（只关掉对应插值器变体与单条 clip 通道，bytes_px=128）"
             .to_owned(),
-        "E15 WARP 相对门禁：每个 overdraw 档 solid 的 gpu_ns_p50 必须 ≤1.1× quad（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
+        "solid_draws / rounded_draws / shadow_draws 断言：solid 档每格恰好 1 条 solid draw、rounded 档恰好 1 条 rounded draw、shadow 档恰好 1 条 shadow draw，其余档全 0——这是快路径真的命中/未命中的实测证据，不只看时间"
             .to_owned(),
-        "fill sweep 变体集为 6 个有限变体（solid / quad / rounded / shadow / clip / clip_single）× 4 overdraw = 24 组；P0 基线 JSON 的 gpu 段需要重录后才能由 --step bench 逐记录比较"
+        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
+            .to_owned(),
+        "fill sweep 变体集为 8 个有限变体（solid / quad / rounded / shadow / rounded_uber / shadow_uber / clip / clip_single）× 4 overdraw = 32 组；P5 把 rounded/shadow 的计时档补上 uber 对照，P0 基线 JSON 的 gpu 段需要整体重录后才能由 --step bench 逐记录比较"
             .to_owned(),
         "coverage_px 由 window.size() 经 DPR(断言 1.0) 的 covering surface 推出，等于离屏 renderer 的 surface extent（physical_surface 只在 test-support 暴露）"
             .to_owned(),
@@ -394,7 +460,7 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "clip_single 是单条预合成 clip 的独立计时档：container 的 Bounds clip + 1 条圆角 canvas clip 合成为 1 条 ClipEntry（48 B），片元只读 1 条；clip 档是 9 链 ClipBaked（最坏 560 B/px）。两档同一 4K 覆盖面积，用于把「48 B 通道 vs 432 B 通道」的差异单独计时"
             .to_owned(),
-        "平台轴：P3c-1 只在 Windows/D3D12 启用 solid 与 quad_clip PSO；mac/Linux 的三端同批顺延 P6a，rounded/shadow 的插值器化变体顺延 P5（AD-054）。本 example 只测 Windows/D3D12 + WARP"
+        "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_rounded、quad_shadow PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
             .to_owned(),
         "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
             .to_owned(),
@@ -443,7 +509,11 @@ fn measure(
     coverage_px: u64,
     measured_frames: u32,
 ) -> Result<GateRecord, GateError> {
-    ui_core::perf::gate::set_solid_fast_path(variant.uses_solid_fast_path());
+    let [solid_path, rounded_path, shadow_path, single_clip_path] = variant.fast_paths();
+    ui_core::perf::gate::set_solid_fast_path(solid_path);
+    ui_core::perf::gate::set_rounded_fast_path(rounded_path);
+    ui_core::perf::gate::set_shadow_fast_path(shadow_path);
+    ui_core::perf::gate::set_clip_single_item(single_clip_path);
     ui_core::perf::gate::request_clip_table_reset();
     build_scene(app, window, variant, overdraw)?;
     for _ in 0..WARMUP_FRAMES {
@@ -482,12 +552,30 @@ fn measure(
             expected: overdraw,
         });
     }
-    let expected_solid_draws = u32::from(variant == GateVariant::Solid);
+    let [
+        expected_solid_draws,
+        expected_rounded_draws,
+        expected_shadow_draws,
+    ] = variant.draws();
     if last.solid_draws != Some(expected_solid_draws) {
         return Err(GateError::SolidDrawsMismatch {
             scenario: name,
             observed: last.solid_draws,
             expected: expected_solid_draws,
+        });
+    }
+    if last.rounded_draws != Some(expected_rounded_draws) {
+        return Err(GateError::RoundedDrawsMismatch {
+            scenario: name,
+            observed: last.rounded_draws,
+            expected: expected_rounded_draws,
+        });
+    }
+    if last.shadow_draws != Some(expected_shadow_draws) {
+        return Err(GateError::ShadowDrawsMismatch {
+            scenario: name,
+            observed: last.shadow_draws,
+            expected: expected_shadow_draws,
         });
     }
     if last.draw_calls.is_none_or(|calls| calls == 0) {
@@ -542,6 +630,8 @@ fn measure(
         draw_calls: last.draw_calls,
         instances: last.instances,
         solid_draws: last.solid_draws,
+        rounded_draws: last.rounded_draws,
+        shadow_draws: last.shadow_draws,
         uploaded_bytes: last.uploaded_bytes,
         bytes_px: variant.bytes_px(),
         samples,
@@ -580,6 +670,8 @@ fn observe(app: &App, window: WindowId) -> Observation {
         draw_calls: profile.draw_calls,
         instances: profile.instances,
         solid_draws: profile.solid_draws,
+        rounded_draws: profile.rounded_draws,
+        shadow_draws: profile.shadow_draws,
         clip_draws: profile.clip_draws,
         clip_baked_draws: profile.clip_baked_draws,
         uploaded_bytes: profile
@@ -620,7 +712,7 @@ fn build_scene(
                     .map_err(GateError::Engine)?;
             }
         }
-        GateVariant::Rounded => {
+        GateVariant::Rounded | GateVariant::RoundedUber => {
             for _ in 0..overdraw {
                 NodeBuilder::boxed()
                     .layout_override(full)
@@ -633,7 +725,7 @@ fn build_scene(
                     .map_err(GateError::Engine)?;
             }
         }
-        GateVariant::Shadow => {
+        GateVariant::Shadow | GateVariant::ShadowUber => {
             for _ in 0..overdraw {
                 NodeBuilder::boxed()
                     .layout_override(full)
