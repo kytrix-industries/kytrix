@@ -178,6 +178,7 @@ pub(crate) struct TransformNode {
     pub parent: TransformId,
     pub translate: LogicalPoint,
     pub scale: f32,
+    pub base: LogicalPoint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -806,6 +807,7 @@ impl ChainStore {
             parent: TransformId::NONE,
             translate,
             scale: 1.0,
+            base: LogicalPoint::ZERO,
         };
         let (index, generation) = self.transforms.alloc(node, 0);
         self.dirty = true;
@@ -892,6 +894,31 @@ impl ChainStore {
         self.transforms
             .get(index, generation)
             .map(|node| node.translate)
+    }
+
+    pub(crate) fn set_translate_base_at(&mut self, index: u32, base: LogicalPoint) -> bool {
+        let Some(generation) = self.transforms.generations.get(index as usize).copied() else {
+            return false;
+        };
+        if generation == 0 {
+            return false;
+        }
+        let Some(node) = self.transforms.get_mut(index, generation) else {
+            return false;
+        };
+        if node.base == base {
+            return false;
+        }
+        node.base = base;
+        true
+    }
+
+    pub(crate) fn translate_base_at(&self, index: u32) -> Option<LogicalPoint> {
+        let generation = self.transforms.generations.get(index as usize).copied()?;
+        if generation == 0 {
+            return None;
+        }
+        self.transforms.get(index, generation).map(|node| node.base)
     }
 
     pub(crate) fn scale_at(&self, index: u32) -> Option<f32> {
@@ -1494,6 +1521,7 @@ mod tests {
             parent,
             translate: LogicalPoint::new(px(x), px(y)),
             scale: 1.0,
+            base: LogicalPoint::ZERO,
         }
     }
 
@@ -1523,7 +1551,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<ClipId>(), 8);
         assert_eq!(core::mem::size_of::<ScrollId>(), 8);
         assert_eq!(core::mem::size_of::<EffectId>(), 8);
-        assert_eq!(core::mem::size_of::<TransformNode>(), 20);
+        assert_eq!(core::mem::size_of::<TransformNode>(), 28);
         assert_eq!(core::mem::size_of::<ClipNode>(), 44);
         assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
         assert_eq!(core::mem::size_of::<ClipItem>(), 48);

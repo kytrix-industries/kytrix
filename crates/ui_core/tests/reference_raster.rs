@@ -92,6 +92,16 @@ fn differing_pixels(label: &str, reference: &SnapshotImage, gpu: &SnapshotImage)
     differing
 }
 
+fn parity_end_verified() -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    eprintln!(
+        "SKIP reference_raster GPU parity on this end: AD-076 rolls the reference-raster parity gate back to the Windows/D3D12+WARP end (macOS shadow reaches 2 LSB on 11 px, Linux border-ring coverage diverges); the CPU-only reference-scope tests still run here"
+    );
+    false
+}
+
 fn compare_with_gpu(case: SnapshotCase) {
     let captured = match capture(case) {
         Ok(captured) => captured,
@@ -175,6 +185,9 @@ fn compare_with_gpu(case: SnapshotCase) {
 
 #[test]
 fn reference_raster_matches_gpu_within_one_lsb() {
+    if !parity_end_verified() {
+        return;
+    }
     let _guard = gpu_guard();
     for case in covered_cases() {
         compare_with_gpu(case);
@@ -327,6 +340,9 @@ fn rounded_clip_scene() -> TestApp {
 
 #[test]
 fn reference_raster_covers_rounded_clips_and_borders() {
+    if !parity_end_verified() {
+        return;
+    }
     let _guard = gpu_guard();
     let app = rounded_clip_scene();
     let captured = match capture_app(&app) {

@@ -90,9 +90,10 @@ fn current_motion_scale(app: &App, slot: &AnimationSlot) -> Option<f32> {
 
 fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
     let tree = app.windows.get(&window)?.tree();
+    tree.chunk_origin(node)?;
     let chunk = tree.chunk_of(node)?;
     let index = tree.chunks.chunk_translate(chunk);
-    tree.chains().translate_at(index)
+    tree.chains().translate_base_at(index)
 }
 
 fn reported_translate(
@@ -1568,15 +1569,28 @@ mod compositor_motion_tests {
     #[derive(Default)]
     struct MotionSink {
         frames: AtomicUsize,
+        last_index: AtomicUsize,
         alphas: Mutex<Vec<f32>>,
         palette: Mutex<Option<Arc<Palettes>>>,
         chunked: Mutex<Option<FrameRequest>>,
         surface: Mutex<Option<((u32, u32), f32)>>,
+        bounds_reliable: Mutex<Option<bool>>,
     }
 
     impl MotionSink {
         fn frames(&self) -> usize {
             self.frames.load(Ordering::Acquire)
+        }
+
+        fn consumed(&self, index: u32) -> bool {
+            self.last_index.load(Ordering::Acquire) >= index as usize
+        }
+
+        fn bounds_reliable(&self) -> Option<bool> {
+            *self
+                .bounds_reliable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
         }
 
         fn alphas(&self) -> Vec<f32> {
@@ -1598,6 +1612,13 @@ mod compositor_motion_tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
+        }
+
+        fn has_chunked(&self) -> bool {
+            self.chunked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
         }
 
         fn surface(&self) -> (u32, u32) {
@@ -1622,6 +1643,12 @@ mod compositor_motion_tests {
                 request.payload.palette().cloned();
             *self.surface.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some((request.surface, request.scale));
+            self.last_index
+                .store(request.index.get() as usize, Ordering::Release);
+            *self
+                .bounds_reliable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(request.payload.bounds_reliable());
             if !request.payload.chunks().is_empty() {
                 *self.chunked.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
             }
@@ -1646,6 +1673,10 @@ mod compositor_motion_tests {
     }
 
     fn setup() -> (TestApp, NodeId, Arc<MotionSink>) {
+        setup_at(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+    }
+
+    fn setup_at(bounds: LogicalRect) -> (TestApp, NodeId, Arc<MotionSink>) {
         let mut app = TestApp::new();
         let window = app.window_id();
         app.app_mut()
@@ -1660,7 +1691,7 @@ mod compositor_motion_tests {
             .attach_compositor_sink(sink.clone());
         let root = app.app().window(window).expect("window").tree().root();
         let node = NodeBuilder::boxed()
-            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+            .layout_override(bounds)
             .paint(PaintSpec {
                 background: Color::WHITE,
                 ..PaintSpec::default()
@@ -2259,6 +2290,247 @@ mod compositor_motion_tests {
             "中断必须从合成器报告的当前视觉值起算（from={from}, reported={reported}）"
         );
     }
+    #[test]
+    fn a_second_translate_animation_starts_from_the_authoritative_layout_position() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, _sink) =
+            setup_at(LogicalRect::new(px(100.0), px(60.0), px(40.0), px(40.0)));
+        let window = app.window_id();
+        animate_translate(
+            &mut app,
+            node,
+            crate::math::LogicalPoint::new(px(60.0), px(30.0)),
+            40,
+        );
+        assert!(drive_until_handoff(&mut app), "第一次 translate 必须交棒");
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "第一次 translate 必须收敛"
+        );
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Committed(_))),
+            "第一次 translate 必须收敛出一帧：{outcome:?}"
+        );
+        assert_eq!(
+            visual_translate(&app, node),
+            crate::math::LogicalPoint::new(px(60.0), px(30.0)),
+            "第一次 translate 的终值必须是视觉偏移"
+        );
+
+        animate_translate(
+            &mut app,
+            node,
+            crate::math::LogicalPoint::new(px(150.0), px(20.0)),
+            400,
+        );
+        assert!(drive_until_handoff(&mut app), "第二次 translate 必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .and_then(|report| report.translate_for(slot))
+                .is_some()),
+            "合成器必须报告第二次平移的设备值"
+        );
+        let device = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .and_then(|report| report.translate_for(slot))
+            .expect("report");
+        app.move_pointer(LogicalPoint::new(px(760.0), px(560.0)));
+        let factor = app
+            .app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio()
+            .factor();
+        let visual = visual_translate(&app, node);
+        assert!(
+            visual.x.value() > 50.0 && visual.x.value() < 150.0,
+            "命中前视觉偏移必须来自合成器报告（实际 {visual:?}）"
+        );
+        assert!(
+            (device[0] / factor - 100.0 - visual.x.value()).abs() <= 4.0,
+            "第二次平移的设备值必须等于「布局原点 + 视觉偏移」（不得把上一次动画偏移再叠加一次）：device={device:?} visual={visual:?}"
+        );
+        assert!(
+            (device[1] / factor - 60.0 - visual.y.value()).abs() <= 4.0,
+            "第二次平移的设备 y 值同样不得双计历史偏移：device={device:?} visual={visual:?}"
+        );
+        let visual_center = LogicalPoint::new(
+            px(100.0 + visual.x.value() + 20.0),
+            px(60.0 + visual.y.value() + 20.0),
+        );
+        assert_eq!(
+            app.probe().hit(visual_center).map(|hit| hit.node),
+            Some(node),
+            "动画期间命中必须落在视觉位置"
+        );
+        assert_ne!(
+            app.probe()
+                .hit(LogicalPoint::new(px(120.0), px(80.0)))
+                .map(|hit| hit.node),
+            Some(node),
+            "节点已移开：旧布局中心不得命中（碰撞=视觉）"
+        );
+    }
+
+    #[test]
+    fn a_dpi_change_during_a_translate_handoff_reports_device_pixels_at_the_new_ratio() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) =
+            setup_at(LogicalRect::new(px(100.0), px(60.0), px(40.0), px(40.0)));
+        let window = app.window_id();
+        animate_translate(
+            &mut app,
+            node,
+            crate::math::LogicalPoint::new(px(60.0), px(30.0)),
+            40,
+        );
+        assert!(drive_until_handoff(&mut app), "第一次 translate 必须交棒");
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "第一次 translate 必须收敛"
+        );
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Committed(_))),
+            "第一次 translate 必须收敛出一帧：{outcome:?}"
+        );
+        assert_eq!(
+            visual_translate(&app, node),
+            crate::math::LogicalPoint::new(px(60.0), px(30.0))
+        );
+
+        animate_translate(
+            &mut app,
+            node,
+            crate::math::LogicalPoint::new(px(150.0), px(20.0)),
+            4000,
+        );
+        assert!(drive_until_handoff(&mut app), "第二次 translate 必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_translate(slot)[0] > 168.0)),
+            "必须先出现第二次动画的中间视觉值"
+        );
+        app.set_dpr(crate::math::DevicePixelRatio::new(2.0).expect("2x"));
+        let _ = app.drain().expect("dpi frame");
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .and_then(|report| report.translate_for(slot))
+                .is_some()),
+            "DPI 变化后必须重新交棒并报告设备平移"
+        );
+        app.move_pointer(LogicalPoint::new(px(760.0), px(560.0)));
+        let device = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .and_then(|report| report.translate_for(slot))
+            .expect("report");
+        let factor = app
+            .app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio()
+            .factor();
+        assert_eq!(factor, 2.0, "前置条件：窗口已切到 2x");
+        assert!(
+            device[0] >= 300.0 && device[1] >= 160.0,
+            "重交棒的设备值必须落在新 DPR 的空间里：device={device:?}"
+        );
+        let visual = visual_translate(&app, node);
+        assert!(
+            (device[0] / factor - 100.0 - visual.x.value()).abs() <= 4.0,
+            "DPI 重交棒必须用新 DPR 重算设备值（基准不得含历史动画偏移）：device={device:?} visual={visual:?}"
+        );
+        assert!(
+            (device[1] / factor - 60.0 - visual.y.value()).abs() <= 4.0,
+            "DPI 重交棒的设备 y 值同样不得双计历史偏移：device={device:?} visual={visual:?}"
+        );
+        let visual_center = LogicalPoint::new(
+            px(100.0 + visual.x.value() + 20.0),
+            px(60.0 + visual.y.value() + 20.0),
+        );
+        assert_eq!(
+            app.probe().hit(visual_center).map(|hit| hit.node),
+            Some(node),
+            "2x 下命中必须落在视觉位置（设备值/视觉值同源）"
+        );
+    }
+
+    #[test]
+    fn a_translate_motion_frame_shows_a_node_that_slides_in_from_offscreen() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) =
+            setup_at(LogicalRect::new(px(-120.0), px(60.0), px(40.0), px(40.0)));
+        let warm = {
+            assert!(
+                wait_until(|| sink.has_chunked()),
+                "预热帧必须被合成器消费并携带节点 chunk"
+            );
+            sink.chunked().expect("预热帧必须携带节点 chunk")
+        };
+        let window = app.window_id();
+        animate_translate(
+            &mut app,
+            node,
+            crate::math::LogicalPoint::new(px(200.0), px(0.0)),
+            200,
+        );
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        let slot = translate_slot_of(&app, node);
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_translate(slot)[0] > 10.0)),
+            "节点必须已经滑入视口"
+        );
+        let palette = sink.palette().expect("motion palette");
+        assert_eq!(
+            sink.bounds_reliable(),
+            Some(false),
+            "含 translate 求值的帧必须标记 op 包围盒不可信（否则屏外包围盒会把滑入节点剔除）"
+        );
+        let factor = app
+            .app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio()
+            .factor();
+        let translate = palette.slot_translate(slot);
+        let center = (
+            (translate[0] + 20.0 * factor) as u32,
+            (translate[1] + 20.0 * factor) as u32,
+        );
+        let background = (700u32, 560u32);
+        let surface = sink.surface();
+        let mut payload = warm.payload;
+        payload.set_palette(Some(palette));
+        payload.set_bounds_reliable(true);
+        let culled = crate::test_support::pixels::render_payload(app.app(), surface, &payload)
+            .expect("render culled");
+        payload.set_bounds_reliable(false);
+        let visible = crate::test_support::pixels::render_payload(app.app(), surface, &payload)
+            .expect("render visible");
+        assert_eq!(
+            crate::test_support::pixels::pixel(&culled, center.0, center.1),
+            crate::test_support::pixels::pixel(&culled, background.0, background.1),
+            "反向门禁：包围盒可信时陈旧包围盒必须剔除屏外起步的节点"
+        );
+        assert_ne!(
+            crate::test_support::pixels::pixel(&visible, center.0, center.1),
+            crate::test_support::pixels::pixel(&visible, background.0, background.1),
+            "动画面必须把滑入节点画在视觉位置（WARP 可见像素）"
+        );
+    }
+
     fn drive_frames(app: &mut TestApp, frames: usize) {
         let window = app.window_id();
         for _ in 0..frames {
@@ -2596,6 +2868,11 @@ mod compositor_motion_tests {
         assert!(
             (ui_scale_at_handoff - 1.0).abs() < 0.05,
             "交棒时 UI 权威调色板只应停在最早的一两帧上：{ui_scale_at_handoff}"
+        );
+        let handoff_frame = app.app().window(window).expect("window").frame_index();
+        assert!(
+            wait_until(|| sink.consumed(handoff_frame.get())),
+            "交棒帧必须先被合成器消费（否则清空 sink 后它会被误算成动画面）"
         );
         let _ = sink.chunked();
         let frames_at_handoff = sink.frames();

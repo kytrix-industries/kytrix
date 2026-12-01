@@ -1466,6 +1466,13 @@ fn sync_chunk_translate(
     if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
         return;
     }
+    context.tree.chains_mut().set_translate_base_at(
+        index,
+        LogicalPoint::new(
+            origin.x - (total.x - slot_offset.x),
+            origin.y - (total.y - slot_offset.y),
+        ),
+    );
     if context.tree.chains().translate_at(index) == Some(translate) && stored_origin == origin {
         return;
     }
@@ -2239,6 +2246,10 @@ fn rebuild_chunk(
                     index
                 }
             };
+            context.tree.chains_mut().set_translate_base_at(
+                index,
+                LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
+            );
             context.tree.chunks.set_chunk_translate(id, index);
             context
                 .tree

@@ -598,9 +598,13 @@ pub(super) fn record(
                     root,
                     content,
                 );
-                recorder
-                    .buckets
-                    .build(payload.ops(), &damage, payload.scroll());
+                let bounds_reliable = payload.bounds_reliable();
+                if bounds_reliable {
+                    recorder
+                        .buckets
+                        .build(payload.ops(), &damage, payload.scroll());
+                }
+                let buckets = bounds_reliable.then_some(&*recorder.buckets);
                 for rect in damage.as_slice() {
                     let scissor = RECT {
                         left: rect.x0.value(),
@@ -618,7 +622,7 @@ pub(super) fn record(
                         layer_plan.as_ref(),
                         layer_pass,
                         scissor,
-                        Some(&*recorder.buckets),
+                        buckets,
                         recorder.geometry,
                         payload,
                         root,
@@ -928,7 +932,9 @@ pub(super) fn draw_ops(
                 }
             }
         }
-        if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
+        if payload.bounds_reliable()
+            && !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds)
+        {
             continue;
         }
         visited = visited.saturating_add(1);

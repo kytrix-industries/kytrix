@@ -1207,7 +1207,9 @@ fn draw_ops(
                 }
             }
         }
-        if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
+        if payload.bounds_reliable()
+            && !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds)
+        {
             continue;
         }
         let alpha = match view.scope {

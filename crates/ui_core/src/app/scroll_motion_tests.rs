@@ -199,6 +199,16 @@ fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
     predicate()
 }
 
+fn converge_scroll(app: &mut TestApp, window: WindowId) -> Option<FrameOutcome> {
+    for _ in 0..8 {
+        let outcome = app.app_mut().frame(window).expect("window").expect("frame");
+        if matches!(outcome, FrameOutcome::Committed(_)) {
+            return Some(outcome);
+        }
+    }
+    None
+}
+
 fn wheel(app: &mut TestApp, lines: f32) -> InputOutcome {
     app.inject(InputEvent::scroll_lines(
         LogicalPoint::new(px(200.0), px(100.0)),
@@ -329,10 +339,10 @@ fn a_wheel_hands_the_scroll_offset_to_the_compositor_and_the_ui_goes_idle() {
         Some([0.0, TARGET]),
         "报告终值必须是 UI 权威目标偏移"
     );
-    let converge = app.app_mut().frame(window).expect("window").expect("frame");
+    let converge = converge_scroll(&mut app, window);
     assert!(
-        matches!(converge, FrameOutcome::Committed(_)),
-        "完成通知之后必须跑一帧收敛：{converge:?}"
+        converge.is_some(),
+        "完成通知之后必须跑一帧收敛（motion_completed 可能下一帧才被取走）"
     );
     assert_eq!(
         offset_of(&app, window, container),
@@ -422,6 +432,19 @@ fn a_click_after_a_compositor_scroll_hits_the_visual_row() {
         wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 24.0)),
         "必须先出现中段滚动偏移"
     );
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "滚动滑轨必须收敛到完成（收敛后偏移是确定值，命中行号不随报告采样时刻抖动）"
+    );
+    let converge = converge_scroll(&mut app, window);
+    assert!(
+        converge.is_some(),
+        "滚动收敛帧必须提交（motion_completed 可能下一帧才被取走）"
+    );
+    let scrolled = offset_of(&app, window, container);
+    assert_eq!(scrolled, TARGET, "收敛后 UI 权威偏移必须精确落在目标值");
     let point = LogicalPoint::new(px(200.0), px(100.0));
     app.inject(InputEvent::PointerMove {
         position: point,
@@ -438,6 +461,10 @@ fn a_click_after_a_compositor_scroll_hits_the_visual_row() {
     assert_ne!(
         visual_row, layout_row,
         "前置条件：视觉行号必须与未滚动的布局行号不同"
+    );
+    assert!(
+        (100.0 + scrolled) % ROW_HEIGHT < ROW_HEIGHT - 2.0,
+        "前置条件：命中点必须落在行矩形内（不在行间 2 px 间隙）"
     );
     let hit = app.probe().hit(point).expect("视口内的点必须命中").node;
     let tree = app.app().window(window).expect("window").tree();

@@ -184,6 +184,7 @@ impl WindowComposer {
                 .iter()
                 .all(|slide| slide.finished_at(now));
         let palette = self.motion_palette(&evaluation);
+        let bounds_reliable = evaluation.translates.is_empty() && evaluation.scales.is_empty();
         let scale = header.scale;
         let mut scroll = Vec::new();
         self.scroll.to_payload(scale, &mut scroll);
@@ -192,6 +193,7 @@ impl WindowComposer {
         let mut payload =
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll, scroll_clip);
         payload.set_palette(palette);
+        payload.set_bounds_reliable(bounds_reliable);
         self.motion_index = self.motion_index.max(header.index.get()).saturating_add(1);
         let mut frame_header = header;
         frame_header.index = crate::window::FrameIndex::at_least_one(self.motion_index);
@@ -355,6 +357,9 @@ impl WindowComposer {
         let motion_palette = self.motion_palette(&motion_evaluation);
         {
             payload.set_palette(motion_palette);
+            payload.set_bounds_reliable(
+                motion_evaluation.translates.is_empty() && motion_evaluation.scales.is_empty(),
+            );
             if delta.layers.is_some() || full {
                 payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
             }

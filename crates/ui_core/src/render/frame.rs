@@ -52,6 +52,7 @@ pub(crate) struct FramePayload {
     scroll_clip: Vec<[i32; 4]>,
     palette: Option<Arc<Palettes>>,
     layers: Option<Arc<[crate::render::layer::LayerOp]>>,
+    bounds_reliable: bool,
 }
 
 impl FramePayload {
@@ -133,6 +134,7 @@ impl FramePayload {
             scroll_clip: buffers.scroll_clip,
             palette: None,
             layers: None,
+            bounds_reliable: true,
         }
     }
 
@@ -197,6 +199,7 @@ impl FramePayload {
             scroll_clip: buffers.scroll_clip,
             palette: None,
             layers: None,
+            bounds_reliable: true,
         }
     }
 
@@ -220,10 +223,19 @@ impl FramePayload {
                 self.layers = dropped.layers.take();
             }
         }
+        self.bounds_reliable &= dropped.bounds_reliable;
     }
 
     pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
         self.palette = palette;
+    }
+
+    pub(crate) fn set_bounds_reliable(&mut self, reliable: bool) {
+        self.bounds_reliable = reliable;
+    }
+
+    pub(crate) fn bounds_reliable(&self) -> bool {
+        self.bounds_reliable
     }
 
     pub(crate) fn palette(&self) -> Option<&Arc<Palettes>> {
@@ -323,6 +335,7 @@ impl FramePayload {
             scroll_clip: Vec::new(),
             palette: None,
             layers: None,
+            bounds_reliable: true,
         }
     }
 }
@@ -1226,6 +1239,7 @@ mod tests {
             scroll_clip: Vec::new(),
             palette: None,
             layers: None,
+            bounds_reliable: true,
         }
     }
 
