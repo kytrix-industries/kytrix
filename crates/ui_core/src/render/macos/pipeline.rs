@@ -15,12 +15,20 @@ use crate::{
 
 const QUAD_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/quad.metallib");
 const GEOMETRY_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/geometry.metallib");
+const LAYER_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/layer.metallib");
 
 const SKIPPED: &[u8] = b"KYTRIX-SHADER-SKIPPED";
+
+enum Library {
+    Quad,
+    Geometry,
+    Layer,
+}
 
 pub(crate) struct ShaderSet {
     quad: Retained<ProtocolObject<dyn MTLLibrary>>,
     geometry: Retained<ProtocolObject<dyn MTLLibrary>>,
+    layer: Retained<ProtocolObject<dyn MTLLibrary>>,
 }
 
 impl ShaderSet {
@@ -35,7 +43,16 @@ impl ShaderSet {
             GEOMETRY_METALLIB,
             include_bytes!(concat!(env!("OUT_DIR"), "/shaders/geometry.metallib")),
         )?;
-        Ok(Self { quad, geometry })
+        let layer = load_library(
+            device,
+            LAYER_METALLIB,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.metallib")),
+        )?;
+        Ok(Self {
+            quad,
+            geometry,
+            layer,
+        })
     }
 
     fn function(
@@ -87,6 +104,7 @@ pub(crate) enum PipelineLayout {
     QuadClipInterp,
     QuadRun,
     QuadRunInterp,
+    Layer,
     GeometryUi,
     GeometryTextured(AtlasKind),
 }
@@ -108,7 +126,8 @@ impl PipelineLayout {
             | Self::QuadClip
             | Self::QuadClipInterp
             | Self::QuadRun
-            | Self::QuadRunInterp => None,
+            | Self::QuadRunInterp
+            | Self::Layer => None,
             Self::GeometryUi => Some(12),
             Self::GeometryTextured(_) => Some(16),
         }
@@ -123,7 +142,8 @@ impl PipelineLayout {
             | Self::QuadClip
             | Self::QuadClipInterp
             | Self::QuadRun
-            | Self::QuadRunInterp => None,
+            | Self::QuadRunInterp
+            | Self::Layer => None,
             Self::GeometryUi => Some(MTLVertexFormat::Float),
             Self::GeometryTextured(_) => Some(MTLVertexFormat::Float2),
         }
@@ -139,6 +159,7 @@ impl PipelineLayout {
             Self::QuadClipInterp => (QUAD_METALLIB, "vs_quad_clip_interp", "ps_quad_clip_interp"),
             Self::QuadRun => (QUAD_METALLIB, "vs_run", "ps_run"),
             Self::QuadRunInterp => (QUAD_METALLIB, "vs_run_interp", "ps_run_interp"),
+            Self::Layer => (LAYER_METALLIB, "vs_layer", "ps_layer"),
             Self::GeometryUi => (GEOMETRY_METALLIB, "vs_ui", "ps_ui"),
             Self::GeometryTextured(AtlasKind::Image) => {
                 (GEOMETRY_METALLIB, "vs_textured", "ps_textured_image")
@@ -149,8 +170,12 @@ impl PipelineLayout {
         }
     }
 
-    fn uses_geometry_library(self) -> bool {
-        matches!(self, Self::GeometryUi | Self::GeometryTextured(_))
+    fn library(self) -> Library {
+        match self {
+            Self::GeometryUi | Self::GeometryTextured(_) => Library::Geometry,
+            Self::Layer => Library::Layer,
+            _ => Library::Quad,
+        }
     }
 }
 
@@ -170,13 +195,14 @@ pub(crate) struct PipelineSet {
     quad_clip_interp: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quad_run: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quad_run_interp: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    layer: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_ui: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_image: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_glyph: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
 }
 
 impl PipelineSet {
-    pub(crate) const KEYS: usize = 11;
+    pub(crate) const KEYS: usize = 12;
 
     pub(crate) fn keys(format: MTLPixelFormat, blend: BlendMode) -> [PipelineKey; Self::KEYS] {
         [
@@ -223,6 +249,11 @@ impl PipelineSet {
             PipelineKey {
                 format,
                 blend,
+                layout: PipelineLayout::Layer,
+            },
+            PipelineKey {
+                format,
+                blend,
                 layout: PipelineLayout::for_geometry(GeometryPipeline::Ui),
             },
             PipelineKey {
@@ -254,6 +285,7 @@ impl PipelineSet {
             quad_clip_interp,
             quad_run,
             quad_run_interp,
+            layer,
             geometry_ui,
             geometry_image,
             geometry_glyph,
@@ -267,6 +299,7 @@ impl PipelineSet {
             quad_clip_interp,
             quad_run,
             quad_run_interp,
+            layer,
             geometry_ui,
             geometry_image,
             geometry_glyph,
@@ -286,6 +319,10 @@ impl PipelineSet {
             QuadPath::QuadClip => &self.quad_clip,
             QuadPath::Uber => &self.quad,
         }
+    }
+
+    pub(crate) fn layer(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        &self.layer
     }
 
     pub(crate) fn quad_run(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
@@ -322,6 +359,7 @@ impl PipelineSet {
             Retained::as_ptr(&self.quad_clip_interp),
             Retained::as_ptr(&self.quad_run),
             Retained::as_ptr(&self.quad_run_interp),
+            Retained::as_ptr(&self.layer),
             Retained::as_ptr(&self.geometry_ui),
             Retained::as_ptr(&self.geometry_image),
             Retained::as_ptr(&self.geometry_glyph),
@@ -339,10 +377,10 @@ pub(crate) fn build_pipeline(
     key: PipelineKey,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, EngineError> {
     let (path, vertex_entry, fragment_entry) = key.layout.functions();
-    let library = if key.layout.uses_geometry_library() {
-        &shaders.geometry
-    } else {
-        &shaders.quad
+    let library = match key.layout.library() {
+        Library::Quad => &shaders.quad,
+        Library::Geometry => &shaders.geometry,
+        Library::Layer => &shaders.layer,
     };
     let vs = ShaderSet::function(library, vertex_entry, path)?;
     let fs = ShaderSet::function(library, fragment_entry, path)?;
@@ -428,7 +466,7 @@ mod tests {
     #[test]
     fn the_pipeline_set_keys_match_the_geometry_selector() {
         let keys = PipelineSet::keys(MTLPixelFormat::BGRA8Unorm_sRGB, BlendMode::Premultiplied);
-        assert_eq!(keys.len(), 11);
+        assert_eq!(keys.len(), 12);
         assert_eq!(keys[0].layout, PipelineLayout::Quad);
         assert_eq!(keys[1].layout, PipelineLayout::QuadSolid);
         assert_eq!(keys[2].layout, PipelineLayout::QuadRounded);
@@ -437,18 +475,19 @@ mod tests {
         assert_eq!(keys[5].layout, PipelineLayout::QuadClipInterp);
         assert_eq!(keys[6].layout, PipelineLayout::QuadRun);
         assert_eq!(keys[7].layout, PipelineLayout::QuadRunInterp);
+        assert_eq!(keys[8].layout, PipelineLayout::Layer);
         assert_eq!(
-            keys[8].layout,
+            keys[9].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Ui)
         );
         assert_eq!(
-            keys[9].layout,
+            keys[10].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Image,
             })
         );
         assert_eq!(
-            keys[10].layout,
+            keys[11].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Glyph,
             })
@@ -465,10 +504,17 @@ mod tests {
             PipelineLayout::QuadClipInterp,
             PipelineLayout::QuadRun,
             PipelineLayout::QuadRunInterp,
+            PipelineLayout::Layer,
         ] {
             assert_eq!(layout.vertex_stride(), None, "{layout:?} 不用顶点缓冲");
             assert_eq!(layout.second_attribute(), None, "{layout:?} 无第二属性");
             let (library, vertex, fragment) = layout.functions();
+            if layout == PipelineLayout::Layer {
+                assert_eq!(library, super::LAYER_METALLIB);
+                assert_eq!(vertex, "vs_layer");
+                assert_eq!(fragment, "ps_layer");
+                continue;
+            }
             assert_eq!(library, super::QUAD_METALLIB);
             assert!(
                 fragment.starts_with("ps_"),

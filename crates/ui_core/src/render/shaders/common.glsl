@@ -78,7 +78,9 @@ layout(std430, set = 0, binding = 0) readonly buffer Instances { GpuPrimitive in
 layout(std430, set = 0, binding = 1) readonly buffer Clips { ClipEntry clips[]; };
 layout(std430, set = 0, binding = 2) readonly buffer GlyphRuns { GpuGlyphRun glyph_runs[]; };
 layout(std430, set = 0, binding = 3) readonly buffer GlyphQuads { GpuGlyphQuad glyph_quads[]; };
+#ifndef KYTRIX_LAYER_PUSH
 layout(push_constant) uniform RootPush { FrameUniform frame; GeometryDrawUniform draw; } root;
+#endif
 layout(set = 0, binding = 4) uniform sampler2DArray glyph_atlas;
 layout(set = 0, binding = 5) uniform sampler2DArray image_atlas;
 layout(set = 0, binding = 6) uniform sampler2DArray color_glyph_atlas;
@@ -106,10 +108,25 @@ GlyphQuadData glyph_quad(uint index) {
 }
 
 
+#ifndef KYTRIX_LAYER_PUSH
 vec2 to_ndc(vec2 world_px) {
     return vec2(world_px.x * root.frame.viewport.z - 1.0,
                 world_px.y * root.frame.viewport.w - 1.0);
 }
+#else
+layout(push_constant) uniform LayerPush {
+    FrameUniform frame;
+    vec4 rect;
+    vec4 params;
+    vec4 clip_rect;
+    vec4 clip_radius;
+} layer_root;
+
+vec2 to_ndc(vec2 world_px) {
+    return vec2(world_px.x * layer_root.frame.viewport.z - 1.0,
+                world_px.y * layer_root.frame.viewport.w - 1.0);
+}
+#endif
 
 
 
@@ -167,11 +184,13 @@ vec4 gradient_eval(uint kind, vec2 p, vec2 half_size, vec4 c0, vec4 c1) {
 }
 
 
+#ifndef KYTRIX_LAYER_PUSH
 vec2 geometry_world(vec2 local) {
     vec2 p = vec2(root.draw.basis.x * local.x + root.draw.basis.z * local.y + root.draw.translation.x,
                   root.draw.basis.y * local.x + root.draw.basis.w * local.y + root.draw.translation.y);
     return p * root.frame.params.x;
 }
+#endif
 
 
 vec4 apply_gamma(vec4 premultiplied_linear) {

@@ -11,11 +11,18 @@ use crate::{
     render::{
         batch::QuadPath,
         frame::MAX_FRAMES_IN_FLIGHT,
+        layer::{LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS},
         linux::device::{Device, init_error},
     },
 };
 
 pub(crate) const ROOT_UNIFORM_BYTES: u32 = 112;
+
+pub(crate) const FRAME_UNIFORM_DWORDS: u32 = 8;
+
+pub(crate) const LAYER_PUSH_DWORDS: u32 = FRAME_UNIFORM_DWORDS + LAYER_UNIFORM_DWORDS;
+
+const LAYER_PUSH_BYTES: u32 = LAYER_PUSH_DWORDS * 4;
 
 pub(crate) const RENDER_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
@@ -28,6 +35,10 @@ const BINDING_GLYPH_QUADS: u32 = 3;
 const BINDING_GLYPH_ATLAS: u32 = 4;
 const BINDING_IMAGE_ATLAS: u32 = 5;
 const BINDING_COLOR_GLYPH_ATLAS: u32 = 6;
+const BINDING_LAYER_TARGET: u32 = 7;
+
+const LAYER_VS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.vs.spv");
+const LAYER_PS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.ps.spv");
 
 const QUAD_VS: &str = concat!(env!("OUT_DIR"), "/shaders/quad.vs.spv");
 const QUAD_PS: &str = concat!(env!("OUT_DIR"), "/shaders/quad.ps.spv");
@@ -94,6 +105,8 @@ pub(crate) struct Pipeline {
     device: ash::Device,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
+    layer_set_layout: vk::DescriptorSetLayout,
+    layer_layout: vk::PipelineLayout,
     pass_clear: vk::RenderPass,
     pass_load: vk::RenderPass,
     quad: vk::Pipeline,
@@ -104,6 +117,7 @@ pub(crate) struct Pipeline {
     quad_clip_interp: vk::Pipeline,
     quad_run: vk::Pipeline,
     quad_run_interp: vk::Pipeline,
+    layer: vk::Pipeline,
     geometry: GeometryPipelines,
     cache: PipelineCache,
 }
@@ -169,6 +183,34 @@ impl Pipeline {
             )
         }
         .map_err(|error| init_error("create_pipeline_layout", format!("{error:?}")))?;
+
+        let layer_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(BINDING_LAYER_TARGET)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let layer_set_layout = unsafe {
+            device.raw().create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&layer_bindings),
+                None,
+            )
+        }
+        .map_err(|error| init_error("create_descriptor_set_layout(layer)", format!("{error:?}")))?;
+
+        let layer_set_layouts = [layer_set_layout];
+        let layer_push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(LAYER_PUSH_BYTES)];
+        let layer_layout = unsafe {
+            device.raw().create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layer_set_layouts)
+                    .push_constant_ranges(&layer_push),
+                None,
+            )
+        }
+        .map_err(|error| init_error("create_pipeline_layout(layer)", format!("{error:?}")))?;
 
         let cache = PipelineCache::new(device);
 
@@ -299,12 +341,25 @@ impl Pipeline {
             list: create_set(vk::PrimitiveTopology::TRIANGLE_LIST)?,
             strip: create_set(vk::PrimitiveTopology::TRIANGLE_STRIP)?,
         };
+        let layer = create_quad_pipeline(
+            device.raw(),
+            cache.raw(),
+            layer_layout,
+            pass_clear,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.spv")),
+            LAYER_VS,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.ps.spv")),
+            LAYER_PS,
+            strip,
+        )?;
 
         Ok(Self {
             device: device.raw().clone(),
             cache,
             set_layout,
             layout,
+            layer_set_layout,
+            layer_layout,
             pass_clear,
             pass_load,
             quad,
@@ -315,12 +370,25 @@ impl Pipeline {
             quad_clip_interp,
             quad_run,
             quad_run_interp,
+            layer,
             geometry,
         })
     }
 
     pub(crate) fn set_layout(&self) -> vk::DescriptorSetLayout {
         self.set_layout
+    }
+
+    pub(crate) fn layer_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.layer_set_layout
+    }
+
+    pub(crate) fn layer_layout(&self) -> vk::PipelineLayout {
+        self.layer_layout
+    }
+
+    pub(crate) fn layer(&self) -> vk::Pipeline {
+        self.layer
     }
 
     pub(crate) fn geometry(&self, pipeline: GeometryPipeline, topology: Topology) -> vk::Pipeline {
@@ -482,9 +550,13 @@ impl Drop for Pipeline {
             }
             self.device.destroy_render_pass(self.pass_clear, None);
             self.device.destroy_render_pass(self.pass_load, None);
+            self.device.destroy_pipeline(self.layer, None);
             self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_pipeline_layout(self.layer_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.set_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.layer_set_layout, None);
         }
         self.cache.write_out();
     }
@@ -678,6 +750,113 @@ impl Drop for DescriptorPool {
     fn drop(&mut self) {
         unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
     }
+}
+
+pub(crate) struct LayerSets {
+    device: ash::Device,
+    pool: vk::DescriptorPool,
+    sets: [vk::DescriptorSet; LAYER_POOL_MAX_TARGETS],
+    leaked: bool,
+}
+
+impl LayerSets {
+    pub(crate) fn new(
+        device: &ash::Device,
+        set_layout: vk::DescriptorSetLayout,
+    ) -> Result<Self, EngineError> {
+        let slots = LAYER_POOL_MAX_TARGETS as u32;
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(slots)];
+        let pool = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(slots)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )
+        }
+        .map_err(|error| init_error("create_descriptor_pool(layer)", format!("{error:?}")))?;
+        let layouts = vec![set_layout; slots as usize];
+        let allocated = match unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )
+        } {
+            Ok(sets) => sets,
+            Err(error) => {
+                unsafe { device.destroy_descriptor_pool(pool, None) };
+                return Err(init_error(
+                    "allocate_descriptor_sets(layer)",
+                    format!("{error:?}"),
+                ));
+            }
+        };
+        let mut sets = [vk::DescriptorSet::null(); LAYER_POOL_MAX_TARGETS];
+        sets.copy_from_slice(&allocated);
+        Ok(Self {
+            device: device.clone(),
+            pool,
+            sets,
+            leaked: false,
+        })
+    }
+
+    pub(crate) fn set(&self, slot: u32) -> Option<vk::DescriptorSet> {
+        self.sets.get(slot as usize).copied()
+    }
+
+    pub(crate) fn write(&self, slot: u32, view: vk::ImageView, sampler: vk::Sampler) {
+        let Some(set) = self.set(slot) else {
+            return;
+        };
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .sampler(sampler)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(BINDING_LAYER_TARGET)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&info)];
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    pub(crate) fn leak(&mut self) {
+        self.leaked = true;
+    }
+}
+
+impl Drop for LayerSets {
+    fn drop(&mut self) {
+        if self.leaked {
+            return;
+        }
+        unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
+    }
+}
+
+pub(crate) fn create_framebuffer(
+    device: &ash::Device,
+    pass: vk::RenderPass,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+) -> Result<vk::Framebuffer, EngineError> {
+    let attachments = [view];
+    unsafe {
+        device.create_framebuffer(
+            &vk::FramebufferCreateInfo::default()
+                .render_pass(pass)
+                .attachments(&attachments)
+                .width(extent.width)
+                .height(extent.height)
+                .layers(1),
+            None,
+        )
+    }
+    .map_err(|error| init_error("create_framebuffer", format!("{error:?}")))
 }
 
 fn create_render_pass(

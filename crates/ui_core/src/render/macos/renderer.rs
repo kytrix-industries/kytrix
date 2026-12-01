@@ -2024,7 +2024,7 @@ mod tests {
     fn offscreen_snapshot_round_trips_pixels() {
         use crate::{
             math::DevicePixelRatio,
-            paint::{color::ColorResolver, instance::InstanceEncoder, scene::Scene},
+            paint::{color::ColorResolver, instance::InstanceEncoder, scene::ChunkStore},
         };
 
         let mut renderer =
@@ -2032,7 +2032,7 @@ mod tests {
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(
-                &Scene::empty(),
+                &ChunkStore::new(),
                 DevicePixelRatio::ONE,
                 ColorResolver,
                 &crate::paint::geometry_store::GeometryStore::new(),

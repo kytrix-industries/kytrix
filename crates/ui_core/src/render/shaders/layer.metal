@@ -1,0 +1,55 @@
+#include "common.metal"
+
+struct LayerUniform {
+    float4 rect;
+    float4 params;
+    float4 clip_rect;
+    float4 clip_radius;
+};
+
+struct LayerVsOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 world_px;
+};
+
+vertex LayerVsOut vs_layer(uint vertex_id [[vertex_id]],
+                           constant LayerUniform& layer [[buffer(5)]],
+                           constant RootUniform& root [[buffer(2)]]) {
+    float2 corner = float2(float(vertex_id & 1u), float(vertex_id >> 1u));
+    float2 device_px = mix(layer.rect.xy, layer.rect.zw, corner) + layer.params.yz;
+
+    LayerVsOut o;
+    o.position = float4(to_ndc(device_px, root.frame), 0.0, 1.0);
+    o.uv = corner;
+    o.world_px = device_px;
+    return o;
+}
+
+inline float layer_clip(float2 world_px, constant LayerUniform& layer) {
+    uint kind = uint(layer.params.w);
+    if (kind == 0u) {
+        return 1.0;
+    }
+    if (kind == 1u) {
+        float2 pixel = floor(world_px);
+        float2 lo = layer.clip_rect.xy;
+        float2 hi = lo + layer.clip_rect.zw;
+        if (pixel.x < lo.x || pixel.y < lo.y || pixel.x >= hi.x || pixel.y >= hi.y) {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    float2 half_size = layer.clip_rect.zw * 0.5;
+    float2 center = layer.clip_rect.xy + half_size;
+    return aa_coverage(sd_rounded_rect(world_px - center, half_size, layer.clip_radius));
+}
+
+fragment float4 ps_layer(LayerVsOut in [[stage_in]],
+                         constant LayerUniform& layer [[buffer(5)]],
+                         texture2d<float> layer_target [[texture(3)]],
+                         sampler atlas_sampler [[sampler(0)]]) {
+    float4 texel = layer_target.sample(atlas_sampler, in.uv);
+    texel *= layer_clip(in.world_px, layer);
+    return apply_gamma(texel * layer.params.x);
+}

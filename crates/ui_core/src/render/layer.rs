@@ -8,6 +8,14 @@ use crate::{
     render::chain::{ChainStore, ClipId, EffectId, TransformId},
 };
 
+mod plan;
+
+pub(crate) use plan::{
+    DrawScope, DrawView, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerContentKey,
+    LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
+    layer_composite_bounds, layer_composite_words, layer_slot,
+};
+
 pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,7 +111,6 @@ impl LayerTarget {
         u64::from(width) * u64::from(height) * self.bytes_per_pixel()
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn physical_origin(self) -> [i32; 2] {
         let origin = self.origin();
         let dpr = self.dpr();
@@ -140,7 +147,6 @@ pub(crate) struct LayerOp {
 }
 
 impl LayerOp {
-    #[cfg(any(windows, test))]
     pub(crate) fn absolute_bounds(&self) -> LogicalRect {
         self.bounds.translate(crate::math::LogicalPoint::new(
             px(self.origin[0]),
@@ -264,7 +270,7 @@ impl LayerTable {
         self.ops.is_empty()
     }
 
-    #[cfg(all(windows, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn published(&self) -> Arc<[LayerOp]> {
         Arc::clone(&self.published)
     }

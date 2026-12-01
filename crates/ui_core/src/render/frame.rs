@@ -7,14 +7,12 @@ use std::{
 
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
-#[cfg(windows)]
-use crate::render::chain::Palettes;
 use crate::{
     paint::instance::{
         FrameOp, GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES, GeometryDrawGpu, GpuClipEntry, GpuPrimitive,
         InstanceBuffer,
     },
-    render::{compositor::Plan, stats::RenderStats, timer::GpuTimerSample},
+    render::{chain::Palettes, compositor::Plan, stats::RenderStats, timer::GpuTimerSample},
     window::FrameIndex,
 };
 
@@ -52,9 +50,7 @@ pub(crate) struct FramePayload {
     geometry: Vec<GeometryDrawGpu>,
     scroll: Vec<[f32; 2]>,
     scroll_clip: Vec<[i32; 4]>,
-    #[cfg(windows)]
     palette: Option<Arc<Palettes>>,
-    #[cfg(windows)]
     layers: Option<Arc<[crate::render::layer::LayerOp]>>,
 }
 
@@ -135,9 +131,7 @@ impl FramePayload {
             geometry: buffers.geometry,
             scroll: buffers.scroll,
             scroll_clip: buffers.scroll_clip,
-            #[cfg(windows)]
             palette: None,
-            #[cfg(windows)]
             layers: None,
         }
     }
@@ -201,9 +195,7 @@ impl FramePayload {
             geometry: buffers.geometry,
             scroll: buffers.scroll,
             scroll_clip: buffers.scroll_clip,
-            #[cfg(windows)]
             palette: None,
-            #[cfg(windows)]
             layers: None,
         }
     }
@@ -220,7 +212,6 @@ impl FramePayload {
             &mut dropped.quad_chunks,
             self.quad_count,
         );
-        #[cfg(windows)]
         {
             if self.palette.is_none() {
                 self.palette = dropped.palette.take();
@@ -231,22 +222,18 @@ impl FramePayload {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
         self.palette = palette;
     }
 
-    #[cfg(windows)]
     pub(crate) fn palette(&self) -> Option<&Arc<Palettes>> {
         self.palette.as_ref()
     }
 
-    #[cfg(windows)]
     pub(crate) fn set_layers(&mut self, layers: Option<Arc<[crate::render::layer::LayerOp]>>) {
         self.layers = layers;
     }
 
-    #[cfg(windows)]
     pub(crate) fn layers(&self) -> Option<&Arc<[crate::render::layer::LayerOp]>> {
         self.layers.as_ref()
     }
@@ -334,9 +321,7 @@ impl FramePayload {
             geometry: Vec::new(),
             scroll: Vec::new(),
             scroll_clip: Vec::new(),
-            #[cfg(windows)]
             palette: None,
-            #[cfg(windows)]
             layers: None,
         }
     }
@@ -1188,7 +1173,6 @@ mod tests {
         assert_eq!(frame.buffer_scale, 2, "buffer scale 与 buffer 必须同帧成对");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_dropped_frame_keeps_the_palette_of_the_older_one() {
         let older_palette = Arc::new(crate::render::chain::Palettes::default());
@@ -1240,9 +1224,7 @@ mod tests {
             geometry: Vec::new(),
             scroll: Vec::new(),
             scroll_clip: Vec::new(),
-            #[cfg(windows)]
             palette: None,
-            #[cfg(windows)]
             layers: None,
         }
     }

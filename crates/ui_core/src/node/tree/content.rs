@@ -1628,9 +1628,6 @@ pub(crate) fn local_alpha(tree: &NodeTree, node: NodeId) -> Option<f32> {
 }
 
 pub(crate) fn try_mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
-    if !crate::render::chain::LAYER_PASS {
-        return false;
-    }
     let chain = tree
         .render_slots
         .get(node.index() as usize)

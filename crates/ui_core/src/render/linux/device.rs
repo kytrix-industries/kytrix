@@ -119,6 +119,25 @@ pub(crate) fn on_gpu_thread() -> bool {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuImageSet {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub framebuffer: vk::Framebuffer,
+    pub memory: vk::DeviceMemory,
+}
+
+impl GpuImageSet {
+    fn destroy(self, device: &ash::Device) {
+        unsafe {
+            device.destroy_framebuffer(self.framebuffer, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum GpuObject {
     Buffer(vk::Buffer),
     Memory(vk::DeviceMemory),
@@ -126,23 +145,23 @@ pub(crate) enum GpuObject {
         buffer: vk::Buffer,
         allocation: Suballocation,
     },
+    ImageSet(GpuImageSet),
 }
 
 impl GpuObject {
     fn destroy(self, device: &ash::Device) {
-        unsafe {
-            match self {
-                Self::Buffer(buffer) => device.destroy_buffer(buffer, None),
-                Self::Memory(memory) => device.free_memory(memory, None),
-                Self::Suballocated { buffer, .. } => device.destroy_buffer(buffer, None),
-            }
+        match self {
+            Self::Buffer(buffer) => unsafe { device.destroy_buffer(buffer, None) },
+            Self::Memory(memory) => unsafe { device.free_memory(memory, None) },
+            Self::Suballocated { buffer, .. } => unsafe { device.destroy_buffer(buffer, None) },
+            Self::ImageSet(set) => set.destroy(device),
         }
     }
 
     fn suballocation(self) -> Option<Suballocation> {
         match self {
             Self::Suballocated { allocation, .. } => Some(allocation),
-            Self::Buffer(_) | Self::Memory(_) => None,
+            Self::Buffer(_) | Self::Memory(_) | Self::ImageSet(_) => None,
         }
     }
 }

@@ -892,7 +892,7 @@ impl NodeTree {
     pub(crate) fn layers_mut(&mut self) -> &mut crate::render::layer::LayerTable {
         &mut self.layers
     }
-    #[cfg(any(test, all(windows, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn layers(&self) -> &crate::render::layer::LayerTable {
         &self.layers

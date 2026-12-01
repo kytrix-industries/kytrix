@@ -4,8 +4,11 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 29] = [
+const SOURCES: [&str; 32] = [
     "common.hlsl",
+    "layer.metal",
+    "layer.vert.glsl",
+    "layer.frag.glsl",
     "quad.hlsl",
     "layer.hlsl",
     "geometry.hlsl",
@@ -98,7 +101,11 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 26] = [
+const CONTRACT_ANCHORS: [&str; 30] = [
+    "layer.metal",
+    "layer.vs.spv",
+    "constant LayerUniform& layer [[buffer(5)]]",
+    "KYTRIX_LAYER_PUSH",
     "TriangleStrip",
     "cull = NONE",
     "ONE_MINUS_SRC_ALPHA",
@@ -127,7 +134,12 @@ const CONTRACT_ANCHORS: [&str; 26] = [
     "bytes_px(text run 插值器) = 16 + 48 = 64",
 ];
 
-const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 16] = [
+    ("layer.metal", "return apply_gamma(texel * layer.params.x);"),
+    (
+        "layer.frag.glsl",
+        "out_color = apply_gamma(texel * layer_root.params.x);",
+    ),
     ("quad.hlsl", "o.alpha = draw.clip.w;"),
     ("quad.hlsl", "return apply_gamma(color * input.alpha);"),
     ("layer.hlsl", "cbuffer Layer : register(b1)"),
@@ -239,7 +251,9 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
     ),
 ];
 
-const VULKAN_ENTRIES: [(&str, &str); 20] = [
+const VULKAN_ENTRIES: [(&str, &str); 22] = [
+    ("layer.vert.glsl", "layer.vs.spv"),
+    ("layer.frag.glsl", "layer.ps.spv"),
     ("quad.vert.glsl", "quad.vs.spv"),
     ("quad.frag.glsl", "quad.ps.spv"),
     ("quad_clip.frag.glsl", "quad_clip.ps.spv"),
@@ -268,9 +282,10 @@ const VULKAN_ENTRIES: [(&str, &str); 20] = [
     ),
 ];
 
-const METAL_LIBS: [(&str, &str); 2] = [
+const METAL_LIBS: [(&str, &str); 3] = [
     ("quad.metal", "quad.metallib"),
     ("geometry.metal", "geometry.metallib"),
+    ("layer.metal", "layer.metallib"),
 ];
 
 const MANIFEST_RC: &str = "src/platform/windows/ui_core_manifest.rc";

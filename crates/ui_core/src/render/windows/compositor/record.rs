@@ -33,7 +33,10 @@ use crate::{
         chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         frame::{FramePayload, FrameSlot},
-        layer::LayerOp,
+        layer::{
+            DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
+            layer_composite_bounds, layer_composite_words, layer_slot,
+        },
         retire::GpuResourceHandle,
         stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample, Section},
@@ -42,8 +45,8 @@ use crate::{
             device::{AtlasRebuildOutcome, SharedGpu},
             diagnostics,
             hresult::PresentOutcome,
-            layer::{LayerPlan, LayerTargetKey, LayerTargets, layer_slot},
-            pipeline::{GeometryRegistry, LAYER_UNIFORM_DWORDS, Pipeline, SrvHeap},
+            layer::LayerTargets,
+            pipeline::{GeometryRegistry, Pipeline, SrvHeap},
             swapchain::Swapchain,
         },
     },
@@ -1178,56 +1181,6 @@ pub(super) fn geometry_root(
     RootUniform::geometry(frame, draw.transform, draw.color, clip_index, rect)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DrawScope {
-    All,
-    Unlayered,
-    Layer(u32),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct DrawView {
-    scope: DrawScope,
-    offset: [f32; 2],
-    start: usize,
-    end: usize,
-}
-
-impl DrawView {
-    pub(super) const ALL: Self = Self {
-        scope: DrawScope::All,
-        offset: [0.0; 2],
-        start: 0,
-        end: usize::MAX,
-    };
-
-    pub(super) const fn unlayered() -> Self {
-        Self {
-            scope: DrawScope::Unlayered,
-            offset: [0.0; 2],
-            start: 0,
-            end: usize::MAX,
-        }
-    }
-
-    pub(super) const fn layer(index: u32, offset: [f32; 2]) -> Self {
-        Self {
-            scope: DrawScope::Layer(index),
-            offset,
-            start: 0,
-            end: usize::MAX,
-        }
-    }
-
-    pub(super) const fn range(self, start: usize, end: usize) -> Self {
-        Self { start, end, ..self }
-    }
-
-    fn shift(self) -> [i32; 2] {
-        [self.offset[0].round() as i32, self.offset[1].round() as i32]
-    }
-}
-
 pub(super) struct LayerContentPass<'a> {
     pub list: &'a ID3D12GraphicsCommandList,
     pub pipeline: &'a Pipeline,
@@ -1376,58 +1329,6 @@ pub(super) fn draw_layer_contents(
     Some(draws)
 }
 
-fn layer_composite_words(
-    layer: &LayerOp,
-    palette: Option<&Palettes>,
-    shift: [i32; 2],
-    scale: f32,
-) -> [f32; LAYER_UNIFORM_DWORDS as usize] {
-    let origin = layer.target.physical_origin();
-    let size = layer.target.physical_size();
-    let x0 = (origin[0] - shift[0]) as f32;
-    let y0 = (origin[1] - shift[1]) as f32;
-    let [tx, ty] = palette.map_or([0.0, 0.0], |palette| palette.transform(layer.transform));
-    let clip = palette.map(|palette| palette.clip(layer.clip));
-    let (kind, clip_rect, clip_radius) = match clip {
-        Some(item) if !item.is_unbounded() => {
-            let rounded = item.kind() != 0;
-            (
-                if rounded { 2.0 } else { 1.0 },
-                [
-                    item.rect[0] - shift[0] as f32,
-                    item.rect[1] - shift[1] as f32,
-                    item.rect[2],
-                    item.rect[3],
-                ],
-                if rounded {
-                    item.corner_radius
-                } else {
-                    [0.0; 4]
-                },
-            )
-        }
-        _ => (0.0, [0.0; 4], [0.0; 4]),
-    };
-    [
-        x0,
-        y0,
-        x0 + size[0] as f32,
-        y0 + size[1] as f32,
-        layer.composite,
-        tx * scale,
-        ty * scale,
-        kind,
-        clip_rect[0],
-        clip_rect[1],
-        clip_rect[2],
-        clip_rect[3],
-        clip_radius[0],
-        clip_radius[1],
-        clip_radius[2],
-        clip_radius[3],
-    ]
-}
-
 fn submit_layer_composite(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
@@ -1547,13 +1448,7 @@ pub(super) fn draw_root_composite(
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds = layer.absolute_bounds();
-    let bounds_px = [
-        (bounds.origin.x.value() * scale).floor() as i32,
-        (bounds.origin.y.value() * scale).floor() as i32,
-        ((bounds.origin.x.value() + bounds.size.width.value()) * scale).ceil() as i32,
-        ((bounds.origin.y.value() + bounds.size.height.value()) * scale).ceil() as i32,
-    ];
+    let bounds_px = layer_composite_bounds(layer, scale);
     if bounds_px[0] >= scissor.right
         || bounds_px[1] >= scissor.bottom
         || bounds_px[2] <= scissor.left

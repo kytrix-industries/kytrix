@@ -23,7 +23,8 @@ use crate::{
         geometry::{GeometryId, GeometryPipeline, IndexType, Topology},
     },
     render::{
-        frame::MAX_FRAMES_IN_FLIGHT, retire::GpuResourceHandle, windows::device::init_error_from,
+        frame::MAX_FRAMES_IN_FLIGHT, layer::LAYER_UNIFORM_DWORDS, retire::GpuResourceHandle,
+        windows::device::init_error_from,
     },
 };
 
@@ -36,8 +37,6 @@ pub(crate) const ATLAS_GENERATIONS: u8 = 2;
 const ATLAS_DESCRIPTORS: u32 = ATLAS_SRVS * ATLAS_GENERATIONS as u32;
 const SRV_HEAP_CAPACITY: u32 = 2048;
 pub(crate) const MAX_WINDOWS: u32 = (SRV_HEAP_CAPACITY - ATLAS_DESCRIPTORS) / WINDOW_SRVS;
-
-pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 16;
 
 const QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.dxil"));
 const QUAD_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.dxil"));

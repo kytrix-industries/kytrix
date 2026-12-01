@@ -854,8 +854,7 @@ fn paint_node_emit(
         let node = context.tree.id_of_slot(slot);
         let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        let palette_candidate =
-            crate::render::chain::LAYER_PASS && !input.in_layer && !state.needs_screen_bake;
+        let palette_candidate = !input.in_layer && !state.needs_screen_bake;
         let chain = resolve_chain(context, node, input.chain, alpha_local, palette_candidate);
         let effect = context.tree.chains().chain_effect(chain);
         let (effect_alpha, palette) = context.effect_alpha(effect);
@@ -1143,8 +1142,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         input.inherited_scale = scale;
         let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        let palette_candidate =
-            crate::render::chain::LAYER_PASS && !input.in_layer && !state.needs_screen_bake;
+        let palette_candidate = !input.in_layer && !state.needs_screen_bake;
         input.chain = resolve_chain(
             context,
             current,
@@ -9278,7 +9276,7 @@ mod tests {
                 .expect("effect");
             assert_eq!(effect.channel, Channel::Layer, "含 Canvas 的组强制 Layer");
             assert!(effect.has_canvas());
-            assert_eq!(effect.layer_pass(), crate::render::chain::LAYER_PASS);
+            assert!(effect.layer_pass());
             assert_eq!(
                 alpha_of(&h, group).content(),
                 1.0,

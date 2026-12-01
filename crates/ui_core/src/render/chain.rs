@@ -20,8 +20,6 @@ pub(crate) const EFFECT_FLAG_LAYER_PASS: u8 = 1 << 1;
 
 pub(crate) const EFFECT_FLAG_PALETTE_SUBTREE: u8 = 1 << 2;
 
-pub(crate) const LAYER_PASS: bool = cfg!(windows);
-
 const NONE: u32 = u32::MAX;
 
 macro_rules! chain_id {
@@ -220,7 +218,6 @@ impl ClipItem {
 
     const BOUNDED: u32 = 1;
 
-    #[cfg(any(windows, test))]
     pub(crate) const fn is_unbounded(self) -> bool {
         self.meta[0] == 0
     }
@@ -230,7 +227,6 @@ impl ClipItem {
         self.rect[2] <= 0.0 || self.rect[3] <= 0.0
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) const fn kind(self) -> u8 {
         self.meta[1] as u8
     }
@@ -256,7 +252,6 @@ impl Palettes {
             .unwrap_or([0.0, 0.0])
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn clip(&self, id: ClipId) -> ClipItem {
         if id.is_none() {
             return ClipItem::UNBOUNDED;
@@ -283,12 +278,10 @@ impl Palettes {
         &self.effects
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn alpha(&self, index: u32) -> f32 {
         self.alpha.get(index as usize).copied().unwrap_or(1.0)
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn content_alpha(&self, index: u32) -> f32 {
         self.effects
             .get(index as usize)
@@ -297,7 +290,6 @@ impl Palettes {
             .content()
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn layer_of(&self, index: u32) -> u32 {
         self.layers.get(index as usize).copied().unwrap_or(0)
     }
@@ -744,7 +736,7 @@ impl ChainStore {
         &self.palettes
     }
 
-    #[cfg(all(windows, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn palette_payload(&self) -> Arc<Palettes> {
         Arc::new(self.palettes.clone())
     }
@@ -1767,7 +1759,7 @@ mod tests {
             store.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, EFFECT_FLAG_HAS_CANVAS));
         let node = store.effect_node(group).expect("effect");
         assert!(node.has_canvas());
-        assert!(!node.layer_pass(), "P4b-1 的 layer_pass 恒为 false");
+        assert!(!node.layer_pass(), "未标记的 effect 不是 LayerPass 通道");
         let marked =
             store.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, EFFECT_FLAG_LAYER_PASS));
         assert!(store.effect_node(marked).expect("effect").layer_pass());

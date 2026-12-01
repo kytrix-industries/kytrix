@@ -332,7 +332,6 @@ impl FrameOp {
         }
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn effect(self) -> u32 {
         match self {
             Self::Instances { effect, .. }

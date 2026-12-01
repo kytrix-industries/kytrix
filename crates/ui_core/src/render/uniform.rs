@@ -59,7 +59,6 @@ impl RootUniform {
         self
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn with_alpha(mut self, alpha: f32) -> Self {
         self.words[ALPHA_DWORD] = alpha;
         self

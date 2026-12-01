@@ -4,7 +4,7 @@ use super::{
     GpuRenderer,
     persist::rtv_handle,
     plan::TargetState,
-    record::{DrawView, bind_frame, draw_ops, draw_root_composite, geometry_root, root_uniform},
+    record::{bind_frame, draw_ops, draw_root_composite, geometry_root, root_uniform},
 };
 use crate::{
     error::EngineError,
@@ -28,9 +28,8 @@ use crate::{
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,
         frame::FramePayload,
-        layer::{LayerOp, LayerTarget},
+        layer::{DrawView, LayerOp, LayerPlan, LayerTarget, LayerTargetKey, layer_slot},
         timer::FrameTimings,
-        windows::layer::{LayerPlan, LayerTargetKey, layer_slot},
     },
     window::FrameIndex,
 };

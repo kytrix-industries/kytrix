@@ -21,22 +21,14 @@ use crate::{
 
 pub type ScrollSlot = (LogicalPoint, DeviceRect);
 
-#[cfg(windows)]
 fn attach_palette(window: &Window, payload: &mut FramePayload) {
     payload.set_palette(Some(window.tree().chains().palette_payload()));
 }
 
-#[cfg(not(windows))]
-fn attach_palette(_window: &Window, _payload: &mut FramePayload) {}
-
-#[cfg(windows)]
 fn attach_layers(window: &Window, payload: &mut FramePayload) {
     let layers = window.tree().layers().published();
     payload.set_layers(Some(layers));
 }
-
-#[cfg(not(windows))]
-fn attach_layers(_window: &Window, _payload: &mut FramePayload) {}
 
 pub fn render_offscreen(
     app: &App,

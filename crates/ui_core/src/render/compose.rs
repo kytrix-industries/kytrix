@@ -46,7 +46,6 @@ pub(crate) struct WindowComposer {
     layers: Vec<crate::render::layer::LayerOp>,
     stats: ComposeStats,
     image_layers: u32,
-    #[cfg(windows)]
     palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
 }
 
@@ -61,7 +60,6 @@ impl WindowComposer {
             layers: Vec::new(),
             stats: ComposeStats::default(),
             image_layers: u32::MAX,
-            #[cfg(windows)]
             palette: None,
         }
     }
@@ -157,7 +155,6 @@ impl WindowComposer {
         self.scroll.to_payload(scale, &mut scroll_payload);
         let mut scroll_clip = Vec::new();
         self.scroll.viewports_to_payload(&mut scroll_clip);
-        #[cfg(windows)]
         let palette_changed = if let Some(update) = &delta.palette {
             self.palette = Some(std::sync::Arc::clone(&update.values));
             true
@@ -171,7 +168,6 @@ impl WindowComposer {
         } else {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
-        #[cfg(windows)]
         {
             if palette_changed || full {
                 payload.set_palette(self.palette.clone());
@@ -180,8 +176,6 @@ impl WindowComposer {
                 payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
             }
         }
-        #[cfg(not(windows))]
-        let _ = &mut payload;
         if delta.full {
             self.geometry_uploads.clear();
         }
@@ -1072,14 +1066,13 @@ mod tests {
         assert_eq!(composed.stats.layer_alpha_out_of_range, 0);
         assert_eq!(composed.stats.layer_empty_targets, 0);
         assert_eq!(composed.stats.layer_target_bytes, target.physical_bytes());
-        #[cfg(windows)]
         assert_eq!(
             composed
                 .payload
                 .layers()
                 .map(|layers| layers.as_ref().len()),
             Some(1),
-            "Windows 帧载荷必须携带层图（target 池与离屏 pass 的唯一输入）"
+            "帧载荷必须携带层图（target 池与离屏 pass 的唯一输入）"
         );
 
         let next = fixture.frame(Plan::Idle, false, &[]);

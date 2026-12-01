@@ -25,14 +25,20 @@ use crate::{
     },
     render::{
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
+        chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         damage::MAX_DAMAGE_RECTS,
         frame::{FramePayload, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        layer::{
+            DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
+            layer_composite_bounds, layer_composite_words, layer_slot,
+        },
         macos::{
             atlas::AtlasTextures,
             core::{GpuCore, PersistLease},
             device::{Device, GpuObject, init_error, on_gpu_thread},
             geometry::GeometryRegistry,
+            layer::LayerTargets,
             pipeline::{BlendMode, PipelineSet},
             present,
             queue::{InFlight, Queue},
@@ -47,6 +53,8 @@ use crate::{
 };
 
 const ROOT_UNIFORM_BYTES: usize = 112;
+
+const LAYER_UNIFORM_BYTES: usize = LAYER_UNIFORM_DWORDS as usize * 4;
 
 const TARGET_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 
@@ -66,6 +74,9 @@ pub(crate) struct GpuRenderer {
     surface: (u32, u32),
     scale: f32,
     geometry: GeometryRegistry,
+    layer_targets: LayerTargets,
+    palette: Option<Arc<Palettes>>,
+    layer_ops: Option<Arc<[LayerOp]>>,
     fresh: bool,
     last_sequence: u64,
     window_target: bool,
@@ -133,6 +144,9 @@ impl GpuRenderer {
             surface: size,
             scale: 1.0,
             geometry: GeometryRegistry::new(),
+            layer_targets: LayerTargets::new(),
+            palette: None,
+            layer_ops: None,
             pending_slot: None,
             fresh: true,
             last_sequence: 0,
@@ -155,12 +169,6 @@ impl GpuRenderer {
             .pipeline_set(TARGET_FORMAT, BlendMode::Premultiplied)?;
         self.pipeline = Some(set);
         Ok(())
-    }
-
-    fn resolved_pipeline(&self) -> &PipelineSet {
-        self.pipeline
-            .as_ref()
-            .expect("ensure_pipeline must run before recording a frame")
     }
 
     fn debug_assert_gpu_thread(&self, entry: &'static str) {
@@ -423,8 +431,9 @@ impl GpuRenderer {
             gpu_ns: 0,
         });
 
-        let full = frame.is_full();
+        let mut full = frame.is_full();
         let mut draw_calls = 0u32;
+        let mut layer_content_draws = 0u32;
         let mut fast_path_draws = FastPathDraws::default();
         let mut geometry_uploaded_bytes = 0usize;
         let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
@@ -453,7 +462,70 @@ impl GpuRenderer {
                 &mut geometry_retired,
             )?;
         }
+        if let Some(palette) = payload.palette() {
+            self.palette = Some(Arc::clone(palette));
+        }
+        if let Some(layers) = payload.layers() {
+            self.layer_ops = if layers.is_empty() {
+                None
+            } else {
+                Some(Arc::clone(layers))
+            };
+        }
+        let palette = self.palette.as_deref();
+        let layers: &[LayerOp] = self.layer_ops.as_deref().unwrap_or(&[]);
+        let layer_plan = palette.and_then(|palette| {
+            LayerPlan::new(layers, palette, payload.ops(), payload.scroll(), self.scale)
+        });
+        let signal = slot.signal_value;
+        let layer_pass = match &layer_plan {
+            Some(plan) => self
+                .layer_targets
+                .sync(&mut self.device, &mut self.queue, signal, plan),
+            None => {
+                self.layer_targets.release_all(&mut self.queue, signal);
+                false
+            }
+        };
+        let forced_full = layer_pass
+            && !full
+            && layer_plan
+                .as_ref()
+                .is_some_and(|plan| plan.needs_full_damage(&self.layer_targets));
+        if forced_full {
+            full = true;
+        }
         {
+            let instances = self.upload.slot(slot.index).instances.clone();
+            let solid_bytes = self.mirror.instances().bytes();
+            let run_bytes = self.mirror.runs().bytes();
+            let bindings = PassBindings {
+                pipeline: self
+                    .pipeline
+                    .as_ref()
+                    .expect("ensure_pipeline must run before recording a frame"),
+                slot: self.upload.slot(slot.index),
+                atlas: &self.atlas,
+                sampler: self.core.sampler(),
+            };
+            if let (true, Some(plan)) = (layer_pass, layer_plan.as_ref()) {
+                layer_content_draws = draw_layer_contents(LayerContentPass {
+                    command: &command,
+                    bindings: &bindings,
+                    layer_targets: &mut self.layer_targets,
+                    geometry: &mut self.geometry,
+                    instances: &instances,
+                    payload,
+                    layers,
+                    plan,
+                    palette,
+                    scale: self.scale,
+                    solid_bytes,
+                    run_bytes,
+                    fast_path_draws: &mut fast_path_draws,
+                    instance_count,
+                })?;
+            }
             let pass = MTLRenderPassDescriptor::new();
             let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             color.setTexture(Some(self.persist.texture()));
@@ -473,30 +545,29 @@ impl GpuRenderer {
             let encoder = command
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or_else(|| init_error("renderCommandEncoder", "returned nil"))?;
-            let root = self.bind(&encoder, slot.index);
-            let instances = self.upload.slot(slot.index).instances.clone();
-            let solid_bytes = self.mirror.instances().bytes();
-            let run_bytes = self.mirror.runs().bytes();
-            let pipeline = self
-                .pipeline
-                .as_ref()
-                .expect("ensure_pipeline must run before recording a frame");
+            let root = bind(&encoder, &bindings, self.surface, self.scale);
+            let whole = [0, 0, self.surface.0 as i32, self.surface.1 as i32];
+            let mut scene = ScenePass {
+                encoder: &encoder,
+                bindings: &bindings,
+                layer_targets: &mut self.layer_targets,
+                geometry: &mut self.geometry,
+                instances: &instances,
+                payload,
+                layers,
+                plan: layer_plan.as_ref(),
+                layer_pass,
+                palette,
+                scale: self.scale,
+                solid_bytes,
+                run_bytes,
+                fast_path_draws: &mut fast_path_draws,
+                instance_count,
+            };
             match full {
                 true => {
                     encoder.setScissorRect(whole_scissor(self.surface));
-                    draw_calls = draw_ops(
-                        &encoder,
-                        &instances,
-                        payload,
-                        instance_count,
-                        [0, 0, self.surface.0 as i32, self.surface.1 as i32],
-                        root,
-                        pipeline,
-                        &mut self.geometry,
-                        solid_bytes,
-                        run_bytes,
-                        &mut fast_path_draws,
-                    )?;
+                    draw_calls = draw_scene(&mut scene, root, whole)?;
                 }
                 false => match frame.plan() {
                     Plan::Idle | Plan::Full => {}
@@ -506,23 +577,15 @@ impl GpuRenderer {
                                 continue;
                             };
                             encoder.setScissorRect(scissor);
-                            draw_calls = draw_calls.saturating_add(draw_ops(
-                                &encoder,
-                                &instances,
-                                payload,
-                                instance_count,
+                            draw_calls = draw_calls.saturating_add(draw_scene(
+                                &mut scene,
+                                root,
                                 [
                                     rect.x0.value(),
                                     rect.y0.value(),
                                     rect.x1.value(),
                                     rect.y1.value(),
                                 ],
-                                root,
-                                pipeline,
-                                &mut self.geometry,
-                                solid_bytes,
-                                run_bytes,
-                                &mut fast_path_draws,
                             )?);
                         }
                     }
@@ -530,15 +593,20 @@ impl GpuRenderer {
             }
             encoder.endEncoding();
         }
+        draw_calls = draw_calls.saturating_add(layer_content_draws);
         self.geometry.retain_recent(&mut geometry_retired);
         for handle in geometry_retired {
             self.queue.retire(slot.signal_value, handle);
         }
         if let Some(drawable) = drawable {
             let target = drawable.texture();
-            let damage = match frame.present_dirty() {
-                Some(damage) => FrameDamage::Partial(damage),
-                None => FrameDamage::Full,
+            let damage = if forced_full {
+                FrameDamage::Full
+            } else {
+                match frame.present_dirty() {
+                    Some(damage) => FrameDamage::Partial(damage),
+                    None => FrameDamage::Full,
+                }
             };
             let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = drawable.as_ref();
             let copy = self.drawable_syncs.plan(
@@ -603,43 +671,51 @@ impl GpuRenderer {
             },
         ))
     }
+}
 
-    fn bind(
-        &self,
-        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-        slot: usize,
-    ) -> RootUniform {
-        encoder.setRenderPipelineState(self.resolved_pipeline().quad());
-        let buffers = self.upload.slot(slot);
-        let root = root_uniform(self.surface, self.scale);
-        unsafe {
-            encoder.setVertexBytes_length_atIndex(
-                NonNull::from(root.words()).cast::<c_void>(),
-                ROOT_UNIFORM_BYTES,
-                2,
-            );
-            encoder.setVertexBuffer_offset_atIndex(Some(&buffers.instances), 0, 0);
-            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.instances), 0, 0);
-            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.clips), 0, 1);
-            encoder.setVertexBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
-            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
-            encoder.setVertexBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
-            encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
-            encoder.setFragmentTexture_atIndex(Some(self.atlas.texture(AtlasKind::Glyph)), 0);
-            encoder.setFragmentTexture_atIndex(Some(self.atlas.texture(AtlasKind::Image)), 1);
-            encoder.setFragmentTexture_atIndex(Some(self.atlas.texture(AtlasKind::ColorGlyph)), 2);
-            encoder.setFragmentSamplerState_atIndex(Some(self.core.sampler()), 0);
-            encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: f64::from(self.surface.0),
-                height: f64::from(self.surface.1),
-                znear: 0.0,
-                zfar: 1.0,
-            });
-        }
-        root
+struct PassBindings<'a> {
+    pipeline: &'a PipelineSet,
+    slot: &'a UploadSlot,
+    atlas: &'a AtlasTextures,
+    sampler: &'a ProtocolObject<dyn objc2_metal::MTLSamplerState>,
+}
+
+fn bind(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    bindings: &PassBindings<'_>,
+    surface: (u32, u32),
+    scale: f32,
+) -> RootUniform {
+    encoder.setRenderPipelineState(bindings.pipeline.quad());
+    let buffers = bindings.slot;
+    let root = root_uniform(surface, scale);
+    unsafe {
+        encoder.setVertexBytes_length_atIndex(
+            NonNull::from(root.words()).cast::<c_void>(),
+            ROOT_UNIFORM_BYTES,
+            2,
+        );
+        encoder.setVertexBuffer_offset_atIndex(Some(&buffers.instances), 0, 0);
+        encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.instances), 0, 0);
+        encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.clips), 0, 1);
+        encoder.setVertexBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
+        encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
+        encoder.setVertexBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
+        encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
+        encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::Glyph)), 0);
+        encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::Image)), 1);
+        encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::ColorGlyph)), 2);
+        encoder.setFragmentSamplerState_atIndex(Some(bindings.sampler), 0);
+        encoder.setViewport(MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: f64::from(surface.0),
+            height: f64::from(surface.1),
+            znear: 0.0,
+            zfar: 1.0,
+        });
     }
+    root
 }
 
 const DRAWABLE_SYNC_SLOTS: usize = MAXIMUM_DRAWABLE_COUNT;
@@ -1036,19 +1112,53 @@ fn draw_ops(
     solid_bytes: &[u8],
     run_bytes: &[u8],
     fast_path_draws: &mut FastPathDraws,
+    palette: Option<&Palettes>,
+    view: DrawView,
 ) -> Result<u32, EngineError> {
     let mut draw_calls = 0u32;
     let gates = fast_path_gates();
+    let shift = view.shift();
+    let device_scissor = [
+        scissor[0] - shift[0],
+        scissor[1] - shift[1],
+        scissor[2] - shift[0],
+        scissor[3] - shift[1],
+    ];
     let scissor_bounds = DeviceRect::from_edges(
-        dp(scissor[0]),
-        dp(scissor[1]),
-        dp(scissor[2]),
-        dp(scissor[3]),
+        dp(device_scissor[0]),
+        dp(device_scissor[1]),
+        dp(device_scissor[2]),
+        dp(device_scissor[3]),
     );
-    for op in payload.ops() {
+    for (position, op) in payload.ops().iter().enumerate() {
+        if position < view.start || position >= view.end {
+            continue;
+        }
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        match view.scope {
+            DrawScope::All => {}
+            DrawScope::Unlayered => {
+                if layer_of_op != 0 {
+                    continue;
+                }
+            }
+            DrawScope::Layer(index) => {
+                if layer_of_op != index {
+                    continue;
+                }
+            }
+        }
         if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
             continue;
         }
+        let alpha = match view.scope {
+            DrawScope::Layer(_) => {
+                palette.map_or(1.0, |palette| palette.content_alpha(op.effect()))
+            }
+            DrawScope::All | DrawScope::Unlayered => {
+                palette.map_or(1.0, |palette| palette.alpha(op.effect()))
+            }
+        };
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -1057,17 +1167,32 @@ fn draw_ops(
                     continue;
                 }
                 debug_assert!(start.saturating_add(len) <= instance_count);
-                let scroll_offset = payload
+                let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                let uniform = root.with_instance_base(start).with_scroll(scroll_offset);
+                let scroll_offset = [
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
+                ];
+                let uniform = root
+                    .with_instance_base(start)
+                    .with_scroll(scroll_offset)
+                    .with_alpha(alpha);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
-                    scissor,
-                );
+                    device_scissor,
+                )
+                .map(|rect| {
+                    [
+                        rect[0] + shift[0],
+                        rect[1] + shift[1],
+                        rect[2] + shift[0],
+                        rect[3] + shift[1],
+                    ]
+                });
                 if let Some(rect) = narrowed {
                     if rect[0] >= rect[2] || rect[1] >= rect[3] {
                         continue;
@@ -1106,20 +1231,33 @@ fn draw_ops(
                 if quads == 0 {
                     continue;
                 }
-                let scroll_offset = payload
+                let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
+                let scroll_offset = [
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
+                ];
                 let uniform = root
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
-                    .with_scroll(scroll_offset);
+                    .with_scroll(scroll_offset)
+                    .with_alpha(alpha);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
-                    scissor,
-                );
+                    device_scissor,
+                )
+                .map(|rect| {
+                    [
+                        rect[0] + shift[0],
+                        rect[1] + shift[1],
+                        rect[2] + shift[0],
+                        rect[3] + shift[1],
+                    ]
+                });
                 if let Some(rect) = narrowed {
                     if rect[0] >= rect[2] || rect[1] >= rect[3] {
                         continue;
@@ -1174,7 +1312,7 @@ fn draw_ops(
                         ),
                     })?;
                 let args = draw.draw_indexed(entry.index_count())?;
-                let uniform = geometry_root(root, draw, clip_index, clip_rect);
+                let uniform = geometry_root(root, draw, clip_index, clip_rect).with_alpha(alpha);
                 debug_assert_eq!(args.base_vertex, 0, "Metal 没有 base vertex 参数");
                 let index_offset = args.first_index as usize * entry.index_type().size() as usize;
                 let index_count = args.count as usize;
@@ -1206,6 +1344,295 @@ fn draw_ops(
         }
     }
     Ok(draw_calls)
+}
+
+struct LayerContentPass<'a> {
+    command: &'a ProtocolObject<dyn MTLCommandBuffer>,
+    bindings: &'a PassBindings<'a>,
+    layer_targets: &'a mut LayerTargets,
+    geometry: &'a mut GeometryRegistry,
+    instances: &'a Retained<ProtocolObject<dyn MTLBuffer>>,
+    payload: &'a FramePayload,
+    layers: &'a [LayerOp],
+    plan: &'a LayerPlan,
+    palette: Option<&'a Palettes>,
+    scale: f32,
+    solid_bytes: &'a [u8],
+    run_bytes: &'a [u8],
+    fast_path_draws: &'a mut FastPathDraws,
+    instance_count: u32,
+}
+
+fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
+    let LayerContentPass {
+        command,
+        bindings,
+        layer_targets,
+        geometry,
+        instances,
+        payload,
+        layers,
+        plan,
+        palette,
+        scale,
+        solid_bytes,
+        run_bytes,
+        fast_path_draws,
+        instance_count,
+    } = pass;
+    if !layer_targets.active() {
+        return Ok(0);
+    }
+    let ops_len = payload.ops().len();
+    let mut draws = 0u32;
+    for entry in plan.draw_order() {
+        if !layer_targets.needs_content(entry.target, entry.content) {
+            continue;
+        }
+        let layer = layers
+            .get(entry.layer)
+            .ok_or_else(|| EngineError::AppInit {
+                detail: smol_str::SmolStr::new_static("layer plan entry without a layer op"),
+            })?;
+        let size = layer.target.physical_size();
+        if size[0] == 0 || size[1] == 0 {
+            return Ok(draws);
+        }
+        let origin = layer.target.physical_origin();
+        let offset = [-(origin[0] as f32), -(origin[1] as f32)];
+        let Some(texture) = layer_targets.texture(entry.target) else {
+            return Ok(draws);
+        };
+        let descriptor = MTLRenderPassDescriptor::new();
+        let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        color.setTexture(Some(texture));
+        color.setLoadAction(MTLLoadAction::Clear);
+        color.setStoreAction(MTLStoreAction::Store);
+        color.setClearColor(MTLClearColor {
+            red: 0.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 0.0,
+        });
+        let encoder = command
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .ok_or_else(|| init_error("renderCommandEncoder(layer)", "returned nil"))?;
+        let root = bind(&encoder, bindings, (size[0], size[1]), scale);
+        let scissor = [0, 0, size[0] as i32, size[1] as i32];
+        encoder.setScissorRect(MTLScissorRect {
+            x: 0,
+            y: 0,
+            width: size[0] as usize,
+            height: size[1] as usize,
+        });
+        let index = layer.effect.index().saturating_add(1);
+        let view = DrawView::layer(index, offset);
+        let mut cursor = 0usize;
+        for &(boundary, child) in &entry.insertions {
+            if cursor < boundary {
+                draws = draws.saturating_add(draw_ops(
+                    &encoder,
+                    instances,
+                    payload,
+                    instance_count,
+                    scissor,
+                    root,
+                    bindings.pipeline,
+                    &mut *geometry,
+                    solid_bytes,
+                    run_bytes,
+                    &mut *fast_path_draws,
+                    palette,
+                    view.range(cursor, boundary),
+                )?);
+            }
+            cursor = boundary;
+            let Some(child_entry) = plan.entry(child) else {
+                continue;
+            };
+            let Some(child_layer) = layers.get(child_entry.layer) else {
+                continue;
+            };
+            draws = draws.saturating_add(composite_layer(
+                &encoder,
+                bindings,
+                layer_targets,
+                child_layer,
+                origin,
+                scissor,
+                palette,
+                scale,
+                root,
+            ));
+        }
+        if cursor < ops_len {
+            draws = draws.saturating_add(draw_ops(
+                &encoder,
+                instances,
+                payload,
+                instance_count,
+                scissor,
+                root,
+                bindings.pipeline,
+                &mut *geometry,
+                solid_bytes,
+                run_bytes,
+                &mut *fast_path_draws,
+                palette,
+                view.range(cursor, ops_len),
+            )?);
+        }
+        encoder.endEncoding();
+        layer_targets.note_content_drawn(entry.target, entry.content);
+    }
+    Ok(draws)
+}
+
+struct ScenePass<'a> {
+    encoder: &'a ProtocolObject<dyn MTLRenderCommandEncoder>,
+    bindings: &'a PassBindings<'a>,
+    layer_targets: &'a mut LayerTargets,
+    geometry: &'a mut GeometryRegistry,
+    instances: &'a Retained<ProtocolObject<dyn MTLBuffer>>,
+    payload: &'a FramePayload,
+    layers: &'a [LayerOp],
+    plan: Option<&'a LayerPlan>,
+    layer_pass: bool,
+    palette: Option<&'a Palettes>,
+    scale: f32,
+    solid_bytes: &'a [u8],
+    run_bytes: &'a [u8],
+    fast_path_draws: &'a mut FastPathDraws,
+    instance_count: u32,
+}
+
+fn draw_scene(
+    pass: &mut ScenePass<'_>,
+    root: RootUniform,
+    scissor: [i32; 4],
+) -> Result<u32, EngineError> {
+    let view = if pass.layer_pass {
+        DrawView::unlayered()
+    } else {
+        DrawView::ALL
+    };
+    let ops_len = pass.payload.ops().len();
+    let mut draws = 0u32;
+    let mut cursor = 0usize;
+    if pass.layer_pass
+        && let Some(plan) = pass.plan
+    {
+        for entry in plan.root_order() {
+            let boundary = entry.first_op.min(ops_len);
+            if cursor < boundary {
+                draws = draws.saturating_add(draw_ops(
+                    pass.encoder,
+                    pass.instances,
+                    pass.payload,
+                    pass.instance_count,
+                    scissor,
+                    root,
+                    pass.bindings.pipeline,
+                    &mut *pass.geometry,
+                    pass.solid_bytes,
+                    pass.run_bytes,
+                    &mut *pass.fast_path_draws,
+                    pass.palette,
+                    view.range(cursor, boundary),
+                )?);
+                cursor = boundary;
+            }
+            let Some(layer) = pass.layers.get(entry.layer) else {
+                continue;
+            };
+            let bounds = layer_composite_bounds(layer, pass.scale);
+            if bounds[0] >= scissor[2]
+                || bounds[1] >= scissor[3]
+                || bounds[2] <= scissor[0]
+                || bounds[3] <= scissor[1]
+            {
+                continue;
+            }
+            draws = draws.saturating_add(composite_layer(
+                pass.encoder,
+                pass.bindings,
+                pass.layer_targets,
+                layer,
+                [0, 0],
+                scissor,
+                pass.palette,
+                pass.scale,
+                root,
+            ));
+        }
+    }
+    if cursor < ops_len {
+        draws = draws.saturating_add(draw_ops(
+            pass.encoder,
+            pass.instances,
+            pass.payload,
+            pass.instance_count,
+            scissor,
+            root,
+            pass.bindings.pipeline,
+            &mut *pass.geometry,
+            pass.solid_bytes,
+            pass.run_bytes,
+            &mut *pass.fast_path_draws,
+            pass.palette,
+            view.range(cursor, ops_len),
+        )?);
+    }
+    Ok(draws)
+}
+
+fn composite_layer(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    bindings: &PassBindings<'_>,
+    layer_targets: &LayerTargets,
+    layer: &LayerOp,
+    shift: [i32; 2],
+    scissor: [i32; 4],
+    palette: Option<&Palettes>,
+    scale: f32,
+    root: RootUniform,
+) -> u32 {
+    let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
+        return 0;
+    };
+    let Some(texture) = layer_targets.texture(key) else {
+        return 0;
+    };
+    let words = layer_composite_words(layer, palette, shift, scale);
+    encoder.setRenderPipelineState(bindings.pipeline.layer());
+    unsafe {
+        encoder.setVertexBytes_length_atIndex(
+            NonNull::from(root.words()).cast::<c_void>(),
+            ROOT_UNIFORM_BYTES,
+            2,
+        );
+        encoder.setVertexBytes_length_atIndex(
+            NonNull::from(&words).cast::<c_void>(),
+            LAYER_UNIFORM_BYTES,
+            5,
+        );
+        encoder.setFragmentBytes_length_atIndex(
+            NonNull::from(&words).cast::<c_void>(),
+            LAYER_UNIFORM_BYTES,
+            5,
+        );
+        encoder.setFragmentTexture_atIndex(Some(texture), 3);
+        encoder.setFragmentSamplerState_atIndex(Some(bindings.sampler), 0);
+        encoder.setScissorRect(scissor_rect(scissor));
+        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+            MTLPrimitiveType::TriangleStrip,
+            0usize,
+            4usize,
+            1usize,
+            0usize,
+        );
+    }
+    1
 }
 
 fn metal_topology(topology: crate::paint::geometry::Topology) -> MTLPrimitiveType {

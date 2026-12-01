@@ -492,10 +492,10 @@ mod tests {
             .expect("pipeline set");
         let cached = cached_pipelines(&core);
         assert_eq!(
-            cached, 11,
-            "一套 PSO 是 11 条（uber / solid / rounded / shadow / quad_clip / clip_interp / run / run_interp / ui / image / glyph）"
+            cached, 12,
+            "一套 PSO 是 12 条（uber / solid / rounded / shadow / quad_clip / clip_interp / run / run_interp / layer / ui / image / glyph）"
         );
-        assert!(first.distinct_states(), "11 条 PSO 不能是同一个对象");
+        assert!(first.distinct_states(), "12 条 PSO 不能是同一个对象");
         let second = core
             .pipeline_set(format, BlendMode::Premultiplied)
             .expect("pipeline set");

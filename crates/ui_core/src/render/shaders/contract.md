@@ -434,9 +434,9 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 要求 `instances == runs`（字形不再进 128 B 实例）、`glyph_runs`/`glyph_quads` 为场景精确值、`glyph_quad_bytes == 20 × quads`、
 且 `uploaded_bytes == runs×40 + quads×20 + geometry`（整数精确相等）；整帧上传 ≤ 0.8 MB。
 
-### 离屏层合成（P4b，`layer.hlsl`）
+### 离屏层合成（P4b 起 D3D12，P6a 起三端：`layer.hlsl` / `layer.metal` / `layer.vert.glsl`+`layer.frag.glsl`）
 
-D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共用 root signature 的投影部分，只多两项：
+离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共用投影部分（三端各自绑定），只多两项：
 
 | 逻辑资源 | D3D12 | 说明 |
 |---|---|---|
@@ -450,6 +450,17 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
 * **采样不乘 `color0`、不做圆角几何**：圆角 AA 由 `ClipPalette` 的单条 `ClipItem`（`layer.clip`）在合成 PS 施加**一次**；`clip_kind = 0` 无裁剪 / `1` 矩形 / `2` 圆角（`aa_coverage(sd_rounded_rect)`），层组自身的 clip 只在这里出现。
 * **transform 只施加一次**：目的矩形 = `rect + params.yz`，`params.yz` = `TransformPalette[layer.transform] × dpr`（层链自身累积平移，不含层内 chunk 的量）。
 * 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；`bucket` 是**层组绝对设备 bounds** 的 64 px 逻辑桶，目的矩形直接等于该物理区（1:1 采样，无额外缩放）。
+
+`layer` 逻辑块在另外两端的位置（P6a 起三端同语义，只有绑定位置不同）：
+
+| 逻辑资源 | Metal | Vulkan |
+|---|---|---|
+| `layer`（64 B） | `constant LayerUniform& layer [[buffer(5)]]`（vs + ps，`setVertexBytes`/`setFragmentBytes`） | push constant `LayerPush` 的前 64 B（offset 32，总 96 B；前 32 B 是 `FrameUniform`） |
+| layer target（BGRA8 sRGB，1 层） | `texture2d<float> layer_target [[texture(3)]]` + `atlas_sampler [[sampler(0)]]` | `set = 0, binding = 7` 的 `sampler2D layer_target`（每 target 一个 descriptor set，随 target 重建更新；合成后必须重绑主 set 0） |
+| 投影 | 复用 `constant RootUniform& root [[buffer(2)]]` 的 `root.frame`（`to_ndc` 与 uber-quad 同一份数学） | `LayerPush.frame`（`KYTRIX_LAYER_PUSH` 分支的 `to_ndc`） |
+
+* 三端入口：D3D12 `vs_layer`/`ps_layer`（`layer.hlsl`）、Metal `vs_layer`/`ps_layer`（`layer.metal`）、Vulkan `layer.vert.glsl`/`layer.frag.glsl`（产物 `layer.vs.spv`/`layer.ps.spv`）；三者共享同一份 `LayerPlan` 与同一份 `layer_composite_words`（16 word）CPU 侧编码。
+* Metal 的 `to_ndc` 带 y 翻转（y-up NDC），Vulkan/D3D12 是 y-down；**UV 三端都是 `uv = corner`**（target 顶部 = v 0），因此合成路径不存在第二次翻转。
 
 ### solid 快路径 PSO（P3c，`quad.hlsl`）
 

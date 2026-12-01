@@ -17,8 +17,12 @@ use super::{
         on_gpu_thread,
     },
     geometry::GeometryRegistry,
+    layer::LayerTargets,
     memory::MemoryNeed,
-    pipeline::{Pipeline, RENDER_FORMAT, UploadRegions},
+    pipeline::{
+        FRAME_UNIFORM_DWORDS, LAYER_PUSH_DWORDS, Pipeline, RENDER_FORMAT, UploadRegions,
+        create_framebuffer,
+    },
     swapchain::{Acquire, CreateFailure, Present, Surface, Swapchain},
     timer::GpuTimer,
 };
@@ -35,8 +39,13 @@ use crate::{
     render::{
         RenderStats,
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
+        chain::Palettes,
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan},
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        layer::{
+            DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
+            layer_composite_bounds, layer_composite_words, layer_slot,
+        },
         retire::GpuResourceHandle,
         stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample, Section},
@@ -209,6 +218,9 @@ pub(crate) struct GpuRenderer {
     commands: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
     timer: Option<GpuTimer>,
     sync: FrameSync,
+    layer_targets: LayerTargets,
+    palette: Option<Arc<Palettes>>,
+    layer_ops: Option<Arc<[LayerOp]>>,
     clear_color: [f32; 4],
     viewport: Option<WpViewport>,
     last_destination: Option<(i32, i32)>,
@@ -292,6 +304,7 @@ impl GpuRenderer {
         let (command_pool, commands) = create_commands(&shared)?;
         let timer = GpuTimer::new(&shared)?;
         let sync = FrameSync::new(&shared)?;
+        let layer_targets = LayerTargets::new(&shared)?;
         let renderer = Self {
             vk_surface,
             swapchain,
@@ -307,6 +320,9 @@ impl GpuRenderer {
             commands,
             timer,
             sync,
+            layer_targets,
+            palette: None,
+            layer_ops: None,
             written_slots: [None; MAX_FRAMES_IN_FLIGHT],
             clear_color,
             viewport,
@@ -739,6 +755,16 @@ impl GpuRenderer {
         });
         self.geometry.begin_frame();
         self.image_sync = ImageSyncStep::Full;
+        if let Some(palette) = payload.palette() {
+            self.palette = Some(Arc::clone(palette));
+        }
+        if let Some(layers) = payload.layers() {
+            self.layer_ops = if layers.is_empty() {
+                None
+            } else {
+                Some(Arc::clone(layers))
+            };
+        }
         let recorded = self.record_frame(
             &shared,
             slot,
@@ -884,8 +910,9 @@ impl GpuRenderer {
             self.geometry
                 .prepare(shared, command, payload.geometry(), retired)?;
         let (draw_calls, fast_path_draws, geometry_retired) =
-            self.draw(shared, command, slot.index, payload, frame, full)?;
+            self.draw(shared, command, slot, payload, frame, full)?;
         retired.extend(geometry_retired);
+        retired.extend(self.layer_targets.take_retired());
         if let Some(image_index) = image_index {
             self.copy_to_swapchain(shared, command, image_index, frame_written(frame))?;
         }
@@ -1184,16 +1211,74 @@ impl GpuRenderer {
         &mut self,
         shared: &SharedGpu,
         command: vk::CommandBuffer,
-        slot: usize,
+        slot: FrameSlot,
         payload: &FramePayload,
         frame: &FramePlan,
         full: bool,
     ) -> Result<(u32, FastPathDraws, Vec<GpuResourceHandle>), EngineError> {
+        let mut full = full;
+        let palette = self.palette.clone();
+        let layer_ops = self.layer_ops.clone();
+        let layer_plan = palette.as_deref().and_then(|palette| {
+            LayerPlan::new(
+                layer_ops.as_deref().unwrap_or(&[]),
+                palette,
+                payload.ops(),
+                payload.scroll(),
+                self.scale,
+            )
+        });
+        let completed = self.sync.completed_value()?;
+        let mut layer_pass = match layer_plan.as_ref() {
+            Some(plan) => self
+                .layer_targets
+                .sync(shared, completed, slot.signal_value, plan),
+            None => {
+                self.layer_targets.release_all(slot.signal_value);
+                false
+            }
+        };
+        if layer_pass
+            && !full
+            && layer_plan
+                .as_ref()
+                .is_some_and(|plan| plan.needs_full_damage(&self.layer_targets))
+        {
+            full = true;
+        }
         let mut draw_calls = 0u32;
+        let mut layer_content_draws = 0u32;
         let mut fast_path_draws = FastPathDraws::default();
         let solid_bytes = self.mirror.instances().bytes();
         let run_bytes = self.mirror.runs().bytes();
         let extent = self.extent();
+        let pipeline = shared.pipeline();
+        let set = self.descriptors.sets()[slot.index];
+        let layers: &[LayerOp] = layer_ops.as_deref().unwrap_or(&[]);
+        if layer_pass && let Some(plan) = layer_plan.as_ref() {
+            match draw_layer_contents(
+                shared,
+                command,
+                pipeline,
+                set,
+                &mut self.layer_targets,
+                &mut self.geometry,
+                payload,
+                layers,
+                plan,
+                palette.as_deref(),
+                self.scale,
+                solid_bytes,
+                run_bytes,
+                &mut fast_path_draws,
+            ) {
+                Some(draws) => layer_content_draws = draws,
+                None => {
+                    layer_pass = false;
+                    self.layer_targets.release_all(slot.signal_value);
+                }
+            }
+        }
         let clear = vk::ClearValue {
             color: vk::ClearColorValue {
                 float32: self.clear_color,
@@ -1202,8 +1287,6 @@ impl GpuRenderer {
         let clears = [clear];
         let framebuffer = self.persist.framebuffer(full);
         let root = root_uniform(extent, self.scale);
-        let pipeline = shared.pipeline();
-        let sets = self.descriptors.sets();
         unsafe {
             shared.raw().cmd_begin_render_pass(
                 command,
@@ -1227,7 +1310,7 @@ impl GpuRenderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 pipeline.layout(),
                 0,
-                &[sets[slot]],
+                &[set],
                 &[],
             );
             let push_bytes = bytemuck::cast_slice::<f32, u8>(root.words());
@@ -1255,24 +1338,27 @@ impl GpuRenderer {
         let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
         match full {
             true => {
+                let scissor = [0, 0, extent.width as i32, extent.height as i32];
                 unsafe {
-                    shared.raw().cmd_set_scissor(
-                        command,
-                        0,
-                        &[vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent,
-                        }],
-                    );
+                    shared
+                        .raw()
+                        .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
                 }
-                draw_calls = draw_ops(
+                draw_calls = draw_scene_pass(
                     shared,
                     command,
                     pipeline,
+                    set,
+                    &mut self.layer_targets,
                     &mut self.geometry,
                     payload,
                     root,
-                    [0, 0, extent.width as i32, extent.height as i32],
+                    scissor,
+                    palette.as_deref(),
+                    layers,
+                    layer_plan.as_ref(),
+                    layer_pass,
+                    self.scale,
                     solid_bytes,
                     run_bytes,
                     &mut fast_path_draws,
@@ -1282,32 +1368,32 @@ impl GpuRenderer {
                 if let Plan::Partial(damage) = frame.plan() {
                     let clamped = damage.clamped(extent.width, extent.height);
                     for rect in clamped.as_slice() {
-                        let scissor = vk::Rect2D {
-                            offset: vk::Offset2D {
-                                x: rect.x0.value(),
-                                y: rect.y0.value(),
-                            },
-                            extent: vk::Extent2D {
-                                width: rect.width().value() as u32,
-                                height: rect.height().value() as u32,
-                            },
-                        };
+                        let scissor = [
+                            rect.x0.value(),
+                            rect.y0.value(),
+                            rect.x1.value(),
+                            rect.y1.value(),
+                        ];
                         unsafe {
-                            shared.raw().cmd_set_scissor(command, 0, &[scissor]);
+                            shared
+                                .raw()
+                                .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
                         }
-                        draw_calls = draw_calls.saturating_add(draw_ops(
+                        draw_calls = draw_calls.saturating_add(draw_scene_pass(
                             shared,
                             command,
                             pipeline,
+                            set,
+                            &mut self.layer_targets,
                             &mut self.geometry,
                             payload,
                             root,
-                            [
-                                rect.x0.value(),
-                                rect.y0.value(),
-                                rect.x1.value(),
-                                rect.y1.value(),
-                            ],
+                            scissor,
+                            palette.as_deref(),
+                            layers,
+                            layer_plan.as_ref(),
+                            layer_pass,
+                            self.scale,
                             solid_bytes,
                             run_bytes,
                             &mut fast_path_draws,
@@ -1321,6 +1407,7 @@ impl GpuRenderer {
             shared.raw().cmd_end_render_pass(command);
         }
         self.geometry.retain_recent(&mut geometry_retired);
+        draw_calls = draw_calls.saturating_add(layer_content_draws);
         Ok((draw_calls, fast_path_draws, geometry_retired))
     }
 
@@ -1523,6 +1610,7 @@ impl GpuRenderer {
         for swapchain in self.retired_swapchains.iter_mut() {
             swapchain.leak();
         }
+        self.layer_targets.leak();
         self.sync.leak();
     }
 }
@@ -1558,6 +1646,7 @@ impl Drop for GpuRenderer {
         self.retired_persists.take_all();
         self.retired_swapchains.take_all();
         self.geometry.release(&self.shared);
+        self.layer_targets.release_idle(&self.shared);
         self.upload.release(&self.shared);
         self.sync.drain_all_retired();
     }
@@ -1633,11 +1722,14 @@ impl Persist {
             )
         }
         .map_err(|error| init_error("create_image_view(persist)", format!("{error:?}")))?;
-        let attachments = [view];
+        let extent = vk::Extent2D {
+            width: size.0,
+            height: size.1,
+        };
         let framebuffer_clear =
-            create_framebuffer(device, pipeline.render_pass(true), &attachments, size)?;
+            create_framebuffer(device, pipeline.render_pass(true), view, extent)?;
         let framebuffer_load =
-            create_framebuffer(device, pipeline.render_pass(false), &attachments, size)?;
+            create_framebuffer(device, pipeline.render_pass(false), view, extent)?;
         Ok(Self {
             device: device.clone(),
             image,
@@ -1677,26 +1769,6 @@ impl Drop for Persist {
             self.device.free_memory(self.memory, None);
         }
     }
-}
-
-fn create_framebuffer(
-    device: &ash::Device,
-    pass: vk::RenderPass,
-    attachments: &[vk::ImageView],
-    size: (u32, u32),
-) -> Result<vk::Framebuffer, EngineError> {
-    unsafe {
-        device.create_framebuffer(
-            &vk::FramebufferCreateInfo::default()
-                .render_pass(pass)
-                .attachments(attachments)
-                .width(size.0)
-                .height(size.1)
-                .layers(1),
-            None,
-        )
-    }
-    .map_err(|error| init_error("create_framebuffer", format!("{error:?}")))
 }
 
 struct UploadArena {
@@ -1891,22 +1963,56 @@ fn draw_ops(
     payload: &FramePayload,
     root: RootUniform,
     scissor: [i32; 4],
+    palette: Option<&Palettes>,
+    view: DrawView,
     solid_bytes: &[u8],
     run_bytes: &[u8],
     fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let mut draw_calls = 0u32;
     let gates = fast_path_gates();
+    let shift = view.shift();
+    let device_scissor = [
+        scissor[0] - shift[0],
+        scissor[1] - shift[1],
+        scissor[2] - shift[0],
+        scissor[3] - shift[1],
+    ];
     let scissor_bounds = DeviceRect::from_edges(
-        dp(scissor[0]),
-        dp(scissor[1]),
-        dp(scissor[2]),
-        dp(scissor[3]),
+        dp(device_scissor[0]),
+        dp(device_scissor[1]),
+        dp(device_scissor[2]),
+        dp(device_scissor[3]),
     );
-    for op in payload.ops() {
+    for (position, op) in payload.ops().iter().enumerate() {
+        if position < view.start || position >= view.end {
+            continue;
+        }
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        match view.scope {
+            DrawScope::All => {}
+            DrawScope::Unlayered => {
+                if layer_of_op != 0 {
+                    continue;
+                }
+            }
+            DrawScope::Layer(index) => {
+                if layer_of_op != index {
+                    continue;
+                }
+            }
+        }
         if !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds) {
             continue;
         }
+        let alpha = match view.scope {
+            DrawScope::Layer(_) => {
+                palette.map_or(1.0, |palette| palette.content_alpha(op.effect()))
+            }
+            DrawScope::All | DrawScope::Unlayered => {
+                palette.map_or(1.0, |palette| palette.alpha(op.effect()))
+            }
+        };
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -1914,17 +2020,21 @@ fn draw_ops(
                 if len == 0 {
                     continue;
                 }
-                let scroll_offset = payload
+                let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                let uniform = root.with_instance_base(start).with_scroll(scroll_offset);
-                let narrowed = crate::paint::instance::scrolled_scissor(
-                    payload.scroll_clip(),
-                    scroll,
-                    scissor,
-                );
+                let scroll_offset = [
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
+                ];
+                let uniform = root
+                    .with_instance_base(start)
+                    .with_scroll(scroll_offset)
+                    .with_alpha(alpha);
+                let narrowed =
+                    narrowed_scissor(payload.scroll_clip(), scroll, device_scissor, shift);
                 if let Some(rect) = narrowed {
                     if rect[0] >= rect[2] || rect[1] >= rect[3] {
                         continue;
@@ -1972,20 +2082,22 @@ fn draw_ops(
                 if quads == 0 {
                     continue;
                 }
-                let scroll_offset = payload
+                let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
+                let scroll_offset = [
+                    base_scroll[0] + view.offset[0],
+                    base_scroll[1] + view.offset[1],
+                ];
                 let uniform = root
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
-                    .with_scroll(scroll_offset);
-                let narrowed = crate::paint::instance::scrolled_scissor(
-                    payload.scroll_clip(),
-                    scroll,
-                    scissor,
-                );
+                    .with_scroll(scroll_offset)
+                    .with_alpha(alpha);
+                let narrowed =
+                    narrowed_scissor(payload.scroll_clip(), scroll, device_scissor, shift);
                 if let Some(rect) = narrowed {
                     if rect[0] >= rect[2] || rect[1] >= rect[3] {
                         continue;
@@ -2049,7 +2161,7 @@ fn draw_ops(
                         ),
                     })?;
                 let args = draw.draw_indexed(entry.index_count())?;
-                let uniform = geometry_root(root, draw, clip_index, clip_rect);
+                let uniform = geometry_root(root, draw, clip_index, clip_rect).with_alpha(alpha);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(
@@ -2087,6 +2199,369 @@ fn draw_ops(
         }
     }
     Ok(draw_calls)
+}
+
+fn narrowed_scissor(
+    scroll_clip: &[[i32; 4]],
+    scroll: u32,
+    device_scissor: [i32; 4],
+    shift: [i32; 2],
+) -> Option<[i32; 4]> {
+    crate::paint::instance::scrolled_scissor(scroll_clip, scroll, device_scissor).map(|rect| {
+        [
+            rect[0] + shift[0],
+            rect[1] + shift[1],
+            rect[2] + shift[0],
+            rect[3] + shift[1],
+        ]
+    })
+}
+
+fn bind_main_set(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    pipeline: &Pipeline,
+    set: vk::DescriptorSet,
+) {
+    unsafe {
+        shared.raw().cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::GRAPHICS,
+            pipeline.layout(),
+            0,
+            &[set],
+            &[],
+        );
+    }
+}
+
+fn layer_push_words(
+    root: RootUniform,
+    words: [f32; LAYER_UNIFORM_DWORDS as usize],
+) -> [f32; LAYER_PUSH_DWORDS as usize] {
+    let mut push = [0.0f32; LAYER_PUSH_DWORDS as usize];
+    push[..FRAME_UNIFORM_DWORDS as usize]
+        .copy_from_slice(&root.words()[..FRAME_UNIFORM_DWORDS as usize]);
+    push[FRAME_UNIFORM_DWORDS as usize..].copy_from_slice(&words);
+    push
+}
+
+fn submit_layer_composite(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    pipeline: &Pipeline,
+    set: vk::DescriptorSet,
+    root: RootUniform,
+    words: [f32; LAYER_UNIFORM_DWORDS as usize],
+    scissor: [i32; 4],
+) {
+    let push = layer_push_words(root, words);
+    let push_bytes = bytemuck::cast_slice::<f32, u8>(&push);
+    unsafe {
+        shared
+            .raw()
+            .cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline.layer());
+        shared.raw().cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::GRAPHICS,
+            pipeline.layer_layout(),
+            0,
+            &[set],
+            &[],
+        );
+        shared.raw().cmd_push_constants(
+            command,
+            pipeline.layer_layout(),
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            0,
+            push_bytes,
+        );
+        shared
+            .raw()
+            .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
+        shared.raw().cmd_draw(command, 4, 1, 0, 0);
+    }
+}
+
+fn draw_layer_contents(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    pipeline: &Pipeline,
+    set: vk::DescriptorSet,
+    layer_targets: &mut LayerTargets,
+    geometry: &mut GeometryRegistry,
+    payload: &FramePayload,
+    layers: &[LayerOp],
+    plan: &LayerPlan,
+    palette: Option<&Palettes>,
+    scale: f32,
+    solid_bytes: &[u8],
+    run_bytes: &[u8],
+    fast_path_draws: &mut FastPathDraws,
+) -> Option<u32> {
+    if !layer_targets.active() {
+        return None;
+    }
+    let mut draws = 0u32;
+    let mut forced = vec![false; layers.len()];
+    for entry in plan.draw_order() {
+        let needs_content =
+            forced[entry.layer] || layer_targets.needs_content(entry.target, entry.content);
+        if !needs_content {
+            layer_targets.note_content_reused();
+            continue;
+        }
+        let layer = layers.get(entry.layer)?;
+        let [width, height] = layer.target.physical_size();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let origin = layer.target.physical_origin();
+        let offset = [-(origin[0] as f32), -(origin[1] as f32)];
+        let scissor = [0, 0, width as i32, height as i32];
+        let root = RootUniform::frame(width as f32, height as f32, scale);
+        let (framebuffer, extent) = layer_targets.use_render(shared, command, entry.target)?;
+        let clears = [vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0; 4] },
+        }];
+        unsafe {
+            shared.raw().cmd_begin_render_pass(
+                command,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(pipeline.render_pass(true))
+                    .framebuffer(framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent,
+                    })
+                    .clear_values(&clears),
+                vk::SubpassContents::INLINE,
+            );
+            shared.raw().cmd_bind_pipeline(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline.quad(),
+            );
+            shared.raw().cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline.layout(),
+                0,
+                &[set],
+                &[],
+            );
+            shared.raw().cmd_push_constants(
+                command,
+                pipeline.layout(),
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::cast_slice::<f32, u8>(root.words()),
+            );
+            shared.raw().cmd_set_viewport(
+                command,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            shared
+                .raw()
+                .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
+        }
+        let view = DrawView::layer(layer_slot(layer), offset);
+        let ops = payload.ops();
+        let mut cursor = 0usize;
+        for &(boundary, child) in &entry.insertions {
+            if cursor < boundary {
+                draws = draws.saturating_add(
+                    draw_ops(
+                        shared,
+                        command,
+                        pipeline,
+                        geometry,
+                        payload,
+                        root,
+                        scissor,
+                        palette,
+                        view.range(cursor, boundary),
+                        solid_bytes,
+                        run_bytes,
+                        fast_path_draws,
+                    )
+                    .ok()?,
+                );
+            }
+            let child_entry = plan.entry(child)?;
+            let child_layer = layers.get(child_entry.layer)?;
+            let sample = layer_targets.sample_set(child_entry.target)?;
+            submit_layer_composite(
+                shared,
+                command,
+                pipeline,
+                sample,
+                root,
+                layer_composite_words(child_layer, palette, origin, scale),
+                scissor,
+            );
+            bind_main_set(shared, command, pipeline, set);
+            draws = draws.saturating_add(1);
+            cursor = boundary;
+        }
+        if cursor < ops.len() {
+            draws = draws.saturating_add(
+                draw_ops(
+                    shared,
+                    command,
+                    pipeline,
+                    geometry,
+                    payload,
+                    root,
+                    scissor,
+                    palette,
+                    view.range(cursor, ops.len()),
+                    solid_bytes,
+                    run_bytes,
+                    fast_path_draws,
+                )
+                .ok()?,
+            );
+        }
+        unsafe { shared.raw().cmd_end_render_pass(command) };
+        layer_targets.end_content(shared, command, entry.target);
+        layer_targets.note_content_drawn(entry.target, entry.content);
+        if let Some(parent) = entry.parent {
+            let parent_layer = plan.entry(parent)?.layer;
+            forced[parent_layer] = true;
+        }
+    }
+    Some(draws)
+}
+
+fn draw_root_composite(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    pipeline: &Pipeline,
+    set: vk::DescriptorSet,
+    layer_targets: &mut LayerTargets,
+    layer: &LayerOp,
+    root: RootUniform,
+    scissor: [i32; 4],
+    palette: Option<&Palettes>,
+    scale: f32,
+) -> u32 {
+    let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
+        return 0;
+    };
+    let bounds = layer_composite_bounds(layer, scale);
+    if bounds[0] >= scissor[2]
+        || bounds[1] >= scissor[3]
+        || bounds[2] <= scissor[0]
+        || bounds[3] <= scissor[1]
+    {
+        return 0;
+    }
+    let Some(sample) = layer_targets.sample_set(key) else {
+        return 0;
+    };
+    submit_layer_composite(
+        shared,
+        command,
+        pipeline,
+        sample,
+        root,
+        layer_composite_words(layer, palette, [0, 0], scale),
+        scissor,
+    );
+    bind_main_set(shared, command, pipeline, set);
+    1
+}
+
+fn draw_scene_pass(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    pipeline: &Pipeline,
+    set: vk::DescriptorSet,
+    layer_targets: &mut LayerTargets,
+    geometry: &mut GeometryRegistry,
+    payload: &FramePayload,
+    root: RootUniform,
+    scissor: [i32; 4],
+    palette: Option<&Palettes>,
+    layers: &[LayerOp],
+    plan: Option<&LayerPlan>,
+    layer_pass: bool,
+    scale: f32,
+    solid_bytes: &[u8],
+    run_bytes: &[u8],
+    fast_path_draws: &mut FastPathDraws,
+) -> Result<u32, EngineError> {
+    let view = if layer_pass {
+        DrawView::unlayered()
+    } else {
+        DrawView::ALL
+    };
+    let ops = payload.ops();
+    let mut draws = 0u32;
+    let mut cursor = 0usize;
+    if layer_pass && let Some(plan) = plan {
+        for entry in plan.root_order() {
+            let boundary = entry.first_op.min(ops.len());
+            if cursor < boundary {
+                draws = draws.saturating_add(draw_ops(
+                    shared,
+                    command,
+                    pipeline,
+                    geometry,
+                    payload,
+                    root,
+                    scissor,
+                    palette,
+                    view.range(cursor, boundary),
+                    solid_bytes,
+                    run_bytes,
+                    fast_path_draws,
+                )?);
+                cursor = boundary;
+            }
+            let Some(layer) = layers.get(entry.layer) else {
+                continue;
+            };
+            draws = draws.saturating_add(draw_root_composite(
+                shared,
+                command,
+                pipeline,
+                set,
+                layer_targets,
+                layer,
+                root,
+                scissor,
+                palette,
+                scale,
+            ));
+        }
+    }
+    if cursor < ops.len() {
+        draws = draws.saturating_add(draw_ops(
+            shared,
+            command,
+            pipeline,
+            geometry,
+            payload,
+            root,
+            scissor,
+            palette,
+            view.range(cursor, ops.len()),
+            solid_bytes,
+            run_bytes,
+            fast_path_draws,
+        )?);
+    }
+    Ok(draws)
 }
 
 fn create_commands(
