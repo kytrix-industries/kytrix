@@ -147,6 +147,7 @@ fn nanos(duration: std::time::Duration) -> u64 {
 #[derive(Clone, Copy, Debug, Default)]
 struct SegmentSums {
     dispatch_ns: u64,
+    action_ns: u64,
     pre_ns: u64,
     styles_ns: u64,
     text_ns: u64,
@@ -163,6 +164,7 @@ struct SegmentSums {
 impl SegmentSums {
     fn add(&mut self, profile: &FrameProfile) {
         self.dispatch_ns = self.dispatch_ns.saturating_add(profile.input_dispatch_ns);
+        self.action_ns = self.action_ns.saturating_add(profile.input_action_ns);
         self.pre_ns = self.pre_ns.saturating_add(profile.pre_ns);
         self.styles_ns = self.styles_ns.saturating_add(profile.styles_ns);
         self.text_ns = self.text_ns.saturating_add(profile.text_ns);
@@ -190,6 +192,7 @@ impl SegmentSums {
 struct InputRun {
     label: &'static str,
     values: Vec<u64>,
+    actions: Vec<u64>,
     wall: Vec<u64>,
     segments: SegmentSums,
     events: u64,
@@ -203,6 +206,7 @@ impl InputRun {
         Self {
             label,
             values: Vec::with_capacity(capacity),
+            actions: Vec::with_capacity(capacity),
             wall: Vec::with_capacity(capacity),
             segments: SegmentSums::default(),
             events: 0,
@@ -214,6 +218,12 @@ impl InputRun {
 
     fn sorted(&self) -> Vec<u64> {
         let mut sorted = self.values.clone();
+        sorted.sort_unstable();
+        sorted
+    }
+
+    fn sorted_actions(&self) -> Vec<u64> {
+        let mut sorted = self.actions.clone();
         sorted.sort_unstable();
         sorted
     }
@@ -231,10 +241,12 @@ impl InputRun {
 
     fn print(&self) {
         let sorted = self.sorted();
+        let actions = self.sorted_actions();
         let wall = self.sorted_wall();
         let p50 = percentile(&sorted, 0.50);
         let p95 = percentile(&sorted, 0.95);
         let p99 = percentile(&sorted, 0.99);
+        let action_p95 = percentile(&actions, 0.95);
         let mean_t = (self.segments.dispatch_ns + self.segments.build_ns()) / self.frames.max(1);
         let verdict = if (p95 as f64) <= S3B_60HZ_P95_NS {
             "PASS"
@@ -242,7 +254,7 @@ impl InputRun {
             "FAIL"
         };
         println!(
-            "{} n={} events={} mounted={} T: p50={} p95={} p99={} max={} mean={} | wall(inject+frame): p50={} p95={} | 60Hz gate p95<={} {}",
+            "{} n={} events={} mounted={} T: p50={} p95={} p99={} max={} mean={} | application(handler+focus repair): p50={} p95={} | wall(inject+frame): p50={} p95={} | T 参考门槛 p95<={} {}",
             self.label,
             self.frames,
             self.events,
@@ -252,14 +264,17 @@ impl InputRun {
             format_duration(p99),
             format_duration(self.max_ns),
             format_duration(mean_t),
+            format_duration(percentile(&actions, 0.50)),
+            format_duration(action_p95),
             format_duration(percentile(&wall, 0.50)),
             format_duration(percentile(&wall, 0.95)),
             format_duration(S3B_60HZ_P95_NS as u64),
             verdict,
         );
         println!(
-            "   分项均值: dispatch={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} | 帧外: pre={} commit={} total={}",
+            "   分项均值: dispatch={} application={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} | 帧外: pre={} commit={} total={}",
             self.mean(self.segments.dispatch_ns),
+            self.mean(self.segments.action_ns),
             self.mean(self.segments.styles_ns),
             self.mean(self.segments.text_ns),
             self.mean(self.segments.layout_ns),
@@ -273,13 +288,15 @@ impl InputRun {
             self.mean(self.segments.total_ns),
         );
         println!(
-            "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns={} samples={}",
+            "SCENE {} p50_ns={} p95_ns={} p99_ns={} frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns={} samples={} input_submit_ns={} input_action_ns={}",
             self.label,
             p50,
             p95,
             p99,
             self.segments.styles_ns / self.frames.max(1),
             self.frames,
+            p95,
+            action_p95,
         );
     }
 }
@@ -370,6 +387,7 @@ fn measure_input_frames(
         assert_input_frame(&profile, outcome, expected);
         expected = expected.saturating_add(1);
         run.values.push(profile.input_submit_ns);
+        run.actions.push(profile.input_action_ns);
         run.wall.push(wall);
         run.segments.add(&profile);
         run.events = run.events.saturating_add(u64::from(profile.input_events));
@@ -451,7 +469,7 @@ fn main() {
         cfg!(feature = "automation"),
     );
     println!(
-        "# 口径: T = FrameProfile.input_submit_ns = input_dispatch_ns + styles/text/layout/paint/delta/absorb/encode；不含 pre（帧前导）/commit（compose+submit）/present/GPU；p95 门禁 = S3b ≤0.8 ms @60 Hz，p99 只记录；warmup={warmup} frames={frames}",
+        "# 口径: T = FrameProfile.input_submit_ns = input_dispatch_ns + styles/text/layout/paint/delta/absorb/encode；应用逻辑（action 回调 + dispatch 内 focus repair）单独记 input_action_ns，不进 T；不含 pre（帧前导）/commit（compose+submit）/present/GPU；本 bench 无 renderer/不 present，只是 T 的分项构成探针（S3b 结论门禁取真实 S3 行的 input_submit_ns）；warmup={warmup} frames={frames}",
     );
     let first = row_center(0);
     let second = row_center(1);

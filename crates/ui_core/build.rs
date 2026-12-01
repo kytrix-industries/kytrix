@@ -113,7 +113,7 @@ const CONTRACT_ANCHORS: [&str; 26] = [
     "shadow 插值器 PSO",
     "bytes_px(clip 插值器) = 8 + 48 = 56",
     "text run 插值器 PSO",
-    "bytes_px(text run 插值器) = 8 + 48 = 56",
+    "bytes_px(text run 插值器) = 16 + 48 = 64",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 14] = [

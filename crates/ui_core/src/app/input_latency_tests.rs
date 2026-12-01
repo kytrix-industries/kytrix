@@ -123,7 +123,11 @@ fn the_s3b_cost_counts_frame_build_but_not_the_prologue_or_the_present_path() {
     use crate::perf::profile::Segment;
 
     let window = crate::window::WindowId::for_test(1);
-    crate::perf::probe::note_input_dispatch(window, Duration::from_micros(30));
+    crate::perf::probe::note_input_dispatch(
+        window,
+        Duration::from_micros(30),
+        Duration::from_micros(7),
+    );
     crate::perf::probe::begin_frame(window);
     for (segment, micros) in [
         (Segment::Pre, 900),
@@ -143,13 +147,69 @@ fn the_s3b_cost_counts_frame_build_but_not_the_prologue_or_the_present_path() {
     let profile = crate::perf::probe::finish(true, None).expect("open frame");
     assert_eq!(profile.input_events, 1);
     assert_eq!(profile.input_dispatch_ns, 30_000);
+    assert_eq!(profile.input_action_ns, 7_000);
     assert_eq!(
         profile.input_submit_ns,
         30_000 + 100_000 + 40_000 + 60_000 + 200_000 + 80_000 + 10_000 + 20_000,
-        "S3b 的 T 只包含 dispatch 与帧构建段；pre/commit/trailing 与嵌套的 order 段不进 T"
+        "S3b 的 T 只包含 dispatch 与帧构建段；应用逻辑（action）、pre/commit/trailing 与嵌套的 order 段不进 T"
     );
     assert!(
         profile.summed_segment_ns() >= profile.input_submit_ns,
         "T 是帧分段之和的子集"
+    );
+}
+
+#[test]
+fn an_action_handler_is_application_work_outside_t() {
+    use std::time::Duration;
+
+    use crate::event::{Action, PointerButton};
+
+    let (mut app, window, _first, _second) = app_with_hover_rows();
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let seen = calls.clone();
+    app.on_action(Action::custom("slow"), move |_ctx| {
+        seen.set(seen.get() + 1);
+        std::thread::sleep(Duration::from_millis(5));
+    });
+    let root = app.window(window).expect("窗口存在").tree().root();
+    let _node = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)))
+        .on_click(Action::custom("slow"))
+        .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
+        .expect("节点");
+    let _ = app.frame(window).expect("窗口存在").expect("首帧");
+    let position = LogicalPoint::new(px(20.0), px(20.0));
+    let _ = app.dispatch_input(
+        window,
+        InputEvent::pointer_down(position, PointerButton::Primary, Modifiers::empty()),
+    );
+    let _ = app.dispatch_input(
+        window,
+        InputEvent::pointer_up(position, PointerButton::Primary, Modifiers::empty()),
+    );
+    let outcome = app.frame(window).expect("窗口存在").expect("输入帧");
+    assert!(matches!(outcome, FrameOutcome::Committed(_)));
+    let input = profile(&app, window);
+    assert_eq!(calls.get(), 1, "动作必须分发一次");
+    assert!(
+        input.input_action_ns >= 5_000_000,
+        "5 ms 的动作回调必须计入 input_action_ns（实测 {input:?}）"
+    );
+    assert!(
+        input.input_submit_ns < 5_000_000,
+        "应用逻辑不得计入 T（实测 {input:?}）"
+    );
+    assert_eq!(
+        input.input_submit_ns,
+        input.input_dispatch_ns
+            + input.styles_ns
+            + input.text_ns
+            + input.layout_ns
+            + input.paint_ns
+            + input.delta_ns
+            + input.absorb_ns
+            + input.encode_ns,
+        "T 只由非应用的 dispatch 与帧构建段组成"
     );
 }

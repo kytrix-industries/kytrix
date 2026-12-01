@@ -121,10 +121,10 @@ fn frame_impl(
         .windows
         .get_mut(&window)
         .is_some_and(Window::take_input_frame_pending);
-    let admits = app
-        .windows
-        .get(&window)
-        .is_none_or(|candidate| candidate.frame_budget_admits(now, forced || input_pending));
+    let admits = app.windows.get(&window).is_none_or(|candidate| {
+        candidate.frame_budget_admits(now, forced)
+            || (input_pending && candidate.frame_budget_admits_input(now))
+    });
     if !admits {
         #[cfg(feature = "perf-probe")]
         crate::perf::note_idle_reason(crate::perf::IdleReason::Deferred);
@@ -705,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_input_frame_bypasses_the_frame_budget_while_a_plain_dirty_frame_waits() {
+    fn a_pending_input_frame_bypasses_the_frame_budget_only_after_half_a_refresh_period() {
         let (mut app, window, value) = app_with_bound_node();
         app.window_mut(window)
             .expect("窗口存在")
@@ -722,22 +722,93 @@ mod tests {
         );
         app.request_frame_hook();
         assert!(
+            matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
+            "刷新周期前半段的输入帧也不得绕过 pacing"
+        );
+        assert_eq!(app.frame_budget_deferrals(window), 1);
+
+        std::thread::sleep(Duration::from_millis(110));
+        assert!(app.write(&value, 64));
+        app.dispatch_input_tracked_for_test(
+            window,
+            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
+        );
+        app.request_frame_hook();
+        assert!(
             committed(app.frame(window)),
-            "本轮有待处理输入 ⇒ 该帧必须立即提交，不得被 pacing 推迟"
+            "过了半个刷新周期的输入帧必须绕过 pacing，不必等满一个周期"
         );
         assert_eq!(
             app.frame_budget_deferrals(window),
-            0,
-            "输入帧绕过 budget，不得计一次推迟"
+            1,
+            "绕过帧不得计一次推迟"
         );
 
-        assert!(app.write(&value, 64));
+        assert!(app.write(&value, 32));
         app.request_frame_hook();
         assert!(
             matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-            "没有输入的脏帧仍必须等 budget"
+            "没有输入的脏帧仍必须等满 budget"
         );
-        assert_eq!(app.frame_budget_deferrals(window), 1);
+        assert_eq!(app.frame_budget_deferrals(window), 2);
+    }
+
+    #[test]
+    fn an_input_storm_cannot_bypass_pacing_more_than_once_per_half_period() {
+        let (mut app, window, value) = app_with_bound_node();
+        app.window_mut(window)
+            .expect("窗口存在")
+            .set_frame_budget_test_interval(Duration::from_millis(200));
+
+        assert!(app.write(&value, 255));
+        assert!(committed(app.frame(window)), "首帧必须提交");
+        let settled = app.window(window).expect("窗口存在").frame_index();
+        let storm_started = std::time::Instant::now();
+        for round in 0..16u8 {
+            assert!(app.write(&value, 128 + round));
+            app.dispatch_input_tracked_for_test(
+                window,
+                InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
+            );
+            app.request_frame_hook();
+            assert!(
+                matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
+                "输入风暴期间每个事件都出帧 ⇒ 绕过无上限饱和"
+            );
+        }
+        assert_eq!(
+            app.frame_budget_deferrals(window),
+            16,
+            "风暴里的每一帧都必须计入 pacing 推迟"
+        );
+        assert_eq!(
+            app.window(window).expect("窗口存在").frame_index(),
+            settled,
+            "风暴期间不得提交任何帧"
+        );
+        assert!(
+            storm_started.elapsed() < Duration::from_millis(200),
+            "输入风暴必须被限速，而不是逐事件构建整帧"
+        );
+
+        std::thread::sleep(Duration::from_millis(110));
+        assert!(app.write(&value, 1));
+        app.dispatch_input_tracked_for_test(
+            window,
+            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
+        );
+        app.request_frame_hook();
+        assert!(committed(app.frame(window)), "半个刷新周期后允许一次输入帧");
+        for round in 0..16u8 {
+            assert!(app.write(&value, 64 + round));
+            app.dispatch_input_tracked_for_test(
+                window,
+                InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
+            );
+            app.request_frame_hook();
+            assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
+        }
+        assert_eq!(app.frame_budget_deferrals(window), 32);
     }
 
     #[test]

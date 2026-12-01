@@ -100,17 +100,17 @@ const S3B_CLICK_SCENE: &str = "S3b_g7_selector_pointer_click";
 const S3B_P95_LIMIT_NS: f64 = 800_000.0;
 const S3B_120HZ_P95_LIMIT_NS: f64 = 400_000.0;
 const S3B_MIN_SAMPLES: f64 = 1_000.0;
-const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; no pre/commit/present/GPU) over >=1000 injected input frames of the G7 10k selector; p95 <= 0.8 ms at 60 Hz is the gate, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), the 120 Hz p95 <= 0.4 ms row needs a 120 Hz panel and stays a NOTE here, and the end-to-end S3 gate (inject -> present on a real swapchain) is judged by the S3 rows of benches/input_present_latency.rs";
+const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; application work — action handler callbacks and the focus repair inside dispatch — is booked as FrameProfile.input_action_ns and stays outside T; no pre/commit/present/GPU); the S3b conclusion gate is adjudicated from the real S3 rows of benches/input_present_latency.rs (`input_submit_ns` field), because the headless input_latency rows run without a renderer and only export the T composition split; p95 <= 0.8 ms at 60 Hz is the gate with >= 1000 real input frames, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), and the 120 Hz p95 <= 0.4 ms row needs a 120 Hz panel and stays a registered NOTE";
 const S3_SCENE_PREFIX: &str = "S3_";
 const S3_MOVE_60HZ_SCENE: &str = "S3_g7_present_pointer_move_60hz";
 const S3_CLICK_60HZ_SCENE: &str = "S3_g7_present_pointer_click_60hz";
 const S3_MOVE_120HZ_SCENE: &str = "S3_g7_present_pointer_move_120hz";
 const S3_CLICK_120HZ_SCENE: &str = "S3_g7_present_pointer_click_120hz";
-const S3_P95_LIMIT_NS: f64 = 16_700_000.0;
-const S3_P99_LIMIT_NS: f64 = 33_000_000.0;
 const S3_120HZ_P95_LIMIT_NS: f64 = 8_300_000.0;
 const S3_MIN_SAMPLES: f64 = 1_000.0;
-const S3_STAGE_NOTE: &str = "S3 is the end-to-end input latency from the injection timestamp to the frame's flip on-screen instant on a real window + DComp flip swapchain (waitable + SetMaximumFrameLatency(1), benches/input_present_latency.rs): the row value is injection -> flip, where GetLastPresentCount names the present id of that frame's Present1 and DXGI GetFrameStatistics maps that present id to the physical vsync QPC time ((PresentCount, PresentRefreshCount) relates the present id to its vsync, (SyncRefreshCount, SyncQPCTime) relates that vsync to QueryPerformanceCounter; the QPC anchor turns it into the same Instant clock as the injection), so the value is a real flip timestamp instead of a synthetic composition boundary; the run also prints the DwmFlush composition boundary as a diagnostic upper bound sampled on warmup frames only (a per-frame DwmFlush changes the DWM composition phase and would contaminate the measured path) and the DXGI presented_at lower bound (clamped to GPU completion), and neither is the gated value; the 60 Hz rows are hard-gated at p95 <= 16.7 ms, p99 <= 33 ms with >= 1000 injected input frames, the 120 Hz p95 <= 8.3 ms row needs a 120 Hz panel and stays a NOTE, and a machine without a real desktop/swapchain prints `SKIP S3` and emits no row, which is reported as a NOTE and never as a pass (no virtual clock may stand in for S3)";
+const S3_RESIDUAL_LIMIT_NS: f64 = 100_000.0;
+const S3_STAGE_NOTE: &str = "S3 is the end-to-end input latency from the injection timestamp to the frame's flip on-screen instant on a real window + DComp flip swapchain (waitable + SetMaximumFrameLatency(1), benches/input_present_latency.rs): the row value is injection -> flip, where GetLastPresentCount names the present id of that frame's Present1 and DXGI GetFrameStatistics maps that present id to the physical vsync QPC time, so the value is a real flip timestamp instead of a synthetic composition boundary; a sample only counts when flip.at >= FramePresentation.completed_at and presented_at <= flip.at (otherwise it is dropped and counted, never fabricated), and each row also carries `period_ns` (measured refresh period), `input_submit_ns` (real T p95), `input_action_ns` (application work p95) and `residual_ns` (p95 |flip - vsync grid|, which must stay <= 100 us because a flip timestamp that does not land on the vsync grid is not credible evidence); the 60 Hz rows are hard-gated at p95 <= the measured period, p99 <= 2x the measured period and residual p95 <= 100 us with >= 1000 injected input frames, and the S3b input submit T gate is adjudicated from the same rows' `input_submit_ns` (<= 0.8 ms p95); the 120 Hz p95 <= 8.3 ms acceptance row needs a 120 Hz panel and is NOT implemented here (registered as a NOTE); a machine without a real desktop/swapchain prints `SKIP S3` and emits no row, which is reported as a NOTE and never as a pass, and a missing 60 Hz row without `SKIP S3` is a hard failure (no virtual clock may stand in for S3)";
+const S3B_HEADLESS_PROBE_SCENES: [&str; 2] = [S3B_MOVE_SCENE, S3B_CLICK_SCENE];
 const TEXT_SLOT_LIMIT_BYTES: f64 = 104.0;
 const TEXT_MEMORY_LIMIT_BYTES_PER_NODE: f64 = 614.4;
 const TEXT_MEMORY_GROWTH_LIMIT_PERCENT: f64 = 5.0;
@@ -330,6 +330,10 @@ struct SceneCounters {
     glyph_quad_bytes: Option<u64>,
     geometry_bytes: Option<u64>,
     styles_ns: Option<u64>,
+    period_ns: Option<u64>,
+    input_submit_ns: Option<u64>,
+    input_action_ns: Option<u64>,
+    residual_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -363,6 +367,7 @@ struct MeasuredData {
     memory: MemorySection,
     text_memory: TextMemory,
     gpu: GpuSection,
+    s3_skip: Option<String>,
 }
 
 impl MeasuredData {
@@ -387,6 +392,7 @@ impl MeasuredData {
                 measured_frames: None,
                 fill_sweep: Vec::new(),
             },
+            s3_skip: None,
         }
     }
 }
@@ -621,6 +627,16 @@ fn parse_scene_line(rest: &str, target: &'static str) -> Result<SceneLine, GateE
             "quadB" => counters.glyph_quad_bytes = scene_optional_u64(value, target, "quadB")?,
             "geometry" => counters.geometry_bytes = scene_optional_u64(value, target, "geometry")?,
             "styles_ns" => counters.styles_ns = scene_optional_u64(value, target, "styles_ns")?,
+            "period_ns" => counters.period_ns = scene_optional_u64(value, target, "period_ns")?,
+            "input_submit_ns" => {
+                counters.input_submit_ns = scene_optional_u64(value, target, "input_submit_ns")?;
+            }
+            "input_action_ns" => {
+                counters.input_action_ns = scene_optional_u64(value, target, "input_action_ns")?;
+            }
+            "residual_ns" => {
+                counters.residual_ns = scene_optional_u64(value, target, "residual_ns")?
+            }
             "samples" => samples = Some(scene_u32(value, target, "samples")?),
             _ => {
                 return Err(GateError::BenchLine {
@@ -1643,51 +1659,31 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             ));
         }
     }
-    for scene in [S3B_MOVE_SCENE, S3B_CLICK_SCENE] {
+    for scene in S3B_HEADLESS_PROBE_SCENES {
         let Some(record) = measured.scenes.iter().find(|record| record.name == scene) else {
-            report.absolute_missing.push(scene);
             report.stage_notes.push(format!(
-                "{scene}: the row is missing from this run, so the S3b absolute gate has no measurement; {S3B_STAGE_NOTE}"
+                "{scene}: the headless T composition probe row is missing from this run; it is no longer the S3b conclusion gate, so this is a NOTE only; {S3B_STAGE_NOTE}"
             ));
             continue;
         };
-        let Some(p95) = record.p95_ns else {
-            report.absolute_missing.push(scene);
-            continue;
-        };
-        push_absolute(
-            report,
-            scene,
-            "p95",
-            p95,
-            S3B_P95_LIMIT_NS,
-            absolute_verdict(p95, S3B_P95_LIMIT_NS),
-        );
-        match record.samples.map(f64::from) {
-            Some(samples) => push_absolute(
-                report,
-                scene,
-                "samples",
-                samples,
-                S3B_MIN_SAMPLES,
-                absolute_at_least(samples, S3B_MIN_SAMPLES),
-            ),
-            None => report.absolute_missing.push(scene),
-        }
+        let observation = measured
+            .observations
+            .iter()
+            .find(|observation| observation.name == scene);
         report.stage_notes.push(format!(
-            "{scene}: measured T p95 {} against the S3b gate <= {} (n={}, p50 {} and p99 {} recorded only; the 120 Hz p95 <= {} row needs a 120 Hz panel and is NOT adjudicated here); {S3B_STAGE_NOTE}",
-            format_duration_ns(p95),
-            format_duration_ns(S3B_P95_LIMIT_NS),
-            record
-                .samples
-                .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
+            "{scene}: headless T composition probe (no renderer, no present) T p95 {} / frame p50 {} (n={}, application p95 {}): this row only splits T into its segments and is NOT adjudicated as the S3b conclusion gate, which reads the real S3 rows' `input_submit_ns`; {S3B_STAGE_NOTE}",
+            observation
+                .and_then(|observation| observation.counters.input_submit_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
             record
                 .p50_ns
                 .map_or_else(|| "n/a".to_owned(), format_duration_ns),
             record
-                .p99_ns
-                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
-            format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
+                .samples
+                .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
+            observation
+                .and_then(|observation| observation.counters.input_action_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
         ));
     }
     let s3_rows: Vec<&BenchmarkRecord> = measured
@@ -1695,10 +1691,30 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
         .iter()
         .filter(|record| record.name.starts_with(S3_SCENE_PREFIX))
         .collect();
+    let s3_observation = |name: &str| {
+        measured
+            .observations
+            .iter()
+            .find(|observation| observation.name == name)
+    };
+    let mut s3_missing: Vec<&'static str> = Vec::new();
+    let mut adjudicated = 0usize;
     for scene in [S3_MOVE_60HZ_SCENE, S3_CLICK_60HZ_SCENE] {
         let Some(record) = s3_rows.iter().find(|record| record.name == scene) else {
+            s3_missing.push(scene);
             continue;
         };
+        let observation = s3_observation(scene);
+        let Some(period_ns) = observation.and_then(|observation| observation.counters.period_ns)
+        else {
+            report.absolute_missing.push(scene);
+            report.stage_notes.push(format!(
+                "{scene}: the S3 row does not export `period_ns`, so the measured-period p95/p99 gates have no measurement; {S3_STAGE_NOTE}"
+            ));
+            continue;
+        };
+        let period = period_ns as f64;
+        adjudicated = adjudicated.saturating_add(1);
         let Some(p95) = record.p95_ns else {
             report.absolute_missing.push(scene);
             continue;
@@ -1708,8 +1724,8 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             scene,
             "p95",
             p95,
-            S3_P95_LIMIT_NS,
-            absolute_verdict(p95, S3_P95_LIMIT_NS),
+            period,
+            absolute_verdict(p95, period),
         );
         match record.p99_ns {
             Some(p99) => push_absolute(
@@ -1717,8 +1733,8 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
                 scene,
                 "p99",
                 p99,
-                S3_P99_LIMIT_NS,
-                absolute_verdict(p99, S3_P99_LIMIT_NS),
+                period * 2.0,
+                absolute_verdict(p99, period * 2.0),
             ),
             None => report.absolute_missing.push(scene),
         }
@@ -1733,8 +1749,30 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             ),
             None => report.absolute_missing.push(scene),
         }
+        match observation.and_then(|observation| observation.counters.input_submit_ns) {
+            Some(t_p95) => push_absolute(
+                report,
+                scene,
+                "input_submit",
+                t_p95 as f64,
+                S3B_P95_LIMIT_NS,
+                absolute_verdict(t_p95 as f64, S3B_P95_LIMIT_NS),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        match observation.and_then(|observation| observation.counters.residual_ns) {
+            Some(residual) => push_absolute(
+                report,
+                scene,
+                "residual",
+                residual as f64,
+                S3_RESIDUAL_LIMIT_NS,
+                absolute_verdict(residual as f64, S3_RESIDUAL_LIMIT_NS),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
         report.stage_notes.push(format!(
-            "{scene}: measured S3 p50 {} / p95 {} / p99 {} over {} injected input frames against the 60 Hz gate p95 <= {} and p99 <= {}; {S3_STAGE_NOTE}",
+            "{scene}: measured S3 p50 {} / p95 {} / p99 {} / residual p95 {} / T p95 {} / application p95 {} over {} injected input frames against the measured-period gate p95 <= {} and p99 <= {}; {S3B_STAGE_NOTE}; {S3_STAGE_NOTE}",
             record
                 .p50_ns
                 .map_or_else(|| "n/a".to_owned(), format_duration_ns),
@@ -1742,50 +1780,54 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             record
                 .p99_ns
                 .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            observation
+                .and_then(|observation| observation.counters.residual_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
+            observation
+                .and_then(|observation| observation.counters.input_submit_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
+            observation
+                .and_then(|observation| observation.counters.input_action_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
             record
                 .samples
                 .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
-            format_duration_ns(S3_P95_LIMIT_NS),
-            format_duration_ns(S3_P99_LIMIT_NS),
+            format_duration_ns(period),
+            format_duration_ns(period * 2.0),
         ));
     }
-    let adjudicated = s3_rows
-        .iter()
-        .any(|record| record.name == S3_MOVE_60HZ_SCENE || record.name == S3_CLICK_60HZ_SCENE);
-    if s3_rows.is_empty() {
-        report.stage_notes.push(format!(
-            "S3: this run emitted no S3 row (real window/swapchain unavailable or the bench printed `SKIP S3`), so the end-to-end gate has no measurement and is NOT reported as a pass; {S3_STAGE_NOTE}"
-        ));
-    } else if !adjudicated {
-        let rows = s3_rows
+    if !s3_missing.is_empty() {
+        let missing = s3_missing
             .iter()
-            .map(|record| {
-                format!(
-                    "{} p50={} p95={} (n={})",
-                    record.name,
-                    record
-                        .p50_ns
-                        .map_or_else(|| "n/a".to_owned(), format_duration_ns),
-                    record
-                        .p95_ns
-                        .map_or_else(|| "n/a".to_owned(), format_duration_ns),
-                    record
-                        .samples
-                        .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
-                )
-            })
+            .map(|scene| (*scene).to_owned())
             .collect::<Vec<_>>()
-            .join("; ");
-        let panel = if s3_rows.iter().any(|record| record.name.ends_with("_120hz")) {
-            "120 Hz (observation only, the p95 <= 8.3 ms acceptance row needs a 120 Hz acceptance run)"
-        } else {
-            "neither 60 Hz nor 120 Hz"
-        };
-        report.stage_notes.push(format!(
-            "S3: the panel is {panel} ({rows}), so the 60 Hz p95 <= {} acceptance rows ({S3_MOVE_60HZ_SCENE} / {S3_CLICK_60HZ_SCENE}) are NOT adjudicated here and the 120 Hz p95 <= {} row ({S3_MOVE_120HZ_SCENE} / {S3_CLICK_120HZ_SCENE}) stays a NOTE; {S3_STAGE_NOTE}",
-            format_duration_ns(S3_P95_LIMIT_NS),
-            format_duration_ns(S3_120HZ_P95_LIMIT_NS),
-        ));
+            .join(" / ");
+        let has_120hz = s3_rows.iter().any(|record| {
+            record.name == S3_MOVE_120HZ_SCENE || record.name == S3_CLICK_120HZ_SCENE
+        });
+        match measured.s3_skip.as_deref() {
+            Some(skip) => report.stage_notes.push(format!(
+                "S3: {skip}；本机没有真实 present 路径，60 Hz 验收行（{missing}）缺失只作 NOTE，绝不算通过；{S3_STAGE_NOTE}"
+            )),
+            None if has_120hz => report.stage_notes.push(format!(
+                "S3: the panel rows are 120 Hz, so the 60 Hz acceptance rows ({missing}) are absent; the 120 Hz p95 <= {} acceptance gate is NOT implemented (registered as a NOTE) and is never adjudicated as a pass; {S3_STAGE_NOTE}",
+                format_duration_ns(S3_120HZ_P95_LIMIT_NS),
+            )),
+            None => {
+                for scene in &s3_missing {
+                    report.absolute_missing.push(scene);
+                }
+                report.stage_notes.push(format!(
+                    "S3: no `SKIP S3` was printed and the 60 Hz acceptance rows ({missing}) are missing, so this run has no end-to-end S3 measurement: a missing row is a hard failure, never a pass (the bench must print `SKIP S3` when the real present path is unavailable); {S3_STAGE_NOTE}"
+                ));
+            }
+        }
+        if adjudicated == 0 && measured.s3_skip.is_some() && !s3_rows.is_empty() {
+            report.stage_notes.push(
+                "S3: the run printed `SKIP S3` but also emitted S3 rows; only the rows with a `period_ns` are adjudicated above"
+                    .to_owned(),
+            );
+        }
     }
     match measured.memory.text_slot_bytes {
         Some(bytes) => {
@@ -2839,6 +2881,26 @@ fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
                             .iter()
                             .map(|observation| observation.counters.styles_ns),
                     ),
+                    period_ns: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.period_ns),
+                    ),
+                    input_submit_ns: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.input_submit_ns),
+                    ),
+                    input_action_ns: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.input_action_ns),
+                    ),
+                    residual_ns: median_present_u64(
+                        observations
+                            .iter()
+                            .map(|observation| observation.counters.residual_ns),
+                    ),
                 },
             }
         })
@@ -2896,6 +2958,7 @@ fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
         memory,
         text_memory,
         gpu,
+        s3_skip: runs.iter().find_map(|run| run.s3_skip.clone()),
     })
 }
 
@@ -3040,9 +3103,19 @@ fn overhead_sample(anchor_text: &str, probe_text: &str) -> Result<OverheadSample
     })
 }
 
+fn s3_skip_message(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim_end_matches('\r').trim_start();
+        line.starts_with("SKIP S3").then(|| line.to_owned())
+    })
+}
+
 fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, GateError> {
     let mut measured = MeasuredData::empty();
     for (target, text) in captured {
+        if let Some(skip) = s3_skip_message(text) {
+            measured.s3_skip = Some(skip);
+        }
         match target {
             BenchTarget::Criterion | BenchTarget::CriterionProbe => {
                 let records = parse_criterion_output(text);
@@ -3067,9 +3140,12 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
             BenchTarget::Scenes | BenchTarget::FirstFrame | BenchTarget::WindowBench => {
                 let lines = parse_scene_output(text, *target)?;
                 if lines.is_empty() {
+                    if s3_skip_message(text).is_some() {
+                        continue;
+                    }
                     return Err(GateError::BenchNoOutput {
                         target: target.name(),
-                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> styles_ns=<null|n> samples=<n>",
+                        expected: "SCENE <name> p50_ns=<n> p95_ns=<n> p99_ns=<n> frame_class=<class|null> uploaded_bytes=<null|n> allocs=<null|n> scanned=<null|n> emitted=<null|n> fanout=<null|n> epochs=<null|n> pending=<null|n> complete=<null|n> instances=<null|n> runs=<null|n> quads=<null|n> quadB=<null|n> geometry=<null|n> styles_ns=<null|n> samples=<n> plus the optional S3 fields period_ns/input_submit_ns/input_action_ns/residual_ns",
                     });
                 }
                 for line in lines {
@@ -3432,7 +3508,7 @@ fn absolute_gate_lines(output: &Output) {
     output.line(
         StreamKind::Stdout,
         &format!(
-            "   s3b:       T p95 <= {} for {} and {} with >= {S3B_MIN_SAMPLES:.0} injected input frames each; T p99 is recorded as a NOTE and the 120 Hz p95 <= {} row needs a 120 Hz panel; {S3B_STAGE_NOTE}",
+            "   s3b:       T p95 <= {} is adjudicated from the real S3 rows (`input_submit_ns`) with >= {S3B_MIN_SAMPLES:.0} injected input frames each; the headless {} / {} rows are T composition probes only (no renderer, no present) and are never the conclusion gate; T p99 is recorded as a NOTE and the 120 Hz p95 <= {} row needs a 120 Hz panel; {S3B_STAGE_NOTE}",
             format_duration_ns(S3B_P95_LIMIT_NS),
             S3B_MOVE_SCENE,
             S3B_CLICK_SCENE,
@@ -3442,9 +3518,8 @@ fn absolute_gate_lines(output: &Output) {
     output.line(
         StreamKind::Stdout,
         &format!(
-            "   s3:        end-to-end input latency p95 <= {} and p99 <= {} for {} and {} with >= {S3_MIN_SAMPLES:.0} injected input frames each on a 60 Hz panel (real window + DComp flip swapchain, on-screen instant = flip timestamp from GetLastPresentCount + DXGI GetFrameStatistics, DwmFlush kept as a diagnostic upper bound); the 120 Hz p95 <= {} row ({S3_MOVE_120HZ_SCENE} / {S3_CLICK_120HZ_SCENE}) needs a 120 Hz panel and stays a NOTE; {S3_STAGE_NOTE}",
-            format_duration_ns(S3_P95_LIMIT_NS),
-            format_duration_ns(S3_P99_LIMIT_NS),
+            "   s3:        end-to-end input latency p95 <= the measured period and p99 <= 2x the measured period, residual p95 <= {}, for {} and {} with >= {S3_MIN_SAMPLES:.0} injected input frames each on a 60 Hz panel (real window + DComp flip swapchain, on-screen instant = flip timestamp from GetLastPresentCount + DXGI GetFrameStatistics, flip.at >= completed_at and presented_at <= flip.at or the sample is dropped and counted); a missing 60 Hz row without `SKIP S3` is a hard failure, `SKIP S3` is only a NOTE; the 120 Hz p95 <= {} acceptance gate is NOT implemented ({S3_MOVE_120HZ_SCENE} / {S3_CLICK_120HZ_SCENE} stay NOTE); {S3_STAGE_NOTE}",
+            format_duration_ns(S3_RESIDUAL_LIMIT_NS),
             S3_MOVE_60HZ_SCENE,
             S3_CLICK_60HZ_SCENE,
             format_duration_ns(S3_120HZ_P95_LIMIT_NS),
@@ -3484,7 +3559,7 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
     );
     output.line(
         StreamKind::Stdout,
-        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload and S3b input submit T gates are evaluated from the merged SCENE/memory rows; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload, the real S3 rows (p95 <= measured period, p99 <= 2x period, residual p95 <= 100 us, and the S3b T p95 <= 0.8 ms read from their `input_submit_ns`) are evaluated from the merged SCENE/memory rows; the headless S3b_* rows are T composition probes only; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
     );
 }
 
@@ -3859,6 +3934,24 @@ mod tests {
         }
     }
 
+    fn s3_counters() -> SceneCounters {
+        SceneCounters {
+            period_ns: Some(16_666_667),
+            input_submit_ns: Some(60_000),
+            input_action_ns: Some(2_000),
+            residual_ns: Some(20_000),
+            ..SceneCounters::default()
+        }
+    }
+
+    fn s3b_probe_counters() -> SceneCounters {
+        SceneCounters {
+            input_submit_ns: Some(6_100),
+            input_action_ns: Some(900),
+            ..SceneCounters::default()
+        }
+    }
+
     fn set_scene_p50(measured: &mut MeasuredData, name: &str, p50: f64) {
         let record = measured
             .scenes
@@ -3866,6 +3959,33 @@ mod tests {
             .find(|record| record.name == name)
             .expect("the scene row exists");
         record.p50_ns = Some(p50);
+    }
+
+    fn set_scene_p95(measured: &mut MeasuredData, name: &str, p95: f64) {
+        let record = measured
+            .scenes
+            .iter_mut()
+            .find(|record| record.name == name)
+            .expect("the scene row exists");
+        record.p95_ns = Some(p95);
+    }
+
+    fn set_scene_p99(measured: &mut MeasuredData, name: &str, p99: f64) {
+        let record = measured
+            .scenes
+            .iter_mut()
+            .find(|record| record.name == name)
+            .expect("the scene row exists");
+        record.p99_ns = Some(p99);
+    }
+
+    fn set_scene_samples(measured: &mut MeasuredData, name: &str, samples: u32) {
+        let record = measured
+            .scenes
+            .iter_mut()
+            .find(|record| record.name == name)
+            .expect("the scene row exists");
+        record.samples = Some(samples);
     }
 
     fn set_paint_scanned(measured: &mut MeasuredData, name: &str, scanned: Option<u64>) {
@@ -3925,6 +4045,20 @@ mod tests {
             scene(E17B_SCENE_NAME, 3_200_000.0, 3_500_000.0, 3_700_000.0, 40),
             scene(S3B_MOVE_SCENE, 4_400.0, 6_100.0, 7_600.0, 1_024),
             scene(S3B_CLICK_SCENE, 3_000.0, 3_500.0, 4_500.0, 1_024),
+            scene(
+                S3_MOVE_60HZ_SCENE,
+                9_000_000.0,
+                16_600_000.0,
+                16_700_000.0,
+                1_000,
+            ),
+            scene(
+                S3_CLICK_60HZ_SCENE,
+                9_100_000.0,
+                16_620_000.0,
+                16_700_000.0,
+                1_000,
+            ),
         ]);
         let mut upload = scene("E8b_upload_warp", 900_000.0, 1_000_000.0, 1_100_000.0, 8);
         upload.uploaded_bytes = Some(420_000);
@@ -3976,6 +4110,10 @@ mod tests {
                 None,
                 glyph_counters(2_000, 2_000, 36_000, 720_000),
             ),
+            observation(S3B_MOVE_SCENE, None, None, s3b_probe_counters()),
+            observation(S3B_CLICK_SCENE, None, None, s3b_probe_counters()),
+            observation(S3_MOVE_60HZ_SCENE, None, None, s3_counters()),
+            observation(S3_CLICK_60HZ_SCENE, None, None, s3_counters()),
         ];
         measured.memory.text_slot_bytes = Some(104);
         measured.memory.benchmarks = vec![memory_record("containers_10k", 1_000_000, 1.25)];
@@ -5131,15 +5269,37 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
 
     #[test]
     fn the_s3b_input_rows_parse_into_the_scene_section() {
-        let output = "SCENE S3b_g7_selector_pointer_move p50_ns=4400 p95_ns=6100 p99_ns=7600 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=242 samples=1024\nSCENE S3b_g7_selector_pointer_click p50_ns=3000 p95_ns=3500 p99_ns=4500 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=178 samples=1024\n";
+        let output = "SCENE S3b_g7_selector_pointer_move p50_ns=4400 p95_ns=6100 p99_ns=7600 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=242 samples=1024 input_submit_ns=6100 input_action_ns=900\nSCENE S3b_g7_selector_pointer_click p50_ns=3000 p95_ns=3500 p99_ns=4500 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=178 samples=1024 input_submit_ns=3500 input_action_ns=800\n";
         let lines = parse_scene_output(output, BenchTarget::Scenes).expect("the S3b rows parse");
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].record.name, S3B_MOVE_SCENE);
         assert_eq!(lines[0].record.frame_class.as_deref(), Some("input"));
         assert_eq!(lines[0].record.p95_ns, Some(6_100.0));
         assert_eq!(lines[0].record.samples, Some(1_024));
+        assert_eq!(lines[0].counters.input_submit_ns, Some(6_100));
+        assert_eq!(lines[0].counters.input_action_ns, Some(900));
+        assert_eq!(lines[0].counters.period_ns, None);
         assert_eq!(lines[1].record.name, S3B_CLICK_SCENE);
         assert_eq!(lines[1].record.p95_ns, Some(3_500.0));
+        assert_eq!(lines[1].counters.input_submit_ns, Some(3_500));
+    }
+
+    #[test]
+    fn a_skip_s3_output_is_a_note_instead_of_an_empty_scene_failure() {
+        let captured = vec![(
+            BenchTarget::Scenes,
+            "SKIP S3 没有桌面会话（无真实 swapchain）\n".to_owned(),
+        )];
+        let measured = parse_captured(&captured).expect("SKIP S3 不得当成空输出错误");
+        assert!(measured.scenes.is_empty());
+        assert!(
+            measured
+                .s3_skip
+                .as_deref()
+                .is_some_and(|skip| skip.contains("没有桌面会话")),
+            "{:?}",
+            measured.s3_skip
+        );
     }
 
     #[test]
@@ -5154,7 +5314,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
                 .iter()
                 .filter(|row| row.verdict == ComparisonVerdict::Pass)
                 .count(),
-            40
+            46
         );
         assert_eq!(
             absolute_row(&report, E4C_SCENE_NAME, "p50").limit,
@@ -5190,84 +5350,9 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         );
         assert_eq!(absolute_row(&report, "TextSlot", "text_slot").limit, 104.0);
         assert_eq!(
-            absolute_row(&report, S3B_MOVE_SCENE, "p95").limit,
-            S3B_P95_LIMIT_NS
-        );
-        assert_eq!(
-            absolute_row(&report, S3B_MOVE_SCENE, "p95").verdict,
-            ComparisonVerdict::Pass
-        );
-        assert_eq!(
-            absolute_row(&report, S3B_CLICK_SCENE, "samples").limit,
-            S3B_MIN_SAMPLES
-        );
-        assert_eq!(
-            absolute_row(&report, S3B_MOVE_SCENE, "samples").verdict,
-            ComparisonVerdict::Pass
-        );
-    }
-
-    #[test]
-    fn the_s3b_input_submit_p95_gate_fails_over_budget_and_under_the_sample_floor() {
-        let baseline = recorded_baseline();
-        for scene_name in [S3B_MOVE_SCENE, S3B_CLICK_SCENE] {
-            let mut measured = measured_full();
-            let record = measured
-                .scenes
-                .iter_mut()
-                .find(|record| record.name == scene_name)
-                .expect("the S3b row exists");
-            record.p95_ns = Some(S3B_P95_LIMIT_NS + 1.0);
-            let report = compare(&baseline, &measured, Some(overhead(0.0)));
-            assert_eq!(
-                absolute_row(&report, scene_name, "p95").verdict,
-                ComparisonVerdict::Fail,
-                "{scene_name}"
-            );
-            assert!(report.failures() >= 1, "{scene_name}");
-        }
-        let mut measured = measured_full();
-        let record = measured
-            .scenes
-            .iter_mut()
-            .find(|record| record.name == S3B_MOVE_SCENE)
-            .expect("the S3b row exists");
-        record.samples = Some(999);
-        let report = compare(&baseline, &measured, Some(overhead(0.0)));
-        assert_eq!(
-            absolute_row(&report, S3B_MOVE_SCENE, "samples").verdict,
-            ComparisonVerdict::Fail,
-            "S3b 的 p95 必须由 >=1000 帧输入帧算出"
-        );
-    }
-
-    #[test]
-    fn the_s3_real_present_rows_parse_into_the_scene_section() {
-        let output = "SCENE S3_g7_present_pointer_move_60hz p50_ns=17700000 p95_ns=29000000 p99_ns=33000000 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=44000 samples=1000\nSCENE S3_g7_present_pointer_click_60hz p50_ns=18000000 p95_ns=31000000 p99_ns=34000000 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=40000 samples=1000\n";
-        let lines = parse_scene_output(output, BenchTarget::Scenes).expect("the S3 rows parse");
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].record.name, S3_MOVE_60HZ_SCENE);
-        assert_eq!(lines[0].record.frame_class.as_deref(), Some("input"));
-        assert_eq!(lines[0].record.samples, Some(1_000));
-        assert_eq!(lines[1].record.name, S3_CLICK_60HZ_SCENE);
-        assert_eq!(lines[1].record.p99_ns, Some(34_000_000.0));
-    }
-
-    #[test]
-    fn the_s3_end_to_end_gate_fails_over_budget_and_under_the_sample_floor() {
-        let baseline = recorded_baseline();
-        let mut measured = measured_full();
-        measured.scenes.push(scene(
-            S3_MOVE_60HZ_SCENE,
-            17_000_000.0,
-            S3_P95_LIMIT_NS - 1.0,
-            S3_P99_LIMIT_NS - 1.0,
-            1_000,
-        ));
-        let report = compare(&baseline, &measured, Some(overhead(0.0)));
-        assert_eq!(
             absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").limit,
-            S3_P95_LIMIT_NS
+            16_666_667.0,
+            "S3 的 p95 门禁按实测 period_ns"
         );
         assert_eq!(
             absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").verdict,
@@ -5275,7 +5360,98 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         );
         assert_eq!(
             absolute_row(&report, S3_MOVE_60HZ_SCENE, "p99").limit,
-            S3_P99_LIMIT_NS
+            33_333_334.0,
+            "p99 门禁 = 2x 实测 period"
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "input_submit").limit,
+            S3B_P95_LIMIT_NS,
+            "S3b 结论门禁取真实 S3 行的 input_submit_ns"
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "residual").limit,
+            S3_RESIDUAL_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S3_CLICK_60HZ_SCENE, "samples").limit,
+            S3_MIN_SAMPLES
+        );
+        assert!(
+            !report
+                .absolute
+                .iter()
+                .any(|row| row.name == S3B_MOVE_SCENE || row.name == S3B_CLICK_SCENE),
+            "headless S3b_* 行降为分项探针，不再产生绝对门禁行"
+        );
+    }
+
+    #[test]
+    fn the_s3b_input_submit_gate_reads_the_real_s3_rows_and_rejects_a_missing_t_field() {
+        let baseline = recorded_baseline();
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            S3_MOVE_60HZ_SCENE,
+            SceneCounters {
+                input_submit_ns: Some(900_000),
+                ..s3_counters()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "input_submit").verdict,
+            ComparisonVerdict::Fail,
+            "真实 S3 行的 T p95 超 0.8 ms 必须让 S3b 门禁红"
+        );
+        assert!(report.failures() >= 1);
+
+        let mut missing = measured_full();
+        set_counters(
+            &mut missing,
+            S3_CLICK_60HZ_SCENE,
+            SceneCounters {
+                input_submit_ns: None,
+                ..s3_counters()
+            },
+        );
+        let report = compare(&baseline, &missing, Some(overhead(0.0)));
+        assert!(
+            report.absolute_missing.contains(&S3_CLICK_60HZ_SCENE),
+            "S3 行缺 input_submit_ns 必须记 absolute_missing：{:?}",
+            report.absolute_missing
+        );
+        assert!(report.failures() >= 1);
+    }
+
+    #[test]
+    fn the_s3_real_present_rows_parse_into_the_scene_section() {
+        let output = "SCENE S3_g7_present_pointer_move_60hz p50_ns=17700000 p95_ns=16600000 p99_ns=16700000 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=null samples=1000 period_ns=16666667 input_submit_ns=42000 input_action_ns=900 residual_ns=12000\nSCENE S3_g7_present_pointer_click_60hz p50_ns=18000000 p95_ns=16620000 p99_ns=16700000 frame_class=input uploaded_bytes=null allocs=null scanned=null emitted=null fanout=null epochs=null pending=null complete=null instances=null runs=null quads=null quadB=null geometry=null styles_ns=null samples=1000 period_ns=16666667 input_submit_ns=40000 input_action_ns=800 residual_ns=11000\n";
+        let lines = parse_scene_output(output, BenchTarget::Scenes).expect("the S3 rows parse");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].record.name, S3_MOVE_60HZ_SCENE);
+        assert_eq!(lines[0].record.frame_class.as_deref(), Some("input"));
+        assert_eq!(lines[0].record.samples, Some(1_000));
+        assert_eq!(lines[0].counters.period_ns, Some(16_666_667));
+        assert_eq!(lines[0].counters.input_submit_ns, Some(42_000));
+        assert_eq!(lines[0].counters.input_action_ns, Some(900));
+        assert_eq!(lines[0].counters.residual_ns, Some(12_000));
+        assert_eq!(lines[1].record.name, S3_CLICK_60HZ_SCENE);
+        assert_eq!(lines[1].record.p99_ns, Some(16_700_000.0));
+        assert_eq!(lines[1].counters.input_submit_ns, Some(40_000));
+    }
+
+    #[test]
+    fn the_s3_end_to_end_gate_uses_the_measured_period_and_fails_over_budget() {
+        let baseline = recorded_baseline();
+        let period = 16_666_667.0;
+        let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").limit,
+            period
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").verdict,
+            ComparisonVerdict::Pass
         );
         assert_eq!(
             absolute_row(&report, S3_MOVE_60HZ_SCENE, "samples").verdict,
@@ -5283,70 +5459,111 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         );
 
         let mut over = measured_full();
-        over.scenes.push(scene(
-            S3_MOVE_60HZ_SCENE,
-            17_000_000.0,
-            S3_P95_LIMIT_NS + 1.0,
-            S3_P99_LIMIT_NS - 1.0,
-            1_000,
-        ));
+        set_scene_p95(&mut over, S3_MOVE_60HZ_SCENE, period + 1.0);
         let report = compare(&baseline, &over, Some(overhead(0.0)));
         assert_eq!(
             absolute_row(&report, S3_MOVE_60HZ_SCENE, "p95").verdict,
             ComparisonVerdict::Fail,
-            "S3 p95 超 16.7 ms 必须红"
+            "S3 p95 超实测 period 必须红"
         );
         assert!(report.failures() >= 1);
 
         let mut over_p99 = measured_full();
-        over_p99.scenes.push(scene(
-            S3_CLICK_60HZ_SCENE,
-            17_000_000.0,
-            S3_P95_LIMIT_NS - 1.0,
-            S3_P99_LIMIT_NS + 1.0,
-            1_000,
-        ));
+        set_scene_p99(&mut over_p99, S3_CLICK_60HZ_SCENE, period * 2.0 + 1.0);
         let report = compare(&baseline, &over_p99, Some(overhead(0.0)));
         assert_eq!(
             absolute_row(&report, S3_CLICK_60HZ_SCENE, "p99").verdict,
             ComparisonVerdict::Fail,
-            "S3 p99 超 33 ms 必须红"
+            "S3 p99 超 2x 实测 period 必须红"
         );
 
         let mut few = measured_full();
-        few.scenes.push(scene(
-            S3_CLICK_60HZ_SCENE,
-            17_000_000.0,
-            S3_P95_LIMIT_NS - 1.0,
-            S3_P99_LIMIT_NS - 1.0,
-            999,
-        ));
+        set_scene_samples(&mut few, S3_CLICK_60HZ_SCENE, 999);
         let report = compare(&baseline, &few, Some(overhead(0.0)));
         assert_eq!(
             absolute_row(&report, S3_CLICK_60HZ_SCENE, "samples").verdict,
             ComparisonVerdict::Fail,
             "S3 必须由 >=1000 次真实注入算出"
         );
+
+        let mut residual = measured_full();
+        set_counters(
+            &mut residual,
+            S3_MOVE_60HZ_SCENE,
+            SceneCounters {
+                residual_ns: Some(250_000),
+                ..s3_counters()
+            },
+        );
+        let report = compare(&baseline, &residual, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_60HZ_SCENE, "residual").verdict,
+            ComparisonVerdict::Fail,
+            "flip 相位残差超 100 µs 必须红"
+        );
     }
 
     #[test]
-    fn a_missing_s3_row_is_a_note_and_never_a_pass() {
+    fn a_missing_s3_row_without_a_skip_is_a_hard_failure() {
         let baseline = recorded_baseline();
-        let measured = measured_full();
+        let mut measured = measured_full();
+        measured
+            .scenes
+            .retain(|record| !record.name.starts_with(S3_SCENE_PREFIX));
+        measured
+            .observations
+            .retain(|observation| !observation.name.starts_with(S3_SCENE_PREFIX));
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert!(
+            report.absolute_missing.contains(&S3_MOVE_60HZ_SCENE)
+                && report.absolute_missing.contains(&S3_CLICK_60HZ_SCENE),
+            "没有 SKIP S3 时缺 60 Hz 行必须记 absolute_missing：{:?}",
+            report.absolute_missing
+        );
+        assert!(report.failures() >= 2, "缺失行必须是失败而不是通过");
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.contains("no `SKIP S3` was printed")),
+            "缺失必须留下显式 NOTE：{:?}",
+            report.stage_notes
+        );
+    }
+
+    #[test]
+    fn a_skipped_s3_run_is_a_note_and_never_a_pass() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured
+            .scenes
+            .retain(|record| !record.name.starts_with(S3_SCENE_PREFIX));
+        measured
+            .observations
+            .retain(|observation| !observation.name.starts_with(S3_SCENE_PREFIX));
+        measured.s3_skip = Some("SKIP S3 没有桌面会话".to_owned());
         let report = compare(&baseline, &measured, Some(overhead(0.0)));
         assert!(
             !report
                 .absolute
                 .iter()
                 .any(|row| row.name.starts_with(S3_SCENE_PREFIX)),
-            "无 S3 行时不得伪造绝对门禁行"
+            "SKIP 不得伪造绝对门禁行"
+        );
+        assert!(
+            !report
+                .absolute_missing
+                .iter()
+                .any(|name| name.starts_with(S3_SCENE_PREFIX)),
+            "SKIP 只作 NOTE，不算失败：{:?}",
+            report.absolute_missing
         );
         assert!(
             report
                 .stage_notes
                 .iter()
-                .any(|note| note.starts_with("S3: this run emitted no S3 row")),
-            "S3 skip 必须留下显式 NOTE：{:?}",
+                .any(|note| note.contains("SKIP S3 没有桌面会话")),
+            "SKIP 必须留下显式 NOTE：{:?}",
             report.stage_notes
         );
     }
@@ -5355,6 +5572,12 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     fn a_120hz_s3_row_is_a_note_and_is_not_adjudicated() {
         let baseline = recorded_baseline();
         let mut measured = measured_full();
+        measured
+            .scenes
+            .retain(|record| !record.name.starts_with(S3_SCENE_PREFIX));
+        measured
+            .observations
+            .retain(|observation| !observation.name.starts_with(S3_SCENE_PREFIX));
         measured.scenes.push(scene(
             S3_MOVE_120HZ_SCENE,
             4_000_000.0,
@@ -5374,7 +5597,7 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             report
                 .stage_notes
                 .iter()
-                .any(|note| note.starts_with("S3: the panel is 120 Hz")),
+                .any(|note| note.contains("the panel rows are 120 Hz")),
             "{:?}",
             report.stage_notes
         );
@@ -6222,7 +6445,12 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             .push(record("extra_benchmark", Some(10.0), Some(11.0)));
         measured.scenes[0].p50_ns = None;
         let report = compare(&recorded_baseline(), &measured, Some(overhead(0.0)));
-        assert_eq!(report.unbaselined.len(), 1);
+        assert_eq!(
+            report.unbaselined.len(),
+            3,
+            "extra_benchmark 与两条不入基线的 S3 行都只是 NOTE：{:?}",
+            report.unbaselined
+        );
         assert_eq!(report.invalid.len(), 1);
         let mut unrecorded = recorded_baseline();
         unrecorded.criterion.benchmarks[0].p50_ns = None;

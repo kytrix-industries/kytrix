@@ -36,7 +36,7 @@ const SOLID_BYTES_PX: u32 = 8;
 const ROUNDED_BYTES_PX: u32 = 8;
 const SHADOW_BYTES_PX: u32 = 8;
 const CLIP_INTERP_BYTES_PX: u32 = 56;
-const TEXT_RUN_BYTES_PX: u32 = 56;
+const TEXT_RUN_BYTES_PX: u32 = 64;
 const TEXT_RUN_UBER_BYTES_PX: u32 = 108;
 const TEXT_FILL_SIZE: f32 = 160.0;
 const TEXT_FILL: &str = "Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; Kytrix text run fill 0123456789 ABC abc ; ";
@@ -528,7 +528,7 @@ fn notes() -> Vec<String> {
         "clip 路径统计与条目数联合断言：clip 变体必须 clip_draws=0 且 clip_baked_draws>=1（多圆角嵌套走 ClipBaked 逐条链），clip_single 必须 clip_draws>=1 且 clip_baked_draws=0（单条预合成走 quad_clip PSO）"
             .to_owned(),
         "clip_single 是单条预合成 clip 的旧 PSO 计时档（插值器关闭，走 quad_clip：128 实例 + 48）；clip_interp 是同一场景、同一覆盖面积的 clip 插值器档（quad_clip_interp：0 实例 + 48 + 8 = 56 B/px）；clip 档是 9 链 ClipBaked（最坏 560 B/px）".to_owned(),
-        "text_run / text_run_uber 是同一份 4K 全屏文本场景（container Bounds clip + 每层一条 160px 段落，run 数按行数出现）：text_run 开 run 插值器（quad_run_interp：0 run 头 + 0 quad + 48 单条 ClipEntry + 8 = 56 B/px），text_run_uber 关插值器（quad_run：40 run 头 + 20 quad + 48 单条 = 108 B/px）；instances 在文本场景里 = glyph run 数（每层至少 1 条），text_run_draws 必须等于 glyph_runs"
+        "text_run / text_run_uber 是同一份 4K 全屏文本场景（container Bounds clip + 每层一条 160px 段落，run 数按行数出现）：text_run 开 run 插值器（quad_run_interp：0 run 头 + 0 quad + 48 单条 ClipEntry + 16 = 64 B/px），text_run_uber 关插值器（quad_run：40 run 头 + 20 quad + 48 单条 = 108 B/px）；instances 在文本场景里 = glyph run 数（每层至少 1 条），text_run_draws 必须等于 glyph_runs"
             .to_owned(),
         "平台轴：P3c-1/P5 只在 Windows/D3D12 启用 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow、quad_run_interp PSO；mac/Linux 的三端同批顺延 P6a（AD-054/AD-056）。本 example 只测 Windows/D3D12 + WARP"
             .to_owned(),

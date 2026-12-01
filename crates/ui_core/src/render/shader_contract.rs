@@ -543,9 +543,6 @@ struct PixelLoadBaseline {
 const UNIFORM_READ_BYTES: u32 = 16;
 
 #[cfg(test)]
-const INTERPOLATED_BASE_BYTES: u32 = 8;
-
-#[cfg(test)]
 const ROUNDED_CHANNEL_BYTES: u32 = 24;
 
 #[cfg(test)]
@@ -705,7 +702,7 @@ const PSO_VARIANT_LEDGER: [PsoVariantLedgerEntry; 5] = [
     },
     PsoVariantLedgerEntry {
         variant: PsoVariant::TextRun,
-        current_bytes_px: 56,
+        current_bytes_px: 64,
         target_bytes_px: 64,
         landing: VariantLanding::LandedWindowsPendingP6a,
     },
@@ -741,7 +738,7 @@ fn pso_variant_budget(
         PsoVariant::Clip => model.max_clip_items.saturating_mul(model.clip_entry_bytes),
         PsoVariant::TextRun => model.max_clip_items.saturating_mul(model.clip_entry_bytes),
     };
-    let base_bytes_px = INTERPOLATED_BASE_BYTES;
+    let base_bytes_px = loads.interpolant_bytes;
     PsoVariantBudget {
         variant,
         instance_reads_per_px: loads.instance_reads_per_px,
@@ -1717,13 +1714,12 @@ fn current_shader_sources() -> Vec<ShaderSource> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLIP_CHANNEL_BYTES, INTERPOLATED_BASE_BYTES, Language, PIXEL_LOAD_BASELINE,
-        PSO_VARIANT_BUDGET_BYTES, PSO_VARIANT_LEDGER, PixelLoadVariant, PsoVariant,
-        PsoVariantBudget, ROUNDED_CHANNEL_BYTES, SHADOW_CHANNEL_BYTES, ShaderPixelLoads,
-        ShaderSource, VariantLanding, check_anchors, check_forbidden, compare_function,
-        compare_math_functions, current_shader_sources, normalized_body, pso_variant_budget,
-        registered_baseline, shader_pixel_loads, strip_line_comments, validate_baseline,
-        validate_pso_ledger, variant_entry_loads,
+        CLIP_CHANNEL_BYTES, Language, PIXEL_LOAD_BASELINE, PSO_VARIANT_BUDGET_BYTES,
+        PSO_VARIANT_LEDGER, PixelLoadVariant, PsoVariant, PsoVariantBudget, ROUNDED_CHANNEL_BYTES,
+        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, VariantLanding, check_anchors,
+        check_forbidden, compare_function, compare_math_functions, current_shader_sources,
+        normalized_body, pso_variant_budget, registered_baseline, shader_pixel_loads,
+        strip_line_comments, validate_baseline, validate_pso_ledger, variant_entry_loads,
     };
 
     fn hlsl(body: &str) -> ShaderSource {
@@ -2032,7 +2028,6 @@ mod tests {
 
     #[test]
     fn the_p3c_pso_variants_state_the_design_channel_budgets() {
-        assert_eq!(INTERPOLATED_BASE_BYTES, 8, "插值化后的 per-pixel 基价");
         assert_eq!(ROUNDED_CHANNEL_BYTES, 24);
         assert_eq!(SHADOW_CHANNEL_BYTES, 40);
         assert_eq!(CLIP_CHANNEL_BYTES, 56, "ClipEntry 48 B + 8 B 余量");
@@ -2149,13 +2144,17 @@ mod tests {
             "单条预合成通道 = 1 × ClipEntry"
         );
         assert_eq!(
-            text_run.current_bytes_px, 56,
-            "text run 真实值 = 0 实例/0 run 头/0 quad + 48 单条 ClipEntry + 8 基价"
+            text_run.base_bytes_px, 16,
+            "text run 的插值基价 = local_px 8 + uv 8（片元必须采样图集）"
+        );
+        assert_eq!(
+            text_run.current_bytes_px, 64,
+            "text run 真实值 = 0 实例/0 run 头/0 quad + 48 单条 ClipEntry + 16 插值基价"
         );
         assert_eq!(
             text_run.current_bytes_px - text_run.clip_channel_bytes_px,
-            8,
-            "clip0 的 text run 批次只付 8 B/px 基价（无 clip 通道）"
+            16,
+            "clip0 的 text run 批次只付 16 B/px 插值基价（无 clip 通道）"
         );
         assert_eq!(
             text_run.max_chain_bytes_px, 432,
@@ -2177,7 +2176,7 @@ mod tests {
             .collect();
         assert_eq!(
             derived, registered,
-            "账本注册表必须逐变体记录当前值（solid 8 / rounded 8 / shadow 8 / clip 56 / text_run 56）"
+            "账本注册表必须逐变体记录当前值（solid 8 / rounded 8 / shadow 8 / clip 56 / text_run 64）"
         );
     }
 
@@ -2276,7 +2275,7 @@ mod tests {
             "solid 片元不读 cbuffer（base draw 常量为 0）"
         );
         assert_eq!(
-            loads.interpolant_bytes, INTERPOLATED_BASE_BYTES,
+            loads.interpolant_bytes, 8,
             "只有 local_px 是插值属性（8 B）；half_size/color/alpha 全 nointerpolation"
         );
     }
@@ -2313,7 +2312,7 @@ mod tests {
             );
             assert_eq!(
                 loads.interpolant_bytes,
-                INTERPOLATED_BASE_BYTES,
+                8,
                 "{} 只有 local_px 是插值属性（8 B），其余全 nointerpolation",
                 variant.name()
             );
@@ -2332,7 +2331,7 @@ mod tests {
         assert_eq!(loads.clip_reads_per_px, 1, "每像素只读一条 ClipEntry");
         assert_eq!(loads.clip_items_per_px, 1, "预合成单条，不逐层循环");
         assert_eq!(
-            loads.interpolant_bytes, INTERPOLATED_BASE_BYTES,
+            loads.interpolant_bytes, 8,
             "clip 插值器只有 local_px 是插值属性（8 B），其余全 nointerpolation"
         );
         assert_eq!(loads.texture_samples_per_px, 0, "clip 插值器不采样纹理");
@@ -2450,15 +2449,15 @@ mod tests {
         );
         assert_eq!(loads.uniform_reads_per_px, 0, "text run 片元不读 cbuffer");
         assert_eq!(
-            loads.interpolant_bytes,
-            2 * INTERPOLATED_BASE_BYTES,
+            loads.interpolant_bytes, 16,
             "local_px + uv 两个插值属性（16 B）；其余 run/quad 常量全 nointerpolation"
         );
         let budget = pso_variant_budget(PsoVariant::TextRun, &loads, &model);
         assert_eq!(budget.glyph_bytes_px, 0);
         assert_eq!(budget.clip_channel_bytes_px, 48);
-        assert_eq!(budget.current_bytes_px, 56);
-        assert!(budget.current_bytes_px <= budget.target_bytes_px);
+        assert_eq!(budget.base_bytes_px, 16);
+        assert_eq!(budget.current_bytes_px, 64);
+        assert_eq!(budget.current_bytes_px, budget.target_bytes_px);
     }
 
     #[test]
@@ -2497,8 +2496,8 @@ mod tests {
         );
         assert_eq!(text_run.glyph_bytes_px, 40, "run 头 = 40 B/px");
         assert_eq!(
-            text_run.current_bytes_px, 96,
-            "text run 重读 run 头 = 40 + 48 + 8 = 96"
+            text_run.current_bytes_px, 104,
+            "text run 重读 run 头 = 40 + 48 + 16 = 104"
         );
         assert!(
             text_run.current_bytes_px > text_run.target_bytes_px,
@@ -2540,7 +2539,10 @@ mod tests {
             .expect("text_run 必须在账本里");
         assert_eq!(text_run.glyph_quad_reads_per_px, 1);
         assert_eq!(text_run.glyph_bytes_px, 20, "glyph quad = 20 B/px");
-        assert_eq!(text_run.current_bytes_px, 76);
+        assert_eq!(
+            text_run.current_bytes_px, 84,
+            "text run 重读 glyph quad = 20 + 48 + 16 = 84"
+        );
         assert!(text_run.current_bytes_px > text_run.target_bytes_px);
         let error = validate_pso_ledger(&budgets).expect_err("账本漂移必须让反向门禁红");
         assert!(error.contains("text_run"), "{error}");

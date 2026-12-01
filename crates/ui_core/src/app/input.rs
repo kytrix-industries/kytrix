@@ -72,6 +72,8 @@ pub(crate) fn dispatch_action_with_hit(
         return false;
     }
     if let Some(handler) = app.handlers.remove(&action) {
+        #[cfg(feature = "perf-probe")]
+        let handler_started = Instant::now();
         let mut guard = HandlerGuard {
             app,
             action,
@@ -83,6 +85,8 @@ pub(crate) fn dispatch_action_with_hit(
                 handler(&mut ctx);
             }
         }
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_input_action(handler_started.elapsed());
         return true;
     }
     match action {
@@ -133,7 +137,13 @@ pub(crate) fn dispatch_input_tracked(
     {
         target.note_pointer_position(position);
     }
+    #[cfg(feature = "perf-probe")]
+    crate::perf::begin_input_action_scope();
+    #[cfg(feature = "perf-probe")]
+    let repair_started = Instant::now();
     crate::focus::repair::repair(app, window);
+    #[cfg(feature = "perf-probe")]
+    crate::perf::note_input_action(repair_started.elapsed());
     match event {
         InputEvent::PointerEnter {
             position,
@@ -201,7 +211,11 @@ pub(crate) fn dispatch_input_tracked(
         | InputEvent::SmartMagnify { .. } => {}
     }
     #[cfg(feature = "perf-probe")]
-    crate::perf::note_input_dispatch(window, input_started.elapsed());
+    {
+        let total = input_started.elapsed();
+        let action = crate::perf::end_input_action_scope();
+        crate::perf::note_input_dispatch(window, total.saturating_sub(action), action);
+    }
     (outcome, consumed)
 }
 

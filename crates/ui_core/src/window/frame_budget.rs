@@ -41,6 +41,14 @@ impl FrameBudget {
             .is_none_or(|next| now + interval / 10 >= next)
     }
 
+    pub(crate) fn admits_input(&self, now: Instant) -> bool {
+        let Some(interval) = self.interval else {
+            return true;
+        };
+        self.next_allowed
+            .is_none_or(|next| now + interval / 2 >= next)
+    }
+
     pub(crate) fn note_start(&mut self, now: Instant) {
         self.deferred = false;
         if let Some(interval) = self.interval {
@@ -107,6 +115,48 @@ mod tests {
             budget.admits(t0 + Duration::from_millis(17), false),
             "下一拍必须放行"
         );
+    }
+
+    #[test]
+    fn an_input_frame_bypasses_the_budget_at_most_once_per_half_period() {
+        let mut budget = budget(60.0);
+        let t0 = Instant::now();
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        budget.note_start(t0);
+        assert!(
+            !budget.admits_input(t0 + period / 4),
+            "刚提交后不足半个周期，输入帧不得绕过"
+        );
+        assert!(
+            !budget.admits(t0 + period / 4, false),
+            "普通帧仍然要等整个刷新周期"
+        );
+        assert!(
+            budget.admits_input(t0 + period * 3 / 4),
+            "半个刷新周期后输入帧可再绕过一次"
+        );
+        budget.note_start(t0 + period * 3 / 4);
+        assert!(
+            !budget.admits_input(t0 + period * 3 / 4 + period / 4),
+            "每次绕过都会重新起算半个周期，输入风暴不得连续饱和"
+        );
+        assert!(
+            budget.admits_input(t0 + period * 3 / 4 + period * 3 / 4),
+            "下一个半周期后允许再次绕过"
+        );
+        assert!(
+            budget.admits(t0 + period * 2, false),
+            "普通帧在整周期后仍然放行"
+        );
+        assert!(budget.admits(t0, true), "force 通道不受输入限速影响");
+    }
+
+    #[test]
+    fn an_unknown_refresh_rate_never_throttles_input_frames() {
+        let budget = FrameBudget::default();
+        let t0 = Instant::now();
+        assert!(budget.admits_input(t0));
+        assert!(budget.admits_input(t0 + Duration::from_nanos(1)));
     }
 
     #[test]

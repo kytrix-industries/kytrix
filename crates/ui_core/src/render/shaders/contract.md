@@ -484,14 +484,14 @@ D3D12 离屏层的主 pass 合成 quad 是**独立的 PSO**，与 uber-quad 共�
   | rounded | `ps_quad_rounded`：0 次实例 SRV、0 次 clip、基价 8（local_px 插值，其余 nointerpolation） | **8** | 32 | Landed（Windows/D3D12；mac/Linux 待 P6a） |
   | shadow | `ps_quad_shadow`：0 次实例 SRV、0 次 clip、基价 8 | **8** | 48 | Landed（Windows/D3D12；mac/Linux 待 P6a） |
   | clip | `ps_quad_clip_interp`（Windows）：0 次实例 SRV + 单条 `ClipEntry` 48 + 插值基价 8 = 56；`quad_clip` 回退（渐变/纹理单条）仍是 128 + 48 = 176；ClipBaked 回退仍是 9 × 48 = 432（560） | **56** | 64 | Landed（Windows/D3D12 实例插值器）；**mac/Linux 待 P6a** |
-  | text_run | `ps_run_interp`（Windows）：0 次实例 SRV / 0 次 run 头 / 0 次 quad + 单条 `ClipEntry` 48 + 插值基价 8 = 56；clip0 的 run 批次 8；`quad_run` 回退 40 + 20 + 48 = 108；ClipBaked 回退 40 + 20 + 9 × 48 = 492 | **56** | 64 | Landed（Windows/D3D12 run 插值器）；**mac/Linux 待 P6a** |
+  | text_run | `ps_run_interp`（Windows）：0 次实例 SRV / 0 次 run 头 / 0 次 quad + 单条 `ClipEntry` 48 + 插值基价 16（local_px 8 + uv 8）= 64；clip0 的 run 批次 16；`quad_run` 回退 40 + 20 + 48 = 108；ClipBaked 回退 40 + 20 + 9 × 48 = 492 | **64** | 64 | Landed（Windows/D3D12 run 插值器）；**mac/Linux 待 P6a** |
 
   账本由 `shader_contract` 的 `variant_entry_loads` 实测推导（`PSO_VARIANT_LEDGER` 注册当前值），三条门禁：
   ① 注册值与实测漂移即红（例如 `ps_quad_rounded` 多读一次实例 ⇒ rounded 136）；② 状态不是 Landed 的变体必须
   `当前值 > 目标`（「未落地却声称达标」也红）；③ Landed 变体必须 `当前值 ≤ 目标`。
-* **门禁**：`shader_contract` 的 `PsoVariant` 账本断言（当前值 8/8/8/56/56、目标 8/32/48/64/64）+ solid/rounded/shadow/text_run
+* **门禁**：`shader_contract` 的 `PsoVariant` 账本断言（当前值 8/8/8/56/64、目标 8/32/48/64/64）+ solid/rounded/shadow/text_run
   片元 0 storage 读的源码静态断言 + 反向门禁（`ps_quad_rounded` / `ps_quad_shadow` / `ps_quad_clip_interp` / `ps_run_interp`
-  多读一次实例或 run 头即红，clip = 184、text_run = 96 超 64）；`gpu_gate`
+  多读一次实例或 run 头即红，clip = 184、text_run = 104 超 64）；`gpu_gate`
   的 `solid`/`rounded`/`shadow`/`text_run` 4K 场景在 WARP 上分别 ≤1.1× 同覆盖 `quad`/`rounded_uber`/`shadow_uber`/`text_run_uber` 场景。
 
 ### clip 变体 PSO（P3c-1b，`quad.hlsl`）
@@ -597,9 +597,9 @@ D3D12 产物 `quad_shadow.vs.dxil` / `quad_shadow.ps.dxil`）：
   逐位等价（单条矩形 = `clip_rect_scissor`，单条圆角 = 一次 `aa_coverage(sd_rounded_rect)`），因此
   WARP A/B（ASCII / CJK / 彩色字形 / 单条矩形与圆角裁剪）与旧 `quad_run` **逐字节一致**。
 * **平台轴**：Windows/D3D12 启用 `quad_run_interp` PSO；mac/Linux 仍用 `ps_run`（三端同批顺延 **P6a**）。
-* **bytes/px**：**bytes_px(text run 插值器) = 8 + 48 = 56**（0 实例 / 0 run 头 / 0 quad + 1 条 `ClipEntry` 48 + 基价 8）；
-  无 clip 的 run 批次（`clip_index == 0`）只付基价 **8 B/px**；旧 `quad_run` 回退是 40 + 20 + 48 = **108**（clip0 为 60），
-  `ClipBaked` 回退是 40 + 20 + 9 × 48 = **492**。**任一 PSO 变体 ≤ 68 B/px**（text run 的 56 达标）。
+* **bytes/px**：**bytes_px(text run 插值器) = 16 + 48 = 64**（0 实例 / 0 run 头 / 0 quad + 1 条 `ClipEntry` 48 + 基价 16 = local_px 8 + uv 8）；
+  无 clip 的 run 批次（`clip_index == 0`）只付基价 **16 B/px**；旧 `quad_run` 回退是 40 + 20 + 48 = **108**（clip0 为 60），
+  `ClipBaked` 回退是 40 + 20 + 9 × 48 = **492**。**任一 PSO 变体 ≤ 68 B/px**（text run 的 64 达标）。
 
 ## 8. 图集采样
 

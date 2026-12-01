@@ -455,6 +455,7 @@ impl Window {
         self.presentation.push_back(presentation);
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn note_frame_flip(&mut self, index: FrameIndex, flip: PresentFlip) {
         if let Some(entry) = self
             .presentation
@@ -666,6 +667,9 @@ impl Window {
     }
     pub(crate) fn frame_budget_admits(&self, now: std::time::Instant, forced: bool) -> bool {
         self.frame_budget.admits(now, forced)
+    }
+    pub(crate) fn frame_budget_admits_input(&self, now: std::time::Instant) -> bool {
+        self.frame_budget.admits_input(now)
     }
     pub(crate) fn note_input_frame_pending(&mut self) {
         self.input_frame_pending = true;
