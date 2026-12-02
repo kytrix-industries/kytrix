@@ -1,3 +1,4 @@
+use std::time::Duration;
 #[cfg(feature = "test-support")]
 use std::{cell::Cell, rc::Rc};
 
@@ -6,6 +7,7 @@ use crate::{
     error::EngineError,
     event::Action,
     focus::behavior::FocusBehavior,
+    interaction::{AnimationSpec, AnimationTarget, Easing},
     math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{
@@ -733,6 +735,162 @@ fn the_window_scheduler_builds_at_most_two_windows_per_tick_and_counts_deferrals
             "顺延窗口必须在后续 tick 提交帧"
         );
     }
+}
+
+#[test]
+fn frame_tick_keeps_pumping_a_running_animation_into_damage() {
+    let runtime = runtime();
+    let mut app = App::new(runtime.handle().clone());
+    app.use_engine_clock();
+    let window = app.create_window(WindowOptions {
+        title: smol_str::SmolStr::new_static("animation-pump"),
+        size: LogicalSize::new(px(320.0), px(240.0)),
+        ..WindowOptions::default()
+    });
+    let node = mount_box(
+        &mut app,
+        window,
+        LogicalRect::new(px(8.0), px(8.0), px(32.0), px(32.0)),
+        Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
+    );
+    let _ = app
+        .frame(window)
+        .expect("window exists")
+        .expect("warm frame");
+    app.animate(
+        window,
+        node,
+        AnimationTarget::Opacity(0.25),
+        AnimationSpec {
+            duration: Duration::from_millis(400),
+            easing: Easing::Linear,
+        },
+    )
+    .expect("animate");
+    let animated = |app: &App| {
+        app.window(window)
+            .expect("window exists")
+            .tree()
+            .animated_opacity_at(node.index() as usize)
+    };
+    let first = app.frame_tick(false).expect("first tick");
+    assert_eq!(
+        first.built, 1,
+        "动画起始 tick 必须构建一帧：窗口没有其它脏位时也必须由动画服务步成为候选"
+    );
+    let started = animated(&app);
+    app.advance_clock(Duration::from_millis(100));
+    let second = app.frame_tick(false).expect("second tick");
+    assert_eq!(
+        second.built, 1,
+        "动画推进 tick 必须继续构建帧（tick_animations 产生的 damage 不得被候选过滤吞掉）"
+    );
+    let advanced = animated(&app);
+    assert!(
+        advanced < started,
+        "动画透明值必须前进：{started} -> {advanced}"
+    );
+    assert!(
+        advanced > 0.25,
+        "400 ms 动画在 100 ms 时不得提前落到终值：{advanced}"
+    );
+    assert!(
+        app.animations_running(window),
+        "动画仍在运行（100 ms < 400 ms）"
+    );
+}
+
+#[test]
+fn a_pacing_deferred_window_keeps_the_pump_awake_instead_of_starving() {
+    let runtime = runtime();
+    let mut app = App::new(runtime.handle().clone());
+    app.use_engine_clock();
+    let mut windows = Vec::with_capacity(3);
+    for index in 0..3u8 {
+        let window = app.create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("starvation"),
+            size: LogicalSize::new(px(320.0), px(240.0)),
+            ..WindowOptions::default()
+        });
+        mount_box(
+            &mut app,
+            window,
+            LogicalRect::new(
+                px(8.0 + f32::from(index) * 16.0),
+                px(8.0),
+                px(32.0),
+                px(32.0),
+            ),
+            Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
+        );
+        windows.push(window);
+    }
+    let paced = windows[2];
+    let mut warm = 0;
+    while warm < 2 {
+        let _ = app.frame_tick(false).expect("warm tick");
+        warm += 1;
+    }
+    for window in &windows {
+        assert!(
+            app.window(*window)
+                .expect("window exists")
+                .frame_index()
+                .get()
+                >= 1,
+            "前置条件：三个窗口都先提交过一帧"
+        );
+    }
+    app.window_mut(paced)
+        .expect("window exists")
+        .set_frame_budget_test_interval(Duration::from_millis(200));
+    app.request_repaint(paced).expect("repaint");
+    let armed = app.frame_tick(false).expect("warm tick");
+    assert_eq!(armed.built, 1, "前置条件：paced 窗先提交一帧并起算刷新周期");
+    let before = app
+        .window(paced)
+        .expect("window exists")
+        .frame_index()
+        .get();
+    assert!(
+        !app.window(paced)
+            .expect("window exists")
+            .frame_budget_admits(std::time::Instant::now(), false),
+        "前置条件：paced 窗仍在刷新周期内"
+    );
+
+    for window in &windows {
+        app.request_repaint(*window).expect("repaint");
+    }
+    let _ = app.take_pump_wake_for_test();
+    let deferred = app.frame_tick(false).expect("deferred tick");
+    assert_eq!(deferred.built, 2, "另外两窗必须提交");
+    assert_eq!(
+        deferred.deferred, 1,
+        "K 顺延必须无条件记账：paced 窗被预算挡下时也要计入本次 tick 的 deferral"
+    );
+    assert!(
+        app.window(paced)
+            .expect("window exists")
+            .frame_budget_deferred(),
+        "paced 窗的推迟标记必须置位（平台据此保持唤醒）"
+    );
+    assert!(
+        app.take_pump_wake_for_test(),
+        "K 跳过的脏窗必须唤醒泵（否则 paced 窗在预算到期后饿死）"
+    );
+
+    std::thread::sleep(Duration::from_millis(220));
+    let resumed = app.frame_tick(false).expect("resumed tick");
+    assert_eq!(resumed.built, 1, "预算到期后 paced 窗必须被构建");
+    assert!(
+        app.window(paced)
+            .expect("window exists")
+            .frame_index()
+            .get()
+            > before,
+        "paced 窗必须真正提交新帧（不是被顺延记账吞掉）"
+    );
 }
 
 #[test]

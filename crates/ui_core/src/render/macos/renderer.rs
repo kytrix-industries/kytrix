@@ -540,6 +540,7 @@ impl WindowRenderer {
             _layer: layer.clone(),
         };
         let worker = Arc::clone(&shared);
+        shared.set_dispatcher(Arc::clone(&dispatcher));
         let thread = thread::Builder::new()
             .name("kytrix-metal".to_owned())
             .spawn(move || gpu_loop(gpu, worker, layer_keep_alive))
@@ -767,6 +768,7 @@ struct Shared {
     atlas_pending: [AtomicU32; 3],
     pacing_paused: AtomicBool,
     in_flight: Arc<InFlight>,
+    dispatcher: Mutex<Option<Arc<Dispatcher>>>,
 }
 
 struct State {
@@ -953,6 +955,26 @@ impl Shared {
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             pacing_paused: AtomicBool::new(true),
             in_flight,
+            dispatcher: Mutex::new(None),
+        }
+    }
+
+    fn set_dispatcher(&self, dispatcher: Arc<Dispatcher>) {
+        *self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dispatcher);
+    }
+
+    fn notify_ui(&self) {
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.wake();
         }
     }
 
@@ -1171,20 +1193,26 @@ impl Shared {
     }
 
     fn publish_error(&self, error: EngineError) {
-        let mut state = self.lock();
-        state.feedback = None;
-        state.error = Some(error);
+        {
+            let mut state = self.lock();
+            state.feedback = None;
+            state.error = Some(error);
+        }
+        self.notify_ui();
     }
 
     fn publish_panic(&self) {
-        let mut state = self.lock();
-        state.feedback = None;
-        if state.error.is_none() {
-            state.error = Some(EngineError::AppInit {
-                detail: SmolStr::new_static("kytrix-metal thread panicked"),
-            });
+        {
+            let mut state = self.lock();
+            state.feedback = None;
+            if state.error.is_none() {
+                state.error = Some(EngineError::AppInit {
+                    detail: SmolStr::new_static("kytrix-metal thread panicked"),
+                });
+            }
+            state.terminated = true;
         }
-        state.terminated = true;
+        self.notify_ui();
     }
 
     fn take_feedback(&self) -> Option<FrameFeedback> {
@@ -1197,6 +1225,7 @@ impl Shared {
 
     fn mark_terminated(&self) {
         self.lock().terminated = true;
+        self.notify_ui();
     }
 
     fn request_shutdown(&self) {
@@ -1474,6 +1503,7 @@ mod tests {
         error::EngineError,
         math::dp,
         paint::atlas::AtlasKind,
+        platform::dispatcher::Dispatcher,
         render::{
             DirtyRects,
             compositor::Plan,
@@ -2131,6 +2161,38 @@ mod tests {
         assert!(
             !shared.shutdown_requested(),
             "a panic only terminates the thread, it does not fake a shutdown"
+        );
+    }
+
+    #[test]
+    fn a_panicking_gpu_thread_wakes_the_ui_dispatcher() {
+        let shared = Arc::new(Shared::new(Arc::new(InFlight::new())));
+        let dispatcher = Dispatcher::new();
+        shared.set_dispatcher(Arc::clone(&dispatcher));
+        let worker = Arc::clone(&shared);
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PanicGuard::new(worker);
+            panic!("injected gpu thread panic");
+        }));
+        std::panic::set_hook(hook);
+        assert!(panicked.is_err(), "the guard must run during unwinding");
+        assert!(
+            dispatcher.has_pending_wake(),
+            "worker panic must wake the UI run loop"
+        );
+    }
+
+    #[test]
+    fn a_terminated_gpu_worker_wakes_the_ui_dispatcher() {
+        let shared = Arc::new(Shared::new(Arc::new(InFlight::new())));
+        let dispatcher = Dispatcher::new();
+        shared.set_dispatcher(Arc::clone(&dispatcher));
+        shared.mark_terminated();
+        assert!(
+            dispatcher.has_pending_wake(),
+            "fatal/device-lost teardown must wake the UI run loop"
         );
     }
 

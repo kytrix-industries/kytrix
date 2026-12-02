@@ -29,7 +29,7 @@ use ui_core::{
     text::TextStylePatch,
     window::{
         FrameOutcome, WindowId, WindowOptions,
-        resources::{OffscreenBackend, WindowResourceState},
+        resources::{OffscreenBackend, WINDOW_GPU_TARGET_BUDGET_BYTES, WindowResourceState},
     },
 };
 
@@ -850,9 +850,13 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         }
         assert!(
             report.within_budget(),
-            "W4：窗 {index} GPU target {} B 超预算 {} B（§4.3.2）",
+            "W4：窗 {index} GPU target {} B 超预算 {} B（§4.3.2 每 4K 窗口上限常量）",
             report.gpu_target_bytes,
             report.budget_bytes
+        );
+        assert!(
+            report.gpu_target_bytes > 0,
+            "W4：窗 {index} 的 GPU target 必须由 renderer 实测为非零（0 不是预算内）"
         );
         assert!(
             report.ready_latency_ns.is_some(),
@@ -894,7 +898,7 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
                 ..FrameMetrics::default()
             },
             &format!(
-                "W4：窗 {index} GPU target bytes {} ≤ 预算 {}（§4.3.2：3 个 swapchain buffer + persist = 4 surfaces × 4 B/px + mirror/staging + 独占池 96MB；p50 是查询开销，gpu 字节看 gpu_bytes 字段）",
+                "W4：窗 {index} GPU target bytes {}（renderer 实测，必须 >0）≤ 独立预算常量 {}（§4.3.2 每 4K 窗口上限 322 MB；WARP 离屏目标不含 swapchain/dcomp 缓冲，是离屏代理口径）；p50 是查询开销，gpu 字节看 gpu_bytes 字段",
                 report.gpu_target_bytes,
                 report.budget_bytes,
             ),
@@ -958,7 +962,8 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
     }
     assert_eq!(app.windows().count(), 0, "W4：关闭后不得残留窗口");
     println!(
-        "# W4 NOTE: 每窗 GPU target bytes 来自 renderer 实际分配（swapchain/persist/layer 池），预算按 §4.3.2 公式；进程 RSS 是 proxy 构建值，60 MiB 目标绑定产品 subject；共享图集容量 {atlas_capacity_bytes}B 只计一次"
+        "# W4 NOTE: 每窗 GPU target bytes 来自 renderer 实际分配且必须 >0；预算 = 独立常量 {} B（§4.3.2 每 4K 窗口上限，不再复用准入估算的自证口径）；WARP 离屏目标不含 swapchain/dcomp 缓冲 ⇒ 本行是离屏代理证据，不是真实窗口硬件预算证明；进程 RSS 是 proxy 构建值，60 MiB 目标绑定产品 subject；共享图集容量 {atlas_capacity_bytes}B 只计一次",
+        WINDOW_GPU_TARGET_BUDGET_BYTES
     );
 }
 

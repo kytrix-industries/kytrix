@@ -106,7 +106,7 @@ const W1_CPU_ROWS: [&str; 3] = [
     "W1_window_a_4k_popup_repaint",
     "W1_window_b_1440p_virtual_list_scroll",
 ];
-const MULTI_WINDOW_STAGE_NOTE: &str = "W1/W1b/W2/W2a are CPU absolute gates read from benches/multi_window.rs (no renderer): W1 per-window p50 <= 3 ms / p95 <= 4 ms for the 4K 441-node popup frames and the 1440p 10k virtual-list scroll frame, W1b four-window UI-thread total p50 <= 8 ms / p95 <= 12 ms (P6a-3a hard-gates this CPU row while design Q16=A marks the scenario best effort, so a failure is reported here and adjudicated with the owner instead of being silently dropped), W2 second-window first frame p95 <= 10 ms and the first window's frame regression p95 <= 1 vsync (16.7 ms) with resubmitted chunks == 0, W2a A-window DPI frame p95 <= 1 vsync with A resubmitted chunks > 0 and B resubmitted chunks == 0; the W1 GPU rows are WARP offscreen timestamp records only (the <= 8 ms two-window GPU budget is a hardware-GPU gate, WARP is relative per design 4.5); W2 resource creation is now a real worker thread (`Window::request_offscreen_resources` / `WindowResources::pending -> ready`), so W2 has two rows: `W2_second_window_first_frame` is the CPU submit after the resource is ready (design ①, <=10 ms) and `W2_second_window_first_visible` is create -> worker ready -> first committed frame (design ②, <=100 ms); `max_windows_per_tick` is enforced by `App::frame_tick` (K=2, extra dirty windows are deferred one tick and counted; the W1b row carries the `deferrals` machine field and the gate requires at least one K deferral); per-window GPU target bytes are read from the renderer (`W4_window_*_gpu_target`, gated against the design 4.3.2 per-window target budget) and the process working set is recorded as `W4_process_resident` (the 60 MiB resident target binds the product subject, so the proxy value is a NOTE); the WARP GPU rows stay relative records and hardware GPU budgets stay NOTE-only";
+const MULTI_WINDOW_STAGE_NOTE: &str = "W1/W1b/W2/W2a are CPU absolute gates read from benches/multi_window.rs (no renderer): W1 per-window p50 <= 3 ms / p95 <= 4 ms for the 4K 441-node popup frames and the 1440p 10k virtual-list scroll frame, W1b four-window UI-thread total p50 <= 8 ms / p95 <= 12 ms (P6a-3a hard-gates this CPU row while design Q16=A marks the scenario best effort, so a failure is reported here and adjudicated with the owner instead of being silently dropped), W2 second-window first frame p95 <= 10 ms and the first window's frame regression p95 <= 1 vsync (16.7 ms) with resubmitted chunks == 0, W2a A-window DPI frame p95 <= 1 vsync with A resubmitted chunks > 0 and B resubmitted chunks == 0 (this row is the CPU DPI frame from benches/multi_window.rs; the real-window present/flip isolation evidence from benches/present/w2a.rs is a bench-only NOTE — synchronous WM_DPICHANGED injection over one window period — and is never an absolute gate); the W1 GPU rows are WARP offscreen timestamp records only (the <= 8 ms two-window GPU budget is a hardware-GPU gate, WARP is relative per design 4.5); W2 resource creation is now a real worker thread (`Window::request_offscreen_resources` / `WindowResources::pending -> ready`), so W2 has two rows: `W2_second_window_first_frame` is the CPU submit after the resource is ready (design ①, <=10 ms) and `W2_second_window_first_visible` is create -> worker ready -> first committed frame (design ②, <=100 ms); `max_windows_per_tick` is enforced by `App::frame_tick` (K=2, extra dirty windows are deferred one tick and counted; the W1b row carries the `deferrals` machine field and the gate requires at least one K deferral); per-window GPU target bytes are read from the renderer and must be > 0 and <= the independent `WINDOW_GPU_TARGET_BUDGET_BYTES` ceiling (`W4_window_*_gpu_target`; the WARP offscreen proxy allocates no swapchain/DComp buffers, so these rows are relative proxy evidence, not a real-window hardware budget proof) and the process working set is recorded as `W4_process_resident` (the 60 MiB resident target binds the product subject, so the proxy value is a NOTE); the WARP GPU rows stay relative records and hardware GPU budgets stay NOTE-only";
 const E1_SCENE_NAMES: [&str; 3] = [
     "E1_single_color_1k",
     "E1_single_color_10k",
@@ -2181,18 +2181,22 @@ fn multi_window_absolute_gates(measured: &MeasuredData, report: &mut ComparisonR
             (Some(gpu_bytes), Some(budget)) => {
                 let measured = gpu_bytes as f64;
                 let limit = budget as f64;
-                push_absolute(
-                    report,
-                    row,
-                    "gpu_bytes",
-                    measured,
-                    limit,
-                    absolute_verdict(measured, limit),
-                );
+                let verdict = if absolute_at_least(measured, 1.0) == ComparisonVerdict::Pass
+                    && absolute_verdict(measured, limit) == ComparisonVerdict::Pass
+                {
+                    ComparisonVerdict::Pass
+                } else {
+                    ComparisonVerdict::Fail
+                };
+                push_absolute(report, row, "gpu_bytes", measured, limit, verdict);
             }
             _ => report.absolute_missing.push(row),
         }
     }
+    report.stage_notes.push(
+        "W4 gpu-target rows: each window's renderer-reported GPU target bytes must be > 0 and within the independent per-window ceiling WINDOW_GPU_TARGET_BUDGET_BYTES (design 4.3.2 4K upper bound 322 MB); the row is measured on the WARP offscreen proxy, which allocates no swapchain/DComp buffers, so it is relative proxy evidence and not a real-window hardware budget proof; the 60 MiB process resident row stays a product-subject NOTE"
+            .to_owned(),
+    );
     match absolute_observation(measured, "W4_process_resident")
         .and_then(|observation| observation.counters.rss_bytes)
     {
@@ -6071,6 +6075,23 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
             absolute_row(&report, "W4 window 0 gpu target", "gpu_bytes").verdict,
             ComparisonVerdict::Fail,
             "每窗 GPU target bytes 超 §4.3.2 预算必须红"
+        );
+
+        let mut over = measured_full();
+        set_counters(
+            &mut over,
+            "W4_window_0_gpu_target",
+            SceneCounters {
+                gpu_bytes: Some(0),
+                gpu_budget_bytes: Some(322_000_000),
+                ..SceneCounters::default()
+            },
+        );
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, "W4 window 0 gpu target", "gpu_bytes").verdict,
+            ComparisonVerdict::Fail,
+            "GPU target = 0 不能以「预算内」冒充通过"
         );
 
         let mut over = measured_full();

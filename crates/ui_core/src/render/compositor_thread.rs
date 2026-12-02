@@ -969,6 +969,7 @@ mod tests {
                 binding: crate::render::motion::MotionBinding::Alpha {
                     effect: 0,
                     local: 1.0,
+                    divisor: 1.0,
                     alpha: Arc::from(vec![0]),
                     linear_up: Arc::from(vec![0]),
                 },

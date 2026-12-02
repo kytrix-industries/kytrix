@@ -135,7 +135,7 @@ impl Dispatcher {
         self.modal_loops.load(Ordering::Acquire) > 0
     }
 
-    #[cfg(any(target_os = "macos", all(test, windows)))]
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn has_pending_wake(&self) -> bool {
         self.frame_pending.load(Ordering::Acquire)
     }

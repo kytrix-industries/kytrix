@@ -1116,6 +1116,7 @@ impl ChainStore {
     pub(crate) fn motion_binding(
         &self,
         index: u32,
+        channel: f32,
     ) -> Option<crate::render::motion::MotionBinding> {
         let generation = self.effects.generations.get(index as usize).copied()?;
         if generation == 0 {
@@ -1127,6 +1128,9 @@ impl ChainStore {
         }
         let local = node.alpha_local;
         if !(local > 0.0 && local < 1.0) {
+            return None;
+        }
+        if !(channel > 0.0 && channel.is_finite()) {
             return None;
         }
         let slots = self.effects.slots.len();
@@ -1159,6 +1163,7 @@ impl ChainStore {
         Some(crate::render::motion::MotionBinding::Alpha {
             effect: index,
             local,
+            divisor: channel,
             alpha: Arc::from(alpha),
             linear_up: Arc::from(linear_up),
         })
@@ -2241,11 +2246,12 @@ mod motion_binding_tests {
         let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
         let (inner, _) = group(&mut store, outer_chain, 0.5);
         let binding = store
-            .motion_binding(outer.index())
+            .motion_binding(outer.index(), 0.5)
             .expect("linear group must be driven by the compositor");
         let crate::render::motion::MotionBinding::Alpha {
             effect,
             local,
+            divisor,
             alpha,
             linear_up,
         } = &binding
@@ -2255,7 +2261,11 @@ mod motion_binding_tests {
         assert_eq!(*effect, outer.index());
         assert_eq!(
             *local, 0.5,
-            "交棒 local 是该组自身的调色板值（求值期以曲线值 / local 作为倍率）"
+            "交棒 local 是该组自身的调色板值（含样式/弹层基础 α）"
+        );
+        assert_eq!(
+            *divisor, 0.5,
+            "交棒 divisor 只取动画通道值（求值期倍率 = 曲线值 / 交棒通道值）"
         );
         assert_eq!(
             alpha.as_ref(),
@@ -2275,14 +2285,14 @@ mod motion_binding_tests {
         let (layer, _) = group(&mut store, ChainId::NONE, 0.5);
         assert!(store.set_effect_layer(layer, Channel::Layer, 0, LayerTarget::NONE));
         assert!(
-            store.motion_binding(layer.index()).is_none(),
+            store.motion_binding(layer.index(), 0.5).is_none(),
             "Layer 组的合成 α 烘焙在 LayerOp 里，调色板快通道不可用"
         );
         let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
         let (inner, _) = group(&mut store, outer_chain, 0.5);
         assert!(store.set_effect_layer(inner, Channel::Layer, 0, LayerTarget::NONE));
         assert!(
-            store.motion_binding(outer.index()).is_none(),
+            store.motion_binding(outer.index(), 0.5).is_none(),
             "含 Layer 下层的 Linear 组不得交棒（层合成 α 需要重新烘焙）"
         );
     }
@@ -2301,7 +2311,7 @@ mod motion_binding_tests {
         let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
         let (inner, _) = group(&mut store, outer_chain, 0.5);
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
-        let binding = store.motion_binding(outer.index()).expect("binding");
+        let binding = store.motion_binding(outer.index(), 0.5).expect("binding");
         let start = Instant::now();
         let table = MotionTable::new(
             vec![MotionTrack {
@@ -2351,6 +2361,64 @@ mod motion_binding_tests {
     }
 
     #[test]
+    fn a_style_alpha_group_patches_the_palette_like_a_rebuilt_authority() {
+        use std::time::{Duration, Instant};
+
+        use crate::{
+            interaction::Easing,
+            math::DevicePixelRatio,
+            render::motion::{MotionTable, MotionTrack, MotionValue},
+        };
+
+        let mut store = ChainStore::new();
+        let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.25);
+        let (inner, _) = group(&mut store, outer_chain, 0.5);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let binding = store.motion_binding(outer.index(), 0.5).expect("binding");
+        let start = Instant::now();
+        let table = MotionTable::new(
+            vec![MotionTrack {
+                binding,
+                value: MotionValue::Scalar { from: 0.5, to: 1.0 },
+                start,
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            }],
+            9,
+        );
+        let evaluation = table.evaluate(start + Duration::from_millis(50));
+        let patched = store
+            .palettes()
+            .with_motion(&evaluation, 131)
+            .expect("light patch");
+        assert!(store.set_effect_alpha(outer, 0.375));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let authoritative = store.palettes();
+        for (index, (left, right)) in patched
+            .effects()
+            .iter()
+            .zip(authoritative.effects().iter())
+            .enumerate()
+        {
+            assert!(
+                (left.local - right.local).abs() < 1e-6,
+                "槽 {index} local: {} vs {}（样式/弹层基础 α 不得被 divisor 吃掉）",
+                left.local,
+                right.local
+            );
+            assert!(
+                (left.linear_up - right.linear_up).abs() < 1e-6,
+                "槽 {index} linear_up: {} vs {}",
+                left.linear_up,
+                right.linear_up
+            );
+        }
+        assert_eq!(patched.alpha, authoritative.alpha);
+        assert!((patched.alpha[outer.index() as usize] - 0.375).abs() < 1e-6);
+        assert!((patched.alpha[inner.index() as usize] - 0.1875).abs() < 1e-6);
+    }
+
+    #[test]
     fn simultaneous_nested_tracks_patch_the_palette_like_a_rebuilt_authority() {
         use std::time::{Duration, Instant};
 
@@ -2364,8 +2432,12 @@ mod motion_binding_tests {
         let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.8);
         let (inner, _) = group(&mut store, outer_chain, 0.8);
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
-        let outer_binding = store.motion_binding(outer.index()).expect("outer binding");
-        let inner_binding = store.motion_binding(inner.index()).expect("inner binding");
+        let outer_binding = store
+            .motion_binding(outer.index(), 0.8)
+            .expect("outer binding");
+        let inner_binding = store
+            .motion_binding(inner.index(), 0.8)
+            .expect("inner binding");
         let start = Instant::now();
         let track = |binding, from: f32, to: f32| MotionTrack {
             binding,
@@ -2427,7 +2499,7 @@ mod motion_binding_tests {
         let mut store = ChainStore::new();
         let effect = store.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, 0));
         assert!(
-            store.motion_binding(effect.index()).is_none(),
+            store.motion_binding(effect.index(), 0.5).is_none(),
             "没有 palette_subtree 标记的组没有调色板通道"
         );
     }

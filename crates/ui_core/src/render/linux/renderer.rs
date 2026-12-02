@@ -29,7 +29,7 @@ use crate::{
         atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
         color::Color,
     },
-    platform::linux::presentation::PresentationHandle,
+    platform::{dispatcher::Dispatcher, linux::presentation::PresentationHandle},
     render::{
         DirtyRects, RenderStats,
         color::background_linear,
@@ -72,6 +72,7 @@ impl Renderer {
         viewport: Option<WpViewport>,
         surface: wl_surface::WlSurface,
         presentation: Option<PresentationHandle>,
+        dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, EngineError> {
         let gpu = GpuRenderer::new_for_surface(
             display,
@@ -82,7 +83,7 @@ impl Renderer {
             surface,
         )?;
         Ok(Self {
-            target: RenderTarget::Window(WindowRenderer::new(gpu, size, presentation)?),
+            target: RenderTarget::Window(WindowRenderer::new(gpu, size, presentation, dispatcher)?),
             error: None,
         })
     }
@@ -326,11 +327,13 @@ impl WindowRenderer {
         gpu: GpuRenderer,
         size: (u32, u32),
         presentation: Option<PresentationHandle>,
+        dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, EngineError> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: Some(dispatcher),
         });
         let worker = Arc::clone(&shared);
         let thread = thread::Builder::new()
@@ -480,6 +483,7 @@ struct Shared {
     state: Mutex<State>,
     work: Condvar,
     atlas_pending: [AtomicU32; 3],
+    dispatcher: Option<Arc<Dispatcher>>,
 }
 
 struct State {
@@ -584,6 +588,12 @@ impl Shared {
 
     fn wake(&self) {
         self.work.notify_all();
+    }
+
+    fn notify_ui(&self) {
+        if let Some(dispatcher) = self.dispatcher.as_ref() {
+            dispatcher.wake();
+        }
     }
 
     fn alive(&self) -> bool {
@@ -695,20 +705,26 @@ impl Shared {
     }
 
     fn publish_error(&self, error: EngineError) {
-        let mut state = self.lock();
-        state.feedback = None;
-        state.error = Some(error);
+        {
+            let mut state = self.lock();
+            state.feedback = None;
+            state.error = Some(error);
+        }
+        self.notify_ui();
     }
 
     fn publish_panic(&self) {
-        let mut state = self.lock();
-        state.feedback = None;
-        if state.error.is_none() {
-            state.error = Some(EngineError::AppInit {
-                detail: SmolStr::new_static("kytrix-vulkan thread panicked"),
-            });
+        {
+            let mut state = self.lock();
+            state.feedback = None;
+            if state.error.is_none() {
+                state.error = Some(EngineError::AppInit {
+                    detail: SmolStr::new_static("kytrix-vulkan thread panicked"),
+                });
+            }
+            state.terminated = true;
         }
-        state.terminated = true;
+        self.notify_ui();
     }
 
     fn take_feedback(&self) -> Option<FrameFeedback> {
@@ -721,6 +737,7 @@ impl Shared {
 
     fn mark_terminated(&self) {
         self.lock().terminated = true;
+        self.notify_ui();
     }
 
     fn request_shutdown(&self) {
@@ -939,6 +956,7 @@ mod tests {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         })
     }
 
@@ -1072,6 +1090,7 @@ mod tests {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         };
         assert!(!shared.lock().has_work(), "空槽不是 GPU 线程的工作");
 
@@ -1092,6 +1111,7 @@ mod tests {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         };
         shared.request_shutdown();
         shared.set_background([1.0, 0.0, 0.0, 1.0]);
@@ -1105,6 +1125,7 @@ mod tests {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         };
         terminated.mark_terminated();
         terminated.set_background([0.0, 1.0, 0.0, 1.0]);
@@ -1187,6 +1208,7 @@ mod tests {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         });
         let worker = Arc::clone(&shared);
         let hook = std::panic::take_hook();
@@ -1212,11 +1234,52 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_gpu_thread_wakes_the_ui_dispatcher() {
+        let dispatcher = crate::platform::dispatcher::Dispatcher::new();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::new()),
+            work: Condvar::new(),
+            atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: Some(Arc::clone(&dispatcher)),
+        });
+        let worker = Arc::clone(&shared);
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PanicGuard::new(worker);
+            panic!("injected gpu thread panic");
+        }));
+        std::panic::set_hook(hook);
+        assert!(panicked.is_err(), "the guard must run during unwinding");
+        assert!(
+            dispatcher.has_pending_wake(),
+            "worker panic must wake the calloop event loop"
+        );
+    }
+
+    #[test]
+    fn a_terminated_gpu_worker_wakes_the_ui_dispatcher() {
+        let dispatcher = crate::platform::dispatcher::Dispatcher::new();
+        let shared = Shared {
+            state: Mutex::new(State::new()),
+            work: Condvar::new(),
+            atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: Some(Arc::clone(&dispatcher)),
+        };
+        shared.mark_terminated();
+        assert!(
+            dispatcher.has_pending_wake(),
+            "fatal/device-lost teardown must wake the calloop event loop"
+        );
+    }
+
+    #[test]
     fn a_normal_exit_does_not_overwrite_the_loop_error() {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         });
         shared.publish_error(EngineError::Swapchain {
             detail: SmolStr::new_static("recreate_swapchain_khr failed"),
@@ -1236,6 +1299,7 @@ mod tests {
             state: Mutex::new(State::new()),
             work: Condvar::new(),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
+            dispatcher: None,
         };
         shared.publish_error(EngineError::DeviceLost {
             reason: SmolStr::new_static("VK_ERROR_DEVICE_LOST"),

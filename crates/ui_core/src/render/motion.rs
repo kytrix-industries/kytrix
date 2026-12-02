@@ -14,6 +14,7 @@ pub(crate) enum MotionBinding {
     Alpha {
         effect: u32,
         local: f32,
+        divisor: f32,
         alpha: Arc<[u32]>,
         linear_up: Arc<[u32]>,
     },
@@ -164,14 +165,15 @@ impl MotionTable {
                     MotionBinding::Alpha {
                         effect,
                         local,
+                        divisor,
                         alpha,
                         linear_up,
                     },
                     MotionSample::Scalar(value),
                 ) => {
-                    let factor = value / local;
+                    let factor = value / divisor;
                     evaluation.values.push((*effect, value));
-                    evaluation.local.push((*effect, value));
+                    evaluation.local.push((*effect, local * factor));
                     for slot in alpha.iter() {
                         evaluation.alpha_factor.push((*slot, factor));
                     }
@@ -247,6 +249,7 @@ mod tests {
         MotionBinding::Alpha {
             effect,
             local: 1.0,
+            divisor: 1.0,
             alpha: vec![effect, effect + 1].into(),
             linear_up: vec![effect].into(),
         }
@@ -327,12 +330,46 @@ mod tests {
     }
 
     #[test]
+    fn a_style_alpha_group_keeps_its_base_when_the_divisor_is_the_animation_channel() {
+        let start = Instant::now();
+        let table = MotionTable::new(
+            vec![MotionTrack {
+                binding: MotionBinding::Alpha {
+                    effect: 2,
+                    local: 0.25,
+                    divisor: 0.5,
+                    alpha: vec![2].into(),
+                    linear_up: vec![].into(),
+                },
+                value: MotionValue::Scalar { from: 0.5, to: 1.0 },
+                start,
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            }],
+            3,
+        );
+        let half = table.evaluate(start + Duration::from_millis(50));
+        assert_eq!(half.value_for(2), Some(0.75), "报告值仍是动画通道值");
+        assert_eq!(
+            half.local.as_slice(),
+            &[(2, 0.375)],
+            "effect.local 必须保留样式/弹层基础 α（0.5）并乘当前动画通道（0.75）"
+        );
+        assert_eq!(
+            half.alpha_factor.as_slice(),
+            &[(2, 1.5)],
+            "调色板倍率 = 通道值 / 交棒时通道值（不再除以含样式 α 的 local）"
+        );
+    }
+
+    #[test]
     fn nested_bindings_compose_multiplicatively() {
         let start = Instant::now();
         let outer = MotionTrack {
             binding: MotionBinding::Alpha {
                 effect: 5,
                 local: 0.8,
+                divisor: 0.8,
                 alpha: vec![5, 6].into(),
                 linear_up: vec![6].into(),
             },
@@ -345,6 +382,7 @@ mod tests {
             binding: MotionBinding::Alpha {
                 effect: 6,
                 local: 0.8,
+                divisor: 0.8,
                 alpha: vec![6].into(),
                 linear_up: vec![].into(),
             },

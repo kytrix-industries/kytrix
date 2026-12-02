@@ -12,6 +12,7 @@ use crate::{
 
 pub const DEFAULT_MAX_WINDOWS_PER_TICK: u32 = 2;
 pub const DEFAULT_WINDOW_GPU_BUDGET_BYTES: u64 = 1_024 * 1_000_000;
+pub const WINDOW_GPU_TARGET_BUDGET_BYTES: u64 = 322_000_000;
 pub const WINDOW_GPU_SHARED_ATLAS_BYTES: u64 = 84 * 1_000_000;
 pub const WINDOW_GPU_POOL_BYTES: u64 = 96 * 1_000_000;
 pub const WINDOW_GPU_MIRROR_BYTES: u64 = 3_840_000;
@@ -135,7 +136,7 @@ impl WindowResources {
             worker_thread: self.worker_thread,
             ready_latency_ns: self.ready_latency_ns,
             estimate_bytes: self.estimate_bytes,
-            budget_bytes: self.estimate_bytes,
+            budget_bytes: WINDOW_GPU_TARGET_BUDGET_BYTES,
             gpu_target_bytes,
         }
     }
@@ -315,3 +316,25 @@ pub(crate) fn submit_state(window: &Window) -> WindowResourceReport {
 }
 
 pub(crate) type ResourceReceiver = Receiver<Result<Renderer, EngineError>>;
+
+#[cfg(test)]
+mod tests {
+    use super::{WINDOW_GPU_TARGET_BUDGET_BYTES, window_gpu_estimate_bytes};
+    use crate::math::{DevicePixelRatio, LogicalSize, px};
+
+    #[test]
+    fn the_per_window_target_budget_is_an_independent_design_ceiling() {
+        let estimate_4k = window_gpu_estimate_bytes(
+            LogicalSize::new(px(3840.0), px(2160.0)),
+            DevicePixelRatio::ONE,
+        );
+        assert_ne!(
+            estimate_4k, WINDOW_GPU_TARGET_BUDGET_BYTES,
+            "预算不得复用准入估算（否则 W4 是自证口径）"
+        );
+        assert!(
+            WINDOW_GPU_TARGET_BUDGET_BYTES >= estimate_4k,
+            "§4.3.2 每 4K 窗口上限必须覆盖准入估算（{estimate_4k} B）"
+        );
+    }
+}

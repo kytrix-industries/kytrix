@@ -234,19 +234,22 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
 
 pub(crate) fn frame_tick(app: &mut App, force: bool) -> Result<FrameTickReport, EngineError> {
     app.poll_window_resources();
-    let now = std::time::Instant::now();
-    let mut candidates: Vec<(bool, Option<std::time::Instant>, u32)> = app
-        .windows
-        .iter()
-        .filter(|(_, window)| window.wants_frame())
-        .map(|(id, window)| {
-            (
-                !window.input_frame_pending(),
-                window.frame_budget_next(),
-                id.to_bits(),
-            )
-        })
-        .collect();
+    let ids: Vec<WindowId> = app.windows.keys().copied().collect();
+    let mut candidates: Vec<(bool, Option<std::time::Instant>, u32)> =
+        Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(window) = app.windows.get(&id) else {
+            continue;
+        };
+        if !window.wants_frame() && !app.window_needs_service(id) {
+            continue;
+        }
+        candidates.push((
+            !window.input_frame_pending(),
+            window.frame_budget_next(),
+            id.to_bits(),
+        ));
+    }
     candidates.sort_unstable();
     let pending = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
     let max = app.max_windows_per_tick();
@@ -255,12 +258,10 @@ pub(crate) fn frame_tick(app: &mut App, force: bool) -> Result<FrameTickReport, 
     for (_, _, bits) in candidates {
         let id = WindowId::from_raw(bits);
         if built >= max {
-            if let Some(window) = app.windows.get_mut(&id)
-                && window.frame_budget_admits(now, force)
-            {
+            if let Some(window) = app.windows.get_mut(&id) {
                 window.note_window_schedule_deferral();
-                deferred += 1;
             }
+            deferred += 1;
             continue;
         }
         match super::frame::frame(app, id, force) {

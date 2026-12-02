@@ -1807,6 +1807,11 @@ impl App {
         animation::animations_running(self, window)
     }
 
+    #[must_use]
+    pub(crate) fn window_needs_service(&self, window: WindowId) -> bool {
+        animation::needs_service(self, window)
+    }
+
     #[cfg(test)]
     pub(crate) fn has_animations(&self) -> bool {
         animation::has_animations(self)

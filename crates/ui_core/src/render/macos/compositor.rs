@@ -61,6 +61,19 @@ fn surface_bytes(size: (u32, u32)) -> u64 {
         .saturating_mul(4)
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+pub(crate) fn target_bytes(surface: (u32, u32), window_target: bool, layer_resident: u64) -> u64 {
+    let persist = crate::render::macos::core::persist_bytes(surface);
+    let drawables = if window_target {
+        surface_bytes(surface).saturating_mul(MAXIMUM_DRAWABLE_COUNT as u64)
+    } else {
+        0
+    };
+    persist
+        .saturating_add(drawables)
+        .saturating_add(layer_resident)
+}
+
 const LAYER_UNIFORM_BYTES: usize = LAYER_UNIFORM_DWORDS as usize * 4;
 
 const PALETTE_BYTES: usize = 16;
@@ -195,15 +208,11 @@ impl GpuRenderer {
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        let persist = crate::render::macos::core::persist_bytes(self.surface);
-        let drawables = if self.window_target {
-            surface_bytes(self.surface).saturating_mul(MAXIMUM_DRAWABLE_COUNT as u64)
-        } else {
-            0
-        };
-        persist
-            .saturating_add(drawables)
-            .saturating_add(self.layer_targets.resident_bytes())
+        target_bytes(
+            self.surface,
+            self.window_target,
+            self.layer_targets.resident_bytes(),
+        )
     }
 
     pub(crate) fn is_fresh(&self) -> bool {
@@ -1834,6 +1843,30 @@ mod tests {
             }
         }
         copy
+    }
+
+    #[test]
+    fn gpu_target_bytes_counts_the_persist_surface_drawables_and_layer_targets() {
+        assert_eq!(
+            super::target_bytes((64, 32), false, 0),
+            64 * 32 * 4,
+            "离屏目标只有 persist 表面"
+        );
+        assert_eq!(
+            super::target_bytes((64, 32), true, 4_096),
+            64 * 32 * 4 + 64 * 32 * 4 * 3 + 4_096,
+            "窗口目标必须计 persist + 最大 drawable 数 × 表面"
+        );
+        assert_eq!(
+            super::target_bytes((0, 0), false, 1),
+            4 + 1,
+            "零尺寸按单像素计（与 persist_bytes 同口径）"
+        );
+        assert_eq!(
+            super::target_bytes((64, 32), true, u64::MAX),
+            u64::MAX,
+            "计数饱和而不是回绕"
+        );
     }
 
     #[test]

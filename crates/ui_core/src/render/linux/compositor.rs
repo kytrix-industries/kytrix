@@ -63,6 +63,19 @@ fn surface_bytes(size: (u32, u32)) -> u64 {
         .saturating_mul(4)
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+pub(crate) fn target_bytes(
+    persist: (u32, u32),
+    swapchain: Option<((u32, u32), u64)>,
+    layer_resident: u64,
+) -> u64 {
+    let mut total = surface_bytes(persist);
+    if let Some((extent, images)) = swapchain {
+        total = total.saturating_add(surface_bytes(extent).saturating_mul(images));
+    }
+    total.saturating_add(layer_resident)
+}
+
 const PALETTE_BYTES: usize = 16;
 
 const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -374,15 +387,16 @@ impl GpuRenderer {
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        let mut total = surface_bytes(self.persist.size);
-        if let Some(swapchain) = self.swapchain.as_ref() {
+        let swapchain = self.swapchain.as_ref().map(|swapchain| {
             let extent = swapchain.extent();
             let images = u64::try_from(swapchain.image_count()).unwrap_or(u64::MAX);
-            total = total.saturating_add(
-                surface_bytes((extent.width, extent.height)).saturating_mul(images),
-            );
-        }
-        total.saturating_add(self.layer_targets.resident_bytes())
+            ((extent.width, extent.height), images)
+        });
+        target_bytes(
+            self.persist.size,
+            swapchain,
+            self.layer_targets.resident_bytes(),
+        )
     }
 
     pub(crate) fn set_clear_color(&mut self, color: [f32; 4]) {
@@ -2786,6 +2800,30 @@ mod tests {
             assert!(rects.push(*rect));
         }
         rects
+    }
+
+    #[test]
+    fn gpu_target_bytes_counts_persist_swapchain_images_and_layer_targets() {
+        assert_eq!(
+            super::target_bytes((64, 32), None, 0),
+            64 * 32 * 4,
+            "无 swapchain 时只计 persist 表面"
+        );
+        assert_eq!(
+            super::target_bytes((64, 32), Some(((128, 64), 3)), 4_096),
+            64 * 32 * 4 + 128 * 64 * 4 * 3 + 4_096,
+            "swapchain 必须按 image_count×extent 计全部在飞镜像"
+        );
+        assert_eq!(
+            super::target_bytes((0, 0), Some(((0, 0), 2)), 1),
+            4 + 4 * 2 + 1,
+            "零尺寸按单像素计（与 surface_bytes 同口径）"
+        );
+        assert_eq!(
+            super::target_bytes((64, 32), Some(((64, 32), u64::MAX)), u64::MAX),
+            u64::MAX,
+            "计数饱和而不是回绕"
+        );
     }
 
     #[test]

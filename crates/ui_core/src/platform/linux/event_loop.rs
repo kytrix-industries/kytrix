@@ -395,6 +395,7 @@ fn sync_windows(
             viewport,
             surface,
             presentation,
+            Arc::clone(dispatcher),
         )?;
         let Some(window) = app.window_mut(id) else {
             continue;

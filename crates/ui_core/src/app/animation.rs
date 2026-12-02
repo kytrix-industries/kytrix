@@ -922,6 +922,19 @@ pub(crate) fn animations_running(app: &App, window: WindowId) -> bool {
     app.animations.iter().any(|slot| slot.window == window)
 }
 
+#[must_use]
+pub(crate) fn needs_service(app: &App, window: WindowId) -> bool {
+    animations_running(app, window)
+        || app
+            .animation_completions
+            .iter()
+            .any(|event| event.id.window() == window)
+        || app
+            .windows
+            .get(&window)
+            .is_some_and(|target| !target.scroll_handoffs().is_empty())
+}
+
 pub(crate) fn has_animations(app: &App) -> bool {
     !app.animations.is_empty()
 }
@@ -1053,7 +1066,8 @@ fn opacity_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<
     if effect == crate::paint::scene::CHUNK_EFFECT_NONE {
         return None;
     }
-    tree.chains().motion_binding(effect)
+    let channel = tree.animated_opacity_at(node.index() as usize);
+    tree.chains().motion_binding(effect, channel)
 }
 
 fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
@@ -1818,6 +1832,43 @@ mod compositor_motion_tests {
     }
 
     #[test]
+    fn the_frame_tick_pump_converges_a_compositor_handoff() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, _sink) = setup();
+        let window = app.window_id();
+        animate_opacity(&mut app, node, 0.25, 80);
+        assert!(drive_until_handoff(&mut app), "必须交棒");
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "合成器必须收敛到完成"
+        );
+        let effect = effect_of(&app, node);
+        let completed = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&completed);
+        app.app_mut().on_animation_complete(move |_, _| {
+            observed.set(observed.get() + 1);
+        });
+        let report = app.app_mut().frame_tick(false).expect("pump tick");
+        assert_eq!(
+            report.built, 1,
+            "交棒收敛必须由 frame_tick 泵出提交帧（不能只按窗口脏位过滤候选）"
+        );
+        assert_eq!(completed.get(), 1, "完成事件必须派发一次");
+        assert!(
+            !app.app().animations_running(window),
+            "收敛后不得残留动画槽"
+        );
+        let tree = app.app().window(window).expect("window").tree();
+        assert!(
+            (tree.chains().palettes().alpha(effect) - 0.25).abs() < 1e-4,
+            "收敛后权威调色板必须停在终值：{}",
+            tree.chains().palettes().alpha(effect)
+        );
+    }
+
+    #[test]
     fn interrupting_a_compositor_track_starts_from_the_reported_value() {
         let _guard = crate::render::windows::device::gpu_test_lock();
         let (mut app, node, _sink) = setup();
@@ -1965,6 +2016,173 @@ mod compositor_motion_tests {
         let clear = crate::test_support::pixels::pixel(&motion_pixels, background.0, background.1);
         assert_ne!(visible, clear, "半透明节点像素必须与背景不同（帧不是空的）");
     }
+    fn styled_box(tree: &mut crate::node::tree::NodeTree, root: NodeId) -> NodeId {
+        NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("node")
+    }
+
+    fn styled_setup(
+        style_alpha: Option<f32>,
+        popup_alpha: Option<f32>,
+    ) -> (TestApp, NodeId, Arc<MotionSink>) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .enable_offscreen_renderer()
+            .expect("offscreen renderer");
+        let sink = Arc::new(MotionSink::default());
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .attach_compositor_sink(sink.clone());
+        let root = app.app().window(window).expect("window").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let node = styled_box(tree, root);
+        if let Some(alpha) = style_alpha {
+            assert!(tree.set_style_patch(
+                node,
+                crate::paint::style::StylePatch {
+                    opacity: Some(alpha),
+                    ..crate::paint::style::StylePatch::default()
+                }
+            ));
+        }
+        if let Some(alpha) = popup_alpha {
+            tree.set_popup_transform(
+                node,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: alpha,
+                    scale: 1.0,
+                    pivot: LogicalPoint::new(px(20.0), px(20.0)),
+                    blocked: false,
+                }),
+            );
+        }
+        let _ = app.drain().expect("warm frame");
+        (app, node, sink)
+    }
+
+    fn styled_reference_pixels(
+        opacity: f32,
+        style_alpha: Option<f32>,
+        popup_alpha: Option<f32>,
+    ) -> crate::test_support::snapshot::SnapshotImage {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let node = styled_box(tree, root);
+        if let Some(alpha) = style_alpha {
+            assert!(tree.set_style_patch(
+                node,
+                crate::paint::style::StylePatch {
+                    opacity: Some(alpha),
+                    ..crate::paint::style::StylePatch::default()
+                }
+            ));
+        }
+        if let Some(alpha) = popup_alpha {
+            tree.set_popup_transform(
+                node,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: alpha,
+                    scale: 1.0,
+                    pivot: LogicalPoint::new(px(20.0), px(20.0)),
+                    blocked: false,
+                }),
+            );
+        }
+        let _ = app.drain().expect("warm reference frame");
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Opacity(opacity),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("settle reference opacity");
+        let _ = app.drain().expect("reference frame");
+        let view = app.app().window(window).expect("window");
+        let surface = view.physical_surface();
+        let scale = view.device_pixel_ratio();
+        crate::test_support::pixels::render_offscreen(app.app(), view, surface, scale, &[])
+            .expect("render reference")
+    }
+
+    fn assert_handoff_pixels_match_reference(
+        app: &mut TestApp,
+        node: NodeId,
+        sink: &Arc<MotionSink>,
+        expected_alpha: f32,
+        style_alpha: Option<f32>,
+        popup_alpha: Option<f32>,
+    ) {
+        let window = app.window_id();
+        assert!(drive_until_handoff(app), "必须交棒");
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "动画必须收敛"
+        );
+        let effect = effect_of(app, node);
+        assert_ne!(effect, CHUNK_EFFECT_NONE, "必须已建立调色板组");
+        let base = sink.chunked().expect("必须有一帧携带节点 chunk");
+        let surface = sink.surface();
+        let palette = sink.palette().expect("动画面必须带调色板");
+        let alpha = palette.alphas()[effect as usize];
+        assert!(
+            (alpha - expected_alpha).abs() < 1e-4,
+            "合成器终值调色板 α 必须保留样式/弹层基础 α（期望 {expected_alpha}，实际 {alpha}）"
+        );
+        let mut payload = base.payload;
+        payload.set_palette(Some(palette));
+        let motion_pixels =
+            crate::test_support::pixels::render_payload(app.app(), surface, &payload)
+                .expect("render compositor frame");
+        let reference_pixels = styled_reference_pixels(0.25, style_alpha, popup_alpha);
+        assert_eq!(
+            motion_pixels.width, reference_pixels.width,
+            "回读尺寸必须一致"
+        );
+        let diff =
+            crate::test_support::pixels::compare_pixels(&motion_pixels, &reference_pixels, &[]);
+        assert_eq!(
+            diff.span, 0,
+            "合成器求值帧与 UI 权威值帧必须逐像素一致（Δ={} @ {:?}）",
+            diff.span, diff.at
+        );
+    }
+
+    #[test]
+    fn compositor_opacity_pixels_keep_a_style_alpha_base() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = styled_setup(Some(0.5), None);
+        animate_opacity(&mut app, node, 0.25, 400);
+        assert_handoff_pixels_match_reference(&mut app, node, &sink, 0.125, Some(0.5), None);
+    }
+
+    #[test]
+    fn compositor_opacity_pixels_keep_a_popup_alpha_base_during_a_fade() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = styled_setup(None, Some(0.5));
+        animate_opacity(&mut app, node, 0.25, 400);
+        assert_handoff_pixels_match_reference(&mut app, node, &sink, 0.125, None, Some(0.5));
+    }
+
     fn nested_tree(app: &mut TestApp) -> (NodeId, NodeId) {
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();

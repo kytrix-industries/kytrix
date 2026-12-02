@@ -445,6 +445,8 @@ impl WindowRenderer {
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
         });
         let worker = Arc::clone(&shared);
@@ -623,6 +625,7 @@ impl Drop for PanicGuard {
     fn drop(&mut self) {
         if self.armed && std::thread::panicking() {
             self.shared.publish_panic();
+            self.shared.notify_ui();
         }
     }
 }
@@ -642,6 +645,8 @@ struct Shared {
     ready: AtomicBool,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: AtomicU64,
+    #[cfg(test)]
+    notify_ui_calls: AtomicU64,
     flips: Mutex<VecDeque<(FrameIndex, PresentFlip)>>,
 }
 
@@ -870,6 +875,8 @@ impl Shared {
     }
 
     fn notify_ui(&self) {
+        #[cfg(test)]
+        self.notify_ui_calls.fetch_add(1, Ordering::AcqRel);
         let posted = unsafe {
             PostMessageW(
                 Some(HWND(self.hwnd as *mut core::ffi::c_void)),
@@ -932,6 +939,11 @@ impl Shared {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.target_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn notify_ui_calls(&self) -> u64 {
+        self.notify_ui_calls.load(Ordering::Acquire)
     }
 
     fn shutdown_requested(&self) -> bool {
@@ -1297,6 +1309,7 @@ fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
     }
     drop(renderer.take());
     shared.mark_terminated();
+    shared.notify_ui();
     guard.disarm();
 }
 
@@ -1952,6 +1965,8 @@ mod tests {
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
         })
     }
@@ -2147,6 +2162,41 @@ mod tests {
         assert!(
             !shared.shutdown_requested(),
             "a panic only terminates the thread, it does not fake a shutdown"
+        );
+    }
+
+    #[test]
+    fn a_panicking_gpu_thread_wakes_the_ui() {
+        let shared = test_shared();
+        let worker = Arc::clone(&shared);
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PanicGuard::new(worker);
+            panic!("injected gpu thread panic");
+        }));
+        std::panic::set_hook(hook);
+        assert!(panicked.is_err(), "the guard must run during unwinding");
+        assert_eq!(
+            shared.notify_ui_calls(),
+            1,
+            "worker panic must notify the UI exactly once"
+        );
+        assert!(
+            shared.take_error().is_some(),
+            "panic error must stay visible to the next UI poll"
+        );
+    }
+
+    #[test]
+    fn a_terminated_gpu_worker_wakes_the_ui() {
+        let shared = test_shared();
+        shared.mark_terminated();
+        shared.notify_ui();
+        assert_eq!(
+            shared.notify_ui_calls(),
+            1,
+            "fatal/device-lost teardown must notify the UI"
         );
     }
 
