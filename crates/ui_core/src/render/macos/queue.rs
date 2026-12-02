@@ -10,7 +10,9 @@ use std::{
 use block2::RcBlock;
 use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice};
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use objc2_metal::MTLCommandBufferStatus;
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice};
 
 use crate::{
     error::EngineError,

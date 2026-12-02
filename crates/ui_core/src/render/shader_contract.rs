@@ -1330,7 +1330,7 @@ const REGISTERED_STORAGE_BUFFERS: [&str; 5] = [
 ];
 
 #[cfg(test)]
-const HLSL_STORAGE_BUFFERS: [&str; 1] = ["effect_alpha"];
+const ALPHA_TABLE_STORAGE_BUFFERS: [&str; 1] = ["effect_alpha"];
 
 #[cfg(test)]
 fn hlsl_storage_buffers(
@@ -1495,8 +1495,8 @@ fn storage_buffers(source: &ShaderSource) -> Result<Vec<String>, String> {
         }
     }
     let extension: &[&str] = match source.language {
-        Language::Hlsl => &HLSL_STORAGE_BUFFERS,
-        Language::Metal | Language::Glsl => &[],
+        Language::Hlsl | Language::Metal => &ALPHA_TABLE_STORAGE_BUFFERS,
+        Language::Glsl => &[],
     };
     for required in extension {
         if !names.iter().any(|name| name == required) {

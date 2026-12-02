@@ -41,6 +41,7 @@ use crate::{
             device::{Device, GpuObject, init_error, on_gpu_thread},
             geometry::GeometryRegistry,
             layer::LayerTargets,
+            motion::{MotionInputs, MotionPipeline},
             pipeline::{BlendMode, PipelineSet},
             present,
             queue::{InFlight, Queue},
@@ -51,7 +52,7 @@ use crate::{
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
-    window::FrameIndex,
+    window::{FrameIndex, WindowId},
 };
 
 const ROOT_UNIFORM_BYTES: usize = 112;
@@ -100,6 +101,7 @@ pub(crate) struct GpuRenderer {
     scale: f32,
     geometry: GeometryRegistry,
     layer_targets: LayerTargets,
+    motion: MotionPipeline,
     palette: Option<Arc<Palettes>>,
     layer_ops: Option<Arc<[LayerOp]>>,
     fresh: bool,
@@ -111,6 +113,8 @@ pub(crate) struct GpuRenderer {
     observed_timings: Option<GpuTimings>,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
+    #[cfg(test)]
+    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
 }
 
 unsafe impl Send for GpuRenderer {}
@@ -148,6 +152,7 @@ impl GpuRenderer {
     ) -> Result<Self, EngineError> {
         let size = (size.0.max(1), size.1.max(1));
         let queue = Queue::new(&device, in_flight)?;
+        let motion = MotionPipeline::new(core.motion_kernel()?);
         let mut device = device;
         let atlas = AtlasTextures::new(&mut device)?;
         let persist_lease = PersistLease::new(Arc::clone(&core), size)?;
@@ -170,6 +175,7 @@ impl GpuRenderer {
             scale: 1.0,
             geometry: GeometryRegistry::new(),
             layer_targets: LayerTargets::new(),
+            motion,
             palette: None,
             layer_ops: None,
             pending_slot: None,
@@ -182,6 +188,8 @@ impl GpuRenderer {
             observed_timings: None,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
+            #[cfg(test)]
+            pending_motion_report: None,
         })
     }
 
@@ -324,6 +332,11 @@ impl GpuRenderer {
         {
             timings.push(sample);
         }
+        #[cfg(test)]
+        {
+            self.pending_motion_report = self.motion.read_report(slot.index);
+            self.motion.take_window(slot.index);
+        }
         let present_started = Instant::now();
         self.fresh = false;
         frame.presented();
@@ -384,6 +397,27 @@ impl GpuRenderer {
             .on_completed(index, sequence, buffer, &mut self.device))
     }
 
+    pub(crate) fn read_motion_report(
+        &mut self,
+        slot: usize,
+    ) -> Option<(WindowId, crate::render::motion_gpu::GpuMotionReport)> {
+        let report = self.motion.read_report(slot)?;
+        let window = self.motion.take_window(slot);
+        window.map(|window| (window, report))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn motion_counters(&self) -> (u64, u64) {
+        self.motion.counters()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_motion_report(
+        &mut self,
+    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
+        self.pending_motion_report.take()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn readback(&mut self) -> Result<ReadbackImage, EngineError> {
         self.debug_assert_gpu_thread("readback");
@@ -406,6 +440,22 @@ impl GpuRenderer {
         let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
         payload.set_palette(palette);
         payload.set_layers(layers);
+        let mut timings = FrameTimings::new();
+        let mut frame = FramePlan::new(Plan::Full, true);
+        self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
+        self.readback()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_motion_snapshot(
+        &mut self,
+        buffer: &InstanceBuffer,
+        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        motion: std::sync::Arc<crate::render::motion_gpu::MotionFrameData>,
+    ) -> Result<ReadbackImage, EngineError> {
+        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        payload.set_palette(palette);
+        payload.set_motion(Some(motion));
         let mut timings = FrameTimings::new();
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
@@ -479,6 +529,35 @@ impl GpuRenderer {
             cpu_ns: elapsed_ns(frame_started),
             gpu_ns: 0,
         });
+        let mut motion_retired: Vec<GpuResourceHandle> = Vec::new();
+        let motion_binding = match payload.motion() {
+            Some(motion) => {
+                let base_palette = self.upload.slot(slot.index).palette();
+                let base_alpha = self.upload.slot(slot.index).alpha();
+                let base_palette_count = payload
+                    .palette()
+                    .map_or(0, |palette| palette.device_transforms().len() as u32);
+                let base_alpha_count = payload
+                    .palette()
+                    .map_or(0, |palette| palette.alpha_table_len());
+                let inputs = MotionInputs {
+                    data: motion,
+                    base_palette,
+                    base_palette_count,
+                    base_alpha,
+                    base_alpha_count,
+                    palette_epoch: payload.palette().map(|palette| palette.epoch()),
+                };
+                Some(self.motion.prepare(
+                    &mut self.device,
+                    &command,
+                    slot,
+                    inputs,
+                    &mut motion_retired,
+                )?)
+            }
+            None => None,
+        };
 
         let mut full = frame.is_full();
         let mut draw_calls = 0u32;
@@ -548,12 +627,21 @@ impl GpuRenderer {
             let instances = self.upload.slot(slot.index).instances.clone();
             let solid_bytes = self.mirror.instances().bytes();
             let run_bytes = self.mirror.runs().bytes();
+            let (palette_buffer, alpha_buffer) = match &motion_binding {
+                Some(binding) => (&*binding.palette, &*binding.alpha),
+                None => (
+                    self.upload.slot(slot.index).palette(),
+                    self.upload.slot(slot.index).alpha(),
+                ),
+            };
             let bindings = PassBindings {
                 pipeline: self
                     .pipeline
                     .as_ref()
                     .expect("ensure_pipeline must run before recording a frame"),
                 slot: self.upload.slot(slot.index),
+                palette: palette_buffer,
+                alpha: alpha_buffer,
                 atlas: &self.atlas,
                 sampler: self.core.sampler(),
             };
@@ -645,6 +733,9 @@ impl GpuRenderer {
         draw_calls = draw_calls.saturating_add(layer_content_draws);
         self.geometry.retain_recent(&mut geometry_retired);
         for handle in geometry_retired {
+            self.queue.retire(slot.signal_value, handle);
+        }
+        for handle in motion_retired {
             self.queue.retire(slot.signal_value, handle);
         }
         let mut blit_metrics = None;
@@ -776,6 +867,8 @@ impl GpuRenderer {
 struct PassBindings<'a> {
     pipeline: &'a PipelineSet,
     slot: &'a UploadSlot,
+    palette: &'a ProtocolObject<dyn MTLBuffer>,
+    alpha: &'a ProtocolObject<dyn MTLBuffer>,
     atlas: &'a AtlasTextures,
     sampler: &'a ProtocolObject<dyn objc2_metal::MTLSamplerState>,
 }
@@ -802,6 +895,9 @@ fn bind(
         encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.runs), 0, 3);
         encoder.setVertexBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
         encoder.setFragmentBuffer_offset_atIndex(Some(&buffers.quads), 0, 4);
+        encoder.setVertexBuffer_offset_atIndex(Some(bindings.palette), 0, 5);
+        encoder.setVertexBuffer_offset_atIndex(Some(bindings.alpha), 0, 9);
+        encoder.setFragmentBuffer_offset_atIndex(Some(bindings.alpha), 0, 9);
         encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::Glyph)), 0);
         encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::Image)), 1);
         encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::ColorGlyph)), 2);
@@ -1033,11 +1129,19 @@ struct UploadSlot {
     palette_handle: GpuResourceHandle,
     palette_capacity: u32,
     palette_epoch: u32,
+    alpha: Retained<ProtocolObject<dyn MTLBuffer>>,
+    alpha_handle: GpuResourceHandle,
+    alpha_capacity: u32,
+    alpha_epoch: u32,
 }
 
 impl UploadSlot {
-    fn palette(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
+    fn palette(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.palette
+    }
+
+    fn alpha(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.alpha
     }
 }
 
@@ -1055,6 +1159,9 @@ impl UploadArena {
             let quad_handle = device.allocate(GpuObject::Buffer(quads.clone()));
             let palette = create_upload(device, 64 * PALETTE_BYTES as u64)?;
             let palette_handle = device.allocate(GpuObject::Buffer(palette.clone()));
+            let alpha = create_upload(device, 64 * PALETTE_BYTES as u64)?;
+            let alpha_handle = device.allocate(GpuObject::Buffer(alpha.clone()));
+            write_upload(&alpha, bytemuck::cast_slice(&[[1.0f32; 4]; 64]));
             slots.push(UploadSlot {
                 instances,
                 instance_handle,
@@ -1072,6 +1179,10 @@ impl UploadArena {
                 palette_handle,
                 palette_capacity: 64,
                 palette_epoch: u32::MAX,
+                alpha,
+                alpha_handle,
+                alpha_capacity: 64,
+                alpha_epoch: u32::MAX,
             });
         }
         Ok(Self { slots })
@@ -1151,6 +1262,18 @@ impl UploadArena {
             self.slots[slot].palette_epoch = u32::MAX;
             queue.retire(sequence, old);
         }
+        let alpha_count = palette.map_or(0, |palette| palette.alpha_table_len());
+        if alpha_count > self.slots[slot].alpha_capacity {
+            let capacity = alpha_count.next_power_of_two().max(64);
+            let buffer = create_upload(device, u64::from(capacity) * PALETTE_BYTES as u64)?;
+            let handle = device.allocate(GpuObject::Buffer(buffer.clone()));
+            let old = self.slots[slot].alpha_handle;
+            self.slots[slot].alpha = buffer;
+            self.slots[slot].alpha_handle = handle;
+            self.slots[slot].alpha_capacity = capacity;
+            self.slots[slot].alpha_epoch = u32::MAX;
+            queue.retire(sequence, old);
+        }
         mirror.prepare(slot, payload);
         #[cfg(feature = "perf-probe")]
         let uploaded = {
@@ -1182,6 +1305,33 @@ impl UploadArena {
                     self.slots[slot].palette.contents().as_ptr().cast::<u8>(),
                     PALETTE_BYTES,
                 );
+            }
+        }
+        match palette {
+            Some(palette) => {
+                if self.slots[slot].alpha_epoch != palette.epoch() {
+                    let destination = self.slots[slot].alpha.contents().as_ptr().cast::<u8>();
+                    for index in 0..alpha_count {
+                        let entry = palette.alpha_table_entry(index);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                entry.as_ptr().cast::<u8>(),
+                                destination.add(index as usize * PALETTE_BYTES),
+                                PALETTE_BYTES,
+                            );
+                        }
+                    }
+                    self.slots[slot].alpha_epoch = palette.epoch();
+                }
+            }
+            None => {
+                if self.slots[slot].alpha_epoch != u32::MAX {
+                    write_upload(
+                        &self.slots[slot].alpha,
+                        bytemuck::cast_slice(&[[1.0f32; 4]; 64]),
+                    );
+                    self.slots[slot].alpha_epoch = u32::MAX;
+                }
             }
         }
         mirror.finish(slot);
@@ -1249,7 +1399,7 @@ fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
 fn draw_ops(
     encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     instances: &Retained<ProtocolObject<dyn MTLBuffer>>,
-    transform_palette: &Retained<ProtocolObject<dyn MTLBuffer>>,
+    transform_palette: &ProtocolObject<dyn MTLBuffer>,
     payload: &FramePayload,
     instance_count: u32,
     scissor: [i32; 4],
@@ -1303,14 +1453,11 @@ fn draw_ops(
         {
             continue;
         }
-        let alpha = match view.scope {
-            DrawScope::Layer(_) => {
-                palette.map_or(1.0, |palette| palette.content_alpha(op.effect()))
-            }
-            DrawScope::All | DrawScope::Unlayered => {
-                palette.map_or(1.0, |palette| palette.alpha(op.effect()))
-            }
+        let alpha_index = match op.effect() {
+            crate::paint::scene::CHUNK_EFFECT_NONE => 0,
+            effect => effect.saturating_add(1),
         };
+        let alpha_content = matches!(view.scope, DrawScope::Layer(_));
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -1331,7 +1478,7 @@ fn draw_ops(
                 let uniform = root
                     .with_instance_base(start)
                     .with_scroll(scroll_offset)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
@@ -1396,7 +1543,7 @@ fn draw_ops(
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
                     .with_scroll(scroll_offset)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
@@ -1468,8 +1615,8 @@ fn draw_ops(
                     DrawScope::Layer(_) => root.with_scroll(view.offset),
                     DrawScope::All | DrawScope::Unlayered => root,
                 };
-                let uniform =
-                    geometry_root(layer_frame, draw, clip_index, clip_rect).with_alpha(alpha);
+                let uniform = geometry_root(layer_frame, draw, clip_index, clip_rect)
+                    .with_palette_alpha(alpha_index, alpha_content);
                 debug_assert_eq!(args.base_vertex, 0, "Metal 没有 base vertex 参数");
                 let index_offset = args.first_index as usize * entry.index_type().size() as usize;
                 let index_count = args.count as usize;
@@ -1593,7 +1740,7 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
                 draws = draws.saturating_add(draw_ops(
                     &encoder,
                     instances,
-                    bindings.slot.palette(),
+                    bindings.palette,
                     payload,
                     instance_count,
                     scissor,
@@ -1630,7 +1777,7 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
             draws = draws.saturating_add(draw_ops(
                 &encoder,
                 instances,
-                bindings.slot.palette(),
+                bindings.palette,
                 payload,
                 instance_count,
                 scissor,
@@ -1694,7 +1841,7 @@ fn draw_scene(
                 draws = draws.saturating_add(draw_ops(
                     pass.encoder,
                     pass.instances,
-                    pass.bindings.slot.palette(),
+                    pass.bindings.palette,
                     pass.payload,
                     pass.instance_count,
                     scissor,
@@ -1737,7 +1884,7 @@ fn draw_scene(
         draws = draws.saturating_add(draw_ops(
             pass.encoder,
             pass.instances,
-            pass.bindings.slot.palette(),
+            pass.bindings.palette,
             pass.payload,
             pass.instance_count,
             scissor,

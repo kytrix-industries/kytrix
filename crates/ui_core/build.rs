@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 33] = [
+const SOURCES: [&str; 34] = [
     "common.hlsl",
     "layer.metal",
     "layer.vert.glsl",
@@ -13,6 +13,7 @@ const SOURCES: [&str; 33] = [
     "layer.hlsl",
     "geometry.hlsl",
     "motion.hlsl",
+    "motion.metal",
     "common.metal",
     "quad.metal",
     "geometry.metal",
@@ -102,7 +103,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 30] = [
+const CONTRACT_ANCHORS: [&str; 33] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -133,9 +134,12 @@ const CONTRACT_ANCHORS: [&str; 30] = [
     "bytes_px(clip 插值器) = 8 + 48 = 56",
     "text run 插值器 PSO",
     "bytes_px(text run 插值器) = 16 + 48 = 64",
+    "motion.metallib",
+    "device const float4* effect_alpha [[buffer(9)]]",
+    "256 + 32 × track_count",
 ];
 
-const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 16] = [
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 20] = [
     ("layer.metal", "return apply_gamma(texel * layer.params.x);"),
     (
         "layer.frag.glsl",
@@ -146,10 +150,32 @@ const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 16] = [
     ("layer.hlsl", "cbuffer Layer : register(b1)"),
     ("layer.hlsl", "return apply_gamma(texel * layer.params.x);"),
     ("geometry.hlsl", "o.alpha = draw.clip.w * palette_alpha();"),
-    ("quad.metal", "o.alpha = root.draw.clip.w;"),
+    (
+        "quad.metal",
+        "o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);",
+    ),
     ("quad.metal", "float  alpha [[flat]];"),
     ("quad.metal", "return apply_gamma(color * in.alpha);"),
-    ("geometry.metal", "o.alpha = root.draw.clip.w;"),
+    (
+        "geometry.metal",
+        "o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);",
+    ),
+    (
+        "common.hlsl",
+        "StructuredBuffer<float4> effect_alpha : register(t9);",
+    ),
+    (
+        "common.metal",
+        "inline float palette_alpha(device const float4* effect_alpha",
+    ),
+    (
+        "quad.metal",
+        "device const float4* effect_alpha [[buffer(9)]]",
+    ),
+    (
+        "geometry.metal",
+        "device const float4* effect_alpha [[buffer(9)]]",
+    ),
     ("quad.vert.glsl", "v_alpha = root.draw.clip.w;"),
     (
         "quad.frag.glsl",
@@ -284,10 +310,11 @@ const VULKAN_ENTRIES: [(&str, &str); 22] = [
     ),
 ];
 
-const METAL_LIBS: [(&str, &str); 3] = [
+const METAL_LIBS: [(&str, &str); 4] = [
     ("quad.metal", "quad.metallib"),
     ("geometry.metal", "geometry.metallib"),
     ("layer.metal", "layer.metallib"),
+    ("motion.metal", "motion.metallib"),
 ];
 
 const MANIFEST_RC: &str = "src/platform/windows/ui_core_manifest.rc";

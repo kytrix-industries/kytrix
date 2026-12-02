@@ -100,6 +100,11 @@ inline float4 primitive_transform(GpuPrimitive p, device const float4* transform
     return transform_palette[uint(p.params1.y)];
 }
 
+inline float palette_alpha(device const float4* effect_alpha, constant RootUniform& root) {
+    float4 entry = effect_alpha[uint(root.draw.translation.z)];
+    return lerp(entry.x, entry.y, root.draw.translation.w);
+}
+
 inline float2 apply_transform(float2 local_px, float4 transform) {
     return local_px * transform.zw + transform.xy;
 }

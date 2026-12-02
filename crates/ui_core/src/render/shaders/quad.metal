@@ -12,7 +12,8 @@ vertex QuadVsOut vs_main(uint vertex_id [[vertex_id]],
                          uint instance_id [[instance_id]],
                          device const GpuPrimitive* instances [[buffer(0)]],
                          constant RootUniform& root [[buffer(2)]],
-                         device const float4* transform_palette [[buffer(5)]]) {
+                         device const float4* transform_palette [[buffer(5)]],
+                         device const float4* effect_alpha [[buffer(9)]]) {
     uint base = uint(root.draw.clip.y);
     uint instance = instance_id + base;
     GpuPrimitive p = instances[instance];
@@ -42,7 +43,7 @@ vertex QuadVsOut vs_main(uint vertex_id [[vertex_id]],
     o.local_px = world_px - center;
     o.uv = mix(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
@@ -133,7 +134,8 @@ vertex SolidVsOut vs_quad_solid(uint vertex_id [[vertex_id]],
                                 uint instance_id [[instance_id]],
                                 device const GpuPrimitive* instances [[buffer(0)]],
                                 constant RootUniform& root [[buffer(2)]],
-                                device const float4* transform_palette [[buffer(5)]]) {
+                                device const float4* transform_palette [[buffer(5)]],
+                                device const float4* effect_alpha [[buffer(9)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -152,7 +154,7 @@ vertex SolidVsOut vs_quad_solid(uint vertex_id [[vertex_id]],
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.color = p.color0;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
@@ -177,7 +179,8 @@ vertex RoundedVsOut vs_quad_rounded(uint vertex_id [[vertex_id]],
                                     uint instance_id [[instance_id]],
                                     device const GpuPrimitive* instances [[buffer(0)]],
                                     constant RootUniform& root [[buffer(2)]],
-                                    device const float4* transform_palette [[buffer(5)]]) {
+                                    device const float4* transform_palette [[buffer(5)]],
+                                    device const float4* effect_alpha [[buffer(9)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -199,7 +202,7 @@ vertex RoundedVsOut vs_quad_rounded(uint vertex_id [[vertex_id]],
     o.border = p.params0.x;
     o.color0 = p.color0;
     o.color1 = p.color1;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
@@ -232,7 +235,8 @@ vertex ShadowVsOut vs_quad_shadow(uint vertex_id [[vertex_id]],
                                   uint instance_id [[instance_id]],
                                   device const GpuPrimitive* instances [[buffer(0)]],
                                   constant RootUniform& root [[buffer(2)]],
-                                  device const float4* transform_palette [[buffer(5)]]) {
+                                  device const float4* transform_palette [[buffer(5)]],
+                                  device const float4* effect_alpha [[buffer(9)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -253,7 +257,7 @@ vertex ShadowVsOut vs_quad_shadow(uint vertex_id [[vertex_id]],
     o.radii = p.corner_radius;
     o.blur = p.params0.y;
     o.color = p.color0;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
@@ -279,7 +283,8 @@ vertex ClipVsOut vs_quad_clip_interp(uint vertex_id [[vertex_id]],
                                      uint instance_id [[instance_id]],
                                      device const GpuPrimitive* instances [[buffer(0)]],
                                      constant RootUniform& root [[buffer(2)]],
-                                     device const float4* transform_palette [[buffer(5)]]) {
+                                     device const float4* transform_palette [[buffer(5)]],
+                                     device const float4* effect_alpha [[buffer(9)]]) {
     uint base = uint(root.draw.clip.y);
     GpuPrimitive p = instances[instance_id + base];
 
@@ -310,7 +315,7 @@ vertex ClipVsOut vs_quad_clip_interp(uint vertex_id [[vertex_id]],
     o.color0 = p.color0;
     o.color1 = p.color1;
     o.clip_index = uint(p.params1.x);
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
@@ -343,7 +348,8 @@ struct RunVsOut {
 vertex RunVsOut vs_run(uint vertex_id [[vertex_id]],
                        device const GpuGlyphRun* glyph_runs [[buffer(3)]],
                        device const GpuGlyphQuad* glyph_quads [[buffer(4)]],
-                       constant RootUniform& root [[buffer(2)]]) {
+                       constant RootUniform& root [[buffer(2)]],
+                       device const float4* effect_alpha [[buffer(9)]]) {
     uint run_index = uint(root.draw.clip.y);
     GpuGlyphRun run = glyph_runs[run_index];
     uint run_clip_index = run.meta.x & 0xFFFFu;
@@ -379,7 +385,7 @@ vertex RunVsOut vs_run(uint vertex_id [[vertex_id]],
     o.uv = mix(quad.uv_lo, quad.uv_hi, uv_t);
     o.run = run_index;
     o.quad_index = quad_index;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
@@ -424,7 +430,8 @@ struct RunInterpVsOut {
 vertex RunInterpVsOut vs_run_interp(uint vertex_id [[vertex_id]],
                                     device const GpuGlyphRun* glyph_runs [[buffer(3)]],
                                     device const GpuGlyphQuad* glyph_quads [[buffer(4)]],
-                                    constant RootUniform& root [[buffer(2)]]) {
+                                    constant RootUniform& root [[buffer(2)]],
+                                    device const float4* effect_alpha [[buffer(9)]]) {
     uint run_index = uint(root.draw.clip.y);
     GpuGlyphRun run = glyph_runs[run_index];
     uint run_clip_index = run.meta.x & 0xFFFFu;
@@ -462,7 +469,7 @@ vertex RunInterpVsOut vs_run_interp(uint vertex_id [[vertex_id]],
     o.color = float4(run.color_lo, run.color_hi);
     o.page_color = quad.page | (quad.color << 8);
     o.clip_index = run_clip_index;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 

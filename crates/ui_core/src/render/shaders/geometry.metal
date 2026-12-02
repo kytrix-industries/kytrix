@@ -20,24 +20,27 @@ struct GeomVsInTextured {
 
 
 inline GeomVsOut geometry_vertex(float2 local, float2 uv, float coverage,
-                                 constant RootUniform& root) {
+                                 constant RootUniform& root,
+                                 device const float4* effect_alpha) {
     GeomVsOut o;
     o.world_px = geometry_world(local, root);
     o.position = float4(to_ndc(o.world_px + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.uv = uv;
     o.coverage = coverage * root.frame.params.x;
-    o.alpha = root.draw.clip.w;
+    o.alpha = root.draw.clip.w * palette_alpha(effect_alpha, root);
     return o;
 }
 
 vertex GeomVsOut vs_ui(GeomVsInUi in [[stage_in]],
-                       constant RootUniform& root [[buffer(2)]]) {
-    return geometry_vertex(in.position, float2(0.0, 0.0), in.coverage, root);
+                       constant RootUniform& root [[buffer(2)]],
+                       device const float4* effect_alpha [[buffer(9)]]) {
+    return geometry_vertex(in.position, float2(0.0, 0.0), in.coverage, root, effect_alpha);
 }
 
 vertex GeomVsOut vs_textured(GeomVsInTextured in [[stage_in]],
-                             constant RootUniform& root [[buffer(2)]]) {
-    return geometry_vertex(in.position, in.uv, KYTRIX_AA_INSIDE, root);
+                             constant RootUniform& root [[buffer(2)]],
+                             device const float4* effect_alpha [[buffer(9)]]) {
+    return geometry_vertex(in.position, in.uv, KYTRIX_AA_INSIDE, root, effect_alpha);
 }
 
 fragment float4 ps_ui(GeomVsOut in [[stage_in]],

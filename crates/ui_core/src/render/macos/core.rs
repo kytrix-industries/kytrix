@@ -10,8 +10,9 @@ use std::{
 use ahash::RandomState;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLDevice, MTLPixelFormat, MTLRenderPipelineState, MTLSamplerAddressMode, MTLSamplerDescriptor,
-    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
+    MTLComputePipelineState, MTLDevice, MTLPixelFormat, MTLRenderPipelineState,
+    MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
+    MTLSamplerState,
 };
 use smol_str::SmolStr;
 
@@ -19,7 +20,9 @@ use crate::{
     error::EngineError,
     render::macos::{
         device::{D8_REQUIRED, GpuCaps, init_error},
-        pipeline::{BlendMode, PipelineKey, PipelineSet, ShaderSet, build_pipeline},
+        pipeline::{
+            BlendMode, PipelineKey, PipelineSet, ShaderSet, build_motion_pipeline, build_pipeline,
+        },
     },
 };
 
@@ -118,6 +121,7 @@ pub(crate) struct GpuCore {
     shaders: OnceLock<ShaderSet>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     pipelines: Mutex<PipelineCache>,
+    motion_kernel: OnceLock<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     persist_bytes: AtomicU64,
 }
 
@@ -153,6 +157,7 @@ impl GpuCore {
             shaders: OnceLock::new(),
             sampler,
             pipelines: Mutex::new(PipelineCache::new()),
+            motion_kernel: OnceLock::new(),
             persist_bytes: AtomicU64::new(0),
         })
     }
@@ -196,6 +201,22 @@ impl GpuCore {
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, EngineError> {
         let shaders = self.shaders()?;
         build_pipeline(self.device(), shaders, key)
+    }
+
+    pub(crate) fn motion_kernel(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, EngineError> {
+        if let Some(kernel) = self.motion_kernel.get() {
+            return Ok(kernel.clone());
+        }
+        let shaders = self.shaders()?;
+        let built = build_motion_pipeline(self.device(), shaders)?;
+        let _ = self.motion_kernel.set(built);
+        Ok(self
+            .motion_kernel
+            .get()
+            .expect("the motion compute pipeline was set above")
+            .clone())
     }
 
     fn shaders(&self) -> Result<&ShaderSet, EngineError> {

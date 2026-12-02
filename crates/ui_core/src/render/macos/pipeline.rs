@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLDevice, MTLFunction, MTLLibrary,
-    MTLPixelFormat, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLVertexDescriptor,
-    MTLVertexFormat, MTLVertexStepFunction,
+    MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask, MTLComputePipelineState, MTLDevice,
+    MTLFunction, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLVertexDescriptor, MTLVertexFormat, MTLVertexStepFunction,
 };
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
 const QUAD_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/quad.metallib");
 const GEOMETRY_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/geometry.metallib");
 const LAYER_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/layer.metallib");
+const MOTION_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/motion.metallib");
 
 const SKIPPED: &[u8] = b"KYTRIX-SHADER-SKIPPED";
 
@@ -29,6 +30,7 @@ pub(crate) struct ShaderSet {
     quad: Retained<ProtocolObject<dyn MTLLibrary>>,
     geometry: Retained<ProtocolObject<dyn MTLLibrary>>,
     layer: Retained<ProtocolObject<dyn MTLLibrary>>,
+    motion: Retained<ProtocolObject<dyn MTLLibrary>>,
 }
 
 impl ShaderSet {
@@ -48,10 +50,16 @@ impl ShaderSet {
             LAYER_METALLIB,
             include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.metallib")),
         )?;
+        let motion = load_library(
+            device,
+            MOTION_METALLIB,
+            include_bytes!(concat!(env!("OUT_DIR"), "/shaders/motion.metallib")),
+        )?;
         Ok(Self {
             quad,
             geometry,
             layer,
+            motion,
         })
     }
 
@@ -66,6 +74,12 @@ impl ShaderSet {
                 target: "metallib",
                 path: PathBuf::from(format!("{path}#{name}")),
             })
+    }
+
+    pub(crate) fn motion_kernel(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, EngineError> {
+        Self::function(&self.motion, "cs_main", MOTION_METALLIB)
     }
 }
 
@@ -425,6 +439,21 @@ pub(crate) fn build_pipeline(
         .map_err(|error| {
             init_error(
                 "newRenderPipelineState",
+                error.localizedDescription().to_string(),
+            )
+        })
+}
+
+pub(crate) fn build_motion_pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    shaders: &ShaderSet,
+) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, EngineError> {
+    let kernel = shaders.motion_kernel()?;
+    device
+        .newComputePipelineStateWithFunction_error(&kernel)
+        .map_err(|error| {
+            init_error(
+                "newComputePipelineState(motion)",
                 error.localizedDescription().to_string(),
             )
         })
