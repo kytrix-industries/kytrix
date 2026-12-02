@@ -12,7 +12,7 @@ use ui_core::{
         reference_raster::{ReferenceError, capture, capture_app, reference},
         snapshot::{
             ReferenceCoverage, SnapshotCase, SnapshotError, SnapshotImage, SnapshotScene,
-            SnapshotTheme, gpu_guard, gpu_pixel_exempt,
+            SnapshotTheme, Tolerance, gpu_guard, gpu_pixel_exempt,
         },
     },
     window::WindowOptions,
@@ -27,20 +27,27 @@ fn case(scene: SnapshotScene, theme: SnapshotTheme, scale: f32) -> SnapshotCase 
     }
 }
 
+const PARITY_MATRIX: &[(SnapshotScene, SnapshotTheme, f32)] = &[
+    (SnapshotScene::Shapes, SnapshotTheme::Light, 1.0),
+    (SnapshotScene::Shapes, SnapshotTheme::Dark, 1.0),
+    (SnapshotScene::Shapes, SnapshotTheme::Light, 1.25),
+    (SnapshotScene::Shapes, SnapshotTheme::Dark, 1.25),
+    (SnapshotScene::Shapes, SnapshotTheme::Light, 2.0),
+    (SnapshotScene::Shapes, SnapshotTheme::Dark, 2.0),
+    (SnapshotScene::Colors, SnapshotTheme::Light, 1.0),
+    (SnapshotScene::Colors, SnapshotTheme::Dark, 1.0),
+    (SnapshotScene::Shadow, SnapshotTheme::Light, 1.0),
+    (SnapshotScene::Clip, SnapshotTheme::Light, 1.0),
+    (SnapshotScene::ClipSubpixel, SnapshotTheme::Light, 1.0),
+];
+
+const SHADOW_DPR_125_EXCLUSION: &str = "AD-076: Windows shadow at DPR 1.25 reaches 2 LSB on 2 px (analytic CPU erf vs GPU exp), so it stays out of the <=1 LSB parity matrix; the CPU reference still covers it here and the general tolerance is not widened";
+
 fn covered_cases() -> Vec<SnapshotCase> {
-    let mut cases = Vec::new();
-    for scale in [1.0, 1.25, 2.0] {
-        for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
-            cases.push(case(SnapshotScene::Shapes, theme, scale));
-        }
-    }
-    for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
-        cases.push(case(SnapshotScene::Colors, theme, 1.0));
-    }
-    cases.push(case(SnapshotScene::Shadow, SnapshotTheme::Light, 1.0));
-    cases.push(case(SnapshotScene::Clip, SnapshotTheme::Light, 1.0));
-    cases.push(case(SnapshotScene::ClipSubpixel, SnapshotTheme::Light, 1.0));
-    cases
+    PARITY_MATRIX
+        .iter()
+        .map(|(scene, theme, scale)| case(*scene, *theme, *scale))
+        .collect()
 }
 
 fn gpu_is_absent(error: &ReferenceError) -> bool {
@@ -277,6 +284,109 @@ fn reference_stats_cover_quad_shadow_and_clip_classes() {
         subpixel.stats.max_clip_depth, 1,
         "clip subpixel must exercise the single precomposed item path: {:?}",
         subpixel.stats
+    );
+}
+
+#[test]
+fn the_parity_matrix_is_declared_and_every_case_covers_its_classes() {
+    assert_eq!(
+        PARITY_MATRIX.len(),
+        11,
+        "parity matrix size is part of the gate"
+    );
+    let mut names: Vec<String> = covered_cases()
+        .iter()
+        .map(|case| case.golden_name().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        PARITY_MATRIX.len(),
+        "matrix cases must be unique"
+    );
+    for (scene, theme, scale) in PARITY_MATRIX {
+        assert_eq!(
+            scene.reference_coverage(),
+            ReferenceCoverage::Covered,
+            "{} must stay covered",
+            scene.token()
+        );
+        let rendered = reference(case(*scene, *theme, *scale)).unwrap_or_else(|error| {
+            panic!("{} {} x{scale}: {error}", scene.token(), theme.token())
+        });
+        let stats = rendered.stats;
+        assert!(
+            stats.quads + stats.shadows > 0,
+            "{} {} x{scale} drew nothing: {stats:?}",
+            scene.token(),
+            theme.token()
+        );
+        match scene {
+            SnapshotScene::Shapes => {
+                assert!(stats.quads >= 4, "shapes: {stats:?}");
+                assert_eq!(stats.shadows, 0, "shapes has no shadows: {stats:?}");
+                assert_eq!(
+                    stats.clipped_primitives, 0,
+                    "shapes has no clips: {stats:?}"
+                );
+            }
+            SnapshotScene::Colors => {
+                assert!(stats.quads >= 6, "colors: {stats:?}");
+                assert_eq!(stats.shadows, 0, "colors has no shadows: {stats:?}");
+            }
+            SnapshotScene::Shadow => {
+                assert_eq!(stats.shadows, 2, "shadow: {stats:?}");
+                assert!(stats.quads >= 2, "shadow quads: {stats:?}");
+            }
+            SnapshotScene::Clip => {
+                assert!(stats.clipped_primitives > 0, "clip: {stats:?}");
+                assert!(stats.rect_clip_items > 0, "clip rect items: {stats:?}");
+                assert_eq!(stats.max_clip_depth, 1, "clip: {stats:?}");
+            }
+            SnapshotScene::ClipSubpixel => {
+                assert!(stats.rect_clip_items > 0, "clip subpixel: {stats:?}");
+                assert_eq!(stats.max_clip_depth, 1, "clip subpixel: {stats:?}");
+            }
+            _ => panic!("{} is not a covered reference scene", scene.token()),
+        }
+    }
+    for scene in [
+        SnapshotScene::Gradient,
+        SnapshotScene::Image,
+        SnapshotScene::Text,
+        SnapshotScene::ColorEmoji,
+    ] {
+        assert!(
+            !PARITY_MATRIX
+                .iter()
+                .any(|(covered, _, _)| *covered == scene),
+            "{} is a typed non-goal and must stay out of the parity matrix",
+            scene.token()
+        );
+    }
+    assert!(
+        !PARITY_MATRIX.iter().any(
+            |(scene, _, scale)| *scene == SnapshotScene::Shadow && (*scale - 1.25).abs() < 1e-6
+        ),
+        "{SHADOW_DPR_125_EXCLUSION}"
+    );
+    let shadow_125 = reference(case(SnapshotScene::Shadow, SnapshotTheme::Light, 1.25))
+        .expect("the CPU reference still covers the excluded shadow DPR");
+    assert_eq!(
+        shadow_125.stats.shadows, 2,
+        "excluded DPR must still exercise shadows on the CPU scope: {:?}",
+        shadow_125.stats
+    );
+    assert_eq!(
+        Tolerance::ONE_LSB.per_channel,
+        1,
+        "the parity gate stays at 1 LSB; exclusions never widen the tolerance"
+    );
+    assert_eq!(
+        Tolerance::ONE_LSB.max_mismatch_ppm,
+        0,
+        "the parity gate allows no mismatch budget"
     );
 }
 

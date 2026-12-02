@@ -7,20 +7,15 @@ use smallvec::SmallVec;
 
 use crate::interaction::{Easing, animation as anim};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PaletteSlot {
-    pub index: u32,
-    pub base: f32,
-}
-
 pub(crate) const MOTION_EPOCH_BASE: u32 = 1 << 31;
 
 #[derive(Clone, Debug)]
 pub(crate) enum MotionBinding {
     Alpha {
         effect: u32,
-        alpha: Arc<[PaletteSlot]>,
-        linear_up: Arc<[PaletteSlot]>,
+        local: f32,
+        alpha: Arc<[u32]>,
+        linear_up: Arc<[u32]>,
     },
     Translate {
         slot: u32,
@@ -168,18 +163,20 @@ impl MotionTable {
                 (
                     MotionBinding::Alpha {
                         effect,
+                        local,
                         alpha,
                         linear_up,
                     },
                     MotionSample::Scalar(value),
                 ) => {
+                    let factor = value / local;
                     evaluation.values.push((*effect, value));
                     evaluation.local.push((*effect, value));
                     for slot in alpha.iter() {
-                        evaluation.alpha.push((slot.index, slot.base * value));
+                        evaluation.alpha_factor.push((*slot, factor));
                     }
                     for slot in linear_up.iter() {
-                        evaluation.linear_up.push((slot.index, slot.base * value));
+                        evaluation.linear_up_factor.push((*slot, factor));
                     }
                 }
                 (MotionBinding::Translate { slot }, MotionSample::DevicePair(value)) => {
@@ -203,9 +200,9 @@ pub(crate) struct MotionEvaluation {
     pub values: SmallVec<[(u32, f32); 4]>,
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: SmallVec<[(u32, f32); 8]>,
-    pub alpha: SmallVec<[(u32, f32); 8]>,
+    pub alpha_factor: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
-    pub linear_up: SmallVec<[(u32, f32); 8]>,
+    pub linear_up_factor: SmallVec<[(u32, f32); 8]>,
     pub active: bool,
 }
 
@@ -243,31 +240,15 @@ impl MotionEvaluation {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{
-        MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue, PaletteSlot,
-        ScrollSlide,
-    };
+    use super::{MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue, ScrollSlide};
     use crate::interaction::Easing;
 
     fn binding(effect: u32) -> MotionBinding {
         MotionBinding::Alpha {
             effect,
-            alpha: vec![
-                PaletteSlot {
-                    index: effect,
-                    base: 1.0,
-                },
-                PaletteSlot {
-                    index: effect + 1,
-                    base: 0.5,
-                },
-            ]
-            .into(),
-            linear_up: vec![PaletteSlot {
-                index: effect,
-                base: 1.0,
-            }]
-            .into(),
+            local: 1.0,
+            alpha: vec![effect, effect + 1].into(),
+            linear_up: vec![effect].into(),
         }
     }
 
@@ -336,13 +317,52 @@ mod tests {
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(3), Some(0.5));
         assert_eq!(
-            half.alpha.as_slice(),
-            &[(3, 0.5), (4, 0.25)],
-            "调色板槽位 = base × 曲线值"
+            half.alpha_factor.as_slice(),
+            &[(3, 0.5), (4, 0.5)],
+            "调色板槽位因子 = 曲线值 / 交棒 local"
         );
-        assert_eq!(half.linear_up.as_slice(), &[(3, 0.5)]);
+        assert_eq!(half.linear_up_factor.as_slice(), &[(3, 0.5)]);
         assert!(half.active);
         assert!(!table.finished_at(start + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn nested_bindings_compose_multiplicatively() {
+        let start = Instant::now();
+        let outer = MotionTrack {
+            binding: MotionBinding::Alpha {
+                effect: 5,
+                local: 0.8,
+                alpha: vec![5, 6].into(),
+                linear_up: vec![6].into(),
+            },
+            value: MotionValue::Scalar { from: 0.8, to: 0.4 },
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::Linear,
+        };
+        let inner = MotionTrack {
+            binding: MotionBinding::Alpha {
+                effect: 6,
+                local: 0.8,
+                alpha: vec![6].into(),
+                linear_up: vec![].into(),
+            },
+            value: MotionValue::Scalar { from: 0.8, to: 0.4 },
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::Linear,
+        };
+        let table = MotionTable::new(vec![outer, inner], 2);
+        let half = table.evaluate(start + Duration::from_millis(50));
+        assert_eq!(half.value_for(5), Some(0.6));
+        assert_eq!(half.value_for(6), Some(0.6));
+        assert_eq!(
+            half.alpha_factor.as_slice(),
+            &[(5, 0.75), (6, 0.75), (6, 0.75)],
+            "父子和轨道各自的因子必须都乘到共同槽位"
+        );
+        assert_eq!(half.linear_up_factor.as_slice(), &[(6, 0.75)]);
     }
 
     #[test]
@@ -377,7 +397,7 @@ mod tests {
             Some([25.0, 15.0]),
             "设备空间平移必须沿曲线整像素求值"
         );
-        assert_eq!(quarter.alpha.len(), 0, "平移轨道不得改动 α 槽位");
+        assert_eq!(quarter.alpha_factor.len(), 0, "平移轨道不得改动 α 槽位");
         assert_eq!(quarter.values.len(), 0, "平移轨道不得写 α 报告值");
         let odd = table.evaluate(start + Duration::from_millis(1));
         assert_eq!(
@@ -400,7 +420,7 @@ mod tests {
             "缩放轨道按曲线求值，不做整像素取整"
         );
         assert_eq!(quarter.translates.len(), 0, "缩放轨道不得改动平移槽位");
-        assert_eq!(quarter.alpha.len(), 0, "缩放轨道不得改动 α 槽位");
+        assert_eq!(quarter.alpha_factor.len(), 0, "缩放轨道不得改动 α 槽位");
         assert_eq!(quarter.values.len(), 0, "缩放轨道不得写 α 报告值");
         assert!(quarter.active);
         assert!(table.finished_at(start + Duration::from_millis(100)));

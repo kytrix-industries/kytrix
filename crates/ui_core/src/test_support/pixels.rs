@@ -50,7 +50,7 @@ pub fn render_offscreen(
     readback(&mut renderer)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn render_payload(
     app: &App,
     size: (u32, u32),

@@ -1769,7 +1769,7 @@ mod compositor_motion_tests {
         assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
         assert!(
             wait_until(|| sink.frames() >= frames_at_handoff + 3),
-            "合成线程必须自己按 vsync 持续出帧（{} -> {}）",
+            "合成线程必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
             frames_at_handoff,
             sink.frames()
         );
@@ -1965,6 +1965,159 @@ mod compositor_motion_tests {
         let clear = crate::test_support::pixels::pixel(&motion_pixels, background.0, background.1);
         assert_ne!(visible, clear, "半透明节点像素必须与背景不同（帧不是空的）");
     }
+    fn nested_tree(app: &mut TestApp) -> (NodeId, NodeId) {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let parent = NodeBuilder::boxed()
+            .style(
+                crate::paint::style_builder::StyleBuilder::new()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size(px(60.0), px(60.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("parent");
+        let child = NodeBuilder::boxed()
+            .style(
+                crate::paint::style_builder::StyleBuilder::new()
+                    .absolute()
+                    .top(px(10.0))
+                    .left(px(10.0))
+                    .size(px(30.0), px(30.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::from_rgba8([0xF0, 0x30, 0x30, 0xFF]),
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                parent,
+            )
+            .expect("child");
+        (parent, child)
+    }
+
+    fn nested_setup() -> (TestApp, NodeId, NodeId, Arc<MotionSink>) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .enable_offscreen_renderer()
+            .expect("offscreen renderer");
+        let sink = Arc::new(MotionSink::default());
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .attach_compositor_sink(sink.clone());
+        let (parent, child) = nested_tree(&mut app);
+        let _ = app.drain().expect("warm frame");
+        (app, parent, child, sink)
+    }
+
+    #[test]
+    fn nested_parent_child_opacity_pixels_match_the_ui_authoritative_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, parent, child, sink) = nested_setup();
+        animate_opacity(&mut app, parent, 0.4, 400);
+        animate_opacity(&mut app, child, 0.4, 400);
+        assert!(drive_until_handoff(&mut app), "父子同时动画必须都交棒");
+        let parent_effect = effect_of(&app, parent);
+        let child_effect = effect_of(&app, child);
+        assert_ne!(parent_effect, CHUNK_EFFECT_NONE, "外层组必须有调色板槽位");
+        assert_ne!(child_effect, CHUNK_EFFECT_NONE, "内层组必须有调色板槽位");
+        assert!(
+            wait_until(|| sink
+                .alphas()
+                .iter()
+                .any(|alpha| *alpha < 0.75 && *alpha > 0.45)),
+            "必须出现中段 α 的合成器帧：{:?}",
+            sink.alphas()
+        );
+        let base = sink.chunked().expect("必须有一帧携带节点 chunk");
+        let surface = sink.surface();
+        let palette = sink.palette().expect("动画面必须带调色板");
+        let parent_local = palette.effects()[parent_effect as usize].local;
+        let child_local = palette.effects()[child_effect as usize].local;
+        assert!(
+            parent_local > 0.4 && parent_local < 0.75,
+            "外层中段 local：{parent_local}"
+        );
+        assert!(
+            child_local > 0.4 && child_local < 0.75,
+            "内层中段 local：{child_local}"
+        );
+        let mut payload = base.payload;
+        payload.set_palette(Some(Arc::clone(&palette)));
+        let motion_pixels =
+            crate::test_support::pixels::render_payload(app.app(), surface, &payload)
+                .expect("render nested compositor frame");
+
+        let mut reference = TestApp::new();
+        let reference_window = reference.window_id();
+        reference
+            .app_mut()
+            .window_mut(reference_window)
+            .expect("reference window")
+            .enable_offscreen_renderer()
+            .expect("reference offscreen renderer");
+        let (reference_parent, reference_child) = nested_tree(&mut reference);
+        let _ = reference.drain().expect("warm reference frame");
+        for (node, local) in [
+            (reference_parent, parent_local),
+            (reference_child, child_local),
+        ] {
+            reference
+                .app_mut()
+                .animate(
+                    reference_window,
+                    node,
+                    AnimationTarget::Opacity(local),
+                    AnimationSpec {
+                        duration: Duration::ZERO,
+                        easing: Easing::Linear,
+                    },
+                )
+                .expect("settle nested opacity");
+        }
+        let _ = reference.drain().expect("reference frame");
+        let view = reference
+            .app()
+            .window(reference_window)
+            .expect("reference window");
+        let reference_surface = view.physical_surface();
+        let scale = view.device_pixel_ratio();
+        assert_eq!(
+            surface, reference_surface,
+            "两侧渲染面必须一致才能做像素 A/B"
+        );
+        let reference_pixels = crate::test_support::pixels::render_offscreen(
+            reference.app(),
+            view,
+            surface,
+            scale,
+            &[],
+        )
+        .expect("render nested reference");
+        let diff =
+            crate::test_support::pixels::compare_pixels(&motion_pixels, &reference_pixels, &[]);
+        assert_eq!(
+            diff.span, 0,
+            "父子同时动画的合成器求值帧必须与 UI 权威值帧逐像素一致（Δ={} @ {:?}）",
+            diff.span, diff.at
+        );
+    }
+
     fn translate_slot_of(app: &TestApp, node: NodeId) -> u32 {
         let window = app.window_id();
         let tree = app.app().window(window).expect("window").tree();
@@ -2079,7 +2232,7 @@ mod compositor_motion_tests {
         assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
         assert!(
             wait_until(|| sink.frames() >= frames_at_handoff + 3),
-            "合成线程必须自己按 vsync 持续出帧（{} -> {}）",
+            "合成线程必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
             frames_at_handoff,
             sink.frames()
         );
@@ -2885,7 +3038,7 @@ mod compositor_motion_tests {
         assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
         assert!(
             wait_until(|| sink.frames() >= frames_at_handoff + 3),
-            "合成线程必须自己按 vsync 持续出帧（{} -> {}）",
+            "合成线程必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
             frames_at_handoff,
             sink.frames()
         );

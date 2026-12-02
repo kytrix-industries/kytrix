@@ -385,25 +385,25 @@ impl Palettes {
             return None;
         }
         let mut next = self.clone();
-        if !evaluation.local.is_empty() || !evaluation.linear_up.is_empty() {
+        if !evaluation.local.is_empty() || !evaluation.linear_up_factor.is_empty() {
             let mut effects: Vec<EffectAlpha> = self.effects.to_vec();
             for (index, value) in evaluation.local.iter() {
                 if let Some(effect) = effects.get_mut(*index as usize) {
                     effect.local = *value;
                 }
             }
-            for (index, value) in evaluation.linear_up.iter() {
+            for (index, factor) in evaluation.linear_up_factor.iter() {
                 if let Some(effect) = effects.get_mut(*index as usize) {
-                    effect.linear_up = *value;
+                    effect.linear_up *= factor;
                 }
             }
             next.effects = Arc::from(effects);
         }
-        if !evaluation.alpha.is_empty() {
+        if !evaluation.alpha_factor.is_empty() {
             let mut alpha: Vec<f32> = self.alpha.to_vec();
-            for (index, value) in evaluation.alpha.iter() {
+            for (index, factor) in evaluation.alpha_factor.iter() {
                 if let Some(slot) = alpha.get_mut(*index as usize) {
-                    *slot = *value;
+                    *slot *= factor;
                 }
             }
             next.alpha = Arc::from(alpha);
@@ -1130,8 +1130,8 @@ impl ChainStore {
             return None;
         }
         let slots = self.effects.slots.len();
-        let mut alpha: Vec<crate::render::motion::PaletteSlot> = Vec::with_capacity(2);
-        let mut linear_up: Vec<crate::render::motion::PaletteSlot> = Vec::with_capacity(2);
+        let mut alpha: Vec<u32> = Vec::with_capacity(2);
+        let mut linear_up: Vec<u32> = Vec::with_capacity(2);
         for candidate in 0..slots as u32 {
             let Some(candidate_generation) =
                 self.effects.generations.get(candidate as usize).copied()
@@ -1148,17 +1148,9 @@ impl ChainStore {
             if candidate_node.channel.is_layer() {
                 return None;
             }
-            let accumulated = self.alpha_accumulated(candidate);
-            alpha.push(crate::render::motion::PaletteSlot {
-                index: candidate,
-                base: accumulated / local,
-            });
+            alpha.push(candidate);
             if candidate != index {
-                let linear = self.alpha_at(candidate).linear_up;
-                linear_up.push(crate::render::motion::PaletteSlot {
-                    index: candidate,
-                    base: linear / local,
-                });
+                linear_up.push(candidate);
             }
         }
         if alpha.is_empty() {
@@ -1166,6 +1158,7 @@ impl ChainStore {
         }
         Some(crate::render::motion::MotionBinding::Alpha {
             effect: index,
+            local,
             alpha: Arc::from(alpha),
             linear_up: Arc::from(linear_up),
         })
@@ -2252,6 +2245,7 @@ mod motion_binding_tests {
             .expect("linear group must be driven by the compositor");
         let crate::render::motion::MotionBinding::Alpha {
             effect,
+            local,
             alpha,
             linear_up,
         } = &binding
@@ -2260,25 +2254,17 @@ mod motion_binding_tests {
         };
         assert_eq!(*effect, outer.index());
         assert_eq!(
+            *local, 0.5,
+            "交棒 local 是该组自身的调色板值（求值期以曲线值 / local 作为倍率）"
+        );
+        assert_eq!(
             alpha.as_ref(),
-            &[
-                crate::render::motion::PaletteSlot {
-                    index: outer.index(),
-                    base: 1.0,
-                },
-                crate::render::motion::PaletteSlot {
-                    index: inner.index(),
-                    base: 0.5,
-                },
-            ],
-            "下层组的 α 必须按外层 local 的比例缩放"
+            &[outer.index(), inner.index()],
+            "下层组的 α 槽位必须随外层曲线一起缩放"
         );
         assert_eq!(
             linear_up.as_ref(),
-            &[crate::render::motion::PaletteSlot {
-                index: inner.index(),
-                base: 1.0,
-            }],
+            &[inner.index()],
             "自身 linear_up 不含自己的 local，只有下层组需要重算"
         );
     }
@@ -2362,6 +2348,78 @@ mod motion_binding_tests {
         assert_eq!(patched.alpha[outer.index() as usize], 0.25);
         assert_eq!(patched.alpha[inner.index() as usize], 0.125);
         assert_eq!(patched.alpha, authoritative.alpha);
+    }
+
+    #[test]
+    fn simultaneous_nested_tracks_patch_the_palette_like_a_rebuilt_authority() {
+        use std::time::{Duration, Instant};
+
+        use crate::{
+            interaction::Easing,
+            math::DevicePixelRatio,
+            render::motion::{MotionTable, MotionTrack, MotionValue},
+        };
+
+        let mut store = ChainStore::new();
+        let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.8);
+        let (inner, _) = group(&mut store, outer_chain, 0.8);
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let outer_binding = store.motion_binding(outer.index()).expect("outer binding");
+        let inner_binding = store.motion_binding(inner.index()).expect("inner binding");
+        let start = Instant::now();
+        let track = |binding, from: f32, to: f32| MotionTrack {
+            binding,
+            value: MotionValue::Scalar { from, to },
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::Linear,
+        };
+        let table = MotionTable::new(
+            vec![
+                track(outer_binding, 0.8, 0.4),
+                track(inner_binding, 0.8, 0.4),
+            ],
+            11,
+        );
+        let evaluation = table.evaluate(start + Duration::from_millis(50));
+        let patched = store
+            .palettes()
+            .with_motion(&evaluation, 120)
+            .expect("light patch");
+        assert_eq!(patched.epoch(), 120, "epoch 必须变（否则 GPU 不重传）");
+        assert!(store.set_effect_alpha(outer, 0.6));
+        assert!(store.set_effect_alpha(inner, 0.6));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let authoritative = store.palettes();
+        assert_eq!(patched.effects().len(), authoritative.effects().len());
+        for (index, (left, right)) in patched
+            .effects()
+            .iter()
+            .zip(authoritative.effects().iter())
+            .enumerate()
+        {
+            assert!(
+                (left.local - right.local).abs() < 1e-6,
+                "槽 {index} local: {} vs {}",
+                left.local,
+                right.local
+            );
+            assert!(
+                (left.linear_up - right.linear_up).abs() < 1e-6,
+                "槽 {index} linear_up: {} vs {}",
+                left.linear_up,
+                right.linear_up
+            );
+        }
+        assert_eq!(patched.alpha, authoritative.alpha);
+        assert!(
+            (patched.alpha[outer.index() as usize] - 0.6).abs() < 1e-6,
+            "外层曲线值"
+        );
+        assert!(
+            (patched.alpha[inner.index() as usize] - 0.36).abs() < 1e-6,
+            "内层必须是父子两条曲线之积（0.6 × 0.6）"
+        );
     }
 
     #[test]

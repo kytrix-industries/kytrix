@@ -292,7 +292,7 @@ fn a_wheel_hands_the_scroll_offset_to_the_compositor_and_the_ui_goes_idle() {
     let hook_before = hook_calls.get();
     assert!(
         wait_until(|| sink.frames() >= frames_at_handoff + 4),
-        "合成线程必须自己按 vsync 出滚动帧（{} -> {}）",
+        "合成线程必须按 120 Hz 固定间隔轮询出滚动帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
         frames_at_handoff,
         sink.frames()
     );

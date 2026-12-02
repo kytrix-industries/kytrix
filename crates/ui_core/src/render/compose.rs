@@ -764,7 +764,7 @@ mod tests {
         let quarter = fixture
             .composer
             .motion_frame(start + Duration::from_millis(25))
-            .expect("滑轨必须自己按 vsync 出帧");
+            .expect("滑轨必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）");
         assert_eq!(
             quarter.payload.scroll()[1],
             [0.0, -30.0],

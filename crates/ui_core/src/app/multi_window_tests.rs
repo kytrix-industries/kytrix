@@ -14,10 +14,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     text::TextStylePatch,
-    window::{
-        FrameOutcome, WindowId, WindowOptions,
-        resources::{OffscreenBackend, WindowResourceState},
-    },
+    window::{FrameOutcome, WindowId, WindowOptions},
 };
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -775,6 +772,8 @@ fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
 #[cfg(windows)]
 #[test]
 fn offscreen_resources_go_from_pending_to_ready_through_the_worker_thread() {
+    use crate::window::resources::{OffscreenBackend, WindowResourceState};
+
     let runtime = runtime();
     let mut app = App::new(runtime.handle().clone());
     app.use_engine_clock();

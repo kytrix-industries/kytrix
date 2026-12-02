@@ -968,14 +968,9 @@ mod tests {
             vec![crate::render::motion::MotionTrack {
                 binding: crate::render::motion::MotionBinding::Alpha {
                     effect: 0,
-                    alpha: Arc::from(vec![crate::render::motion::PaletteSlot {
-                        index: 0,
-                        base: 1.0,
-                    }]),
-                    linear_up: Arc::from(vec![crate::render::motion::PaletteSlot {
-                        index: 0,
-                        base: 1.0,
-                    }]),
+                    local: 1.0,
+                    alpha: Arc::from(vec![0]),
+                    linear_up: Arc::from(vec![0]),
                 },
                 value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
                 start,
@@ -1011,7 +1006,7 @@ mod tests {
         );
         assert!(
             frames.len() >= 4,
-            "一次 delta 之后合成线程必须自己按 vsync 求值出帧（实际 {} 帧）",
+            "一次 delta 之后合成线程必须按 120 Hz 固定间隔轮询求值出帧（8.33 ms，与 vsync 解耦）（实际 {} 帧）",
             frames.len()
         );
         let motion: Vec<f32> = frames

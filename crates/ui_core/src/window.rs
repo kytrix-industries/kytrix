@@ -885,7 +885,7 @@ impl Window {
         self.compositor_ticket.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn attach_compositor_sink(
         &mut self,
         sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,

@@ -241,19 +241,29 @@ pub(crate) fn request_offscreen(
     if window.renderer.is_some() {
         return Ok(());
     }
-    let (sender, receiver) = std::sync::mpsc::channel();
     let size = window.surface;
-    std::thread::Builder::new()
-        .name("kytrix-window-resources".to_owned())
-        .spawn(move || {
-            let _ = sender.send(backend.create(size));
-        })
-        .map_err(|error| EngineError::AppInit {
-            detail: smol_str::format_smolstr!("spawn kytrix-window-resources thread: {error}"),
-        })?;
-    window.resource_worker = Some(receiver);
-    window.resources.note_requested(true);
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        let renderer = backend.create(size)?;
+        window.resources.note_requested(false);
+        window.attach_renderer(renderer, false);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("kytrix-window-resources".to_owned())
+            .spawn(move || {
+                let _ = sender.send(backend.create(size));
+            })
+            .map_err(|error| EngineError::AppInit {
+                detail: smol_str::format_smolstr!("spawn kytrix-window-resources thread: {error}"),
+            })?;
+        window.resource_worker = Some(receiver);
+        window.resources.note_requested(true);
+        Ok(())
+    }
 }
 
 pub(crate) fn poll(window: &mut Window) -> bool {

@@ -828,7 +828,7 @@ impl InstanceBuffer {
         self.used
     }
 
-    #[cfg(all(test, feature = "perf-probe"))]
+    #[cfg(all(test, feature = "perf-probe", windows))]
     pub(crate) fn from_raw_instances(instances: Vec<GpuPrimitive>, bounds: DeviceRect) -> Self {
         let mut buffer = Self::new();
         let len = u32::try_from(instances.len()).unwrap_or(u32::MAX);

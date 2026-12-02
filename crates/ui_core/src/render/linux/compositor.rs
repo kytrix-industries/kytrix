@@ -1876,6 +1876,8 @@ impl UploadArena {
             ));
         };
         let regions = slot_ref.regions;
+        let palette_write =
+            palette.is_some_and(|palette| self.slots[slot].palette_epoch != palette.epoch());
         mirror.prepare(slot, payload);
         #[cfg(feature = "perf-probe")]
         let uploaded = {
@@ -1894,7 +1896,9 @@ impl UploadArena {
                     clips.len() * 48,
                 );
             }
-            if let Some(palette) = palette {
+            if let Some(palette) = palette
+                && palette_write
+            {
                 let device = palette.device_transforms();
                 if !device.is_empty() {
                     std::ptr::copy_nonoverlapping(
@@ -1903,7 +1907,7 @@ impl UploadArena {
                         device.len() * PALETTE_BYTES,
                     );
                 }
-            } else {
+            } else if palette.is_none() {
                 std::ptr::copy_nonoverlapping(
                     PALETTE_IDENTITY.as_ptr().cast::<u8>(),
                     base.add(regions.palette as usize),
@@ -1911,7 +1915,9 @@ impl UploadArena {
                 );
             }
         }
-        if let Some(palette) = palette {
+        if let Some(palette) = palette
+            && palette_write
+        {
             self.slots[slot].palette_epoch = palette.epoch();
         }
         mirror.finish(slot);

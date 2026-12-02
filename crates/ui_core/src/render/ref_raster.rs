@@ -249,12 +249,7 @@ impl RasterTarget {
                     color[2] += (ring_color[2] - fill[2] * ring_color[3]) * ring;
                     color[3] += (ring_color[3] - fill[3] * ring_color[3]) * ring;
                 }
-                let mask = clip_mask(
-                    clips,
-                    mapping.pre_at(x as i32, y as i32),
-                    clip_index,
-                    clip_depth,
-                );
+                let mask = clip_mask(clips, mapping, x as i32, y as i32, clip_index, clip_depth);
                 self.blend(x, y, scale_color(color, mask * alpha));
             }
         }
@@ -289,7 +284,7 @@ impl RasterTarget {
                 let pre = mapping.pre_at(x as i32, y as i32);
                 let local = [pre[0] - center[0], pre[1] - center[1]];
                 let shade = analytic_shadow(local, half, radii, blur);
-                let mask = clip_mask(clips, pre, clip_index, clip_depth);
+                let mask = clip_mask(clips, mapping, x as i32, y as i32, clip_index, clip_depth);
                 let source = [
                     color[0] * shade,
                     color[1] * shade,
@@ -329,7 +324,14 @@ fn scale_color(color: [f32; 4], factor: f32) -> [f32; 4] {
     ]
 }
 
-fn clip_mask(clips: &[GpuClipEntry], world: [f32; 2], clip_index: u32, clip_depth: u32) -> f32 {
+fn clip_mask(
+    clips: &[GpuClipEntry],
+    mapping: ScreenMapping,
+    x: i32,
+    y: i32,
+    clip_index: u32,
+    clip_depth: u32,
+) -> f32 {
     if clip_index == 0 {
         return 1.0;
     }
@@ -349,17 +351,18 @@ fn clip_mask(clips: &[GpuClipEntry], world: [f32; 2], clip_index: u32, clip_dept
         if entry.meta[1] == CLIP_KIND_ROUNDED as u32 {
             let half = [entry.rect[2] * 0.5, entry.rect[3] * 0.5];
             let center = [entry.rect[0] + half[0], entry.rect[1] + half[1]];
-            let pixel = [world[0].floor() as i32, world[1].floor() as i32];
-            let d_at = |x: i32, y: i32| {
+            let d_at = |screen_x: i32, screen_y: i32| {
+                let pre = mapping.pre_at(screen_x, screen_y);
                 sd_rounded_rect(
-                    [x as f32 + 0.5 - center[0], y as f32 + 0.5 - center[1]],
+                    [pre[0] - center[0], pre[1] - center[1]],
                     half,
                     entry.corner_radius,
                 )
             };
-            mask *= aa_coverage_at(d_at, pixel[0], pixel[1]);
+            mask *= aa_coverage_at(d_at, x, y);
         } else {
-            let pixel = [world[0].floor(), world[1].floor()];
+            let pre = mapping.pre_at(x, y);
+            let pixel = [pre[0].floor(), pre[1].floor()];
             let low = [entry.rect[0], entry.rect[1]];
             let high = [entry.rect[0] + entry.rect[2], entry.rect[1] + entry.rect[3]];
             if pixel[0] < low[0] || pixel[1] < low[1] || pixel[0] >= high[0] || pixel[1] >= high[1]
@@ -483,13 +486,57 @@ fn unorm_byte(value: f32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{GPU_MAX_CLIP_ITEMS, linear_to_srgb_byte, srgb_to_linear};
+    use super::{
+        CLIP_KIND_ROUNDED, GPU_MAX_CLIP_ITEMS, ScreenMapping, clip_mask, linear_to_srgb_byte,
+        srgb_to_linear,
+    };
+    use crate::paint::instance::GpuClipEntry;
+
+    fn rounded_clip(rect: [f32; 4]) -> GpuClipEntry {
+        GpuClipEntry {
+            rect,
+            corner_radius: [0.0; 4],
+            meta: [0, CLIP_KIND_ROUNDED as u32, 0, 0],
+        }
+    }
+
+    fn mask_at(clips: &[GpuClipEntry], scale: f32, x: i32, y: i32) -> f32 {
+        clip_mask(
+            clips,
+            ScreenMapping {
+                translate: [0.0, 0.0],
+                scale,
+            },
+            x,
+            y,
+            1,
+            1,
+        )
+    }
 
     #[test]
     fn the_clip_item_limit_matches_the_encoder() {
         assert_eq!(
             GPU_MAX_CLIP_ITEMS,
             crate::paint::instance::MAX_CLIP_ITEMS as u32
+        );
+    }
+
+    #[test]
+    fn rounded_clip_coverage_keeps_a_one_device_pixel_width_under_a_palette_scale() {
+        let clips = [
+            rounded_clip([0.0; 4]),
+            rounded_clip([10.2, 0.0, 40.0, 40.0]),
+        ];
+        let unity = mask_at(&clips, 1.0, 10, 20);
+        assert!(
+            (unity - 0.8).abs() < 0.02,
+            "scale 1: the edge sits 0.3 px inside the pixel center, coverage must be 0.8, got {unity}"
+        );
+        let doubled = mask_at(&clips, 2.0, 20, 20);
+        assert!(
+            (doubled - 0.6).abs() < 0.02,
+            "scale 2: the same edge sits 0.1 device px inside the pixel center, coverage must be 0.6, got {doubled}"
         );
     }
 
