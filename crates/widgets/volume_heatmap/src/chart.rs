@@ -1710,6 +1710,7 @@ mod tests {
     fn golden_path(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/golden")
+            .join(ui_core::test_support::snapshot::device_dir())
             .join(name)
     }
 
@@ -1728,12 +1729,18 @@ mod tests {
 
     fn golden(name: &str, drawn: &[u8]) {
         let path = golden_path(name);
-        if std::env::var("KYS_CAPTURE_VOLUME_HEATMAP_GOLDEN").is_ok() {
+        if std::env::var("KYTRIX_CAPTURE_GOLDEN").is_ok() {
             std::fs::create_dir_all(path.parent().expect("the golden path has a directory"))
                 .expect("the golden directory is writable");
             std::fs::write(&path, drawn).expect("the golden file is writable");
         }
-        let expected = std::fs::read(&path).expect("the reference golden exists");
+        let expected = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "{name}: no golden for device `{}` at {}: {error} (capture it with KYTRIX_CAPTURE_GOLDEN=1 on that device)",
+                ui_core::test_support::snapshot::device_dir(),
+                path.display()
+            )
+        });
         assert_eq!(
             drawn.len(),
             expected.len(),

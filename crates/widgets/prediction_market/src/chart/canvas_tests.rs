@@ -239,6 +239,13 @@ fn kinds(primitives: &[widget::test_support::CanvasPrimitive]) -> Vec<PrimitiveK
     primitives.iter().map(|primitive| primitive.kind).collect()
 }
 
+fn golden_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(ui_core::test_support::snapshot::device_dir())
+        .join(name)
+}
+
 #[test]
 fn chart_pixels_match_the_reference() {
     let mut harness = ChartHarness::new(snapshot());
@@ -254,13 +261,18 @@ fn chart_pixels_match_the_reference() {
         &[],
     )
     .expect("offscreen render");
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden/chart_760x248_dpr1.rgba");
-    if std::env::var("KYS_CAPTURE_CHART_GOLDEN").is_ok() {
+    let path = golden_path("chart_760x248_dpr1.rgba");
+    if std::env::var("KYTRIX_CAPTURE_GOLDEN").is_ok() {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("golden dir");
         std::fs::write(&path, &image.rgba8).expect("golden write");
     }
-    let expected = std::fs::read(&path).expect("golden read");
+    let expected = std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "chart_760x248_dpr1.rgba: no golden for device `{}` at {}: {error} (capture it with KYTRIX_CAPTURE_GOLDEN=1 on that device)",
+            ui_core::test_support::snapshot::device_dir(),
+            path.display()
+        )
+    });
     assert_eq!(
         image.rgba8.len(),
         expected.len(),
