@@ -966,7 +966,7 @@ mod tests {
         let now = start + Duration::from_millis(200);
         let motion = motion_frame(table, 11, 1, now, start);
         let image = renderer
-            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), motion)
+            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let report = renderer.take_motion_report().expect("motion report");
         assert!(!report.done, "半程不得报告完成");
@@ -1023,7 +1023,7 @@ mod tests {
         let now = start + Duration::from_millis(400);
         let motion = motion_frame(table, 12, 2, now, start);
         let image = renderer
-            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), motion)
+            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let report = renderer.take_motion_report().expect("motion report");
         assert!(report.done, "到达终点必须报告 done");
@@ -1057,7 +1057,7 @@ mod tests {
         let now = start + Duration::from_millis(200);
         let motion = motion_frame(table, 13, 3, now, start);
         let image = renderer
-            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), motion)
+            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let report = renderer.take_motion_report().expect("motion report");
         assert_eq!(report.scale_for(slot), Some(1.5));
@@ -1121,7 +1121,7 @@ mod tests {
         let now = start + Duration::from_millis(200);
         let motion = motion_frame(table, 14, 4, now, start);
         let image = renderer
-            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), motion)
+            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let report = renderer.take_motion_report().expect("motion report");
         assert_eq!(report.value_for(effect_index), Some(0.5));
@@ -1222,7 +1222,7 @@ mod tests {
         let now = start + Duration::from_millis(200);
         let motion = motion_frame(table, 15, 5, now, start);
         let image = renderer
-            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), motion)
+            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let report: GpuMotionReport = renderer.take_motion_report().expect("motion report");
         assert_eq!(report.value_for(outer), Some(0.5));
@@ -1316,7 +1316,7 @@ mod tests {
         let motion = motion_frame(table, 31, 1, start + Duration::from_millis(200), start);
         let (errors_before, _) = crate::render::linux::instance::validation_counts();
         let image = renderer
-            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), motion)
+            .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let (errors_after, _) = crate::render::linux::instance::validation_counts();
         assert_eq!(

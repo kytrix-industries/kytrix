@@ -5,6 +5,8 @@ pub mod damage_oracle;
 pub mod diagnostics;
 pub mod gallery;
 pub mod gui_smoke;
+#[cfg(test)]
+pub(crate) mod layer_alpha;
 pub mod pixels;
 pub mod probe;
 pub mod record;
