@@ -2211,25 +2211,47 @@ fn rebuild_chunk(
     composite_scale: bool,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
-    let previous_chunk = existing.and_then(|id| {
-        context.tree.chunks.get(id).map(|chunk| {
-            let visual = context
-                .tree
-                .chains()
-                .chain_value(chunk.chain)
-                .copied()
-                .unwrap_or(crate::render::chain::Chain::IDENTITY);
-            (
-                (visual.transform, visual.clip, visual.scroll),
-                chunk.baked_alpha.to_bits(),
-                std::sync::Arc::clone(&chunk.payload),
-            )
+    let group_open = !context.group_stack.is_empty();
+    let previous_chunk = if group_open {
+        existing.and_then(|id| {
+            context.tree.chunks.get(id).map(|chunk| {
+                let visual = context
+                    .tree
+                    .chains()
+                    .chain_value(chunk.chain)
+                    .copied()
+                    .unwrap_or(crate::render::chain::Chain::IDENTITY);
+                (
+                    (visual.transform, visual.clip, visual.scroll),
+                    chunk.baked_alpha.to_bits(),
+                    std::sync::Arc::clone(&chunk.payload),
+                )
+            })
         })
-    });
+    } else {
+        None
+    };
     #[cfg(feature = "test-support")]
     let created = existing.is_none();
-    let previous_content = painted_content(context.tree, node, context.scale);
     let previous_extent = context.tree.painted_extent(node);
+    let (full_scan_kind, has_shadows) = context.tree.get(node).map_or((true, true), |target| {
+        (
+            matches!(target.kind(), NodeKind::Canvas(_) | NodeKind::Geometry(_)),
+            target
+                .paint_spec()
+                .is_some_and(|spec| !spec.shadows.is_empty()),
+        )
+    });
+    let previous_content = if full_scan_kind || has_shadows || context.tree.chunk_count(node) > 1 {
+        painted_content(context.tree, node, context.scale)
+    } else {
+        PaintedContent {
+            content: previous_extent
+                .map_or_else(LogicalRect::default, PaintedExtent::layout_bounds),
+            screen: LogicalRect::default(),
+            shadow: None,
+        }
+    };
     if let Some(extent) = previous_extent {
         extent.push_damage(context.damage, negate(total), clip.covering);
     }
@@ -2416,26 +2438,28 @@ fn rebuild_chunk(
         context.tree.set_baked_screen_bounds(node, bounds);
     }
 
-    let current_visual = context
-        .tree
-        .chains()
-        .chain_value(chain)
-        .copied()
-        .unwrap_or(crate::render::chain::Chain::IDENTITY);
-    let current_visual = (
-        current_visual.transform,
-        current_visual.clip,
-        current_visual.scroll,
-    );
-    let content_changed = previous_chunk.as_ref().is_none_or(
-        |(previous_visual, previous_alpha, previous_payload)| {
-            *previous_visual != current_visual
-                || *previous_alpha != alpha.to_bits()
-                || previous_payload.as_ref() != context.chunk_scratch.as_slice()
-        },
-    );
-    if content_changed {
-        mark_group_content_changed(context);
+    if group_open {
+        let current_visual = context
+            .tree
+            .chains()
+            .chain_value(chain)
+            .copied()
+            .unwrap_or(crate::render::chain::Chain::IDENTITY);
+        let current_visual = (
+            current_visual.transform,
+            current_visual.clip,
+            current_visual.scroll,
+        );
+        let content_changed = previous_chunk.as_ref().is_none_or(
+            |(previous_visual, previous_alpha, previous_payload)| {
+                *previous_visual != current_visual
+                    || *previous_alpha != alpha.to_bits()
+                    || previous_payload.as_ref() != context.chunk_scratch.as_slice()
+            },
+        );
+        if content_changed {
+            mark_group_content_changed(context);
+        }
     }
     let mut chunk = existing;
     if primitives == 0 {
