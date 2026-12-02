@@ -88,15 +88,15 @@ impl CopyExtent {
     pub(crate) fn bytes(self, size: (u32, u32)) -> u64 {
         match self {
             Self::Full => surface_bytes(size),
-            Self::Rects(rects) => rects
-                .as_slice()
-                .iter()
-                .map(|rect| {
-                    u64::from(rect.width().value() as u32)
-                        .saturating_mul(u64::from(rect.height().value() as u32))
-                        .saturating_mul(4)
-                })
-                .sum(),
+            Self::Rects(rects) => clamped_area(&rects, size).saturating_mul(4),
+        }
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn rects(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Rects(rects) => u32::try_from(rects.as_slice().len()).unwrap_or(u32::MAX),
         }
     }
 
@@ -156,7 +156,7 @@ impl BufferSyncs {
             Some(damage) => {
                 let mut rects = slot.pending;
                 merge_damage(&mut rects, damage);
-                if copy_area(&rects, content) >= u64::from(content.0) * u64::from(content.1) {
+                if clamped_area(&rects, content) >= u64::from(content.0) * u64::from(content.1) {
                     CopyExtent::Full
                 } else {
                     CopyExtent::Rects(rects)
@@ -199,6 +199,13 @@ impl Default for BufferSyncs {
 
 fn merge_damage(pending: &mut DamageRects, damage: &DamageRects) {
     for rect in damage.as_slice() {
+        if pending
+            .as_slice()
+            .iter()
+            .any(|existing| contains(*existing, *rect))
+        {
+            continue;
+        }
         if pending.push(*rect) {
             continue;
         }
@@ -210,7 +217,11 @@ fn merge_damage(pending: &mut DamageRects, damage: &DamageRects) {
     }
 }
 
-fn copy_area(rects: &DamageRects, content: (u32, u32)) -> u64 {
+fn contains(outer: DeviceRect, inner: DeviceRect) -> bool {
+    outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
+}
+
+fn clamped_area(rects: &DamageRects, content: (u32, u32)) -> u64 {
     let surface = DeviceRect::new(dp(0), dp(0), dp(content.0 as i32), dp(content.1 as i32));
     rects
         .as_slice()
@@ -605,6 +616,7 @@ mod tests {
             800 * 600 * 4,
             "整面拷贝必须等于目标的全部像素"
         );
+        assert_eq!(CopyExtent::Full.rects(), 1, "整面拷贝是一次 copy");
         assert!(CopyExtent::Full.is_full());
         let rects = damage(&[
             DeviceRect::new(dp(0), dp(0), dp(10), dp(20)),
@@ -616,11 +628,60 @@ mod tests {
             (10 * 20 + 4 * 4) * 4,
             "多脏区拷贝只累计各矩形面积"
         );
+        assert_eq!(partial.rects(), 2, "实际 copy 数必须等于矩形数");
         assert!(!partial.is_full());
         assert_eq!(super::surface_bytes((7, 5)), 7 * 5 * 4);
         assert!(
             partial.bytes(content) * 2 < CopyExtent::Full.bytes(content),
             "小改的 blit 必须远小于整帧，否则整帧削减指标没有意义"
+        );
+    }
+
+    #[test]
+    fn a_copy_extent_clamps_bytes_to_the_target_surface() {
+        let content = (200, 200);
+        let rects = damage(&[
+            DeviceRect::new(dp(0), dp(0), dp(10), dp(20)),
+            DeviceRect::new(dp(190), dp(190), dp(220), dp(220)),
+        ]);
+        assert_eq!(
+            CopyExtent::Rects(rects).bytes(content),
+            (10 * 20 + 10 * 10) * 4,
+            "超出目标的矩形只能按目标内的面积计字节"
+        );
+        let outside = damage(&[DeviceRect::new(dp(1000), dp(1000), dp(1100), dp(1100))]);
+        assert_eq!(
+            CopyExtent::Rects(outside).bytes(content),
+            0,
+            "完全在目标外的拷贝不得计字节"
+        );
+    }
+
+    #[test]
+    fn repeated_damage_is_copied_once() {
+        let content = (200, 200);
+        let mut syncs = BufferSyncs::new();
+        assert_eq!(syncs.take_copy(0, None, content), CopyExtent::Full);
+        assert_eq!(syncs.take_copy(1, None, content), CopyExtent::Full);
+        assert_eq!(syncs.take_copy(2, None, content), CopyExtent::Full);
+        let repeated = damage(&[DeviceRect::new(dp(0), dp(0), dp(27), dp(10))]);
+        for _ in 0..3 {
+            syncs.record_missed_others(0, Some(&repeated));
+        }
+        let copy = syncs.take_copy(2, Some(&repeated), content);
+        let CopyExtent::Rects(rects) = copy else {
+            panic!("expected rect copy, got {copy:?}");
+        };
+        assert_eq!(
+            rects.as_slice(),
+            repeated.as_slice(),
+            "同一个脏区跨 3 个 buffer 重复记账后只能实际 copy 一次"
+        );
+        assert_eq!(copy.rects(), 1, "实际 copy 数必须是去重后的矩形数");
+        assert_eq!(
+            copy.bytes(content),
+            27 * 10 * 4,
+            "重复的 270 px 脏区只计一次 1080 B（旧口径 3 × 1080 = 3240 B）"
         );
     }
 }

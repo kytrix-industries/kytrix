@@ -53,6 +53,9 @@ struct ProbeOutput {
     t2_ns: u64,
     presented_ns: Option<u64>,
     present_basis: PresentBasis,
+    first_frame_index: u32,
+    first_present_index: Option<u32>,
+    first_present_index_offset: Option<u32>,
     first_frame_missing_glyphs: u64,
     first_frame_total_glyphs: u64,
     first_frame_rasterized: u64,
@@ -88,6 +91,15 @@ enum ProbeError {
     },
     #[error("serialization: {0}")]
     Json(#[from] serde_json::Error),
+    #[error(
+        "presented_ns {presented_ns} is outside the first-submit window [{submit_ns}, {t2_ns}]; \
+         a clamped present tick would fake the TTFP evidence"
+    )]
+    PresentOutOfOrder {
+        presented_ns: u64,
+        submit_ns: u64,
+        t2_ns: u64,
+    },
 }
 
 impl ProbeError {
@@ -100,6 +112,7 @@ impl ProbeError {
             Self::GlyphIncomplete { .. } => 6,
             Self::Json(_) => 7,
             Self::PumpExited => 8,
+            Self::PresentOutOfOrder { .. } => 9,
         }
     }
 }
@@ -175,6 +188,7 @@ struct ProbeState {
     committed_frames: u32,
     complete_index: Option<u32>,
     complete_at: Option<Instant>,
+    first_present_index: Option<u32>,
     present_wait_started: Option<Instant>,
     present_consistent: bool,
     basis: Option<PresentBasis>,
@@ -204,6 +218,7 @@ impl ProbeState {
             committed_frames: 0,
             complete_index: None,
             complete_at: None,
+            first_present_index: None,
             present_wait_started: None,
             present_consistent: true,
             basis: None,
@@ -266,9 +281,22 @@ impl ProbeState {
         let t2 = self.t2.ok_or(ProbeError::PumpExited)?;
         let t1_ns = unix_nanos(t1, self.epoch_base).max(self.t0_ns);
         let t2_ns = unix_nanos(t2, self.epoch_base).max(t1_ns);
-        let presented_ns = self
-            .presented
-            .map(|presented| unix_nanos(presented, self.epoch_base).clamp(t1_ns, t2_ns));
+        let presented_ns = match self.presented {
+            Some(presented) => {
+                let presented_ns = unix_nanos(presented, self.epoch_base);
+                if !(t1_ns..=t2_ns).contains(&presented_ns) {
+                    return Err(ProbeError::PresentOutOfOrder {
+                        presented_ns,
+                        submit_ns: t1_ns,
+                        t2_ns,
+                    });
+                }
+                Some(presented_ns)
+            }
+            None => None,
+        };
+        let first_frame_index = first.index;
+        let first_present_index = self.first_present_index;
         Ok(ProbeOutput {
             t0_ns: self.t0_ns,
             t1_ns,
@@ -276,6 +304,10 @@ impl ProbeState {
             t2_ns,
             presented_ns,
             present_basis: basis,
+            first_frame_index,
+            first_present_index,
+            first_present_index_offset: first_present_index
+                .map(|present| present.saturating_sub(first_frame_index)),
             first_frame_missing_glyphs: u64::try_from(first.missing).unwrap_or(u64::MAX),
             first_frame_total_glyphs: u64::try_from(first.glyphs).unwrap_or(u64::MAX),
             first_frame_rasterized: first.rasterized,
@@ -504,6 +536,7 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
         probe.schedule(app);
         return;
     };
+    probe.first_present_index = Some(first_presentation.index.get());
     let complete_presentation = presentations
         .iter()
         .copied()
@@ -755,6 +788,9 @@ mod tests {
             t2_ns: 30,
             presented_ns: Some(25),
             present_basis: PresentBasis::Present,
+            first_frame_index: 1,
+            first_present_index: Some(1),
+            first_present_index_offset: Some(0),
             first_frame_missing_glyphs: 0,
             first_frame_total_glyphs: 2_000,
             first_frame_rasterized: 2_000,
@@ -766,6 +802,9 @@ mod tests {
         assert_eq!(json["submit_ns"], 20);
         assert_eq!(json["presented_ns"], 25);
         assert_eq!(json["present_basis"], "present");
+        assert_eq!(json["first_frame_index"], 1);
+        assert_eq!(json["first_present_index"], 1);
+        assert_eq!(json["first_present_index_offset"], 0);
         assert_eq!(json["first_frame_rasterized"], 2_000);
         assert!(json["profile"]["draw_calls"].is_null());
 
@@ -776,6 +815,9 @@ mod tests {
             t2_ns: 30,
             presented_ns: None,
             present_basis: PresentBasis::Submit,
+            first_frame_index: 1,
+            first_present_index: None,
+            first_present_index_offset: None,
             first_frame_missing_glyphs: 0,
             first_frame_total_glyphs: 2_000,
             first_frame_rasterized: 2_000,
@@ -785,6 +827,19 @@ mod tests {
         let json = serde_json::to_value(output).expect("probe output serializes");
         assert_eq!(json["present_basis"], "submit");
         assert!(json["presented_ns"].is_null());
+        assert!(json["first_present_index"].is_null());
+        assert!(json["first_present_index_offset"].is_null());
         assert_eq!(json["submit_ns"], 20);
+    }
+
+    #[test]
+    fn an_out_of_window_presented_tick_is_a_protocol_error_not_a_clamped_value() {
+        let error = super::ProbeError::PresentOutOfOrder {
+            presented_ns: 10,
+            submit_ns: 20,
+            t2_ns: 30,
+        };
+        assert_eq!(error.exit_code(), 9);
+        assert!(error.to_string().contains("clamped"), "{error}");
     }
 }

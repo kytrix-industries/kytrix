@@ -366,7 +366,7 @@ impl Default for Reporter {
 
 pub fn format_profile(profile: &FrameProfile) -> String {
     format!(
-        "profile: window={} class={} total={} input_submit={} input_dispatch={} input_events={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_chunks={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} chunks_new={} chunks_clear={} t_fanout={} t_shape={} t_regen={} t_upload={} damage_rects={} blit={}B full_blit={} present_full={}",
+        "profile: window={} class={} total={} input_submit={} input_dispatch={} input_events={} pre={} styles={} text={} layout={} paint={} order={} delta={} absorb={} encode={} compose={} submit={} a11y={} settle={} commit={} trailing={} other={} gpu={} upload_cpu={} present_cpu={} draw={} inst={} runs={} quads={} quadB={}B upload={}B geometry={}B clip_ops={} scanned={} emitted={} reencoded={} color_patch={}B instance_patch={}B channel={} fast={}/{} atlas_fanout={} atlas_epochs={} splice_roots={} touched={} released={} order_rebuild={} enc_chunks={} reused_seg={} t_shaped={} t_laid={} t_reused={} t_rast={} t_stale={} chunks_new={} chunks_clear={} t_fanout={} t_shape={} t_regen={} t_upload={} damage_rects={} copy_rects={} blit={}B full_blit={} present_full={}",
         profile.window,
         frame_class_name(profile.frame_class),
         format_segment(profile.total_ns),
@@ -428,6 +428,7 @@ pub fn format_profile(profile: &FrameProfile) -> String {
         format_segment(profile.text_regen_ns),
         format_segment(profile.text_upload_ns),
         format_optional_count(profile.damage_rects.map(u64::from)),
+        format_optional_count(profile.copy_rects.map(u64::from)),
         format_optional_count(profile.blit_bytes),
         format_optional_flag(profile.full_blit),
         format_optional_flag(profile.present_full),

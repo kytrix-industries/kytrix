@@ -675,7 +675,7 @@ fn a_compositor_scrolled_frame_costs_the_ui_no_more_than_two_microseconds() {
     let p95 = samples[samples.len() * 95 / 100];
     #[cfg(not(debug_assertions))]
     assert!(
-        p50.as_nanos() <= 2_000,
+        p50.as_nanos() <= 2_000 && p95.as_nanos() <= 2_000,
         "滚动帧 UI CPU 必须 ≤2 µs（p50 = {} ns，p95 = {} ns，滚轮派发 = {} ns）",
         p50.as_nanos(),
         p95.as_nanos(),

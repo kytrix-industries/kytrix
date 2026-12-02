@@ -103,6 +103,28 @@ pub(super) fn run(
             report.present_basis
         ),
     );
+    let offset_samples = report
+        .samples
+        .iter()
+        .filter(|sample| {
+            sample
+                .first_present_index_offset
+                .is_some_and(|offset| offset > 0)
+        })
+        .count();
+    let max_offset = report
+        .samples
+        .iter()
+        .filter_map(|sample| sample.first_present_index_offset)
+        .max()
+        .unwrap_or(0);
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   first-frame: {} sample(s) recorded a positive first_present_index offset (max {max_offset}); the TTID anchor is the presentation at first_present_index, never a silently substituted later frame",
+            offset_samples
+        ),
+    );
     if let Some(section) = report.section() {
         output.line(
             StreamKind::Stdout,
@@ -203,6 +225,13 @@ fn print_thresholds(output: &Output, report: &SampleReport) {
         output,
         "TTID p95 (warm submit)",
         ttid,
+        TTID_P95_LIMIT_NS,
+        "upper",
+    );
+    pass &= print_threshold(
+        output,
+        "TTID p95 (warm present)",
+        warm.and_then(|tier| tier.presented_p95_ns),
         TTID_P95_LIMIT_NS,
         "upper",
     );
@@ -410,6 +439,20 @@ impl SampleReport {
                 self.failed
             ),
             "startup: presented p50/p95 only aggregate `present` samples; submit p50/p95 aggregate every sample".to_owned(),
+            format!(
+                "startup: each sample records first_frame_index/first_present_index/first_present_index_offset; {} of {} samples anchored TTID on a presentation with a positive index offset, max offset {max} (the probe reports the offset instead of silently substituting a later frame)",
+                self.samples
+                    .iter()
+                    .filter(|sample| sample.first_present_index_offset.is_some_and(|offset| offset > 0))
+                    .count(),
+                self.samples.len(),
+                max = self
+                    .samples
+                    .iter()
+                    .filter_map(|sample| sample.first_present_index_offset)
+                    .max()
+                    .unwrap_or(0)
+            ),
         ];
         if recorded.changed_paths > 0 {
             notes.push(format!(
@@ -436,7 +479,7 @@ fn spawn_samples(root: &Path, binary: &Path, output: &Output) -> Result<SampleRe
                     output.line(
                         StreamKind::Stdout,
                         &format!(
-                            "   sample {:02} ({kind}, attempt {}): submit = {} ms, t2 = {} ms, presented = {}, basis = {}",
+                            "   sample {:02} ({kind}, attempt {}): submit = {} ms, t2 = {} ms, presented = {}, basis = {}, first_frame = {}/present = {}/offset = {}",
                             index + 1,
                             attempt + 1,
                             millis(sample.submit_elapsed_ns()),
@@ -449,7 +492,16 @@ fn spawn_samples(root: &Path, binary: &Path, output: &Output) -> Result<SampleRe
                                 "present"
                             } else {
                                 "submit"
-                            }
+                            },
+                            sample.first_frame_index,
+                            sample.present_index().map_or_else(
+                                || "n/a".to_owned(),
+                                |present| present.to_string()
+                            ),
+                            sample.first_present_index_offset.map_or_else(
+                                || "n/a".to_owned(),
+                                |offset| offset.to_string()
+                            ),
                         ),
                     );
                     if index < COLD_SAMPLES {
@@ -564,6 +616,9 @@ struct StartupSample {
     submit_ns: u64,
     t2_ns: u64,
     presented_ns: Option<u64>,
+    first_frame_index: u32,
+    first_present_index: Option<u32>,
+    first_present_index_offset: Option<u32>,
     first_frame_missing_glyphs: u64,
     first_frame_total_glyphs: u64,
     first_frame_rasterized: u64,
@@ -581,6 +636,10 @@ impl StartupSample {
     fn presented_elapsed_ns(&self) -> Option<u64> {
         self.presented_ns.map(|presented| presented - self.t0_ns)
     }
+
+    fn present_index(&self) -> Option<u32> {
+        self.first_present_index
+    }
 }
 
 #[derive(Deserialize)]
@@ -591,6 +650,9 @@ struct StartupProbeOutput {
     t2_ns: u64,
     presented_ns: Option<u64>,
     present_basis: String,
+    first_frame_index: u32,
+    first_present_index: Option<u32>,
+    first_present_index_offset: Option<u32>,
     first_frame_missing_glyphs: u64,
     first_frame_total_glyphs: u64,
     first_frame_rasterized: u64,
@@ -658,11 +720,37 @@ fn parse_probe_output(stdout: &str, t0_ns: u64, sample: usize) -> Result<Startup
             "sample {sample}: presented_ns must not be later than t2_ns"
         )));
     }
+    let Some(present_index) = parsed.first_present_index else {
+        return Err(GateError::StartupProtocol(format!(
+            "sample {sample}: the probe reported no first_present_index; the first committed frame index {} must be paired with the index of the presentation used as the TTID anchor",
+            parsed.first_frame_index
+        )));
+    };
+    if present_index < parsed.first_frame_index {
+        return Err(GateError::StartupProtocol(format!(
+            "sample {sample}: first_present_index {present_index} is before first_frame_index {}",
+            parsed.first_frame_index
+        )));
+    }
+    let Some(offset) = parsed.first_present_index_offset else {
+        return Err(GateError::StartupProtocol(format!(
+            "sample {sample}: first_present_index_offset must be recorded next to first_frame_index/first_present_index"
+        )));
+    };
+    if offset != present_index - parsed.first_frame_index {
+        return Err(GateError::StartupProtocol(format!(
+            "sample {sample}: first_present_index_offset {offset} disagrees with first_present_index {present_index} - first_frame_index {}",
+            parsed.first_frame_index
+        )));
+    }
     Ok(StartupSample {
         t0_ns,
         submit_ns: parsed.submit_ns,
         t2_ns: parsed.t2_ns,
         presented_ns: parsed.presented_ns,
+        first_frame_index: parsed.first_frame_index,
+        first_present_index: Some(present_index),
+        first_present_index_offset: Some(offset),
         first_frame_missing_glyphs: parsed.first_frame_missing_glyphs,
         first_frame_total_glyphs: parsed.first_frame_total_glyphs,
         first_frame_rasterized: parsed.first_frame_rasterized,
@@ -747,6 +835,9 @@ mod tests {
             submit_ns,
             t2_ns,
             presented_ns: Some(submit_ns + 1_000),
+            first_frame_index: 1,
+            first_present_index: Some(1),
+            first_present_index_offset: Some(0),
             first_frame_missing_glyphs: 0,
             first_frame_total_glyphs: 2_000,
             first_frame_rasterized: 1_900,
@@ -768,7 +859,7 @@ mod tests {
             "submit"
         };
         format!(
-            "{{\"t0_ns\":{t0_ns},\"t1_ns\":{submit_ns},\"submit_ns\":{submit_ns},\"t2_ns\":{t2_ns},\"presented_ns\":{presented},\"present_basis\":\"{basis}\",\"first_frame_missing_glyphs\":0,\"first_frame_total_glyphs\":2000,\"first_frame_rasterized\":1900,\"committed_frames\":8,\"profile\":{{\"frame_class\":\"Full\"}}}}"
+            "{{\"t0_ns\":{t0_ns},\"t1_ns\":{submit_ns},\"submit_ns\":{submit_ns},\"t2_ns\":{t2_ns},\"presented_ns\":{presented},\"present_basis\":\"{basis}\",\"first_frame_index\":1,\"first_present_index\":1,\"first_present_index_offset\":0,\"first_frame_missing_glyphs\":0,\"first_frame_total_glyphs\":2000,\"first_frame_rasterized\":1900,\"committed_frames\":8,\"profile\":{{\"frame_class\":\"Full\"}}}}"
         )
     }
 
@@ -877,6 +968,38 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_or_inconsistent_first_present_index_is_a_protocol_error() {
+        let line = probe_line(1_000, 1_120_000_000, 1_240_000_000, Some(1_130_000_000));
+        let missing = line.replace(",\"first_present_index\":1", "");
+        let error = parse_probe_output(&missing, 1_000, 1).expect_err("present index is required");
+        assert!(error.to_string().contains("first_present_index"), "{error}");
+
+        let missing_offset = line.replace(",\"first_present_index_offset\":0", "");
+        let error =
+            parse_probe_output(&missing_offset, 1_000, 1).expect_err("the offset is required");
+        assert!(
+            error.to_string().contains("first_present_index_offset"),
+            "{error}"
+        );
+
+        let wrong_offset = line.replace(
+            "\"first_present_index_offset\":0",
+            "\"first_present_index_offset\":2",
+        );
+        let error =
+            parse_probe_output(&wrong_offset, 1_000, 1).expect_err("the offset must be derived");
+        assert!(error.to_string().contains("disagrees"), "{error}");
+
+        let later = line.replace("\"first_frame_index\":1", "\"first_frame_index\":2");
+        let error = parse_probe_output(&later, 1_000, 1)
+            .expect_err("first_present_index must not be before first_frame_index");
+        assert!(
+            error.to_string().contains("before first_frame_index"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_tier_reports_nearest_rank_submit_percentiles_and_present_only_presented_ones() {
         let samples = (1..=30)
             .map(|value| sample(1_000, 1_000 + value * 1_000_000, 1_000 + value * 2_000_000))
@@ -968,7 +1091,7 @@ mod tests {
 
     #[test]
     fn the_measured_f5_probe_sample_parses_with_submit_and_presented_separate() {
-        let line = "{\"t0_ns\":1795948133124000000,\"t1_ns\":1795948232508272900,\"submit_ns\":1795948232508272900,\"t2_ns\":1795948232816274300,\"presented_ns\":1795948232516895600,\"present_basis\":\"present\",\"first_frame_missing_glyphs\":0,\"first_frame_total_glyphs\":2000,\"first_frame_rasterized\":64,\"committed_frames\":2,\"profile\":{\"frame_class\":\"Full\"}}";
+        let line = "{\"t0_ns\":1795948133124000000,\"t1_ns\":1795948232508272900,\"submit_ns\":1795948232508272900,\"t2_ns\":1795948232816274300,\"presented_ns\":1795948232516895600,\"present_basis\":\"present\",\"first_frame_index\":1,\"first_present_index\":1,\"first_present_index_offset\":0,\"first_frame_missing_glyphs\":0,\"first_frame_total_glyphs\":2000,\"first_frame_rasterized\":64,\"committed_frames\":2,\"profile\":{\"frame_class\":\"Full\"}}";
         let sample = parse_probe_output(line, 1_795_948_133_124_000_000, 1).expect("parse");
         assert_eq!(sample.submit_ns, 1_795_948_232_508_272_900);
         assert_eq!(sample.presented_ns, Some(1_795_948_232_516_895_600));

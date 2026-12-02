@@ -413,11 +413,13 @@ pub(super) fn record(
     #[cfg(feature = "perf-probe")]
     let mut damage_rects = None;
     #[cfg(feature = "perf-probe")]
+    let mut copy_rects = None;
+    #[cfg(feature = "perf-probe")]
     let mut blit_bytes = None;
     #[cfg(feature = "perf-probe")]
     let mut full_blit = None;
     #[cfg(feature = "perf-probe")]
-    let mut present_full = None;
+    let present_full;
     let present;
     {
         let list = recorder.stream.list(slot);
@@ -530,8 +532,8 @@ pub(super) fn record(
                 {
                     let (width, height) = swapchain.buffer();
                     blit_bytes = Some(plan::surface_bytes((width, height)));
+                    copy_rects = Some(0);
                     full_blit = Some(true);
-                    present_full = Some(true);
                     damage_rects = Some(0);
                 }
                 recorder.target.on_direct_draw();
@@ -591,8 +593,8 @@ pub(super) fn record(
                     #[cfg(feature = "perf-probe")]
                     {
                         blit_bytes = Some(plan::surface_bytes(recorder.persist.size));
+                        copy_rects = Some(1);
                         full_blit = Some(true);
-                        present_full = Some(true);
                         damage_rects = Some(0);
                     }
                 } else {
@@ -669,14 +671,18 @@ pub(super) fn record(
                     #[cfg(feature = "perf-probe")]
                     {
                         blit_bytes = Some(extent.bytes(recorder.persist.size));
+                        copy_rects = Some(extent.rects());
                         full_blit = Some(extent.is_full());
-                        present_full = Some(false);
                         damage_rects =
                             Some(u32::try_from(damage.as_slice().len()).unwrap_or(u32::MAX));
                     }
                 }
                 present = Some(damage);
             }
+        }
+        #[cfg(feature = "perf-probe")]
+        {
+            present_full = Some(present.is_none());
         }
         if let Some(timer) = recorder.timer {
             timer.end(list, slot.index);
@@ -728,6 +734,8 @@ pub(super) fn record(
         clip_ops: upload.clips,
         #[cfg(feature = "perf-probe")]
         damage_rects,
+        #[cfg(feature = "perf-probe")]
+        copy_rects,
         #[cfg(feature = "perf-probe")]
         blit_bytes,
         #[cfg(feature = "perf-probe")]

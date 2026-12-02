@@ -197,7 +197,7 @@ pub(crate) fn try_create_window(
     let projected = current
         .saturating_add(estimate)
         .saturating_add(crate::window::resources::WINDOW_GPU_SHARED_ATLAS_BYTES);
-    if windows > 0 && projected > app.window_gpu_budget() {
+    if projected > app.window_gpu_budget() {
         return Err(EngineError::WindowBudgetExceeded {
             windows,
             requested_bytes: estimate,

@@ -569,6 +569,7 @@ pub(crate) fn apply_observation(
     #[cfg(windows)]
     {
         profile.damage_rects = stats.damage_rects;
+        profile.copy_rects = stats.copy_rects;
         profile.blit_bytes = stats.blit_bytes;
         profile.full_blit = stats.full_blit;
         profile.present_full = stats.present_full;
@@ -1229,6 +1230,8 @@ mod tests {
                 #[cfg(windows)]
                 damage_rects: Some(2),
                 #[cfg(windows)]
+                copy_rects: Some(2),
+                #[cfg(windows)]
                 blit_bytes: Some(4_608),
                 #[cfg(windows)]
                 full_blit: Some(false),
@@ -1247,6 +1250,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(profile.damage_rects, Some(2));
+            assert_eq!(profile.copy_rects, Some(2));
             assert_eq!(profile.blit_bytes, Some(4_608));
             assert_eq!(profile.full_blit, Some(false));
             assert_eq!(profile.present_full, Some(false));
@@ -1361,6 +1365,8 @@ mod tests {
             #[cfg(windows)]
             damage_rects: Some(0),
             #[cfg(windows)]
+            copy_rects: Some(0),
+            #[cfg(windows)]
             blit_bytes: Some(33_177_600),
             #[cfg(windows)]
             full_blit: Some(true),
@@ -1395,6 +1401,7 @@ mod tests {
         #[cfg(windows)]
         {
             assert_eq!(profile.damage_rects, Some(0));
+            assert_eq!(profile.copy_rects, Some(0));
             assert_eq!(profile.blit_bytes, Some(33_177_600));
             assert_eq!(profile.full_blit, Some(true));
             assert_eq!(profile.present_full, Some(true));

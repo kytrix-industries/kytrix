@@ -371,6 +371,13 @@ impl Palettes {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_epoch(&self, epoch: u32) -> Self {
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next
+    }
+
     #[cfg(test)]
     pub(crate) fn alphas(&self) -> &[f32] {
         &self.alpha

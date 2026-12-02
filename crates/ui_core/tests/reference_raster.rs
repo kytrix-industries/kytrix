@@ -312,7 +312,14 @@ fn the_parity_matrix_is_declared_and_every_case_covers_its_classes() {
             "{} must stay covered",
             scene.token()
         );
-        let rendered = reference(case(*scene, *theme, *scale)).unwrap_or_else(|error| {
+        let golden = case(*scene, *theme, *scale);
+        assert!(
+            golden.golden_path().is_file(),
+            "{}: the parity matrix case has no golden at {}",
+            golden.golden_name(),
+            golden.golden_path().display()
+        );
+        let rendered = reference(golden).unwrap_or_else(|error| {
             panic!("{} {} x{scale}: {error}", scene.token(), theme.token())
         });
         let stats = rendered.stats;
@@ -348,22 +355,34 @@ fn the_parity_matrix_is_declared_and_every_case_covers_its_classes() {
                 assert!(stats.rect_clip_items > 0, "clip subpixel: {stats:?}");
                 assert_eq!(stats.max_clip_depth, 1, "clip subpixel: {stats:?}");
             }
-            _ => panic!("{} is not a covered reference scene", scene.token()),
+            SnapshotScene::Gradient
+            | SnapshotScene::Image
+            | SnapshotScene::Text
+            | SnapshotScene::ColorEmoji => {
+                panic!("{} is not a covered reference scene", scene.token())
+            }
         }
     }
-    for scene in [
-        SnapshotScene::Gradient,
-        SnapshotScene::Image,
-        SnapshotScene::Text,
-        SnapshotScene::ColorEmoji,
-    ] {
-        assert!(
-            !PARITY_MATRIX
-                .iter()
-                .any(|(covered, _, _)| *covered == scene),
-            "{} is a typed non-goal and must stay out of the parity matrix",
-            scene.token()
-        );
+    for scene in SnapshotScene::ALL {
+        let matrix_cases = PARITY_MATRIX
+            .iter()
+            .filter(|(covered, _, _)| *covered == scene)
+            .count();
+        match scene.reference_coverage() {
+            ReferenceCoverage::Covered => assert!(
+                matrix_cases > 0,
+                "{} is covered by the reference raster but missing from PARITY_MATRIX",
+                scene.token()
+            ),
+            ReferenceCoverage::NonGoal(reason) => {
+                assert_eq!(
+                    matrix_cases,
+                    0,
+                    "{} is a typed non-goal ({reason}) and must stay out of the parity matrix",
+                    scene.token()
+                );
+            }
+        }
     }
     assert!(
         !PARITY_MATRIX.iter().any(

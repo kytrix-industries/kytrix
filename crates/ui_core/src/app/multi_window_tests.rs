@@ -927,6 +927,47 @@ fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
     app.close_window(first);
 }
 
+#[test]
+fn a_high_dpi_window_refreshes_its_estimate_before_the_next_admission() {
+    let runtime = runtime();
+    let mut app = App::new(runtime.handle().clone());
+    app.set_window_gpu_budget(900_000_000);
+    let size = LogicalSize::new(px(3840.0), px(2160.0));
+    let first = app
+        .try_create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("dpi-a"),
+            size,
+            ..WindowOptions::default()
+        })
+        .expect("第一个 4K 窗口在预算内");
+    let base = app.window_gpu_budget_report().estimate_bytes;
+    app.window_mut(first)
+        .expect("window exists")
+        .set_device_pixel_ratio(DevicePixelRatio::new(2.0).expect("positive scale"));
+    let high_dpi = app.window_gpu_budget_report().estimate_bytes;
+    assert!(
+        high_dpi > base * 2,
+        "DPI 变化后预算报告必须使用新估算（base={base} high_dpi={high_dpi}）"
+    );
+    let error = app
+        .try_create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("dpi-b"),
+            size,
+            ..WindowOptions::default()
+        })
+        .expect_err("高 DPI 下的第二个 4K 窗口必须超出 900 MB 预算");
+    assert!(matches!(
+        error,
+        EngineError::WindowBudgetExceeded {
+            windows: 1,
+            requested_bytes,
+            limit_bytes: 900_000_000,
+        } if requested_bytes > 0
+    ));
+    assert_eq!(app.windows().count(), 1);
+    app.close_window(first);
+}
+
 #[cfg(windows)]
 #[test]
 fn offscreen_resources_go_from_pending_to_ready_through_the_worker_thread() {

@@ -35,6 +35,8 @@ pub(crate) struct RenderStats {
     #[cfg(all(feature = "perf-probe", windows))]
     pub damage_rects: Option<u32>,
     #[cfg(all(feature = "perf-probe", windows))]
+    pub copy_rects: Option<u32>,
+    #[cfg(all(feature = "perf-probe", windows))]
     pub blit_bytes: Option<u64>,
     #[cfg(all(feature = "perf-probe", windows))]
     pub full_blit: Option<bool>,

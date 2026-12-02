@@ -68,7 +68,10 @@ impl WindowGpuBudgetReport {
 }
 
 pub(crate) fn window_gpu_estimate_bytes(size: LogicalSize, scale: DevicePixelRatio) -> u64 {
-    let surface = covering_surface(size, scale);
+    surface_estimate_bytes(covering_surface(size, scale))
+}
+
+pub(crate) fn surface_estimate_bytes(surface: (u32, u32)) -> u64 {
     let surface_bytes = u64::from(surface.0) * u64::from(surface.1) * 4 * SURFACES_PER_WINDOW;
     surface_bytes
         .saturating_add(WINDOW_GPU_MIRROR_BYTES)
@@ -98,6 +101,10 @@ impl WindowResources {
 
     pub(crate) fn estimate_bytes(&self) -> u64 {
         self.estimate_bytes
+    }
+
+    pub(crate) fn note_surface(&mut self, surface: (u32, u32)) {
+        self.estimate_bytes = surface_estimate_bytes(surface);
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -319,8 +326,15 @@ pub(crate) type ResourceReceiver = Receiver<Result<Renderer, EngineError>>;
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW_GPU_TARGET_BUDGET_BYTES, window_gpu_estimate_bytes};
-    use crate::math::{DevicePixelRatio, LogicalSize, px};
+    use super::{
+        SURFACES_PER_WINDOW, WINDOW_GPU_MIRROR_BYTES, WINDOW_GPU_POOL_BYTES,
+        WINDOW_GPU_STAGING_BYTES, WINDOW_GPU_TARGET_BUDGET_BYTES, WindowResources,
+        surface_estimate_bytes, window_gpu_estimate_bytes,
+    };
+    use crate::{
+        math::{DevicePixelRatio, LogicalSize, px},
+        window::{Window, WindowId, WindowOptions},
+    };
 
     #[test]
     fn the_per_window_target_budget_is_an_independent_design_ceiling() {
@@ -336,5 +350,128 @@ mod tests {
             WINDOW_GPU_TARGET_BUDGET_BYTES >= estimate_4k,
             "§4.3.2 每 4K 窗口上限必须覆盖准入估算（{estimate_4k} B）"
         );
+    }
+
+    #[test]
+    fn the_estimate_follows_the_surface_dpi_and_size() {
+        let size_4k = LogicalSize::new(px(3840.0), px(2160.0));
+        let base = window_gpu_estimate_bytes(size_4k, DevicePixelRatio::ONE);
+        let dpr2 =
+            window_gpu_estimate_bytes(size_4k, DevicePixelRatio::new(2.0).expect("positive scale"));
+        let fixed = WINDOW_GPU_MIRROR_BYTES + WINDOW_GPU_STAGING_BYTES + WINDOW_GPU_POOL_BYTES;
+        assert_eq!(
+            base - fixed,
+            u64::from(3840u32) * u64::from(2160u32) * 4 * SURFACES_PER_WINDOW
+        );
+        assert_eq!(
+            dpr2 - fixed,
+            u64::from(7680u32) * u64::from(4320u32) * 4 * SURFACES_PER_WINDOW,
+            "DPR 2 的窗口表面字节必须是 DPR 1 的 4 倍"
+        );
+        assert!(
+            dpr2 > base * 2,
+            "高 DPI 的总估算必须显著高于 DPR 1（base={base} dpr2={dpr2}）"
+        );
+        assert_eq!(
+            surface_estimate_bytes((7680, 4320)),
+            dpr2,
+            "平台给出的实际 surface 与 logical×dpr 必须同一口径"
+        );
+
+        let mut resources = WindowResources::new(size_4k, DevicePixelRatio::ONE);
+        assert_eq!(resources.estimate_bytes(), base);
+        resources.note_surface((1920, 1080));
+        assert_eq!(
+            resources.estimate_bytes(),
+            surface_estimate_bytes((1920, 1080)),
+            "surface 缩小时估算必须跟着下降"
+        );
+    }
+
+    #[test]
+    fn window_resources_refresh_the_estimate_when_the_dpi_or_size_changes() {
+        let mut window = Window::new(
+            WindowId::from_raw(1),
+            WindowOptions {
+                size: LogicalSize::new(px(1280.0), px(720.0)),
+                ..WindowOptions::default()
+            },
+        );
+        let base = window.resources_estimate_bytes();
+        window.set_device_pixel_ratio(DevicePixelRatio::new(2.0).expect("positive scale"));
+        let dpr2 = window.resources_estimate_bytes();
+        let surface_base = u64::from(1280u32) * u64::from(720u32) * 4 * SURFACES_PER_WINDOW;
+        assert_eq!(
+            dpr2 - base,
+            surface_base * 3,
+            "DPI 翻倍后估算的增量必须等于 3 份表面字节（base={base} dpr2={dpr2}）"
+        );
+        assert!(
+            dpr2 > base,
+            "DPI 变化后估算必须重算（base={base} dpr2={dpr2}）"
+        );
+        window.set_size(LogicalSize::new(px(640.0), px(360.0)));
+        let smaller = window.resources_estimate_bytes();
+        assert!(
+            smaller < dpr2,
+            "尺寸变化后估算必须重算（dpr2={dpr2} smaller={smaller}）"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn requesting_offscreen_resources_attaches_a_synchronous_renderer() {
+        use std::time::{Duration, Instant};
+
+        use crate::{
+            app::App,
+            window::resources::{OffscreenBackend, WindowResourceState},
+        };
+
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("kytrix macOS offscreen resources"),
+            size: LogicalSize::new(px(320.0), px(240.0)),
+            ..WindowOptions::default()
+        });
+        app.window_mut(window)
+            .expect("window")
+            .request_offscreen_resources(OffscreenBackend::Hardware)
+            .expect("macOS creates the Metal renderer synchronously");
+        let immediate = app.window(window).expect("window").window_resources();
+        assert_eq!(
+            immediate.state,
+            WindowResourceState::Ready,
+            "macOS 同步创建后 Absent->Pending->Ready 在同一次请求内完成"
+        );
+        assert!(
+            !immediate.worker_thread,
+            "Metal Renderer 非 Send：macOS 必须同步创建并只共享 pending→ready 状态机"
+        );
+        assert!(
+            immediate.ready_latency_ns.is_some(),
+            "同步路径也必须记录 pending→ready 延迟"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.poll_window_resources();
+            let report = app.window(window).expect("window").window_resources();
+            match report.state {
+                WindowResourceState::Ready => {
+                    assert!(report.gpu_target_bytes > 0, "就绪后必须能读到 GPU target");
+                    break;
+                }
+                WindowResourceState::Failed => panic!("macOS offscreen resources failed"),
+                WindowResourceState::Absent | WindowResourceState::Pending => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "macOS offscreen resources never became ready"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        app.close_window(window);
     }
 }

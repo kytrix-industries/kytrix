@@ -41,6 +41,7 @@ pub(crate) fn set_size(window: &mut Window, size: LogicalSize) {
     if !window.surface_from_platform {
         window.surface = covering_surface(window.size(), window.scale);
     }
+    window.resources.note_surface(window.surface);
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -52,9 +53,11 @@ pub(crate) fn set_surface(window: &mut Window, surface: (u32, u32)) {
         renderer.set_layer_scale(surface, window.scale.factor());
     }
     if window.surface == surface {
+        window.resources.note_surface(window.surface);
         return;
     }
     window.surface = surface;
+    window.resources.note_surface(window.surface);
     window.full_damage_pending = true;
 }
 

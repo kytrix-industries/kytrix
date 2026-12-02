@@ -273,6 +273,8 @@ pub(crate) struct GpuRenderer {
     snapshot_index: u32,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
+    #[cfg(test)]
+    palette_uploads: u64,
     shared: Arc<SharedGpu>,
 }
 
@@ -376,6 +378,8 @@ impl GpuRenderer {
             snapshot_index: 0,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
+            #[cfg(test)]
+            palette_uploads: 0,
             shared,
         };
         Ok(renderer)
@@ -405,6 +409,11 @@ impl GpuRenderer {
 
     pub(crate) fn is_fresh(&self) -> bool {
         self.fresh
+    }
+
+    #[cfg(test)]
+    pub(crate) fn palette_uploads(&self) -> u64 {
+        self.palette_uploads
     }
 
     pub(crate) fn resize(&mut self, size: (u32, u32)) -> Result<(), EngineError> {
@@ -781,7 +790,7 @@ impl GpuRenderer {
         let written = self
             .upload
             .write(&mut self.mirror, slot.index, payload, &mut retired);
-        let (upload, regions) = match written {
+        let (upload, regions, palette_uploaded) = match written {
             Ok(values) => values,
             Err(error) => {
                 for handle in retired {
@@ -790,6 +799,12 @@ impl GpuRenderer {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        if palette_uploaded {
+            self.palette_uploads = self.palette_uploads.saturating_add(1);
+        }
+        #[cfg(not(test))]
+        let _ = palette_uploaded;
         timings.push(GpuTimerSample {
             section: Section::Upload,
             cpu_ns: elapsed_ns(upload_started),
@@ -1851,7 +1866,7 @@ impl UploadArena {
         slot: usize,
         payload: &FramePayload,
         retired: &mut Vec<GpuResourceHandle>,
-    ) -> Result<(InstanceUpload, UploadRegions), EngineError> {
+    ) -> Result<(InstanceUpload, UploadRegions, bool), EngineError> {
         let instance_count = payload.instance_count();
         let run_count = payload.run_count();
         let quad_count = payload.quad_count();
@@ -1959,7 +1974,7 @@ impl UploadArena {
         upload.palette = palette_count;
         #[cfg(feature = "perf-probe")]
         let upload = upload.with_uploaded_bytes(uploaded);
-        Ok((upload, regions))
+        Ok((upload, regions, palette_write))
     }
 
     fn release(&self, shared: &SharedGpu) {
@@ -2786,8 +2801,9 @@ mod tests {
         paint::atlas::AtlasKind,
         render::{
             DirtyRects,
+            chain::Palettes,
             compositor::{CopyPlan, DamageRects, FramePlan, Plan},
-            frame::FramePayload,
+            frame::{FramePayload, MAX_FRAMES_IN_FLIGHT},
             linux::device::{SharedGpu, gpu_test_lock},
             timer::FrameTimings,
         },
@@ -2896,6 +2912,66 @@ mod tests {
         assert_eq!(
             errors_after, errors_before,
             "验证层报了 ERROR 级消息（VUID 见 stderr；strict 模式会直接 panic）"
+        );
+    }
+
+    #[test]
+    fn a_repeated_palette_epoch_skips_the_palette_upload() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let palette = Arc::new(Palettes::for_test(&[0.5], &[]).with_epoch(7));
+        let mut payload = FramePayload::empty();
+        payload.set_palette(Some(Arc::clone(&palette)));
+        for index in 1..=MAX_FRAMES_IN_FLIGHT as u32 {
+            let mut frame = FramePlan::new(Plan::Full, true);
+            let mut timings = FrameTimings::new();
+            renderer
+                .submit_snapshot(
+                    FrameIndex::from_raw(index),
+                    &payload,
+                    &mut frame,
+                    &mut timings,
+                )
+                .expect("palette frame");
+        }
+        assert_eq!(
+            renderer.palette_uploads(),
+            MAX_FRAMES_IN_FLIGHT as u64,
+            "每个 buffer slot 的第一次调色板写入必须发生（epoch 初始为 u32::MAX）"
+        );
+        let before = renderer.palette_uploads();
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(MAX_FRAMES_IN_FLIGHT as u32 + 1),
+                &payload,
+                &mut frame,
+                &mut timings,
+            )
+            .expect("repeated palette frame");
+        assert_eq!(
+            renderer.palette_uploads(),
+            before,
+            "epoch 未变时同一 upload slot 不得重复 memcpy 调色板"
+        );
+        payload.set_palette(Some(Arc::new(
+            Palettes::for_test(&[0.25], &[]).with_epoch(8),
+        )));
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(MAX_FRAMES_IN_FLIGHT as u32 + 2),
+                &payload,
+                &mut frame,
+                &mut timings,
+            )
+            .expect("new epoch frame");
+        assert_eq!(
+            renderer.palette_uploads(),
+            before + 1,
+            "epoch 变化必须重新上传调色板"
         );
     }
 

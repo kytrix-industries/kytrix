@@ -14,6 +14,7 @@ pub(crate) fn set_scale(window: &mut Window, scale: DevicePixelRatio) {
     if !window.surface_from_platform {
         window.surface = covering_surface(window.size(), window.scale);
     }
+    window.resources.note_surface(window.surface);
 }
 
 pub(crate) fn dpi_epoch(window: &Window) -> u32 {

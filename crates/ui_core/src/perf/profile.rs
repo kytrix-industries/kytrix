@@ -155,6 +155,7 @@ pub struct FrameProfile {
     pub atlas_epoch_bumps: Option<u32>,
     pub resubmitted_chunks: Option<u32>,
     pub damage_rects: Option<u32>,
+    pub copy_rects: Option<u32>,
     pub blit_bytes: Option<u64>,
     pub full_blit: Option<bool>,
     pub present_full: Option<bool>,
@@ -393,6 +394,7 @@ mod tests {
     fn the_damage_and_blit_counters_serialize_as_explicit_numbers() {
         let profile = FrameProfile {
             damage_rects: Some(2),
+            copy_rects: Some(2),
             blit_bytes: Some(4_608),
             full_blit: Some(false),
             present_full: Some(false),
@@ -400,12 +402,14 @@ mod tests {
         };
         let json = serde_json::to_value(profile).expect("profile serializes");
         assert_eq!(json["damage_rects"], 2);
+        assert_eq!(json["copy_rects"], 2);
         assert_eq!(json["blit_bytes"], 4_608);
         assert_eq!(json["full_blit"], false);
         assert_eq!(json["present_full"], false);
 
         let full = FrameProfile {
             damage_rects: Some(0),
+            copy_rects: Some(0),
             blit_bytes: Some(33_177_600),
             full_blit: Some(true),
             present_full: Some(true),
@@ -413,6 +417,7 @@ mod tests {
         };
         let json = serde_json::to_value(full).expect("profile serializes");
         assert_eq!(json["damage_rects"], 0);
+        assert_eq!(json["copy_rects"], 0);
         assert_eq!(json["blit_bytes"], 33_177_600);
         assert_eq!(json["full_blit"], true);
         assert_eq!(json["present_full"], true);
@@ -452,6 +457,7 @@ mod tests {
             "clip_ops",
             "atlas",
             "damage_rects",
+            "copy_rects",
             "blit_bytes",
             "full_blit",
             "present_full",

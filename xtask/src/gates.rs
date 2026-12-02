@@ -68,6 +68,8 @@ const UI_THREAD_TOKEN_WHITELIST: [&str; 3] = ["presented_at", "present_cpu_ns", 
 
 const UI_CORE_RELEASE_RLIB: &str = "libui_core.rlib";
 
+const RELEASE_CPU_TEST: &str = "app::scroll_motion_tests::a_compositor_scrolled_frame_costs_the_ui_no_more_than_two_microseconds";
+
 const RENDERER_CONTROL_SYMBOL: &str = "8Renderer4poll";
 
 const SYNC_SUBMIT_SYMBOLS: [&str; 2] = ["8Renderer7publish", "14WindowRenderer7publish"];
@@ -640,6 +642,9 @@ pub fn run(root: &Path, config: &GatesConfig) -> Result<bool, GateError> {
             let symbols = release_symbol_gate(root, &output);
             print_result(&output, &symbols);
             results.push(symbols);
+            let cpu = release_cpu_gate(root, &output)?;
+            print_result(&output, &cpu);
+            results.push(cpu);
         }
     }
 
@@ -1151,6 +1156,50 @@ fn release_symbol_gate(root: &Path, output: &Output) -> GateResult {
         exit_code: Some(i32::from(outcome.is_err())),
         elapsed: started.elapsed(),
     }
+}
+
+/// The release-mode scroll frame CPU gate: the absolute p50/p95 <= 2 us assertion
+/// only compiles in a release test build, so the release step runs it explicitly
+/// instead of leaving it to the debug `cargo test` set.
+fn release_cpu_args() -> Vec<String> {
+    [
+        "test",
+        "--release",
+        "-p",
+        UI_CORE,
+        "--no-default-features",
+        "--features",
+        UI_CORE_TEST_SUPPORT,
+        "--lib",
+        RELEASE_CPU_TEST,
+        "--",
+        "--exact",
+        "--nocapture",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn release_cpu_gate(root: &Path, output: &Output) -> Result<GateResult, GateError> {
+    let started = Instant::now();
+    let args = release_cpu_args();
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "---- [{}] release-cpu cargo {}",
+            Platform::local().name(),
+            args.join(" ")
+        ),
+    );
+    let process = stream_command("cargo", &args, &[], root, Stdio::null(), output)?;
+    Ok(GateResult {
+        platform: Platform::local(),
+        label: "release(ui_core,scroll-cpu)".to_owned(),
+        command: format!("cargo {}", args.join(" ")),
+        exit_code: process.exit_code,
+        elapsed: started.elapsed(),
+    })
 }
 
 /// The `--step accept` set: the headless CPU acceptance harness.
@@ -2186,6 +2235,23 @@ mod tests {
                     "cargo build -p ui_core --release".to_owned(),
                 ]
             )]
+        );
+    }
+
+    #[test]
+    fn the_release_step_runs_the_scroll_frame_cpu_gate_in_release_mode() {
+        let args = release_cpu_args();
+        assert_eq!(args[0], "test");
+        assert!(args.contains(&"--release".to_owned()));
+        assert!(args.contains(&UI_CORE.to_owned()));
+        assert!(args.contains(&UI_CORE_TEST_SUPPORT.to_owned()));
+        assert!(args.contains(&RELEASE_CPU_TEST.to_owned()));
+        assert!(RELEASE_CPU_TEST.starts_with("app::scroll_motion_tests::"));
+        assert_eq!(
+            args.join(" "),
+            "test --release -p ui_core --no-default-features --features test-support --lib \
+             app::scroll_motion_tests::a_compositor_scrolled_frame_costs_the_ui_no_more_than_two_microseconds \
+             -- --exact --nocapture"
         );
     }
 

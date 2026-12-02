@@ -52,6 +52,7 @@ const COLOR_CELL_B: [u8; 4] = [0x28, 0xFF, 0x60, 0xFF];
 const COLOR_CELL_C: [u8; 4] = [0x60, 0x60, 0xFF, 0xFF];
 
 const EXIT_OK: i32 = 0;
+const EXIT_SKIPPED: i32 = 2;
 const EXIT_FAILED: i32 = 3;
 
 fn color(rgba: [u8; 4]) -> Color {
@@ -185,6 +186,7 @@ fn mount_damage_scene(app: &mut App, window: WindowId, size: LogicalSize) -> Dam
 struct BlitSample {
     index: u32,
     damage_rects: u32,
+    copy_rects: u32,
     blit_bytes: u64,
     full_blit: bool,
     present_full: bool,
@@ -194,14 +196,21 @@ struct BlitSample {
 impl BlitSample {
     fn read(app: &App, window: WindowId, presentation: FramePresentation) -> Option<Self> {
         let profile: &FrameProfile = app.window(window)?.frame_profile_at(presentation.index)?;
+        let damage_rects = profile.damage_rects?;
+        let present_full = profile.present_full?;
         Some(Self {
             index: presentation.index.get(),
-            damage_rects: profile.damage_rects?,
+            damage_rects,
+            copy_rects: profile.copy_rects?,
             blit_bytes: profile.blit_bytes?,
             full_blit: profile.full_blit?,
-            present_full: profile.present_full?,
+            present_full,
             resubmitted_chunks: profile.resubmitted_chunks.unwrap_or(0),
         })
+    }
+
+    fn present_matches_the_plan(self) -> bool {
+        self.present_full == (self.damage_rects == 0)
     }
 }
 
@@ -415,20 +424,21 @@ impl Driver {
             let fallback = self
                 .flip_wait
                 .get_or_insert_with(|| Instant::now() + Duration::from_secs(FIRST_FLIP_WAIT_SECS));
-            if flips || Instant::now() >= *fallback {
+            if flips {
                 self.a_first = Some(a_history[0]);
                 self.b_first = Some(b_history[0]);
-                if a_history[0].flip.is_none() {
-                    self.notes.push(SmolStr::new_static(
-                        "A 首帧可见性用 DXGI presented_at 下界（本窗口首帧 flip 证据未在等待期内出现）",
-                    ));
-                }
-                if b_history.iter().any(|entry| entry.flip.is_none()) {
-                    self.notes.push(SmolStr::new_static(
-                        "B 的 flip 证据不完整：present 计数可比，flip 计数按缺失读",
-                    ));
-                }
                 self.enter(Phase::StabilizeB);
+            } else if Instant::now() >= *fallback {
+                self.fail(
+                    app,
+                    format!(
+                        "W2a flip 硬断言失败：A 首帧 flip={:?}、B 首帧 flip={:?}；presented_at 下界不得替代 flip 证据（A history={}、B history={}）",
+                        a_history[0].flip.map(|flip| flip.present_count),
+                        b_history[0].flip.map(|flip| flip.present_count),
+                        a_history.len(),
+                        b_history.len()
+                    ),
+                );
             }
         }
         self.wait(app);
@@ -628,12 +638,30 @@ impl Driver {
             self.wait(app);
             return;
         }
-        if !sample.full_blit || !sample.present_full || sample.damage_rects != 0 {
+        if !sample.present_matches_the_plan() {
             self.fail(
                 app,
                 format!(
-                    "W2a：B 的全屏改帧必须是 full blit + full present（full_blit={} present_full={} damage_rects={} blit={}B）",
-                    sample.full_blit, sample.present_full, sample.damage_rects, sample.blit_bytes
+                    "W2a：B 的全屏改帧 present_full 必须由 present 派生（damage_rects={} present_full={}）",
+                    sample.damage_rects, sample.present_full
+                ),
+            );
+            return;
+        }
+        if !sample.full_blit
+            || !sample.present_full
+            || sample.damage_rects != 0
+            || sample.copy_rects != 0
+        {
+            self.fail(
+                app,
+                format!(
+                    "W2a：B 的全屏改帧必须是 full blit + full present 且无 rect copy（full_blit={} present_full={} damage_rects={} copy_rects={} blit={}B）",
+                    sample.full_blit,
+                    sample.present_full,
+                    sample.damage_rects,
+                    sample.copy_rects,
+                    sample.blit_bytes
                 ),
             );
             return;
@@ -707,6 +735,16 @@ impl Driver {
             return;
         }
         self.b_last_index = sample.index;
+        if !sample.present_matches_the_plan() {
+            self.fail(
+                app,
+                format!(
+                    "W2a：B 的小改帧 present_full 必须由 present 派生（damage_rects={} present_full={}）",
+                    sample.damage_rects, sample.present_full
+                ),
+            );
+            return;
+        }
         if sample.full_blit {
             self.full_ref_bytes = self.full_ref_bytes.max(sample.blit_bytes);
             self.small_full_frames = self.small_full_frames.saturating_add(1);
@@ -716,6 +754,16 @@ impl Driver {
                     format!(
                         "W2a：B 的小改帧 damage_rects 必须是 1（实际 {}，present_full={}）",
                         sample.damage_rects, sample.present_full
+                    ),
+                );
+                return;
+            }
+            if sample.copy_rects != 1 {
+                self.fail(
+                    app,
+                    format!(
+                        "W2a：B 的小改整面帧必须恰好一次 whole-surface copy（copy_rects={}）",
+                        sample.copy_rects
                     ),
                 );
                 return;
@@ -736,12 +784,12 @@ impl Driver {
             self.wait(app);
             return;
         }
-        if sample.damage_rects != 1 || sample.present_full {
+        if sample.damage_rects != 1 || sample.present_full || sample.copy_rects != 1 {
             self.fail(
                 app,
                 format!(
-                    "W2a：B 的 partial 帧 damage_rects 必须是 1 且 present 必须是 partial（damage_rects={} present_full={}）",
-                    sample.damage_rects, sample.present_full
+                    "W2a：B 的 partial 帧 damage_rects 必须是 1、copy_rects 必须是 1 且 present 必须是 partial（damage_rects={} copy_rects={} present_full={}）",
+                    sample.damage_rects, sample.copy_rects, sample.present_full
                 ),
             );
             return;
@@ -750,8 +798,8 @@ impl Driver {
             self.fail(
                 app,
                 format!(
-                    "W2a：partial blit {}B 超过整帧 blit {}B 的 50%（damage_rects={}）",
-                    sample.blit_bytes, self.full_ref_bytes, sample.damage_rects
+                    "W2a：partial blit {}B 超过整帧 blit {}B 的 50%（damage_rects={} copy_rects={}）",
+                    sample.blit_bytes, self.full_ref_bytes, sample.damage_rects, sample.copy_rects
                 ),
             );
             return;
@@ -769,8 +817,14 @@ impl Driver {
             return EXIT_FAILED;
         }
         if let Some(error) = run_error {
-            println!("SKIP W2a 真实窗口/swapchain 不可用：{error}");
-            return EXIT_OK;
+            if environment_skip(error) {
+                println!(
+                    "SKIP W2a 环境不可用（无桌面/无设备）：{error}；这是环境 SKIP（exit {EXIT_SKIPPED}），不是通过"
+                );
+                return EXIT_SKIPPED;
+            }
+            println!("FAIL W2a 真实窗口运行失败：{error}");
+            return EXIT_FAILED;
         }
         let (Some(a_first), Some(b_first), Some(full), Some(partial), Some(dpi_frame)) = (
             self.a_first,
@@ -779,8 +833,15 @@ impl Driver {
             self.partial_sample,
             self.a_dpi_frame,
         ) else {
-            println!("SKIP W2a 没有采到完整的真实窗口 present 样本");
-            return EXIT_OK;
+            println!(
+                "FAIL W2a 没有采到完整的真实窗口 present 样本（a_first={} b_first={} full={} partial={} dpi={}）",
+                self.a_first.is_some(),
+                self.b_first.is_some(),
+                self.full_sample.is_some(),
+                self.partial_sample.is_some(),
+                self.a_dpi_frame.is_some()
+            );
+            return EXIT_FAILED;
         };
         let before = self.b_before.clone().unwrap_or_default();
         let flips_before = before.iter().filter(|entry| entry.flip.is_some()).count();
@@ -802,12 +863,13 @@ impl Driver {
             b_first.flip.map(|flip| flip.present_count),
         );
         println!(
-            "# W2a DPI 隔离: A scale {}->{} dpi 帧 index={} resubmitted_chunks={} damage_rects={} blit={}B full_blit={} present_full={}；B present 数={} flip 数={} last_present_count={:?} resubmitted_chunks={}",
+            "# W2a DPI 隔离: A scale {}->{} dpi 帧 index={} resubmitted_chunks={} damage_rects={} copy_rects={} blit={}B full_blit={} present_full={}；B present 数={} flip 数={} last_present_count={:?} resubmitted_chunks={}",
             self.a_scale_before,
             self.a_dpi_scale.unwrap_or(self.a_scale_before),
             dpi_frame.index,
             dpi_frame.resubmitted_chunks,
             dpi_frame.damage_rects,
+            dpi_frame.copy_rects,
             dpi_frame.blit_bytes,
             dpi_frame.full_blit,
             dpi_frame.present_full,
@@ -817,18 +879,20 @@ impl Driver {
             self.b_after_dpi_resubmitted.unwrap_or(0),
         );
         println!(
-            "# W2a damage/blit: 全屏改帧 index={} blit={}B full_blit={} present_full={} damage_rects={}；小改整面帧 {} 个；partial 帧 index={} blit={}B full_blit={} present_full={} damage_rects={} ratio={ratio:.4}%",
+            "# W2a damage/blit: 全屏改帧 index={} blit={}B full_blit={} present_full={} damage_rects={} copy_rects={}；小改整面帧 {} 个；partial 帧 index={} blit={}B full_blit={} present_full={} damage_rects={} copy_rects={} ratio={ratio:.4}%",
             full.index,
             full.blit_bytes,
             full.full_blit,
             full.present_full,
             full.damage_rects,
+            full.copy_rects,
             self.small_full_frames,
             partial.index,
             partial.blit_bytes,
             partial.full_blit,
             partial.present_full,
             partial.damage_rects,
+            partial.copy_rects,
         );
         for note in &self.notes {
             println!("# W2a note: {note}");
@@ -839,6 +903,16 @@ impl Driver {
         );
         EXIT_OK
     }
+}
+
+fn environment_skip(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::UnsupportedGpu { .. }
+            | EngineError::Swapchain { .. }
+            | EngineError::WindowCreate { .. }
+            | EngineError::Composition { .. }
+    )
 }
 
 fn spawn_waker(handle: AppHandle, stop: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
@@ -873,8 +947,10 @@ pub(crate) fn run() -> i32 {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            println!("SKIP W2a tokio runtime 创建失败：{error}");
-            return EXIT_OK;
+            println!(
+                "SKIP W2a 环境不可用（tokio runtime 创建失败）：{error}；这是环境 SKIP（exit {EXIT_SKIPPED}），不是通过"
+            );
+            return EXIT_SKIPPED;
         }
     };
     let mut app = App::new(runtime.handle().clone());
