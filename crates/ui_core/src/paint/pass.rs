@@ -14,7 +14,7 @@ use crate::{
     node::{
         id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
-        tree::{BakedGeometryChunk, NodeKind, NodeTree},
+        tree::{BakedGeometryChunk, NodeKind, NodeTree, PopupTransform},
     },
     paint::{
         color::Color,
@@ -730,6 +730,13 @@ struct GroupComposite {
     transform: TransformId,
 }
 
+#[derive(Clone, Copy)]
+struct CompositeScale {
+    factor: f32,
+    pivot: LogicalPoint,
+    popup: bool,
+}
+
 struct GroupFrame {
     node: NodeId,
     effect: EffectId,
@@ -900,12 +907,49 @@ fn paint_node_emit(
     let cache = context.tree.cache_mode(node).is_bitmap();
     let animated_scale = context.tree.animated_scale_at(node.index() as usize);
     let layer_scale = context.tree.layer_scale(node);
-    let composite_scale = (animated_scale != 1.0
-        && state.children_range.len() > 0
-        && !state.needs_screen_bake
-        && state.geometry.is_none()
-        && (context.mode.is_full() || layer_scale.is_some()))
-    .then_some(animated_scale);
+    let own_popup_scale = transform
+        .map(PopupTransform::paint_scale)
+        .filter(|scale| *scale != 1.0);
+    let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
+    let composite_layer =
+        state.children_range.len() > 0 && !state.needs_screen_bake && state.geometry.is_none();
+    #[cfg(feature = "test-support")]
+    let popup_composite_allowed = !context.tree.popup_scale_baking();
+    #[cfg(not(feature = "test-support"))]
+    let popup_composite_allowed = true;
+    let composite_scale = if animated_scale != 1.0
+        && composite_layer
+        && (context.mode.is_full() || layer_scale.is_some())
+    {
+        Some(CompositeScale {
+            factor: animated_scale,
+            pivot: state.origin,
+            popup: false,
+        })
+    } else if popup_composite_allowed
+        && let Some(factor) = own_popup_scale
+        && popup_opacity > 0.0
+        && composite_layer
+        && (context.mode.is_full() || layer_scale.is_some())
+    {
+        Some(CompositeScale {
+            factor,
+            pivot: transform.map_or(LogicalPoint::ZERO, |transform| transform.pivot),
+            popup: true,
+        })
+    } else if own_popup_scale.is_none()
+        && !context.mode.is_full()
+        && animated_scale == 1.0
+        && let Some(stale) = layer_scale
+    {
+        Some(CompositeScale {
+            factor: 1.0,
+            pivot: stale.pivot,
+            popup: true,
+        })
+    } else {
+        None
+    };
     if composite_scale.is_none()
         && context.mode.is_full()
         && let Some(stale) = layer_scale
@@ -926,7 +970,6 @@ fn paint_node_emit(
     let (chain, effect, palette, in_layer, alpha) = if plain {
         (ChainId::NONE, EffectId::NONE, false, false, 1.0)
     } else {
-        let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
         let palette_candidate = !input.in_layer && !state.needs_screen_bake;
         let chain = resolve_chain(
@@ -952,18 +995,18 @@ fn paint_node_emit(
         group =
             (alpha_local != 1.0 || cache || composite_scale.is_some()) && context.mode.is_full();
         if let Some(scale) = composite_scale {
-            let pivot = state.origin;
+            let pivot = scale.pivot;
             let transform = {
                 let chains = context.tree.chains_mut();
                 match layer_scale {
                     Some(existing) => {
                         chains.set_translate_at(existing.transform.index(), pivot);
-                        chains.set_scale_at(existing.transform.index(), scale);
+                        chains.set_scale_at(existing.transform.index(), scale.factor);
                         existing.transform
                     }
                     None => {
                         let id = chains.alloc_translate(pivot);
-                        chains.set_scale_at(id.index(), scale);
+                        chains.set_scale_at(id.index(), scale.factor);
                         id
                     }
                 }
@@ -982,6 +1025,7 @@ fn paint_node_emit(
         }
         (chain, effect, palette, in_layer, alpha)
     };
+    let popup_bake = popup_scale.filter(|_| composite_scale.is_none_or(|scale| !scale.popup));
     let effect_index = if palette || state.needs_screen_bake {
         context.tree.chains().chain_effect_index(chain)
     } else {
@@ -1018,15 +1062,7 @@ fn paint_node_emit(
             }
             context.emitted += 1;
             paint_geometry_node(
-                context,
-                node,
-                reusable,
-                geometry,
-                clip,
-                total,
-                alpha,
-                chain,
-                popup_scale,
+                context, node, reusable, geometry, clip, total, alpha, chain, popup_bake,
             )?;
         } else if reusable {
             if !context.group_stack.is_empty() {
@@ -1107,7 +1143,7 @@ fn paint_node_emit(
                 node_slot_offset,
                 alpha,
                 chain,
-                popup_scale,
+                popup_bake,
                 effect_index,
                 composite.is_some(),
             )?;
@@ -1159,7 +1195,7 @@ fn paint_node_emit(
             slot_offset: child_slot_offset,
             slot: child_slot,
             inherited_opacity: state.opacity,
-            inherited_scale: popup_scale,
+            inherited_scale: popup_bake,
             chain: child_chain,
             in_layer: child_in_layer,
         },
@@ -10913,6 +10949,81 @@ mod tests {
             h.tree.layers().ops().is_empty(),
             "没有 α/重叠/cache 的普通组不得留层"
         );
+    }
+
+    #[test]
+    fn a_popup_scale_with_offset_composites_once_about_its_pivot() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(20.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, group)
+            .expect("child");
+        set_layout(
+            &mut h.tree,
+            group,
+            LogicalRect::new(px(40.0), px(50.0), px(100.0), px(100.0)),
+        );
+        set_layout(
+            &mut h.tree,
+            child,
+            LogicalRect::new(px(40.0), px(50.0), px(20.0), px(20.0)),
+        );
+        let offset = LogicalPoint::new(px(7.0), px(-3.0));
+        let pivot = LogicalPoint::new(px(90.0), px(100.0));
+        h.tree.set_popup_transform(
+            group,
+            Some(crate::node::tree::PopupTransform {
+                offset,
+                opacity: 0.5,
+                scale: 0.75,
+                pivot,
+                blocked: false,
+            }),
+        );
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "popup scale 组必须强制 Layer 通道");
+        let layer = &layers[0];
+        assert_eq!(
+            h.tree.chains().palettes().transform_scale(layer.transform),
+            0.75,
+            "层合成槽位必须写入 popup scale"
+        );
+        assert_eq!(
+            layer.pivot,
+            [pivot.x.value(), pivot.y.value()],
+            "合成枢轴 = popup 枢轴（不是布局原点）"
+        );
+        assert_eq!(layer.composite, 0.5, "popup α 只合成一次");
+        let entry = h.tree.layer_scale(group).expect("层缩放槽位");
+        assert_eq!(entry.transform, layer.transform);
+        assert_eq!(entry.pivot, pivot);
+        let group_primitives = chunk_primitives(&h, group);
+        let Primitive::Quad(quad) = &group_primitives[0] else {
+            panic!("组的背景必须是 Quad");
+        };
+        assert_eq!(
+            quad.bounds,
+            LogicalRect::new(px(47.0), px(47.0), px(100.0), px(100.0)),
+            "popup offset 只施加一次、内容不烘焙 scale"
+        );
+        let child_primitives = chunk_primitives(&h, child);
+        let Primitive::Quad(child_quad) = &child_primitives[0] else {
+            panic!("子节点的背景必须是 Quad");
+        };
+        assert_eq!(
+            child_quad.bounds,
+            LogicalRect::new(px(47.0), px(47.0), px(20.0), px(20.0)),
+            "子节点内容同样不烘焙 scale，且不重复施加 offset"
+        );
+        assert_eq!(layer.content.len(), 2, "层内容 = 组 + 子节点");
     }
 
     #[test]

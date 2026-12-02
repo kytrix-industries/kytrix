@@ -235,7 +235,43 @@ fn quantize(value: f32) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerDump {
+    pub effect: u32,
+    pub scale: f32,
+    pub pivot: [f32; 2],
+    pub composite: f32,
+    pub target_origin: [i32; 2],
+    pub target_size: [u32; 2],
+    pub content: usize,
+    pub cache: bool,
+}
+
+#[must_use]
+pub fn layer_dump(app: &TestApp) -> Vec<LayerDump> {
+    let window = app
+        .app()
+        .window(app.window_id())
+        .expect("TestApp's window must exist");
+    let tree = window.tree();
+    let palette = tree.chains().palette_payload();
+    tree.layers()
+        .published()
+        .iter()
+        .map(|layer| LayerDump {
+            effect: layer.effect.index(),
+            scale: palette.transform_scale(layer.transform),
+            pivot: layer.pivot,
+            composite: layer.composite,
+            target_origin: layer.target.physical_origin(),
+            target_size: layer.target.physical_size(),
+            content: layer.content.len(),
+            cache: layer.cache,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SignalSlotStats {
     pub slots: usize,
     pub live: usize,

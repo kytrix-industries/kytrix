@@ -69,6 +69,8 @@ pub(crate) fn new() -> NodeTree {
         painted_extents: vec![None],
         popup_transforms: vec![None],
         layer_scales: vec![None],
+        #[cfg(feature = "test-support")]
+        popup_scale_baking: false,
         paint_scales: vec![(1.0, LogicalPoint::ZERO)],
         chunk_origins: vec![None],
         popup_pointer_transparent: vec![false],

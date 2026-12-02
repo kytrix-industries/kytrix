@@ -5375,16 +5375,6 @@ fn painted_quad(app: &TestApp, node: NodeId) -> LogicalRect {
         .expect("popup content quad must be painted")
 }
 
-fn scaled_about(rect: LogicalRect, factor: f32) -> LogicalRect {
-    let center = rect_center(rect);
-    LogicalRect::new(
-        px(center.x.value() - rect.size.width.value() * factor / 2.0),
-        px(center.y.value() - rect.size.height.value() * factor / 2.0),
-        px(rect.size.width.value() * factor),
-        px(rect.size.height.value() * factor),
-    )
-}
-
 fn rect_center(rect: LogicalRect) -> LogicalPoint {
     point(
         (rect.origin.x + rect.size.width / 2.0).value(),
@@ -5410,17 +5400,30 @@ fn percentile(samples: &[Duration], percentile: f32) -> Duration {
     sorted[index.min(sorted.len() - 1)]
 }
 
-fn scaled_rect_about(rect: LogicalRect, pivot: LogicalPoint, factor: f32) -> LogicalRect {
-    LogicalRect::new(
-        px(pivot.x.value() + factor * (rect.origin.x - pivot.x).value()),
-        px(pivot.y.value() + factor * (rect.origin.y - pivot.y).value()),
-        px(rect.size.width.value() * factor),
-        px(rect.size.height.value() * factor),
-    )
+fn full_paint_frames(app: &TestApp) -> u64 {
+    app.app()
+        .window(win(app))
+        .expect("window")
+        .tree()
+        .paint_counters()
+        .full_frames
+}
+
+fn popup_layer(
+    app: &TestApp,
+    center: LogicalPoint,
+) -> ui_core::test_support::diagnostics::LayerDump {
+    ui_core::test_support::diagnostics::layer_dump(app)
+        .into_iter()
+        .find(|layer| {
+            (layer.pivot[0] - center.x.value()).abs() < 0.01
+                && (layer.pivot[1] - center.y.value()).abs() < 0.01
+        })
+        .expect("popup 合成层必须存在")
 }
 
 #[test]
-fn fade_scale_open_paints_the_panel_scaled_around_its_center() {
+fn fade_scale_open_composites_the_panel_instead_of_baking_the_scale() {
     let mut app = TestApp::new();
     let mut spec = base_spec(Anchor::WindowRect(rect(100.0, 100.0, 60.0, 20.0)));
     spec.animation = PopupAnimation::FadeScale;
@@ -5450,6 +5453,7 @@ fn fade_scale_open_paints_the_panel_scaled_around_its_center() {
     assert_eq!(app.app().popup_rect(id).expect("rect").a11y, settled);
     assert!(!app.frame_record().damage_full, "open 缩放帧不得整帧重绘");
 
+    let full_frames = full_paint_frames(&app);
     app.advance(Duration::from_millis(6));
     frame(&mut app);
     let early = popup_snapshot(&app, id).paint_scale;
@@ -5457,13 +5461,23 @@ fn fade_scale_open_paints_the_panel_scaled_around_its_center() {
         early > 0.98 && early < 1.0,
         "首可见帧 scale 必须收敛：{early}"
     );
-    let first = painted_quad(&app, child);
-    assert_rect_close(first, scaled_about(settled, early));
-    let first_center = rect_center(first);
     assert!(
-        (first_center.x - center.x).value().abs() < 0.05
-            && (first_center.y - center.y).value().abs() < 0.05,
-        "缩放中心必须保持 popup 中心：{first_center:?} vs {center:?}"
+        full_paint_frames(&app) > full_frames,
+        "首次可见缩放帧必须一次性全量重建为合成层"
+    );
+    let early_layer = popup_layer(&app, center);
+    assert!(
+        (early_layer.scale - early).abs() < 1e-5,
+        "合成槽位必须写入 popup scale：{} vs {early}",
+        early_layer.scale
+    );
+    assert!(early_layer.content > 0, "合成层必须包含内容 chunk");
+    let first = painted_quad(&app, child);
+    assert_rect_close(first, settled);
+    assert_eq!(
+        rect_center(first),
+        center,
+        "内容不烘焙缩放 ⇒ 绘制几何保持稳定 rect 与中心"
     );
     let hit = app
         .probe()
@@ -5474,24 +5488,43 @@ fn fade_scale_open_paints_the_panel_scaled_around_its_center() {
         .map(|result| result.node)
         .expect("稳定 rect 内必须可命中");
     assert_ne!(hit, root_node(&app), "命中不得跟随绘制缩放");
-    assert!(damage_covers(&app, settled), "damage 必须覆盖缩放外延");
-    assert!(!app.frame_record().damage_full, "首可见缩放帧不得整帧重绘");
 
     app.advance(Duration::from_millis(24));
     frame(&mut app);
     let mid = popup_snapshot(&app, id).paint_scale;
     assert!(mid > 0.98 && mid < 1.0, "中段 scale 必须收敛：{mid}");
-    let mid_quad = painted_quad(&app, child);
-    assert_rect_close(mid_quad, scaled_about(settled, mid));
-    let mid_center = rect_center(mid_quad);
     assert!(
-        (mid_center.x - center.x).value().abs() < 0.05
-            && (mid_center.y - center.y).value().abs() < 0.05,
-        "动画中段中心必须不变：{mid_center:?}"
+        !app.frame_record().damage_full,
+        "调色板-only 缩放帧不得整帧重绘"
+    );
+    let mid_layer = popup_layer(&app, center);
+    assert!(
+        (mid_layer.scale - mid).abs() < 1e-5,
+        "中段帧必须只改合成槽位缩放：{} vs {mid}",
+        mid_layer.scale
+    );
+    assert_eq!(
+        mid_layer.pivot, early_layer.pivot,
+        "合成围绕 popup 中心（枢轴不随缩放漂移）"
+    );
+    assert_eq!(
+        (mid_layer.target_origin, mid_layer.target_size),
+        (early_layer.target_origin, early_layer.target_size),
+        "缩放不得改变层 target 分辨率/桶"
+    );
+    let mid_quad = painted_quad(&app, child);
+    assert_rect_close(mid_quad, settled);
+    assert_eq!(rect_center(mid_quad), center, "动画中段中心必须不变");
+    assert!(
+        app.frame_record()
+            .paint_log
+            .chunks
+            .iter()
+            .all(|entry| entry.node != child),
+        "中段缩放帧不得重发射 popup 内容 chunk（scale 走合成）"
     );
     assert_eq!(app.app().popup_rect(id).expect("rect").hit, settled);
-    assert!(damage_covers(&app, settled));
-    assert!(!app.frame_record().damage_full);
+    assert!(damage_covers(&app, settled), "damage 必须覆盖旧∪新合成盒");
 
     app.advance(Duration::from_millis(120));
     frame(&mut app);
@@ -5500,6 +5533,11 @@ fn fade_scale_open_paints_the_panel_scaled_around_its_center() {
         painted_quad(&app, child),
         settled,
         "动画结束后绘制回到稳定 rect"
+    );
+    assert_eq!(
+        popup_layer(&app, center).scale,
+        1.0,
+        "动画结束后合成槽位必须回到恒等缩放"
     );
     assert_eq!(app.app().popup_state(id), Some(PopupState::Open));
 }
@@ -5515,6 +5553,7 @@ fn fade_scale_close_reverses_the_scale_and_keeps_damage_local() {
     frame(&mut app);
     assert_eq!(popup_snapshot(&app, id).paint_scale, 1.0);
     let settled = app.app().popup_rect(id).expect("rect").hit;
+    let center = rect_center(settled);
     let child = popup_painted_child(&app, id);
     assert!(
         app.app_mut()
@@ -5526,15 +5565,15 @@ fn fade_scale_close_reverses_the_scale_and_keeps_damage_local() {
     frame(&mut app);
     let scale = popup_snapshot(&app, id).paint_scale;
     assert!(scale > 0.98 && scale < 1.0, "关闭必须 1→0.98 反向：{scale}");
-    let quad = painted_quad(&app, child);
-    assert_rect_close(quad, scaled_about(settled, scale));
-    let center = rect_center(settled);
-    let quad_center = rect_center(quad);
+    let layer = popup_layer(&app, center);
     assert!(
-        (quad_center.x - center.x).value().abs() < 0.05
-            && (quad_center.y - center.y).value().abs() < 0.05,
-        "关闭动画中心必须不变：{quad_center:?} vs {center:?}"
+        (layer.scale - scale).abs() < 1e-5,
+        "关闭帧合成槽位必须承接反向缩放：{} vs {scale}",
+        layer.scale
     );
+    let quad = painted_quad(&app, child);
+    assert_rect_close(quad, settled);
+    assert_eq!(rect_center(quad), center, "关闭动画中心必须不变");
     assert!(
         damage_covers(&app, settled),
         "关闭帧 damage 必须覆盖稳定 rect"
@@ -5548,7 +5587,7 @@ fn fade_scale_close_reverses_the_scale_and_keeps_damage_local() {
 }
 
 #[test]
-fn fade_scale_paints_the_same_logical_geometry_at_dpr_one_and_two() {
+fn fade_scale_composites_the_same_logical_geometry_at_dpr_one_and_two() {
     let mut painted = Vec::new();
     for factor in [1.0_f32, 2.0] {
         let dpr = DevicePixelRatio::new(factor).expect("dpr");
@@ -5564,30 +5603,28 @@ fn fade_scale_paints_the_same_logical_geometry_at_dpr_one_and_two() {
         assert!(scale > 0.98 && scale < 1.0);
         let child = popup_painted_child(&app, id);
         let quad = painted_quad(&app, child);
-        assert_rect_close(quad, scaled_about(settled, scale));
-        let dump = ui_core::test_support::diagnostics::frame_dump(&app);
-        let expected = [
-            quad.origin.x.value() * factor,
-            quad.origin.y.value() * factor,
-            quad.size.width.value() * factor,
-            quad.size.height.value() * factor,
-        ];
-        let matched = dump.instances.iter().any(|instance| {
-            (0..4).all(|index| (instance.bounds[index] - expected[index]).abs() <= 1.5)
-        });
+        assert_rect_close(quad, settled);
+        let layer = popup_layer(&app, rect_center(settled));
         assert!(
-            matched,
-            "DPR {factor} 必须把缩放后的逻辑矩形落到对应物理像素：{expected:?} in {:?}",
-            dump.instances
-                .iter()
-                .map(|instance| instance.bounds)
-                .collect::<Vec<_>>()
+            (layer.scale - scale).abs() < 1e-5,
+            "DPR {factor} 的层合成缩放必须等于逻辑 paint scale"
+        );
+        let bucket = 64.0 * factor;
+        assert_eq!(
+            layer.target_origin,
+            [bucket as i32, bucket as i32],
+            "DPR {factor} 的层桶原点必须只由内容包围盒与 DPR 决定"
+        );
+        assert_eq!(
+            layer.target_size,
+            [192 * factor as u32, 192 * factor as u32],
+            "DPR {factor} 的层 target 物理尺寸必须只由内容桶与 DPR 决定"
         );
         painted.push(quad);
     }
     assert_eq!(
         painted[0], painted[1],
-        "缩放变换是逻辑空间变换，逻辑绘制几何必须与 DPR 无关"
+        "缩放是逻辑空间变换；内容不烘焙缩放 ⇒ 逻辑绘制几何必须与 DPR 无关"
     );
 }
 
@@ -5796,7 +5833,7 @@ fn popup_open_and_close_frames_stay_within_the_frame_budget() {
 }
 
 #[test]
-fn fade_scale_scales_canvas_content_about_the_popup_center() {
+fn fade_scale_composites_canvas_content_about_the_popup_center() {
     let mut app = TestApp::new();
     let mut spec = base_spec(Anchor::WindowRect(rect(100.0, 100.0, 60.0, 20.0)));
     spec.animation = PopupAnimation::FadeScale;
@@ -5826,15 +5863,19 @@ fn fade_scale_scales_canvas_content_about_the_popup_center() {
         )
         .expect("open canvas popup");
     frame(&mut app);
+    let full_frames = full_paint_frames(&app);
     app.advance(Duration::from_millis(30));
     frame(&mut app);
     let settled = app.app().popup_rect(id).expect("rect").hit;
     assert_eq!(settled, rect(100.0, 124.0, 60.0, 40.0));
     let scale = popup_snapshot(&app, id).paint_scale;
     assert!(scale > 0.98 && scale < 1.0, "scale 必须收敛：{scale}");
+    assert!(
+        full_paint_frames(&app) > full_frames,
+        "首次可见缩放帧必须一次性全量重建为合成层"
+    );
     let canvas_node = popup_painted_child(&app, id);
     let quad_world = LogicalRect::new(px(110.0), px(132.0), px(30.0), px(20.0));
-    let expected = scaled_about(quad_world, scale);
     let recorded = app
         .rendered()
         .expect("rendered frame")
@@ -5843,17 +5884,46 @@ fn fade_scale_scales_canvas_content_about_the_popup_center() {
         .find(|primitive| primitive.node == canvas_node && primitive.kind == PrimitiveKind::Quad)
         .map(|primitive| primitive.bounds)
         .expect("canvas content quad must be recorded");
-    assert_rect_close(recorded, expected);
+    assert_rect_close(recorded, quad_world);
     let center = rect_center(settled);
     assert!(
         (center.x - px(130.0)).value().abs() < 0.05 && (center.y - px(144.0)).value().abs() < 0.05,
         "Canvas popup 中心保持稳定 rect 中心"
     );
-    assert!(!app.frame_record().damage_full);
+    let layer = popup_layer(&app, center);
+    assert!(
+        (layer.scale - scale).abs() < 1e-5,
+        "Canvas 内容也必须随 popup 合成层缩放"
+    );
+    assert!(layer.content > 0, "合成层必须包含 canvas chunk");
+
+    app.advance(Duration::from_millis(10));
+    frame(&mut app);
+    assert!(
+        !app.frame_record().damage_full,
+        "升级为合成层之后 canvas 缩放帧不得整帧重绘"
+    );
+    assert!(
+        app.frame_record()
+            .paint_log
+            .chunks
+            .iter()
+            .all(|entry| entry.node != canvas_node),
+        "canvas chunk 不得随 scale 重发射（α/scale 只走合成）"
+    );
+    let recorded = app
+        .rendered()
+        .expect("rendered frame")
+        .primitives
+        .iter()
+        .find(|primitive| primitive.node == canvas_node && primitive.kind == PrimitiveKind::Quad)
+        .map(|primitive| primitive.bounds)
+        .expect("canvas content quad must still be recorded");
+    assert_rect_close(recorded, quad_world);
 }
 
 #[test]
-fn fade_scale_scales_the_shadow_offset_as_a_vector() {
+fn fade_scale_composites_the_shadow_with_the_panel() {
     let mut app = TestApp::new();
     let window = win(&app);
     let mut spec = base_spec(Anchor::WindowRect(rect(576.5, 450.0, 0.0, 0.0)));
@@ -5883,6 +5953,7 @@ fn fade_scale_scales_the_shadow_offset_as_a_vector() {
         )
         .expect("open shadow popup");
     frame(&mut app);
+    let full_frames = full_paint_frames(&app);
     app.advance(Duration::from_millis(30));
     frame(&mut app);
     let settled = app.app().popup_rect(id).expect("rect").hit;
@@ -5899,20 +5970,18 @@ fn fade_scale_scales_the_shadow_offset_as_a_vector() {
         (scale - 0.991_562_5).abs() < 1e-5,
         "30ms 处 scale 必须是 0.9915625：{scale}"
     );
+    assert!(
+        full_paint_frames(&app) > full_frames,
+        "首次可见缩放帧必须一次性全量重建为合成层"
+    );
+    let layer = popup_layer(&app, pivot);
+    assert!(
+        (layer.scale - scale).abs() < 1e-5,
+        "阴影所在的 popup 内容必须随合成层整体缩放"
+    );
     let child = popup_painted_child(&app, id);
     let shadow_rect = settled.outset(px(2.0));
     let shadow_offset = point(0.0, 13.0);
-    let scaled_rect = scaled_rect_about(shadow_rect, pivot, scale);
-    let expected_origin = point(
-        scaled_rect.origin.x.value() + scale * shadow_offset.x.value(),
-        scaled_rect.origin.y.value() + scale * shadow_offset.y.value(),
-    );
-    let expected = LogicalRect::new(
-        expected_origin.x,
-        expected_origin.y,
-        scaled_rect.size.width,
-        scaled_rect.size.height,
-    );
     let recorded = app
         .rendered()
         .expect("rendered frame")
@@ -5921,24 +5990,13 @@ fn fade_scale_scales_the_shadow_offset_as_a_vector() {
         .find(|primitive| primitive.node == child && primitive.kind == PrimitiveKind::Shadow)
         .map(|primitive| primitive.bounds)
         .expect("shadow primitive must be recorded");
-    assert_rect_close(recorded, scaled_rect);
-    let buggy_offset = point(
-        pivot.x.value() + scale * (shadow_offset.x - pivot.x).value(),
-        pivot.y.value() + scale * (shadow_offset.y - pivot.y).value(),
-    );
-    assert!(
-        (expected.origin.y - (scaled_rect.origin.y + buggy_offset.y))
-            .value()
-            .abs()
-            > 2.0,
-        "回归守卫：把阴影 offset 当点变换会产生 >2px 的漂移"
-    );
+    assert_rect_close(recorded, shadow_rect);
     let dump = ui_core::test_support::diagnostics::frame_dump(&app);
     let expected_device = [
-        expected.origin.x.value(),
-        expected.origin.y.value(),
-        expected.size.width.value(),
-        expected.size.height.value(),
+        shadow_rect.origin.x.value() + shadow_offset.x.value(),
+        shadow_rect.origin.y.value() + shadow_offset.y.value(),
+        shadow_rect.size.width.value(),
+        shadow_rect.size.height.value(),
     ];
     let matched = dump.instances.iter().any(|instance| {
         instance.kind == 3u32
@@ -5946,14 +6004,44 @@ fn fade_scale_scales_the_shadow_offset_as_a_vector() {
     });
     assert!(
         matched,
-        "阴影 GPU 实例必须等于 f*offset + pivot 变换（DPR1，pivot 676,504，f={scale}）：期望 {expected_device:?}，实际 {:?}",
+        "阴影实例必须保持内容空间 rect+offset（整体随层缩放）：期望 {expected_device:?}，实际 {:?}",
         dump.instances
             .iter()
             .filter(|instance| instance.kind == 3u32)
             .map(|instance| instance.bounds)
             .collect::<Vec<_>>()
     );
-    assert!(!app.frame_record().damage_full);
+
+    app.advance(Duration::from_millis(10));
+    frame(&mut app);
+    assert!(
+        !app.frame_record().damage_full,
+        "升级为合成层之后阴影缩放帧不得整帧重绘"
+    );
+    assert!(
+        app.frame_record()
+            .paint_log
+            .chunks
+            .iter()
+            .all(|entry| entry.node != child),
+        "阴影 chunk 不得随 scale 重发射"
+    );
+    let later_scale = popup_snapshot(&app, id).paint_scale;
+    assert!(
+        later_scale > scale && later_scale < 1.0,
+        "scale 必须继续收敛"
+    );
+    let layer = popup_layer(&app, pivot);
+    assert!((layer.scale - later_scale).abs() < 1e-5);
+    let recorded = app
+        .rendered()
+        .expect("rendered frame")
+        .primitives
+        .iter()
+        .find(|primitive| primitive.node == child && primitive.kind == PrimitiveKind::Shadow)
+        .map(|primitive| primitive.bounds)
+        .expect("shadow primitive must still be recorded");
+    assert_rect_close(recorded, shadow_rect);
 }
 
 #[test]
@@ -6087,40 +6175,73 @@ fn fade_scale_scales_glyph_runs_and_images_in_animation_frames() {
     let mut app = TestApp::new();
     let id = open_glyph_image_popup(&mut app, PopupAnimation::FadeScale);
     frame(&mut app);
+    let full_frames = full_paint_frames(&app);
     app.advance(Duration::from_millis(30));
     frame(&mut app);
     assert_eq!(app.app().popup_rect(id).expect("rect").hit, settled);
     let scale = popup_snapshot(&app, id).paint_scale;
     assert!(scale > 0.98 && scale < 1.0, "scale 必须收敛：{scale}");
+    assert!(
+        full_paint_frames(&app) > full_frames,
+        "首次可见缩放帧必须一次性全量重建为合成层"
+    );
     let pivot = rect_center(settled);
     let rendered = app.rendered().expect("scaled frame");
     let glyph = rendered
         .primitives
         .iter()
-        .find(|primitive| {
-            primitive.node == glyph_node.0 && primitive.kind == PrimitiveKind::GlyphRun
-        })
-        .map(|primitive| primitive.bounds)
-        .expect("scaled glyph run");
+        .find(|primitive| primitive.kind == PrimitiveKind::GlyphRun)
+        .map(|primitive| (primitive.node, primitive.bounds))
+        .expect("glyph run must still be recorded");
     let image = rendered
         .primitives
         .iter()
-        .find(|primitive| primitive.node == image_node.0 && primitive.kind == PrimitiveKind::Image)
+        .find(|primitive| primitive.kind == PrimitiveKind::Image)
+        .map(|primitive| (primitive.node, primitive.bounds))
+        .expect("image must still be recorded");
+    assert_rect_close(glyph.1, glyph_node.1);
+    assert_rect_close(image.1, image_node.1);
+    let layer = popup_layer(&app, pivot);
+    assert!(
+        (layer.scale - scale).abs() < 1e-5,
+        "GlyphRun/Image 内容必须随 popup 合成层缩放（不逐图元烘焙）"
+    );
+
+    app.advance(Duration::from_millis(10));
+    frame(&mut app);
+    assert!(
+        !app.frame_record().damage_full,
+        "升级为合成层之后 scale 动画帧不得整帧重绘"
+    );
+    assert!(
+        app.frame_record()
+            .paint_log
+            .chunks
+            .iter()
+            .all(|entry| entry.node != glyph.0 && entry.node != image.0),
+        "glyph/image chunk 不得随 scale 重发射"
+    );
+    let later = popup_snapshot(&app, id).paint_scale;
+    assert!(later > scale && later < 1.0);
+    assert!(
+        (popup_layer(&app, pivot).scale - later).abs() < 1e-5,
+        "后续帧必须只改合成槽位缩放"
+    );
+    let rendered = app.rendered().expect("scaled frame");
+    let glyph_later = rendered
+        .primitives
+        .iter()
+        .find(|primitive| primitive.node == glyph.0 && primitive.kind == PrimitiveKind::GlyphRun)
         .map(|primitive| primitive.bounds)
-        .expect("scaled image");
-    assert_rect_close(glyph, scaled_rect_about(glyph_node.1, pivot, scale));
-    assert_rect_close(image, scaled_rect_about(image_node.1, pivot, scale));
-    assert!(
-        glyph.size.width < glyph_node.1.size.width && glyph.size.height < glyph_node.1.size.height,
-        "GlyphRun 尺寸必须随 scale 收缩：{glyph:?} vs {:?}",
-        glyph_node.1
-    );
-    assert!(
-        image.size.width < image_node.1.size.width,
-        "Image 尺寸必须随 scale 收缩：{image:?} vs {:?}",
-        image_node.1
-    );
-    assert!(!app.frame_record().damage_full, "scale 动画帧不得整帧重绘");
+        .expect("glyph run must still be recorded");
+    let image_later = rendered
+        .primitives
+        .iter()
+        .find(|primitive| primitive.node == image.0 && primitive.kind == PrimitiveKind::Image)
+        .map(|primitive| primitive.bounds)
+        .expect("image must still be recorded");
+    assert_rect_close(glyph_later, glyph_node.1);
+    assert_rect_close(image_later, image_node.1);
 }
 
 #[test]

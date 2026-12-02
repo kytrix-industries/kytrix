@@ -1969,6 +1969,12 @@ mod tests {
             .window_mut(window)
             .expect("窗口")
             .tree_mut()
+            .set_popup_scale_baking(true);
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
             .set_popup_transform(
                 baked_group,
                 Some(PopupTransform {
@@ -2038,5 +2044,562 @@ mod tests {
             pixel_at(&pixels_composite, (170, 170)),
             "合成缩放必须真的缩小内容"
         );
+    }
+
+    fn fade_scale_spec() -> crate::popup::PopupSpec {
+        let mut spec = crate::popup::PopupSpec::new(
+            crate::popup::Anchor::WindowRect(LogicalRect::new(
+                px(100.0),
+                px(100.0),
+                px(60.0),
+                px(20.0),
+            )),
+            crate::popup::PlacementSpec::default(),
+        );
+        spec.animation = crate::popup::PopupAnimation::FadeScale;
+        spec.focus = crate::popup::FocusPolicy::None;
+        spec
+    }
+
+    fn popup_content_node(app: &TestApp, id: crate::popup::PopupId) -> NodeId {
+        app.app()
+            .popup_stack(app.window_id())
+            .expect("stack")
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("popup entry")
+            .node
+    }
+
+    fn popup_center(id: crate::popup::PopupId, app: &TestApp) -> LogicalPoint {
+        let settled = app.app().popup_rect(id).expect("rect").hit;
+        LogicalPoint::new(
+            settled.origin.x + settled.size.width / 2.0,
+            settled.origin.y + settled.size.height / 2.0,
+        )
+    }
+
+    fn panel_popup(
+        app: &mut TestApp,
+        animation: crate::popup::PopupAnimation,
+    ) -> (crate::popup::PopupId, NodeId, NodeId) {
+        let window = app.window_id();
+        let mut spec = fade_scale_spec();
+        spec.animation = animation;
+        let id = app
+            .app_mut()
+            .open_popup(
+                window,
+                spec,
+                move |app, window, node| {
+                    let tree = app.window_mut(window).expect("窗口").tree_mut();
+                    let panel = NodeBuilder::boxed()
+                        .style(StyleBuilder::new().size(px(120.0), px(80.0)).build())
+                        .paint(white())
+                        .build(tree, node)?;
+                    NodeBuilder::boxed()
+                        .style(absolute_at(LogicalRect::new(
+                            px(0.0),
+                            px(0.0),
+                            px(40.0),
+                            px(40.0),
+                        )))
+                        .paint(red_fill())
+                        .build(tree, panel)?;
+                    NodeBuilder::boxed()
+                        .style(absolute_at(LogicalRect::new(
+                            px(20.0),
+                            px(20.0),
+                            px(40.0),
+                            px(40.0),
+                        )))
+                        .paint(green_fill())
+                        .build(tree, panel)?;
+                    Ok(())
+                },
+                None,
+            )
+            .expect("popup");
+        let content = popup_content_node(app, id);
+        let panel = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .child_at(content, 0)
+            .expect("panel");
+        (id, content, panel)
+    }
+
+    fn childless_popup(
+        app: &mut TestApp,
+        animation: crate::popup::PopupAnimation,
+    ) -> (crate::popup::PopupId, NodeId) {
+        let window = app.window_id();
+        let mut spec = fade_scale_spec();
+        spec.animation = animation;
+        let id = app
+            .app_mut()
+            .open_popup(
+                window,
+                spec,
+                move |app, window, node| {
+                    let tree = app.window_mut(window).expect("窗口").tree_mut();
+                    NodeBuilder::boxed()
+                        .style(StyleBuilder::new().size(px(120.0), px(80.0)).build())
+                        .paint(blue())
+                        .build(tree, node)?;
+                    Ok(())
+                },
+                None,
+            )
+            .expect("popup");
+        let content = popup_content_node(app, id);
+        let panel = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .child_at(content, 0)
+            .expect("panel");
+        (id, panel)
+    }
+
+    fn popup_scale(layer: &crate::render::layer::LayerOp, app: &TestApp) -> f32 {
+        app.app()
+            .window(app.window_id())
+            .expect("窗口")
+            .tree()
+            .chains()
+            .palettes()
+            .transform_scale(layer.transform)
+    }
+
+    fn popup_layer_of(app: &TestApp, center: LogicalPoint) -> crate::render::layer::LayerOp {
+        published_layers(app)
+            .into_iter()
+            .find(|layer| {
+                (layer.pivot[0] - center.x.value()).abs() < 0.01
+                    && (layer.pivot[1] - center.y.value()).abs() < 0.01
+            })
+            .expect("popup 合成层")
+    }
+
+    #[test]
+    fn a_popup_fade_scale_mid_frame_composites_the_whole_panel() {
+        let _guard = gpu_guard();
+        let mut composite = TestApp::new();
+        backdrop(&mut composite);
+        let (id, _content, _panel) =
+            panel_popup(&mut composite, crate::popup::PopupAnimation::FadeScale);
+        let _ = drain(&mut composite);
+        composite.advance(Duration::from_millis(30));
+        let _ = drain(&mut composite);
+        let center = popup_center(id, &composite);
+        let scale = composite
+            .app()
+            .popup_stack(composite.window_id())
+            .expect("stack")
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("entry")
+            .paint_scale;
+        assert!(
+            (scale - 0.991_562_5).abs() < 1e-5,
+            "30ms 处 popup scale 必须是 0.9915625：{scale}"
+        );
+        let layer = popup_layer_of(&composite, center);
+        assert!(
+            (popup_scale(&layer, &composite) - scale).abs() < 1e-6,
+            "层合成槽位必须写入 popup scale"
+        );
+        assert_eq!(
+            layer.target.physical_size(),
+            [192, 192],
+            "层 target 分辨率只由 64px 逻辑桶与 DPR 决定，与 scale 无关"
+        );
+        assert_eq!(layer.target.physical_origin(), [64, 64]);
+        let pixels_composite = baseline(&composite);
+
+        let mut baked = TestApp::new();
+        backdrop(&mut baked);
+        let window = baked.window_id();
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_scale_baking(true);
+        let (baked_id, _baked_content, _baked_panel) =
+            panel_popup(&mut baked, crate::popup::PopupAnimation::FadeScale);
+        let _ = drain(&mut baked);
+        baked.advance(Duration::from_millis(30));
+        let _ = drain(&mut baked);
+        {
+            let tree = baked.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.force_full_paint();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let _ = baked.app_mut().frame_forced(window).expect("窗口");
+        let _ = baked_id;
+        let baked_scale = baked
+            .app()
+            .popup_stack(window)
+            .expect("stack")
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == baked_id)
+            .expect("entry")
+            .paint_scale;
+        assert_eq!(
+            baked_scale.to_bits(),
+            scale.to_bits(),
+            "参考帧必须与合成帧处于同一动画时刻"
+        );
+        let baked_tree = baked.app().window(window).expect("窗口").tree();
+        assert!(
+            baked_tree.layers().published().iter().all(|layer| {
+                baked_tree
+                    .chains()
+                    .palettes()
+                    .transform_scale(layer.transform)
+                    == 1.0
+            }),
+            "权威逐图元烘焙参考不得占用合成 scale 槽位"
+        );
+        let pixels_baked = baseline(&baked);
+
+        let edges = [100u32, 120, 140, 160, 220, 124, 144, 164, 184, 204];
+        let (span, compared) = interior_span(&pixels_baked, &pixels_composite, &edges);
+        assert!(compared > 0, "必须真的比较了全覆盖像素");
+        assert!(
+            span <= 1,
+            "FadeScale 中段帧合成 vs 权威逐图元烘焙必须 ≤1 LSB：span={span}"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (110, 130)),
+            pixel_at(&pixels_baked, (110, 130)),
+            "红块内部必须与烘焙参考逐字节一致"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (130, 150)),
+            pixel_at(&pixels_baked, (130, 150)),
+            "绿块内部必须与烘焙参考逐字节一致"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (210, 194)),
+            pixel_at(&pixels_baked, (210, 194)),
+            "面板内部必须逐字节一致"
+        );
+        assert_ne!(
+            pixel_at(&pixels_composite, (110, 130)),
+            WHITE,
+            "红块内部必须真的有内容"
+        );
+        assert_ne!(
+            pixel_at(&pixels_composite, (130, 150)),
+            WHITE,
+            "绿块内部必须真的有内容"
+        );
+
+        let mut later = TestApp::new();
+        backdrop(&mut later);
+        let (later_id, _content, _panel) =
+            panel_popup(&mut later, crate::popup::PopupAnimation::FadeScale);
+        let _ = drain(&mut later);
+        later.advance(Duration::from_millis(50));
+        let _ = drain(&mut later);
+        let later_layer = popup_layer_of(&later, popup_center(later_id, &later));
+        assert_eq!(
+            later_layer.target.physical_size(),
+            layer.target.physical_size(),
+            "改 scale 不得更换 target 分辨率"
+        );
+        assert_eq!(
+            later_layer.target.physical_origin(),
+            layer.target.physical_origin()
+        );
+    }
+
+    #[test]
+    fn an_incremental_popup_scale_frame_damages_the_old_and_new_composite_bounds() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let (id, content, _panel) = panel_popup(&mut app, crate::popup::PopupAnimation::None);
+        let _ = drain(&mut app);
+        let window = app.window_id();
+        let center = popup_center(id, &app);
+        let transform = |scale: f32, opacity: f32| {
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity,
+                scale,
+                pivot: center,
+                blocked: false,
+            })
+        };
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.set_popup_transform(content, transform(0.9, 1.0));
+        }
+        let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+        let first = drain(&mut app);
+        let frame = replay_record(&app, &mut pixels, &first);
+        assert!(
+            matches!(frame, PixelFrame::Full(_)),
+            "首次合成帧必须整帧呈现（层首次建立）"
+        );
+        let bounds = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layer_scale(content)
+            .expect("层合成槽位")
+            .bounds;
+        let old_box = bounds.scaled_about(center, 0.9);
+        let new_box = bounds.scaled_about(center, 0.8);
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.set_popup_transform(content, transform(0.8, 0.7));
+        }
+        let incremental = drain(&mut app);
+        assert!(!incremental.damage_full, "调色板 scale/α 帧不得整帧重绘");
+        assert!(
+            damage_covers(&incremental.damage, device_rect(&app, old_box)),
+            "damage 必须覆盖旧的合成包围盒"
+        );
+        assert!(
+            damage_covers(&incremental.damage, device_rect(&app, new_box)),
+            "damage 必须覆盖新的合成包围盒"
+        );
+        let frame = replay_record(&app, &mut pixels, &incremental);
+        assert!(
+            matches!(frame, PixelFrame::Incremental { .. }),
+            "只改合成调色板的帧必须走持久目标增量通路"
+        );
+        let incremental_pixels = pixels_of(&frame).clone();
+        let layer = popup_layer_of(&app, center);
+        assert!(
+            (popup_scale(&layer, &app) - 0.8).abs() < 1e-6,
+            "增量帧必须把新 scale 写入层合成槽位"
+        );
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.force_full_paint();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let reemitted = app.frame_record().clone();
+        let reference = replay_record(&app, &mut pixels, &reemitted);
+        let reference_pixels = pixels_of(&reference).clone();
+        assert_eq!(
+            compare_pixels(&reference_pixels, &incremental_pixels, &[]).span,
+            0,
+            "增量 scale 帧 damage 必须覆盖旧∪新合成包围盒"
+        );
+    }
+
+    #[test]
+    fn a_popup_scale_without_children_stays_on_the_baked_path() {
+        let _guard = gpu_guard();
+        let render = |bake: bool| {
+            let mut app = TestApp::new();
+            backdrop(&mut app);
+            let window = app.window_id();
+            if bake {
+                app.app_mut()
+                    .window_mut(window)
+                    .expect("窗口")
+                    .tree_mut()
+                    .set_popup_scale_baking(true);
+            }
+            let (id, panel) = childless_popup(&mut app, crate::popup::PopupAnimation::None);
+            let _ = drain(&mut app);
+            let center = popup_center(id, &app);
+            app.app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut()
+                .set_popup_transform(
+                    panel,
+                    Some(crate::node::tree::PopupTransform {
+                        offset: LogicalPoint::ZERO,
+                        opacity: 0.7,
+                        scale: 0.9,
+                        pivot: center,
+                        blocked: false,
+                    }),
+                );
+            let _ = drain(&mut app);
+            let tree = app.app().window(window).expect("窗口").tree();
+            assert!(
+                tree.layer_scale(panel).is_none(),
+                "无子节点必须回退逐图元烘焙，不得占用层 scale 槽"
+            );
+            let scaled = LogicalRect::new(px(100.0), px(124.0), px(120.0), px(80.0))
+                .scaled_about(center, 0.9);
+            let chunk = tree.chunk_of(panel).expect("panel chunk");
+            let primitives = tree.chunks.chunk_primitives(chunk).expect("primitives");
+            let crate::paint::primitive::Primitive::Quad(quad) = &primitives[0] else {
+                panic!("面板必须是 Quad");
+            };
+            assert_eq!(quad.bounds, scaled, "回退路径必须逐图元烘焙 scale");
+            baseline(&app)
+        };
+        let baked_off = render(false);
+        let baked_on = render(true);
+        assert_eq!(
+            compare_pixels(&baked_off, &baked_on, &[]).span,
+            0,
+            "无子节点回退路径的像素必须与合成开关无关（现状一致）"
+        );
+        assert_ne!(
+            pixel_at(&baked_off, (110, 130)),
+            WHITE,
+            "缩放后的面板内部必须仍有内容"
+        );
+        assert_eq!(
+            pixel_at(&baked_off, (102, 126)),
+            WHITE,
+            "缩放后原左上角外必须回到背景"
+        );
+    }
+
+    #[test]
+    fn a_popup_scale_on_a_screen_baked_canvas_stays_baked() {
+        let _guard = gpu_guard();
+        let render = |bake: bool| {
+            let mut app = TestApp::new();
+            backdrop(&mut app);
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            if bake {
+                app.app_mut()
+                    .window_mut(window)
+                    .expect("窗口")
+                    .tree_mut()
+                    .set_popup_scale_baking(true);
+            }
+            let local = LogicalRect::new(px(0.0), px(0.0), px(60.0), px(40.0));
+            let canvas = canvas_with_quad(
+                local,
+                LogicalRect::new(px(10.0), px(8.0), px(30.0), px(20.0)),
+                Color::srgb(1.0, 0.0, 0.0, 1.0),
+            );
+            let node = mount_canvas_child(
+                &mut app,
+                root,
+                canvas,
+                LogicalRect::new(px(100.0), px(100.0), px(60.0), px(40.0)),
+            );
+            let _ = drain(&mut app);
+            let center = LogicalPoint::new(px(130.0), px(120.0));
+            app.app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut()
+                .set_popup_transform(
+                    node,
+                    Some(crate::node::tree::PopupTransform {
+                        offset: LogicalPoint::ZERO,
+                        opacity: 1.0,
+                        scale: 0.9,
+                        pivot: center,
+                        blocked: false,
+                    }),
+                );
+            let _ = drain(&mut app);
+            let tree = app.app().window(window).expect("窗口").tree();
+            assert!(
+                tree.layer_scale(node).is_none(),
+                "screen-baked 节点必须回退逐图元烘焙"
+            );
+            assert!(published_layers(&app).is_empty(), "回退路径不得产层");
+            baseline(&app)
+        };
+        let baked_off = render(false);
+        let baked_on = render(true);
+        assert_eq!(
+            compare_pixels(&baked_off, &baked_on, &[]).span,
+            0,
+            "screen-baked 回退路径的像素必须与合成开关无关（现状一致）"
+        );
+        assert_ne!(
+            pixel_at(&baked_off, (130, 120)),
+            WHITE,
+            "缩放后的画布必须仍有红色内容"
+        );
+        assert_eq!(
+            pixel_at(&baked_off, (101, 101)),
+            WHITE,
+            "缩放后画布外必须回到背景"
+        );
+    }
+
+    #[test]
+    fn a_settled_popup_layer_matches_a_direct_full_repaint() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let (id, _content, _panel) = panel_popup(&mut app, crate::popup::PopupAnimation::FadeScale);
+        let _ = drain(&mut app);
+        app.advance(Duration::from_millis(30));
+        let _ = drain(&mut app);
+        app.advance(Duration::from_millis(130));
+        let _ = drain(&mut app);
+        assert_eq!(
+            app.app()
+                .popup_stack(app.window_id())
+                .expect("stack")
+                .entries
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .expect("entry")
+                .paint_scale,
+            1.0,
+            "动画结束后 popup scale 必须回到 1"
+        );
+        let center = popup_center(id, &app);
+        let settled_layer = popup_layer_of(&app, center);
+        assert!(
+            (popup_scale(&settled_layer, &app) - 1.0).abs() < 1e-6,
+            "结束后合成槽位必须是恒等缩放"
+        );
+        let pixels_settled = baseline(&app);
+
+        let window = app.window_id();
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.force_full_paint();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        assert_eq!(
+            published_layers(&app).len(),
+            0,
+            "全量帧必须释放恒等合成槽位与层"
+        );
+        let pixels_direct = baseline(&app);
+        let diff = compare_pixels(&pixels_settled, &pixels_direct, &[]);
+        assert!(
+            diff.span <= 1,
+            "恒等合成层与直接绘制必须 ≤1 LSB：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+        for point in [(110u32, 130u32), (130, 150), (210, 194)] {
+            assert_eq!(
+                pixel_at(&pixels_settled, point),
+                pixel_at(&pixels_direct, point),
+                "稳定帧内部必须与直接重绘逐字节一致：{point:?}"
+            );
+        }
     }
 }

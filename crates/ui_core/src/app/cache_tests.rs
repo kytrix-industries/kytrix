@@ -761,3 +761,117 @@ fn a_cache_group_keeps_its_target_across_composite_scale_changes() {
         let _ = present(&app, &mut pixels);
     }
 }
+
+#[test]
+fn a_cached_popup_layer_hits_within_one_scale_bucket_and_keeps_its_target() {
+    let _guard = gpu_guard();
+    let mut app = TestApp::new();
+    backdrop(&mut app);
+    let window = app.window_id();
+    let mut spec = crate::popup::PopupSpec::new(
+        crate::popup::Anchor::WindowRect(rect(100.0, 100.0, 60.0, 20.0)),
+        crate::popup::PlacementSpec::default(),
+    );
+    spec.animation = crate::popup::PopupAnimation::FadeScale;
+    spec.focus = crate::popup::FocusPolicy::None;
+    let id = app
+        .app_mut()
+        .open_popup(
+            window,
+            spec,
+            |app, window, node| {
+                let tree = app.window_mut(window).expect("窗口").tree_mut();
+                let panel = NodeBuilder::boxed()
+                    .style(
+                        crate::paint::style_builder::StyleBuilder::new()
+                            .size(px(120.0), px(80.0))
+                            .build(),
+                    )
+                    .paint(white())
+                    .build(tree, node)?;
+                NodeBuilder::boxed()
+                    .style(absolute_at(rect(0.0, 0.0, 40.0, 40.0)))
+                    .paint(fill(red()))
+                    .build(tree, panel)?;
+                NodeBuilder::boxed()
+                    .style(absolute_at(rect(20.0, 20.0, 40.0, 40.0)))
+                    .paint(fill(green()))
+                    .build(tree, panel)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("popup");
+    let node = app
+        .app()
+        .popup_stack(window)
+        .expect("stack")
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .expect("entry")
+        .node;
+    app.app_mut()
+        .set_cache_mode(window, node, CacheMode::Bitmap)
+        .expect("popup 内容可以缓存");
+    let _ = drain(&mut app);
+    app.advance(std::time::Duration::from_millis(30));
+    let _ = drain(&mut app);
+    let layers = cache_group_layers(&app);
+    assert_eq!(layers.len(), 1, "popup 缓存组必须产出离屏层");
+    assert!(
+        !layers[0].transform.is_none(),
+        "popup 缓存组的 scale 必须接 TransformPalette 槽位"
+    );
+    let popup_scale = |app: &TestApp| {
+        app.app()
+            .popup_stack(window)
+            .expect("stack")
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("entry")
+            .paint_scale
+    };
+    let palette_scale = |app: &TestApp| {
+        app.app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .chains()
+            .palettes()
+            .transform_scale(layers[0].transform)
+    };
+    assert!(
+        (palette_scale(&app) - popup_scale(&app)).abs() < 1e-6,
+        "缓存组的合成缩放必须等于 popup scale"
+    );
+    let target = layers[0].target;
+    let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+    let cold = present(&app, &mut pixels);
+    assert!(
+        cold.cache_content_draws >= 1,
+        "冷目标必须画一次缓存位图（draws={}）",
+        cold.cache_content_draws
+    );
+
+    app.advance(std::time::Duration::from_millis(16));
+    let record = drain(&mut app);
+    assert!(!record.damage_full, "调色板 scale 帧不得整帧重绘");
+    let warm = present(&app, &mut pixels);
+    assert_eq!(warm.cache_hits, 1, "同一 scale 桶内缓存位图必须命中");
+    assert_eq!(
+        warm.cache_content_draws, 0,
+        "命中不得重画缓存内容（popup scale 不进位图内容键）"
+    );
+    assert_eq!(
+        cache_group_layers(&app)[0].target,
+        target,
+        "popup scale 变化不得更换缓存 target（分辨率与 scale 无关）"
+    );
+    assert!(popup_scale(&app) < 1.0);
+    assert!(
+        (palette_scale(&app) - popup_scale(&app)).abs() < 1e-6,
+        "后续 popup scale 必须只改合成槽位"
+    );
+}

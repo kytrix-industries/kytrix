@@ -791,6 +791,8 @@ pub struct NodeTree {
     painted_extents: Vec<Option<PaintedExtent>>,
     popup_transforms: Vec<Option<PopupTransform>>,
     layer_scales: Vec<Option<LayerScale>>,
+    #[cfg(feature = "test-support")]
+    popup_scale_baking: bool,
     paint_scales: Vec<(f32, LogicalPoint)>,
     chunk_origins: Vec<Option<LogicalPoint>>,
     popup_pointer_transparent: Vec<bool>,
@@ -1110,6 +1112,16 @@ impl NodeTree {
             self.layer_scales.resize_with(index + 1, || None);
         }
         self.layer_scales[index] = value;
+    }
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub(crate) fn popup_scale_baking(&self) -> bool {
+        self.popup_scale_baking
+    }
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn set_popup_scale_baking(&mut self, bake: bool) {
+        self.popup_scale_baking = bake;
+        self.force_full_paint();
     }
     pub(crate) fn note_damage(&mut self, node: NodeId, damage: LogicalRect) -> bool {
         dirty::note_damage(self, node, damage)

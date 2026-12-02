@@ -1533,6 +1533,14 @@ pub(crate) fn set_popup_transform(
         if previous_opacity != next_opacity {
             tree.note_effect_repaint();
         }
+        #[cfg(feature = "test-support")]
+        let composited =
+            !tree.popup_scale_baking() && composite_popup_scale(tree, node, previous, transform);
+        #[cfg(not(feature = "test-support"))]
+        let composited = composite_popup_scale(tree, node, previous, transform);
+        if composited {
+            return;
+        }
         let previous_offset = previous.map_or(LogicalPoint::ZERO, |transform| transform.offset);
         let next_offset = transform.map_or(LogicalPoint::ZERO, |transform| transform.offset);
         let delta = LogicalPoint::new(
@@ -1541,6 +1549,49 @@ pub(crate) fn set_popup_transform(
         );
         tree.invalidate_context(node, delta);
     }
+}
+
+fn composite_popup_scale(
+    tree: &mut NodeTree,
+    node: NodeId,
+    previous: Option<super::PopupTransform>,
+    transform: Option<super::PopupTransform>,
+) -> bool {
+    let previous_offset = previous.map_or(LogicalPoint::ZERO, |transform| transform.offset);
+    let next_offset = transform.map_or(LogicalPoint::ZERO, |transform| transform.offset);
+    let previous_scale = previous.map_or(1.0, super::PopupTransform::paint_scale);
+    let next_scale = transform.map_or(1.0, super::PopupTransform::paint_scale);
+    let previous_opacity = previous.map_or(1.0, |transform| transform.opacity);
+    let next_opacity = transform.map_or(1.0, |transform| transform.opacity);
+    let eligible = !tree.children(node).is_empty()
+        && tree.get(node).is_ok_and(|target| {
+            !matches!(target.kind(), NodeKind::Canvas(_) | NodeKind::Geometry(_))
+        });
+    let layer = tree.layer_scale(node);
+    let active = eligible
+        && ((next_scale != 1.0 && next_opacity > 0.0)
+            || (layer.is_some() && previous_scale != 1.0 && next_scale == 1.0));
+    if !active {
+        return false;
+    }
+    if let Some(layer) = layer
+        && previous_offset == next_offset
+        && previous_opacity > 0.0
+        && next_opacity > 0.0
+    {
+        let previous_pivot = previous.map_or(layer.pivot, |transform| transform.pivot);
+        let next_pivot = transform.map_or(layer.pivot, |transform| transform.pivot);
+        let damage = layer
+            .bounds
+            .scaled_about(previous_pivot, previous_scale)
+            .union(layer.bounds.scaled_about(next_pivot, next_scale));
+        tree.note_damage(node, damage);
+        tree.mark_translate_change(node);
+        return true;
+    }
+    tree.force_full_paint();
+    tree.mark_paint(node);
+    true
 }
 
 pub(crate) fn popup_pointer_transparent(tree: &NodeTree, node: NodeId) -> bool {
