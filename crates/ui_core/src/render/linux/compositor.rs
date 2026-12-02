@@ -56,6 +56,13 @@ use crate::{
 
 const UPLOAD_ALIGN: u64 = 256;
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+fn surface_bytes(size: (u32, u32)) -> u64 {
+    u64::from(size.0.max(1))
+        .saturating_mul(u64::from(size.1.max(1)))
+        .saturating_mul(4)
+}
+
 const PALETTE_BYTES: usize = 16;
 
 const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -363,6 +370,19 @@ impl GpuRenderer {
 
     pub(crate) fn surface(&self) -> (u32, u32) {
         self.surface
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        let mut total = surface_bytes(self.persist.size);
+        if let Some(swapchain) = self.swapchain.as_ref() {
+            let extent = swapchain.extent();
+            let images = u64::try_from(swapchain.image_count()).unwrap_or(u64::MAX);
+            total = total.saturating_add(
+                surface_bytes((extent.width, extent.height)).saturating_mul(images),
+            );
+        }
+        total.saturating_add(self.layer_targets.resident_bytes())
     }
 
     pub(crate) fn set_clear_color(&mut self, color: [f32; 4]) {

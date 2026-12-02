@@ -83,6 +83,36 @@ pub(crate) enum CopyExtent {
     Rects(DamageRects),
 }
 
+impl CopyExtent {
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn bytes(self, size: (u32, u32)) -> u64 {
+        match self {
+            Self::Full => surface_bytes(size),
+            Self::Rects(rects) => rects
+                .as_slice()
+                .iter()
+                .map(|rect| {
+                    u64::from(rect.width().value() as u32)
+                        .saturating_mul(u64::from(rect.height().value() as u32))
+                        .saturating_mul(4)
+                })
+                .sum(),
+        }
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) const fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+#[cfg(any(test, feature = "perf-probe"))]
+pub(crate) fn surface_bytes(size: (u32, u32)) -> u64 {
+    u64::from(size.0)
+        .saturating_mul(u64::from(size.1))
+        .saturating_mul(4)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BufferSyncState {
     pending: DamageRects,
@@ -565,5 +595,32 @@ mod tests {
     fn the_frame_plan_fresh_flag_is_derived_from_the_target_state() {
         assert!(FramePlan::new(Plan::Full, TargetState::Fresh.is_fresh()).is_fresh());
         assert!(!FramePlan::new(Plan::Full, TargetState::PersistValid.is_fresh()).is_fresh());
+    }
+
+    #[test]
+    fn a_copy_extent_counts_the_bytes_it_writes_to_the_back_buffer() {
+        let content = (800, 600);
+        assert_eq!(
+            CopyExtent::Full.bytes(content),
+            800 * 600 * 4,
+            "整面拷贝必须等于目标的全部像素"
+        );
+        assert!(CopyExtent::Full.is_full());
+        let rects = damage(&[
+            DeviceRect::new(dp(0), dp(0), dp(10), dp(20)),
+            DeviceRect::new(dp(40), dp(30), dp(44), dp(34)),
+        ]);
+        let partial = CopyExtent::Rects(rects);
+        assert_eq!(
+            partial.bytes(content),
+            (10 * 20 + 4 * 4) * 4,
+            "多脏区拷贝只累计各矩形面积"
+        );
+        assert!(!partial.is_full());
+        assert_eq!(super::surface_bytes((7, 5)), 7 * 5 * 4);
+        assert!(
+            partial.bytes(content) * 2 < CopyExtent::Full.bytes(content),
+            "小改的 blit 必须远小于整帧，否则整帧削减指标没有意义"
+        );
     }
 }

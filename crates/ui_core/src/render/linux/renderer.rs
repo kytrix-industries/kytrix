@@ -100,7 +100,10 @@ impl Renderer {
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        0
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
+            RenderTarget::Window(window) => window.target_bytes(),
+        }
     }
 
     pub(crate) fn note_published_surface(&mut self, surface: (u32, u32)) {
@@ -351,6 +354,11 @@ impl WindowRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn target_bytes(&self) -> u64 {
+        self.shared.target_bytes()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -482,6 +490,8 @@ struct State {
     shutdown: bool,
     terminated: bool,
     background: Option<[f32; 4]>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    target_bytes: u64,
 }
 
 impl State {
@@ -494,6 +504,8 @@ impl State {
             shutdown: false,
             terminated: false,
             background: None,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            target_bytes: 0,
         }
     }
 
@@ -577,6 +589,16 @@ impl Shared {
     fn alive(&self) -> bool {
         let state = self.lock();
         !state.shutdown && !state.terminated
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_target_bytes(&self, bytes: u64) {
+        self.lock().target_bytes = bytes;
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn target_bytes(&self) -> u64 {
+        self.lock().target_bytes
     }
 
     fn publish_frame(&self, request: FrameRequest) {
@@ -757,6 +779,8 @@ fn run_gpu_loop(
             });
         }
         drain_completed(renderer, shared, submitted)?;
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_target_bytes(renderer.gpu_target_bytes());
         if shared.shutdown_requested() {
             return Ok(());
         }

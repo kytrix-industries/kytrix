@@ -200,7 +200,10 @@ impl Renderer {
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        0
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
+            RenderTarget::Window(window) => window.target_bytes(),
+        }
     }
 
     pub(crate) fn note_published_surface(&mut self, surface: (u32, u32)) {
@@ -568,6 +571,11 @@ impl WindowRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn target_bytes(&self) -> u64 {
+        self.shared.target_bytes()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -775,6 +783,8 @@ struct State {
     shutdown_at: Option<Instant>,
     terminated: bool,
     background: Option<[f32; 4]>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    target_bytes: u64,
 }
 
 impl State {
@@ -793,6 +803,8 @@ impl State {
             shutdown_at: None,
             terminated: false,
             background: None,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            target_bytes: 0,
         }
     }
 
@@ -950,6 +962,16 @@ impl Shared {
 
     fn wake(&self) {
         self.work.notify_all();
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_target_bytes(&self, bytes: u64) {
+        self.lock().target_bytes = bytes;
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn target_bytes(&self) -> u64 {
+        self.lock().target_bytes
     }
 
     fn alive(&self) -> bool {
@@ -1259,6 +1281,8 @@ fn take_injected_device_lost() -> Option<EngineError> {
 fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLayer) {
     enter_gpu_thread();
     let guard = PanicGuard::new(Arc::clone(&shared));
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_target_bytes(renderer.gpu_target_bytes());
     let mut feedback = FeedbackQueue::new();
     let mut surface = SurfaceMismatch::new();
     let mut frontier: Option<FrameIndex> = None;
@@ -1275,6 +1299,8 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
             );
             break;
         }
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_target_bytes(renderer.gpu_target_bytes());
         let flow = with_frame_pool(|| {
             frame_tick(
                 &mut renderer,

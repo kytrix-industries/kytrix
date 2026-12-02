@@ -838,10 +838,16 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
             .expect("window exists")
             .window_resources();
         assert!(report.is_ready(), "W4：窗 {index} 资源必须就绪");
+        #[cfg(not(target_os = "macos"))]
         assert!(
             report.worker_thread,
             "W4：窗 {index} 资源必须由 worker 创建"
         );
+        if cfg!(target_os = "macos") {
+            println!(
+                "# W4 NOTE: macOS 的 Metal Renderer 非 Send（CAMetalDisplayLink main-thread-only），离屏资源按 P2-15 同步创建后走同一 pending->ready 状态机；worker_thread=false 是平台口径，不是资源创建失败"
+            );
+        }
         assert!(
             report.within_budget(),
             "W4：窗 {index} GPU target {} B 超预算 {} B（§4.3.2）",
@@ -902,8 +908,21 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         resident = ui_core::perf::memory::process_resident_sample();
         rss_query.add_ns(nanos(started.elapsed()));
     }
+    #[cfg(windows)]
     let resident = resident.expect("W4：进程 RSS 采样必须可用");
+    #[cfg(not(windows))]
+    let resident = resident.unwrap_or_else(|| {
+        println!(
+            "# W4 NOTE: 本平台没有进程 RSS 采样（process_resident_bytes 仅 Windows 实现），RSS 行缺省；GPU target bytes 仍按 renderer 实测"
+        );
+        ui_core::perf::memory::ResidentSample {
+            resident_bytes: 0,
+            budget_bytes: ui_core::perf::memory::PROCESS_RESIDENT_BUDGET_BYTES,
+        }
+    });
+    #[cfg(windows)]
     assert!(resident.resident_bytes > 0, "W4：进程 RSS 不得超过 0");
+    #[cfg(windows)]
     println!(
         "# W4 rss resident_bytes={} budget_bytes={} within_budget={}",
         resident.resident_bytes,
@@ -914,7 +933,7 @@ fn w4(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
         "W4_process_resident",
         &rss_query,
         FrameMetrics {
-            rss_bytes: Some(resident.resident_bytes),
+            rss_bytes: (resident.resident_bytes > 0).then_some(resident.resident_bytes),
             ..FrameMetrics::default()
         },
         &format!(

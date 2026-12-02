@@ -126,6 +126,11 @@ impl LayerTargets {
         self.resident_of(key).map(|entry| entry.texture.as_ref())
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        self.resident.iter().map(|entry| entry.key.bytes()).sum()
+    }
+
     fn create(&mut self, device: &mut Device, key: LayerTargetKey) -> bool {
         let Ok(texture) = create_target(device, key) else {
             return false;

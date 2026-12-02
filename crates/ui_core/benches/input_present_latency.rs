@@ -13,5 +13,11 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
+    let mut args = std::env::args().skip(1);
+    while let Some(argument) = args.next() {
+        if argument == "--scenario" && args.next().as_deref() == Some("w2a") {
+            std::process::exit(present::run_w2a());
+        }
+    }
     std::process::exit(present::run());
 }

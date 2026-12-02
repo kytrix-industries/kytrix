@@ -410,6 +410,14 @@ pub(super) fn record(
     let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]
     let clip_stats = clip_frame_stats(payload, instance_bytes);
+    #[cfg(feature = "perf-probe")]
+    let mut damage_rects = None;
+    #[cfg(feature = "perf-probe")]
+    let mut blit_bytes = None;
+    #[cfg(feature = "perf-probe")]
+    let mut full_blit = None;
+    #[cfg(feature = "perf-probe")]
+    let mut present_full = None;
     let present;
     {
         let list = recorder.stream.list(slot);
@@ -518,6 +526,14 @@ pub(super) fn record(
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_PRESENT,
                 );
+                #[cfg(feature = "perf-probe")]
+                {
+                    let (width, height) = swapchain.buffer();
+                    blit_bytes = Some(plan::surface_bytes((width, height)));
+                    full_blit = Some(true);
+                    present_full = Some(true);
+                    damage_rects = Some(0);
+                }
                 recorder.target.on_direct_draw();
                 recorder.syncs.invalidate();
                 present = None;
@@ -572,6 +588,13 @@ pub(super) fn record(
                     copy_to_back(list, recorder.persist, &back, CopyExtent::Full)?;
                     let _ = recorder.syncs.take_copy(buffer_index, None, content);
                     recorder.syncs.record_missed_others(buffer_index, None);
+                    #[cfg(feature = "perf-probe")]
+                    {
+                        blit_bytes = Some(plan::surface_bytes(recorder.persist.size));
+                        full_blit = Some(true);
+                        present_full = Some(true);
+                        damage_rects = Some(0);
+                    }
                 } else {
                     recorder.syncs.invalidate();
                 }
@@ -643,6 +666,14 @@ pub(super) fn record(
                     recorder
                         .syncs
                         .record_missed_others(buffer_index, Some(&damage));
+                    #[cfg(feature = "perf-probe")]
+                    {
+                        blit_bytes = Some(extent.bytes(recorder.persist.size));
+                        full_blit = Some(extent.is_full());
+                        present_full = Some(false);
+                        damage_rects =
+                            Some(u32::try_from(damage.as_slice().len()).unwrap_or(u32::MAX));
+                    }
                 }
                 present = Some(damage);
             }
@@ -695,6 +726,14 @@ pub(super) fn record(
         geometry_uploaded_bytes,
         #[cfg(feature = "perf-probe")]
         clip_ops: upload.clips,
+        #[cfg(feature = "perf-probe")]
+        damage_rects,
+        #[cfg(feature = "perf-probe")]
+        blit_bytes,
+        #[cfg(feature = "perf-probe")]
+        full_blit,
+        #[cfg(feature = "perf-probe")]
+        present_full,
         #[cfg(feature = "perf-probe")]
         frame: None,
     };
