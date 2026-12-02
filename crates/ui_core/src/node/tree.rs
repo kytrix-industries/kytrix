@@ -758,6 +758,13 @@ impl PopupTransform {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LayerScale {
+    pub transform: crate::render::chain::TransformId,
+    pub pivot: LogicalPoint,
+    pub bounds: LogicalRect,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PaintCounters {
     pub visited_nodes: usize,
@@ -783,6 +790,7 @@ pub struct NodeTree {
     baked_screen_bounds: Vec<Option<LogicalRect>>,
     painted_extents: Vec<Option<PaintedExtent>>,
     popup_transforms: Vec<Option<PopupTransform>>,
+    layer_scales: Vec<Option<LayerScale>>,
     paint_scales: Vec<(f32, LogicalPoint)>,
     chunk_origins: Vec<Option<LogicalPoint>>,
     popup_pointer_transparent: Vec<bool>,
@@ -952,6 +960,9 @@ impl NodeTree {
         let mut bumped: SmallVec<[crate::render::chain::EffectId; 8]> = SmallVec::new();
         let mut count = 0usize;
         for node in nodes {
+            if self.layer_scale(*node).is_some() {
+                continue;
+            }
             let chain = self
                 .render_slots
                 .get(node.index() as usize)
@@ -1085,6 +1096,20 @@ impl NodeTree {
     }
     pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: f32) -> bool {
         animation::set_scale(self, node, scale)
+    }
+    #[must_use]
+    pub(crate) fn layer_scale(&self, node: NodeId) -> Option<LayerScale> {
+        self.layer_scales
+            .get(node.index() as usize)
+            .copied()
+            .flatten()
+    }
+    pub(crate) fn set_layer_scale(&mut self, node: NodeId, value: Option<LayerScale>) {
+        let index = node.index() as usize;
+        if self.layer_scales.len() <= index {
+            self.layer_scales.resize_with(index + 1, || None);
+        }
+        self.layer_scales[index] = value;
     }
     pub(crate) fn note_damage(&mut self, node: NodeId, damage: LogicalRect) -> bool {
         dirty::note_damage(self, node, damage)
@@ -1740,7 +1765,6 @@ impl NodeTree {
         std::mem::take(&mut self.order_fallback)
     }
 
-    #[cfg(feature = "test-support")]
     pub(crate) fn force_full_paint(&mut self) {
         self.force_full_paint = true;
     }

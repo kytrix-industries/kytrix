@@ -673,6 +673,17 @@ impl LogicalRect {
             size: self.size * scale,
         }
     }
+
+    #[must_use]
+    pub fn scaled_about(self, pivot: LogicalPoint, scale: f32) -> Self {
+        Self {
+            origin: LogicalPoint::new(
+                px(pivot.x.value() + (self.origin.x.value() - pivot.x.value()) * scale),
+                px(pivot.y.value() + (self.origin.y.value() - pivot.y.value()) * scale),
+            ),
+            size: self.size * scale,
+        }
+    }
 }
 
 point_size!(PhysicalPx);

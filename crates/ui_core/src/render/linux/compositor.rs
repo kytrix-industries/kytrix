@@ -2631,7 +2631,7 @@ fn draw_root_composite(
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds = layer_composite_bounds(layer, scale);
+    let bounds = layer_composite_bounds(layer, palette, scale);
     if bounds[0] >= scissor[2]
         || bounds[1] >= scissor[3]
         || bounds[2] <= scissor[0]

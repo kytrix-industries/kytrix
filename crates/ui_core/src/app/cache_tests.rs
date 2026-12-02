@@ -700,3 +700,64 @@ fn a_dpr_change_rebuilds_the_cache_target_with_the_new_physical_size() {
         .physical_size();
     assert_eq!(two, [one[0] * 2, one[1] * 2], "DPR 是 target 有效键");
 }
+
+#[test]
+fn a_cache_group_keeps_its_target_across_composite_scale_changes() {
+    let _guard = gpu_guard();
+    let mut app = TestApp::new();
+    backdrop(&mut app);
+    let window = app.window_id();
+    let root = root(&app);
+    let (group, _) = mount_group(&mut app, root, rect(100.0, 100.0, 100.0, 100.0));
+    app.app_mut()
+        .set_cache_mode(window, group, CacheMode::Bitmap)
+        .expect("缓存组");
+    let _ = drain(&mut app);
+    let layers = cache_group_layers(&app);
+    assert_eq!(layers.len(), 1, "缓存组必须产层");
+    let target = layers[0].target;
+    let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+    let cold = present(&app, &mut pixels);
+    assert!(
+        cold.cache_content_draws >= 1,
+        "冷目标必须画一次缓存位图（draws={}）",
+        cold.cache_content_draws
+    );
+    for scale in [1.2f32, 1.21, 1.3] {
+        app.app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                AnimationSpec {
+                    duration: std::time::Duration::ZERO,
+                    easing: crate::interaction::Easing::Linear,
+                },
+            )
+            .expect("scale 动画");
+        let _ = drain(&mut app);
+        let layers = cache_group_layers(&app);
+        assert!(
+            !layers[0].transform.is_none(),
+            "缓存组的 scale 也必须接 TransformPalette 槽位"
+        );
+        assert_eq!(
+            layers[0].target, target,
+            "scale 不换 target（位图分辨率与 scale 无关）"
+        );
+        assert!(
+            (app.app()
+                .window(window)
+                .expect("窗口")
+                .tree()
+                .chains()
+                .palettes()
+                .transform_scale(layers[0].transform)
+                - scale)
+                .abs()
+                < 1e-6,
+            "调色板 sx/sy 必须等于缓存组的合成缩放"
+        );
+        let _ = present(&app, &mut pixels);
+    }
+}

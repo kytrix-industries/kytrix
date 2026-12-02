@@ -380,6 +380,21 @@ impl Palettes {
             .map_or(1.0, |transform| transform[2])
     }
 
+    pub(crate) fn composite_transform(
+        &self,
+        id: TransformId,
+        pivot: [f32; 2],
+        shift: [f32; 2],
+    ) -> [f32; 4] {
+        let scale = self.transform_scale(id);
+        [
+            (pivot[0] - shift[0]) * (1.0 - scale),
+            (pivot[1] - shift[1]) * (1.0 - scale),
+            scale,
+            scale,
+        ]
+    }
+
     pub(crate) fn chain(&self, id: ChainId) -> Option<Chain> {
         if id == ChainId::NONE {
             return None;

@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 use crate::{
     math::{DevicePixelRatio, LogicalRect, Transform, px},
     paint::scene::{ChainId, ChunkId, ChunkStore},
-    render::chain::{ChainStore, ClipId, EffectId, TransformId},
+    render::chain::{ChainStore, ClipId, EffectId, Palettes, TransformId},
 };
 
 mod cache;
@@ -138,6 +138,7 @@ pub(crate) struct LayerOp {
     pub effect: EffectId,
     pub base: ChainId,
     pub transform: TransformId,
+    pub pivot: [f32; 2],
     pub clip: ClipId,
     pub target: LayerTarget,
     pub composite: f32,
@@ -153,11 +154,18 @@ pub(crate) struct LayerOp {
 }
 
 impl LayerOp {
+    #[cfg(test)]
     pub(crate) fn absolute_bounds(&self) -> LogicalRect {
         self.bounds.translate(crate::math::LogicalPoint::new(
             px(self.origin[0]),
             px(self.origin[1]),
         ))
+    }
+
+    pub(crate) fn composite_bounds(&self, palette: Option<&Palettes>) -> LogicalRect {
+        let pivot = crate::math::LogicalPoint::new(px(self.pivot[0]), px(self.pivot[1]));
+        let scale = palette.map_or(1.0, |palette| palette.transform_scale(self.transform));
+        self.target.logical_rect().scaled_about(pivot, scale)
     }
 
     pub(crate) fn op_count(&self, chunks: &ChunkStore) -> u32 {
@@ -419,6 +427,7 @@ mod tests {
             effect,
             base,
             transform: TransformId::NONE,
+            pivot: [0.0, 0.0],
             clip: ClipId::NONE,
             target: chain,
             composite: 0.5,

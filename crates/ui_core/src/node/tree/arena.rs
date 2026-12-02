@@ -68,6 +68,7 @@ pub(crate) fn new() -> NodeTree {
         baked_screen_bounds: vec![None],
         painted_extents: vec![None],
         popup_transforms: vec![None],
+        layer_scales: vec![None],
         paint_scales: vec![(1.0, LogicalPoint::ZERO)],
         chunk_origins: vec![None],
         popup_pointer_transparent: vec![false],
@@ -361,6 +362,9 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.popup_transforms.len() < len {
         tree.popup_transforms.resize_with(len, || None);
     }
+    if tree.layer_scales.len() < len {
+        tree.layer_scales.resize_with(len, || None);
+    }
     if tree.subtree_bounds.len() < len {
         tree.subtree_bounds.resize_with(len, LogicalRect::default);
     }
@@ -419,6 +423,13 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.popup_transforms.get_mut(index) {
         *slot = None;
+    }
+    let released_scale = tree
+        .layer_scales
+        .get_mut(index)
+        .and_then(|slot| slot.take());
+    if let Some(scale) = released_scale {
+        tree.chains.release_translate_at(scale.transform.index());
     }
     if let Some(slot) = tree.paint_scales.get_mut(index) {
         *slot = (1.0, LogicalPoint::ZERO);

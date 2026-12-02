@@ -724,7 +724,14 @@ struct PaintCtx {
     owned_chain: Option<ChainId>,
 }
 
+#[derive(Clone, Copy)]
+struct GroupComposite {
+    pivot: LogicalPoint,
+    transform: TransformId,
+}
+
 struct GroupFrame {
+    node: NodeId,
     effect: EffectId,
     chain: ChainId,
     origin: LogicalPoint,
@@ -737,15 +744,16 @@ struct GroupFrame {
     complete: bool,
     cache: bool,
     content_changed: bool,
+    composite: Option<GroupComposite>,
 }
 
 struct LayerRecord {
     effect: EffectId,
     base: ChainId,
     transform: TransformId,
+    pivot: [f32; 2],
     clip: ClipId,
     target: LayerTarget,
-    composite: f32,
     bounds: LogicalRect,
     origin: LogicalPoint,
     cache: bool,
@@ -890,11 +898,31 @@ fn paint_node_emit(
         .get(slot.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
     let cache = context.tree.cache_mode(node).is_bitmap();
+    let animated_scale = context.tree.animated_scale_at(node.index() as usize);
+    let layer_scale = context.tree.layer_scale(node);
+    let composite_scale = (animated_scale != 1.0
+        && state.children_range.len() > 0
+        && !state.needs_screen_bake
+        && state.geometry.is_none()
+        && (context.mode.is_full() || layer_scale.is_some()))
+    .then_some(animated_scale);
+    if composite_scale.is_none()
+        && context.mode.is_full()
+        && let Some(stale) = layer_scale
+    {
+        context.tree.set_layer_scale(node, None);
+        context
+            .tree
+            .chains_mut()
+            .release_translate_at(stale.transform.index());
+    }
     let plain = state.opacity == 1.0
         && previous_chain == ChainId::NONE
         && input.chain == ChainId::NONE
-        && !cache;
+        && !cache
+        && composite_scale.is_none();
     let mut group = false;
+    let mut composite = None;
     let (chain, effect, palette, in_layer, alpha) = if plain {
         (ChainId::NONE, EffectId::NONE, false, false, 1.0)
     } else {
@@ -908,6 +936,7 @@ fn paint_node_emit(
             alpha_local,
             palette_candidate,
             cache,
+            composite_scale.is_some(),
         );
         let effect = context.tree.chains().chain_effect(chain);
         let (effect_alpha, palette) = context.effect_alpha(effect);
@@ -920,7 +949,37 @@ fn paint_node_emit(
         } else {
             effect_alpha.content()
         };
-        group = (alpha_local != 1.0 || cache) && context.mode.is_full();
+        group =
+            (alpha_local != 1.0 || cache || composite_scale.is_some()) && context.mode.is_full();
+        if let Some(scale) = composite_scale {
+            let pivot = state.origin;
+            let transform = {
+                let chains = context.tree.chains_mut();
+                match layer_scale {
+                    Some(existing) => {
+                        chains.set_translate_at(existing.transform.index(), pivot);
+                        chains.set_scale_at(existing.transform.index(), scale);
+                        existing.transform
+                    }
+                    None => {
+                        let id = chains.alloc_translate(pivot);
+                        chains.set_scale_at(id.index(), scale);
+                        id
+                    }
+                }
+            };
+            composite = Some(GroupComposite { pivot, transform });
+            if layer_scale.is_none() {
+                context.tree.set_layer_scale(
+                    node,
+                    Some(crate::node::tree::LayerScale {
+                        transform,
+                        pivot,
+                        bounds: LogicalRect::default(),
+                    }),
+                );
+            }
+        }
         (chain, effect, palette, in_layer, alpha)
     };
     let effect_index = if palette || state.needs_screen_bake {
@@ -947,7 +1006,7 @@ fn paint_node_emit(
             render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
         }
         if group {
-            start_group(context, effect, chain, total, cache);
+            start_group(context, node, effect, chain, total, cache, composite);
         }
         if state.needs_screen_bake {
             clear_palette_ancestors(context, effect);
@@ -1008,6 +1067,19 @@ fn paint_node_emit(
                     }
                 }
             }
+            if layer_scale.is_some() {
+                let node = context.tree.id_of_slot(slot);
+                let damage = context
+                    .tree
+                    .get(node)
+                    .map_or_else(|_| LogicalRect::default(), |target| target.damage());
+                if !damage.is_empty() {
+                    context
+                        .damage
+                        .push_logical(damage, physical_px(1.0), clip.covering);
+                    context.tree.clear_paint(node);
+                }
+            }
             #[cfg(feature = "test-support")]
             if let Some(chunk) = state.chunk_head {
                 let node = context.tree.id_of_slot(slot);
@@ -1037,6 +1109,7 @@ fn paint_node_emit(
                 chain,
                 popup_scale,
                 effect_index,
+                composite.is_some(),
             )?;
         }
     }
@@ -1163,13 +1236,21 @@ fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usiz
             .get(node.index() as usize)
             .map_or(ChainId::NONE, |slot| slot.chain);
         let effect = context.tree.chains().chain_effect(chain);
-        let Some(node) = context.tree.chains().effect_node(effect) else {
+        let Some(effect) = context.tree.chains().effect_node(effect) else {
             continue;
         };
-        let bounds = if node.channel.is_layer() && !node.target.is_none() {
-            node.target.logical_rect()
+        let layer_scale = context.tree.layer_scale(node);
+        let bounds = if effect.channel.is_layer() && !effect.target.is_none() {
+            layer_scale.map_or(effect.target.logical_rect(), |layer| {
+                let scale = context
+                    .tree
+                    .chains()
+                    .palettes()
+                    .transform_scale(layer.transform);
+                layer.bounds.scaled_about(layer.pivot, scale)
+            })
         } else {
-            node.content_bounds_local.translate(ctx.input.total)
+            effect.content_bounds_local.translate(ctx.input.total)
         };
         if !bounds.is_empty() {
             context
@@ -1248,6 +1329,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
             alpha_local,
             palette_candidate,
             cache,
+            false,
         );
         input.in_layer |= context.tree.chains().chain_layer(chunk_chain);
         if let Some(own) = state.scroll {
@@ -1327,16 +1409,22 @@ fn resolve_chain(
     alpha_local: f32,
     palette_candidate: bool,
     cache: bool,
+    force: bool,
 ) -> ChainId {
     let previous = context
         .tree
         .render_slots
         .get(node.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
-    if !cache && alpha_local == 1.0 && previous == ChainId::NONE && parent_chain == ChainId::NONE {
+    if !force
+        && !cache
+        && alpha_local == 1.0
+        && previous == ChainId::NONE
+        && parent_chain == ChainId::NONE
+    {
         return ChainId::NONE;
     }
-    if !cache && alpha_local == 1.0 && previous == parent_chain {
+    if !force && !cache && alpha_local == 1.0 && previous == parent_chain {
         return parent_chain;
     }
     let mut reset_cache = false;
@@ -1354,6 +1442,8 @@ fn resolve_chain(
                 .is_some_and(|effect| effect.parent == parent_effect);
         let reuse = if cache {
             existing_cache
+        } else if force {
+            same_parent
         } else {
             alpha_local != 1.0 && same_parent
         };
@@ -1381,7 +1471,7 @@ fn resolve_chain(
         } else if reuse {
             reset_cache = chains.set_effect_alpha(existing, alpha_local);
             (previous, false)
-        } else if cache || alpha_local != 1.0 {
+        } else if cache || alpha_local != 1.0 || force {
             let layer_flags = if palette_candidate {
                 crate::render::chain::EFFECT_FLAG_LAYER_PASS
                     | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE
@@ -1470,12 +1560,15 @@ fn clip_chain_for(
 
 fn start_group(
     context: &mut PaintContext<'_>,
+    node: NodeId,
     effect: EffectId,
     chain: ChainId,
     origin: LogicalPoint,
     cache: bool,
+    composite: Option<GroupComposite>,
 ) {
     context.group_stack.push(GroupFrame {
+        node,
         effect,
         chain,
         origin,
@@ -1488,6 +1581,7 @@ fn start_group(
         complete: context.mode.is_full(),
         cache,
         content_changed: false,
+        composite,
     });
 }
 
@@ -1631,7 +1725,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         return;
     }
     let cache = frame.cache;
-    let channel = if cache {
+    let channel = if cache || frame.composite.is_some() {
         Channel::Layer
     } else {
         judge_channel(&frame)
@@ -1683,13 +1777,33 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     if channel.is_layer() {
         let chains = context.tree.chains();
         let chain = chains.chain_value(frame.chain).copied();
+        let (transform, pivot) =
+            frame
+                .composite
+                .map_or((TransformId::NONE, [0.0, 0.0]), |composite| {
+                    (
+                        composite.transform,
+                        [composite.pivot.x.value(), composite.pivot.y.value()],
+                    )
+                });
+        let clip = chain.map_or(ClipId::NONE, |chain| chain.clip);
+        if let Some(composite) = frame.composite {
+            context.tree.set_layer_scale(
+                frame.node,
+                Some(crate::node::tree::LayerScale {
+                    transform: composite.transform,
+                    pivot: composite.pivot,
+                    bounds: target.logical_rect(),
+                }),
+            );
+        }
         context.layer_records.push(LayerRecord {
             effect: frame.effect,
             base: frame.chain,
-            transform: chain.map_or(TransformId::NONE, |chain| chain.transform),
-            clip: chain.map_or(ClipId::NONE, |chain| chain.clip),
+            transform,
+            pivot,
+            clip,
             target,
-            composite,
             bounds: frame.bounds,
             origin: frame.origin,
 
@@ -1802,16 +1916,19 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
     }
     let mut ops = Vec::with_capacity(records.len());
     for (index, record) in records.into_iter().enumerate() {
-        let effect = context.tree.chains().effect_node(record.effect).copied();
+        let chains = context.tree.chains();
+        let effect = chains.effect_node(record.effect).copied();
         let content_epoch = effect.map_or(0, |node| node.content_epoch);
         let structure_epoch = effect.map_or(0, |node| node.structure_epoch);
+        let composite = chains.effect_alpha(record.effect).composite();
         ops.push(LayerOp {
             effect: record.effect,
             base: record.base,
             transform: record.transform,
+            pivot: record.pivot,
             clip: record.clip,
             target: record.target,
-            composite: record.composite,
+            composite,
             depth: depth[index],
             nested: nested[index],
             parent: parent_slots[index],
@@ -2053,6 +2170,7 @@ fn rebuild_chunk(
     chain: ChainId,
     popup_scale: Option<PopupScale>,
     effect: u32,
+    composite_scale: bool,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
     let previous_chunk = existing.and_then(|id| {
@@ -2151,7 +2269,11 @@ fn rebuild_chunk(
         .then(|| context.tree.effective_foreground(node))
         .flatten();
 
-    let animated_scale = context.tree.animated_scale_at(node.index() as usize);
+    let animated_scale = if composite_scale {
+        1.0
+    } else {
+        context.tree.animated_scale_at(node.index() as usize)
+    };
     let bake_scale = (!external_candidate && animated_scale != 1.0).then(|| PopupScale {
         factor: animated_scale,
         pivot: LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
@@ -10630,6 +10752,166 @@ mod tests {
                 .expect("stored")
                 .chain,
             "layer_base = 层组自身的 chain"
+        );
+    }
+
+    #[test]
+    fn a_nested_scaled_layer_keeps_its_own_composite_slot() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let outer = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("outer");
+        let inner = NodeBuilder::boxed()
+            .style(fixed_style(80.0, 80.0))
+            .paint(with_white())
+            .build(&mut h.tree, outer)
+            .expect("inner");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 40.0))
+            .paint(with_white())
+            .build(&mut h.tree, inner)
+            .expect("child");
+        set_layout(
+            &mut h.tree,
+            outer,
+            LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0)),
+        );
+        set_layout(
+            &mut h.tree,
+            inner,
+            LogicalRect::new(px(10.0), px(10.0), px(80.0), px(80.0)),
+        );
+        set_layout(
+            &mut h.tree,
+            child,
+            LogicalRect::new(px(20.0), px(20.0), px(40.0), px(40.0)),
+        );
+        fade(&mut h, outer, 0.5);
+        assert!(h.tree.set_animated_scale(inner, 0.75));
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 2, "父 α 层 + 内层 scale 层");
+        assert_eq!(layers[0].depth, 1, "后序：内层先于父层");
+        assert_eq!(layers[1].depth, 0);
+        assert_eq!(layers[1].composite, 0.5, "父层 α 只合成一次");
+        assert_eq!(layers[1].nested, 1, "内层折叠为父层的 1 个 op");
+        assert_eq!(
+            layers[0].parent,
+            layers[1].effect.index() + 1,
+            "内层必须指向父层的层槽"
+        );
+        assert_eq!(
+            layers[0].composite, 1.0,
+            "内层 α 只乘自己的，父 α 由父层合成"
+        );
+        assert!(
+            !layers[0].transform.is_none(),
+            "内层 scale 必须有自己的合成槽位"
+        );
+        assert_eq!(
+            h.tree
+                .chains()
+                .palettes()
+                .transform_scale(layers[0].transform),
+            0.75
+        );
+        assert_eq!(layers[0].pivot, [10.0, 10.0], "内层枢轴 = 自己的布局原点");
+        assert!(
+            (h.tree
+                .chains()
+                .palettes()
+                .transform_scale(layers[1].transform)
+                - 1.0)
+                .abs()
+                < f32::EPSILON,
+            "父层没有 scale，合成缩放必须恒 1"
+        );
+        let child_quad = chunk_primitives(&h, child);
+        let Primitive::Quad(quad) = &child_quad[0] else {
+            panic!("子节点必须是 Quad");
+        };
+        assert_eq!(
+            quad.bounds,
+            h.tree.get(child).expect("child").layout().bounds,
+            "内层内容不得烘焙 scale"
+        );
+    }
+
+    #[test]
+    fn an_animated_scale_on_a_container_becomes_a_composite_and_stops_baking() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(20.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, group)
+            .expect("child");
+        layout_all(&mut h.tree);
+        let group_bounds = h.tree.get(group).expect("group").layout().bounds;
+        let child_bounds = h.tree.get(child).expect("child").layout().bounds;
+        assert!(h.tree.set_animated_scale(group, 1.5));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "有子节点的 scale 动画必须强制 Layer 通道");
+        let layer = &layers[0];
+        assert!(
+            !layer.transform.is_none(),
+            "合成缩放必须走 TransformPalette 槽位"
+        );
+        assert_eq!(
+            h.tree.chains().palettes().transform_scale(layer.transform),
+            1.5,
+            "调色板 sx/sy 必须接合成"
+        );
+        assert_eq!(
+            layer.pivot,
+            [group_bounds.origin.x.value(), group_bounds.origin.y.value()],
+            "缩放枢轴 = 组节点的布局原点"
+        );
+        let entry = h.tree.layer_scale(group).expect("层缩放槽位");
+        assert_eq!(entry.transform, layer.transform);
+        assert_eq!(entry.pivot, group_bounds.origin);
+        let primitives = chunk_primitives(&h, group);
+        let Primitive::Quad(quad) = &primitives[0] else {
+            panic!("组的背景必须是 Quad");
+        };
+        assert_eq!(
+            quad.bounds, group_bounds,
+            "强制 Layer 后组自身 chunk 不得再烘焙 scale"
+        );
+        let child_primitives = chunk_primitives(&h, child);
+        let Primitive::Quad(child_quad) = &child_primitives[0] else {
+            panic!("子节点的背景必须是 Quad");
+        };
+        assert_eq!(
+            child_quad.bounds, child_bounds,
+            "子节点内容同样不烘焙 scale"
+        );
+        assert_eq!(
+            layer.content.len(),
+            2,
+            "层内容 = 组自身 chunk + 子节点 chunk"
+        );
+
+        assert!(h.tree.set_animated_scale(group, 1.0));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        assert!(
+            h.tree.layer_scale(group).is_none(),
+            "scale 回到 1 必须释放合成槽位（层退化为普通组）"
+        );
+        assert!(
+            h.tree.layers().ops().is_empty(),
+            "没有 α/重叠/cache 的普通组不得留层"
         );
     }
 

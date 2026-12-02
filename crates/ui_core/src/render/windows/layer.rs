@@ -459,6 +459,7 @@ mod tests {
             effect: EffectId::NONE,
             base: ChainId::NONE,
             transform: TransformId::NONE,
+            pivot: [0.0, 0.0],
             clip: ClipId::NONE,
             target,
             composite,

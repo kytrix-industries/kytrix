@@ -143,6 +143,7 @@ layout(push_constant) uniform LayerPush {
     vec4 params;
     vec4 clip_rect;
     vec4 clip_radius;
+    vec4 transform;
 } layer_root;
 
 vec2 to_ndc(vec2 world_px) {

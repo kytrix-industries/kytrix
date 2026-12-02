@@ -810,6 +810,20 @@ fn apply_node_target(
             if old == scale {
                 return true;
             }
+            if let Some(layer) = tree.layer_scale(node) {
+                tree.set_animated_scale(node, scale);
+                tree.note_damage(
+                    node,
+                    layer
+                        .bounds
+                        .scaled_about(layer.pivot, old)
+                        .union(layer.bounds.scaled_about(layer.pivot, scale)),
+                );
+                tree.chains_mut()
+                    .set_scale_at(layer.transform.index(), scale);
+                tree.mark_translate_change(node);
+                return true;
+            }
             let extent = tree.painted_extent(node).map_or_else(
                 || {
                     tree.get(node)
@@ -826,9 +840,14 @@ fn apply_node_target(
                     .scaled_about_origin(old)
                     .union(extent.scaled_about_origin(scale)),
             );
-            if tree.chunk_origin(node).is_some() {
-                tree.mark_translate_change(node);
+            if tree.children(node).is_empty() {
+                if tree.chunk_origin(node).is_some() {
+                    tree.mark_translate_change(node);
+                } else {
+                    tree.mark_paint(node);
+                }
             } else {
+                tree.force_full_paint();
                 tree.mark_paint(node);
             }
             true
@@ -1102,9 +1121,16 @@ fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Optio
     })
 }
 
+fn layer_scale_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
+    let state = app.windows.get(&window)?;
+    let entry = state.tree().layer_scale(node)?;
+    crate::render::chain::translate_slot(entry.transform.index())
+}
+
 fn scale_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
     Some(MotionBinding::Scale {
-        slot: palette_transform_slot(app, window, node)?,
+        slot: palette_transform_slot(app, window, node)
+            .or_else(|| layer_scale_slot(app, window, node))?,
     })
 }
 
@@ -1571,7 +1597,9 @@ mod compositor_motion_tests {
         interaction::{AnimationSpec, AnimationTarget, Easing},
         math::{LogicalPoint, LogicalRect, px},
         node::{builder::NodeBuilder, id::NodeId},
-        paint::{color::Color, scene::CHUNK_EFFECT_NONE, style::PaintSpec},
+        paint::{
+            color::Color, scene::CHUNK_EFFECT_NONE, style::PaintSpec, style_builder::StyleBuilder,
+        },
         render::{
             chain::Palettes,
             frame::{FrameRequest, FrameSink},
@@ -3215,6 +3243,109 @@ mod compositor_motion_tests {
     }
 
     #[test]
+    fn a_container_scale_target_goes_through_the_composite_slot_without_reemission() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size(px(80.0), px(80.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .size(px(20.0), px(20.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::BLACK,
+                ..PaintSpec::default()
+            })
+            .build(tree, group)
+            .expect("child");
+        let _ = app.drain().expect("warm frame");
+        assert!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .layer_scale(group)
+                .is_none(),
+            "未缩放的组不得有合成槽位"
+        );
+        app.app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(LogicalPoint::new(px(0.5), px(0.5))),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("scale 动画");
+        let _ = app.drain().expect("scale frame");
+        let tree = app.app().window(window).expect("window").tree();
+        let entry = tree.layer_scale(group).expect("组 scale 必须走合成槽位");
+        assert_eq!(
+            tree.chains().palettes().transform_scale(entry.transform),
+            0.5,
+            "调色板槽位必须拿到动画缩放"
+        );
+        assert_eq!(
+            entry.pivot,
+            tree.get(group).expect("group").layout().bounds.origin
+        );
+        let child_chunk = tree.chunk_of(child).expect("child chunk");
+        let group_chunk = tree.chunk_of(group).expect("group chunk");
+        let child_payload =
+            std::sync::Arc::as_ptr(&tree.chunks.get(child_chunk).expect("chunk").payload);
+        let group_payload =
+            std::sync::Arc::as_ptr(&tree.chunks.get(group_chunk).expect("chunk").payload);
+
+        assert!(super::apply_node_target(
+            app.app_mut(),
+            window,
+            group,
+            AnimationTarget::Scale(LogicalPoint::new(px(0.25), px(0.25)))
+        ));
+        let _ = app.drain().expect("palette frame");
+        let tree = app.app().window(window).expect("window").tree();
+        assert_eq!(
+            tree.chains()
+                .palettes()
+                .transform_scale(tree.layer_scale(group).expect("slot").transform),
+            0.25,
+            "后续缩放必须只改调色板"
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(&tree.chunks.get(child_chunk).expect("chunk").payload),
+            child_payload,
+            "子节点 chunk 不得重建（scale 走合成）"
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(&tree.chunks.get(group_chunk).expect("chunk").payload),
+            group_payload,
+            "组自身 chunk 不得重建（scale 走合成）"
+        );
+    }
+
+    #[test]
     fn the_compositor_evaluates_scale_tracks_and_the_ui_goes_idle() {
         let _guard = crate::render::windows::device::gpu_test_lock();
         let (mut app, node, sink) = setup();
@@ -3615,9 +3746,9 @@ mod compositor_motion_tests {
     }
 
     #[test]
-    fn a_node_with_children_scale_animation_stays_on_the_ui_path() {
+    fn a_node_with_children_scale_animation_hands_off_through_the_composite_slot() {
         let _guard = crate::render::windows::device::gpu_test_lock();
-        let (mut app, _node, _sink) = setup();
+        let (mut app, _node, sink) = setup();
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
         let parent = NodeBuilder::boxed()
@@ -3657,26 +3788,62 @@ mod compositor_motion_tests {
             )
             .expect("child");
         let _ = app.drain().expect("warm frame");
-        animate_scale(&mut app, parent, 2.0, 100);
         assert!(
-            app.app_mut()
-                .animations
-                .iter()
-                .all(|slot| slot.handoff.is_none()),
-            "有子节点时子树视觉不在单个 chunk 内 ⇒ 不得交棒"
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .layer_scale(parent)
+                .is_none(),
+            "未缩放的容器不得有合成槽位"
         );
-        drive_frames(&mut app, 6);
+        animate_scale(&mut app, parent, 2.0, 2000);
         assert!(
-            app.app().needs_continuous_frames(),
-            "有子节点时回退 UI 连续出帧"
+            drive_until_handoff(&mut app),
+            "有子节点的 scale 动画必须交棒给合成器（层合成槽位）"
         );
-        let mid = visual_scale(&app, parent);
+        let tree = app.app().window(window).expect("window").tree();
+        let entry = tree.layer_scale(parent).expect("层合成槽位");
+        let slot =
+            crate::render::chain::translate_slot(entry.transform.index()).expect("调色板槽位");
         assert!(
-            mid > 1.0 && mid < 2.0,
-            "回退路径必须由 UI 逐步求值（实际 {mid}）"
+            app.app().animations.iter().any(|state| matches!(
+                &state.handoff,
+                Some(crate::render::motion::MotionBinding::Scale { slot: bound }) if *bound == slot
+            )),
+            "交棒绑定必须指向层合成调色板槽位"
         );
-        app.advance(Duration::from_millis(110));
-        let _ = app.drain().expect("end frame");
-        assert_eq!(visual_scale(&app, parent), 2.0);
+        let handoff_frame = app.app().window(window).expect("window").frame_index();
+        assert!(
+            wait_until(|| sink.consumed(handoff_frame.get())),
+            "交棒帧必须先被合成器消费"
+        );
+        let _ = sink.chunked();
+        let frames = sink.frames();
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Idle)),
+            "交棒之后 UI 帧必须是空闲：{outcome:?}"
+        );
+        assert!(
+            wait_until(|| sink.frames() >= frames + 3),
+            "合成线程必须继续出帧"
+        );
+        assert!(
+            sink.chunked().is_none(),
+            "组 scale 动画面不得重传任何 chunk（只改调色板）"
+        );
+        let advanced = sink.palette().expect("动画面必须带调色板").slot_scale(slot);
+        assert!(
+            advanced > 1.0 && advanced < 2.0,
+            "调色板缩放必须沿曲线推进（实际 {advanced}）"
+        );
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_scale(slot) > advanced)),
+            "交棒后合成器必须继续推进组缩放（UI 不得再出帧）"
+        );
+        assert!(visual_scale(&app, parent) > 1.0);
     }
 }

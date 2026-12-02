@@ -1766,4 +1766,277 @@ mod tests {
             diff.at
         );
     }
+
+    #[test]
+    fn an_incremental_container_scale_frame_damages_the_old_and_new_composite_bounds() {
+        use crate::interaction::{AnimationSpec, AnimationTarget, Easing};
+
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        let group = scaled_container(&mut app);
+        let window = app.window_id();
+        let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+        let animate = |app: &mut TestApp, scale: f32| {
+            app.app_mut()
+                .animate(
+                    window,
+                    group,
+                    AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                    AnimationSpec {
+                        duration: Duration::ZERO,
+                        easing: Easing::Linear,
+                    },
+                )
+                .expect("scale 动画");
+        };
+        animate(&mut app, 0.75);
+        let first = drain(&mut app);
+        let first_frame = replay_record(&app, &mut pixels, &first);
+        assert!(
+            !matches!(first_frame, PixelFrame::Idle),
+            "首帧必须渲染（rendered={}）",
+            first.rendered
+        );
+        animate(&mut app, 0.5);
+        let incremental = drain(&mut app);
+        assert!(
+            !incremental.damage_full,
+            "只改合成调色板的 scale 帧必须是增量帧"
+        );
+        let frame = replay_record(&app, &mut pixels, &incremental);
+        assert!(
+            matches!(frame, PixelFrame::Incremental { .. }),
+            "持久目标必须把调色板 scale 帧当增量帧处理"
+        );
+        let incremental_pixels = pixels_of(&frame).clone();
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.force_full_paint();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let reemitted = app.frame_record().clone();
+        let reference = replay_record(&app, &mut pixels, &reemitted);
+        let reference_pixels = pixels_of(&reference).clone();
+        let diff = compare_pixels(&reference_pixels, &incremental_pixels, &[]);
+        assert_eq!(
+            diff.span, 0,
+            "增量 scale 帧的 damage 必须覆盖旧∪新合成设备包围盒：span={} at {:?}",
+            diff.span, diff.at
+        );
+    }
+
+    fn blue_fill() -> PaintSpec {
+        PaintSpec {
+            background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+            ..PaintSpec::default()
+        }
+    }
+
+    fn green_fill() -> PaintSpec {
+        PaintSpec {
+            background: Color::srgb(0.0, 1.0, 0.0, 1.0),
+            ..PaintSpec::default()
+        }
+    }
+
+    fn red_fill() -> PaintSpec {
+        PaintSpec {
+            background: Color::srgb(1.0, 0.0, 0.0, 1.0),
+            ..PaintSpec::default()
+        }
+    }
+
+    fn scaled_container(app: &mut TestApp) -> NodeId {
+        let bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0));
+        let red = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0));
+        let green = LogicalRect::new(px(20.0), px(20.0), px(40.0), px(40.0));
+        backdrop(app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(absolute_at(bounds))
+            .paint(blue_fill())
+            .build(tree, root)
+            .expect("组");
+        let _ = NodeBuilder::boxed()
+            .style(absolute_at(red))
+            .paint(red_fill())
+            .build(tree, group)
+            .expect("红块");
+        let _ = NodeBuilder::boxed()
+            .style(absolute_at(green))
+            .paint(green_fill())
+            .build(tree, group)
+            .expect("绿块");
+        group
+    }
+
+    fn interior_span(
+        reference: &SnapshotImage,
+        actual: &SnapshotImage,
+        edges: &[u32],
+    ) -> (u8, u32) {
+        let mut span = 0u8;
+        let mut compared = 0u32;
+        for y in 0..reference.height {
+            for x in 0..reference.width {
+                if edges
+                    .iter()
+                    .any(|edge| x.abs_diff(*edge) <= 2 || y.abs_diff(*edge) <= 2)
+                {
+                    continue;
+                }
+                compared += 1;
+                let left = pixel_at(reference, (x, y));
+                let right = pixel_at(actual, (x, y));
+                for channel in 0..4 {
+                    span = span.max(left[channel].abs_diff(right[channel]));
+                }
+            }
+        }
+        (span, compared)
+    }
+
+    #[test]
+    fn a_container_scale_animation_composites_the_whole_group() {
+        use crate::{
+            interaction::{AnimationSpec, AnimationTarget, Easing},
+            node::tree::PopupTransform,
+        };
+
+        let _guard = gpu_guard();
+        let scale = 0.75;
+        let mut composite = TestApp::new();
+        let group = scaled_container(&mut composite);
+        let window = composite.window_id();
+        composite
+            .app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("scale 动画");
+        let _ = drain(&mut composite);
+        let layers = published_layers(&composite);
+        assert_eq!(layers.len(), 1, "有子节点的 scale 动画必须走离屏层合成");
+        assert!(
+            !layers[0].transform.is_none(),
+            "合成缩放必须接 TransformPalette 槽位"
+        );
+        assert!(
+            (composite
+                .app()
+                .window(window)
+                .expect("窗口")
+                .tree()
+                .chains()
+                .palettes()
+                .transform_scale(layers[0].transform)
+                - scale)
+                .abs()
+                < 1e-6,
+            "调色板 sx/sy 必须等于动画缩放"
+        );
+        let pixels_composite = baseline(&composite);
+
+        let tree = composite
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut();
+        tree.force_full_paint();
+        let _ = drain(&mut composite);
+        let pixels_reemitted = baseline(&composite);
+        assert_eq!(
+            compare_pixels(&pixels_reemitted, &pixels_composite, &[]).span,
+            0,
+            "同一 scale 的权威重发射必须与中段合成帧逐字节一致"
+        );
+
+        let mut baked = TestApp::new();
+        let baked_group = scaled_container(&mut baked);
+        let window = baked.window_id();
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_transform(
+                baked_group,
+                Some(PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: 1.0,
+                    scale,
+                    pivot: LogicalPoint::new(px(100.0), px(100.0)),
+                    blocked: false,
+                }),
+            );
+        let _ = drain(&mut baked);
+        assert!(
+            published_layers(&baked).is_empty(),
+            "逐图元烘焙 scale 的参考场景不得产层"
+        );
+        let pixels_baked = baseline(&baked);
+
+        let edges = [100u32, 115, 130, 145, 160];
+        let (span, compared) = interior_span(&pixels_baked, &pixels_composite, &edges);
+        assert!(compared > 0, "必须真的比较了全覆盖像素");
+        assert!(
+            span <= 1,
+            "组 scale 合成与权威重发射在全覆盖区必须 ≤1 LSB：span={span}"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (110, 110)),
+            pixel_at(&pixels_baked, (110, 110)),
+            "红块内部必须逐字节一致"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (140, 140)),
+            pixel_at(&pixels_baked, (140, 140)),
+            "绿块（子节点）内部必须逐字节一致"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (150, 150)),
+            pixel_at(&pixels_baked, (150, 150)),
+            "被缩小的组背景必须与烘焙一致"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (118, 118)),
+            [0, 255, 0, 255],
+            "子节点必须随组一起缩放（缩放后该点落到绿块）"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (170, 170)),
+            WHITE,
+            "缩放后组外区域必须回到背景（内容真的收窄了）"
+        );
+
+        let mut unscaled = TestApp::new();
+        let _ = scaled_container(&mut unscaled);
+        let _ = drain(&mut unscaled);
+        let pixels_unscaled = baseline(&unscaled);
+        assert_eq!(
+            pixel_at(&pixels_unscaled, (118, 118)),
+            [255, 0, 0, 255],
+            "未缩放场景在该点仍是红块"
+        );
+        assert_eq!(
+            pixel_at(&pixels_unscaled, (170, 170)),
+            BLUE,
+            "未缩放场景在该点仍是组背景"
+        );
+        assert_ne!(
+            pixel_at(&pixels_unscaled, (170, 170)),
+            pixel_at(&pixels_composite, (170, 170)),
+            "合成缩放必须真的缩小内容"
+        );
+    }
 }

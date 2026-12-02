@@ -5,6 +5,7 @@ struct LayerUniform {
     float4 params;
     float4 clip_rect;
     float4 clip_radius;
+    float4 transform;
 };
 
 struct LayerVsOut {
@@ -17,7 +18,8 @@ vertex LayerVsOut vs_layer(uint vertex_id [[vertex_id]],
                            constant LayerUniform& layer [[buffer(5)]],
                            constant RootUniform& root [[buffer(2)]]) {
     float2 corner = float2(float(vertex_id & 1u), float(vertex_id >> 1u));
-    float2 device_px = mix(layer.rect.xy, layer.rect.zw, corner) + layer.params.yz;
+    float2 device_px = mix(layer.rect.xy, layer.rect.zw, corner) * layer.transform.zw
+                       + layer.transform.xy;
 
     LayerVsOut o;
     o.position = float4(to_ndc(device_px, root.frame), 0.0, 1.0);

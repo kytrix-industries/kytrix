@@ -13,7 +13,7 @@ pub(crate) const LAYER_POOL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) const LAYER_POOL_MAX_TARGETS: usize = 16;
 
-pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 16;
+pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LayerTargetKey {
@@ -308,9 +308,14 @@ impl LayerContentKey {
 
 fn composite_signature(layer: &LayerOp, palette: &Palettes) -> u64 {
     let mut hash = mix_hash(seed_hash(), u64::from(layer.composite.to_bits()));
-    let [translate_x, translate_y] = palette.transform(layer.transform);
-    hash = mix_hash(hash, u64::from(translate_x.to_bits()));
-    hash = mix_hash(hash, u64::from(translate_y.to_bits()));
+    let [tx, ty, sx, sy] = palette.composite_transform(
+        layer.transform,
+        [layer.pivot[0], layer.pivot[1]],
+        [0.0, 0.0],
+    );
+    for value in [tx, ty, sx, sy] {
+        hash = mix_hash(hash, u64::from(value.to_bits()));
+    }
     let clip = palette.clip(layer.clip);
     for value in clip.rect {
         hash = mix_hash(hash, u64::from(value.to_bits()));
@@ -555,7 +560,10 @@ pub(crate) fn layer_composite_words(
     let size = layer.target.physical_size();
     let x0 = (origin[0] - shift[0]) as f32;
     let y0 = (origin[1] - shift[1]) as f32;
-    let [tx, ty] = palette.map_or([0.0, 0.0], |palette| palette.transform(layer.transform));
+    let pivot = [layer.pivot[0] * scale, layer.pivot[1] * scale];
+    let [tx, ty, sx, sy] = palette.map_or([0.0, 0.0, 1.0, 1.0], |palette| {
+        palette.composite_transform(layer.transform, pivot, [shift[0] as f32, shift[1] as f32])
+    });
     let clip = palette.map(|palette| palette.clip(layer.clip));
     let (kind, clip_rect, clip_radius) = match clip {
         Some(item) if !item.is_unbounded() => {
@@ -583,8 +591,8 @@ pub(crate) fn layer_composite_words(
         x0 + size[0] as f32,
         y0 + size[1] as f32,
         layer.composite,
-        tx * scale,
-        ty * scale,
+        0.0,
+        0.0,
         kind,
         clip_rect[0],
         clip_rect[1],
@@ -594,11 +602,19 @@ pub(crate) fn layer_composite_words(
         clip_radius[1],
         clip_radius[2],
         clip_radius[3],
+        tx,
+        ty,
+        sx,
+        sy,
     ]
 }
 
-pub(crate) fn layer_composite_bounds(layer: &LayerOp, scale: f32) -> [i32; 4] {
-    let bounds = layer.absolute_bounds();
+pub(crate) fn layer_composite_bounds(
+    layer: &LayerOp,
+    palette: Option<&Palettes>,
+    scale: f32,
+) -> [i32; 4] {
+    let bounds = layer.composite_bounds(palette);
     [
         (bounds.origin.x.value() * scale).floor() as i32,
         (bounds.origin.y.value() * scale).floor() as i32,
@@ -663,8 +679,9 @@ mod tests {
 
     use super::{
         CACHE_GROUP_BUDGET_BYTES, CacheKey, CachedGroup, LAYER_POOL_BUDGET_BYTES,
-        LAYER_POOL_MAX_TARGETS, LayerFormat, LayerPassPlan, LayerPlan, LayerPoolPlan,
-        LayerTargetKey, LayerTargetPool, WantedTarget, layer_slot,
+        LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerFormat, LayerPassPlan, LayerPlan,
+        LayerPoolPlan, LayerTargetKey, LayerTargetPool, WantedTarget, layer_composite_bounds,
+        layer_composite_words, layer_slot,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
@@ -680,6 +697,7 @@ mod tests {
             effect: EffectId::NONE,
             base: ChainId::NONE,
             transform: TransformId::NONE,
+            pivot: [0.0, 0.0],
             clip: ClipId::NONE,
             target,
             composite,
@@ -1464,6 +1482,176 @@ mod tests {
             pool.memory_report().total_peak_bytes,
             32 * 1024 * 1024,
             "缓存峰值只统计缓存组子预算"
+        );
+    }
+
+    #[test]
+    fn the_composite_words_carry_the_scale_and_the_pivot_compensation() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) = cache_palette(1.0, 2.0, LogicalPoint::ZERO, rect);
+        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [10.0, 20.0];
+        let words = layer_composite_words(&layer, Some(&palette), [0, 0], 2.0);
+        assert_eq!(words.len(), LAYER_UNIFORM_DWORDS as usize);
+        assert_eq!(
+            &words[16..20],
+            &[-20.0, -40.0, 2.0, 2.0],
+            "transform = (枢轴补偿 (pivot−shift)×(1−s), 合成缩放)"
+        );
+        let nested = layer_composite_words(&layer, Some(&palette), [8, 16], 2.0);
+        assert_eq!(
+            &nested[16..20],
+            &[-12.0, -24.0, 2.0, 2.0],
+            "嵌套层的枢轴补偿必须减掉父 target 的设备原点"
+        );
+        assert_eq!(&nested[0..4], &[-8.0, -16.0, 56.0, 48.0]);
+        assert_eq!(words[0], 0.0);
+        assert_eq!(
+            words[2], 64.0,
+            "rect 仍是 target 物理桶（分辨率与 scale 无关）"
+        );
+        assert_eq!(words[4], 1.0, "α 通道继续在 params.x");
+        let mut identity = layer;
+        identity.transform = TransformId::NONE;
+        let words = layer_composite_words(&identity, Some(&palette), [8, 16], 1.0);
+        assert_eq!(
+            &words[16..20],
+            &[0.0, 0.0, 1.0, 1.0],
+            "无缩放槽位必须与未缩放路径逐字节一致（补偿恒 0）"
+        );
+        assert_eq!(&words[0..4], &[-8.0, -16.0, 56.0, 48.0]);
+        let words = layer_composite_words(&identity, None, [0, 0], 1.0);
+        assert_eq!(&words[16..20], &[0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(words[7], 0.0, "无调色板 ⇒ 无裁剪");
+    }
+
+    #[test]
+    fn the_composite_device_bounds_scale_about_the_layer_pivot() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) = cache_palette(1.0, 2.0, LogicalPoint::ZERO, rect);
+        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [32.0, 32.0];
+        assert_eq!(
+            layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [-32, -32, 96, 96],
+            "缩放必须围绕枢轴，合成设备包围盒随之扩张"
+        );
+        layer.pivot = [0.0, 0.0];
+        assert_eq!(
+            layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [0, 0, 128, 128]
+        );
+        layer.transform = TransformId::NONE;
+        assert_eq!(
+            layer_composite_bounds(&layer, Some(&palette), 2.0),
+            [0, 0, 128, 128],
+            "无缩放时包围盒只乘 dpr"
+        );
+    }
+
+    #[test]
+    fn a_composite_scale_keeps_the_cache_content_key_inside_one_bucket_and_changes_it_across() {
+        use crate::render::chain::{
+            ChainOwn, Channel, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_LAYER_PASS, EffectNode,
+        };
+
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let mut store = crate::render::chain::ChainStore::new();
+        let effect = store.alloc_effect(EffectNode::new(
+            EffectId::NONE,
+            1.0,
+            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
+        ));
+        let chain = store.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                effect: Some(effect),
+                ..ChainOwn::default()
+            },
+        );
+        let flags = EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS;
+        assert!(store.set_effect_layer(
+            effect,
+            Channel::Layer,
+            flags,
+            LayerTarget::bucket(rect, DevicePixelRatio::ONE),
+        ));
+        let transform = store.alloc_translate(LogicalPoint::ZERO);
+        let mut layer = op(bucket(64.0, 0.0), 1.0, 0, 0);
+        layer.effect = store.chain_effect(chain);
+        layer.transform = transform;
+        layer.cache = true;
+        let ops = [instances(effect.index())];
+        let key_of = |store: &mut crate::render::chain::ChainStore, layer: &LayerOp| {
+            store.rebuild_palettes(DevicePixelRatio::ONE);
+            let palette = (*store.palette_payload()).clone();
+            LayerPlan::new(std::slice::from_ref(layer), &palette, &ops, &[], 1.0)
+                .expect("缓存组层图")
+                .entry(0)
+                .expect("entry")
+                .content
+        };
+        assert!(store.set_scale_at(transform.index(), 1.2));
+        let inside = key_of(&mut store, &layer);
+        assert!(store.set_scale_at(transform.index(), 1.21));
+        assert_eq!(
+            key_of(&mut store, &layer),
+            inside,
+            "同一 scale 桶内缓存位图必须命中（内容键不变）"
+        );
+        assert!(store.set_scale_at(transform.index(), 1.3));
+        assert_ne!(
+            key_of(&mut store, &layer),
+            inside,
+            "跨 scale 桶必须换内容键（缓存位图重画）"
+        );
+        assert_eq!(
+            LayerPlan::new(
+                std::slice::from_ref(&layer),
+                &(*store.palette_payload()).clone(),
+                &ops,
+                &[],
+                1.0
+            )
+            .expect("缓存组层图")
+            .entry(0)
+            .expect("entry")
+            .target,
+            LayerTargetKey::of(layer.target, layer_slot(&layer)).expect("target"),
+            "scale 跨桶不得换 target（位图分辨率与 scale 无关）"
+        );
+    }
+
+    #[test]
+    fn a_composite_scale_change_republishes_the_parent_layer_content() {
+        let mut store = crate::render::chain::ChainStore::new();
+        let transform = store.alloc_translate(LogicalPoint::ZERO);
+        assert!(store.set_scale_at(transform.index(), 2.0));
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let scaled_palette = (*store.palette_payload()).clone();
+        let mut layer = filled(EffectId::new(0, 1), 0.5);
+        layer.transform = transform;
+        layer.pivot = [8.0, 8.0];
+        let scaled = super::composite_signature(&layer, &scaled_palette);
+        assert!(store.set_scale_at(transform.index(), 1.0));
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let flat_palette = (*store.palette_payload()).clone();
+        assert_ne!(
+            scaled,
+            super::composite_signature(&layer, &flat_palette),
+            "子层合成缩放变必须让父层重合成（合成签名含 sx/sy）"
+        );
+        assert_eq!(
+            scaled,
+            super::composite_signature(&layer, &scaled_palette),
+            "同样的缩放必须产生同样的合成签名"
+        );
+        let mut moved = layer;
+        moved.pivot = [9.0, 8.0];
+        assert_ne!(
+            scaled,
+            super::composite_signature(&moved, &scaled_palette),
+            "枢轴变必须让父层重合成（补偿平移进签名）"
         );
     }
 }

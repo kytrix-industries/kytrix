@@ -5,6 +5,7 @@ struct LayerUniform {
     float4 params;
     float4 clip_rect;
     float4 clip_radius;
+    float4 transform;
 };
 
 cbuffer Layer : register(b1) { LayerUniform layer; };
@@ -19,7 +20,8 @@ struct LayerVsOut {
 
 LayerVsOut vs_layer(uint vertex_id : SV_VertexID) {
     float2 corner = float2((float)(vertex_id & 1u), (float)(vertex_id >> 1));
-    float2 device_px = lerp(layer.rect.xy, layer.rect.zw, corner) + layer.params.yz;
+    float2 device_px = lerp(layer.rect.xy, layer.rect.zw, corner) * layer.transform.zw
+                       + layer.transform.xy;
 
     LayerVsOut o;
     o.position = float4(to_ndc(device_px), 0.0, 1.0);

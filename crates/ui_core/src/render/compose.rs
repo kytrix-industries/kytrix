@@ -1374,6 +1374,7 @@ mod tests {
             effect: EffectId::new(3, 1),
             base: crate::paint::scene::ChainId::NONE,
             transform: TransformId::NONE,
+            pivot: [0.0, 0.0],
             clip: ClipId::NONE,
             target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
             composite: 0.5,

@@ -525,6 +525,7 @@ mod tests {
             effect: EffectId::new(0, 1),
             base: ChainId::NONE,
             transform: TransformId::NONE,
+            pivot: [0.0, 0.0],
             clip: ClipId::NONE,
             target,
             composite,

@@ -1712,7 +1712,7 @@ fn draw_scene(
             let Some(layer) = pass.layers.get(entry.layer) else {
                 continue;
             };
-            let bounds = layer_composite_bounds(layer, pass.scale);
+            let bounds = layer_composite_bounds(layer, pass.palette, pass.scale);
             if bounds[0] >= scissor[2]
                 || bounds[1] >= scissor[3]
                 || bounds[2] <= scissor[0]
