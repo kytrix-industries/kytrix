@@ -12,6 +12,6 @@ layout(location = 3) flat out float v_alpha;
 void main() {
     v_world_px = geometry_world(position);
     v_coverage = coverage * root.frame.params.x;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
     gl_Position = vec4(to_ndc(v_world_px + root.frame.params.yz), 0.0, 1.0);
 }

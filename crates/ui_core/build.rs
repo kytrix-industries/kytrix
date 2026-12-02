@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 34] = [
+const SOURCES: [&str; 35] = [
     "common.hlsl",
     "layer.metal",
     "layer.vert.glsl",
@@ -14,6 +14,7 @@ const SOURCES: [&str; 34] = [
     "geometry.hlsl",
     "motion.hlsl",
     "motion.metal",
+    "motion.comp.glsl",
     "common.metal",
     "quad.metal",
     "geometry.metal",
@@ -103,7 +104,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 33] = [
+const CONTRACT_ANCHORS: [&str; 39] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -135,11 +136,17 @@ const CONTRACT_ANCHORS: [&str; 33] = [
     "text run 插值器 PSO",
     "bytes_px(text run 插值器) = 16 + 48 = 64",
     "motion.metallib",
+    "motion.cs.spv",
     "device const float4* effect_alpha [[buffer(9)]]",
+    "binding = 8",
+    "EffectAlpha",
+    "inline float palette_alpha",
+    "float palette_alpha()",
+    "uvec2 高低 32 位",
     "256 + 32 × track_count",
 ];
 
-const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 20] = [
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 29] = [
     ("layer.metal", "return apply_gamma(texel * layer.params.x);"),
     (
         "layer.frag.glsl",
@@ -176,7 +183,50 @@ const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 20] = [
         "geometry.metal",
         "device const float4* effect_alpha [[buffer(9)]]",
     ),
-    ("quad.vert.glsl", "v_alpha = root.draw.clip.w;"),
+    (
+        "common.glsl",
+        "layout(std430, set = 0, binding = 8) readonly buffer EffectAlpha { vec4 effect_alpha[]; };",
+    ),
+    (
+        "common.glsl",
+        "return lerp(entry.x, entry.y, root.draw.translation.w);",
+    ),
+    (
+        "quad.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "quad_solid.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "quad_rounded.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "quad_shadow.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "quad_clip_interp.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "quad_run.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "quad_run_interp.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "geometry.ui.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
+    (
+        "geometry.textured.vert.glsl",
+        "v_alpha = root.draw.clip.w * palette_alpha();",
+    ),
     (
         "quad.frag.glsl",
         "layout(location = 3) flat in float v_alpha;",
@@ -185,7 +235,6 @@ const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 20] = [
         "quad.frag.glsl",
         "out_color = apply_gamma(color * v_alpha);",
     ),
-    ("geometry.ui.vert.glsl", "v_alpha = root.draw.clip.w;"),
     (
         "geometry.ui.frag.glsl",
         "KYTRIX_MAX_CLIP_ITEMS) * v_alpha);",
@@ -279,9 +328,10 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 23] = [
     ("motion.hlsl", "cs_6_2", "cs_main", "motion.cs.dxil"),
 ];
 
-const VULKAN_ENTRIES: [(&str, &str); 22] = [
+const VULKAN_ENTRIES: [(&str, &str); 23] = [
     ("layer.vert.glsl", "layer.vs.spv"),
     ("layer.frag.glsl", "layer.ps.spv"),
+    ("motion.comp.glsl", "motion.cs.spv"),
     ("quad.vert.glsl", "quad.vs.spv"),
     ("quad.frag.glsl", "quad.ps.spv"),
     ("quad_clip.frag.glsl", "quad_clip.ps.spv"),

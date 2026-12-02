@@ -1494,10 +1494,7 @@ fn storage_buffers(source: &ShaderSource) -> Result<Vec<String>, String> {
             ));
         }
     }
-    let extension: &[&str] = match source.language {
-        Language::Hlsl | Language::Metal => &ALPHA_TABLE_STORAGE_BUFFERS,
-        Language::Glsl => &[],
-    };
+    let extension: &[&str] = &ALPHA_TABLE_STORAGE_BUFFERS;
     for required in extension {
         if !names.iter().any(|name| name == required) {
             return Err(format!(
@@ -1702,10 +1699,11 @@ mod tests {
     use super::{
         CLIP_CHANNEL_BYTES, Language, PIXEL_LOAD_BASELINE, PSO_VARIANT_BUDGET_BYTES,
         PSO_VARIANT_LEDGER, PixelLoadVariant, PsoVariant, PsoVariantBudget, ROUNDED_CHANNEL_BYTES,
-        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, check_anchors, check_forbidden,
-        compare_function, compare_math_functions, current_shader_sources, normalized_body,
-        pso_variant_budget, registered_baseline, shader_pixel_loads, strip_line_comments,
-        validate_baseline, validate_pso_ledger, variant_entry_loads,
+        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, block_bytes, check_anchors,
+        check_forbidden, compare_function, compare_math_functions, current_shader_sources,
+        glsl_storage_buffers, normalized_body, pso_variant_budget, registered_baseline,
+        shader_pixel_loads, strip_line_comments, strip_tokens, struct_bodies, validate_baseline,
+        validate_pso_ledger, variant_entry_loads,
     };
 
     fn hlsl(body: &str) -> ShaderSource {
@@ -2843,5 +2841,74 @@ mod tests {
         );
         let error = shader_pixel_loads(&source).expect_err("缺 clips 声明必须报错");
         assert!(error.contains("clips"), "{error}");
+    }
+
+    fn motion_kernel_source() -> ShaderSource {
+        ShaderSource::new(
+            Language::Glsl,
+            vec![(
+                "motion.comp.glsl".to_owned(),
+                include_str!("shaders/motion.comp.glsl").to_owned(),
+            )],
+        )
+    }
+
+    #[test]
+    fn the_vulkan_motion_kernel_binds_the_shared_motion_layout() {
+        let source = motion_kernel_source();
+        let tokens = strip_tokens(&source.files[0].1);
+        let mut names = Vec::new();
+        glsl_storage_buffers(&source, "motion.comp.glsl", &tokens, &mut names)
+            .expect("motion.comp.glsl 的 storage buffer 声明必须可解析");
+        assert_eq!(
+            names,
+            vec![
+                "motion_tracks",
+                "base_palette",
+                "base_alpha",
+                "alpha_pairs",
+                "transform_slots",
+                "motion_palette",
+                "motion_alpha",
+                "report_entries",
+                "report_header",
+            ],
+            "Vulkan compute 的 9 个 storage buffer 必须按 motion_gpu.rs 的 binding 0..8 顺序"
+        );
+    }
+
+    #[test]
+    fn the_vulkan_motion_kernel_matches_the_shared_byte_layout() {
+        let source = motion_kernel_source();
+        let tokens = strip_tokens(&source.files[0].1);
+        let bodies = struct_bodies(&tokens);
+        let size_of = |name: &str| {
+            let body = bodies
+                .iter()
+                .find(|(struct_name, _)| *struct_name == name)
+                .map(|(_, body)| *body)
+                .unwrap_or_else(|| panic!("motion.comp.glsl 缺少结构体 {name}"));
+            block_bytes(body, &[])
+        };
+        assert_eq!(
+            size_of("gpumotiontrack"),
+            crate::render::motion_gpu::MOTION_TRACK_BYTES as u32,
+            "GpuMotionTrack 的 GLSL std430 尺寸必须等于共享布局（80 B）"
+        );
+        assert_eq!(
+            size_of("gpumotionalphapair"),
+            crate::render::motion_gpu::MOTION_ALPHA_PAIR_BYTES as u32,
+            "GpuMotionAlphaPair 的 GLSL std430 尺寸必须等于共享布局（16 B）"
+        );
+        assert_eq!(
+            size_of("gpumotionreportentry"),
+            crate::render::motion_gpu::MOTION_REPORT_ENTRY_BYTES as u32,
+            "GpuMotionReportEntry 的 GLSL std430 尺寸必须等于共享布局（32 B）"
+        );
+        assert_eq!(
+            super::block_after(&source, "push_constant", &[]).expect("MotionRoot push constant"),
+            64,
+            "MotionRoot push constants 必须是 16 × u32 = 64 B（与 D3D12 b0 / Metal buffer(9) 同语义）"
+        );
     }
 }

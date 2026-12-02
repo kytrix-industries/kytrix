@@ -27,5 +27,5 @@ void main() {
     v_local_px = world_px - center;
     v_half_size = size * 0.5;
     v_color = p.color0;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

@@ -44,5 +44,5 @@ void main() {
     v_color0 = p.color0;
     v_color1 = p.color1;
     v_clip_index = uint(p.params1.x);
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

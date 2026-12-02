@@ -19,6 +19,7 @@ use super::{
     geometry::GeometryRegistry,
     layer::LayerTargets,
     memory::MemoryNeed,
+    motion::{MotionInputs, MotionPipeline},
     pipeline::{
         FRAME_UNIFORM_DWORDS, LAYER_PUSH_DWORDS, Pipeline, RENDER_FORMAT, UploadRegions,
         create_framebuffer,
@@ -51,7 +52,7 @@ use crate::{
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
-    window::FrameIndex,
+    window::{FrameIndex, WindowId},
 };
 
 const UPLOAD_ALIGN: u64 = 256;
@@ -77,7 +78,21 @@ pub(crate) fn target_bytes(
 
 const PALETTE_BYTES: usize = 16;
 
+const ALPHA_BYTES: usize = 16;
+
 const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+const ALPHA_IDENTITY: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+const ALPHA_TOKEN_NONE: u64 = 0;
+
+const ALPHA_TOKEN_IDENTITY: u64 = 1;
+
+const ALPHA_TOKEN_BASE: u64 = 2;
+
+fn alpha_token(epoch: u32) -> u64 {
+    ALPHA_TOKEN_BASE + u64::from(epoch)
+}
 
 const MAX_SUBOPTIMAL_REBUILDS: u32 = 4;
 
@@ -233,7 +248,7 @@ pub(crate) struct GpuRenderer {
     retired_swapchains: Retired<Swapchain>,
     current_presented_once: bool,
     descriptors: DescriptorLease,
-    written_slots: [Option<(vk::Buffer, UploadRegions)>; MAX_FRAMES_IN_FLIGHT],
+    written_slots: [Option<WrittenSlot>; MAX_FRAMES_IN_FLIGHT],
     atlas_uploads: AtlasUploads,
     upload: UploadArena,
     mirror: InstanceMirror,
@@ -242,6 +257,7 @@ pub(crate) struct GpuRenderer {
     timer: Option<GpuTimer>,
     sync: FrameSync,
     layer_targets: LayerTargets,
+    motion: MotionPipeline,
     palette: Option<Arc<Palettes>>,
     layer_ops: Option<Arc<[LayerOp]>>,
     clear_color: [f32; 4],
@@ -273,8 +289,20 @@ pub(crate) struct GpuRenderer {
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
     #[cfg(test)]
+    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
+    #[cfg(test)]
     palette_uploads: u64,
     shared: Arc<SharedGpu>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WrittenSlot {
+    upload: vk::Buffer,
+    regions: UploadRegions,
+    palette: vk::Buffer,
+    palette_offset: u64,
+    alpha: vk::Buffer,
+    alpha_offset: u64,
 }
 
 impl GpuRenderer {
@@ -330,6 +358,7 @@ impl GpuRenderer {
         let timer = GpuTimer::new(&shared)?;
         let sync = FrameSync::new(&shared)?;
         let layer_targets = LayerTargets::new(&shared)?;
+        let motion = MotionPipeline::new(&shared)?;
         let renderer = Self {
             vk_surface,
             swapchain,
@@ -346,6 +375,7 @@ impl GpuRenderer {
             timer,
             sync,
             layer_targets,
+            motion,
             palette: None,
             layer_ops: None,
             written_slots: [None; MAX_FRAMES_IN_FLIGHT],
@@ -377,6 +407,8 @@ impl GpuRenderer {
             snapshot_index: 0,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
+            #[cfg(test)]
+            pending_motion_report: None,
             #[cfg(test)]
             palette_uploads: 0,
             shared,
@@ -618,6 +650,11 @@ impl GpuRenderer {
         let (stats, sequence) =
             self.record_and_submit(index, slot, payload, frame, None, timings)?;
         self.finish_sync(slot, sequence, timings)?;
+        #[cfg(test)]
+        {
+            self.pending_motion_report = self.motion.read_report(slot.index);
+            self.motion.take_window(slot.index);
+        }
         #[cfg(feature = "perf-probe")]
         {
             let mut observed = stats;
@@ -771,6 +808,50 @@ impl GpuRenderer {
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(index, &payload, &mut frame, &mut timings)?;
         self.readback()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_motion_snapshot(
+        &mut self,
+        buffer: &crate::paint::instance::InstanceBuffer,
+        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        motion: Arc<crate::render::motion_gpu::MotionFrameData>,
+    ) -> Result<ReadbackImage, EngineError> {
+        self.snapshot_index += 1;
+        let index = FrameIndex::from_raw(self.snapshot_index);
+        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        payload.set_palette(palette);
+        payload.set_motion(Some(motion));
+        let mut timings = FrameTimings::new();
+        let mut frame = FramePlan::new(Plan::Full, true);
+        self.submit_snapshot(index, &payload, &mut frame, &mut timings)?;
+        self.readback()
+    }
+
+    pub(crate) fn read_motion_report(
+        &mut self,
+        slot: usize,
+    ) -> Option<(WindowId, crate::render::motion_gpu::GpuMotionReport)> {
+        let report = self.motion.read_report(slot)?;
+        let window = self.motion.take_window(slot);
+        window.map(|window| (window, report))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn motion_counters(&self) -> (u64, u64) {
+        self.motion.counters()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validation_enabled(&self) -> bool {
+        self.shared.caps().validation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_motion_report(
+        &mut self,
+    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
+        self.pending_motion_report.take()
     }
 
     fn record_and_submit(
@@ -977,11 +1058,6 @@ impl GpuRenderer {
         full: bool,
     ) -> Result<(u32, usize, FastPathDraws, Option<BlitMetrics>), EngineError> {
         let upload_buffer = self.upload.buffer(slot.index);
-        let previous = self.written_slots[slot.index];
-        if previous != Some((upload_buffer, regions)) {
-            shared.write_slot(self.descriptors.sets(), slot.index, upload_buffer, regions);
-            self.written_slots[slot.index] = Some((upload_buffer, regions));
-        }
         let command = self.commands[slot.index];
         unsafe {
             shared
@@ -1007,6 +1083,50 @@ impl GpuRenderer {
         let geometry_uploaded_bytes =
             self.geometry
                 .prepare(shared, command, payload.geometry(), retired)?;
+        let motion_binding = match payload.motion() {
+            Some(data) => Some(self.motion.prepare(
+                shared,
+                command,
+                slot,
+                MotionInputs {
+                    data,
+                    palette: payload.palette().map(|palette| palette.as_ref()),
+                    base_palette: (upload_buffer, regions.palette),
+                    base_alpha: (upload_buffer, regions.alpha),
+                },
+                retired,
+            )?),
+            None => None,
+        };
+        let written = match &motion_binding {
+            Some(binding) => WrittenSlot {
+                upload: upload_buffer,
+                regions,
+                palette: binding.palette,
+                palette_offset: 0,
+                alpha: binding.alpha,
+                alpha_offset: 0,
+            },
+            None => WrittenSlot {
+                upload: upload_buffer,
+                regions,
+                palette: upload_buffer,
+                palette_offset: regions.palette,
+                alpha: upload_buffer,
+                alpha_offset: regions.alpha,
+            },
+        };
+        if self.written_slots[slot.index] != Some(written) {
+            shared.write_slot(
+                self.descriptors.sets(),
+                slot.index,
+                upload_buffer,
+                regions,
+                (written.palette, written.palette_offset),
+                (written.alpha, written.alpha_offset),
+            );
+            self.written_slots[slot.index] = Some(written);
+        }
         let (draw_calls, fast_path_draws, geometry_retired) =
             self.draw(shared, command, slot, payload, frame, full)?;
         retired.extend(geometry_retired);
@@ -1727,6 +1847,7 @@ impl GpuRenderer {
             swapchain.leak();
         }
         self.layer_targets.leak();
+        self.motion.leak();
         self.sync.leak();
     }
 }
@@ -1764,6 +1885,7 @@ impl Drop for GpuRenderer {
         self.geometry.release(&self.shared);
         self.layer_targets.release_idle(&self.shared);
         self.upload.release(&self.shared);
+        self.motion.release(&self.shared);
         self.sync.drain_all_retired();
     }
 }
@@ -1900,6 +2022,8 @@ struct UploadSlot {
     clip_capacity: u32,
     palette_capacity: u32,
     palette_epoch: u32,
+    alpha_capacity: u32,
+    alpha_token: u64,
     regions: UploadRegions,
 }
 
@@ -1907,7 +2031,7 @@ impl UploadArena {
     fn new(shared: &Arc<SharedGpu>) -> Result<Self, EngineError> {
         let mut slots = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            slots.push(UploadSlot::new(shared, 256, 16, 64, 8, 64)?);
+            slots.push(UploadSlot::new(shared, 256, 16, 64, 8, 64, 64)?);
         }
         Ok(Self {
             shared: Arc::clone(shared),
@@ -1933,17 +2057,30 @@ impl UploadArena {
         let clip_count = clips.len() as u32;
         let palette = payload.palette();
         let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
+        let alpha_count = palette.map_or(1, |palette| palette.alpha_table_len());
+        let alpha_token = match palette {
+            Some(palette) => alpha_token(palette.epoch()),
+            None => ALPHA_TOKEN_IDENTITY,
+        };
         let instance_capacity = self.slots[slot].instance_capacity;
         let run_capacity = self.slots[slot].run_capacity;
         let quad_capacity = self.slots[slot].quad_capacity;
         let clip_capacity = self.slots[slot].clip_capacity;
         let palette_capacity = self.slots[slot].palette_capacity;
+        let alpha_capacity = self.slots[slot].alpha_capacity;
         let needs_instances = instance_count > instance_capacity;
         let needs_runs = run_count > run_capacity;
         let needs_quads = quad_count > quad_capacity;
         let needs_clips = clip_count > clip_capacity;
         let needs_palette = palette_count > palette_capacity;
-        if needs_instances || needs_runs || needs_quads || needs_clips || needs_palette {
+        let needs_alpha = alpha_count > alpha_capacity;
+        if needs_instances
+            || needs_runs
+            || needs_quads
+            || needs_clips
+            || needs_palette
+            || needs_alpha
+        {
             let replacement = UploadSlot::new(
                 &self.shared,
                 if needs_instances {
@@ -1971,6 +2108,11 @@ impl UploadArena {
                 } else {
                     palette_capacity
                 },
+                if needs_alpha {
+                    alpha_count.next_power_of_two().max(64)
+                } else {
+                    alpha_capacity
+                },
             )?;
             let old = std::mem::replace(&mut self.slots[slot], replacement);
             retired.push(old.buffer.handle);
@@ -1986,6 +2128,7 @@ impl UploadArena {
         let regions = slot_ref.regions;
         let palette_write =
             palette.is_some_and(|palette| self.slots[slot].palette_epoch != palette.epoch());
+        let alpha_write = self.slots[slot].alpha_token != alpha_token;
         mirror.prepare(slot, payload);
         #[cfg(feature = "perf-probe")]
         let uploaded = {
@@ -2022,11 +2165,38 @@ impl UploadArena {
                     PALETTE_BYTES,
                 );
             }
+            if alpha_write {
+                let alpha_base = base.add(regions.alpha as usize);
+                match palette {
+                    Some(palette) => {
+                        for index in 0..alpha_count {
+                            let entry = palette.alpha_table_entry(index);
+                            std::ptr::copy_nonoverlapping(
+                                entry.as_ptr().cast::<u8>(),
+                                alpha_base.add(index as usize * ALPHA_BYTES),
+                                ALPHA_BYTES,
+                            );
+                        }
+                    }
+                    None => {
+                        for index in 0..self.slots[slot].alpha_capacity {
+                            std::ptr::copy_nonoverlapping(
+                                ALPHA_IDENTITY.as_ptr().cast::<u8>(),
+                                alpha_base.add(index as usize * ALPHA_BYTES),
+                                ALPHA_BYTES,
+                            );
+                        }
+                    }
+                }
+            }
         }
         if let Some(palette) = palette
             && palette_write
         {
             self.slots[slot].palette_epoch = palette.epoch();
+        }
+        if alpha_write {
+            self.slots[slot].alpha_token = alpha_token;
         }
         mirror.finish(slot);
         let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
@@ -2051,6 +2221,7 @@ impl UploadSlot {
         quad_capacity: u32,
         clip_capacity: u32,
         palette_capacity: u32,
+        alpha_capacity: u32,
     ) -> Result<Self, EngineError> {
         let instance_bytes = u64::from(instance_capacity) * 128;
         let run_offset = instance_bytes.div_ceil(UPLOAD_ALIGN) * UPLOAD_ALIGN;
@@ -2062,7 +2233,10 @@ impl UploadSlot {
             * UPLOAD_ALIGN;
         let palette_offset =
             (clip_offset + u64::from(clip_capacity) * 48).div_ceil(UPLOAD_ALIGN) * UPLOAD_ALIGN;
-        let size = palette_offset + u64::from(palette_capacity) * PALETTE_BYTES as u64;
+        let alpha_offset = (palette_offset + u64::from(palette_capacity) * PALETTE_BYTES as u64)
+            .div_ceil(UPLOAD_ALIGN)
+            * UPLOAD_ALIGN;
+        let size = alpha_offset + u64::from(alpha_capacity) * ALPHA_BYTES as u64;
         let buffer = shared.allocate_buffer(
             size,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
@@ -2083,11 +2257,14 @@ impl UploadSlot {
             clip_capacity,
             palette_capacity,
             palette_epoch: u32::MAX,
+            alpha_capacity,
+            alpha_token: ALPHA_TOKEN_NONE,
             regions: UploadRegions {
                 runs: run_offset,
                 quads: quad_offset,
                 clips: clip_offset,
                 palette: palette_offset,
+                alpha: alpha_offset,
             },
         })
     }
@@ -2166,14 +2343,11 @@ fn draw_ops(
         {
             continue;
         }
-        let alpha = match view.scope {
-            DrawScope::Layer(_) => {
-                palette.map_or(1.0, |palette| palette.content_alpha(op.effect()))
-            }
-            DrawScope::All | DrawScope::Unlayered => {
-                palette.map_or(1.0, |palette| palette.alpha(op.effect()))
-            }
+        let alpha_index = match op.effect() {
+            crate::paint::scene::CHUNK_EFFECT_NONE => 0,
+            effect => effect.saturating_add(1),
         };
+        let alpha_content = matches!(view.scope, DrawScope::Layer(_));
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -2193,7 +2367,7 @@ fn draw_ops(
                 let uniform = root
                     .with_instance_base(start)
                     .with_scroll(scroll_offset)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let narrowed =
                     narrowed_scissor(payload.scroll_clip(), scroll, device_scissor, shift);
                 if let Some(rect) = narrowed {
@@ -2256,7 +2430,7 @@ fn draw_ops(
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
                     .with_scroll(scroll_offset)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let narrowed =
                     narrowed_scissor(payload.scroll_clip(), scroll, device_scissor, shift);
                 if let Some(rect) = narrowed {
@@ -2326,8 +2500,8 @@ fn draw_ops(
                     DrawScope::Layer(_) => root.with_scroll(view.offset),
                     DrawScope::All | DrawScope::Unlayered => root,
                 };
-                let uniform =
-                    geometry_root(layer_frame, draw, clip_index, clip_rect).with_alpha(alpha);
+                let uniform = geometry_root(layer_frame, draw, clip_index, clip_rect)
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(
@@ -3200,7 +3374,7 @@ mod tests {
     fn the_surface_is_recreated_only_after_its_swapchains_are_force_destroyed() {
         let source = include_str!("compositor.rs");
         let production = source
-            .split_once("#[cfg(test)]")
+            .split_once("\nmod tests {")
             .expect("production code precedes the test module")
             .0;
         assert_eq!(
@@ -3256,7 +3430,7 @@ mod tests {
 
     fn production_source() -> &'static str {
         include_str!("compositor.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\nmod tests {")
             .expect("production code precedes the test module")
             .0
     }

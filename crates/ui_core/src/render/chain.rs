@@ -426,14 +426,14 @@ impl Palettes {
         self.alpha.get(index as usize).copied().unwrap_or(1.0)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn alpha_table_len(&self) -> u32 {
         u32::try_from(self.effects.len())
             .unwrap_or(u32::MAX)
             .saturating_add(1)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn alpha_table_entry(&self, index: u32) -> [f32; 4] {
         let Some(effect_index) = index.checked_sub(1) else {
             return [1.0, 1.0, 1.0, 1.0];
@@ -449,7 +449,7 @@ impl Palettes {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(test)]
     pub(crate) fn content_alpha(&self, index: u32) -> f32 {
         self.effects
             .get(index as usize)

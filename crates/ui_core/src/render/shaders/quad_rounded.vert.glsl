@@ -33,5 +33,5 @@ void main() {
     v_border = p.params0.x;
     v_color0 = p.color0;
     v_color1 = p.color1;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

@@ -54,7 +54,7 @@ pub(crate) struct MotionReport {
 }
 
 impl MotionReport {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn from_gpu(report: &crate::render::motion_gpu::GpuMotionReport) -> Self {
         Self {
             done: report.done,
@@ -280,7 +280,7 @@ impl CompositorShared {
             .cloned()
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn merge_gpu_report(&self, window: WindowId, report: MotionReport) {
         let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
         match reports.get_mut(&window) {
@@ -408,7 +408,7 @@ impl CompositorHandle {
             .remove(&window);
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn publish_gpu_report(&self, window: WindowId, report: MotionReport) {
         self.shared.merge_gpu_report(window, report);
     }

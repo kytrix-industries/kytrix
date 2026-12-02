@@ -234,6 +234,11 @@ o.alpha = draw.clip.w * palette_alpha();                  // quad.hlsl / quad_ru
 return apply_gamma(color * input.alpha);                  // 片元最后一步
 ```
 
+```glsl
+v_alpha = root.draw.clip.w * palette_alpha();             // quad*.vert.glsl / geometry.*.vert.glsl
+out_color = apply_gamma(color * v_alpha);                 // 片元最后一步
+```
+
 | 项 | 约定 |
 |---|---|
 | 语义 | premultiplied 颜色的**全部 4 个通道**各乘一次；不得只乘 `color0`（边框/渐变/阴影/图片调制都在同一 premultiplied 颜色里） |
@@ -332,7 +337,7 @@ API 的硬件实例基址语义**互不相同**：
 | `glyph_runs`（40 B 步进，P2b） | SRV `t2`（`StructureByteStride=40`） | `device const GpuGlyphRun* [[buffer(3)]]` | binding 2，std430 `readonly buffer` |
 | `glyph_quads`（20 B 步进，P2b） | SRV `t3`（`StructureByteStride=20`） | `device const GpuGlyphQuad* [[buffer(4)]]` | binding 3，std430 `readonly buffer` |
 | `transform_palette`（16 B 步进，P6b-2c） | SRV `t4`（`StructureByteStride=16`） | `device const float4* transform_palette [[buffer(5)]]` | binding 7，std430 `readonly buffer` |
-| `effect_alpha`（α 表，16 B 步进：`(α, α_content, local, linear_up)`，索引 0 = 恒等，`k+1` = effect k） | SRV `t9`（B4a） | `device const float4* effect_alpha [[buffer(9)]]`（顶点率） | 无（B4b 前的 CPU 逐图元 α 路径保留，见 §6） |
+| `effect_alpha`（α 表，16 B 步进：`(α, α_content, local, linear_up)`，索引 0 = 恒等，`k+1` = effect k） | SRV `t9`（B4a） | `device const float4* effect_alpha [[buffer(9)]]`（顶点率） | binding 8，std430 `readonly buffer`（顶点率） |
 | `root`（112 B）           | root constants `b0`（28 DWORD）       | `[[buffer(2)]]`                            | push constants `[0, 112)`                 |
 | glyph 图集（R8，`1..=MAX_GLYPH_PAGES` 层 array） | SRV `t5`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(0)]]`（`texture2d_array<float>`） | binding 4（combined `sampler2DArray`） |
 | image 图集（BGRA8 sRGB，`page_count` 层 array） | SRV `t6`（`ViewDimension=TEXTURE2D_ARRAY`） | `[[texture(1)]]`（`texture2d_array<float>`） | binding 5（combined `sampler2DArray`） |
@@ -362,27 +367,30 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 
 采样器：`FILTER = LINEAR`、`ADDRESS = CLAMP_TO_EDGE`、无 mip（`LOD = 0`）、无比较、无各向异性。
 
-### GPU 动画求值（B4b：`motion.hlsl` / `motion.metal`）
+### GPU 动画求值（B4a/B4b/B4c：`motion.hlsl` / `motion.metal` / `motion.comp.glsl`）
 
 动画轨道在 GPU 上求值：CPU 合成线程只上传轨道表与 base palette / α 表，然后读回报告
 （`render/motion_gpu.rs` 是布局唯一真源）。单线程 compute：D3D12 `numthreads(1,1,1)`，Metal
-`threadsPerThreadgroup = (1,1,1)`，dispatch `(1,1,1)`。
+`threadsPerThreadgroup = (1,1,1)`，Vulkan `local_size = (1,1,1)`；dispatch 都是 `(1,1,1)`。
 
-| 逻辑资源 | D3D12 | Metal |
-|---|---|---|
-| `GpuMotionTrack`（80 B 步进） | SRV `t0` | `device const GpuMotionTrack* [[buffer(0)]]` |
-| `base_palette`（16 B 步进） | SRV `t1` | `[[buffer(1)]]` |
-| `base_alpha`（16 B 步进，即 §7 的 α 表） | SRV `t2` | `[[buffer(2)]]` |
-| `alpha_pairs`（16 B 步进） | SRV `t3` | `[[buffer(3)]]` |
-| `transform_slots`（4 B 步进） | SRV `t4` | `[[buffer(4)]]` |
-| motion palette（UAV） | `u0` | `[[buffer(5)]]` |
-| motion α 表（UAV） | `u1` | `[[buffer(6)]]` |
-| report entries（32 B 步进，UAV） | `u2` | `[[buffer(7)]]` |
-| report header（UAV） | `u3` | `[[buffer(8)]]` |
-| 帧常量（`now/generation/seq/count`，64 B） | root constants `b0`（16 DWORD） | `constant MotionRoot& [[buffer(9)]]` |
+| 逻辑资源 | D3D12 | Metal | Vulkan |
+|---|---|---|---|
+| `GpuMotionTrack`（80 B 步进） | SRV `t0` | `device const GpuMotionTrack* [[buffer(0)]]` | set 0 binding 0，std430 |
+| `base_palette`（16 B 步进） | SRV `t1` | `[[buffer(1)]]` | binding 1，std430 |
+| `base_alpha`（16 B 步进，即 §7 的 α 表） | SRV `t2` | `[[buffer(2)]]` | binding 2，std430 |
+| `alpha_pairs`（16 B 步进） | SRV `t3` | `[[buffer(3)]]` | binding 3，std430 |
+| `transform_slots`（4 B 步进） | SRV `t4` | `[[buffer(4)]]` | binding 4，std430 |
+| motion palette（UAV） | `u0` | `[[buffer(5)]]` | binding 5，std430 `writeonly buffer` |
+| motion α 表（UAV） | `u1` | `[[buffer(6)]]` | binding 6，std430 `writeonly buffer` |
+| report entries（32 B 步进，UAV） | `u2` | `[[buffer(7)]]` | binding 7，std430 `writeonly buffer` |
+| report header（UAV） | `u3` | `[[buffer(8)]]` | binding 8，std430 `writeonly buffer` |
+| 帧常量（`now/generation/seq/count`，64 B） | root constants `b0`（16 DWORD） | `constant MotionRoot& [[buffer(9)]]` | push constants `[0, 64)` |
 
 * 时间以 `u64` 纳秒上传；D3D12 用 fp64 拆分秒/余数（`motion_seconds`），Metal 没有 fp64，用
-  「整数秒 + 余数 / 1e9」的 f32 拆分保持同一进度语义。
+  「整数秒 + 余数 / 1e9」的 f32 拆分保持同一进度语义。Vulkan 不启用可选的 `shaderInt64` 特性：
+  同一 80 B 布局按 uvec2 高低 32 位承载 `u64` 纳秒（std430 下与 `u64` 同偏移/同对齐），
+  `motion_at_least` / `motion_minus` / `motion_plus` 做进位比较与加减，进度按
+  `float(lo) + float(hi) * 2^32` 的纳秒比求值（`1e-9` 在比值里消掉）。
 * 语义：`motion_eased`（clamp 到 0..1、`ease_out_cubic = 1 - (1 - t)^3`）、`motion_lerp`、
   `motion_round`（half away from zero）；平移轨道按整设备像素 `round`，缩放轨道写 `(sx, sy)`，
   α 轨道按 `alpha_pairs` 的稳定排序分区写 `(α, α_content)`。
@@ -390,8 +398,14 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
   逐轨道 entry；GPU 完成后异步回读，只有全部轨道满足 `now >= start + duration` 时 `done` 才为 1。
 * Metal 产物是 `motion.metallib`（`build.rs` 的 `METAL_LIBS`），入口 `cs_main`；compute PSO 从该
   metallib 加载，`cs_main` 也写 α 表，因此同一帧的 `palette_alpha` 读到的是求值后的 α。
+* Vulkan 产物是 `motion.cs.spv`（`build.rs` 的 `VULKAN_ENTRIES`），入口 `main`；compute 与图形
+  共用一次提交：dispatch 之后 `COMPUTE_SHADER → VERTEX_SHADER` 屏障保证本帧 VS 读到求值后的
+  palette/α，`COMPUTE_SHADER → HOST` 屏障 + host-visible report 缓冲保证回读可见。
 * Metal 的 α 表以 `device const float4* effect_alpha [[buffer(9)]]` 进顶点着色器，与 D3D12 `t9`
-  同语义：`draw.clip.w × lerp(effect_alpha[draw.translation.z].x, .y, draw.translation.w)`。
+  同语义：`draw.clip.w × lerp(effect_alpha[draw.translation.z].x, .y, draw.translation.w)`；
+  Vulkan 走 `common.glsl` 的 `EffectAlpha` storage buffer（`binding = 8`）与 `float palette_alpha()`，
+  全部 quad/geometry VS 都乘一次（`v_alpha = root.draw.clip.w * palette_alpha();`）。
+  Metal 的 `inline float palette_alpha` 与 D3D12 的 `float palette_alpha()` 是同一函数体。
 
 管线状态：
 

@@ -31,5 +31,5 @@ void main() {
     v_radii = p.corner_radius;
     v_blur = p.params0.y;
     v_color = p.color0;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

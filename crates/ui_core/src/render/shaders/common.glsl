@@ -82,6 +82,7 @@ layout(std430, set = 0, binding = 2) readonly buffer GlyphRuns { GpuGlyphRun gly
 layout(std430, set = 0, binding = 3) readonly buffer GlyphQuads { GpuGlyphQuad glyph_quads[]; };
 #ifndef KYTRIX_LAYER_PUSH
 layout(std430, set = 0, binding = 7) readonly buffer TransformPalette { vec4 transform_palette[]; };
+layout(std430, set = 0, binding = 8) readonly buffer EffectAlpha { vec4 effect_alpha[]; };
 #endif
 #ifndef KYTRIX_LAYER_PUSH
 layout(push_constant) uniform RootPush { FrameUniform frame; GeometryDrawUniform draw; } root;
@@ -106,6 +107,11 @@ uint primitive_page(GpuPrimitive p) {
 #ifndef KYTRIX_LAYER_PUSH
 vec4 primitive_transform(GpuPrimitive p) {
     return transform_palette[uint(p.params1.y)];
+}
+
+float palette_alpha() {
+    vec4 entry = effect_alpha[uint(root.draw.translation.z)];
+    return lerp(entry.x, entry.y, root.draw.translation.w);
 }
 
 vec2 apply_transform(vec2 local_px, vec4 transform) {

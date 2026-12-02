@@ -5,6 +5,7 @@ pub(crate) mod geometry;
 pub(crate) mod instance;
 pub(crate) mod layer;
 pub(crate) mod memory;
+pub(crate) mod motion;
 pub(crate) mod pipeline;
 pub(crate) mod plan;
 #[cfg(any(test, feature = "test-support"))]

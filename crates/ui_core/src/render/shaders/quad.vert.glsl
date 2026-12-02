@@ -38,5 +38,5 @@ void main() {
     v_local_px = world_px - center;
     v_uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     v_instance = instance;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

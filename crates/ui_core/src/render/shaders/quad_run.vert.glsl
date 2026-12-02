@@ -45,5 +45,5 @@ void main() {
     v_uv = lerp(quad.uv_lo, quad.uv_hi, uv_t);
     v_run = run_index;
     v_quad_index = quad_index;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

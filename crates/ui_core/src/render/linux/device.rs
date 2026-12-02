@@ -855,12 +855,15 @@ impl SharedGpu {
         slot: usize,
         upload: vk::Buffer,
         regions: UploadRegions,
+        effect_palette: (vk::Buffer, u64),
+        effect_alpha: (vk::Buffer, u64),
     ) {
         let _guard = self
             .descriptors
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.pipeline.write_slot(sets[slot], upload, regions);
+        self.pipeline
+            .write_slot(sets[slot], upload, regions, effect_palette, effect_alpha);
     }
 
     pub(crate) fn allocate(&self, object: GpuObject) -> GpuResourceHandle {

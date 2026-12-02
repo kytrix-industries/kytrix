@@ -50,5 +50,5 @@ void main() {
     v_color = vec4(run.color_lo, run.color_hi);
     v_page_color = quad.page | (quad.color << 8);
     v_clip_index = run_clip_index;
-    v_alpha = root.draw.clip.w;
+    v_alpha = root.draw.clip.w * palette_alpha();
 }

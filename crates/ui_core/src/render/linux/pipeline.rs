@@ -37,6 +37,7 @@ const BINDING_IMAGE_ATLAS: u32 = 5;
 const BINDING_COLOR_GLYPH_ATLAS: u32 = 6;
 const BINDING_LAYER_TARGET: u32 = 7;
 const BINDING_TRANSFORM_PALETTE: u32 = 7;
+const BINDING_EFFECT_ALPHA: u32 = 8;
 
 const LAYER_VS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.vs.spv");
 const LAYER_PS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.ps.spv");
@@ -65,6 +66,7 @@ pub(crate) struct UploadRegions {
     pub quads: u64,
     pub clips: u64,
     pub palette: u64,
+    pub alpha: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +166,11 @@ impl Pipeline {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(BINDING_TRANSFORM_PALETTE)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_EFFECT_ALPHA)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX),
@@ -442,6 +449,8 @@ impl Pipeline {
         set: vk::DescriptorSet,
         upload: vk::Buffer,
         regions: UploadRegions,
+        effect_palette: (vk::Buffer, u64),
+        effect_alpha: (vk::Buffer, u64),
     ) {
         let instance_info = [vk::DescriptorBufferInfo::default()
             .buffer(upload)
@@ -460,8 +469,12 @@ impl Pipeline {
             .offset(regions.quads)
             .range(vk::WHOLE_SIZE)];
         let palette_info = [vk::DescriptorBufferInfo::default()
-            .buffer(upload)
-            .offset(regions.palette)
+            .buffer(effect_palette.0)
+            .offset(effect_palette.1)
+            .range(vk::WHOLE_SIZE)];
+        let alpha_info = [vk::DescriptorBufferInfo::default()
+            .buffer(effect_alpha.0)
+            .offset(effect_alpha.1)
             .range(vk::WHOLE_SIZE)];
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -489,6 +502,11 @@ impl Pipeline {
                 .dst_binding(BINDING_TRANSFORM_PALETTE)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&palette_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(BINDING_EFFECT_ALPHA)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&alpha_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
@@ -699,10 +717,10 @@ impl DescriptorPool {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(set_count * 4),
+                .descriptor_count(set_count * 6),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(set_count * 2),
+                .descriptor_count(set_count * 3),
         ];
         let pool = unsafe {
             device.create_descriptor_pool(
@@ -1111,7 +1129,7 @@ fn create_geometry_pipeline(
         .map(|pipelines| pipelines[0])
 }
 
-fn shader_module(
+pub(crate) fn shader_module(
     device: &ash::Device,
     bytes: &[u8],
     path: &str,
