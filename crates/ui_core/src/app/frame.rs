@@ -34,6 +34,10 @@ pub(crate) fn frame(
     {
         return Some(Err(error));
     }
+    let target = app.windows.get(&window)?;
+    if !target.renderer_ready() {
+        return Some(Ok(FrameOutcome::Idle));
+    }
     perf_frame_begin!(window);
     app.atlas_fanout = 0;
     let outcome = frame_impl(app, window, forced);

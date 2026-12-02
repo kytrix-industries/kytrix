@@ -325,9 +325,15 @@ pub(crate) fn runtime_handle(app: &App) -> &tokio::runtime::Handle {
 }
 
 pub(crate) fn poll_renderers(app: &mut App) -> Result<(), EngineError> {
-    for window in app.windows.values_mut() {
-        window.poll_window_resources();
+    let mut ready: Vec<crate::window::WindowId> = Vec::new();
+    for (id, window) in app.windows.iter_mut() {
+        if window.poll_window_resources() {
+            ready.push(*id);
+        }
         window.poll_renderer()?;
+    }
+    for id in ready {
+        app.request_repaint(id)?;
     }
     Ok(())
 }

@@ -1909,8 +1909,14 @@ impl App {
     }
 
     pub fn poll_window_resources(&mut self) {
-        for window in self.windows.values_mut() {
-            window.poll_window_resources();
+        let mut ready: Vec<crate::window::WindowId> = Vec::new();
+        for (id, window) in self.windows.iter_mut() {
+            if window.poll_window_resources() {
+                ready.push(*id);
+            }
+        }
+        for id in ready {
+            let _ = self.request_repaint(id);
         }
     }
 

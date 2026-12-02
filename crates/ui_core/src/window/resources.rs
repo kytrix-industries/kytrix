@@ -256,7 +256,7 @@ pub(crate) fn request_offscreen(
     Ok(())
 }
 
-pub(crate) fn poll(window: &mut Window) {
+pub(crate) fn poll(window: &mut Window) -> bool {
     if let Some(receiver) = window.resource_worker.as_mut() {
         match receiver.try_recv() {
             Ok(Ok(renderer)) => {
@@ -279,14 +279,16 @@ pub(crate) fn poll(window: &mut Window) {
                 });
             }
         }
-        return;
+        return false;
     }
     if window.resources.is_pending()
         && let Some(renderer) = window.renderer.as_ref()
         && renderer.resources_ready()
     {
         window.resources.note_ready();
+        return true;
     }
+    false
 }
 
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]

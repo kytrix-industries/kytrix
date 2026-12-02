@@ -458,11 +458,13 @@ impl WindowRenderer {
                     Err(error) => {
                         worker.publish_error(error);
                         worker.mark_terminated();
+                        worker.notify_ui();
                         return;
                     }
                 };
                 guard.disarm();
                 worker.mark_ready();
+                worker.notify_ui();
                 gpu_loop(gpu, worker);
             })
             .map_err(|error| EngineError::AppInit {

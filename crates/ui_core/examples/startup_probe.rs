@@ -14,7 +14,7 @@ use ui_core::{
     paint::{color::Color, primitive::Primitive, style::PaintSpec, style_builder::StyleBuilder},
     perf::profile::FrameProfile,
     text::{TextDiagnostic, TextStylePatch},
-    window::{Decorations, FramePresentation, Window, WindowId, WindowOptions},
+    window::{Decorations, FramePresentation, PresentFlip, Window, WindowId, WindowOptions},
 };
 
 const WINDOW_SIZE: LogicalSize = LogicalSize::new(px(1280.0), px(800.0));
@@ -33,6 +33,7 @@ const GLYPH_MASK: u64 = 0xFF_FFFF_FFFF;
 const DEFAULT_FRAME_LIMIT: u32 = 8;
 const MIN_SETTLED_FRAMES: u32 = 2;
 const FEEDBACK_WAIT: Duration = Duration::from_secs(2);
+const PRESENT_WAIT: Duration = Duration::from_millis(400);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
@@ -174,6 +175,7 @@ struct ProbeState {
     committed_frames: u32,
     complete_index: Option<u32>,
     complete_at: Option<Instant>,
+    present_wait_started: Option<Instant>,
     present_consistent: bool,
     basis: Option<PresentBasis>,
     t1: Option<Instant>,
@@ -202,6 +204,7 @@ impl ProbeState {
             committed_frames: 0,
             complete_index: None,
             complete_at: None,
+            present_wait_started: None,
             present_consistent: true,
             basis: None,
             t1: None,
@@ -249,9 +252,9 @@ impl ProbeState {
             if index < from_index || to_index.is_some_and(|to_index| index > to_index) {
                 continue;
             }
-            let trustworthy = presentation
-                .presented_at
-                .is_some_and(|presented| presented >= presentation.completed_at);
+            let in_order = |at: Instant| at >= presentation.completed_at;
+            let trustworthy = presentation.presented_at.is_none_or(in_order)
+                && presentation.flip.is_none_or(|flip| in_order(flip.at));
             self.present_consistent &= trustworthy;
         }
     }
@@ -506,13 +509,31 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
         .copied()
         .filter(|presentation| presentation.index.get() >= complete_index)
         .min_by_key(|presentation| presentation.index.get());
-    let first_presented = first_presentation.presented_at.filter(|presented| {
-        probe.present_consistent && *presented >= first_presentation.completed_at
-    });
+    let first_presented = present_instant(
+        first_presentation.completed_at,
+        first_presentation.presented_at,
+        first_presentation.flip,
+        probe.present_consistent,
+    );
+    if first_presented.is_none() {
+        let waited_for_present = probe
+            .present_wait_started
+            .map_or(Duration::ZERO, |started| {
+                now.saturating_duration_since(started)
+            });
+        if waited_for_present < PRESENT_WAIT {
+            probe.present_wait_started.get_or_insert(now);
+            probe.schedule(app);
+            return;
+        }
+    }
     let complete_presented = complete_presentation.and_then(|complete_presentation| {
-        complete_presentation.presented_at.filter(|presented| {
-            probe.present_consistent && *presented >= complete_presentation.completed_at
-        })
+        present_instant(
+            complete_presentation.completed_at,
+            complete_presentation.presented_at,
+            complete_presentation.flip,
+            probe.present_consistent,
+        )
     });
     let complete_published = complete_presentation.map_or_else(
         || probe.complete_at.unwrap_or(first_presentation.published_at),
@@ -527,10 +548,25 @@ fn poll(app: &mut App, state: &Rc<RefCell<ProbeState>>) {
     probe.basis = Some(basis);
     probe.presented = first_presented;
     probe.t1 = Some(t1);
-    probe.t2 = Some(t2);
+    probe.t2 = Some(first_presented.map_or(t2, |presented| t2.max(presented)));
     probe.finished = true;
     let window = probe.window;
     app.close_window(window);
+}
+
+fn present_instant(
+    completed_at: Instant,
+    presented_at: Option<Instant>,
+    flip: Option<PresentFlip>,
+    consistent: bool,
+) -> Option<Instant> {
+    if !consistent {
+        return None;
+    }
+    let in_order = |at: Instant| at >= completed_at;
+    presented_at
+        .filter(|presented| in_order(*presented))
+        .or_else(|| flip.map(|flip| flip.at).filter(|at| in_order(*at)))
 }
 
 fn select_anchor(
@@ -599,12 +635,78 @@ fn unix_nanos(instant: Instant, epoch_base: (SystemTime, Instant)) -> u64 {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use ui_core::perf::profile::FrameProfile;
+    use ui_core::{perf::profile::FrameProfile, window::PresentFlip};
 
-    use super::{PresentBasis, ProbeOutput, select_anchor};
+    use super::{PresentBasis, ProbeOutput, present_instant, select_anchor};
 
     fn after(base: Instant, nanos: u64) -> Instant {
         base + Duration::from_nanos(nanos)
+    }
+
+    fn flip(at: Instant) -> PresentFlip {
+        PresentFlip {
+            at,
+            present_count: 1,
+            present_refresh_count: 2,
+            sync_refresh_count: 3,
+            sync_qpc_time: 4,
+            sync_gpu_time: 5,
+        }
+    }
+
+    #[test]
+    fn a_presented_tick_after_the_gpu_completion_is_the_present_evidence() {
+        let base = Instant::now();
+        assert_eq!(
+            present_instant(
+                after(base, 1_000),
+                Some(after(base, 1_100)),
+                Some(flip(after(base, 1_200))),
+                true
+            ),
+            Some(after(base, 1_100)),
+            "DXGI presented_at 优先于 flip"
+        );
+    }
+
+    #[test]
+    fn a_resolved_flip_is_the_present_evidence_when_presented_at_is_absent() {
+        let base = Instant::now();
+        assert_eq!(
+            present_instant(
+                after(base, 1_000),
+                None,
+                Some(flip(after(base, 1_200))),
+                true
+            ),
+            Some(after(base, 1_200)),
+            "首帧 presented_at 缺失时以真实 flip 上屏时刻为 present 依据"
+        );
+    }
+
+    #[test]
+    fn evidence_that_lands_before_completion_or_is_inconsistent_is_rejected() {
+        let base = Instant::now();
+        assert_eq!(
+            present_instant(
+                after(base, 1_000),
+                Some(after(base, 900)),
+                Some(flip(after(base, 800))),
+                true
+            ),
+            None,
+            "早于 GPU 完成的时刻不得当成上屏证据"
+        );
+        assert_eq!(
+            present_instant(
+                after(base, 1_000),
+                Some(after(base, 1_100)),
+                Some(flip(after(base, 1_200))),
+                false
+            ),
+            None,
+            "presentation 序列不单调时整段 present 依据作废"
+        );
     }
 
     #[test]

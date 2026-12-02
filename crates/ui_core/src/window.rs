@@ -1184,8 +1184,8 @@ impl Window {
     ) -> Result<(), EngineError> {
         resources::request_offscreen(self, backend)
     }
-    pub(crate) fn poll_window_resources(&mut self) {
-        resources::poll(self);
+    pub(crate) fn poll_window_resources(&mut self) -> bool {
+        resources::poll(self)
     }
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     #[must_use]
@@ -1198,8 +1198,15 @@ impl Window {
     pub(crate) fn take_resource_error(&mut self) -> Option<EngineError> {
         self.resource_error.take()
     }
+    #[must_use]
+    pub(crate) fn renderer_ready(&self) -> bool {
+        self.renderer.as_ref().is_none_or(Renderer::resources_ready)
+    }
     pub(crate) fn wants_frame(&self) -> bool {
-        self.input_frame_pending || frame::needs_frame(self, false)
+        if self.resource_error.is_some() {
+            return true;
+        }
+        self.renderer_ready() && (self.input_frame_pending || frame::needs_frame(self, false))
     }
     #[must_use]
     pub(crate) fn input_frame_pending(&self) -> bool {
