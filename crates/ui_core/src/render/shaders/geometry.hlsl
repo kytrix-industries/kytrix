@@ -22,7 +22,7 @@ struct VsInTextured {
 VsOut geometry_vertex(float2 local, float2 uv, float coverage) {
     VsOut o;
     o.world_px = geometry_world(local);
-    o.position = float4(to_ndc(o.world_px), 0.0, 1.0);
+    o.position = float4(to_ndc(o.world_px + frame.params.yz), 0.0, 1.0);
     o.uv = uv;
     o.coverage = coverage * frame.params.x;
     o.alpha = draw.clip.w;

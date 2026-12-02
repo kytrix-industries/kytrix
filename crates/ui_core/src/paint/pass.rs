@@ -734,7 +734,6 @@ struct GroupFrame {
     self_overlap: bool,
     canvas: bool,
     overlap: bool,
-    baked: bool,
     complete: bool,
     cache: bool,
     content_changed: bool,
@@ -749,7 +748,6 @@ struct LayerRecord {
     composite: f32,
     bounds: LogicalRect,
     origin: LogicalPoint,
-    complete: bool,
     cache: bool,
 }
 
@@ -915,7 +913,7 @@ fn paint_node_emit(
         let (effect_alpha, palette) = context.effect_alpha(effect);
         let palette = palette && !state.needs_screen_bake;
         let in_layer = input.in_layer || effect_alpha.channel.is_layer();
-        let alpha = if palette {
+        let alpha = if palette || state.needs_screen_bake {
             1.0
         } else if in_layer {
             state.opacity
@@ -925,7 +923,7 @@ fn paint_node_emit(
         group = (alpha_local != 1.0 || cache) && context.mode.is_full();
         (chain, effect, palette, in_layer, alpha)
     };
-    let effect_index = if palette {
+    let effect_index = if palette || state.needs_screen_bake {
         context.tree.chains().chain_effect_index(chain)
     } else {
         crate::paint::scene::CHUNK_EFFECT_NONE
@@ -952,7 +950,6 @@ fn paint_node_emit(
             start_group(context, effect, chain, total, cache);
         }
         if state.needs_screen_bake {
-            note_baked_group_content(context);
             clear_palette_ancestors(context, effect);
         }
         if let Some(geometry) = state.geometry {
@@ -1488,7 +1485,6 @@ fn start_group(
         self_overlap: false,
         canvas: false,
         overlap: false,
-        baked: false,
         complete: context.mode.is_full(),
         cache,
         content_changed: false,
@@ -1498,12 +1494,6 @@ fn start_group(
 fn mark_group_content_changed(context: &mut PaintContext<'_>) {
     for frame in context.group_stack.iter_mut() {
         frame.content_changed = true;
-    }
-}
-
-fn note_baked_group_content(context: &mut PaintContext<'_>) {
-    for frame in context.group_stack.iter_mut() {
-        frame.baked = true;
     }
 }
 
@@ -1640,7 +1630,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     if frame.effect.is_none() || !frame.complete {
         return;
     }
-    let cache = frame.cache && !frame.baked;
+    let cache = frame.cache;
     let channel = if cache {
         Channel::Layer
     } else {
@@ -1652,7 +1642,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         .effect_node(frame.effect)
         .map_or(0, |node| node.flags);
     let layer_pass = previous_flags & crate::render::chain::EFFECT_FLAG_LAYER_PASS;
-    let palette_subtree = if layer_pass != 0 && !frame.baked {
+    let palette_subtree = if layer_pass != 0 {
         crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE
     } else {
         0
@@ -1702,7 +1692,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
             composite,
             bounds: frame.bounds,
             origin: frame.origin,
-            complete: !frame.baked,
+
             cache,
         });
     }
@@ -1830,7 +1820,6 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             content_epoch,
             structure_epoch,
             cache: record.cache,
-            complete: record.complete,
             content: std::mem::take(&mut content[index]),
         });
     }
@@ -2725,6 +2714,12 @@ fn paint_geometry_node(
         context
             .tree
             .chunks
+            .set_flags(id, crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED);
+        let effect = context.tree.chains().chain_effect_index(chain);
+        set_chunk_effect(context, id, effect);
+        context
+            .tree
+            .chunks
             .set_structure_epoch(id, context.tree.structure_epoch());
         if context.mode.is_full() {
             context.order.push(id);
@@ -3085,7 +3080,10 @@ fn primitive_extent(
         }
         Primitive::Path(path) => path.bounds,
         Primitive::Geometry(draw) => geometry_draw_extent(draw, geometry),
-        Primitive::Canvas(_) | Primitive::Text(_) => LogicalRect::default(),
+        Primitive::Canvas(draw) => canvas_content_extent(&draw.canvas, scale, geometry)
+            .union(draw.canvas.bounds())
+            .translate(draw.offset),
+        Primitive::Text(_) => LogicalRect::default(),
     }
 }
 
@@ -8447,7 +8445,11 @@ mod tests {
                 })
                 .expect("几何图元")
         };
-        assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
+        assert_eq!(
+            geometry_color(&h),
+            Color::WHITE,
+            "screen-baked 内容按 α=1 发射，组 α 只经 palette/合成施加一次"
+        );
         let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
         let version = h.scene().chunk_state(chunk).expect("chunk").0;
 
@@ -8462,11 +8464,11 @@ mod tests {
             version,
             "几何块 chunk 版本不变（I3；没有写回戳时这里会被重建）"
         );
-        assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
+        assert_eq!(geometry_color(&h), Color::WHITE);
     }
 
     #[test]
-    fn a_geometry_chunk_rebakes_when_the_baked_alpha_changes() {
+    fn a_geometry_chunk_keeps_its_colors_when_the_group_alpha_changes() {
         let mut h = Harness::new();
         let root = h.tree.root();
         let group = NodeBuilder::boxed()
@@ -8497,9 +8499,18 @@ mod tests {
                 })
                 .expect("几何图元")
         };
-        assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.5));
+        assert_eq!(
+            geometry_color(&h),
+            Color::WHITE,
+            "screen-baked 内容按 α=1 发射，组 α 不进图元颜色"
+        );
         let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
         let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        assert_eq!(
+            palette_alpha_of(&h, geometry),
+            0.5,
+            "几何 chunk 的 effect 必须指向所在层（α 由 palette/合成施加）"
+        );
 
         let _ = h.tree.set_style_patch_for_test(
             group,
@@ -8508,17 +8519,18 @@ mod tests {
                 ..StylePatch::default()
             },
         );
-        let report = h.paint_incremental_work();
-        assert!(
-            report.rebuilt >= 2,
-            "组 α 数值变化必须重发射组根与烘焙进颜色的几何 chunk（实际 {}）",
-            report.rebuilt
+        let _ = h.paint_incremental_work();
+        assert_eq!(
+            h.scene().chunk_state(chunk).expect("chunk").0,
+            version,
+            "组 α 变化不得重发射几何 chunk（screen-baked 内容 α=1）"
         );
-        assert!(
-            h.scene().chunk_state(chunk).expect("chunk").0 > version,
-            "几何 chunk 的 baked_alpha 变化必须进入复用键"
+        assert_eq!(geometry_color(&h), Color::WHITE);
+        assert_eq!(
+            palette_alpha_of(&h, geometry),
+            0.25,
+            "组 α 只经 palette/合成施加一次"
         );
-        assert_eq!(geometry_color(&h), Color::WHITE.with_opacity(0.25));
     }
 
     #[test]
@@ -10356,7 +10368,7 @@ mod tests {
         }
 
         #[test]
-        fn a_group_with_screen_baked_content_never_takes_the_fast_path() {
+        fn a_group_with_screen_baked_content_becomes_a_layer_group() {
             let mut h = Harness::new();
             let root = h.tree.root();
             let group = NodeBuilder::boxed()
@@ -10387,16 +10399,23 @@ mod tests {
                 );
             }
             let _ = h.paint();
+            assert_eq!(
+                channel_of(&h, group),
+                Some(Channel::Layer),
+                "组内含 screen-baked chunk（几何/画布）必须强制 Layer 通道"
+            );
             let chain = h.tree.render_slots[group.index() as usize].chain;
             let effect = h.tree.chains().chain_effect(chain);
-            assert!(
-                !h.tree
-                    .chains()
-                    .effect_node(effect)
-                    .expect("effect")
-                    .palette_subtree(),
-                "组内含 screen-baked chunk ⇒ palette 不在整棵子树生效"
+            let layers = h.tree.layers().ops();
+            assert_eq!(layers.len(), 1, "含几何内容的组必须成为离屏层");
+            assert_eq!(layers[0].composite, 0.5);
+            let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
+            assert_eq!(
+                h.scene().chunk_effect(chunk),
+                effect.index(),
+                "screen-baked chunk 的 effect 必须指向所在层"
             );
+            let version = h.scene().chunk_state(chunk).expect("chunk").0;
             let _ = h.tree.set_style_patch_for_test(
                 group,
                 StylePatch {
@@ -10404,8 +10423,17 @@ mod tests {
                     ..StylePatch::default()
                 },
             );
-            assert!(!h.tree.has_effect_work(), "不得走 EFFECT_FX 快通道");
-            assert!(h.tree.has_paint_work(), "含烘焙内容的组 α 变化仍走 PAINT");
+            let _ = h.paint_incremental_work();
+            assert_eq!(
+                h.scene().chunk_state(chunk).expect("chunk").0,
+                version,
+                "组 α 变化不得重发射 screen-baked chunk"
+            );
+            assert_eq!(
+                palette_alpha_of(&h, geometry),
+                0.25,
+                "α 只经 palette/合成施加"
+            );
         }
 
         #[test]

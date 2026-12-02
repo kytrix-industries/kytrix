@@ -1067,10 +1067,6 @@ impl App {
                 Some(smol_str::SmolStr::new_static(
                     "a bitmap cache group cannot contain a scrolling chunk",
                 ))
-            } else if tree.subtree_has_screen_baked(node) {
-                Some(smol_str::SmolStr::new_static(
-                    "a bitmap cache group cannot contain screen-baked canvas or geometry content",
-                ))
             } else {
                 self.animations
                     .iter()

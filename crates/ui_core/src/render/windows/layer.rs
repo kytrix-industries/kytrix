@@ -470,7 +470,6 @@ mod tests {
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,
-            complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk: ChunkId::for_test(0, 1),
                 translate: [0.0, 0.0],

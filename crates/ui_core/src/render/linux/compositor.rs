@@ -2322,7 +2322,12 @@ fn draw_ops(
                         ),
                     })?;
                 let args = draw.draw_indexed(entry.index_count())?;
-                let uniform = geometry_root(root, draw, clip_index, clip_rect).with_alpha(alpha);
+                let layer_frame = match view.scope {
+                    DrawScope::Layer(_) => root.with_scroll(view.offset),
+                    DrawScope::All | DrawScope::Unlayered => root,
+                };
+                let uniform =
+                    geometry_root(layer_frame, draw, clip_index, clip_rect).with_alpha(alpha);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(

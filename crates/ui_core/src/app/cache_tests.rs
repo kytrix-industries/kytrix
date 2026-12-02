@@ -6,6 +6,7 @@ use crate::{
     paint::{
         canvas::Canvas,
         color::Color,
+        primitive::{Quad, QuadPaint},
         style::{PaintSpec, StylePatch},
     },
     test_support::{
@@ -233,27 +234,150 @@ fn a_bitmap_cache_group_rejects_scrolling_chunks() {
     ));
 }
 
+fn local_quad_canvas(bounds: LogicalRect, quad: LogicalRect, color: Color) -> Canvas {
+    let mut canvas = Canvas::new(bounds);
+    canvas.push_quad(Quad {
+        bounds: quad,
+        corner_radius: [px(0.0); 4],
+        paint: QuadPaint::Solid {
+            fill: color,
+            border: None,
+        },
+    });
+    canvas
+}
+
 #[test]
-fn a_bitmap_cache_group_rejects_screen_baked_canvas_content() {
+fn a_bitmap_cache_group_caches_screen_baked_canvas_content() {
+    let _guard = gpu_guard();
     let mut app = TestApp::new();
     backdrop(&mut app);
     let window = app.window_id();
     let root = root(&app);
     let group = mount_wrapper(&mut app, root, rect(100.0, 100.0, 100.0, 100.0));
-    let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
-    NodeBuilder::canvas(Canvas::new(rect(0.0, 0.0, 60.0, 60.0)))
+    let canvas = local_quad_canvas(
+        rect(0.0, 0.0, 60.0, 60.0),
+        rect(0.0, 0.0, 60.0, 60.0),
+        red(),
+    );
+    let state = app.app_mut().window_mut(window).expect("窗口");
+    NodeBuilder::canvas(canvas)
         .style(absolute_at(rect(0.0, 0.0, 60.0, 60.0)))
-        .build(tree, group)
+        .build(state.tree_mut(), group)
         .expect("canvas");
     let _ = drain(&mut app);
-    let error = app
-        .app_mut()
+    let uncached = pixels_of(&app);
+    app.app_mut()
         .set_cache_mode(window, group, CacheMode::Bitmap)
-        .expect_err("屏幕烘焙内容无法离屏缓存，必须构造期拒绝");
-    assert!(matches!(
-        error,
-        EngineError::CacheModeConflict { node, .. } if node == group
-    ));
+        .expect("屏幕烘焙的 Canvas 内容必须可以离屏缓存");
+    let _ = drain(&mut app);
+    assert_eq!(
+        cache_group_layers(&app).len(),
+        1,
+        "含 Canvas 的缓存组必须产出离屏层"
+    );
+    assert!(
+        compare(&uncached, &pixels_of(&app)) <= 1,
+        "含 Canvas 的缓存组与未缓存树必须 ≤1 LSB（离屏 8-bit target 二次混合）"
+    );
+    let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+    let miss = present(&app, &mut pixels);
+    assert!(
+        miss.cache_misses >= 1,
+        "冷目标必须画一次缓存组内容（misses={}）",
+        miss.cache_misses
+    );
+    let hit = present(&app, &mut pixels);
+    assert!(
+        hit.cache_hits >= 1 && hit.cache_misses == 0,
+        "重复帧只允许合成缓存 quad（hits={} misses={}）",
+        hit.cache_hits,
+        hit.cache_misses
+    );
+    assert!(
+        compare(&uncached, &pixels_of(&app)) <= 1,
+        "命中帧不得改变像素（≤1 LSB 为离屏 8-bit target 二次混合）"
+    );
+}
+
+fn register_triangle(app: &mut TestApp) -> crate::paint::geometry::GeometryId {
+    let points = [[0.0f32, 0.0, -1.0], [20.0, 0.0, -1.0], [0.0, 10.0, -1.0]];
+    let vertex_bytes: Vec<u8> = points
+        .iter()
+        .flat_map(|point| point.iter().flat_map(|value| value.to_ne_bytes()))
+        .collect();
+    let desc = crate::paint::geometry::GeometryDesc {
+        vertex_bytes: bytes::Bytes::from(vertex_bytes),
+        index_bytes: bytes::Bytes::from_static(&[0, 0, 1, 0, 2, 0]),
+        vertex_stride: 12,
+        index_type: crate::paint::geometry::IndexType::U16,
+        topology: crate::paint::geometry::Topology::TriangleList,
+        bounds: rect(0.0, 0.0, 20.0, 10.0),
+        pipeline: crate::paint::geometry::GeometryPipeline::Ui,
+    };
+    app.app_mut().geometry_mut().insert(desc).expect("注册几何")
+}
+
+#[test]
+fn a_bitmap_cache_group_caches_screen_baked_geometry_content() {
+    let _guard = gpu_guard();
+    let mut app = TestApp::new();
+    backdrop(&mut app);
+    let window = app.window_id();
+    let root = root(&app);
+    let geometry = register_triangle(&mut app);
+    let group = mount_wrapper(&mut app, root, rect(40.0, 40.0, 100.0, 100.0));
+    let state = app.app_mut().window_mut(window).expect("窗口");
+    NodeBuilder::geometry(geometry)
+        .style(absolute_at(rect(40.0, 40.0, 100.0, 100.0)))
+        .build(state.tree_mut(), group)
+        .expect("geometry");
+    let _ = drain(&mut app);
+    let uncached = pixels_of(&app);
+    app.app_mut()
+        .set_cache_mode(window, group, CacheMode::Bitmap)
+        .expect("屏幕烘焙的 Geometry 内容必须可以离屏缓存");
+    let _ = drain(&mut app);
+    assert_eq!(
+        cache_group_layers(&app).len(),
+        1,
+        "含 Geometry 的缓存组必须产出离屏层"
+    );
+    assert!(
+        compare(&uncached, &pixels_of(&app)) <= 1,
+        "含 Geometry 的缓存组与未缓存树必须 ≤1 LSB（离屏 8-bit target 二次混合）"
+    );
+    let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+    let miss = present(&app, &mut pixels);
+    assert!(
+        miss.cache_misses >= 1,
+        "冷目标必须画一次缓存组内容（misses={}）",
+        miss.cache_misses
+    );
+    let hit = present(&app, &mut pixels);
+    assert!(
+        hit.cache_hits >= 1 && hit.cache_misses == 0,
+        "重复帧只允许合成缓存 quad（hits={} misses={}）",
+        hit.cache_hits,
+        hit.cache_misses
+    );
+    let mut bytes = Vec::with_capacity(12);
+    for value in [10.0f32, 10.0, -1.0] {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    let update = app
+        .app_mut()
+        .update_geometry_vertices(geometry, 0..12, &bytes)
+        .expect("移动被引用顶点");
+    assert!(!update.damaged.is_empty(), "被引用顶点更新必须有 damage");
+    let _ = drain(&mut app);
+    let changed = present(&app, &mut pixels);
+    assert!(
+        changed.cache_misses >= 1 && changed.cache_content_draws >= 1,
+        "几何内容变化必须让缓存位图重画（misses={} draws={}）",
+        changed.cache_misses,
+        changed.cache_content_draws
+    );
 }
 
 #[test]

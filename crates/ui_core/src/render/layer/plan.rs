@@ -372,9 +372,6 @@ impl LayerPlan {
                 continue;
             }
             let &index = index_of.get(&slot)?;
-            if matches!(op, FrameOp::Geometry { .. }) {
-                return None;
-            }
             first_op[index].get_or_insert(position);
             let offset = scroll
                 .get(op.scroll() as usize)
@@ -415,8 +412,11 @@ impl LayerPlan {
             if !layer.composite.is_finite() || layer.composite > 1.0 {
                 return None;
             }
-            if !layer.complete || layer.target.is_none() {
-                return None;
+            if layer.target.is_none() {
+                if !layer.content.is_empty() {
+                    return None;
+                }
+                continue;
             }
             LayerTargetKey::of(layer.target, layer_slot(layer))?;
             participating[index] = true;
@@ -691,7 +691,6 @@ mod tests {
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,
-            complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk: ChunkId::for_test(0, 1),
                 translate: [0.0, 0.0],
@@ -876,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_plan_requires_complete_targeted_content_without_geometry() {
+    fn the_layer_plan_accepts_geometry_and_screen_baked_layers() {
         let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
         let layer = filled(EffectId::new(0, 1), 0.5);
         let inside = instances(1);
@@ -905,10 +904,10 @@ mod tests {
             bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
             effect: 1,
         };
-        assert!(
-            LayerPlan::new(std::slice::from_ref(&layer), &palette, &[gear], &[], 1.0).is_none(),
-            "几何内容 op 尚未接线 ⇒ 该层必须回退烘焙"
-        );
+        let plan = LayerPlan::new(std::slice::from_ref(&layer), &palette, &[gear], &[], 1.0)
+            .expect("层内几何 op 必须参与层图");
+        assert_eq!(plan.entries().len(), 1, "几何内容层不得整图回退");
+        assert_eq!(plan.entries()[0].first_op, 0);
         let mut contentless = layer.clone();
         contentless.content.clear();
         let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
@@ -921,20 +920,7 @@ mod tests {
         )
         .expect("没有内容的层必须被跳过");
         assert!(plan.entries().is_empty(), "空内容层不参与层图");
-        let mut baked = layer.clone();
-        baked.complete = false;
         let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
-        assert!(
-            LayerPlan::new(
-                std::slice::from_ref(&baked),
-                &palette,
-                &[instances(1)],
-                &[],
-                1.0
-            )
-            .is_none(),
-            "屏幕烘焙内容（Canvas）的层必须回退烘焙"
-        );
         assert!(
             LayerPlan::new(
                 std::slice::from_ref(&layer),
@@ -945,6 +931,24 @@ mod tests {
             )
             .is_some(),
             "层内 op 属于别的层不算本层内容 ⇒ 该层被跳过（不整图回退）"
+        );
+    }
+
+    #[test]
+    fn a_layer_with_content_but_no_target_falls_back_instead_of_dropping_content() {
+        let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
+        let mut layer = filled(EffectId::new(0, 1), 0.5);
+        layer.target = LayerTarget::NONE;
+        assert!(
+            LayerPlan::new(
+                std::slice::from_ref(&layer),
+                &palette,
+                &[instances(1)],
+                &[],
+                1.0
+            )
+            .is_none(),
+            "有内容却没有 target ⇒ 必须整图回退（不得静默丢内容）"
         );
     }
 

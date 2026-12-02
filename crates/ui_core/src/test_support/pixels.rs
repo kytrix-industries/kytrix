@@ -1562,4 +1562,208 @@ mod tests {
             "局部 damage 帧内画布中的 Path 必须真正绘制出来"
         );
     }
+
+    fn canvas_with_quad(bounds: LogicalRect, quad: LogicalRect, fill: Color) -> Canvas {
+        let mut canvas = Canvas::new(bounds);
+        canvas.push_quad(crate::paint::primitive::Quad {
+            bounds: quad,
+            corner_radius: [px(0.0); 4],
+            paint: crate::paint::primitive::QuadPaint::Solid { fill, border: None },
+        });
+        canvas
+    }
+
+    fn published_layers(app: &TestApp) -> Vec<crate::render::layer::LayerOp> {
+        let window = app.window_id();
+        app.app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layers()
+            .published()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn mount_canvas_child(
+        app: &mut TestApp,
+        parent: NodeId,
+        canvas: Canvas,
+        bounds: LogicalRect,
+    ) -> NodeId {
+        let window = app.window_id();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        NodeBuilder::canvas(canvas)
+            .style(absolute_at(bounds))
+            .build(tree, parent)
+            .expect("canvas 子节点")
+    }
+
+    fn opaque_group(app: &mut TestApp, bounds: LogicalRect, opacity: f32) -> NodeId {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(absolute_at(bounds))
+            .paint(PaintSpec::default())
+            .build(tree, root)
+            .expect("组");
+        assert!(tree.set_style_patch_for_test(
+            group,
+            StylePatch {
+                opacity: Some(opacity),
+                ..StylePatch::default()
+            }
+        ));
+        group
+    }
+
+    #[test]
+    fn a_layer_group_with_canvas_content_matches_the_baked_alpha_within_one_lsb() {
+        let _guard = gpu_guard();
+        let mut layered = TestApp::new();
+        backdrop(&mut layered);
+        let group = opaque_group(
+            &mut layered,
+            LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0)),
+            0.5,
+        );
+        let local = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(80.0));
+        let canvas = canvas_with_quad(local, local, Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let canvas_node = mount_canvas_child(&mut layered, group, canvas, local);
+        let _ = drain(&mut layered);
+        let layers = published_layers(&layered);
+        assert_eq!(layers.len(), 1, "含 Canvas 的 α 组必须真的走离屏层");
+        let chunk = layered
+            .app()
+            .window(layered.window_id())
+            .expect("窗口")
+            .tree()
+            .chunk_of(canvas_node)
+            .expect("canvas chunk");
+        assert!(
+            layers[0].content.iter().any(|entry| entry.chunk == chunk),
+            "层内容必须包含 screen-baked Canvas chunk"
+        );
+        let layered_pixels = baseline(&layered);
+
+        let mut baked = TestApp::new();
+        backdrop(&mut baked);
+        let root = baked
+            .app()
+            .window(baked.window_id())
+            .expect("窗口")
+            .tree()
+            .root();
+        let _ = mount_canvas_child(
+            &mut baked,
+            root,
+            canvas_with_quad(local, local, Color::srgb(1.0, 0.0, 0.0, 0.5)),
+            LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0)),
+        );
+        let _ = drain(&mut baked);
+        assert!(
+            published_layers(&baked).is_empty(),
+            "逐图元 α 参考场景不得产层（否则不是回退对照）"
+        );
+        let baked_pixels = baseline(&baked);
+        let diff = compare_pixels(&baked_pixels, &layered_pixels, &[]);
+        assert!(
+            diff.span <= 1,
+            "含 Canvas 的层组 α 与烘焙逐图元 α 必须 ≤1 LSB：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+        let point = (140u32, 140u32);
+        assert_eq!(
+            pixel_at(&layered_pixels, point),
+            pixel_at(&baked_pixels, point),
+            "全覆盖区域必须逐字节一致"
+        );
+    }
+
+    #[test]
+    fn a_layer_group_with_geometry_content_matches_the_baked_alpha_within_one_lsb() {
+        let _guard = gpu_guard();
+        let local = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0));
+        let mut layered = TestApp::new();
+        backdrop(&mut layered);
+        let group = opaque_group(
+            &mut layered,
+            LogicalRect::new(px(120.0), px(120.0), px(80.0), px(80.0)),
+            0.5,
+        );
+        let geometry = register_triangle_geometry(&mut layered, local);
+        let geometry_node = {
+            let window = layered.window_id();
+            let tree = layered
+                .app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut();
+            NodeBuilder::geometry(geometry)
+                .style(absolute_at(local))
+                .build(tree, group)
+                .expect("几何子节点")
+        };
+        let _ = drain(&mut layered);
+        let layers = published_layers(&layered);
+        assert_eq!(layers.len(), 1, "含 Geometry 的 α 组必须真的走离屏层");
+        let chunk = layered
+            .app()
+            .window(layered.window_id())
+            .expect("窗口")
+            .tree()
+            .chunk_of(geometry_node)
+            .expect("几何 chunk");
+        assert!(
+            layers[0].content.iter().any(|entry| entry.chunk == chunk),
+            "层内容必须包含 screen-baked Geometry chunk"
+        );
+        let layered_pixels = baseline(&layered);
+
+        let mut baked = TestApp::new();
+        backdrop(&mut baked);
+        let root = baked
+            .app()
+            .window(baked.window_id())
+            .expect("窗口")
+            .tree()
+            .root();
+        {
+            let baked_geometry = register_triangle_geometry(&mut baked, local);
+            let window = baked.window_id();
+            let tree = baked.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let node = NodeBuilder::geometry(baked_geometry)
+                .style(absolute_at(LogicalRect::new(
+                    px(120.0),
+                    px(120.0),
+                    px(40.0),
+                    px(40.0),
+                )))
+                .build(tree, root)
+                .expect("烘焙几何节点");
+            assert!(tree.set_style_patch_for_test(
+                node,
+                StylePatch {
+                    foreground: Some(Color::WHITE.with_opacity(0.5)),
+                    ..StylePatch::default()
+                }
+            ));
+        }
+        let _ = drain(&mut baked);
+        assert!(
+            published_layers(&baked).is_empty(),
+            "逐图元 α 参考场景不得产层（否则不是回退对照）"
+        );
+        let baked_pixels = baseline(&baked);
+        let diff = compare_pixels(&baked_pixels, &layered_pixels, &[]);
+        assert!(
+            diff.span <= 1,
+            "含 Geometry 的层组 α 与烘焙逐图元 α 必须 ≤1 LSB：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+    }
 }

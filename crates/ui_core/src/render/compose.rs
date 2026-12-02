@@ -1385,7 +1385,6 @@ mod tests {
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,
-            complete: true,
             content,
         }
     }

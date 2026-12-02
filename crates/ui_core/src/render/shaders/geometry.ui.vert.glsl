@@ -13,5 +13,5 @@ void main() {
     v_world_px = geometry_world(position);
     v_coverage = coverage * root.frame.params.x;
     v_alpha = root.draw.clip.w;
-    gl_Position = vec4(to_ndc(v_world_px), 0.0, 1.0);
+    gl_Position = vec4(to_ndc(v_world_px + root.frame.params.yz), 0.0, 1.0);
 }

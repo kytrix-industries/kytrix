@@ -1191,8 +1191,12 @@ pub(super) fn draw_ops(
                         ),
                     })?;
                 let args = draw.draw_indexed(entry.index_count())?;
-                let uniform =
-                    geometry_root(root, draw.clone(), clip_index, clip_rect).with_alpha(alpha);
+                let layer_frame = match view.scope {
+                    DrawScope::Layer(_) => root.with_scroll(view.offset),
+                    DrawScope::All | DrawScope::Unlayered => root,
+                };
+                let uniform = geometry_root(layer_frame, draw.clone(), clip_index, clip_rect)
+                    .with_alpha(alpha);
                 unsafe {
                     if last_pipeline != Some(PsoTag::Geometry(entry.pipeline())) {
                         list.SetPipelineState(pipeline.geometry(entry.pipeline()));

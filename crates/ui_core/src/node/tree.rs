@@ -948,19 +948,6 @@ impl NodeTree {
         });
         found
     }
-    pub(crate) fn subtree_has_screen_baked(&self, node: NodeId) -> bool {
-        let mut found = false;
-        self.for_each_subtree(node, |candidate| {
-            if found {
-                return;
-            }
-            found = matches!(
-                self.arena.get(candidate).map(|target| target.kind()),
-                Some(NodeKind::Canvas(_) | NodeKind::Geometry(_))
-            );
-        });
-        found
-    }
     pub(crate) fn invalidate_cache_groups(&mut self, nodes: &[NodeId]) -> usize {
         let mut bumped: SmallVec<[crate::render::chain::EffectId; 8]> = SmallVec::new();
         let mut count = 0usize;

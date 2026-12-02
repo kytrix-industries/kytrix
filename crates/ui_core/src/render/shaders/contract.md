@@ -239,7 +239,7 @@ return apply_gamma(color * input.alpha);                  // 片元最后一步
 | 语义 | premultiplied 颜色的**全部 4 个通道**各乘一次；不得只乘 `color0`（边框/渐变/阴影/图片调制都在同一 premultiplied 颜色里） |
 | 施加点 | 顶点写入 + 片元最后一步（`clip_mask` 之后、`apply_gamma` 之内）；**位置不变**（不参与 `to_ndc`、不参与 `local_px`、不参与 clip 判定） |
 | 默认值 | `RootUniform::frame` 恒写 1.0 ⇒ 无组 / 非 Windows 端（逐图元烘焙 α）的像素与引入该通道前逐字节一致 |
-| 与烘焙的关系 | 同一 α 只施加一次：palette chunk（`EffectNode` 带 `EFFECT_FLAG_LAYER_PASS`）发射期不再把 α 乘进图元颜色，α 只经本通道；screen-baked chunk（`flags.ScreenBaked`：Canvas/GeometryDraw 的设备空间烘焙）仍按现状把 α 烘焙进图元颜色，本通道恒 1.0。三端同一条规则（P6a 已删除 `Capabilities::layer_pass` 平台轴） |
+| 与烘焙的关系 | 同一 α 只施加一次：palette chunk（`EffectNode` 带 `EFFECT_FLAG_LAYER_PASS`）与 screen-baked chunk（`flags.ScreenBaked`：Canvas/GeometryDraw）发射期都不把 α 乘进图元颜色（α=1 发射），α 只经本通道；screen-baked chunk 的 `chunk_effect` 指向它所在的 effect 链，因此层内合成取 `α_content`、层 pass 关闭时取 `α_accumulated`，两条路径都是同一次乘法。三端同一条规则（P6a 已删除 `Capabilities::layer_pass` 平台轴） |
 | 模板 | 三端同一条链：`draw.clip.w` → flat 插值器 → 片元末尾乘一次；`flat`/`nointerpolation` 保证插值不改值 |
 
 
@@ -258,7 +258,9 @@ gl_Position = vec4(to_ndc(apply_transform(world_px, primitive_transform(p)) + ro
 三条硬约束：
 
 1. **只加在屏幕映射上**：`local_px`、`uv`、`clip_rect` 与片元侧 `clip_mask` 的判定全部留在烘焙
-   坐标空间 —— 因此裁剪链（`ClipEntry` 是绝对坐标）与偏移天然一致，不需要平移裁剪表；
+   坐标空间 —— 因此裁剪链（`ClipEntry` 是绝对坐标）与偏移天然一致，不需要平移裁剪表；geometry 的
+   `to_ndc` 之前同样加一次 `frame.params.yz`，但 `world_px`（片元 `clip_mask` 的判定坐标）保持
+   烘焙空间不变，所以层 pass 用 `view.offset` 把内容重基到层 target 时裁剪语义不受影响；
 2. **一条 op 只有一个偏移**：`FrameOp::Instances.scroll` 相同的相邻 lane 段才允许合并
    （`append_segment_ops` 在槽位变化时切断合并），否则一个 draw call 会把两组偏移加到同一批顶点；
 3. **hardware scissor 不参与**：`damage` 的 scissor 是屏幕空间的脏矩形（不是 op 的 clip），

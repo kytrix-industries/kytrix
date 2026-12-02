@@ -149,7 +149,6 @@ pub(crate) struct LayerOp {
     pub content_epoch: u32,
     pub structure_epoch: u32,
     pub cache: bool,
-    pub complete: bool,
     pub content: SmallVec<[LayerContent; 4]>,
 }
 
@@ -431,7 +430,6 @@ mod tests {
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,
-            complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk,
                 translate: [0.0, 0.0],

@@ -1685,7 +1685,6 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,
-        complete: true,
         content: smallvec::SmallVec::from_vec(vec![crate::render::layer::LayerContent {
             chunk: crate::paint::scene::ChunkId::for_test(0, 1),
             translate: [0.0, 0.0],
@@ -2062,7 +2061,6 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,
-        complete: true,
         content: chunks
             .iter()
             .map(|chunk| crate::render::layer::LayerContent {
@@ -2230,7 +2228,6 @@ fn production_layer(
     origin: [f32; 2],
     alpha: f32,
     epoch: u32,
-    complete: bool,
     chunks: &[crate::paint::scene::ChunkId],
 ) -> LayerOp {
     LayerOp {
@@ -2248,7 +2245,6 @@ fn production_layer(
         content_epoch: epoch,
         structure_epoch: 0,
         cache: false,
-        complete,
         content: chunks
             .iter()
             .map(|chunk| crate::render::layer::LayerContent {
@@ -2324,7 +2320,6 @@ fn a_layer_bucket_is_anchored_to_the_absolute_page_origin() {
         [128.0, 0.0],
         1.0,
         0,
-        true,
         &[chunk],
     );
     let payload = layer_payload(buffer, palette, layer);
@@ -2385,7 +2380,6 @@ fn a_layer_composite_applies_its_clip_once_with_rounded_aa() {
         [0.0, 0.0],
         1.0,
         0,
-        true,
         &[chunk],
     );
     let payload = layer_payload(buffer, rounded.0, layer);
@@ -2424,7 +2418,6 @@ fn a_layer_composite_applies_its_clip_once_with_rounded_aa() {
         [0.0, 0.0],
         1.0,
         0,
-        true,
         &[chunk],
     );
     let payload = layer_payload(buffer, square.0, layer);
@@ -2461,17 +2454,7 @@ fn an_alpha_animation_reuses_the_cached_layer_content() {
     let mut encoder = InstanceEncoder::new();
     let buffer = encode_layer_content(&mut encoder, &scene);
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-    let first = production_layer(
-        effect,
-        clip,
-        target,
-        bounds,
-        [0.0, 0.0],
-        0.5,
-        0,
-        true,
-        &[chunk],
-    );
+    let first = production_layer(effect, clip, target, bounds, [0.0, 0.0], 0.5, 0, &[chunk]);
     let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), first);
     let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
     assert!(
@@ -2480,17 +2463,7 @@ fn an_alpha_animation_reuses_the_cached_layer_content() {
         pixel(&image, 64, 16, 16)
     );
     assert_eq!(renderer.layer_targets.content_draws(), 1);
-    let second = production_layer(
-        effect,
-        clip,
-        target,
-        bounds,
-        [0.0, 0.0],
-        0.25,
-        0,
-        true,
-        &[chunk],
-    );
+    let second = production_layer(effect, clip, target, bounds, [0.0, 0.0], 0.25, 0, &[chunk]);
     let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), second);
     let image = submit_frame(&mut renderer, 2, &payload, full_plan((64, 64)));
     assert!(
@@ -2505,17 +2478,7 @@ fn an_alpha_animation_reuses_the_cached_layer_content() {
     );
     assert_eq!(renderer.layer_targets.content_reuses(), 1);
     let damage = DeviceRect::new(dp(0), dp(0), dp(16), dp(64));
-    let third = production_layer(
-        effect,
-        clip,
-        target,
-        bounds,
-        [0.0, 0.0],
-        1.0,
-        0,
-        true,
-        &[chunk],
-    );
+    let third = production_layer(effect, clip, target, bounds, [0.0, 0.0], 1.0, 0, &[chunk]);
     let payload = layer_payload(buffer, palette, third);
     let image = submit_frame(
         &mut renderer,
@@ -2561,17 +2524,7 @@ fn a_dirty_layer_content_epoch_redraws_the_cached_target() {
     let mut encoder = InstanceEncoder::new();
     let buffer = encode_layer_content(&mut encoder, &scene);
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-    let first = production_layer(
-        effect,
-        clip,
-        target,
-        bounds,
-        [0.0, 0.0],
-        1.0,
-        0,
-        true,
-        &[chunk],
-    );
+    let first = production_layer(effect, clip, target, bounds, [0.0, 0.0], 1.0, 0, &[chunk]);
     let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), first);
     let image = submit_frame(&mut renderer, 1, &payload, full_plan((64, 64)));
     assert_eq!(pixel(&image, 64, 16, 16), [255, 255, 255, 255]);
@@ -2589,17 +2542,7 @@ fn a_dirty_layer_content_epoch_redraws_the_cached_target() {
     assert!(redrawn_scene.set_chunk_effect(redrawn, effect.index()));
     let mut encoder = InstanceEncoder::new();
     let redrawn_buffer = encode_layer_content(&mut encoder, &redrawn_scene);
-    let dirty = production_layer(
-        effect,
-        clip,
-        target,
-        bounds,
-        [0.0, 0.0],
-        1.0,
-        1,
-        true,
-        &[redrawn],
-    );
+    let dirty = production_layer(effect, clip, target, bounds, [0.0, 0.0], 1.0, 1, &[redrawn]);
     let payload = layer_payload(redrawn_buffer, palette, dirty);
     let image = submit_frame(&mut renderer, 2, &payload, full_plan((64, 64)));
     assert_eq!(
@@ -2620,7 +2563,7 @@ fn a_dirty_layer_content_epoch_redraws_the_cached_target() {
 }
 
 #[test]
-fn an_incomplete_layer_falls_back_to_baked_per_primitive_alpha() {
+fn a_layer_without_a_target_falls_back_to_baked_per_primitive_alpha() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((128, 128)) else {
         return;
@@ -2641,17 +2584,19 @@ fn an_incomplete_layer_falls_back_to_baked_per_primitive_alpha() {
     let layer = production_layer(
         effect,
         clip,
-        target,
+        LayerTarget::NONE,
         LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
         [0.0, 0.0],
         0.5,
         0,
-        false,
         &chunks,
     );
     let payload = layer_payload(buffer, palette, layer);
     let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
-    assert!(!renderer.layer_targets.active(), "不完整的层必须回退烘焙");
+    assert!(
+        !renderer.layer_targets.active(),
+        "没有 target 的层必须回退烘焙"
+    );
     assert_eq!(renderer.layer_targets.content_draws(), 0);
     let overlap = pixel(&image, 128, 24, 24);
     assert!(
@@ -2685,17 +2630,7 @@ fn a_layer_origin_change_escalates_an_incremental_frame_to_full_damage() {
     let mut encoder = InstanceEncoder::new();
     let buffer = encode_layer_content(&mut encoder, &scene);
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
-    let first = production_layer(
-        effect,
-        clip,
-        target,
-        bounds,
-        [0.0, 0.0],
-        1.0,
-        0,
-        true,
-        &[chunk],
-    );
+    let first = production_layer(effect, clip, target, bounds, [0.0, 0.0], 1.0, 0, &[chunk]);
     let payload = layer_payload(buffer, std::sync::Arc::clone(&palette), first);
     let image = submit_frame(&mut renderer, 1, &payload, full_plan((128, 128)));
     assert_eq!(pixel(&image, 128, 16, 16), [255, 255, 255, 255]);
@@ -2725,7 +2660,6 @@ fn a_layer_origin_change_escalates_an_incremental_frame_to_full_damage() {
         [64.0, 0.0],
         1.0,
         0,
-        true,
         &[moved_chunk],
     );
     let payload = layer_payload(moved_buffer, palette, moved);
@@ -2811,7 +2745,6 @@ fn nested_layer(
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,
-        complete: true,
         content: chunks
             .iter()
             .map(|chunk| crate::render::layer::LayerContent {
@@ -3145,7 +3078,6 @@ fn a_dead_layer_never_recomposites_at_full_alpha_and_releases_its_target() {
         [0.0, 0.0],
         0.5,
         0,
-        true,
         &chunks,
     );
     let payload = layer_payload(buffer, palette, layer);
@@ -3259,7 +3191,6 @@ fn root_layers_composite_in_stream_order_around_unlayered_ops() {
                 [0.0, 0.0],
                 1.0,
                 0,
-                true,
                 &[under],
             ),
             production_layer(
@@ -3270,7 +3201,6 @@ fn root_layers_composite_in_stream_order_around_unlayered_ops() {
                 [0.0, 0.0],
                 0.5,
                 0,
-                true,
                 &[over],
             ),
         ]
@@ -3410,12 +3340,12 @@ fn nested_layers_fall_back_to_baked_per_primitive_alpha_with_the_same_pixels() {
         return;
     };
     let mut broken_inner = inner_op;
-    broken_inner.complete = false;
+    broken_inner.target = LayerTarget::NONE;
     let payload = nested_payload(buffer, palette, vec![broken_inner, outer_op]);
     let baked_image = submit_frame(&mut baked, 1, &payload, full_plan((64, 64)));
     assert!(
         !baked.layer_targets.active(),
-        "任一子层不完整 ⇒ 整张层图必须回退烘焙"
+        "任一子层没有 target ⇒ 整张层图必须回退烘焙"
     );
     assert_eq!(baked.layer_targets.content_draws(), 0);
     for (x, y) in [(8, 8), (40, 8), (60, 60)] {
