@@ -90,7 +90,8 @@ pub(crate) struct WindowComposer {
     gpu_motion: bool,
     motion_seq: u64,
     cpu_evaluations: u64,
-    layers_patched: bool,
+    patched_layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
+    layer_factors: smallvec::SmallVec<[(u32, f32); 4]>,
     last_header: Option<crate::render::delta::FrameHeader>,
     motion_index: u32,
 }
@@ -123,7 +124,8 @@ impl WindowComposer {
             gpu_motion: false,
             motion_seq: 0,
             cpu_evaluations: 0,
-            layers_patched: false,
+            patched_layers: None,
+            layer_factors: smallvec::SmallVec::new(),
             last_header: None,
             motion_index: 0,
         }
@@ -216,22 +218,33 @@ impl WindowComposer {
         evaluation: &crate::render::motion::MotionEvaluation,
     ) -> Option<std::sync::Arc<[crate::render::layer::LayerOp]>> {
         if evaluation.layer_alpha.is_empty() {
-            if !self.layers_patched {
-                return None;
-            }
-            self.layers_patched = false;
+            self.patched_layers.as_ref()?;
+            self.patched_layers = None;
             return Some(std::sync::Arc::from(self.layers.as_slice()));
         }
-        let mut patched = self.layers.clone();
-        for layer in &mut patched {
-            for (slot, factor) in evaluation.layer_alpha.iter() {
-                if layer.alpha_slot == *slot {
-                    layer.composite *= factor;
-                }
-            }
+        if self.patched_layers.is_some()
+            && self.layer_factors.as_slice() == evaluation.layer_alpha.as_slice()
+        {
+            return self.patched_layers.clone();
         }
-        self.layers_patched = true;
-        Some(std::sync::Arc::from(patched.as_slice()))
+        let patched: std::sync::Arc<[crate::render::layer::LayerOp]> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let mut layer = layer.clone();
+                for (slot, factor) in evaluation.layer_alpha.iter() {
+                    if layer.alpha_slot() == *slot {
+                        layer.composite *= factor;
+                    }
+                }
+                layer
+            })
+            .collect();
+        self.layer_factors.clear();
+        self.layer_factors
+            .extend(evaluation.layer_alpha.iter().copied());
+        self.patched_layers = Some(std::sync::Arc::clone(&patched));
+        Some(patched)
     }
 
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
@@ -369,6 +382,7 @@ impl WindowComposer {
         if let Some(layers) = &delta.layers {
             self.layers.clear();
             self.layers.extend(layers.iter().cloned());
+            self.patched_layers = None;
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
@@ -1533,7 +1547,7 @@ mod tests {
             clip: ClipId::NONE,
             target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
             composite: 0.5,
-            alpha_slot: 0,
+            alpha_animated: false,
             depth: 0,
             nested: 0,
             parent: 0,
@@ -1544,6 +1558,79 @@ mod tests {
             cache: false,
             content,
         }
+    }
+
+    #[test]
+    fn a_patched_layer_alpha_snapshot_is_reused_until_the_factor_changes() {
+        use crate::render::motion::MotionEvaluation;
+
+        let mut fixture = Fixture::new(1);
+        let mut op = layer_op(&fixture);
+        op.alpha_animated = true;
+        let mut delta = fixture.frame(Plan::Full, true, &[]);
+        delta.layers = Some(Arc::from(vec![op]));
+        let _ = fixture.compose(&delta);
+        let composer = &mut fixture.composer;
+        let mut evaluation = MotionEvaluation::default();
+        assert!(
+            composer.motion_layers(&evaluation).is_none(),
+            "没有层 α 动画不得发布层图（基准层图由 delta 负责）"
+        );
+        evaluation.layer_alpha.push((4, 0.5));
+        let first = composer
+            .motion_layers(&evaluation)
+            .expect("动画帧必须发布打补丁的层图");
+        assert_eq!(first[0].composite, 0.25, "0.5 × 0.5");
+        let again = composer.motion_layers(&evaluation).expect("同一倍率");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "倍率没变必须复用同一份快照（不得每帧克隆整份层图）"
+        );
+        evaluation.layer_alpha[0] = (4, 0.75);
+        let changed = composer.motion_layers(&evaluation).expect("倍率变化");
+        assert_eq!(changed[0].composite, 0.375);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        evaluation.layer_alpha.clear();
+        let restored = composer.motion_layers(&evaluation).expect("收敛帧");
+        assert_eq!(restored[0].composite, 0.5, "收敛帧回到未打补丁的基准层图");
+        assert!(
+            composer.motion_layers(&evaluation).is_none(),
+            "收敛只发布一次"
+        );
+    }
+
+    #[test]
+    fn a_new_layer_graph_invalidates_the_patched_alpha_snapshot() {
+        use crate::render::motion::MotionEvaluation;
+
+        let mut fixture = Fixture::new(1);
+        let mut op = layer_op(&fixture);
+        op.alpha_animated = true;
+        let mut delta = fixture.frame(Plan::Full, true, &[]);
+        delta.layers = Some(Arc::from(vec![op.clone()]));
+        let _ = fixture.compose(&delta);
+        let mut evaluation = MotionEvaluation::default();
+        evaluation.layer_alpha.push((4, 0.5));
+        let first = fixture
+            .composer
+            .motion_layers(&evaluation)
+            .expect("动画帧必须发布打补丁的层图");
+        assert_eq!(first[0].composite, 0.25);
+        op.composite = 0.8;
+        let mut delta = fixture.frame(Plan::Full, true, &[]);
+        delta.layers = Some(Arc::from(vec![op]));
+        let composed = fixture.compose(&delta);
+        assert_eq!(
+            composed.payload.layers().map(|layers| layers[0].composite),
+            Some(0.8),
+            "新层图必须原样进入载荷（不得带着上一帧的 α 补丁）"
+        );
+        let rebuilt = fixture
+            .composer
+            .motion_layers(&evaluation)
+            .expect("新层图必须重新打补丁");
+        assert_eq!(rebuilt[0].composite, 0.4, "0.8 × 0.5");
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
     }
 
     #[test]

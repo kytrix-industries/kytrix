@@ -142,7 +142,7 @@ pub(crate) struct LayerOp {
     pub clip: ClipId,
     pub target: LayerTarget,
     pub composite: f32,
-    pub alpha_slot: u32,
+    pub alpha_animated: bool,
     pub depth: u8,
     pub nested: u16,
     pub parent: u32,
@@ -155,6 +155,14 @@ pub(crate) struct LayerOp {
 }
 
 impl LayerOp {
+    pub(crate) fn alpha_slot(&self) -> u32 {
+        if self.alpha_animated {
+            crate::render::chain::layer_alpha_slot(self.effect.index())
+        } else {
+            0
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn absolute_bounds(&self) -> LogicalRect {
         self.bounds.translate(crate::math::LogicalPoint::new(
@@ -312,7 +320,7 @@ impl LayerTable {
             .retain(|layer| chains.effect_is_layer(layer.effect));
         for op in &mut self.ops {
             op.composite = chains.effect_alpha(op.effect).composite();
-            op.alpha_slot = chains.effect_alpha_slot(op.effect);
+            op.alpha_animated = chains.effect_alpha_slot(op.effect) != 0;
         }
         for chunk in dirty {
             let Some(chain) = chunks.get(*chunk).map(|stored| stored.chain) else {
@@ -387,6 +395,11 @@ mod tests {
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0))
     }
 
+    #[test]
+    fn the_animated_alpha_flag_fits_the_padding_the_slot_field_used() {
+        assert_eq!(core::mem::size_of::<LayerOp>(), 352);
+    }
+
     fn transform(x: f32, y: f32) -> TransformNode {
         TransformNode {
             parent: TransformId::NONE,
@@ -433,7 +446,7 @@ mod tests {
             clip: ClipId::NONE,
             target: chain,
             composite: 0.5,
-            alpha_slot: 0,
+            alpha_animated: false,
             depth: 0,
             nested: 0,
             parent: 0,
@@ -656,7 +669,7 @@ mod tests {
         table.refresh(&mut chain_store, &chunks, &[]);
         let published = table.snapshot().expect("交棒槽位变化必须发布");
         assert_eq!(
-            published[0].alpha_slot,
+            published[0].alpha_slot(),
             effect.index() + 1,
             "LayerOp.alpha_slot 必须跟随 effect 的交棒槽位（层合成 PS 用它索引 layer α 表）"
         );
@@ -664,7 +677,7 @@ mod tests {
         assert!(chain_store.clear_layer_alpha_slot(effect.index() + 1));
         table.refresh(&mut chain_store, &chunks, &[]);
         let published = table.snapshot().expect("清槽必须发布");
-        assert_eq!(published[0].alpha_slot, 0, "收敛后回到恒等槽 0");
+        assert_eq!(published[0].alpha_slot(), 0, "收敛后回到恒等槽 0");
     }
 
     #[test]

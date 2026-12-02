@@ -443,7 +443,7 @@ pub(super) fn record(
                 .map_or(0, |palette| palette.alpha_table_len());
             let layer_slots = layers
                 .iter()
-                .map(|layer| layer.alpha_slot)
+                .map(|layer| layer.alpha_slot())
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);

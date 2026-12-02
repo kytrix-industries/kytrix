@@ -606,7 +606,7 @@ pub(crate) fn layer_composite_words(
         ty,
         sx,
         sy,
-        layer.alpha_slot as f32,
+        layer.alpha_slot() as f32,
         0.0,
         0.0,
         0.0,
@@ -705,7 +705,7 @@ mod tests {
             clip: ClipId::NONE,
             target,
             composite,
-            alpha_slot: 0,
+            alpha_animated: false,
             depth,
             nested,
             parent: 0,
@@ -1518,7 +1518,8 @@ mod tests {
         assert_eq!(words[4], 1.0, "α 通道继续在 params.x");
         assert_eq!(words[20], 0.0, "无动画时 layer α 表槽位 0（恒等）");
         let mut animated = layer.clone();
-        animated.alpha_slot = 3;
+        animated.alpha_animated = true;
+        animated.effect = EffectId::new(2, 1);
         let words = layer_composite_words(&animated, Some(&palette), [0, 0], 1.0);
         assert_eq!(
             words[20], 3.0,

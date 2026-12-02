@@ -117,7 +117,6 @@ pub(crate) struct EffectNode {
     pub structure_epoch: u32,
     pub op_count: u16,
     pub subtree_op_count: u16,
-    pub alpha_slot: u32,
 }
 
 impl EffectNode {
@@ -133,7 +132,6 @@ impl EffectNode {
             structure_epoch: 0,
             op_count: 0,
             subtree_op_count: 0,
-            alpha_slot: 0,
         }
     }
 
@@ -822,6 +820,7 @@ pub(crate) struct ChainStore {
     palettes: Palettes,
     pending: Option<PaletteUpdate>,
     alpha_dirty: SmallVec<[u32; 8]>,
+    layer_alpha: SmallVec<[u32; 4]>,
     epoch: u32,
     transform_epoch: u32,
     dirty: bool,
@@ -848,6 +847,7 @@ impl ChainStore {
             palettes: Palettes::default(),
             pending: None,
             alpha_dirty: SmallVec::new(),
+            layer_alpha: SmallVec::new(),
             epoch: 0,
             transform_epoch: 0,
             dirty: true,
@@ -928,31 +928,41 @@ impl ChainStore {
     }
 
     pub(crate) fn set_effect_alpha_slot(&mut self, id: EffectId, slot: u32) -> bool {
-        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
-            return false;
-        };
-        if effect.alpha_slot == slot {
+        if self.effects.get(id.index(), id.generation()).is_none() {
             return false;
         }
-        effect.alpha_slot = slot;
+        let index = id.index();
+        let animated = self.layer_alpha.contains(&index);
+        if slot == 0 {
+            if !animated {
+                return false;
+            }
+            self.layer_alpha.retain(|entry| *entry != index);
+            return true;
+        }
+        if slot != layer_alpha_slot(index) || animated {
+            return false;
+        }
+        self.layer_alpha.push(index);
         true
     }
 
     pub(crate) fn effect_alpha_slot(&self, id: EffectId) -> u32 {
-        self.effect_node(id).map_or(0, |node| node.alpha_slot)
+        if self.effect_node(id).is_none() || !self.layer_alpha.contains(&id.index()) {
+            return 0;
+        }
+        layer_alpha_slot(id.index())
     }
 
     pub(crate) fn clear_layer_alpha_slot(&mut self, slot: u32) -> bool {
         let Some(index) = slot.checked_sub(1) else {
             return false;
         };
-        let Some(generation) = self.effects.generations.get(index as usize).copied() else {
-            return false;
-        };
-        if generation == 0 {
+        if !self.layer_alpha.contains(&index) {
             return false;
         }
-        self.set_effect_alpha_slot(EffectId::new(index, generation), 0)
+        self.layer_alpha.retain(|entry| *entry != index);
+        true
     }
 
     pub(crate) fn set_effect_parent(&mut self, id: EffectId, parent: EffectId) -> bool {
@@ -1507,6 +1517,9 @@ impl ChainStore {
 
     fn release_effect(&mut self, id: EffectId) {
         if self.effects.release(id.index(), id.generation()).is_some() {
+            if !self.layer_alpha.is_empty() {
+                self.layer_alpha.retain(|entry| *entry != id.index());
+            }
             self.dirty = true;
         }
     }
@@ -1824,7 +1837,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
         assert_eq!(core::mem::size_of::<ClipItem>(), 48);
         assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
-        assert_eq!(core::mem::size_of::<EffectNode>(), 72);
+        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
     }
 
     #[test]

@@ -1678,7 +1678,7 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         clip: ClipId::NONE,
         target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
         composite: alpha,
-        alpha_slot: 0,
+        alpha_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2060,7 +2060,7 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         clip: ClipId::NONE,
         target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
         composite: 0.5,
-        alpha_slot: 0,
+        alpha_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2248,7 +2248,7 @@ fn production_layer(
         clip,
         target,
         composite: alpha,
-        alpha_slot: 0,
+        alpha_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2750,7 +2750,7 @@ fn nested_layer(
         clip: ClipId::NONE,
         target,
         composite,
-        alpha_slot: 0,
+        alpha_animated: false,
         depth,
         nested: 0,
         parent,
@@ -5247,7 +5247,7 @@ fn a_layer_group_opacity_animation_composites_through_the_gpu_layer_alpha_table(
     assert_eq!(layer.composite, 0.5);
     let slot = layer_slot(&layer);
     let mut animated = layer.clone();
-    animated.alpha_slot = slot;
+    animated.alpha_animated = true;
     let mut authority = layer;
     authority.composite = 0.375;
     let palette = std::sync::Arc::new(Palettes::for_test(&[0.5, 1.0], &[0, 1]));
@@ -5345,7 +5345,7 @@ fn nested_parent_child_layer_opacity_animations_composite_through_the_gpu_layer_
         [32.0, 0.0],
         &[inner_chunk],
     );
-    inner_op.alpha_slot = inner_slot;
+    inner_op.alpha_animated = true;
     let mut outer_op = nested_layer(
         outer.effect,
         outer_target,
@@ -5357,7 +5357,7 @@ fn nested_parent_child_layer_opacity_animations_composite_through_the_gpu_layer_
         &[outer_chunk],
     );
     outer_op.nested = 1;
-    outer_op.alpha_slot = outer_slot;
+    outer_op.alpha_animated = true;
     let start = std::time::Instant::now();
     let table = layer_alpha_table(
         &[(outer_slot, 0.5, 0.25), (inner_slot, 0.5, 1.0)],
@@ -5394,7 +5394,7 @@ fn nested_parent_child_layer_opacity_animations_composite_through_the_gpu_layer_
         [32.0, 0.0],
         &[inner_chunk],
     );
-    authority_inner.alpha_slot = 0;
+    authority_inner.alpha_animated = false;
     let mut authority_outer = nested_layer(
         outer.effect,
         outer_target,
@@ -5406,7 +5406,7 @@ fn nested_parent_child_layer_opacity_animations_composite_through_the_gpu_layer_
         &[outer_chunk],
     );
     authority_outer.nested = 1;
-    authority_outer.alpha_slot = 0;
+    authority_outer.alpha_animated = false;
     let reference = renderer
         .render_snapshot(
             buffer,

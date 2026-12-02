@@ -545,7 +545,7 @@ impl GpuRenderer {
                     .map_or(0, |layers| {
                         layers
                             .iter()
-                            .map(|layer| layer.alpha_slot)
+                            .map(|layer| layer.alpha_slot())
                             .max()
                             .unwrap_or(0)
                     })
