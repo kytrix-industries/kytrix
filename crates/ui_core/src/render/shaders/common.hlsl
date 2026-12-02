@@ -83,12 +83,18 @@ StructuredBuffer<ClipEntry> clips : register(t1);
 StructuredBuffer<GpuGlyphRun> glyph_runs : register(t2);
 StructuredBuffer<GpuGlyphQuad> glyph_quads : register(t3);
 StructuredBuffer<float4> transform_palette : register(t4);
+StructuredBuffer<float4> effect_alpha : register(t9);
 
 Texture2DArray<float>  glyph_atlas : register(t5);
 Texture2DArray<float4> image_atlas : register(t6);
 Texture2DArray<float4> color_glyph_atlas : register(t7);
 SamplerState           atlas_sampler : register(s0);
 
+
+float palette_alpha() {
+    float4 entry = effect_alpha[(uint)draw.translation.z];
+    return lerp(entry.x, entry.y, draw.translation.w);
+}
 
 uint primitive_kind(GpuPrimitive p) {
     return (uint)p.params1.z & KYTRIX_KIND_MASK;

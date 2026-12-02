@@ -110,6 +110,8 @@ pub(super) fn prime_detached(
             buckets: &mut buckets,
             palette: &mut renderer.palette,
             layer_ops: &mut renderer.layer_ops,
+            motion: &mut renderer.motion,
+            alpha_table: 0,
             prime: true,
         };
         recorder.record(slot, &payload, &mut frame, &mut timings, Instant::now())?
@@ -266,6 +268,8 @@ fn record_and_submit(
             buckets: &mut renderer.op_buckets,
             palette: &mut renderer.palette,
             layer_ops: &mut renderer.layer_ops,
+            motion: &mut renderer.motion,
+            alpha_table: 0,
             prime: false,
         };
         recorder.record(slot, payload, frame, timings, frame_started)
@@ -319,6 +323,8 @@ pub(super) fn record(
         );
         written
     };
+    recorder.alpha_table = recorder.upload.slot(slot.index).alpha_gpu_va();
+    let mut motion_retired: Vec<GpuResourceHandle> = Vec::new();
     let srv_heap = recorder.shared.srv_heap();
     if let Some(palette) = payload.palette() {
         *recorder.palette = Some(Arc::clone(palette));
@@ -423,6 +429,40 @@ pub(super) fn record(
     let present;
     {
         let list = recorder.stream.list(slot);
+        if let (false, Some(motion)) = (recorder.prime, payload.motion()) {
+            let base_palette = recorder.upload.slot(slot.index).palette().clone();
+            let base_alpha = recorder.upload.slot(slot.index).alpha().clone();
+            let base_palette_count = payload
+                .palette()
+                .map_or(0, |palette| palette.device_transforms().len() as u32);
+            let base_alpha_count = payload
+                .palette()
+                .map_or(0, |palette| palette.alpha_table_len());
+            let inputs = crate::render::windows::motion::MotionInputs {
+                data: motion,
+                base_palette: &base_palette,
+                base_palette_count,
+                base_alpha: &base_alpha,
+                base_alpha_count,
+                base_epoch: payload.palette().map(|palette| palette.epoch()),
+            };
+            let binding = recorder.motion.prepare(
+                recorder.shared,
+                recorder.pipeline,
+                list,
+                slot,
+                inputs,
+                &mut motion_retired,
+            )?;
+            recorder.shared.srv_heap().write_palette(
+                recorder.shared.raw(),
+                recorder.descriptors.base(),
+                slot.index,
+                &binding.palette,
+                base_palette_count.max(1),
+            );
+            recorder.alpha_table = binding.alpha_va;
+        }
         if let Some(timer) = recorder.timer {
             timer.begin(list, slot.index);
         }
@@ -460,6 +500,7 @@ pub(super) fn record(
                     palette,
                     scale: recorder.scale,
                     slot: slot.index,
+                    alpha_table: recorder.alpha_table,
                     solid_bytes: instance_bytes,
                     run_bytes,
                     fast_path_draws: &mut fast_path_draws,
@@ -501,6 +542,7 @@ pub(super) fn record(
                     slot.index,
                     root,
                     content,
+                    recorder.alpha_table,
                 );
                 unsafe { list.RSSetScissorRects(&[scissor_whole]) };
                 draw_calls = draw_scene_pass(
@@ -564,6 +606,7 @@ pub(super) fn record(
                     slot.index,
                     root,
                     content,
+                    recorder.alpha_table,
                 );
                 unsafe { list.RSSetScissorRects(&[scissor_whole]) };
                 draw_calls = draw_scene_pass(
@@ -622,6 +665,7 @@ pub(super) fn record(
                     slot.index,
                     root,
                     content,
+                    recorder.alpha_table,
                 );
                 let bounds_reliable = payload.bounds_reliable();
                 if bounds_reliable {
@@ -690,6 +734,9 @@ pub(super) fn record(
     }
     draw_calls = draw_calls.saturating_add(layer_content_draws);
     for handle in recorder.layer_targets.take_retired() {
+        recorder.stream.retire(slot.signal_value, handle);
+    }
+    for handle in motion_retired {
         recorder.stream.retire(slot.signal_value, handle);
     }
     if !recorder.prime {
@@ -766,7 +813,13 @@ pub(super) fn record(
         stats.text_run_draws <= stats.glyph_runs && stats.text_run_draws <= stats.draw_calls,
         "text run 插值器快路径的 draw 数不得超过字形 run 数与总 draw 数"
     );
-    Ok(RecordedFrame { stats, present })
+    Ok(RecordedFrame {
+        stats,
+        present,
+        motion: payload.motion().map(|motion| super::MotionPendingReport {
+            window: motion.window,
+        }),
+    })
 }
 
 pub(super) fn bind_frame(
@@ -779,6 +832,7 @@ pub(super) fn bind_frame(
     slot: usize,
     root: RootUniform,
     content: (u32, u32),
+    alpha_table: u64,
 ) {
     unsafe {
         list.SetDescriptorHeaps(&[Some(srv_heap.heap().clone())]);
@@ -792,6 +846,7 @@ pub(super) fn bind_frame(
         );
         list.SetGraphicsRootDescriptorTable(1, srv_heap.slot_table(descriptor_base, slot));
         list.SetGraphicsRootDescriptorTable(2, srv_heap.atlas_table(atlas_generation));
+        list.SetGraphicsRootShaderResourceView(5, alpha_table);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -990,14 +1045,11 @@ pub(super) fn draw_ops(
             continue;
         }
         visited = visited.saturating_add(1);
-        let alpha = match view.scope {
-            DrawScope::Layer(_) => {
-                palette.map_or(1.0, |palette| palette.content_alpha(op.effect()))
-            }
-            DrawScope::All | DrawScope::Unlayered => {
-                palette.map_or(1.0, |palette| palette.alpha(op.effect()))
-            }
+        let alpha_index = match op.effect() {
+            crate::paint::scene::CHUNK_EFFECT_NONE => 0,
+            effect => effect.saturating_add(1),
         };
+        let alpha_content = matches!(view.scope, DrawScope::Layer(_));
         match *op {
             FrameOp::Instances {
                 start, len, scroll, ..
@@ -1017,7 +1069,7 @@ pub(super) fn draw_ops(
                 let uniform = root
                     .with_instance_base(start)
                     .with_scroll(scroll_offset)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
@@ -1107,7 +1159,7 @@ pub(super) fn draw_ops(
                     .with_instance_base(run)
                     .with_quad_base(quad_base)
                     .with_scroll(scroll_offset)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 let narrowed = crate::paint::instance::scrolled_scissor(
                     payload.scroll_clip(),
                     scroll,
@@ -1196,7 +1248,7 @@ pub(super) fn draw_ops(
                     DrawScope::All | DrawScope::Unlayered => root,
                 };
                 let uniform = geometry_root(layer_frame, draw.clone(), clip_index, clip_rect)
-                    .with_alpha(alpha);
+                    .with_palette_alpha(alpha_index, alpha_content);
                 unsafe {
                     if last_pipeline != Some(PsoTag::Geometry(entry.pipeline())) {
                         list.SetPipelineState(pipeline.geometry(entry.pipeline()));
@@ -1257,6 +1309,7 @@ pub(super) struct LayerContentPass<'a> {
     pub palette: Option<&'a Palettes>,
     pub scale: f32,
     pub slot: usize,
+    pub alpha_table: u64,
     pub solid_bytes: &'a [u8],
     pub run_bytes: &'a [u8],
     pub fast_path_draws: &'a mut FastPathDraws,
@@ -1324,6 +1377,7 @@ pub(super) fn draw_layer_contents(
             pass.slot,
             root,
             (size[0], size[1]),
+            pass.alpha_table,
         );
         unsafe {
             pass.list.RSSetScissorRects(&[scissor]);

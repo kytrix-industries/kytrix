@@ -414,6 +414,10 @@ impl FrameSink for WindowFrameSink {
     fn reset_epoch(&self) -> u64 {
         self.shared.reset_epoch.load(Ordering::Acquire)
     }
+
+    fn gpu_motion(&self) -> bool {
+        true
+    }
 }
 
 struct WindowRenderer {
@@ -1040,6 +1044,11 @@ struct SubmittedFrame {
     signal_value: u64,
     slot: usize,
     surface: (u32, u32),
+    motion: Option<FileMotionPending>,
+}
+
+struct FileMotionPending {
+    window: crate::window::WindowId,
 }
 
 struct FrameStatisticsClock {
@@ -1529,6 +1538,9 @@ fn run_gpu_loop(
                         signal_value: slot.signal_value,
                         slot: slot.index,
                         surface: request.surface,
+                        motion: submission.motion.map(|motion| FileMotionPending {
+                            window: motion.window,
+                        }),
                     });
                     if let Some(present_count) = submission.present_count {
                         awaiting_flips.push_back(FlipAwaiter {
@@ -1609,6 +1621,14 @@ fn drain_completed(
             presented_at,
         });
         shared.publish_presented(frame.surface);
+        if let Some(motion) = frame.motion
+            && let Some(report) = renderer.read_motion_report(frame.slot)
+        {
+            crate::render::compositor_thread::compositor().publish_gpu_report(
+                motion.window,
+                crate::render::compositor_thread::MotionReport::from_gpu(&report),
+            );
+        }
         observed = true;
     }
     if observed {

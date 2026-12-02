@@ -426,6 +426,30 @@ impl Palettes {
         self.alpha.get(index as usize).copied().unwrap_or(1.0)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn alpha_table_len(&self) -> u32 {
+        u32::try_from(self.effects.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn alpha_table_entry(&self, index: u32) -> [f32; 4] {
+        let Some(effect_index) = index.checked_sub(1) else {
+            return [1.0, 1.0, 1.0, 1.0];
+        };
+        match self.effects.get(effect_index as usize) {
+            Some(effect) => [
+                self.alpha(effect_index),
+                effect.content(),
+                effect.local,
+                effect.linear_up,
+            ],
+            None => [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub(crate) fn content_alpha(&self, index: u32) -> f32 {
         self.effects
             .get(index as usize)

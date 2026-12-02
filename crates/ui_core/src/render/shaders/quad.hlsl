@@ -38,7 +38,7 @@ VsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
     o.local_px = world_px - center;
     o.uv = lerp(p.uv.xy, p.uv.zw, uv_t);
     o.instance = instance_id + base;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 
@@ -144,7 +144,7 @@ ClipVsOut vs_quad_clip_interp(uint vertex_id : SV_VertexID, uint instance_id : S
     o.color0 = p.color0;
     o.color1 = p.color1;
     o.clip_index = (uint)p.params1.x;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 
@@ -191,7 +191,7 @@ SolidVsOut vs_quad_solid(uint vertex_id : SV_VertexID, uint instance_id : SV_Ins
     o.local_px = world_px - center;
     o.half_size = size * 0.5;
     o.color = p.color0;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 
@@ -234,7 +234,7 @@ RoundedVsOut vs_quad_rounded(uint vertex_id : SV_VertexID, uint instance_id : SV
     o.border = p.params0.x;
     o.color0 = p.color0;
     o.color1 = p.color1;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 
@@ -284,7 +284,7 @@ ShadowVsOut vs_quad_shadow(uint vertex_id : SV_VertexID, uint instance_id : SV_I
     o.radii = p.corner_radius;
     o.blur = p.params0.y;
     o.color = p.color0;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 
@@ -339,7 +339,7 @@ RunVsOut vs_run(uint vertex_id : SV_VertexID) {
     o.uv = lerp(quad.uv_lo, quad.uv_hi, uv_t);
     o.run = run_index;
     o.quad_index = quad_index;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 
@@ -413,7 +413,7 @@ RunInterpVsOut vs_run_interp(uint vertex_id : SV_VertexID) {
     o.color = float4(run.color_lo, run.color_hi);
     o.page_color = quad.page | (quad.color << 8);
     o.clip_index = run_clip_index;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 

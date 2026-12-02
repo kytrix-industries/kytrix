@@ -155,6 +155,10 @@ impl MotionTable {
         self.tracks.iter().all(|track| track.finished_at(now))
     }
 
+    pub(crate) fn tracks(&self) -> &[MotionTrack] {
+        &self.tracks
+    }
+
     pub(crate) fn evaluate(&self, now: Instant) -> MotionEvaluation {
         let mut evaluation = MotionEvaluation::default();
         for track in self.tracks.iter() {

@@ -25,7 +25,7 @@ VsOut geometry_vertex(float2 local, float2 uv, float coverage) {
     o.position = float4(to_ndc(o.world_px + frame.params.yz), 0.0, 1.0);
     o.uv = uv;
     o.coverage = coverage * frame.params.x;
-    o.alpha = draw.clip.w;
+    o.alpha = draw.clip.w * palette_alpha();
     return o;
 }
 

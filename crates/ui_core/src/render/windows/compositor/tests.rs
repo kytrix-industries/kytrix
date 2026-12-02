@@ -1818,6 +1818,7 @@ fn render_layer_composite(
                     slot.index,
                     layer_root,
                     (layer_size[0], layer_size[1]),
+                    renderer.upload.slot(slot.index).alpha_gpu_va(),
                 );
                 unsafe { list.RSSetScissorRects(&[layer_scissor]) };
                 draw_ops(
@@ -1858,6 +1859,7 @@ fn render_layer_composite(
             slot.index,
             root,
             (width, height),
+            renderer.upload.slot(slot.index).alpha_gpu_va(),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
         let draws = draw_root_composite(
@@ -2162,6 +2164,7 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             slot.index,
             root,
             (width, height),
+            renderer.upload.slot(slot.index).alpha_gpu_va(),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
         let draws = draw_root_composite(
@@ -4732,4 +4735,469 @@ fn a_clip_baked_text_run_stays_on_the_quad_run_pso_and_matches_the_chain_pixels(
         differing.len(),
         &differing[..differing.len().min(8)]
     );
+}
+
+fn motion_translate_scene(
+    base: LogicalPoint,
+    encoder: &mut InstanceEncoder,
+) -> (std::sync::Arc<Palettes>, u32) {
+    use crate::render::chain::{ChainStore, translate_slot};
+    let mut chains = ChainStore::new();
+    let transform = chains.alloc_translate(base);
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    let palette = chains.palette_payload();
+    let slot = translate_slot(transform.index()).expect("transform slot");
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
+            Color::WHITE,
+        )
+    ));
+    assert!(scene.set_chunk_translate(chunk, transform.index()));
+    scene.set_order(&[chunk]);
+    encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    (palette, slot)
+}
+
+fn motion_table(
+    binding: crate::render::motion::MotionBinding,
+    value: crate::render::motion::MotionValue,
+    start: std::time::Instant,
+    generation: u64,
+) -> std::sync::Arc<crate::render::motion::MotionTable> {
+    std::sync::Arc::new(crate::render::motion::MotionTable::new(
+        vec![crate::render::motion::MotionTrack {
+            binding,
+            value,
+            start,
+            duration: std::time::Duration::from_millis(400),
+            easing: crate::interaction::Easing::Linear,
+        }],
+        generation,
+    ))
+}
+
+#[test]
+fn gpu_motion_translate_palette_matches_the_cpu_authoritative_palette() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((32, 32)) else {
+        return;
+    };
+    let mut encoder = InstanceEncoder::new();
+    let (palette, slot) = motion_translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+    let buffer = encoder.buffer();
+    let start = std::time::Instant::now();
+    let table = motion_table(
+        crate::render::motion::MotionBinding::Translate { slot },
+        crate::render::motion::MotionValue::DevicePair {
+            from: [0.0, 0.0],
+            to: [16.0, 0.0],
+        },
+        start,
+        11,
+    );
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 11,
+        seq: 1,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .expect("motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert!(!report.done, "半程不得报告完成");
+    assert_eq!(report.generation, 11);
+    assert_eq!(report.seq, 1);
+    assert_eq!(report.translate_for(slot), Some([8.0, 0.0]));
+    assert_eq!(
+        renderer.motion_counters(),
+        (1, 1),
+        "一帧一次 dispatch + 一次回读"
+    );
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.translates.push((slot, [8.0, 0.0]));
+    let patched = palette
+        .with_motion(&evaluation, 77)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(buffer, Some(patched), None)
+        .expect("reference snapshot");
+    assert_eq!(
+        image.rgba8, reference.rgba8,
+        "GPU 平移求值调色板与 CPU 权威调色板像素必须 0 diff"
+    );
+    assert_eq!(pixel(&image, 32, 9, 4), [255, 255, 255, 255]);
+    assert_eq!(
+        pixel(&image, 32, 2, 2),
+        [0, 0, 0, 0],
+        "旧位置必须被整帧覆盖"
+    );
+    assert_eq!(
+        pixel(&image, 32, 9, 9),
+        [0, 0, 0, 0],
+        "切片位移是绝对设备位移"
+    );
+}
+
+#[test]
+fn gpu_motion_translate_reports_done_at_the_end_of_the_curve() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((32, 32)) else {
+        return;
+    };
+    let mut encoder = InstanceEncoder::new();
+    let (palette, slot) = motion_translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+    let buffer = encoder.buffer();
+    let start = std::time::Instant::now();
+    let table = motion_table(
+        crate::render::motion::MotionBinding::Translate { slot },
+        crate::render::motion::MotionValue::DevicePair {
+            from: [0.0, 0.0],
+            to: [16.0, 0.0],
+        },
+        start,
+        12,
+    );
+    let now = start + std::time::Duration::from_millis(400);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 12,
+        seq: 2,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .expect("motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert!(report.done, "到达终点必须报告 done");
+    assert_eq!(report.translate_for(slot), Some([16.0, 0.0]));
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.translates.push((slot, [16.0, 0.0]));
+    let patched = palette
+        .with_motion(&evaluation, 78)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(buffer, Some(patched), None)
+        .expect("reference snapshot");
+    assert_eq!(image.rgba8, reference.rgba8, "终点帧像素必须 0 diff");
+    assert_eq!(pixel(&image, 32, 17, 4), [255, 255, 255, 255]);
+}
+
+#[test]
+fn gpu_motion_scale_palette_matches_the_cpu_authoritative_palette() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((48, 48)) else {
+        return;
+    };
+    let mut encoder = InstanceEncoder::new();
+    let (palette, slot) = motion_translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+    let buffer = encoder.buffer();
+    let start = std::time::Instant::now();
+    let table = motion_table(
+        crate::render::motion::MotionBinding::Scale { slot },
+        crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+        start,
+        13,
+    );
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 13,
+        seq: 3,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .expect("motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.scale_for(slot), Some(1.5));
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.scales.push((slot, 1.5));
+    let patched = palette
+        .with_motion(&evaluation, 79)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(buffer, Some(patched), None)
+        .expect("reference snapshot");
+    assert_eq!(
+        image.rgba8, reference.rgba8,
+        "GPU 缩放求值调色板像素必须 0 diff"
+    );
+}
+
+#[test]
+fn gpu_motion_opacity_palette_matches_the_cpu_authoritative_palette() {
+    use crate::render::chain::{ChainStore, EffectNode};
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((32, 32)) else {
+        return;
+    };
+    let mut chains = ChainStore::new();
+    let effect = chains.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, 0));
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    let palette = chains.palette_payload();
+    let effect_index = effect.index();
+    assert_eq!(palette.alpha(effect_index), 0.5);
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
+            Color::WHITE,
+        )
+    ));
+    assert!(scene.set_chunk_effect(chunk, effect_index));
+    scene.set_order(&[chunk]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let start = std::time::Instant::now();
+    let table = motion_table(
+        crate::render::motion::MotionBinding::Alpha {
+            effect: effect_index,
+            local: 0.5,
+            divisor: 1.0,
+            alpha: std::sync::Arc::from([effect_index]),
+            linear_up: std::sync::Arc::from([]),
+        },
+        crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
+        start,
+        14,
+    );
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 14,
+        seq: 4,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .expect("motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.value_for(effect_index), Some(0.5));
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.values.push((effect_index, 0.5));
+    evaluation.local.push((effect_index, 0.25));
+    evaluation.alpha_factor.push((effect_index, 0.5));
+    let patched = palette
+        .with_motion(&evaluation, 80)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(buffer, Some(patched), None)
+        .expect("reference snapshot");
+    assert_eq!(
+        image.rgba8, reference.rgba8,
+        "GPU 不透明度求值调色板像素必须 0 diff"
+    );
+    let sample = pixel(&image, 32, 4, 4);
+    assert_eq!(sample[3], 64, "0.5 基础 α × 0.5 曲线 = 0.25（8 bit 舍入）");
+}
+
+fn nested_opacity_palette() -> (std::sync::Arc<Palettes>, u32, u32) {
+    use crate::render::chain::{ChainStore, EffectNode};
+    let mut chains = ChainStore::new();
+    let outer = chains.alloc_effect(EffectNode::new(EffectId::NONE, 0.5, 0));
+    let inner = chains.alloc_effect(EffectNode::new(outer, 0.5, 0));
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    (chains.palette_payload(), outer.index(), inner.index())
+}
+
+#[test]
+fn gpu_motion_nested_opacity_matches_the_cpu_authoritative_palette() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((32, 32)) else {
+        return;
+    };
+    let (palette, outer, inner) = nested_opacity_palette();
+    assert_eq!(palette.alpha(outer), 0.5);
+    assert_eq!(palette.alpha(inner), 0.25, "嵌套组 α 必须先乘父级");
+    let mut scene = ChunkStore::empty();
+    let first = scene.new_chunk();
+    assert!(scene.push(
+        first,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
+            Color::WHITE,
+        )
+    ));
+    assert!(scene.set_chunk_effect(first, outer));
+    let second = scene.new_chunk();
+    assert!(scene.push(
+        second,
+        quad(
+            LogicalRect::new(px(16.0), px(0.0), px(24.0), px(8.0)),
+            Color::WHITE,
+        )
+    ));
+    assert!(scene.set_chunk_effect(second, inner));
+    scene.set_order(&[first, second]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let start = std::time::Instant::now();
+    let table = std::sync::Arc::new(crate::render::motion::MotionTable::new(
+        vec![
+            crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding::Alpha {
+                    effect: outer,
+                    local: 0.5,
+                    divisor: 1.0,
+                    alpha: std::sync::Arc::from([outer, inner]),
+                    linear_up: std::sync::Arc::from([inner]),
+                },
+                value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
+                start,
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
+            crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding::Alpha {
+                    effect: inner,
+                    local: 0.5,
+                    divisor: 1.0,
+                    alpha: std::sync::Arc::from([inner]),
+                    linear_up: std::sync::Arc::from([]),
+                },
+                value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
+                start,
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
+        ],
+        15,
+    ));
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 15,
+        seq: 5,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .expect("motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.value_for(outer), Some(0.5));
+    assert_eq!(report.value_for(inner), Some(0.5));
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.values.push((outer, 0.5));
+    evaluation.values.push((inner, 0.5));
+    evaluation.local.push((outer, 0.25));
+    evaluation.local.push((inner, 0.25));
+    evaluation.alpha_factor.push((outer, 0.5));
+    evaluation.alpha_factor.push((inner, 0.5));
+    evaluation.alpha_factor.push((inner, 0.5));
+    evaluation.linear_up_factor.push((inner, 0.5));
+    let patched = palette
+        .with_motion(&evaluation, 81)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(buffer, Some(patched), None)
+        .expect("reference snapshot");
+    assert_eq!(
+        image.rgba8, reference.rgba8,
+        "嵌套 GPU 求值调色板像素必须 0 diff"
+    );
+}
+#[test]
+fn probe_motion_translated_scene_renders() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((32, 32)) else {
+        return;
+    };
+    let mut encoder = InstanceEncoder::new();
+    let (palette, slot) = motion_translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+    let buffer = encoder.buffer();
+    let start = std::time::Instant::now();
+    let table = motion_table(
+        crate::render::motion::MotionBinding::Translate { slot },
+        crate::render::motion::MotionValue::DevicePair {
+            from: [0.0, 0.0],
+            to: [16.0, 0.0],
+        },
+        start,
+        11,
+    );
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 11,
+        seq: 1,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(buffer, Some(palette), motion)
+        .expect("snapshot");
+    let report = renderer.take_motion_report().expect("report");
+    eprintln!(
+        "report translate={:?} done={} nonzero={} pixel5={:?}",
+        report.translate_for(slot),
+        report.done,
+        image.rgba8.chunks(4).filter(|p| p[3] != 0).count(),
+        pixel(&image, 32, 5, 5)
+    );
+    let mut cols = std::collections::BTreeMap::new();
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let p = pixel(&image, 32, x, y);
+            if p[3] != 0 {
+                *cols.entry((p[0], p[3])).or_insert(0usize) += 1;
+            }
+        }
+    }
+    eprintln!("colors={cols:?}");
+    let mut minx = 32u32;
+    let mut maxx = 0u32;
+    let mut miny = 32u32;
+    let mut maxy = 0u32;
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let p = pixel(&image, 32, x, y);
+            if p[3] != 0 {
+                minx = minx.min(x);
+                maxx = maxx.max(x);
+                miny = miny.min(y);
+                maxy = maxy.max(y);
+            }
+        }
+    }
+    eprintln!("bbox=({minx},{miny})..({maxx},{maxy})");
 }

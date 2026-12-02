@@ -32,6 +32,7 @@ pub(crate) struct CompositorCounters {
     pub inbox_latency: Duration,
     pub encode: Duration,
     pub motion_frames: u64,
+    pub motion_cpu_evaluations: u64,
 }
 
 impl CompositorCounters {
@@ -41,7 +42,7 @@ impl CompositorCounters {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MotionReport {
     pub done: bool,
     pub generation: u64,
@@ -53,6 +54,19 @@ pub(crate) struct MotionReport {
 }
 
 impl MotionReport {
+    #[cfg(windows)]
+    pub(crate) fn from_gpu(report: &crate::render::motion_gpu::GpuMotionReport) -> Self {
+        Self {
+            done: report.done,
+            generation: report.generation,
+            values: report.values.clone(),
+            translates: report.translates.clone(),
+            scales: report.scales.clone(),
+            scrolls: smallvec::SmallVec::new(),
+            scroll_revision: 0,
+        }
+    }
+
     pub(crate) fn value_for(&self, effect: u32) -> Option<f32> {
         self.values
             .iter()
@@ -242,11 +256,57 @@ impl CompositorShared {
         counters.motion_frames = counters.motion_frames.saturating_add(1);
     }
 
+    fn note_cpu_evaluations(&self, evaluations: u64) {
+        if evaluations == 0 {
+            return;
+        }
+        let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        counters.motion_cpu_evaluations =
+            counters.motion_cpu_evaluations.saturating_add(evaluations);
+    }
+
     fn store_report(&self, window: WindowId, report: MotionReport) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(window, report);
+    }
+
+    fn report(&self, window: WindowId) -> Option<MotionReport> {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&window)
+            .cloned()
+    }
+
+    #[cfg(windows)]
+    fn merge_gpu_report(&self, window: WindowId, report: MotionReport) {
+        let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        match reports.get_mut(&window) {
+            Some(existing) => {
+                let scrolls = std::mem::take(&mut existing.scrolls);
+                let scroll_revision = existing.scroll_revision;
+                *existing = report;
+                existing.scrolls = scrolls;
+                existing.scroll_revision = scroll_revision;
+            }
+            None => {
+                reports.insert(window, report);
+            }
+        }
+    }
+
+    fn store_scroll_report(
+        &self,
+        window: WindowId,
+        scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
+        scroll_revision: u64,
+    ) {
+        let mut reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = reports.entry(window).or_default();
+        entry.scrolls = scrolls;
+        entry.scroll_revision = scroll_revision;
     }
 
     fn complete_motion(&self, window: WindowId) {
@@ -346,6 +406,11 @@ impl CompositorHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&window);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn publish_gpu_report(&self, window: WindowId, report: MotionReport) {
+        self.shared.merge_gpu_report(window, report);
     }
 
     pub(crate) fn take_motion_completion(&self, window: WindowId) -> bool {
@@ -516,8 +581,16 @@ fn serve(shared: &Arc<CompositorShared>) {
                 });
             let mut last_stats: Option<ComposeStats> = None;
             for (window, delta) in batch {
-                let composer = composers.entry(window).or_insert_with(WindowComposer::new);
-                match composer.compose(&delta, crate::paint::color::ColorResolver) {
+                let gpu_motion = shared
+                    .lock_sinks()
+                    .get(&window)
+                    .is_some_and(|sink| sink.gpu_motion());
+                let composer = composers
+                    .entry(window)
+                    .or_insert_with(|| WindowComposer::with_gpu_motion(gpu_motion));
+                let composed = composer.compose(&delta, crate::paint::color::ColorResolver);
+                shared.note_cpu_evaluations(composer.take_cpu_evaluations());
+                match composed {
                     Ok(composed) => {
                         last_stats = Some(composed.stats);
                         let request = FrameRequest::from_header(delta.header, composed.payload);
@@ -568,11 +641,40 @@ fn tick_motion(
         let Some(composer) = composers.get_mut(&window) else {
             continue;
         };
+        if composer.gpu_motion() {
+            let scroll_done = composer.scroll_finished(now);
+            let motion_done = composer.motion_table_empty()
+                || shared.report(window).is_some_and(|report| {
+                    report.done && report.generation == composer.motion_generation()
+                });
+            if motion_done && scroll_done {
+                composer.set_motion(std::sync::Arc::new(
+                    crate::render::motion::MotionTable::default(),
+                ));
+                composer.set_scroll_slides(std::sync::Arc::from([]));
+                shared.complete_motion(window);
+                continue;
+            }
+            let Some(frame) = composer.motion_frame(now) else {
+                let deadline = now + MOTION_FRAME_INTERVAL;
+                next = Some(next.map_or(deadline, |current| current.min(deadline)));
+                continue;
+            };
+            shared.store_scroll_report(window, frame.scrolls.clone(), frame.scroll_revision);
+            let request = FrameRequest::from_header(frame.header, frame.payload);
+            shared.publish_frame(window, request);
+            shared.note_motion_frame();
+            let deadline = now + MOTION_FRAME_INTERVAL;
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+            continue;
+        }
         let Some(frame) = composer.motion_frame(now) else {
+            shared.note_cpu_evaluations(composer.take_cpu_evaluations());
             let deadline = now + MOTION_FRAME_INTERVAL;
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
             continue;
         };
+        shared.note_cpu_evaluations(composer.take_cpu_evaluations());
         shared.store_report(
             window,
             MotionReport {
@@ -1068,6 +1170,7 @@ mod tests {
         let report = handle.motion_report(window).expect("must report");
         assert!(report.done, "到终点必须报告 done");
         assert_eq!(report.value_for(0), Some(0.0), "报告值必须是终值");
+        std::thread::sleep(Duration::from_millis(40));
         let settled = sink.count();
         std::thread::sleep(Duration::from_millis(40));
         let after = sink.count();
@@ -1120,5 +1223,111 @@ mod tests {
         );
         assert_eq!(counters.encoded_chunks, 0, "滚动帧不得编码任何 chunk");
         assert!(!counters.encoded_on_compositor());
+    }
+
+    #[derive(Default)]
+    struct GpuMotionSink {
+        frames: Mutex<Vec<(bool, u32, usize)>>,
+    }
+
+    impl GpuMotionSink {
+        fn frames(&self) -> Vec<(bool, u32, usize)> {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn count(&self) -> usize {
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+    }
+
+    impl FrameSink for GpuMotionSink {
+        fn submit(&self, request: FrameRequest) -> bool {
+            let motion = request.payload.motion().is_some();
+            let epoch = request
+                .payload
+                .palette()
+                .map_or(0, |palette| palette.epoch());
+            let chunks = request.payload.chunks().len();
+            self.frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((motion, epoch, chunks));
+            true
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        fn gpu_motion(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn gpu_motion_frames_never_evaluate_tracks_on_the_cpu_and_wait_for_the_gpu_report() {
+        let handle = Arc::new(CompositorHandle::new());
+        let sink = Arc::new(GpuMotionSink::default());
+        let window = WindowId::from_raw(51);
+        handle.register(window, sink.clone());
+        handle
+            .publish(motion_window_delta(window, Instant::now()))
+            .expect("publish");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.count() < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let frames = sink.frames();
+        assert!(
+            frames.len() >= 3,
+            "GPU 轨道路径必须继续按 120 Hz 出帧（实际 {}）",
+            frames.len()
+        );
+        assert_eq!(
+            handle.counters().motion_cpu_evaluations,
+            0,
+            "GPU 轨道路径禁止任何 CPU 求值"
+        );
+        assert!(
+            frames.iter().all(|(motion, _, _)| *motion),
+            "每个动画帧都必须携带 GPU 轨道计划：{frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|(_, epoch, _)| *epoch < crate::render::motion::MOTION_EPOCH_BASE),
+            "GPU 帧不得在 CPU 侧 patch 调色板（epoch 必须停在 UI 世代）：{frames:?}"
+        );
+        assert!(
+            frames.iter().all(|(_, _, chunks)| *chunks == 0),
+            "动画面不得重传 chunk"
+        );
+        handle.publish_gpu_report(
+            window,
+            super::MotionReport {
+                done: true,
+                generation: 1,
+                ..super::MotionReport::default()
+            },
+        );
+        let mut completed = false;
+        while Instant::now() < deadline {
+            if handle.take_motion_completion(window) {
+                completed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(completed, "GPU 报告 done 之后合成线程必须结束动画并唤醒 UI");
+        let settled = sink.count();
+        std::thread::sleep(Duration::from_millis(40));
+        handle.unregister(window);
+        assert_eq!(sink.count(), settled, "结束之后不得继续出动画帧");
     }
 }

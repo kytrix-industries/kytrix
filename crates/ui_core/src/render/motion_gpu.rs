@@ -1,0 +1,735 @@
+use std::{sync::Arc, time::Instant};
+
+use smallvec::SmallVec;
+
+use crate::{
+    interaction::Easing,
+    render::motion::{MotionBinding, MotionTable, MotionValue},
+    window::WindowId,
+};
+
+pub(crate) struct MotionFrameData {
+    pub window: WindowId,
+    pub table: Arc<MotionTable>,
+    pub generation: u64,
+    pub seq: u64,
+    pub now: Instant,
+    pub time_base: Instant,
+}
+
+impl std::fmt::Debug for MotionFrameData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MotionFrameData")
+            .field("window", &self.window)
+            .field("generation", &self.generation)
+            .field("seq", &self.seq)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn time_base(now: Instant, table: &MotionTable) -> Instant {
+    table
+        .tracks()
+        .iter()
+        .map(|track| track.start)
+        .fold(now, |base, start| base.min(start))
+}
+
+pub(crate) const MOTION_TRACK_KIND_ALPHA: u32 = 0;
+pub(crate) const MOTION_TRACK_KIND_TRANSLATE: u32 = 1;
+pub(crate) const MOTION_TRACK_KIND_SCALE: u32 = 2;
+
+pub(crate) const MOTION_EASING_LINEAR: u32 = 0;
+pub(crate) const MOTION_EASING_EASE_OUT_CUBIC: u32 = 1;
+
+pub(crate) const MOTION_ALPHA_WEIGHT: u32 = 1;
+pub(crate) const MOTION_ALPHA_LOCAL_WEIGHT: u32 = 2;
+pub(crate) const MOTION_ALPHA_LINEAR_WEIGHT: u32 = 4;
+
+pub(crate) const MOTION_TRACK_BYTES: usize = 80;
+pub(crate) const MOTION_TRANSFORM_SLOT_BYTES: usize = 4;
+pub(crate) const MOTION_ALPHA_PAIR_BYTES: usize = 16;
+pub(crate) const MOTION_UPLOAD_SECTION_ALIGN: usize = 256;
+
+pub(crate) const MOTION_REPORT_HEADER_BYTES: usize = 256;
+pub(crate) const MOTION_REPORT_ENTRY_BYTES: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct GpuMotionTrack {
+    pub from: [f32; 4],
+    pub to: [f32; 4],
+    pub start_ns: u64,
+    pub duration_ns: u64,
+    pub generation: u64,
+    pub slot: u32,
+    pub kind: u32,
+    pub easing: u32,
+    pub effect: u32,
+    pub divisor: f32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuMotionAlphaPair {
+    pub slot: u32,
+    pub track: u32,
+    pub weights: u32,
+    pub pad: u32,
+}
+
+fn easing_code(easing: Easing) -> u32 {
+    match easing {
+        Easing::Linear => MOTION_EASING_LINEAR,
+        Easing::EaseOutCubic => MOTION_EASING_EASE_OUT_CUBIC,
+    }
+}
+
+fn relative_ns(instant: Instant, base: Instant) -> u64 {
+    u64::try_from(instant.saturating_duration_since(base).as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl GpuMotionTrack {
+    fn build(
+        track: &crate::render::motion::MotionTrack,
+        index: u32,
+        generation: u64,
+        base: Instant,
+    ) -> Option<Self> {
+        let mut built = Self {
+            start_ns: relative_ns(track.start, base),
+            duration_ns: duration_ns(track.duration),
+            generation,
+            easing: easing_code(track.easing),
+            ..Self::default()
+        };
+        match (&track.binding, track.value) {
+            (
+                MotionBinding::Alpha {
+                    effect, divisor, ..
+                },
+                MotionValue::Scalar { from, to },
+            ) => {
+                built.from = [from, 0.0, 0.0, 0.0];
+                built.to = [to, 0.0, 0.0, 0.0];
+                built.slot = 0;
+                built.kind = MOTION_TRACK_KIND_ALPHA;
+                built.effect = *effect;
+                built.divisor = *divisor;
+                Some(built)
+            }
+            (MotionBinding::Translate { slot }, MotionValue::DevicePair { from, to }) => {
+                built.from = [from[0], from[1], 0.0, 0.0];
+                built.to = [to[0], to[1], 0.0, 0.0];
+                built.slot = *slot;
+                built.kind = MOTION_TRACK_KIND_TRANSLATE;
+                let _ = index;
+                Some(built)
+            }
+            (MotionBinding::Scale { slot }, MotionValue::Scalar { from, to }) => {
+                built.from = [from, 0.0, 0.0, 0.0];
+                built.to = [to, 0.0, 0.0, 0.0];
+                built.slot = *slot;
+                built.kind = MOTION_TRACK_KIND_SCALE;
+                Some(built)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finished_ns(&self) -> u64 {
+        self.start_ns.saturating_add(self.duration_ns)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GpuMotionPlan {
+    tracks: Vec<GpuMotionTrack>,
+    transform_slots: Vec<u32>,
+    alpha_pairs: Vec<GpuMotionAlphaPair>,
+    generation: u64,
+}
+
+impl GpuMotionPlan {
+    pub(crate) fn build(table: &MotionTable, time_base: Instant) -> Option<Self> {
+        if table.is_empty() {
+            return None;
+        }
+        let generation = table.generation();
+        let mut tracks = Vec::with_capacity(table.tracks().len());
+        let mut transform_slots: Vec<u32> = Vec::with_capacity(table.tracks().len());
+        let mut alpha_pairs: Vec<GpuMotionAlphaPair> = Vec::with_capacity(table.tracks().len() * 2);
+        for (index, track) in table.tracks().iter().enumerate() {
+            let Some(built) = GpuMotionTrack::build(
+                track,
+                u32::try_from(index).unwrap_or(u32::MAX),
+                generation,
+                time_base,
+            ) else {
+                continue;
+            };
+            let track_index = u32::try_from(tracks.len()).unwrap_or(u32::MAX);
+            if matches!(
+                built.kind,
+                MOTION_TRACK_KIND_TRANSLATE | MOTION_TRACK_KIND_SCALE
+            ) && !transform_slots.contains(&built.slot)
+            {
+                transform_slots.push(built.slot);
+            }
+            if built.kind == MOTION_TRACK_KIND_ALPHA {
+                let MotionBinding::Alpha {
+                    alpha, linear_up, ..
+                } = &track.binding
+                else {
+                    continue;
+                };
+                for slot in alpha.iter() {
+                    alpha_pairs.push(GpuMotionAlphaPair {
+                        slot: slot.saturating_add(1),
+                        track: track_index,
+                        weights: MOTION_ALPHA_WEIGHT,
+                        pad: 0,
+                    });
+                }
+                alpha_pairs.push(GpuMotionAlphaPair {
+                    slot: built.effect.saturating_add(1),
+                    track: track_index,
+                    weights: MOTION_ALPHA_LOCAL_WEIGHT,
+                    pad: 0,
+                });
+                for slot in linear_up.iter() {
+                    alpha_pairs.push(GpuMotionAlphaPair {
+                        slot: slot.saturating_add(1),
+                        track: track_index,
+                        weights: MOTION_ALPHA_LINEAR_WEIGHT,
+                        pad: 0,
+                    });
+                }
+            }
+            tracks.push(built);
+        }
+        if tracks.is_empty() {
+            return None;
+        }
+        alpha_pairs.sort_by_key(|pair| (pair.slot, pair.track, pair.weights));
+        Some(Self {
+            tracks,
+            transform_slots,
+            alpha_pairs,
+            generation,
+        })
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn track_count(&self) -> u32 {
+        u32::try_from(self.tracks.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn transform_slot_count(&self) -> u32 {
+        u32::try_from(self.transform_slots.len()).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn alpha_pair_count(&self) -> u32 {
+        u32::try_from(self.alpha_pairs.len()).unwrap_or(u32::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracks(&self) -> &[GpuMotionTrack] {
+        &self.tracks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transform_slots(&self) -> &[u32] {
+        &self.transform_slots
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alpha_pairs(&self) -> &[GpuMotionAlphaPair] {
+        &self.alpha_pairs
+    }
+
+    pub(crate) fn section_offsets(&self) -> MotionUploadOffsets {
+        let transform_offset = align_up(
+            self.tracks.len().saturating_mul(MOTION_TRACK_BYTES),
+            MOTION_UPLOAD_SECTION_ALIGN,
+        );
+        let alpha_offset = align_up(
+            transform_offset.saturating_add(
+                self.transform_slots
+                    .len()
+                    .saturating_mul(MOTION_TRANSFORM_SLOT_BYTES),
+            ),
+            MOTION_UPLOAD_SECTION_ALIGN,
+        );
+        let bytes = alpha_offset.saturating_add(
+            self.alpha_pairs
+                .len()
+                .saturating_mul(MOTION_ALPHA_PAIR_BYTES),
+        );
+        MotionUploadOffsets {
+            transform_slots: transform_offset,
+            alpha_pairs: alpha_offset,
+            bytes,
+        }
+    }
+
+    pub(crate) fn upload(&self, destination: &mut [u8]) -> MotionUploadOffsets {
+        let offsets = self.section_offsets();
+        for (index, track) in self.tracks.iter().enumerate() {
+            let start = index * MOTION_TRACK_BYTES;
+            destination[start..start + MOTION_TRACK_BYTES].copy_from_slice(as_bytes(track));
+        }
+        let transform_start = offsets.transform_slots;
+        for (index, slot) in self.transform_slots.iter().enumerate() {
+            let start = transform_start + index * MOTION_TRANSFORM_SLOT_BYTES;
+            destination[start..start + MOTION_TRANSFORM_SLOT_BYTES]
+                .copy_from_slice(&slot.to_ne_bytes());
+        }
+        let alpha_start = offsets.alpha_pairs;
+        for (index, pair) in self.alpha_pairs.iter().enumerate() {
+            let start = alpha_start + index * MOTION_ALPHA_PAIR_BYTES;
+            destination[start..start + MOTION_ALPHA_PAIR_BYTES]
+                .copy_from_slice(as_pair_bytes(pair));
+        }
+        offsets
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MotionUploadOffsets {
+    pub transform_slots: usize,
+    pub alpha_pairs: usize,
+    pub bytes: usize,
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    value.div_ceil(align).saturating_mul(align)
+}
+
+fn as_bytes(track: &GpuMotionTrack) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(track).cast::<u8>(),
+            std::mem::size_of::<GpuMotionTrack>(),
+        )
+    }
+}
+
+fn as_pair_bytes(pair: &GpuMotionAlphaPair) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::from_ref(pair).cast::<u8>(),
+            std::mem::size_of::<GpuMotionAlphaPair>(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GpuMotionReport {
+    pub done: bool,
+    pub generation: u64,
+    pub seq: u64,
+    pub values: SmallVec<[(u32, f32); 4]>,
+    pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
+    pub scales: SmallVec<[(u32, f32); 8]>,
+}
+
+impl GpuMotionReport {
+    #[cfg(test)]
+    pub(crate) fn value_for(&self, effect: u32) -> Option<f32> {
+        self.values
+            .iter()
+            .find(|(index, _)| *index == effect)
+            .map(|(_, value)| *value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn translate_for(&self, slot: u32) -> Option<[f32; 2]> {
+        self.translates
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
+        self.scales
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        MOTION_REPORT_HEADER_BYTES + self.entry_count().saturating_mul(MOTION_REPORT_ENTRY_BYTES)
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.values.len() + self.translates.len() + self.scales.len()
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < MOTION_REPORT_HEADER_BYTES {
+            return None;
+        }
+        let track_count = u32::from_ne_bytes(bytes[0..4].try_into().ok()?) as usize;
+        let done = u32::from_ne_bytes(bytes[4..8].try_into().ok()?) != 0;
+        let generation = u64::from(u32::from_ne_bytes(bytes[8..12].try_into().ok()?))
+            | (u64::from(u32::from_ne_bytes(bytes[12..16].try_into().ok()?)) << 32);
+        let seq = u64::from(u32::from_ne_bytes(bytes[16..20].try_into().ok()?))
+            | (u64::from(u32::from_ne_bytes(bytes[20..24].try_into().ok()?)) << 32);
+        let needed = MOTION_REPORT_HEADER_BYTES
+            .saturating_add(track_count.saturating_mul(MOTION_REPORT_ENTRY_BYTES));
+        if bytes.len() < needed {
+            return None;
+        }
+        let mut report = Self {
+            done,
+            generation,
+            seq,
+            values: SmallVec::new(),
+            translates: SmallVec::new(),
+            scales: SmallVec::new(),
+        };
+        for index in 0..track_count {
+            let start = MOTION_REPORT_HEADER_BYTES + index * MOTION_REPORT_ENTRY_BYTES;
+            let entry = &bytes[start..start + MOTION_REPORT_ENTRY_BYTES];
+            let value: [f32; 4] = [
+                f32::from_ne_bytes(entry[0..4].try_into().ok()?),
+                f32::from_ne_bytes(entry[4..8].try_into().ok()?),
+                f32::from_ne_bytes(entry[8..12].try_into().ok()?),
+                f32::from_ne_bytes(entry[12..16].try_into().ok()?),
+            ];
+            let slot = u32::from_ne_bytes(entry[16..20].try_into().ok()?);
+            let kind = u32::from_ne_bytes(entry[20..24].try_into().ok()?);
+            match kind {
+                MOTION_TRACK_KIND_ALPHA => report.values.push((slot, value[0])),
+                MOTION_TRACK_KIND_TRANSLATE => report.translates.push((slot, [value[0], value[1]])),
+                MOTION_TRACK_KIND_SCALE => report.scales.push((slot, value[0])),
+                _ => {}
+            }
+        }
+        Some(report)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode(&self, bytes: &mut [u8]) -> Option<()> {
+        let track_count = u32::try_from(self.entry_count()).ok()?;
+        let needed = self.decoded_bytes();
+        if bytes.len() < needed {
+            return None;
+        }
+        bytes[0..4].copy_from_slice(&track_count.to_ne_bytes());
+        let done = u32::from(self.done);
+        bytes[4..8].copy_from_slice(&done.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&(self.generation as u32).to_ne_bytes());
+        bytes[12..16].copy_from_slice(&((self.generation >> 32) as u32).to_ne_bytes());
+        bytes[16..20].copy_from_slice(&(self.seq as u32).to_ne_bytes());
+        bytes[20..24].copy_from_slice(&((self.seq >> 32) as u32).to_ne_bytes());
+        let mut index = 0usize;
+        let mut write = |slot: u32, kind: u32, value: [f32; 4], bytes: &mut [u8]| {
+            let start = MOTION_REPORT_HEADER_BYTES + index * MOTION_REPORT_ENTRY_BYTES;
+            let entry = &mut bytes[start..start + MOTION_REPORT_ENTRY_BYTES];
+            for (offset, component) in value.iter().enumerate() {
+                entry[offset * 4..offset * 4 + 4].copy_from_slice(&component.to_ne_bytes());
+            }
+            entry[16..20].copy_from_slice(&slot.to_ne_bytes());
+            entry[20..24].copy_from_slice(&kind.to_ne_bytes());
+            entry[24..28].fill(0);
+            entry[28..32].fill(0);
+            index += 1;
+        };
+        for (slot, value) in self.values.iter() {
+            write(
+                *slot,
+                MOTION_TRACK_KIND_ALPHA,
+                [*value, 0.0, 0.0, 0.0],
+                bytes,
+            );
+        }
+        for (slot, value) in self.translates.iter() {
+            write(
+                *slot,
+                MOTION_TRACK_KIND_TRANSLATE,
+                [value[0], value[1], 0.0, 0.0],
+                bytes,
+            );
+        }
+        for (slot, value) in self.scales.iter() {
+            write(
+                *slot,
+                MOTION_TRACK_KIND_SCALE,
+                [*value, 0.0, 0.0, 0.0],
+                bytes,
+            );
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_scalar(track: &GpuMotionTrack, now_ns: u64) -> f32 {
+    let eased = easing_sample(track.easing, progress_ns(track, now_ns));
+    lerp_sample(track.from[0], track.to[0], eased)
+}
+
+#[cfg(test)]
+pub(crate) fn sample_pair(track: &GpuMotionTrack, now_ns: u64) -> [f32; 2] {
+    let eased = easing_sample(track.easing, progress_ns(track, now_ns));
+    [
+        lerp_sample(track.from[0], track.to[0], eased).round(),
+        lerp_sample(track.from[1], track.to[1], eased).round(),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn progress_ns(track: &GpuMotionTrack, now_ns: u64) -> f32 {
+    let total = track.duration_ns as f64 / 1_000_000_000.0;
+    if total <= 0.0 {
+        return 1.0;
+    }
+    let elapsed = now_ns.saturating_sub(track.start_ns) as f64 / 1_000_000_000.0;
+    (elapsed / total).clamp(0.0, 1.0) as f32
+}
+
+#[cfg(test)]
+pub(crate) fn easing_sample(code: u32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return 1.0;
+    }
+    match code {
+        MOTION_EASING_EASE_OUT_CUBIC => {
+            let inverse = 1.0 - t;
+            1.0 - inverse * inverse * inverse
+        }
+        _ => t,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lerp_sample(from: f32, to: f32, t: f32) -> f32 {
+    if t >= 1.0 {
+        return to;
+    }
+    from + (to - from) * t
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::{
+        GpuMotionPlan, GpuMotionReport, MOTION_ALPHA_LINEAR_WEIGHT, MOTION_ALPHA_LOCAL_WEIGHT,
+        MOTION_ALPHA_WEIGHT, MOTION_REPORT_ENTRY_BYTES, MOTION_TRACK_BYTES,
+        MOTION_TRANSFORM_SLOT_BYTES,
+    };
+    use crate::{
+        interaction::Easing,
+        render::motion::{MotionBinding, MotionTable, MotionTrack, MotionValue},
+    };
+
+    fn alpha_track(start: Instant) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Alpha {
+                effect: 3,
+                local: 1.0,
+                divisor: 1.0,
+                alpha: Arc::from([3u32, 4]),
+                linear_up: Arc::from([5u32]),
+            },
+            value: MotionValue::Scalar {
+                from: 1.0,
+                to: 0.25,
+            },
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::Linear,
+        }
+    }
+
+    fn translate_track(slot: u32, start: Instant) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Translate { slot },
+            value: MotionValue::DevicePair {
+                from: [0.0, 10.0],
+                to: [40.0, 30.0],
+            },
+            start,
+            duration: Duration::from_millis(100),
+            easing: Easing::EaseOutCubic,
+        }
+    }
+
+    fn scale_track(slot: u32, start: Instant) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Scale { slot },
+            value: MotionValue::Scalar { from: 1.0, to: 2.0 },
+            start,
+            duration: Duration::from_millis(80),
+            easing: Easing::Linear,
+        }
+    }
+
+    #[test]
+    fn the_gpu_layout_matches_the_pipeline_strides() {
+        assert_eq!(
+            std::mem::size_of::<super::GpuMotionTrack>(),
+            MOTION_TRACK_BYTES
+        );
+        assert_eq!(
+            std::mem::size_of::<super::GpuMotionAlphaPair>(),
+            super::MOTION_ALPHA_PAIR_BYTES
+        );
+        assert_eq!(MOTION_TRANSFORM_SLOT_BYTES, 4);
+        assert_eq!(MOTION_REPORT_ENTRY_BYTES, 32);
+        assert_eq!(super::MOTION_REPORT_HEADER_BYTES, 256);
+    }
+
+    #[test]
+    fn a_plan_carries_every_binding_with_sorted_alpha_pairs() {
+        let start = Instant::now();
+        let table = MotionTable::new(
+            vec![
+                alpha_track(start),
+                translate_track(7, start),
+                scale_track(9, start),
+            ],
+            41,
+        );
+        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        assert_eq!(plan.generation(), 41);
+        assert_eq!(plan.track_count(), 3);
+        assert_eq!(plan.transform_slots(), &[7, 9]);
+        let pairs: Vec<(u32, u32, u32)> = plan
+            .alpha_pairs()
+            .iter()
+            .map(|pair| (pair.slot, pair.track, pair.weights))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (4, 0, MOTION_ALPHA_WEIGHT),
+                (4, 0, MOTION_ALPHA_LOCAL_WEIGHT),
+                (5, 0, MOTION_ALPHA_WEIGHT),
+                (6, 0, MOTION_ALPHA_LINEAR_WEIGHT),
+            ],
+            "α 对必须按槽位稳定排序（effect + 1 偏移，0 是恒等哨兵），y 权重覆盖 effect 自身与 linear_up 后代"
+        );
+        let translate = &plan.tracks()[1];
+        assert_eq!(translate.slot, 7);
+        assert_eq!(translate.from, [0.0, 10.0, 0.0, 0.0]);
+        assert_eq!(translate.to, [40.0, 30.0, 0.0, 0.0]);
+        assert_eq!(translate.easing, super::MOTION_EASING_EASE_OUT_CUBIC);
+        let scale = &plan.tracks()[2];
+        assert_eq!(scale.slot, 9);
+        assert_eq!(scale.from[0], 1.0);
+        assert_eq!(scale.to[0], 2.0);
+        assert_eq!(scale.easing, super::MOTION_EASING_LINEAR);
+        let alpha = &plan.tracks()[0];
+        assert_eq!(alpha.effect, 3);
+        assert_eq!(alpha.divisor, 1.0);
+        assert_eq!(alpha.generation, 41);
+    }
+
+    #[test]
+    fn the_upload_layout_is_section_aligned_and_round_trips() {
+        let start = Instant::now();
+        let table = MotionTable::new(vec![alpha_track(start), translate_track(7, start)], 5);
+        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let offsets = plan.section_offsets();
+        assert_eq!(
+            offsets.transform_slots % super::MOTION_UPLOAD_SECTION_ALIGN,
+            0
+        );
+        assert_eq!(offsets.alpha_pairs % super::MOTION_UPLOAD_SECTION_ALIGN, 0);
+        let mut bytes = vec![0u8; offsets.bytes];
+        assert_eq!(plan.upload(&mut bytes), offsets);
+        let slot = u32::from_ne_bytes(
+            bytes[offsets.transform_slots..offsets.transform_slots + 4]
+                .try_into()
+                .expect("slot"),
+        );
+        assert_eq!(slot, 7);
+        let pair = &bytes[offsets.alpha_pairs..offsets.alpha_pairs + 16];
+        assert_eq!(
+            u32::from_ne_bytes(pair[0..4].try_into().expect("pair slot")),
+            4
+        );
+        assert_eq!(
+            u32::from_ne_bytes(pair[4..8].try_into().expect("pair track")),
+            0
+        );
+    }
+
+    #[test]
+    fn an_empty_table_builds_no_plan() {
+        assert!(GpuMotionPlan::build(&MotionTable::default(), Instant::now()).is_none());
+    }
+
+    #[test]
+    fn the_cpu_reference_curve_matches_the_table_endpoints() {
+        let start = Instant::now();
+        let table = MotionTable::new(vec![translate_track(7, start)], 2);
+        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let track = plan.tracks()[0];
+        assert_eq!(super::sample_pair(&track, track.start_ns), [0.0, 10.0]);
+        assert_eq!(
+            super::sample_pair(&track, track.finished_ns()),
+            [40.0, 30.0]
+        );
+        assert_eq!(
+            super::sample_scalar(&plan.tracks()[0], 0),
+            0.0,
+            "翻译轨道没有标量样本"
+        );
+    }
+
+    #[test]
+    fn reports_round_trip_through_the_readback_layout() {
+        let mut report = GpuMotionReport {
+            done: true,
+            generation: 0x1_0000_0007,
+            seq: 0x2_0000_0009,
+            ..GpuMotionReport::default()
+        };
+        report.values.push((3, 0.5));
+        report.translates.push((7, [12.0, -4.0]));
+        report.scales.push((9, 1.5));
+        let mut bytes = vec![0u8; report.decoded_bytes()];
+        report.encode(&mut bytes).expect("encode");
+        let decoded = GpuMotionReport::decode(&bytes).expect("decode");
+        assert_eq!(decoded, report);
+        assert_eq!(decoded.value_for(3), Some(0.5));
+        assert_eq!(decoded.translate_for(7), Some([12.0, -4.0]));
+        assert_eq!(decoded.scale_for(9), Some(1.5));
+    }
+
+    #[test]
+    fn a_truncated_report_is_rejected_instead_of_misread() {
+        let report = GpuMotionReport {
+            done: false,
+            generation: 1,
+            seq: 2,
+            ..GpuMotionReport::default()
+        };
+        let mut bytes = vec![0u8; report.decoded_bytes()];
+        report.encode(&mut bytes).expect("encode");
+        assert!(GpuMotionReport::decode(&bytes[..8]).is_none());
+        assert!(GpuMotionReport::decode(&bytes[..bytes.len() - 1]).is_none());
+    }
+}

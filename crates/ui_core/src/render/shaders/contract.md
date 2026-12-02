@@ -223,14 +223,14 @@ Metal `buffer(2)` / Vulkan push constants `[0, 112)`）。
 | 80     | `draw.clip_rect`   | 该 draw 的 clip 交集 AABB（物理浮点，`x,y,w,h`）                             |
 | 96     | `draw.clip`        | `.x = clip_index`（0 = 无裁剪）、`.y = instance_base`（uber-quad）/ `glyph_run_index`（glyph-run）、`.z = glyph_quad_base`（仅 glyph-run）、`.w = α_content`（组 α；1.0 = 无组，见 §6 `draw.clip.w`） |
 
-**`draw.clip.w` = `α_content`（组 α 的唯一通道，P4b）**
+**`draw.clip.w` × `effect_alpha[draw.translation.z].xy` 选一（`draw.translation.w`：0 = 组 α，1 = α_content）**
 
 `FrameOp` 携带本 draw 的 effect 索引；`EffectPalette` 的 `alpha[effect]`（= 该 effect 及其全部 effect 祖先的
 `alpha_local` 连乘）由合成线程取值为 `α_content`，写进本 draw 的 `draw.clip.w`。shader 用**逐图元常量**
 （`nointerpolation` / `flat` 插值器）把它从顶点传到片元，在片元**最后一步**乘到 premultiplied 颜色上：
 
 ```hlsl
-o.alpha = draw.clip.w;                                   // quad.hlsl / quad_run / geometry
+o.alpha = draw.clip.w * palette_alpha();                  // quad.hlsl / quad_run / geometry
 return apply_gamma(color * input.alpha);                  // 片元最后一步
 ```
 

@@ -1330,6 +1330,9 @@ const REGISTERED_STORAGE_BUFFERS: [&str; 5] = [
 ];
 
 #[cfg(test)]
+const HLSL_STORAGE_BUFFERS: [&str; 1] = ["effect_alpha"];
+
+#[cfg(test)]
 fn hlsl_storage_buffers(
     source: &ShaderSource,
     file: &str,
@@ -1491,8 +1494,22 @@ fn storage_buffers(source: &ShaderSource) -> Result<Vec<String>, String> {
             ));
         }
     }
+    let extension: &[&str] = match source.language {
+        Language::Hlsl => &HLSL_STORAGE_BUFFERS,
+        Language::Metal | Language::Glsl => &[],
+    };
+    for required in extension {
+        if !names.iter().any(|name| name == required) {
+            return Err(format!(
+                "{}: 取数模型要求 storage buffer `{required}` 存在（实际 {names:?}）",
+                source.language.name()
+            ));
+        }
+    }
     for name in &names {
-        if !REGISTERED_STORAGE_BUFFERS.contains(&name.as_str()) {
+        if !REGISTERED_STORAGE_BUFFERS.contains(&name.as_str())
+            && !extension.contains(&name.as_str())
+        {
             return Err(format!(
                 "{}: storage buffer `{name}` 未登记在 bytes/px 取数模型里（P3c palette 前必须先登记，否则每像素取数会被少算）",
                 source.language.name()

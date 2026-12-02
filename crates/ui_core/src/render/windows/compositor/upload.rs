@@ -62,6 +62,14 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
         let palette = create_upload(shared.raw(), 64 * PALETTE_BYTES as u64)?;
         let palette_handle = shared.allocate(palette.clone());
         let palette_ptr = map_upload(&palette)?;
+        let alpha = create_upload(shared.raw(), 64 * ALPHA_BYTES as u64)?;
+        let alpha_handle = shared.allocate(alpha.clone());
+        let alpha_ptr = map_upload(&alpha)?;
+        unsafe {
+            for index in 0..64 * 4 {
+                (alpha_ptr.cast::<f32>()).add(index).write(1.0);
+            }
+        }
         slots.push(UploadSlot {
             instances,
             instance_handle,
@@ -84,6 +92,11 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
             palette_capacity: 64,
             palette_ptr,
             palette_epoch: u32::MAX,
+            alpha,
+            alpha_handle,
+            alpha_capacity: 64,
+            alpha_ptr,
+            alpha_epoch: ALPHA_EPOCH_NONE,
         });
     }
     Ok(UploadArena { slots })
@@ -105,7 +118,19 @@ const GEOMETRY_STAGING_INITIAL: u32 = 64 * 1024;
 
 const PALETTE_BYTES: usize = 16;
 
+const ALPHA_BYTES: usize = 16;
+
 const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+const ALPHA_EPOCH_NONE: u64 = 0;
+
+const ALPHA_EPOCH_IDENTITY: u64 = 1;
+
+const ALPHA_EPOCH_PALETTE_BASE: u64 = 2;
+
+fn alpha_token(epoch: u32) -> u64 {
+    ALPHA_EPOCH_PALETTE_BASE + u64::from(epoch)
+}
 
 impl GeometryUploadArena {
     pub(crate) fn new(shared: &SharedGpu) -> Result<Self, EngineError> {
@@ -286,6 +311,59 @@ pub(super) fn write_uploads(
         }
     }
 
+    let alpha_count = palette.map_or(0, |palette| palette.alpha_table_len());
+    let alpha_capacity_needed = alpha_count.max(1);
+    if alpha_capacity_needed > arena.slots[slot].alpha_capacity {
+        let capacity = alpha_capacity_needed.next_power_of_two().max(64);
+        let resource = create_upload(shared.raw(), u64::from(capacity) * ALPHA_BYTES as u64)?;
+        let handle = shared.allocate(resource.clone());
+        let pointer = map_upload(&resource)?;
+        let old = arena.slots[slot].alpha_handle;
+        arena.slots[slot].alpha = resource;
+        arena.slots[slot].alpha_handle = handle;
+        arena.slots[slot].alpha_capacity = capacity;
+        arena.slots[slot].alpha_ptr = pointer;
+        arena.slots[slot].alpha_epoch = ALPHA_EPOCH_NONE;
+        stream.retire(sequence, old);
+    }
+    match palette {
+        Some(palette) => {
+            let token = alpha_token(palette.epoch());
+            if arena.slots[slot].alpha_epoch != token {
+                for index in 0..alpha_count {
+                    let entry = palette.alpha_table_entry(index);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            entry.as_ptr().cast::<u8>(),
+                            arena.slots[slot]
+                                .alpha_ptr
+                                .add(index as usize * ALPHA_BYTES),
+                            ALPHA_BYTES,
+                        );
+                    }
+                }
+                arena.slots[slot].alpha_epoch = token;
+            }
+        }
+        None => {
+            if arena.slots[slot].alpha_epoch != ALPHA_EPOCH_IDENTITY {
+                let identity = [1.0f32; 4];
+                for index in 0..arena.slots[slot].alpha_capacity {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            identity.as_ptr().cast::<u8>(),
+                            arena.slots[slot]
+                                .alpha_ptr
+                                .add(index as usize * ALPHA_BYTES),
+                            ALPHA_BYTES,
+                        );
+                    }
+                }
+                arena.slots[slot].alpha_epoch = ALPHA_EPOCH_IDENTITY;
+            }
+        }
+    }
+
     mirror.prepare(slot, payload);
     #[cfg(feature = "perf-probe")]
     let uploaded = {
@@ -310,14 +388,14 @@ pub(super) fn write_uploads(
     Ok(upload)
 }
 
-pub(super) fn map_upload(resource: &ID3D12Resource) -> Result<*mut u8, EngineError> {
+pub(crate) fn map_upload(resource: &ID3D12Resource) -> Result<*mut u8, EngineError> {
     let mut pointer: *mut core::ffi::c_void = std::ptr::null_mut();
     unsafe { resource.Map(0, None, Some(&mut pointer)) }
         .map_err(|error| init_error_from("Map(upload)", error))?;
     Ok(pointer.cast::<u8>())
 }
 
-pub(super) fn create_upload(
+pub(crate) fn create_upload(
     device: &ID3D12Device,
     bytes: u64,
 ) -> Result<ID3D12Resource, EngineError> {

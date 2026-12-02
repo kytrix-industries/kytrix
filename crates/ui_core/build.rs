@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 32] = [
+const SOURCES: [&str; 33] = [
     "common.hlsl",
     "layer.metal",
     "layer.vert.glsl",
@@ -12,6 +12,7 @@ const SOURCES: [&str; 32] = [
     "quad.hlsl",
     "layer.hlsl",
     "geometry.hlsl",
+    "motion.hlsl",
     "common.metal",
     "quad.metal",
     "geometry.metal",
@@ -140,11 +141,11 @@ const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 16] = [
         "layer.frag.glsl",
         "out_color = apply_gamma(texel * layer_root.params.x);",
     ),
-    ("quad.hlsl", "o.alpha = draw.clip.w;"),
+    ("quad.hlsl", "o.alpha = draw.clip.w * palette_alpha();"),
     ("quad.hlsl", "return apply_gamma(color * input.alpha);"),
     ("layer.hlsl", "cbuffer Layer : register(b1)"),
     ("layer.hlsl", "return apply_gamma(texel * layer.params.x);"),
-    ("geometry.hlsl", "o.alpha = draw.clip.w;"),
+    ("geometry.hlsl", "o.alpha = draw.clip.w * palette_alpha();"),
     ("quad.metal", "o.alpha = root.draw.clip.w;"),
     ("quad.metal", "float  alpha [[flat]];"),
     ("quad.metal", "return apply_gamma(color * in.alpha);"),
@@ -171,7 +172,7 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.metal", "instances[instance]"),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 23] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_quad_clip", "quad_clip.ps.dxil"),
@@ -249,6 +250,7 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
         "ps_textured_glyph",
         "geometry.ps_textured_glyph.dxil",
     ),
+    ("motion.hlsl", "cs_6_2", "cs_main", "motion.cs.dxil"),
 ];
 
 const VULKAN_ENTRIES: [(&str, &str); 22] = [
@@ -1406,13 +1408,16 @@ fn build_windows(shader_dir: &Path, out_dir: &Path) {
 
     for (source, profile, entry, artifact) in D3D12_ENTRIES {
         let output = out_dir.join(artifact);
-        let status = Command::new(&dxc)
+        let mut command = Command::new(&dxc);
+        command
             .args([
                 "-T", profile, "-E", entry, "-HV", "2018", "-WX", "-nologo", "-Fo",
             ])
-            .arg(&output)
-            .arg(shader_dir.join(source))
-            .output();
+            .arg(&output);
+        if source == "motion.hlsl" {
+            command.args(["-Od", "-Gis"]);
+        }
+        let status = command.arg(shader_dir.join(source)).output();
         report(status, &format!("dxc {entry} ({source})"));
         check_magic(&output, b"DXBC");
     }

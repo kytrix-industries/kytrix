@@ -8,6 +8,10 @@ const QUAD_BASE_DWORD: usize = 26;
 
 const ALPHA_DWORD: usize = 27;
 
+const PALETTE_ALPHA_INDEX_DWORD: usize = 14;
+
+const PALETTE_ALPHA_CONTENT_DWORD: usize = 15;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RootUniform {
     words: [f32; ROOT_UNIFORM_DWORDS],
@@ -59,8 +63,15 @@ impl RootUniform {
         self
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub(crate) fn with_alpha(mut self, alpha: f32) -> Self {
         self.words[ALPHA_DWORD] = alpha;
+        self
+    }
+
+    pub(crate) fn with_palette_alpha(mut self, index: u32, content: bool) -> Self {
+        self.words[PALETTE_ALPHA_INDEX_DWORD] = index as f32;
+        self.words[PALETTE_ALPHA_CONTENT_DWORD] = if content { 1.0 } else { 0.0 };
         self
     }
 

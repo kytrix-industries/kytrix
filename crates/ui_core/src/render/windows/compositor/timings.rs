@@ -76,6 +76,7 @@ pub(crate) struct FrameSubmission {
     pub stats: RenderStats,
     pub samples: Vec<GpuTimerSample>,
     pub present_count: Option<u32>,
+    pub motion: Option<crate::render::windows::compositor::MotionPendingReport>,
 }
 
 pub(super) fn submit_frame(
@@ -157,6 +158,7 @@ pub(super) fn submit_frame(
         stats: recorded.stats,
         samples: timings.samples().to_vec(),
         present_count: presented.then(|| renderer.last_present_count()).flatten(),
+        motion: recorded.motion,
     })
 }
 
