@@ -334,11 +334,12 @@ impl FocusRing {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Clip {
     #[default]
     None,
     Bounds,
+    Rounded([LogicalPx; 4]),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

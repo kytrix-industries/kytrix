@@ -9,9 +9,9 @@ use crate::{
     paint::{
         atlas::MAX_IMAGE_PAGES,
         color::{ColorResolver, LinearPremulRgba},
-        primitive::{ClipOp, GradientKind, Primitive, QuadPaint},
-        scene::MAX_CLIP_DEPTH,
+        primitive::{GradientKind, Primitive, QuadPaint},
     },
+    render::chain::{ClipId, ClipNode, MAX_CLIP_DEPTH},
 };
 
 pub(crate) trait ChunkSource {
@@ -40,6 +40,14 @@ pub(crate) trait ChunkSource {
 
     fn chunk_effect(&self, _id: crate::paint::scene::ChunkId) -> u32 {
         crate::paint::scene::CHUNK_EFFECT_NONE
+    }
+
+    fn chunk_chain(&self, _id: crate::paint::scene::ChunkId) -> crate::paint::scene::ChainId {
+        crate::paint::scene::ChainId::NONE
+    }
+
+    fn chunk_bake(&self, _id: crate::paint::scene::ChunkId) -> LogicalPoint {
+        LogicalPoint::ZERO
     }
 }
 
@@ -80,6 +88,14 @@ impl ChunkSource for crate::paint::scene::ChunkStore {
 
     fn chunk_effect(&self, id: crate::paint::scene::ChunkId) -> u32 {
         crate::paint::scene::ChunkStore::chunk_effect(self, id)
+    }
+
+    fn chunk_chain(&self, id: crate::paint::scene::ChunkId) -> crate::paint::scene::ChainId {
+        crate::paint::scene::ChunkStore::chunk_chain(self, id)
+    }
+
+    fn chunk_bake(&self, id: crate::paint::scene::ChunkId) -> LogicalPoint {
+        crate::paint::scene::ChunkStore::chunk_bake(self, id)
     }
 }
 
@@ -516,6 +532,8 @@ struct ChunkSegment {
     scroll: u32,
     translate: u32,
     effect: u32,
+    clip: ClipId,
+    bake: LogicalPoint,
     start: u32,
     end: u32,
     run_start: u32,
@@ -1129,10 +1147,6 @@ impl ClipState {
         }
     }
 
-    fn depth(&self) -> usize {
-        self.rounded.len() + usize::from(self.has_rect)
-    }
-
     fn chain_head(&self) -> Option<ClipChainId> {
         self.chain.head
     }
@@ -1334,7 +1348,6 @@ struct ChunkSet<'a> {
 pub(crate) struct InstanceEncoder {
     buffer: InstanceBuffer,
     state: ClipState,
-    saved: SmallVec<[ClipState; 8]>,
     chains: ahash::HashMap<(u32, u32, [u32; 4], [u32; 4], u32), ClipChainId>,
     colors: crate::paint::color::ResolveCache,
     scale: Option<DevicePixelRatio>,
@@ -1359,7 +1372,6 @@ impl InstanceEncoder {
         Self {
             buffer: InstanceBuffer::new(),
             state: ClipState::unbounded(),
-            saved: SmallVec::new(),
             chains: ahash::HashMap::default(),
             colors: crate::paint::color::ResolveCache::new(),
             scale: None,
@@ -1514,7 +1526,6 @@ impl InstanceEncoder {
             let Self {
                 buffer,
                 state,
-                saved,
                 chains,
                 colors,
                 scratch,
@@ -1571,6 +1582,12 @@ impl InstanceEncoder {
                 let scroll_slot = source.chunk_scroll(*chunk_id);
                 let translate = source.chunk_translate(*chunk_id);
                 let chunk_effect = source.chunk_effect(*chunk_id);
+                let chunk_chain = source.chunk_chain(*chunk_id);
+                let chunk_bake = source.chunk_bake(*chunk_id);
+                let chunk_clip = palette
+                    .as_deref()
+                    .and_then(|palette| palette.chain(chunk_chain))
+                    .map_or(ClipId::NONE, |chain| chain.clip);
                 let geometry_chunk = source.chunk_geometry(*chunk_id);
                 let reusable = buffer
                     .segments
@@ -1581,6 +1598,8 @@ impl InstanceEncoder {
                             && segment.scroll == scroll_slot
                             && segment.translate == translate
                             && segment.effect == chunk_effect
+                            && segment.clip == chunk_clip
+                            && segment.bake == chunk_bake
                     });
                 if reusable {
                     *reused_segments += 1;
@@ -1599,13 +1618,6 @@ impl InstanceEncoder {
                     }
                     continue;
                 }
-                let previous_effect = buffer
-                    .segments
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .map_or(crate::paint::scene::CHUNK_EFFECT_NONE, |segment| {
-                        segment.effect
-                    });
                 let previous_ranges =
                     buffer
                         .segments
@@ -1619,6 +1631,8 @@ impl InstanceEncoder {
                                 segment.scroll,
                                 segment.translate,
                                 segment.effect,
+                                segment.clip,
+                                segment.bake,
                             )
                         });
                 scratch.clear();
@@ -1634,7 +1648,6 @@ impl InstanceEncoder {
                         clips: &mut buffer.clips,
                         chains,
                         state,
-                        saved,
                         scale,
                         resolver,
                         colors,
@@ -1647,7 +1660,14 @@ impl InstanceEncoder {
                         transform_slot: TRANSFORM_SLOT_NONE,
                         kinds: 0,
                     };
-                    encoder.encode_chunk(primitives, geometry_chunk, translate)?;
+                    encoder.encode_chunk(
+                        primitives,
+                        geometry_chunk,
+                        translate,
+                        chunk_clip,
+                        chunk_bake,
+                        palette.as_deref(),
+                    )?;
                     *encoded_geometry_chunks += encoder.emitted_geometry_chunks;
                 }
                 if !rebuild_ops {
@@ -1659,6 +1679,8 @@ impl InstanceEncoder {
                             .is_some_and(|segment| {
                                 segment.effect == chunk_effect
                                     && segment.translate == translate
+                                    && segment.clip == chunk_clip
+                                    && segment.bake == chunk_bake
                                     && parts_equal(&segment.parts, scratch_parts)
                             });
                     ops_stale |= !parts_unchanged;
@@ -1675,6 +1697,8 @@ impl InstanceEncoder {
                         scroll: scroll_slot,
                         translate,
                         effect: chunk_effect,
+                        clip: chunk_clip,
+                        bake: chunk_bake,
                         start: 0,
                         end: 0,
                         run_start: 0,
@@ -1716,6 +1740,8 @@ impl InstanceEncoder {
                 segment.scroll = scroll_slot;
                 segment.translate = translate;
                 segment.effect = chunk_effect;
+                segment.clip = chunk_clip;
+                segment.bake = chunk_bake;
                 segment.start = inst_range.start;
                 segment.end = inst_range.start + len;
                 segment.run_start = run_range.start;
@@ -1736,14 +1762,17 @@ impl InstanceEncoder {
                     + quad_len as usize * GLYPH_QUAD_BYTES;
                 if !rebuild_ops {
                     ops_stale |= previous_ranges.is_none_or(
-                        |(inst, runs, quads, scroll, prev_translate, _)| {
+                        |(inst, runs, quads, scroll, prev_translate, effect, clip, bake)| {
                             inst != inst_range
                                 || runs != run_range
                                 || quads != quad_range
                                 || scroll != scroll_slot
                                 || prev_translate != translate
+                                || effect != chunk_effect
+                                || clip != chunk_clip
+                                || bake != chunk_bake
                         },
-                    ) || previous_effect != chunk_effect;
+                    );
                 }
                 if rebuild_ops
                     && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
@@ -1826,7 +1855,6 @@ impl InstanceEncoder {
         self.buffer.reset();
         self.chains.clear();
         self.state = ClipState::unbounded();
-        self.saved.clear();
         self.scale = None;
         self.encoded_chunks = 0;
         self.encoded_geometry_chunks = 0;
@@ -2514,7 +2542,6 @@ struct SegmentEncoder<'a> {
     parts: &'a mut SmallVec<[SegmentPart; 2]>,
     clips: &'a mut Vec<ClipChain>,
     state: &'a mut ClipState,
-    saved: &'a mut SmallVec<[ClipState; 8]>,
     chains: &'a mut ahash::HashMap<(u32, u32, [u32; 4], [u32; 4], u32), ClipChainId>,
     scale: DevicePixelRatio,
     resolver: ColorResolver,
@@ -2535,17 +2562,45 @@ impl SegmentEncoder<'_> {
         primitives: &[Primitive],
         chunk_scope: Option<(crate::paint::geometry::GeometryId, u32)>,
         translate: u32,
+        clip: ClipId,
+        bake: LogicalPoint,
+        palette: Option<&crate::render::chain::Palettes>,
     ) -> Result<(), EngineError> {
         self.chunk_scope = chunk_scope;
         self.transform_slot = transform_slot(translate);
         self.kinds = 0;
         *self.state = ClipState::unbounded();
-        self.saved.clear();
+        self.seed_clip(clip, bake, palette)?;
         for primitive in primitives {
             self.encode_primitive(primitive, LogicalPoint::ZERO)?;
         }
-        debug_assert_eq!(self.state.depth(), 0, "chunk must be clip-balanced (C1)");
         self.flush_run();
+        Ok(())
+    }
+
+    fn seed_clip(
+        &mut self,
+        clip: ClipId,
+        bake: LogicalPoint,
+        palette: Option<&crate::render::chain::Palettes>,
+    ) -> Result<(), EngineError> {
+        let Some(palette) = palette else {
+            return Ok(());
+        };
+        let mut nodes: SmallVec<[ClipNode; 8]> = SmallVec::new();
+        let mut cursor = clip;
+        let mut depth = 0u8;
+        while !cursor.is_none() && depth < crate::render::chain::MAX_CHAIN_DEPTH {
+            let Some(node) = palette.clip_node(cursor) else {
+                break;
+            };
+            nodes.push(node);
+            cursor = node.parent;
+            depth = depth.saturating_add(1);
+        }
+        for node in nodes.iter().rev() {
+            self.push_clip_node(*node, bake)?;
+        }
         Ok(())
     }
 
@@ -2555,8 +2610,6 @@ impl SegmentEncoder<'_> {
         offset: LogicalPoint,
     ) -> Result<(), EngineError> {
         match primitive {
-            Primitive::Clip(ClipOp::Push(rect)) => self.push_clip(*rect, offset)?,
-            Primitive::Clip(ClipOp::Pop) => self.pop_clip(),
             Primitive::Quad(quad) => {
                 if quad_visible(quad) {
                     self.emit_quad(quad, offset);
@@ -2614,43 +2667,33 @@ impl SegmentEncoder<'_> {
                 );
             }
             Primitive::Canvas(draw) => {
-                let entry_depth = self.state.depth();
                 let canvas_offset =
                     LogicalPoint::new(offset.x + draw.offset.x, offset.y + draw.offset.y);
                 for inner in draw.primitives() {
                     self.encode_primitive(inner, canvas_offset)?;
                 }
-                debug_assert_eq!(
-                    self.state.depth(),
-                    entry_depth,
-                    "Canvas must be clip-balanced"
-                );
             }
         }
         Ok(())
     }
 
-    fn push_clip(
-        &mut self,
-        clip: crate::paint::primitive::ClipRect,
-        offset: LogicalPoint,
-    ) -> Result<(), EngineError> {
-        self.saved.push(self.state.clone());
+    fn push_clip_node(&mut self, clip: ClipNode, bake: LogicalPoint) -> Result<(), EngineError> {
         let factor = self.scale.factor();
-        let logical = clip.rect.translate(offset);
-        let rect = if logical.is_finite()
-            && logical.size.width > LogicalPx::ZERO
-            && logical.size.height > LogicalPx::ZERO
+        let logical = LogicalPoint::new(-bake.x, -bake.y);
+        let rect = clip.rect.translate(logical);
+        let rect = if rect.is_finite()
+            && rect.size.width > LogicalPx::ZERO
+            && rect.size.height > LogicalPx::ZERO
         {
-            device_bounds(self.scale.to_covering_device_rect(logical))
+            device_bounds(self.scale.to_covering_device_rect(rect))
         } else {
-            let x = if logical.origin.x.is_finite() {
-                (logical.origin.x.value() * factor).floor()
+            let x = if rect.origin.x.is_finite() {
+                (rect.origin.x.value() * factor).floor()
             } else {
                 0.0
             };
-            let y = if logical.origin.y.is_finite() {
-                (logical.origin.y.value() * factor).floor()
+            let y = if rect.origin.y.is_finite() {
+                (rect.origin.y.value() * factor).floor()
             } else {
                 0.0
             };
@@ -2658,7 +2701,7 @@ impl SegmentEncoder<'_> {
         };
         let radii = crate::math::normalize_physical_corner_radius(
             clip.corner_radius
-                .map(|radius| self.scale.to_physical(radius)),
+                .map(|radius| self.scale.to_physical(px(radius))),
             PhysicalPx::new(rect[2]),
             PhysicalPx::new(rect[3]),
         )
@@ -2686,11 +2729,6 @@ impl SegmentEncoder<'_> {
             });
         }
         Ok(())
-    }
-
-    fn pop_clip(&mut self) {
-        *self.state = self.saved.pop().unwrap_or_else(ClipState::unbounded);
-        self.state.pending = true;
     }
 
     fn ensure_clip(&mut self) {
@@ -3236,11 +3274,12 @@ mod tests {
             color::{Color, ColorResolver},
             geometry::GeometryId,
             primitive::{
-                Border, CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Gradient,
-                GradientKind, Image, Path, PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
+                Border, CanvasDraw, GeometryDraw, GlyphRun, Gradient, GradientKind, Image, Path,
+                PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
             },
-            scene::{ChunkStore, MAX_CLIP_DEPTH},
+            scene::ChunkStore,
         },
+        render::chain::{ChainId, ChainOwn, ChainStore, ClipId, ClipNode, MAX_CLIP_DEPTH},
     };
 
     fn scale() -> DevicePixelRatio {
@@ -3248,45 +3287,24 @@ mod tests {
     }
 
     fn clipped_round_rect(rect: LogicalRect, radius: [f32; 4]) -> Encoded {
-        let scene = scene_with(move |scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect,
-                    corner_radius: radius.map(px),
-                },
-            );
+        let (scene, mut chains) = clip_scene(&[(rect, radius)], |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
-        encode(&scene)
+        encode_clips(&scene, &mut chains, 2.0)
     }
 
     #[test]
     fn an_axis_cut_through_the_straight_edge_precomposes_into_one_exact_item() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(10.0, 10.0, 100.0, 100.0),
-                    corner_radius: [px(10.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(10.0, 10.0, 50.0, 100.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(10.0, 10.0, 100.0, 100.0), [10.0; 4]),
+                (rect(10.0, 10.0, 50.0, 100.0), [0.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 1.0, "预合成后链长为 1");
         let entry = buffer.clips[instance.params1[0] as usize];
@@ -3299,23 +3317,16 @@ mod tests {
 
     #[test]
     fn nested_rounded_clips_fall_back_to_the_clip_baked_chain() {
-        let scene = scene_with(|scene, chunk| {
-            for index in 0..2 {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: rect(index as f32, 1.0, 60.0, 40.0),
-                        corner_radius: [px(8.0); 4],
-                    },
-                );
-            }
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            for _ in 0..2 {
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            }
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(0.0, 1.0, 60.0, 40.0), [8.0; 4]),
+                (rect(1.0, 1.0, 60.0, 40.0), [8.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 2.0, "多层圆角走 ClipBaked 逐条链");
         let head = buffer.clips[instance.params1[0] as usize];
@@ -3324,43 +3335,21 @@ mod tests {
 
     #[test]
     fn the_e15_nine_item_chain_uploads_only_sentinel_plus_live_entries() {
-        let mut canvas = Canvas::new(rect(0.0, 0.0, 64.0, 64.0));
+        let mut clips = Vec::with_capacity(9);
+        clips.push((rect(0.0, 0.0, 64.0, 64.0), [0.0; 4]));
         for depth in 0..8 {
-            assert!(canvas.push_clip(ClipRect {
-                rect: rect(0.0, 0.0, 64.0, 64.0),
-                corner_radius: [px(2.0 + depth as f32); 4],
-            }));
+            clips.push((rect(0.0, 0.0, 64.0, 64.0), [2.0 + depth as f32; 4]));
         }
-        canvas.push_quad(Quad {
-            bounds: rect(0.0, 0.0, 64.0, 64.0),
-            corner_radius: [px(0.0); 4],
-            paint: solid(),
+        let (scene, mut chains) = clip_scene(&clips, |scene, chunk| {
+            assert!(scene.push(chunk, quad_primitive(solid())));
         });
-        for _ in 0..8 {
-            assert!(canvas.pop_clip());
-        }
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 64.0, 64.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(
-                chunk,
-                Primitive::Canvas(CanvasDraw::new(std::sync::Arc::new(canvas)))
-            ));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 9.0, "容器矩形 + 8 层圆角 = 9 项链");
         assert_eq!(
             buffer.clips.len(),
             10,
-            "E15 的 9 项链只允许哨兵 + 9 条活条目（push_clip 不得预建孤儿条目）"
+            "E15 的 9 项链只允许哨兵 + 9 条活条目（不得预建孤儿条目）"
         );
         let mut depth = 0usize;
         let mut cursor = Some(ClipChainId(instance.params1[0] as u32));
@@ -3373,28 +3362,16 @@ mod tests {
 
     #[test]
     fn a_rounded_corner_snapped_within_one_pixel_is_marked_approximate() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 200.0, 200.0),
-                    corner_radius: [px(20.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(19.0, 19.0, 162.0, 162.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode_at(&scene, 1.0);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(0.0, 0.0, 200.0, 200.0), [20.0; 4]),
+                (rect(19.0, 19.0, 162.0, 162.0), [0.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 1.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 1.0, "四角吸附后是单条预合成");
         let head = ClipChainId(instance.params1[0] as u32);
@@ -3417,28 +3394,16 @@ mod tests {
 
     #[test]
     fn a_cut_through_a_corner_square_falls_back_to_the_clip_baked_chain() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(10.0, 10.0, 100.0, 100.0),
-                    corner_radius: [px(10.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(10.0, 12.5, 100.0, 97.5),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(10.0, 10.0, 100.0, 100.0), [10.0; 4]),
+                (rect(10.0, 12.5, 100.0, 97.5), [0.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(
             instance.params1[3], 2.0,
@@ -3509,9 +3474,21 @@ mod tests {
         quads: Vec<super::GpuGlyphQuad>,
         ops: Vec<super::FrameOp>,
         clips: Vec<ClipChain>,
+        geometry: Vec<super::GeometryDrawGpu>,
     }
 
     impl Encoded {
+        fn of(buffer: &super::InstanceBuffer) -> Self {
+            Self {
+                instances: buffer.instances.clone(),
+                runs: buffer.runs.clone(),
+                quads: buffer.quads.clone(),
+                ops: buffer.ops.clone(),
+                clips: buffer.clips.clone(),
+                geometry: buffer.geometry.clone(),
+            }
+        }
+
         fn write_clips_gpu(&self, out: &mut Vec<super::GpuClipEntry>) {
             out.clear();
             out.extend(self.clips.iter().copied().map(ClipChain::gpu_entry));
@@ -3533,13 +3510,7 @@ mod tests {
                 &crate::paint::geometry_store::GeometryStore::new(),
             )
             .expect("encode");
-        Encoded {
-            instances: buffer.instances.clone(),
-            runs: buffer.runs.clone(),
-            quads: buffer.quads.clone(),
-            clips: buffer.clips.clone(),
-            ops: buffer.ops.clone(),
-        }
+        Encoded::of(buffer)
     }
 
     fn try_encode(scene: &ChunkStore) -> Result<Encoded, crate::error::EngineError> {
@@ -3550,13 +3521,31 @@ mod tests {
             resolver(),
             &crate::paint::geometry_store::GeometryStore::new(),
         )?;
-        Ok(Encoded {
-            instances: buffer.instances.clone(),
-            runs: buffer.runs.clone(),
-            quads: buffer.quads.clone(),
-            clips: buffer.clips.clone(),
-            ops: buffer.ops.clone(),
-        })
+        Ok(Encoded::of(buffer))
+    }
+
+    fn encode_clips(scene: &ChunkStore, chains: &mut ChainStore, factor: f32) -> Encoded {
+        try_encode_clips(
+            scene,
+            chains,
+            factor,
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode")
+    }
+
+    fn try_encode_clips(
+        scene: &ChunkStore,
+        chains: &mut ChainStore,
+        factor: f32,
+        geometry: &dyn super::GeometryLookup,
+    ) -> Result<Encoded, crate::error::EngineError> {
+        let scale = DevicePixelRatio::new(factor).expect("合法 scale");
+        chains.rebuild_palettes(scale);
+        let mut encoder = InstanceEncoder::new();
+        encoder.set_palette(Some(Arc::new(chains.palettes().clone())));
+        let buffer = encoder.encode(scene, scale, resolver(), geometry)?;
+        Ok(Encoded::of(buffer))
     }
 
     fn scene_with(
@@ -3569,8 +3558,48 @@ mod tests {
         scene
     }
 
-    fn push_clip(scene: &mut ChunkStore, chunk: crate::paint::scene::ChunkId, clip: ClipRect) {
-        assert!(scene.push(chunk, Primitive::Clip(ClipOp::Push(clip))));
+    fn clip_chain(
+        chains: &mut ChainStore,
+        rect: LogicalRect,
+        radii: [f32; 4],
+        parent: ClipId,
+    ) -> (ChainId, ClipId) {
+        let chain = chains.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                clip: Some(ClipNode {
+                    parent,
+                    rect,
+                    corner_radius: radii,
+                    flags: 0,
+                }),
+                ..ChainOwn::default()
+            },
+        );
+        (chain, chains.chain_clip(chain))
+    }
+
+    fn nested_clip_chain(chains: &mut ChainStore, clips: &[(LogicalRect, [f32; 4])]) -> ChainId {
+        let mut parent = ClipId::NONE;
+        let mut chain = ChainId::NONE;
+        for (bounds, radii) in clips {
+            (chain, parent) = clip_chain(chains, *bounds, *radii, parent);
+        }
+        chain
+    }
+
+    fn clip_scene(
+        clips: &[(LogicalRect, [f32; 4])],
+        chunk_primitives: impl FnOnce(&mut ChunkStore, crate::paint::scene::ChunkId),
+    ) -> (ChunkStore, ChainStore) {
+        let mut chains = ChainStore::new();
+        let chain = nested_clip_chain(&mut chains, clips);
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        chunk_primitives(&mut scene, chunk);
+        scene.set_chain(chunk, chain);
+        scene.set_order(&[chunk]);
+        (scene, chains)
     }
 
     fn clip_coverage(clips: &[ClipChain], head: ClipChainId, pixel: (f32, f32)) -> f32 {
@@ -3716,19 +3745,11 @@ mod tests {
         let buffer = encode(&scene);
         assert_eq!(buffer.instances[0].corner_radius, [2.0; 4]);
 
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 2.0, 2.0),
-                    corner_radius: [px(8.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) =
+            clip_scene(&[(rect(0.0, 0.0, 2.0, 2.0), [8.0; 4])], |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            });
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         assert_eq!(
             buffer.clips[1].corner_radius, [2.0; 4],
             "clip 半径必须走同一规范化（CSS 比例缩放 + SDF 合法域）"
@@ -3737,21 +3758,20 @@ mod tests {
 
     #[test]
     fn clip_extent_reads_xywh_not_aabb() {
-        let mut canvas = crate::paint::canvas::Canvas::new(rect(0.0, 0.0, 2000.0, 2000.0));
-        assert!(canvas.push_clip(ClipRect {
-            rect: rect(100.0, 50.0, 800.0, 600.0),
-            corner_radius: [px(0.0); 4],
-        }));
-        canvas.push_quad(Quad {
-            bounds: rect(0.0, 0.0, 2000.0, 2000.0),
-            corner_radius: [px(0.0); 4],
-            paint: solid(),
-        });
-        assert!(canvas.pop_clip());
-        let scene = scene_with(|scene, chunk| {
-            assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[(rect(100.0, 50.0, 800.0, 600.0), [0.0; 4])],
+            |scene, chunk| {
+                assert!(scene.push(
+                    chunk,
+                    Primitive::Quad(Quad {
+                        bounds: rect(0.0, 0.0, 2000.0, 2000.0),
+                        corner_radius: [px(0.0); 4],
+                        paint: solid(),
+                    }),
+                ));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let primitive = buffer
             .instances
             .iter()
@@ -3782,21 +3802,20 @@ mod tests {
 
     #[test]
     fn negative_origin_clip_encodes_xywh() {
-        let mut canvas = crate::paint::canvas::Canvas::new(rect(0.0, 0.0, 100.0, 100.0));
-        assert!(canvas.push_clip(ClipRect {
-            rect: rect(-10.0, -5.0, 20.0, 20.0),
-            corner_radius: [px(0.0); 4],
-        }));
-        canvas.push_quad(Quad {
-            bounds: rect(0.0, 0.0, 30.0, 30.0),
-            corner_radius: [px(0.0); 4],
-            paint: solid(),
-        });
-        assert!(canvas.pop_clip());
-        let scene = scene_with(|scene, chunk| {
-            assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[(rect(-10.0, -5.0, 20.0, 20.0), [0.0; 4])],
+            |scene, chunk| {
+                assert!(scene.push(
+                    chunk,
+                    Primitive::Quad(Quad {
+                        bounds: rect(0.0, 0.0, 30.0, 30.0),
+                        corner_radius: [px(0.0); 4],
+                        paint: solid(),
+                    }),
+                ));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[0], 1.0, "clip_index 必须非 0");
         assert_eq!(instance.clip_rect, [-20.0, -10.0, 40.0, 40.0]);
@@ -3804,37 +3823,17 @@ mod tests {
 
     #[test]
     fn nested_rect_clips_merge_into_one_chain_entry() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 30.0, 30.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 30.0, 30.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(5.0, 5.0, 10.0, 10.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            for _ in 0..3 {
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            }
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(0.0, 0.0, 30.0, 30.0), [0.0; 4]),
+                (rect(0.0, 0.0, 30.0, 30.0), [0.0; 4]),
+                (rect(5.0, 5.0, 10.0, 10.0), [0.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 1.0, "链长必须是 1（不是 3）");
         let head = instance.params1[0] as usize;
@@ -3851,18 +3850,11 @@ mod tests {
 
     #[test]
     fn nested_identical_rounded_clips_keep_a_single_chain_entry() {
-        let rounded = ClipRect {
-            rect: rect(0.0, 0.0, 30.0, 30.0),
-            corner_radius: [px(2.0); 4],
-        };
-        let scene = scene_with(|scene, chunk| {
-            push_clip(scene, chunk, rounded);
-            push_clip(scene, chunk, rounded);
+        let rounded = (rect(0.0, 0.0, 30.0, 30.0), [2.0; 4]);
+        let (scene, mut chains) = clip_scene(&[rounded, rounded], |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         });
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 1.0, "重复层不增加链长");
         assert_eq!(buffer.clips.len(), 2, "哨兵 + 1 条圆角项");
@@ -3879,28 +3871,16 @@ mod tests {
 
     #[test]
     fn distinct_nested_rounded_clips_each_keep_their_entry() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 30.0, 30.0),
-                    corner_radius: [px(2.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(2.0, 2.0, 26.0, 26.0),
-                    corner_radius: [px(2.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(0.0, 0.0, 30.0, 30.0), [2.0; 4]),
+                (rect(2.0, 2.0, 26.0, 26.0), [2.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 2.0, "两层都要参与 AA");
         assert_eq!(buffer.clips.len(), 3, "哨兵 + 2 条圆角项");
@@ -3913,41 +3893,23 @@ mod tests {
 
     #[test]
     fn rect_and_rounded_clips_agree_at_their_shared_boundary() {
-        let pure_rect = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 29.75, 29.75),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let with_rounded = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 29.75, 29.75),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 29.75, 29.75),
-                    corner_radius: [px(2.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let rect_buffer = encode(&pure_rect);
-        let rounded_buffer = encode(&with_rounded);
+        let (pure_rect, mut rect_chains) = clip_scene(
+            &[(rect(0.0, 0.0, 29.75, 29.75), [0.0; 4])],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let (with_rounded, mut rounded_chains) = clip_scene(
+            &[
+                (rect(0.0, 0.0, 29.75, 29.75), [0.0; 4]),
+                (rect(0.0, 0.0, 29.75, 29.75), [2.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let rect_buffer = encode_clips(&pure_rect, &mut rect_chains, 2.0);
+        let rounded_buffer = encode_clips(&with_rounded, &mut rounded_chains, 2.0);
         let rect_head = ClipChainId(rect_buffer.instances[0].params1[0] as u32);
         let rounded_instance = rounded_buffer.instances[0];
         let rounded_head = ClipChainId(rounded_instance.params1[0] as u32);
@@ -3988,19 +3950,11 @@ mod tests {
 
     #[test]
     fn pure_rect_clip_coverage_is_binary() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 30.3, 30.7),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) =
+            clip_scene(&[(rect(0.0, 0.0, 30.3, 30.7), [0.0; 4])], |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            });
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         let head = ClipChainId(instance.params1[0] as u32);
         assert_eq!(buffer.clips[head.index()].rect, [0.0, 0.0, 61.0, 62.0]);
@@ -4034,19 +3988,10 @@ mod tests {
             (rect(4.0, 4.0, 70.0, 45.0), [8.0, 8.0, 140.0, 90.0]),
         ];
         for (logical, expected) in cases {
-            let scene = scene_with(|scene, chunk| {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: logical,
-                        corner_radius: [px(0.0); 4],
-                    },
-                );
+            let (scene, mut chains) = clip_scene(&[(logical, [0.0; 4])], |scene, chunk| {
                 assert!(scene.push(chunk, quad_primitive(solid())));
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             });
-            let buffer = encode(&scene);
+            let buffer = encode_clips(&scene, &mut chains, 2.0);
             let head = ClipChainId(buffer.instances[0].params1[0] as u32);
             let clip = buffer.clips[head.index()].rect;
             assert_eq!(
@@ -4058,38 +4003,18 @@ mod tests {
 
     #[test]
     fn mixed_rect_and_rounded_clip_chains_stay_on_integer_physical_pixels() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(1.3, 2.7, 30.35, 20.15),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(3.45, 4.55, 17.85, 9.25),
-                    corner_radius: [px(2.5); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(5.7, 6.1, 40.05, 30.95),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(1.3, 2.7, 30.35, 20.15), [0.0; 4]),
+                (rect(3.45, 4.55, 17.85, 9.25), [2.5; 4]),
+                (rect(5.7, 6.1, 40.05, 30.95), [0.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
         for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
-            let buffer = encode_at(&scene, factor);
+            let buffer = encode_clips(&scene, &mut chains, factor);
             let instance = buffer.instances[0];
             let mut cursor = Some(ClipChainId(instance.params1[0] as u32));
             let mut kinds = Vec::new();
@@ -4124,19 +4049,10 @@ mod tests {
         ];
         for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
             for logical in zero_sized {
-                let scene = scene_with(|scene, chunk| {
-                    push_clip(
-                        scene,
-                        chunk,
-                        ClipRect {
-                            rect: logical,
-                            corner_radius: [px(0.0); 4],
-                        },
-                    );
+                let (scene, mut chains) = clip_scene(&[(logical, [0.0; 4])], |scene, chunk| {
                     assert!(scene.push(chunk, quad_primitive(solid())));
-                    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
                 });
-                let buffer = encode_at(&scene, factor);
+                let buffer = encode_clips(&scene, &mut chains, factor);
                 let instance = buffer.instances[0];
                 let head = ClipChainId(instance.params1[0] as u32);
                 let rect = buffer.clips[head.index()].rect;
@@ -4166,19 +4082,10 @@ mod tests {
     fn a_zero_size_rounded_clip_clips_everything() {
         for factor in [1.25f32, 1.5] {
             let logical = rect(10.3, 4.7, 0.0, 10.0);
-            let scene = scene_with(|scene, chunk| {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: logical,
-                        corner_radius: [px(2.0); 4],
-                    },
-                );
+            let (scene, mut chains) = clip_scene(&[(logical, [2.0; 4])], |scene, chunk| {
                 assert!(scene.push(chunk, quad_primitive(solid())));
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
             });
-            let buffer = encode_at(&scene, factor);
+            let buffer = encode_clips(&scene, &mut chains, factor);
             let instance = buffer.instances[0];
             let head = ClipChainId(instance.params1[0] as u32);
             let rect = buffer.clips[head.index()].rect;
@@ -4204,28 +4111,16 @@ mod tests {
 
     #[test]
     fn gpu_clip_entries_encode_the_kind_in_meta_y() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 30.0, 30.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(2.0, 2.0, 26.0, 26.0),
-                    corner_radius: [px(3.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) = clip_scene(
+            &[
+                (rect(0.0, 0.0, 30.0, 30.0), [0.0; 4]),
+                (rect(2.0, 2.0, 26.0, 26.0), [3.0; 4]),
+            ],
+            |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            },
+        );
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         let head_id = ClipChainId(instance.params1[0] as u32);
         let head = buffer.clips[head_id.index()];
@@ -4253,19 +4148,11 @@ mod tests {
 
     #[test]
     fn zero_sized_clip_encodes_as_a_zero_extent() {
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(4.0, 4.0, 0.0, 10.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let (scene, mut chains) =
+            clip_scene(&[(rect(4.0, 4.0, 0.0, 10.0), [0.0; 4])], |scene, chunk| {
+                assert!(scene.push(chunk, quad_primitive(solid())));
+            });
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert!(instance.params1[0] != 0.0, "必须有 clip 索引");
         assert!(
@@ -4284,96 +4171,53 @@ mod tests {
 
     #[test]
     fn clip_chain_beyond_the_limit_fails_instead_of_dropping_the_outermost() {
-        let scene = scene_with(|scene, chunk| {
-            for index in 0..12 {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: rect(index as f32, index as f32, 100.0, 100.0),
-                        corner_radius: [px(0.0); 4],
-                    },
-                );
-            }
+        let rects = (0..12)
+            .map(|index| (rect(index as f32, index as f32, 100.0, 100.0), [0.0; 4]))
+            .collect::<Vec<_>>();
+        let (scene, mut chains) = clip_scene(&rects, |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
-            for _ in 0..12 {
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            }
         });
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         assert_eq!(buffer.instances[0].params1[3], 1.0, "12 层矩形只占 1 项");
 
-        let scene = scene_with(|scene, chunk| {
-            for index in 0..9 {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: rect(index as f32, 0.0, 100.0, 100.0),
-                        corner_radius: [px(2.0); 4],
-                    },
-                );
-            }
+        let nine = (0..9)
+            .map(|index| (rect(index as f32, 0.0, 100.0, 100.0), [2.0; 4]))
+            .collect::<Vec<_>>();
+        let (scene, mut chains) = clip_scene(&nine, |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
-            for _ in 0..9 {
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            }
         });
-        let error = match try_encode(&scene) {
+        let error = match try_encode_clips(
+            &scene,
+            &mut chains,
+            2.0,
+            &crate::paint::geometry_store::GeometryStore::new(),
+        ) {
             Err(error) => error,
             Ok(_) => panic!("9 层圆角 clip 必须报错"),
         };
         match error {
             crate::error::EngineError::ClipDepthExceeded { depth, limit } => {
-                assert_eq!((depth, limit), (9, crate::paint::scene::MAX_CLIP_DEPTH));
+                assert_eq!((depth, limit), (9, MAX_CLIP_DEPTH));
             }
             other => panic!("期望 ClipDepthExceeded，实际 {other:?}"),
         }
 
-        let scene = scene_with(|scene, chunk| {
-            for index in 0..8 {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: rect(index as f32, 0.0, 100.0, 100.0),
-                        corner_radius: [px(2.0); 4],
-                    },
-                );
-            }
+        let eight = (0..8)
+            .map(|index| (rect(index as f32, 0.0, 100.0, 100.0), [2.0; 4]))
+            .collect::<Vec<_>>();
+        let (scene, mut chains) = clip_scene(&eight, |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
-            for _ in 0..8 {
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            }
         });
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         assert_eq!(buffer.instances[0].params1[3], 8.0);
 
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(-10.0, -10.0, 200.0, 200.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            for index in 0..8 {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: rect(index as f32, 0.0, 100.0, 100.0),
-                        corner_radius: [px(2.0); 4],
-                    },
-                );
-            }
+        let mut rect_and_eight = Vec::with_capacity(9);
+        rect_and_eight.push((rect(-10.0, -10.0, 200.0, 200.0), [0.0; 4]));
+        rect_and_eight.extend(eight.iter().copied());
+        let (scene, mut chains) = clip_scene(&rect_and_eight, |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
-            for _ in 0..9 {
-                assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-            }
         });
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 9.0, "8 层圆角 + 1 条矩形 = 链长 9");
         assert!(
@@ -4383,28 +4227,18 @@ mod tests {
 
         assert_eq!(MAX_CLIP_ITEMS, f32::from(MAX_CLIP_DEPTH) + 1.0);
 
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(-10.0, -10.0, 200.0, 200.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            for index in 0..9 {
-                push_clip(
-                    scene,
-                    chunk,
-                    ClipRect {
-                        rect: rect(index as f32, 0.0, 100.0, 100.0),
-                        corner_radius: [px(2.0); 4],
-                    },
-                );
-            }
+        let mut rect_and_nine = Vec::with_capacity(10);
+        rect_and_nine.push((rect(-10.0, -10.0, 200.0, 200.0), [0.0; 4]));
+        rect_and_nine.extend(nine.iter().copied());
+        let (scene, mut chains) = clip_scene(&rect_and_nine, |scene, chunk| {
             assert!(scene.push(chunk, quad_primitive(solid())));
         });
-        match try_encode(&scene) {
+        match try_encode_clips(
+            &scene,
+            &mut chains,
+            2.0,
+            &crate::paint::geometry_store::GeometryStore::new(),
+        ) {
             Err(crate::error::EngineError::ClipDepthExceeded { depth, limit }) => {
                 assert_eq!((depth, limit), (9, MAX_CLIP_DEPTH), "报的是圆角层数");
             }
@@ -4414,39 +4248,16 @@ mod tests {
     }
 
     #[test]
-    fn canvas_rounded_clips_under_an_ancestor_rect_fit_the_chain_limit() {
-        let mut canvas = Canvas::new(rect(0.0, 0.0, 64.0, 32.0));
+    fn rounded_clips_under_an_ancestor_rect_fit_the_chain_limit() {
+        let mut clips = Vec::with_capacity(9);
+        clips.push((rect(-10.0, -10.0, 200.0, 200.0), [0.0; 4]));
         for index in 0..usize::from(MAX_CLIP_DEPTH) {
-            assert!(
-                canvas.push_clip(ClipRect {
-                    rect: rect(index as f32, 0.0, 30.0, 30.0),
-                    corner_radius: [px(2.0); 4],
-                }),
-                "Canvas 门限只数圆角层：第 8 层圆角必须允许"
-            );
+            clips.push((rect(index as f32, 0.0, 30.0, 30.0), [2.0; 4]));
         }
-        canvas.push_quad(Quad {
-            bounds: rect(1.0, 2.0, 10.0, 20.0),
-            corner_radius: [px(0.0); 4],
-            paint: solid(),
+        let (scene, mut chains) = clip_scene(&clips, |scene, chunk| {
+            assert!(scene.push(chunk, quad_primitive(solid())));
         });
-        for _ in 0..usize::from(MAX_CLIP_DEPTH) {
-            assert!(canvas.pop_clip());
-        }
-
-        let scene = scene_with(|scene, chunk| {
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(-10.0, -10.0, 200.0, 200.0),
-                    corner_radius: [px(0.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, Primitive::Canvas(CanvasDraw::new(Arc::new(canvas)))));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let instance = buffer.instances[0];
         assert_eq!(instance.params1[3], 9.0, "8 层圆角 + 1 条矩形 = 链长 9");
         assert_eq!(instance.params1[3], MAX_CLIP_ITEMS);
@@ -4454,20 +4265,18 @@ mod tests {
 
     #[test]
     fn params1_w_carries_the_clip_chain_depth() {
-        let scene = scene_with(|scene, chunk| {
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            push_clip(
-                scene,
-                chunk,
-                ClipRect {
-                    rect: rect(0.0, 0.0, 30.0, 30.0),
-                    corner_radius: [px(1.0); 4],
-                },
-            );
-            assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-        });
-        let buffer = encode(&scene);
+        let mut chains = ChainStore::new();
+        let mut scene = ChunkStore::empty();
+        let plain = scene.new_chunk();
+        assert!(scene.push(plain, quad_primitive(solid())));
+        let clipped = scene.new_chunk();
+        assert!(scene.push(clipped, quad_primitive(solid())));
+        scene.set_chain(
+            clipped,
+            nested_clip_chain(&mut chains, &[(rect(0.0, 0.0, 30.0, 30.0), [1.0; 4])]),
+        );
+        scene.set_order(&[plain, clipped]);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         assert_eq!(buffer.instances[0].params1[3], 0.0, "无裁剪 ⇒ 链长 0");
         assert_eq!(buffer.instances[1].params1[3], 1.0);
         assert_eq!(
@@ -5101,20 +4910,17 @@ mod tests {
 
     #[test]
     fn clip_chain_dedup() {
-        let clip = ClipRect {
-            rect: rect(0.0, 0.0, 30.0, 30.0),
-            corner_radius: [px(0.0); 4],
-        };
+        let mut chains = ChainStore::new();
+        let chain = nested_clip_chain(&mut chains, &[(rect(0.0, 0.0, 30.0, 30.0), [0.0; 4])]);
         let mut scene = ChunkStore::empty();
         let a = scene.new_chunk();
         let b = scene.new_chunk();
         for chunk in [a, b] {
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Push(clip))));
             assert!(scene.push(chunk, quad_primitive(solid())));
-            assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
+            scene.set_chain(chunk, chain);
         }
         scene.set_order(&[a, b]);
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         assert_eq!(buffer.instances.len(), 2);
         assert_eq!(
             buffer.instances[0].params1[0],
@@ -5127,15 +4933,11 @@ mod tests {
     #[test]
     fn geometry_op_stores_clip_aabb() {
         let geometry = GeometryId::for_test(0, 1);
+        let mut chains = ChainStore::new();
+        let chain = nested_clip_chain(&mut chains, &[(rect(100.0, 50.0, 800.0, 600.0), [0.0; 4])]);
         let mut scene = ChunkStore::empty();
         let chunk = scene.new_chunk();
-        assert!(scene.push(
-            chunk,
-            Primitive::Clip(ClipOp::Push(ClipRect {
-                rect: rect(100.0, 50.0, 800.0, 600.0),
-                corner_radius: [px(0.0); 4],
-            }))
-        ));
+        scene.set_chain(chunk, chain);
         assert!(scene.push(
             chunk,
             Primitive::Geometry(GeometryDraw::full(
@@ -5144,9 +4946,8 @@ mod tests {
                 crate::paint::color::Color::WHITE,
             )),
         ));
-        assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
         scene.set_order(&[chunk]);
-        let buffer = encode(&scene);
+        let buffer = encode_clips(&scene, &mut chains, 2.0);
         let Some(super::FrameOp::Geometry { clip_rect, .. }) = buffer
             .ops
             .iter()
@@ -5425,29 +5226,25 @@ mod tests {
         };
         let encoded = |clip: bool| {
             let mut canvas = Canvas::new(rect(0.0, 0.0, 64.0, 100.0));
-            if clip {
-                assert!(canvas.push_clip(ClipRect {
-                    rect: rect(0.0, 0.0, 64.0, 100.0),
-                    corner_radius: [px(0.0); 4],
-                }));
-            }
             canvas.push_path(path);
+            let mut chains = ChainStore::new();
+            let mut scene = ChunkStore::empty();
+            let chunk = scene.new_chunk();
+            assert!(scene.push(
+                chunk,
+                Primitive::Canvas(CanvasDraw {
+                    canvas: Arc::new(canvas),
+                    offset: LogicalPoint::new(px(100.0), px(50.0)),
+                }),
+            ));
             if clip {
-                assert!(canvas.pop_clip());
-            }
-            let scene = scene_with(|scene, chunk| {
-                assert!(scene.push(
+                scene.set_chain(
                     chunk,
-                    Primitive::Canvas(CanvasDraw {
-                        canvas: Arc::new(canvas),
-                        offset: LogicalPoint::new(px(100.0), px(50.0)),
-                    }),
-                ));
-            });
-            let mut encoder = InstanceEncoder::new();
-            let buffer = encoder
-                .encode(&scene, scale(), resolver(), &store)
-                .expect("encode");
+                    nested_clip_chain(&mut chains, &[(rect(100.0, 50.0, 64.0, 100.0), [0.0; 4])]),
+                );
+            }
+            scene.set_order(&[chunk]);
+            let buffer = try_encode_clips(&scene, &mut chains, 2.0, &store).expect("encode");
             let transform = buffer
                 .geometry
                 .first()
@@ -5786,9 +5583,8 @@ mod tests {
     }
 
     #[test]
-    fn clip_state_depth_counts_the_merged_rect_once() {
+    fn clip_state_starts_unbounded() {
         let state = ClipState::unbounded();
-        assert_eq!(state.depth(), 0);
         assert!(state.chain_head().is_none());
         assert_eq!(state.chain_depth(), 0);
     }

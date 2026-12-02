@@ -53,7 +53,7 @@ use super::{
         ClientWalletSource, WalletProtocol, WalletRequest, WalletService, WalletStatus,
         WalletStreamError, WalletStreamKey, WalletStreamMessage, loaded_scopes, wallet_routes_of,
     },
-    timeline::{self, TimelinePaint},
+    timeline::{self, TimelineNodes, TimelinePaint},
     watch::{self, WatchListError, deserialize_addresses},
 };
 
@@ -277,9 +277,9 @@ pub struct HyperliquidWalletWidget {
     body_root: Option<NodeId>,
     list: Option<List>,
     row_slots: Rc<RefCell<AHashMap<usize, RowSlots>>>,
-    row_canvases: Rc<RefCell<AHashMap<usize, NodeId>>>,
+    row_canvases: Rc<RefCell<AHashMap<usize, TimelineNodes>>>,
     row_controls: AHashMap<usize, RowControls>,
-    timeline_paints: AHashMap<usize, (NodeId, TimelinePaint)>,
+    timeline_paints: AHashMap<usize, (TimelineNodes, TimelinePaint)>,
     hover: Option<(usize, LogicalPoint)>,
     hovered_row: Option<usize>,
     row_actions: Vec<Action>,
@@ -1610,10 +1610,10 @@ impl HyperliquidWalletWidget {
         let rows = cx.read(&self.rows).rows.clone();
         let language = self.language_signal;
         for (index, _) in &mounted {
-            let Some(canvas) = self.row_canvases.borrow().get(index).copied() else {
+            let Some(nodes) = self.row_canvases.borrow().get(index).copied() else {
                 continue;
             };
-            if cx.tree().get(canvas).is_err() {
+            if cx.tree().get(nodes.canvas()).is_err() {
                 continue;
             }
             let Some(row) = rows.get(*index) else {
@@ -1634,9 +1634,9 @@ impl HyperliquidWalletWidget {
             let entry = self
                 .timeline_paints
                 .entry(*index)
-                .or_insert_with(|| (canvas, TimelinePaint::new(canvas)));
-            if entry.0 != canvas {
-                *entry = (canvas, TimelinePaint::new(canvas));
+                .or_insert_with(|| (nodes, TimelinePaint::new(nodes)));
+            if entry.0 != nodes {
+                *entry = (nodes, TimelinePaint::new(nodes));
             }
             entry
                 .1
@@ -2038,8 +2038,10 @@ impl HyperliquidWalletWidget {
             if !bounds.contains(position) {
                 continue;
             }
-            let canvas = self.row_canvases.borrow().get(&index).copied()?;
-            let Ok(canvas_node) = cx.tree().get(canvas) else {
+            let Some(nodes) = self.row_canvases.borrow().get(&index).copied() else {
+                continue;
+            };
+            let Ok(canvas_node) = cx.tree().get(nodes.canvas()) else {
                 continue;
             };
             let canvas_bounds = canvas_node.layout().bounds;
@@ -2161,7 +2163,7 @@ struct RowContext {
     theme: ThemeHandle,
     actions: Vec<Action>,
     slots: Rc<RefCell<AHashMap<usize, RowSlots>>>,
-    canvases: Rc<RefCell<AHashMap<usize, NodeId>>>,
+    canvases: Rc<RefCell<AHashMap<usize, TimelineNodes>>>,
 }
 
 fn build_wallet_row(
@@ -2454,8 +2456,8 @@ fn build_wallet_row(
                 .build(),
         )
         .build(tree, row)?;
-    let canvas = timeline::build_canvas(tree, timeline_area, theme.clone())?;
-    canvases.borrow_mut().insert(index, canvas);
+    let nodes = timeline::build_canvas(tree, timeline_area, theme.clone())?;
+    canvases.borrow_mut().insert(index, nodes);
 
     let state_translate = translate;
     let state_language = language;
@@ -3671,16 +3673,16 @@ mod tests {
         sync(&mut harness, &mut pane);
         drain(&mut harness);
 
-        let canvas = pane
+        let nodes = pane
             .widget
             .row_canvases
             .borrow()
             .get(&0)
             .copied()
             .expect("the row builds a timeline canvas");
-        assert!(harness.has_canvas(canvas));
+        assert!(harness.has_canvas(nodes.canvas()));
         assert!(
-            !harness.canvas_primitives(canvas).is_empty(),
+            !harness.canvas_primitives(nodes.canvas()).is_empty(),
             "a reading paints the timeline"
         );
     }
@@ -3970,14 +3972,14 @@ mod tests {
             .find_by_debug_prefix(pane.parent, "TEST_HYPERLIQUID_WALLET_ROW_0")
             .expect("a followed wallet is a row");
         assert!(harness.visible(row));
-        let canvas = pane
+        let nodes = pane
             .widget
             .row_canvases
             .borrow()
             .get(&0)
             .copied()
             .expect("the row builds its timeline");
-        assert!(harness.has_canvas(canvas));
+        assert!(harness.has_canvas(nodes.canvas()));
 
         open_wallet(&mut harness, &mut pane);
         report_detail(
@@ -4034,7 +4036,7 @@ mod tests {
         sync(&mut harness, &mut pane);
         drain(&mut harness);
 
-        let canvas = pane
+        let nodes = pane
             .widget
             .row_canvases
             .borrow()
@@ -4042,7 +4044,7 @@ mod tests {
             .copied()
             .expect("a row");
         assert!(
-            !harness.canvas_primitives(canvas).is_empty(),
+            !harness.canvas_primitives(nodes.canvas()).is_empty(),
             "a timeline that arrived early is drawn once the row has a precision"
         );
     }

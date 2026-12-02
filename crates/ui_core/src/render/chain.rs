@@ -9,7 +9,6 @@ use crate::{
 
 pub(crate) const MAX_CHAIN_DEPTH: u8 = 16;
 
-#[cfg(test)]
 pub(crate) const MAX_CLIP_DEPTH: u8 = 8;
 
 pub(crate) const CLIP_FLAG_ROUNDED: u8 = 1 << 0;
@@ -199,6 +198,7 @@ pub(crate) struct ScrollSlot {
 pub(crate) struct ChainOwn {
     pub transform: Option<TransformNode>,
     pub clip: Option<ClipNode>,
+    pub clear_clip: bool,
     pub effect: Option<EffectId>,
     pub scroll: Option<ScrollSlot>,
 }
@@ -239,6 +239,10 @@ pub(crate) struct Palettes {
     transforms: Arc<[[f32; 2]]>,
     device_transforms: Arc<[[f32; 4]]>,
     clips: Arc<[ClipItem]>,
+    clip_nodes: Arc<[ClipNode]>,
+    clip_generations: Arc<[u32]>,
+    chains: Arc<[Chain]>,
+    chain_generations: Arc<[u32]>,
     effects: Arc<[EffectAlpha]>,
     alpha: Arc<[f32]>,
     layers: Arc<[u32]>,
@@ -252,6 +256,10 @@ impl Default for Palettes {
             transforms: Arc::from([]),
             device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0]]),
             clips: Arc::from([]),
+            clip_nodes: Arc::from([]),
+            clip_generations: Arc::from([]),
+            chains: Arc::from([]),
+            chain_generations: Arc::from([]),
             effects: Arc::from([]),
             alpha: Arc::from([]),
             layers: Arc::from([]),
@@ -317,6 +325,28 @@ impl Palettes {
             .unwrap_or(ClipItem::UNBOUNDED)
     }
 
+    pub(crate) fn clip_node(&self, id: ClipId) -> Option<ClipNode> {
+        if id.is_none() {
+            return None;
+        }
+        let index = id.index() as usize;
+        if self.clip_generations.get(index).copied() != Some(id.generation()) {
+            return None;
+        }
+        self.clip_nodes.get(index).copied()
+    }
+
+    pub(crate) fn chain(&self, id: ChainId) -> Option<Chain> {
+        if id == ChainId::NONE {
+            return None;
+        }
+        let index = id.index() as usize;
+        if self.chain_generations.get(index).copied() != Some(id.generation()) {
+            return None;
+        }
+        self.chains.get(index).copied()
+    }
+
     #[cfg(test)]
     pub(crate) fn effect(&self, id: EffectId) -> EffectAlpha {
         if id.is_none() {
@@ -355,6 +385,10 @@ impl Palettes {
             transforms: Arc::from(Vec::new()),
             device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0]]),
             clips: Arc::from(Vec::new()),
+            clip_nodes: Arc::from(Vec::new()),
+            clip_generations: Arc::from(Vec::new()),
+            chains: Arc::from(Vec::new()),
+            chain_generations: Arc::from(Vec::new()),
             effects: content_alpha
                 .iter()
                 .map(|alpha| EffectAlpha {
@@ -944,6 +978,23 @@ impl ChainStore {
             .map(|node| node.parent)
     }
 
+    pub(crate) fn clip_node_value(&self, id: ClipId) -> Option<&ClipNode> {
+        self.clips.get(id.index(), id.generation())
+    }
+
+    pub(crate) fn clip_depth(&self, id: ClipId) -> u8 {
+        let mut depth = 0u8;
+        let mut cursor = id;
+        while depth < MAX_CHAIN_DEPTH {
+            let Some(node) = self.clip_node_value(cursor) else {
+                break;
+            };
+            depth = depth.saturating_add(1);
+            cursor = node.parent;
+        }
+        depth
+    }
+
     pub(crate) fn set_effect_content(
         &mut self,
         id: EffectId,
@@ -969,6 +1020,11 @@ impl ChainStore {
 
     pub(crate) fn chain_value(&self, id: ChainId) -> Option<&Chain> {
         self.chains.get(id.index(), id.generation())
+    }
+
+    pub(crate) fn chain_clip(&self, id: ChainId) -> ClipId {
+        self.chain_value(id)
+            .map_or(ClipId::NONE, |chain| chain.clip)
     }
 
     pub(crate) fn chain_effect(&self, id: ChainId) -> EffectId {
@@ -1214,9 +1270,12 @@ impl ChainStore {
         let transform = own
             .transform
             .map_or(parent.transform, |node| self.intern_transform_owned(node));
-        let clip = own
-            .clip
-            .map_or(parent.clip, |node| self.intern_clip_owned(node));
+        let clip = if own.clear_clip {
+            ClipId::NONE
+        } else {
+            own.clip
+                .map_or(parent.clip, |node| self.intern_clip_owned(node))
+        };
         let scroll = own
             .scroll
             .map_or(parent.scroll, |slot| self.intern_scroll_owned(slot));
@@ -1342,6 +1401,25 @@ impl ChainStore {
         for index in 0..self.clips.slots.len() {
             palette_clips.push(self.compose_clip(index as u32, scale));
         }
+        let clip_slots = self.clips.slots.len();
+        let mut clip_nodes: Vec<ClipNode> = Vec::with_capacity(clip_slots);
+        let mut clip_generations: Vec<u32> = Vec::with_capacity(clip_slots);
+        for index in 0..clip_slots {
+            clip_nodes.push(self.clips.live(index as u32).unwrap_or(ClipNode {
+                parent: ClipId::NONE,
+                rect: LogicalRect::default(),
+                corner_radius: [0.0; 4],
+                flags: 0,
+            }));
+            clip_generations.push(self.clips.generations[index]);
+        }
+        let chain_slots = self.chains.slots.len();
+        let mut chains: Vec<Chain> = Vec::with_capacity(chain_slots);
+        let mut chain_generations: Vec<u32> = Vec::with_capacity(chain_slots);
+        for index in 0..chain_slots {
+            chains.push(self.chains.live(index as u32).unwrap_or(Chain::IDENTITY));
+            chain_generations.push(self.chains.generations[index]);
+        }
         let effects = self.effects.live_count();
         let mut palette_effects: Vec<EffectAlpha> = Vec::with_capacity(effects);
         let mut palette_alpha: Vec<f32> = Vec::with_capacity(effects);
@@ -1360,6 +1438,10 @@ impl ChainStore {
             &palette_scales,
         ));
         self.palettes.clips = Arc::from(palette_clips);
+        self.palettes.clip_nodes = Arc::from(clip_nodes);
+        self.palettes.clip_generations = Arc::from(clip_generations);
+        self.palettes.chains = Arc::from(chains);
+        self.palettes.chain_generations = Arc::from(chain_generations);
         self.palettes.effects = Arc::from(palette_effects);
         self.palettes.alpha = Arc::from(palette_alpha);
         self.palettes.layers = Arc::from(palette_layers);
@@ -1582,6 +1664,7 @@ mod tests {
             transform: Some(translate(TransformId::NONE, 1.0, 2.0)),
             clip: None,
             scroll: Some(scroll(-8.0)),
+            ..ChainOwn::default()
         };
         let first = store.extend_chain(ChainId::NONE, own);
         let second = store.extend_chain(ChainId::NONE, own);
@@ -1605,6 +1688,7 @@ mod tests {
                     [0.0; 4],
                 )),
                 scroll: Some(scroll(0.0)),
+                ..ChainOwn::default()
             },
         );
         assert_ne!(chain, ChainId::NONE);
@@ -1889,6 +1973,89 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_clip_drops_the_inherited_clip() {
+        let mut store = ChainStore::new();
+        let parent = clip_chain(
+            &mut store,
+            LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
+            [0.0; 4],
+        );
+        let parent_clip = store.chain_clip(parent);
+        assert!(!parent_clip.is_none(), "父链携带 clip");
+        let child = store.extend_chain(
+            parent,
+            ChainOwn {
+                clear_clip: true,
+                transform: Some(translate(TransformId::NONE, 2.0, 0.0)),
+                ..ChainOwn::default()
+            },
+        );
+        assert_ne!(child, ChainId::NONE);
+        assert_eq!(
+            store.chain_clip(child),
+            ClipId::NONE,
+            "clear_clip 清掉父链继承的 clip"
+        );
+        assert_eq!(store.clip_count(), 1, "父链仍持有自己的 clip");
+        assert_eq!(
+            store.chain_clip(parent),
+            parent_clip,
+            "父链的 clip 不受子链 clear_clip 影响"
+        );
+    }
+
+    #[test]
+    fn chain_clip_reads_the_chain_and_defaults_to_none() {
+        let mut store = ChainStore::new();
+        let chain = clip_chain(
+            &mut store,
+            LogicalRect::new(px(3.0), px(4.0), px(5.0), px(6.0)),
+            [0.0; 4],
+        );
+        let clip = store.chain_value(chain).expect("chain").clip;
+        assert_eq!(store.chain_clip(chain), clip);
+        assert_eq!(store.chain_clip(ChainId::NONE), ClipId::NONE);
+        assert_eq!(
+            store.chain_clip(ChainId::new(chain.index(), chain.generation() + 1)),
+            ClipId::NONE,
+            "generation 陈旧的 chain 读出 NONE"
+        );
+    }
+
+    #[test]
+    fn the_published_palettes_reject_stale_generations() {
+        let mut store = ChainStore::new();
+        let chain = clip_chain(
+            &mut store,
+            LogicalRect::new(px(1.0), px(2.0), px(8.0), px(8.0)),
+            [4.0; 4],
+        );
+        let value = *store.chain_value(chain).expect("chain");
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let palettes = store.palettes();
+        assert_eq!(palettes.chain(chain), Some(value));
+        assert_eq!(
+            palettes.chain(ChainId::new(chain.index(), chain.generation() + 1)),
+            None,
+            "generation 不匹配的 chain 读出 None"
+        );
+        assert_eq!(palettes.chain(ChainId::NONE), None);
+        let node = palettes.clip_node(value.clip).expect("clip node");
+        assert_eq!(
+            node.rect,
+            LogicalRect::new(px(1.0), px(2.0), px(8.0), px(8.0))
+        );
+        assert_eq!(node.corner_radius, [4.0; 4]);
+        assert!(
+            palettes
+                .clip_node(ClipId::new(value.clip.index(), value.clip.generation() + 1))
+                .is_none(),
+            "generation 不匹配的 clip 读出 None"
+        );
+        assert!(palettes.clip_node(ClipId::NONE).is_none());
+    }
+
+    #[test]
     fn the_palette_delta_snapshot_covers_every_entry() {
         let mut store = ChainStore::new();
         let _ = store.extend_chain(
@@ -1902,6 +2069,7 @@ mod tests {
                     [0.0; 4],
                 )),
                 scroll: None,
+                ..ChainOwn::default()
             },
         );
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
@@ -1948,6 +2116,7 @@ mod tests {
                     [0.0; 4],
                 )),
                 scroll: Some(scroll(0.0)),
+                ..ChainOwn::default()
             },
         );
         let _ = store.extend_chain(

@@ -1192,7 +1192,6 @@ mod tests {
             canvas::Canvas,
             color::Color,
             instance::{FrameOp, GpuGlyphRun},
-            primitive::ClipRect,
             style::{Clip, PaintSpec},
         },
         test_support::app::TestApp,
@@ -1700,14 +1699,17 @@ mod tests {
             LogicalRect::new(px(8.0), px(8.0), px(160.0), px(100.0)),
         );
         let local = LogicalRect::new(px(0.0), px(0.0), px(120.0), px(64.0));
-        let mut canvas = Canvas::new(local);
-        assert!(
-            canvas.push_clip(ClipRect {
-                rect: local,
-                corner_radius: [px(18.0); 4],
-            }),
-            "圆角 clip 必须落在 MAX_CLIP_DEPTH 预算内"
+        let container = super::style_node(
+            app,
+            outer,
+            "ab.rounded_clip.container",
+            super::abs_style(
+                LogicalRect::new(px(16.0), px(16.0), px(120.0), px(64.0)),
+                Clip::Rounded([px(18.0); 4]),
+            ),
+            PaintSpec::default(),
         );
+        let mut canvas = Canvas::new(local);
         assert!(
             canvas.push_text(
                 TextContent::new("rounded clip glyph run 45", ab_text_style()),
@@ -1715,13 +1717,12 @@ mod tests {
             ),
             "canvas 文本不得为空"
         );
-        assert!(canvas.pop_clip(), "圆角 clip 必须成对弹出");
         NodeBuilder::canvas(canvas)
-            .layout_override(LogicalRect::new(px(16.0), px(16.0), px(120.0), px(64.0)))
+            .layout_override(local)
             .id("ab.rounded_clip.canvas")
             .build(
                 app.app_mut().window_mut(window).expect("window").tree_mut(),
-                outer,
+                container,
             )
             .expect("rounded clip canvas");
     }
@@ -1830,12 +1831,12 @@ mod tests {
                 AbClipScene::Rounded => {
                     assert_eq!(
                         clip_depth, 1,
-                        "矩形容器被圆角项包含/直边切割时预合成为单条 ClipItem"
+                        "圆角裁剪节点的链项被包含它的 Bounds 父项预合成为单条 ClipItem"
                     );
                     assert_eq!(
                         header.clip_rect,
                         [24.0, 24.0, 120.0, 64.0],
-                        "圆角 clip 的 run 头 clip_rect 必须收紧到 canvas 矩形"
+                        "圆角 clip 的 run 头 clip_rect 必须收紧到裁剪容器矩形"
                     );
                 }
                 AbClipScene::Scroll => {

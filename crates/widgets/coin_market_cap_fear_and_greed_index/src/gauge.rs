@@ -9,7 +9,7 @@ use ui_core::{
         canvas::Canvas,
         color::Color,
         geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
-        primitive::{ClipRect, Path, Quad, QuadPaint},
+        primitive::{Path, Quad, QuadPaint},
         style::StylePatch,
     },
     text::{TextContent, TextStylePatch},
@@ -289,19 +289,28 @@ impl Gauge {
         parent: NodeId,
     ) -> Result<NodeId, EngineError> {
         let theme = cx.theme().clone();
-        let style = ui_core::paint::style_builder::StyleBuilder::new()
-            .flex_1()
-            .min_width_0()
-            .min_height_0()
-            .build();
+        let clip = NodeBuilder::boxed()
+            .style(
+                ui_core::paint::style_builder::StyleBuilder::new()
+                    .flex_1()
+                    .min_width_0()
+                    .min_height_0()
+                    .overflow_hidden()
+                    .build(),
+            )
+            .build(cx.tree_mut(), parent)?;
         let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(GAUGE_SELECTOR)
-            .style(style)
+            .style(
+                ui_core::paint::style_builder::StyleBuilder::new()
+                    .size_full()
+                    .build(),
+            )
             .bind_style(move |read| {
                 let _ = theme.appearance(read);
                 StylePatch::default()
             })
-            .build(cx.tree_mut(), parent)?;
+            .build(cx.tree_mut(), clip)?;
         self.node = Some(node);
 
         Ok(node)
@@ -337,10 +346,6 @@ impl Gauge {
         let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
         let geometry = GaugeGeometry::compute(bounds);
         let mut canvas = Canvas::new(bounds);
-        let _ = canvas.push_clip(ClipRect {
-            rect: bounds,
-            corner_radius: [px(0.0); 4],
-        });
         let mut bands = Vec::with_capacity(SEGMENT_COUNT);
         if let Some(geometry) = &geometry {
             for index in 0..SEGMENT_COUNT {
@@ -380,7 +385,6 @@ impl Gauge {
         let level_measured = cx.app_mut().measure_text(&level_content, None);
         let _ = canvas.push_text(score_content, text_origin(score_box, score_measured));
         let _ = canvas.push_text(level_content, text_origin(level_box, level_measured));
-        let _ = canvas.pop_clip();
 
         if let Err(error) = cx.set_canvas(node, canvas) {
             return Err(abandon_frame(cx.app_mut(), bands, error));

@@ -5,7 +5,7 @@ use super::{LayoutBox, MaxSize, Node, NodeKind, NodeSpec, NodeTree};
 use crate::{
     a11y::A11yRole,
     error::EngineError,
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
     node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::SignalId},
     paint::{
         color::Color,
@@ -335,7 +335,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         );
         tree.set_popup_pointer_transparent(node, true);
         tree.set_paint_scale(node, 0.95, LogicalPoint::new(px(3.0), px(4.0)));
-        tree.set_clip_key(node, (1, None));
         tree.set_scroll_slot(node, 3);
         tree.set_interaction_subscription(
             node,
@@ -377,7 +376,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
     let sparse_entries = tree.text_slots.iter().flatten().count()
         + tree.editable_slots.iter().flatten().count()
         + tree.debug_ids.iter().flatten().count()
-        + tree.clip_keys.iter().flatten().count()
         + tree.baked_screen_bounds.iter().flatten().count()
         + tree.painted_extents.iter().flatten().count()
         + tree.popup_transforms.iter().flatten().count()
@@ -429,7 +427,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         ("text_slots", tree.text_slots.capacity()),
         ("editable_slots", tree.editable_slots.capacity()),
         ("debug_ids", tree.debug_ids.capacity()),
-        ("clip_keys", tree.clip_keys.capacity()),
         ("baked_screen_bounds", tree.baked_screen_bounds.capacity()),
         ("painted_extents", tree.painted_extents.capacity()),
         ("popup_transforms", tree.popup_transforms.capacity()),
@@ -1534,18 +1531,59 @@ fn debug_id_roundtrip_and_slot_reuse() {
 }
 
 #[test]
-fn clip_key_roundtrip_and_clear() {
+fn paint_state_reports_the_node_clip_in_screen_space() {
     let mut tree = NodeTree::new();
     let root = tree.root();
-    let child = boxed(&mut tree, root);
-    assert_eq!(tree.clip_key(child), None);
-    let covering = crate::math::DevicePixelRatio::new(1.0)
-        .expect("scale")
-        .to_covering_device_rect(LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)));
-    tree.set_clip_key(child, (1, Some(covering)));
-    assert_eq!(tree.clip_key(child), Some((1, Some(covering))));
-    tree.clear_clip_key(child);
-    assert_eq!(tree.clip_key(child), None);
+    let plain = boxed(&mut tree, root);
+    let mut bounded_style = fixed_style(40.0, 30.0);
+    bounded_style.clip = Clip::Bounds;
+    let bounded = NodeBuilder::boxed()
+        .style(bounded_style)
+        .build(&mut tree, root)
+        .expect("挂载成功");
+    let radii = [px(3.0), px(4.0), px(5.0), px(6.0)];
+    let mut rounded_style = fixed_style(40.0, 30.0);
+    rounded_style.clip = Clip::Rounded(radii);
+    let rounded = NodeBuilder::boxed()
+        .style(rounded_style)
+        .build(&mut tree, root)
+        .expect("挂载成功");
+    layout_to(&mut tree, 200.0, 200.0);
+
+    let screen_offset = LogicalPoint::new(px(5.0), px(7.0));
+    let state = |node: NodeId| {
+        tree.paint_state(
+            node.into(),
+            screen_offset,
+            LogicalPoint::ZERO,
+            1.0,
+            (1.0, LogicalPoint::ZERO),
+        )
+        .expect("paint state")
+    };
+    let expected_clip = |node: NodeId| {
+        let layout = tree.get(node).expect("存在").layout();
+        layout
+            .bounds
+            .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
+            .inset(layout.border)
+    };
+
+    assert!(state(plain).clip.is_none(), "Clip::None 不产生 clip");
+    let (rect, corner_radius) = state(bounded).clip.expect("Bounds 必须产生 clip");
+    assert_eq!(
+        rect,
+        expected_clip(bounded),
+        "clip 以屏幕坐标表达并扣掉 border"
+    );
+    assert_eq!(corner_radius, [LogicalPx::ZERO; 4], "Bounds 的半径全为 0");
+    let (rect, corner_radius) = state(rounded).clip.expect("Rounded 必须产生 clip");
+    assert_eq!(
+        rect,
+        expected_clip(rounded),
+        "Rounded 与 Bounds 的矩形口径一致"
+    );
+    assert_eq!(corner_radius, radii, "Rounded 带自身半径");
 }
 
 #[test]
@@ -1972,7 +2010,6 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
     let node = boxed(&mut tree, root);
     let pivot = LogicalPoint::new(px(10.0), px(20.0));
     tree.set_reusable(node);
-    tree.set_clip_key(node, (0, None));
     tree.set_chunk_offset(node, LogicalPoint::ZERO);
     tree.set_paint_scale(node, 0.98, pivot);
     let state = tree
@@ -1980,8 +2017,6 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
             node.into(),
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
-            (0, None),
-            0,
             1.0,
             (0.98, pivot),
         )
@@ -1992,8 +2027,6 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
             node.into(),
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
-            (0, None),
-            0,
             1.0,
             (0.98, LogicalPoint::new(px(11.0), px(20.0))),
         )
@@ -2007,8 +2040,6 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
             node.into(),
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
-            (0, None),
-            0,
             1.0,
             (1.0, LogicalPoint::ZERO),
         )

@@ -4,17 +4,17 @@ use ui_core::{
     app::App,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     paint::{
-        canvas::Canvas,
+        canvas::{Canvas, CanvasText},
         color::Color,
         geometry::{GeometryDesc, GeometryPipeline, IndexType, Topology},
-        primitive::{Border, ClipRect, GeometryDraw, Quad, QuadPaint},
+        primitive::{Border, GeometryDraw, Quad, QuadPaint},
     },
     text::TextStylePatch,
 };
 use ui_kit::theme::{resolved::Theme, role::Role};
 
 use super::{
-    canvas::{PreparedChart, SeriesMeshes},
+    canvas::PreparedChart,
     geometry::{RectExt, ScreenPoint, y_for_percent, y_for_series},
     hover::{
         HoveredSample, LABEL_COLLISION_GAP, LABEL_GAP, LABEL_HEIGHT, dot_bounds, hover_point,
@@ -25,6 +25,7 @@ use super::{
         TIME_LABEL_FONT_SIZE, format_hover_time, format_percent_one_decimal, label_style,
     },
 };
+use crate::model::MAX_LINES;
 
 pub(crate) const SERIES_STROKE_WIDTH: LogicalPx = LogicalPx::new(1.75);
 pub(crate) const SERIES_HALO_WIDTH: LogicalPx = LogicalPx::new(2.0);
@@ -76,6 +77,63 @@ const ENDPOINT_MASK_VERTICAL: LogicalPx = PULSE_MAX_RADIUS;
 const TIME_LABEL_TOP_INSET: LogicalPx = LogicalPx::new(1.0);
 const TIME_LABEL_LINE_HEIGHT: LogicalPx = LogicalPx::new(16.0);
 
+const FIXED_SEGMENTS: usize = 8;
+
+pub(crate) const SEGMENT_COUNT: usize = FIXED_SEGMENTS + 3 * MAX_LINES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChartSegment {
+    GridPlot,
+    GridBounds,
+    AxisLabels,
+    SeriesHalo(usize),
+    SeriesFadeRight(usize),
+    SeriesFadeLeft(usize),
+    Crosshair,
+    HoverDots,
+    LabelColumn,
+    HoverTime,
+    Endpoints,
+}
+
+impl ChartSegment {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        let series = (0..MAX_LINES).flat_map(|index| {
+            [
+                Self::SeriesHalo(index),
+                Self::SeriesFadeRight(index),
+                Self::SeriesFadeLeft(index),
+            ]
+        });
+        [Self::GridPlot, Self::GridBounds, Self::AxisLabels]
+            .into_iter()
+            .chain(series)
+            .chain([
+                Self::Crosshair,
+                Self::HoverDots,
+                Self::LabelColumn,
+                Self::HoverTime,
+                Self::Endpoints,
+            ])
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::GridPlot => 0,
+            Self::GridBounds => 1,
+            Self::AxisLabels => 2,
+            Self::SeriesHalo(index) => 3 + index * 3,
+            Self::SeriesFadeRight(index) => 4 + index * 3,
+            Self::SeriesFadeLeft(index) => 5 + index * 3,
+            Self::Crosshair => 3 + 3 * MAX_LINES,
+            Self::HoverDots => 4 + 3 * MAX_LINES,
+            Self::LabelColumn => 5 + 3 * MAX_LINES,
+            Self::HoverTime => 6 + 3 * MAX_LINES,
+            Self::Endpoints => 7 + 3 * MAX_LINES,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChartColors {
     palette: [Color; 6],
@@ -116,38 +174,152 @@ impl ChartColors {
     }
 }
 
+pub(crate) fn segment_clip(
+    segment: ChartSegment,
+    layout: super::geometry::ChartLayout,
+    hovered: Option<HoveredSample>,
+) -> LogicalRect {
+    match segment {
+        ChartSegment::GridPlot | ChartSegment::SeriesHalo(_) => layout.plot,
+        ChartSegment::SeriesFadeRight(_) => {
+            hovered.map_or(layout.plot, |hovered| fade_masks(layout.plot, hovered.x).1)
+        }
+        ChartSegment::SeriesFadeLeft(_) => {
+            hovered.map_or(layout.plot, |hovered| fade_masks(layout.plot, hovered.x).0)
+        }
+        ChartSegment::HoverDots => dot_mask(layout.plot),
+        ChartSegment::Endpoints => endpoint_mask(layout.plot),
+        ChartSegment::GridBounds
+        | ChartSegment::AxisLabels
+        | ChartSegment::Crosshair
+        | ChartSegment::LabelColumn
+        | ChartSegment::HoverTime => layout.bounds,
+    }
+}
+
 pub(crate) fn paint(
     app: &mut App,
     text: &mut ChartTextCache,
     translate: &Translate,
     prepared: &PreparedChart,
-    meshes: &[SeriesMeshes],
+    meshes: &[super::canvas::SeriesMeshes],
     colors: &ChartColors,
     hovered: Option<HoveredSample>,
     pulse_phase: Option<f32>,
-) -> Canvas {
+) -> Vec<(ChartSegment, Canvas)> {
     let layout = prepared.layout;
-    if prepared.domain.is_none()
-        || layout.plot.size.width <= px(0.0)
-        || layout.plot.size.height <= px(0.0)
-    {
-        return Canvas::new(layout.bounds);
-    }
+    let drawable = prepared.domain.is_some()
+        && layout.plot.size.width > px(0.0)
+        && layout.plot.size.height > px(0.0);
     let mut context = PaintContext {
         app,
         translate,
         text,
         colors,
     };
-    let mut canvas = Canvas::new(layout.bounds);
-    paint_grid(&mut canvas, prepared, colors);
-    paint_axis_labels(&mut canvas, prepared, &mut context);
-    paint_series(&mut canvas, prepared, meshes, hovered, &mut context);
-    if let Some(hovered) = hovered {
-        paint_hover(&mut canvas, prepared, hovered, &mut context);
+    let mut segments = Vec::with_capacity(SEGMENT_COUNT);
+    for segment in ChartSegment::all() {
+        let clip = segment_clip(segment, layout, hovered);
+        let local = LogicalRect::from_origin_size(LogicalPoint::ZERO, clip.size);
+        let mut canvas = Canvas::new(local);
+        if drawable {
+            match segment {
+                ChartSegment::GridPlot => paint_grid_plot(&mut canvas, prepared, colors),
+                ChartSegment::GridBounds => paint_grid_bounds(&mut canvas, prepared, colors),
+                ChartSegment::AxisLabels => paint_axis_labels(&mut canvas, prepared, &mut context),
+                ChartSegment::SeriesHalo(index) => {
+                    paint_series_halo(&mut canvas, prepared, meshes, hovered, index, &mut context);
+                }
+                ChartSegment::SeriesFadeRight(index) => paint_series_fade(
+                    &mut canvas,
+                    prepared,
+                    meshes,
+                    hovered,
+                    index,
+                    SERIES_FADE_ALPHA,
+                    &mut context,
+                ),
+                ChartSegment::SeriesFadeLeft(index) => paint_series_fade(
+                    &mut canvas,
+                    prepared,
+                    meshes,
+                    hovered,
+                    index,
+                    1.0,
+                    &mut context,
+                ),
+                ChartSegment::Crosshair => {
+                    if let Some(hovered) = hovered {
+                        paint_crosshair(&mut canvas, prepared, hovered, &mut context);
+                    }
+                }
+                ChartSegment::HoverDots => {
+                    if let Some(hovered) = hovered {
+                        paint_hover_dots(&mut canvas, prepared, hovered, &mut context);
+                    }
+                }
+                ChartSegment::LabelColumn => {
+                    if let Some(hovered) = hovered {
+                        paint_label_column(&mut canvas, prepared, hovered, &mut context);
+                    }
+                }
+                ChartSegment::HoverTime => {
+                    if let Some(hovered) = hovered {
+                        paint_hover_time(&mut canvas, prepared, hovered, &mut context);
+                    }
+                }
+                ChartSegment::Endpoints => {
+                    paint_endpoints(&mut canvas, prepared, hovered, pulse_phase, &mut context);
+                }
+            }
+        }
+        segments.push((segment, shift_canvas(canvas, clip.origin)));
     }
-    paint_endpoints(&mut canvas, prepared, hovered, pulse_phase, &mut context);
-    canvas
+    segments
+}
+
+fn shift_canvas(canvas: Canvas, origin: LogicalPoint) -> Canvas {
+    let delta = LogicalPoint::new(-origin.x, -origin.y);
+    let mut shifted = Canvas::new(canvas.bounds());
+    for primitive in canvas.primitives() {
+        match primitive {
+            ui_core::paint::primitive::Primitive::Quad(quad) => {
+                let mut quad = quad.clone();
+                quad.bounds = quad.bounds.translate(delta);
+                shifted.push_quad(quad);
+            }
+            ui_core::paint::primitive::Primitive::Text(text) => {
+                let shifted_text = CanvasText {
+                    content: text.content.clone(),
+                    origin: text.origin + delta,
+                };
+                let _ = shifted.push_text(shifted_text.content, shifted_text.origin);
+            }
+            ui_core::paint::primitive::Primitive::Geometry(draw) => {
+                let mut draw = draw.clone();
+                draw.transform = draw.transform.then(Transform::translate(delta.x, delta.y));
+                shifted.push_geometry(draw);
+            }
+            ui_core::paint::primitive::Primitive::Image(image) => {
+                let mut image = *image;
+                image.bounds = image.bounds.translate(delta);
+                shifted.push_image(image);
+            }
+            ui_core::paint::primitive::Primitive::Path(path) => {
+                let mut path = *path;
+                path.bounds = path.bounds.translate(delta);
+                shifted.push_path(path);
+            }
+            ui_core::paint::primitive::Primitive::Shadow(shadow) => {
+                let mut shadow = *shadow;
+                shadow.rect = shadow.rect.translate(delta);
+                shifted.push_shadow(shadow);
+            }
+            ui_core::paint::primitive::Primitive::GlyphRun(_)
+            | ui_core::paint::primitive::Primitive::Canvas(_) => {}
+        }
+    }
+    shifted
 }
 
 struct PaintContext<'a> {
@@ -188,10 +360,9 @@ impl PaintContext<'_> {
     }
 }
 
-fn paint_grid(canvas: &mut Canvas, prepared: &PreparedChart, colors: &ChartColors) {
+fn paint_grid_plot(canvas: &mut Canvas, prepared: &PreparedChart, colors: &ChartColors) {
     let layout = prepared.layout;
     let plot_right = layout.plot.right();
-    push_clip(canvas, layout.plot);
     for tick in &prepared.axis.ticks {
         let y = y_for_percent(*tick, &prepared.axis, layout.plot);
         let mut x = layout.plot.origin.x;
@@ -201,9 +372,11 @@ fn paint_grid(canvas: &mut Canvas, prepared: &PreparedChart, colors: &ChartColor
             x += GRID_PERIOD;
         }
     }
-    pop_clip(canvas);
+}
+
+fn paint_grid_bounds(canvas: &mut Canvas, prepared: &PreparedChart, colors: &ChartColors) {
+    let layout = prepared.layout;
     let bounds_bottom = layout.bounds.bottom();
-    push_clip(canvas, layout.bounds);
     for tick in prepared.time_ticks.iter() {
         let mut y = layout.plot.origin.y;
         while y < bounds_bottom {
@@ -216,7 +389,6 @@ fn paint_grid(canvas: &mut Canvas, prepared: &PreparedChart, colors: &ChartColor
             y += GRID_PERIOD;
         }
     }
-    pop_clip(canvas);
 }
 
 fn paint_axis_labels(
@@ -250,53 +422,71 @@ fn paint_axis_labels(
     }
 }
 
-fn paint_series(
+fn paint_series_halo(
     canvas: &mut Canvas,
     prepared: &PreparedChart,
-    meshes: &[SeriesMeshes],
+    meshes: &[super::canvas::SeriesMeshes],
     hovered: Option<HoveredSample>,
+    index: usize,
     context: &mut PaintContext<'_>,
 ) {
-    let layout = prepared.layout;
-    push_clip(canvas, layout.plot);
-    for (index, series) in prepared.series.iter().enumerate() {
-        let Some(mesh) = meshes.get(index) else {
-            continue;
-        };
-        if series.screen.len() < 2 {
-            continue;
-        }
-        let color = context.colors.series(series.color);
-        if let Some(halo) = mesh.halo {
-            canvas.push_geometry(GeometryDraw::full(
-                halo,
-                Transform::IDENTITY,
-                context.colors.halo,
-            ));
-        }
-        let Some(line) = mesh.line else {
-            continue;
-        };
-        match hovered {
-            Some(hovered) => {
-                let (left, right) = fade_masks(layout.plot, hovered.x);
-                push_clip(canvas, right);
-                canvas.push_geometry(GeometryDraw::full(
-                    line,
-                    Transform::IDENTITY,
-                    color.with_opacity(SERIES_FADE_ALPHA),
-                ));
-                pop_clip(canvas);
-                push_clip(canvas, left);
-                canvas.push_geometry(GeometryDraw::full(line, Transform::IDENTITY, color));
-                pop_clip(canvas);
-            }
-            None => {
-                canvas.push_geometry(GeometryDraw::full(line, Transform::IDENTITY, color));
-            }
-        }
+    let Some(series) = prepared.series.get(index) else {
+        return;
+    };
+    let Some(mesh) = meshes.get(index) else {
+        return;
+    };
+    if series.screen.len() < 2 {
+        return;
     }
-    pop_clip(canvas);
+    if let Some(halo) = mesh.halo {
+        canvas.push_geometry(GeometryDraw::full(
+            halo,
+            Transform::IDENTITY,
+            context.colors.halo,
+        ));
+    }
+    if hovered.is_some() {
+        return;
+    }
+    let Some(line) = mesh.line else {
+        return;
+    };
+    let color = context.colors.series(series.color);
+    canvas.push_geometry(GeometryDraw::full(line, Transform::IDENTITY, color));
+}
+
+fn paint_series_fade(
+    canvas: &mut Canvas,
+    prepared: &PreparedChart,
+    meshes: &[super::canvas::SeriesMeshes],
+    hovered: Option<HoveredSample>,
+    index: usize,
+    alpha: f32,
+    context: &mut PaintContext<'_>,
+) {
+    if hovered.is_none() {
+        return;
+    }
+    let Some(series) = prepared.series.get(index) else {
+        return;
+    };
+    let Some(mesh) = meshes.get(index) else {
+        return;
+    };
+    if series.screen.len() < 2 {
+        return;
+    }
+    let Some(line) = mesh.line else {
+        return;
+    };
+    let color = context.colors.series(series.color);
+    let color = if alpha >= 1.0 {
+        color
+    } else {
+        color.with_opacity(alpha)
+    };
+    canvas.push_geometry(GeometryDraw::full(line, Transform::IDENTITY, color));
 }
 
 fn fade_masks(plot: LogicalRect, crosshair_x: LogicalPx) -> (LogicalRect, LogicalRect) {
@@ -347,10 +537,8 @@ fn paint_endpoints(
     pulse_phase: Option<f32>,
     context: &mut PaintContext<'_>,
 ) {
-    let layout = prepared.layout;
     let pulse = pulse_phase.and_then(pulse_ring);
     let scale = pulse_phase.map_or(1.0, dot_scale);
-    push_clip(canvas, endpoint_mask(layout.plot));
     for series in prepared.series.iter() {
         let Some(last) = series.last else {
             continue;
@@ -367,7 +555,6 @@ fn paint_endpoints(
         };
         paint_circle(canvas, last, ENDPOINT_RADIUS * scale, dot);
     }
-    pop_clip(canvas);
 }
 
 fn pulse_ring(phase: f32) -> Option<(LogicalPx, f32)> {
@@ -387,14 +574,13 @@ fn dot_scale(phase: f32) -> f32 {
     1.0 + PULSE_DOT_SCALE * triangle
 }
 
-fn paint_hover(
+fn paint_crosshair(
     canvas: &mut Canvas,
     prepared: &PreparedChart,
     hovered: HoveredSample,
     context: &mut PaintContext<'_>,
 ) {
     let layout = prepared.layout;
-    push_clip(canvas, layout.bounds);
     let x = hovered.x - CROSSHAIR_WIDTH / 2.0;
     let top = layout.plot.origin.y - CROSSHAIR_OVERHANG_TOP;
     let height = layout.plot.size.height + CROSSHAIR_OVERHANG_TOP;
@@ -403,8 +589,15 @@ fn paint_hover(
         LogicalRect::new(x, top, CROSSHAIR_WIDTH, height),
         context.colors.crosshair,
     );
-    pop_clip(canvas);
-    push_clip(canvas, dot_mask(layout.plot));
+}
+
+fn paint_hover_dots(
+    canvas: &mut Canvas,
+    prepared: &PreparedChart,
+    hovered: HoveredSample,
+    context: &mut PaintContext<'_>,
+) {
+    let layout = prepared.layout;
     for series in prepared.series.iter() {
         if !series.covers(hovered.timestamp) {
             continue;
@@ -422,9 +615,6 @@ fn paint_hover(
         );
         paint_circle(canvas, center, HOVER_DOT_INNER / 2.0, color);
     }
-    pop_clip(canvas);
-    paint_label_column(canvas, prepared, hovered, context);
-    paint_hover_time(canvas, prepared, hovered, context);
 }
 
 fn paint_label_column(
@@ -464,7 +654,6 @@ fn paint_label_column(
     let side = label_side(hovered.x, widest, layout.plot);
     let anchors: Vec<LogicalPx> = labels.iter().map(|(_, _, _, anchor)| *anchor).collect();
     let tops = label_tops(&anchors, LABEL_HEIGHT, LABEL_COLLISION_GAP, layout.plot);
-    push_clip(canvas, layout.bounds);
     for ((color, text, width, _), top) in labels.iter().zip(tops.iter()) {
         let bounds = LogicalRect::new(
             label_x(hovered.x, *width, side, layout.plot),
@@ -505,7 +694,6 @@ fn paint_label_column(
             &font,
         );
     }
-    pop_clip(canvas);
 }
 
 fn paint_hover_time(
@@ -681,17 +869,6 @@ fn push_quad(canvas: &mut Canvas, bounds: LogicalRect, fill: Color) {
         corner_radius: [px(0.0); 4],
         paint: QuadPaint::Solid { fill, border: None },
     });
-}
-
-fn push_clip(canvas: &mut Canvas, rect: LogicalRect) {
-    let _ = canvas.push_clip(ClipRect {
-        rect,
-        corner_radius: [px(0.0); 4],
-    });
-}
-
-fn pop_clip(canvas: &mut Canvas) {
-    let _ = canvas.pop_clip();
 }
 
 #[cfg(test)]

@@ -1,14 +1,9 @@
 use std::sync::Arc;
 
 use crate::{
-    math::{LogicalPx, LogicalRect},
-    paint::{
-        geometry::GeometryId,
-        primitive::{ClipOp, Primitive},
-    },
+    math::{LogicalPoint, LogicalRect},
+    paint::{geometry::GeometryId, primitive::Primitive},
 };
-
-pub(crate) const MAX_CLIP_DEPTH: u8 = 8;
 
 pub(crate) const CHUNK_RETIRE_FRAMES: u32 = 3;
 
@@ -19,7 +14,6 @@ pub(crate) const CHUNK_TRANSLATE_NONE: u32 = u32::MAX;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PrimitiveBuffer {
     primitives: Vec<Primitive>,
-    clip_depth: u8,
 }
 
 impl PrimitiveBuffer {
@@ -28,50 +22,12 @@ impl PrimitiveBuffer {
     }
 
     pub(crate) fn push(&mut self, primitive: Primitive) {
-        match &primitive {
-            Primitive::Clip(ClipOp::Push(_)) => {
-                self.clip_depth = self.clip_depth.saturating_add(1);
-            }
-            Primitive::Clip(ClipOp::Pop) => {
-                debug_assert!(usize::from(self.clip_depth()) > 0);
-                self.clip_depth = self.clip_depth.saturating_sub(1);
-            }
-            _ => {}
-        }
         self.primitives.push(primitive);
     }
 
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.primitives.clear();
-        self.clip_depth = 0;
-    }
-
-    pub(crate) fn clip_depth(&self) -> u8 {
-        self.clip_depth
-    }
-
-    pub(crate) fn rounded_clip_depth(&self) -> usize {
-        let mut open = 0usize;
-        let mut rounded = 0usize;
-        for primitive in self.primitives.iter().rev() {
-            match primitive {
-                Primitive::Clip(ClipOp::Pop) => open += 1,
-                Primitive::Clip(ClipOp::Push(clip)) => {
-                    if open > 0 {
-                        open -= 1;
-                    } else if clip
-                        .corner_radius
-                        .iter()
-                        .any(|radius| *radius > LogicalPx::ZERO)
-                    {
-                        rounded += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-        rounded
     }
 
     pub(crate) fn primitives(&self) -> &[Primitive] {
@@ -208,6 +164,7 @@ pub struct Chunk {
     pub painted_bounds_local: LogicalRect,
     pub baked_alpha: f32,
     pub flags: u32,
+    pub bake: LogicalPoint,
 }
 
 impl Default for Chunk {
@@ -228,6 +185,7 @@ impl Default for Chunk {
             painted_bounds_local: LogicalRect::default(),
             baked_alpha: 1.0,
             flags: 0,
+            bake: LogicalPoint::ZERO,
         }
     }
 }
@@ -236,7 +194,7 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<ChunkId>() == 8);
     assert!(size_of::<RenderSlot>() == 48);
-    assert!(size_of::<Chunk>() == 112);
+    assert!(size_of::<Chunk>() == 120);
 };
 
 #[derive(Debug)]
@@ -403,6 +361,20 @@ impl ChunkStore {
         if let Some(chunk) = self.get_mut(id) {
             chunk.chain = chain;
         }
+    }
+
+    pub(crate) fn set_bake(&mut self, id: ChunkId, bake: LogicalPoint) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.bake = bake;
+        }
+    }
+
+    pub(crate) fn chunk_bake(&self, id: ChunkId) -> LogicalPoint {
+        self.get(id).map_or(LogicalPoint::ZERO, |chunk| chunk.bake)
+    }
+
+    pub(crate) fn chunk_chain(&self, id: ChunkId) -> ChainId {
+        self.get(id).map_or(ChainId::NONE, |chunk| chunk.chain)
     }
 
     pub(crate) fn set_baked_alpha(&mut self, id: ChunkId, alpha: f32) {
@@ -751,22 +723,15 @@ impl ChunkStore {
 mod tests {
     use std::sync::Arc;
 
-    use super::{ChunkId, ChunkStore, MAX_CLIP_DEPTH, PrimitiveBuffer, RenderSlot};
+    use super::{ChunkId, ChunkStore, PrimitiveBuffer, RenderSlot};
     use crate::{
         math::{LogicalPoint, LogicalRect, px},
         paint::{
             atlas::{AtlasKind, AtlasTile},
             color::Color,
-            primitive::{ClipOp, ClipRect, Image, Primitive, Quad, QuadPaint, Shadow},
+            primitive::{Image, Primitive, Quad, QuadPaint, Shadow},
         },
     };
-
-    fn clip() -> ClipRect {
-        ClipRect {
-            rect: LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
-            corner_radius: [px(0.0); 4],
-        }
-    }
 
     fn quad() -> Primitive {
         Primitive::Quad(Quad {
@@ -818,7 +783,7 @@ mod tests {
 
     #[test]
     fn chunk_and_render_slot_sizes_match_design() {
-        assert_eq!(std::mem::size_of::<super::Chunk>(), 112);
+        assert_eq!(std::mem::size_of::<super::Chunk>(), 120);
         assert_eq!(std::mem::size_of::<RenderSlot>(), 48);
         assert_eq!(std::mem::size_of::<ChunkId>(), 8);
     }
@@ -986,23 +951,13 @@ mod tests {
     }
 
     #[test]
-    fn primitive_buffer_tracks_clip_depth() {
+    fn primitive_buffer_keeps_push_order_and_clears() {
         let mut buffer = PrimitiveBuffer::new();
         buffer.push(quad());
-        buffer.push(Primitive::Clip(ClipOp::Push(clip())));
-        assert_eq!(buffer.clip_depth(), 1);
-        buffer.push(Primitive::Clip(ClipOp::Pop));
-        assert_eq!(buffer.clip_depth(), 0);
-        assert_eq!(buffer.primitives().len(), 3);
+        buffer.push(shadow());
+        assert_eq!(buffer.primitives().len(), 2);
         buffer.clear();
         assert!(buffer.is_empty());
-        assert_eq!(buffer.clip_depth(), 0);
-    }
-
-    #[test]
-    fn max_clip_depth_is_u8_8() {
-        let depth: u8 = MAX_CLIP_DEPTH;
-        assert_eq!(depth, 8);
     }
 
     #[test]

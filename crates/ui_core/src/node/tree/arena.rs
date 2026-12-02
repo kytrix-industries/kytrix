@@ -65,13 +65,11 @@ pub(crate) fn new() -> NodeTree {
         text_slots: vec![None],
         editable_slots: vec![None],
         debug_ids: vec![None],
-        clip_keys: vec![None],
         baked_screen_bounds: vec![None],
         painted_extents: vec![None],
         popup_transforms: vec![None],
         paint_scales: vec![(1.0, LogicalPoint::ZERO)],
         chunk_origins: vec![None],
-        chunk_clip_hashes: vec![0],
         popup_pointer_transparent: vec![false],
         subtree_bounds: vec![LogicalRect::default()],
         a11y_slots: vec![None],
@@ -349,9 +347,6 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.debug_ids.len() < len {
         tree.debug_ids.resize_with(len, || None);
     }
-    if tree.clip_keys.len() < len {
-        tree.clip_keys.resize_with(len, || None);
-    }
     if tree.baked_screen_bounds.len() < len {
         tree.baked_screen_bounds.resize_with(len, || None);
     }
@@ -360,9 +355,6 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if tree.chunk_origins.len() < len {
         tree.chunk_origins.resize_with(len, || None);
-    }
-    if tree.chunk_clip_hashes.len() < len {
-        tree.chunk_clip_hashes.resize(len, 0);
     }
     if tree.popup_transforms.len() < len {
         tree.popup_transforms.resize_with(len, || None);
@@ -415,9 +407,6 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     if let Some(slot) = tree.debug_ids.get_mut(index) {
         *slot = None;
     }
-    if let Some(slot) = tree.clip_keys.get_mut(index) {
-        *slot = None;
-    }
     if let Some(slot) = tree.baked_screen_bounds.get_mut(index) {
         *slot = None;
     }
@@ -432,9 +421,6 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.chunk_origins.get_mut(index) {
         *slot = None;
-    }
-    if let Some(slot) = tree.chunk_clip_hashes.get_mut(index) {
-        *slot = 0;
     }
     if let Some(slot) = tree.popup_pointer_transparent.get_mut(index) {
         *slot = false;

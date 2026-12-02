@@ -4102,7 +4102,7 @@ fn the_shadow_fast_path_is_pixel_identical_to_the_uber_quad() {
 }
 
 #[cfg(feature = "perf-probe")]
-use crate::paint::primitive::{Border, ClipOp, ClipRect};
+use crate::paint::primitive::Border;
 
 #[cfg(feature = "perf-probe")]
 struct ClipSingleItemReset;
@@ -4119,7 +4119,7 @@ impl Drop for ClipSingleItemReset {
 #[cfg(feature = "perf-probe")]
 fn submit_clip_interp_pixels(
     renderer: &mut GpuRenderer,
-    scene: &ChunkStore,
+    scene: &ClipScene,
     frame: u32,
     interp: bool,
 ) -> (crate::render::RenderStats, Vec<u8>) {
@@ -4127,35 +4127,100 @@ fn submit_clip_interp_pixels(
     crate::perf::gate::set_clip_single_item(true);
     crate::perf::gate::set_clip_interp(interp);
     let mut encoder = InstanceEncoder::new();
-    let buffer = encoder
-        .encode(
-            scene,
-            DevicePixelRatio::ONE,
-            resolver(),
-            &crate::paint::geometry_store::GeometryStore::new(),
-        )
-        .expect("encode");
+    let buffer = scene.encode(&mut encoder);
     submit_buffer_pixels(renderer, buffer, frame)
 }
 
 #[cfg(feature = "perf-probe")]
-fn clipped_scene(clip: ClipRect, primitive: Primitive) -> ChunkStore {
-    let mut scene = ChunkStore::empty();
-    let chunk = scene.new_chunk();
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Push(clip))));
-    assert!(scene.push(chunk, primitive));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    scene.set_order(&[chunk]);
-    scene
+struct ClipScene {
+    chunks: ChunkStore,
+    chains: crate::render::chain::ChainStore,
 }
 
 #[cfg(feature = "perf-probe")]
-fn clipped_rounded_scene() -> ChunkStore {
-    clipped_scene(
-        ClipRect {
-            rect: LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
-            corner_radius: [px(0.0); 4],
-        },
+impl ClipScene {
+    fn plain(chunks: ChunkStore) -> Self {
+        Self {
+            chunks,
+            chains: crate::render::chain::ChainStore::new(),
+        }
+    }
+
+    fn clipped(clips: &[(LogicalRect, [crate::math::LogicalPx; 4])], primitive: Primitive) -> Self {
+        Self::clipped_with_padding(clips, primitive, 0)
+    }
+
+    fn clipped_with_padding(
+        clips: &[(LogicalRect, [crate::math::LogicalPx; 4])],
+        primitive: Primitive,
+        pad_chunks: u32,
+    ) -> Self {
+        let mut chunks = ChunkStore::empty();
+        for _ in 0..pad_chunks {
+            let _ = chunks.new_chunk();
+        }
+        let chunk = chunks.new_chunk();
+        assert!(chunks.push(chunk, primitive));
+        chunks.set_order(&[chunk]);
+        let mut chains = crate::render::chain::ChainStore::new();
+        let mut chain = ChainId::NONE;
+        for (rect, corner_radius) in clips {
+            let parent = chains.chain_clip(chain);
+            let node = crate::render::chain::ClipNode {
+                parent,
+                rect: *rect,
+                corner_radius: corner_radius.map(crate::math::LogicalPx::value),
+                flags: 0,
+            };
+            chain = chains.extend_chain(
+                chain,
+                crate::render::chain::ChainOwn {
+                    clip: Some(node),
+                    ..crate::render::chain::ChainOwn::default()
+                },
+            );
+        }
+        chunks.set_chain(chunk, chain);
+        chunks.set_bake(chunk, LogicalPoint::ZERO);
+        assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+        Self { chunks, chains }
+    }
+
+    fn palette(&self) -> Option<std::sync::Arc<Palettes>> {
+        (self.chains.clip_count() > 0).then(|| std::sync::Arc::new(self.chains.palettes().clone()))
+    }
+
+    fn encode<'a>(
+        &self,
+        encoder: &'a mut InstanceEncoder,
+    ) -> &'a crate::paint::instance::InstanceBuffer {
+        encoder.set_palette(self.palette());
+        encoder
+            .encode(
+                &self.chunks,
+                DevicePixelRatio::ONE,
+                resolver(),
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode")
+    }
+}
+
+#[cfg(feature = "perf-probe")]
+fn rounded_clip(
+    rect: LogicalRect,
+    radii: [crate::math::LogicalPx; 4],
+) -> (LogicalRect, [crate::math::LogicalPx; 4]) {
+    (rect, radii)
+}
+
+#[cfg(feature = "perf-probe")]
+fn clipped_rounded_scene() -> ClipScene {
+    ClipScene::clipped(
+        &[rounded_clip(
+            LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
+            [px(0.0); 4],
+        )],
         Primitive::Quad(Quad {
             bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
             corner_radius: [px(6.0); 4],
@@ -4168,12 +4233,12 @@ fn clipped_rounded_scene() -> ChunkStore {
 }
 
 #[cfg(feature = "perf-probe")]
-fn rounded_clip_scene() -> ChunkStore {
-    clipped_scene(
-        ClipRect {
-            rect: LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
-            corner_radius: [px(8.0); 4],
-        },
+fn rounded_clip_scene() -> ClipScene {
+    ClipScene::clipped(
+        &[rounded_clip(
+            LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
+            [px(8.0); 4],
+        )],
         Primitive::Quad(Quad {
             bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
             corner_radius: [px(6.0); 4],
@@ -4186,132 +4251,90 @@ fn rounded_clip_scene() -> ChunkStore {
 }
 
 #[cfg(feature = "perf-probe")]
-fn axis_cut_rounded_clip_scene() -> ChunkStore {
-    let mut scene = ChunkStore::empty();
-    let chunk = scene.new_chunk();
-    assert!(scene.push(
-        chunk,
-        Primitive::Clip(ClipOp::Push(ClipRect {
-            rect: LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
-            corner_radius: [px(10.0); 4],
-        }))
-    ));
-    assert!(scene.push(
-        chunk,
-        Primitive::Clip(ClipOp::Push(ClipRect {
-            rect: LogicalRect::new(px(2.0), px(2.0), px(30.0), px(60.0)),
-            corner_radius: [px(0.0); 4],
-        }))
-    ));
-    assert!(scene.push(
-        chunk,
+fn axis_cut_rounded_clip_scene() -> ClipScene {
+    ClipScene::clipped(
+        &[
+            rounded_clip(
+                LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
+                [px(10.0); 4],
+            ),
+            rounded_clip(
+                LogicalRect::new(px(2.0), px(2.0), px(30.0), px(60.0)),
+                [px(0.0); 4],
+            ),
+        ],
         quad(
             LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
             Color::srgb(0.2, 0.7, 0.4, 1.0),
-        )
-    ));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    scene.set_order(&[chunk]);
-    scene
+        ),
+    )
 }
 
 #[cfg(feature = "perf-probe")]
-fn nested_rounded_clip_scene() -> ChunkStore {
-    let mut scene = ChunkStore::empty();
-    let chunk = scene.new_chunk();
-    for (rect, radius) in [
-        (LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)), 8.0),
-        (LogicalRect::new(px(6.0), px(6.0), px(52.0), px(52.0)), 6.0),
-    ] {
-        assert!(scene.push(
-            chunk,
-            Primitive::Clip(ClipOp::Push(ClipRect {
-                rect,
-                corner_radius: [px(radius); 4],
-            }))
-        ));
-    }
-    assert!(scene.push(
-        chunk,
+fn nested_rounded_clip_scene() -> ClipScene {
+    ClipScene::clipped(
+        &[
+            rounded_clip(
+                LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
+                [px(8.0); 4],
+            ),
+            rounded_clip(
+                LogicalRect::new(px(6.0), px(6.0), px(52.0), px(52.0)),
+                [px(6.0); 4],
+            ),
+        ],
         quad(
             LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
             Color::srgb(0.2, 0.7, 0.4, 1.0),
-        )
-    ));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    scene.set_order(&[chunk]);
-    scene
+        ),
+    )
 }
 
 #[cfg(feature = "perf-probe")]
-fn approximate_clip_scene_at(offset: f32, pad_chunks: u32) -> ChunkStore {
-    let mut scene = ChunkStore::empty();
-    for _ in 0..pad_chunks {
-        let _ = scene.new_chunk();
-    }
-    let chunk = scene.new_chunk();
-    assert!(scene.push(
-        chunk,
-        Primitive::Clip(ClipOp::Push(ClipRect {
-            rect: LogicalRect::new(px(offset), px(offset), px(200.0), px(200.0)),
-            corner_radius: [px(20.0); 4],
-        }))
-    ));
-    assert!(scene.push(
-        chunk,
-        Primitive::Clip(ClipOp::Push(ClipRect {
-            rect: LogicalRect::new(px(offset + 19.0), px(offset + 19.0), px(162.0), px(162.0),),
-            corner_radius: [px(0.0); 4],
-        }))
-    ));
-    assert!(scene.push(
-        chunk,
+fn approximate_clip_scene_at(offset: f32, pad_chunks: u32) -> ClipScene {
+    ClipScene::clipped_with_padding(
+        &[
+            rounded_clip(
+                LogicalRect::new(px(offset), px(offset), px(200.0), px(200.0)),
+                [px(20.0); 4],
+            ),
+            rounded_clip(
+                LogicalRect::new(px(offset + 19.0), px(offset + 19.0), px(162.0), px(162.0)),
+                [px(0.0); 4],
+            ),
+        ],
         quad(
             LogicalRect::new(px(offset), px(offset), px(200.0), px(200.0)),
             Color::srgb(0.2, 0.7, 0.4, 1.0),
-        )
-    ));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    scene.set_order(&[chunk]);
-    scene
+        ),
+        pad_chunks,
+    )
 }
 
 #[cfg(feature = "perf-probe")]
-fn nested_rect_clip_scene() -> ChunkStore {
-    let mut scene = ChunkStore::empty();
-    let chunk = scene.new_chunk();
-    for rect in [
-        LogicalRect::new(px(2.0), px(2.0), px(56.0), px(56.0)),
-        LogicalRect::new(px(6.5), px(6.25), px(48.0), px(40.0)),
-    ] {
-        assert!(scene.push(
-            chunk,
-            Primitive::Clip(ClipOp::Push(ClipRect {
-                rect,
-                corner_radius: [px(0.0); 4],
-            }))
-        ));
-    }
-    assert!(scene.push(
-        chunk,
+fn nested_rect_clip_scene() -> ClipScene {
+    ClipScene::clipped(
+        &[
+            rounded_clip(
+                LogicalRect::new(px(2.0), px(2.0), px(56.0), px(56.0)),
+                [px(0.0); 4],
+            ),
+            rounded_clip(
+                LogicalRect::new(px(6.5), px(6.25), px(48.0), px(40.0)),
+                [px(0.0); 4],
+            ),
+        ],
         quad(
             LogicalRect::new(px(4.0), px(4.0), px(52.0), px(52.0)),
             Color::srgb(0.2, 0.4, 0.8, 0.75),
-        )
-    ));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    scene.set_order(&[chunk]);
-    scene
+        ),
+    )
 }
 
 #[cfg(feature = "perf-probe")]
 fn submit_clip_pixels(
     renderer: &mut GpuRenderer,
-    scene: &ChunkStore,
+    scene: &ClipScene,
     frame: u32,
     precompose: bool,
     single: bool,
@@ -4319,14 +4342,7 @@ fn submit_clip_pixels(
     crate::perf::gate::set_clip_precompose(precompose);
     crate::perf::gate::set_clip_single_item(single);
     let mut encoder = InstanceEncoder::new();
-    let buffer = encoder
-        .encode(
-            scene,
-            DevicePixelRatio::ONE,
-            resolver(),
-            &crate::paint::geometry_store::GeometryStore::new(),
-        )
-        .expect("encode");
+    let buffer = scene.encode(&mut encoder);
     let mut frame_plan = full_plan((64, 64));
     let mut timings = FrameTimings::new();
     let stats = renderer
@@ -4488,8 +4504,9 @@ fn approximate_clip_stats_count_only_live_entries() {
     let store = crate::paint::geometry_store::GeometryStore::new();
     let mut encoder = InstanceEncoder::new();
     let first = approximate_clip_scene_at(0.0, 0);
+    encoder.set_palette(first.palette());
     let buffer = encoder
-        .encode(&first, DevicePixelRatio::ONE, resolver(), &store)
+        .encode(&first.chunks, DevicePixelRatio::ONE, resolver(), &store)
         .expect("encode");
     let mut frame = full_plan((64, 64));
     let mut timings = FrameTimings::new();
@@ -4499,8 +4516,9 @@ fn approximate_clip_stats_count_only_live_entries() {
     assert_eq!(stats.approximate_clips, 1, "首帧有 1 条活近似条目");
 
     let second = approximate_clip_scene_at(4.0, 1);
+    encoder.set_palette(second.palette());
     let buffer = encoder
-        .encode(&second, DevicePixelRatio::ONE, resolver(), &store)
+        .encode(&second.chunks, DevicePixelRatio::ONE, resolver(), &store)
         .expect("re-encode");
     let stale = buffer
         .clips()
@@ -4587,7 +4605,7 @@ fn upload_text_run_atlases(renderer: &mut GpuRenderer) {
 #[cfg(feature = "perf-probe")]
 fn submit_text_run_pixels(
     renderer: &mut GpuRenderer,
-    scene: &ChunkStore,
+    scene: &ClipScene,
     frame: u32,
     interp: bool,
 ) -> (crate::render::RenderStats, Vec<u8>) {
@@ -4595,14 +4613,7 @@ fn submit_text_run_pixels(
     crate::perf::gate::set_clip_single_item(true);
     crate::perf::gate::set_text_run_interp(interp);
     let mut encoder = InstanceEncoder::new();
-    let buffer = encoder
-        .encode(
-            scene,
-            DevicePixelRatio::ONE,
-            resolver(),
-            &crate::paint::geometry_store::GeometryStore::new(),
-        )
-        .expect("encode");
+    let buffer = scene.encode(&mut encoder);
     submit_buffer_pixels(renderer, buffer, frame)
 }
 
@@ -4618,39 +4629,31 @@ fn text_run_diff(interp: &[u8], fallback: &[u8]) -> Vec<(usize, u8, u8)> {
 }
 
 #[cfg(feature = "perf-probe")]
-fn clipped_text_run(glyphs: Vec<PositionedGlyph>, color: Color, radius: f32) -> ChunkStore {
-    clipped_scene(
-        ClipRect {
-            rect: LogicalRect::new(px(4.5), px(3.0), px(44.0), px(36.0)),
-            corner_radius: [px(radius); 4],
-        },
+fn clipped_text_run(glyphs: Vec<PositionedGlyph>, color: Color, radius: f32) -> ClipScene {
+    ClipScene::clipped(
+        &[rounded_clip(
+            LogicalRect::new(px(4.5), px(3.0), px(44.0), px(36.0)),
+            [px(radius); 4],
+        )],
         Primitive::GlyphRun(GlyphRun { color, glyphs }),
     )
 }
 
 #[cfg(feature = "perf-probe")]
-fn clip_baked_text_run(glyphs: Vec<PositionedGlyph>, color: Color) -> ChunkStore {
-    let mut scene = ChunkStore::empty();
-    let chunk = scene.new_chunk();
-    for depth in [0u8, 1u8] {
-        assert!(scene.push(
-            chunk,
-            Primitive::Clip(ClipOp::Push(ClipRect {
-                rect: LogicalRect::new(
-                    px(2.0 + f32::from(depth) * 3.0),
-                    px(2.0 + f32::from(depth) * 2.0),
-                    px(48.0 - f32::from(depth) * 4.0),
-                    px(40.0 - f32::from(depth) * 3.0),
-                ),
-                corner_radius: [px(9.0 + f32::from(depth) * 2.0); 4],
-            })),
-        ));
-    }
-    assert!(scene.push(chunk, Primitive::GlyphRun(GlyphRun { color, glyphs })));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    assert!(scene.push(chunk, Primitive::Clip(ClipOp::Pop)));
-    scene.set_order(&[chunk]);
-    scene
+fn clip_baked_text_run(glyphs: Vec<PositionedGlyph>, color: Color) -> ClipScene {
+    ClipScene::clipped(
+        &[
+            rounded_clip(
+                LogicalRect::new(px(2.0), px(2.0), px(48.0), px(40.0)),
+                [px(9.0); 4],
+            ),
+            rounded_clip(
+                LogicalRect::new(px(5.0), px(4.0), px(44.0), px(37.0)),
+                [px(11.0); 4],
+            ),
+        ],
+        Primitive::GlyphRun(GlyphRun { color, glyphs }),
+    )
 }
 
 #[cfg(feature = "perf-probe")]
@@ -4704,18 +4707,18 @@ fn the_text_run_interp_pso_is_pixel_identical_to_the_quad_run_pso() {
         ),
     ];
     let scenes = [
-        one_chunk_scene(Primitive::GlyphRun(GlyphRun {
+        ClipScene::plain(one_chunk_scene(Primitive::GlyphRun(GlyphRun {
             color: Color::WHITE,
             glyphs: ascii.clone(),
-        })),
-        one_chunk_scene(Primitive::GlyphRun(GlyphRun {
+        }))),
+        ClipScene::plain(one_chunk_scene(Primitive::GlyphRun(GlyphRun {
             color: Color::srgb(0.3, 0.6, 0.9, 0.85),
             glyphs: cjk,
-        })),
-        one_chunk_scene(Primitive::GlyphRun(GlyphRun {
+        }))),
+        ClipScene::plain(one_chunk_scene(Primitive::GlyphRun(GlyphRun {
             color: Color::WHITE,
             glyphs: color_glyphs.clone(),
-        })),
+        }))),
         clipped_text_run(ascii.clone(), Color::srgb(0.8, 0.4, 0.2, 0.9), 0.0),
         clipped_text_run(ascii, Color::WHITE, 12.0),
         clipped_text_run(color_glyphs, Color::WHITE, 0.0),

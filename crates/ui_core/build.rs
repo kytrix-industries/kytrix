@@ -531,16 +531,16 @@ fn validate(manifest: &Path, shader_dir: &Path) {
         }
     }
 
-    let scene_src = strip_comments(&read(&manifest.join("src/paint/scene.rs")));
-    let scene_consts = rust_consts(&scene_src);
-    let rust_depth = const_value(&scene_consts, "MAX_CLIP_DEPTH", "src/paint/scene.rs");
+    let chain_src = strip_comments(&read(&manifest.join("src/render/chain.rs")));
+    let chain_consts = rust_consts(&chain_src);
+    let rust_depth = const_value(&chain_consts, "MAX_CLIP_DEPTH", "src/render/chain.rs");
     for (file, values) in &shader_sources {
         let depth = const_value(values, "KYTRIX_MAX_CLIP_DEPTH", file);
         if depth != rust_depth {
             fail(
                 file,
                 "KYTRIX_MAX_CLIP_DEPTH",
-                &format!("{rust_depth}（Rust paint/scene.rs）"),
+                &format!("{rust_depth}（Rust render/chain.rs）"),
                 &depth.to_string(),
             );
         }

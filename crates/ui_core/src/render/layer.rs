@@ -383,6 +383,7 @@ mod tests {
                 transform: Some(transform(8.0, 12.0)),
                 clip: Some(clip(ClipId::NONE, 40.0)),
                 scroll: None,
+                ..ChainOwn::default()
             },
         );
         let target = LayerTarget::bucket(bounds(), DevicePixelRatio::ONE);

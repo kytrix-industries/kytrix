@@ -7,7 +7,7 @@ use crate::{
         canvas::Canvas,
         color::{ColorResolver, LinearPremulRgba},
         pass::PaintReport,
-        primitive::{ClipOp, Primitive, QuadPaint},
+        primitive::{Primitive, QuadPaint},
         scene::ChunkId,
     },
     window::FrameIndex,
@@ -82,8 +82,6 @@ pub enum PrimitiveKind {
     Image,
     Path,
     Shadow,
-    ClipPush,
-    ClipPop,
     Geometry,
     Canvas,
     Text,
@@ -315,10 +313,6 @@ fn primitive_kind(
         Primitive::Image(image) => (PrimitiveKind::Image, image.bounds.translate(offset)),
         Primitive::Path(path) => (PrimitiveKind::Path, path.bounds.translate(offset)),
         Primitive::Shadow(shadow) => (PrimitiveKind::Shadow, shadow.rect.translate(offset)),
-        Primitive::Clip(ClipOp::Push(clip)) => {
-            (PrimitiveKind::ClipPush, clip.rect.translate(offset))
-        }
-        Primitive::Clip(ClipOp::Pop) => (PrimitiveKind::ClipPop, node_bounds),
         Primitive::Geometry(_) => (PrimitiveKind::Geometry, node_bounds),
         Primitive::Canvas(draw) => (
             PrimitiveKind::Canvas,

@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
 use i18n::t_smol;
+use smol_str::format_smolstr;
 use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     error::EngineError,
     math::{LogicalPoint, LogicalRect, px},
-    node::{builder::NodeBuilder, id::NodeId},
-    paint::{canvas::Canvas, geometry::GeometryId, style::StylePatch, style_builder::StyleBuilder},
+    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
+    paint::{
+        canvas::Canvas,
+        geometry::GeometryId,
+        style::{Clip, Style, StylePatch},
+        style_builder::StyleBuilder,
+    },
 };
 use ui_kit::theme::{appearance::Appearance, role::Role};
 use widget::cx::WidgetCx;
@@ -14,13 +20,22 @@ use widget::cx::WidgetCx;
 use super::{
     axes::{ChartLayout, nearest_index},
     data::{Metrics, PreparedData},
-    paint::{CacheKey, Hover, PreparedFrame, line_geometry, measure, paint, prepare},
+    paint::{
+        CacheKey, ChartSegment, Hover, PreparedFrame, SEGMENT_COUNT, line_geometry, measure, paint,
+        prepare, segment_clip,
+    },
     palette::LINE_WIDTH,
     text::ChartTextCache,
 };
 use crate::model::{
     CryptocurrencyEtfDataset, CryptocurrencyEtfFundSelection, CryptocurrencyEtfWindow,
 };
+
+#[derive(Clone, Copy, Debug)]
+struct SegmentNodes {
+    container: NodeId,
+    canvas: NodeId,
+}
 
 #[derive(Default)]
 struct ChartCache {
@@ -45,6 +60,8 @@ pub(crate) struct CryptocurrencyEtfChart {
     cache: ChartCache,
     hover: Option<Hover>,
     node: Option<NodeId>,
+    segments: Vec<SegmentNodes>,
+    rects: Vec<LogicalRect>,
 }
 
 impl CryptocurrencyEtfChart {
@@ -61,6 +78,8 @@ impl CryptocurrencyEtfChart {
             cache: ChartCache::default(),
             hover: None,
             node: None,
+            segments: Vec::with_capacity(SEGMENT_COUNT),
+            rects: vec![LogicalRect::default(); SEGMENT_COUNT],
         }
     }
 
@@ -144,13 +163,14 @@ impl CryptocurrencyEtfChart {
         let translate = cx.translate().clone();
         let theme = cx.theme().clone();
         let label = t_smol!(translate, "widget.cryptocurrency_etf.chart");
-        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+        let node = NodeBuilder::boxed()
             .id("TEST_ETF_CHART")
             .style(
                 StyleBuilder::new()
                     .flex_1()
                     .min_width_0()
                     .min_height_0()
+                    .relative()
                     .build(),
             )
             .a11y(A11yOverride {
@@ -170,6 +190,31 @@ impl CryptocurrencyEtfChart {
                 StylePatch::default()
             })
             .build(cx.tree_mut(), parent)?;
+        self.segments.clear();
+        self.rects.fill(LogicalRect::default());
+        for segment in ChartSegment::all() {
+            let container = NodeBuilder::boxed()
+                .id(format_smolstr!(
+                    "TEST_ETF_CHART.segment.{}",
+                    segment.index()
+                ))
+                .style(segment_style(LogicalRect::default(), segment.clips()))
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(A11yOverride {
+                    hidden: true,
+                    ..A11yOverride::default()
+                })
+                .build(cx.tree_mut(), node)?;
+            let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+                .style(StyleBuilder::new().size_full().build())
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(A11yOverride {
+                    hidden: true,
+                    ..A11yOverride::default()
+                })
+                .build(cx.tree_mut(), container)?;
+            self.segments.push(SegmentNodes { container, canvas });
+        }
         self.node = Some(node);
         Ok(())
     }
@@ -228,7 +273,7 @@ impl CryptocurrencyEtfChart {
             return Ok(false);
         };
         let line = self.cache.line.map(|id| (id, colors.role(Role::FgDefault)));
-        let canvas = paint(
+        let segments = paint(
             cx.app_mut(),
             &self.data,
             prepared,
@@ -238,7 +283,21 @@ impl CryptocurrencyEtfChart {
             &mut self.cache.text,
             line,
         );
-        let changed = cx.set_canvas(node, canvas)?;
+        let mut changed = false;
+        for (segment, canvas) in segments {
+            let clip = segment_clip(segment, layout);
+            if self.rects[segment.index()] != clip {
+                self.rects[segment.index()] = clip;
+                if let Some(nodes) = self.segments.get(segment.index()).copied() {
+                    cx.tree_mut()
+                        .set_style(nodes.container, segment_style(clip, segment.clips()))?;
+                    changed = true;
+                }
+            }
+            if let Some(nodes) = self.segments.get(segment.index()).copied() {
+                changed |= cx.set_canvas(nodes.canvas, canvas)?;
+            }
+        }
         self.cache.painted = Some(painted);
         Ok(changed)
     }
@@ -271,6 +330,7 @@ impl CryptocurrencyEtfChart {
             let window = cx.window();
             let _ = cx.app_mut().remove_node(window, node);
         }
+        self.segments.clear();
         self.cache.prepared = None;
         self.cache.painted = None;
         self.cache.layout = None;
@@ -288,16 +348,60 @@ impl CryptocurrencyEtfChart {
     }
 
     #[cfg(test)]
+    pub(crate) fn segment_node(&self, segment: ChartSegment) -> Option<NodeId> {
+        self.segments.get(segment.index()).map(|nodes| nodes.canvas)
+    }
+
+    #[cfg(test)]
     pub(crate) fn canvas_for_test<'a>(
         &self,
         app: &'a ui_core::app::App,
         window: ui_core::window::WindowId,
     ) -> Option<&'a Canvas> {
-        let node = self.node?;
+        self.canvas_for_segment_for_test(app, window, ChartSegment::Base)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_canvases_for_test<'a>(
+        &self,
+        app: &'a ui_core::app::App,
+        window: ui_core::window::WindowId,
+    ) -> Vec<(ChartSegment, &'a Canvas)> {
+        ChartSegment::all()
+            .filter_map(|segment| {
+                self.canvas_for_segment_for_test(app, window, segment)
+                    .map(|canvas| (segment, canvas))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn canvas_for_segment_for_test<'a>(
+        &self,
+        app: &'a ui_core::app::App,
+        window: ui_core::window::WindowId,
+        segment: ChartSegment,
+    ) -> Option<&'a Canvas> {
+        let node = self.segment_node(segment)?;
         let target = app.window(window)?.tree().get(node).ok()?;
         match target.kind() {
             ui_core::node::tree::NodeKind::Canvas(canvas) => Some(canvas),
             _ => None,
         }
     }
+}
+
+fn segment_style(rect: LogicalRect, clips: bool) -> Style {
+    let mut style = StyleBuilder::new()
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .width(rect.size.width)
+        .height(rect.size.height);
+    if clips {
+        style = style.overflow_hidden();
+    }
+    let mut style = style.build();
+    style.clip = if clips { Clip::Bounds } else { Clip::None };
+    style
 }

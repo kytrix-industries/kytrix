@@ -1643,25 +1643,25 @@ fn a_panel_shadow_is_painted_outside_the_popup_content_bounds() {
     let chunk = app.probe().chunk_of(panel).expect("面板必须被绘制到 chunk");
     let window_state = app.app().window(window).expect("window");
     let actions = window_state.scene().chunk_primitives(chunk).expect("chunk");
-    let (index, shadow) = actions
+    let shadow = actions
         .iter()
-        .enumerate()
-        .find_map(|(index, primitive)| match primitive {
-            crate::paint::primitive::Primitive::Shadow(shadow) => Some((index, *shadow)),
+        .find_map(|primitive| match primitive {
+            crate::paint::primitive::Primitive::Shadow(shadow) => Some(*shadow),
             _ => None,
         })
         .expect("面板 shadow 图元必须存在");
     assert_eq!(shadow.rect, rect(8.0, 32.0, 124.0, 84.0));
     assert_eq!(shadow.blur, px(24.0));
     assert_eq!(shadow.offset, LogicalPoint::new(px(0.0), px(6.0)));
-    let content_rect = rect(10.0, 34.0, 120.0, 80.0);
-    let clipped_by_content = actions[..index].iter().any(|primitive| {
-        matches!(
-            primitive,
-            crate::paint::primitive::Primitive::Clip(crate::paint::primitive::ClipOp::Push(clip))
-                if clip.rect == content_rect
-        )
-    });
+    let tree = app.app().window(window).expect("window").tree();
+    let content_layout = tree.get(content).expect("content").layout();
+    let content_rect = content_layout.bounds.inset(content_layout.border);
+    let mut cursor = tree.chains().chain_clip(tree.chunks.chunk_chain(chunk));
+    let mut clipped_by_content = false;
+    while let Some(node) = tree.chains().clip_node_value(cursor) {
+        clipped_by_content |= node.rect == content_rect;
+        cursor = node.parent;
+    }
     assert!(
         !clipped_by_content,
         "popup 内容根不得出现在祖先 clip 链里（E-03）"

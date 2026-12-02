@@ -17,7 +17,7 @@ use super::{
     canvas::ChartCanvas,
     geometry::{ChartLayout, RectExt, ValueAxis, y_for_percent},
     hover::LABEL_HEIGHT,
-    paint::{TextRecord, reset_text_log, take_text_log},
+    paint::{ChartSegment, SEGMENT_COUNT, TextRecord, reset_text_log, segment_clip, take_text_log},
 };
 use crate::{
     model::PredictionMarketSnapshot,
@@ -96,14 +96,43 @@ impl ChartHarness {
         let _ = self.sync();
         self.app.drain();
         let node = self.node();
-        Frame {
-            primitives: self.app.canvas_primitives(node),
-            texts: take_text_log(),
-            bounds: self
+        let bounds = self
+            .app
+            .tree()
+            .get(node)
+            .expect("the chart node exists")
+            .layout()
+            .bounds;
+        let layout = ChartLayout::new(bounds);
+        let hovered = self.chart.hovered_sample();
+        let mut segments = Vec::with_capacity(SEGMENT_COUNT);
+        let mut primitives = Vec::new();
+        for segment in ChartSegment::all() {
+            let Some(node) = self.chart.segment_node(segment) else {
+                continue;
+            };
+            let clip = segment_clip(segment, layout, hovered);
+            let local: Vec<CanvasPrimitive> = self
                 .app
-                .canvas_handle(node)
-                .expect("the chart drew a canvas")
-                .bounds(),
+                .canvas_primitives(node)
+                .into_iter()
+                .map(|primitive| CanvasPrimitive {
+                    bounds: primitive.bounds.map(|bounds| bounds.translate(clip.origin)),
+                    ..primitive
+                })
+                .collect();
+            primitives.extend(local.iter().copied());
+            segments.push(SegmentFrame {
+                segment,
+                clip,
+                primitives: local,
+            });
+        }
+        Frame {
+            bounds,
+            primitives,
+            segments,
+            texts: take_text_log(),
         }
     }
 
@@ -148,13 +177,24 @@ fn page(app: &mut WidgetTestApp, width: LogicalPx, height: LogicalPx) -> ui_core
     })
 }
 
+struct SegmentFrame {
+    segment: ChartSegment,
+    clip: LogicalRect,
+    primitives: Vec<CanvasPrimitive>,
+}
+
 struct Frame {
     bounds: LogicalRect,
     primitives: Vec<CanvasPrimitive>,
+    segments: Vec<SegmentFrame>,
     texts: Vec<TextRecord>,
 }
 
 impl Frame {
+    fn segment(&self, segment: ChartSegment) -> Option<&SegmentFrame> {
+        self.segments.iter().find(|frame| frame.segment == segment)
+    }
+
     fn plot(&self) -> LogicalRect {
         ChartLayout::new(self.bounds).plot
     }
@@ -232,12 +272,25 @@ impl Frame {
     }
 
     fn enclosing_clip(&self, index: usize) -> Option<LogicalRect> {
-        self.primitives[..index]
-            .iter()
-            .rev()
-            .find(|primitive| primitive.kind == PrimitiveKind::ClipPush)
-            .and_then(|primitive| primitive.bounds)
+        let mut start = 0;
+        for segment in &self.segments {
+            let end = start + segment.primitives.len();
+            if index < end {
+                return Some(segment.clip);
+            }
+            start = end;
+        }
+        None
     }
+}
+
+const CLIP_SLACK: LogicalPx = px(1.0);
+
+fn contains(outer: LogicalRect, inner: LogicalRect, slack: LogicalPx) -> bool {
+    inner.origin.x >= outer.origin.x - slack
+        && inner.origin.y >= outer.origin.y - slack
+        && inner.right() <= outer.right() + slack
+        && inner.bottom() <= outer.bottom() + slack
 }
 
 fn bounds_of(primitive: CanvasPrimitive) -> LogicalRect {
@@ -1138,7 +1191,7 @@ fn the_frame_draws_one_mesh_per_line_and_a_halo_under_it() {
 }
 
 #[test]
-fn every_clip_the_frame_opens_is_closed() {
+fn every_clipped_segment_keeps_its_primitives_inside_its_clip() {
     let mut harness = ChartHarness::new(snapshot());
     let plot = harness.draw().plot();
     harness.set_pointer(Some(LogicalPoint::new(
@@ -1148,18 +1201,40 @@ fn every_clip_the_frame_opens_is_closed() {
     harness.set_pulse(Some(0.5));
     let frame = harness.draw();
 
-    let mut depth: i32 = 0;
-    for primitive in &frame.primitives {
-        match primitive.kind {
-            PrimitiveKind::ClipPush => depth += 1,
-            PrimitiveKind::ClipPop => {
-                depth -= 1;
-                assert!(depth >= 0, "a clip was popped before it was pushed");
-            }
-            _ => {}
+    let unclipped = [ChartSegment::AxisLabels, ChartSegment::HoverTime];
+    let mut verified = 0usize;
+    for segment in ChartSegment::all() {
+        let entry = frame
+            .segment(segment)
+            .unwrap_or_else(|| panic!("{segment:?} draws into a canvas of its own"));
+        if unclipped.contains(&segment) {
+            assert_eq!(
+                entry.clip, frame.bounds,
+                "the unclipped {segment:?} segment spans the whole chart"
+            );
+            continue;
+        }
+        assert!(
+            entry.clip.size.width >= px(0.0) && entry.clip.size.height >= px(0.0),
+            "a clipped segment has a well-formed clip: {:?}",
+            entry.clip
+        );
+        for primitive in &entry.primitives {
+            let Some(bounds) = primitive.bounds else {
+                continue;
+            };
+            assert!(
+                contains(entry.clip, bounds, CLIP_SLACK),
+                "a {segment:?} primitive left its clip: {bounds:?} outside {:?}",
+                entry.clip
+            );
+            verified += 1;
         }
     }
-    assert_eq!(depth, 0, "every clip the frame opened was closed");
+    assert!(
+        verified > 0,
+        "the frame draws primitives through a segment clip"
+    );
 }
 
 #[test]

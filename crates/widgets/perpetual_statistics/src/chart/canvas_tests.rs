@@ -5,7 +5,7 @@ use market_participants_model::decimal::Quantity;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{primitive::Primitive, style_builder::StyleBuilder},
     test_support::record::PrimitiveKind,
@@ -14,7 +14,12 @@ use ui_core::{
 use ui_kit::theme::appearance::Appearance;
 use widget::test_support::WidgetTestApp;
 
-use super::{canvas::Chart, open_interest::OpenInterestChart, paint::Hover, rect::RectExt};
+use super::{
+    canvas::Chart,
+    open_interest::OpenInterestChart,
+    paint::{ChartSegment, Hover, segment_clip},
+    rect::RectExt,
+};
 use crate::{
     model::{OpenInterestPoint, StatisticsPoints, StatisticsSnapshot},
     service::StatisticsStreamMessage,
@@ -102,22 +107,89 @@ impl ChartHarness {
             .expect("the chart drew a canvas")
     }
 
-    fn node(&self) -> NodeId {
-        self.chart.node().expect("the chart built")
+    fn segment_canvas(&self, segment: ChartSegment) -> Arc<ui_core::paint::canvas::Canvas> {
+        let node = self
+            .chart
+            .segment_node(segment)
+            .unwrap_or_else(|| panic!("the chart built the {segment:?} segment"));
+        self.app
+            .canvas_handle(node)
+            .unwrap_or_else(|| panic!("the {segment:?} segment holds a canvas"))
+    }
+
+    fn base_node(&self) -> NodeId {
+        self.chart
+            .segment_node(ChartSegment::Base)
+            .expect("the chart built its base segment")
     }
 
     fn canvas_handle(&self) -> Arc<ui_core::paint::canvas::Canvas> {
         self.app
-            .canvas_handle(self.node())
+            .canvas_handle(self.base_node())
             .expect("the node holds a canvas")
     }
 
     fn glyph_runs(&self) -> usize {
-        self.app
-            .canvas_primitives(self.node())
-            .iter()
+        ChartSegment::all()
+            .filter_map(|segment| self.chart.segment_node(segment))
+            .flat_map(|node| self.app.canvas_primitives(node))
             .filter(|primitive| primitive.kind == PrimitiveKind::GlyphRun)
             .count()
+    }
+
+    fn primitive_count(&self) -> usize {
+        let window = self.window;
+        self.chart
+            .segment_canvases_for_test(self.app.app(), window)
+            .into_iter()
+            .map(|(_, canvas)| canvas.primitives().len())
+            .sum()
+    }
+
+    fn all_segment_canvases(&self) -> Vec<Arc<ui_core::paint::canvas::Canvas>> {
+        ChartSegment::all()
+            .map(|segment| self.segment_canvas(segment))
+            .collect()
+    }
+
+    fn quad_fills(&self) -> Vec<ui_core::paint::color::Color> {
+        let window = self.window;
+        self.chart
+            .segment_canvases_for_test(self.app.app(), window)
+            .into_iter()
+            .flat_map(|(_, canvas)| {
+                canvas
+                    .primitives()
+                    .iter()
+                    .filter_map(|primitive| match primitive {
+                        Primitive::Quad(quad) => match quad.paint {
+                            ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => Some(fill),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn primitive_kinds(&self) -> Vec<&'static str> {
+        let window = self.window;
+        self.chart
+            .segment_canvases_for_test(self.app.app(), window)
+            .into_iter()
+            .flat_map(|(_, canvas)| canvas.primitives())
+            .map(|primitive| match primitive {
+                Primitive::Quad(_) => "quad",
+                Primitive::GlyphRun(_) => "text",
+                Primitive::Text(_) => "text",
+                Primitive::Path(_) => "path",
+                Primitive::Image(_) => "image",
+                Primitive::Shadow(_) => "shadow",
+                Primitive::Canvas(_) => "canvas",
+                Primitive::Geometry(_) => "geometry",
+            })
+            .collect()
     }
 
     fn layout(&self) -> super::axes::ChartLayout {
@@ -172,24 +244,6 @@ fn middle_of_plot(harness: &ChartHarness) -> LogicalPoint {
     )
 }
 
-fn kinds(canvas: &ui_core::paint::canvas::Canvas) -> Vec<&'static str> {
-    canvas
-        .primitives()
-        .iter()
-        .map(|primitive| match primitive {
-            Primitive::Quad(_) => "quad",
-            Primitive::GlyphRun(_) => "text",
-            Primitive::Text(_) => "text",
-            Primitive::Path(_) => "path",
-            Primitive::Image(_) => "image",
-            Primitive::Shadow(_) => "shadow",
-            Primitive::Clip(_) => "clip",
-            Primitive::Canvas(_) => "canvas",
-            Primitive::Geometry(_) => "geometry",
-        })
-        .collect()
-}
-
 #[test]
 fn a_chart_should_fill_the_box_it_is_given() {
     let mut harness = ChartHarness::new(3);
@@ -199,7 +253,7 @@ fn a_chart_should_fill_the_box_it_is_given() {
     assert_eq!(layout.content.size.width, px(WIDTH));
     assert_eq!(layout.content.size.height, px(HEIGHT));
     assert_eq!(harness.canvas().bounds(), layout.content);
-    let kinds = kinds(harness.canvas());
+    let kinds = harness.primitive_kinds();
     assert!(kinds.contains(&"geometry"), "the two lines are meshes");
     assert!(kinds.contains(&"text"), "the axes are labelled");
     assert!(
@@ -274,13 +328,13 @@ fn a_pointer_over_the_plot_should_hover_the_interval_under_it() {
         .expect("an interval is hovered");
     assert!(hover.index < 3);
     assert!(harness.sync(), "the hovered interval is drawn");
-    let hovered = harness.canvas().primitives().len();
+    let hovered = harness.primitive_count();
     assert!(
         !harness.chart.point_at(position),
         "the same interval is the same frame"
     );
     assert!(!harness.sync());
-    assert_eq!(harness.canvas().primitives().len(), hovered);
+    assert_eq!(harness.primitive_count(), hovered);
 }
 
 #[test]
@@ -310,9 +364,9 @@ fn a_leaving_pointer_should_stop_hovering() {
         "a pointer that already left is not a change"
     );
     assert!(harness.sync(), "the frame without a hover is drawn");
-    assert_eq!(
-        harness.canvas().primitives().len(),
-        harness.canvas().primitives().len()
+    assert!(
+        harness.primitive_count() > 0,
+        "the chart is still drawn without the hover overlay"
     );
 }
 
@@ -320,14 +374,14 @@ fn a_leaving_pointer_should_stop_hovering() {
 fn a_snapshot_should_be_drawn_and_the_next_one_should_replace_it() {
     let mut harness = ChartHarness::new(3);
     assert!(harness.sync());
-    let before = harness.canvas().primitives().len();
+    let before = harness.primitive_count();
 
     harness
         .app
         .with_cx(|_| harness.chart.set_snapshot(&snapshot(2, 6)));
     assert!(harness.sync(), "a new window is a new drawing");
     assert_ne!(
-        harness.canvas().primitives().len(),
+        harness.primitive_count(),
         before,
         "more intervals draw more markers and labels"
     );
@@ -431,7 +485,7 @@ fn a_zone_switch_should_rewrite_the_time_labels() {
 fn another_appearance_should_repaint_the_canvas() {
     let mut harness = ChartHarness::new(3);
     assert!(harness.sync());
-    let light = quad_fills(harness.canvas());
+    let light = harness.quad_fills();
 
     let theme = harness.app.services().theme.clone();
     assert!(
@@ -439,22 +493,8 @@ fn another_appearance_should_repaint_the_canvas() {
         "another appearance is a change the pane has to draw"
     );
     assert!(harness.sync(), "the dark frame is drawn");
-    let dark = quad_fills(harness.canvas());
+    let dark = harness.quad_fills();
     assert_ne!(light, dark, "the canvas carries the new colours");
-}
-
-fn quad_fills(canvas: &ui_core::paint::canvas::Canvas) -> Vec<ui_core::paint::color::Color> {
-    canvas
-        .primitives()
-        .iter()
-        .filter_map(|primitive| match primitive {
-            Primitive::Quad(quad) => match quad.paint {
-                ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => Some(fill),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
 }
 
 #[test]
@@ -521,7 +561,7 @@ fn an_empty_window_should_still_paint_its_axes() {
     let mut harness = ChartHarness::new(0);
     assert!(harness.sync());
 
-    assert!(!harness.canvas().is_empty(), "the axes are still a frame");
+    assert!(harness.primitive_count() > 0, "the axes are still a frame");
     assert_eq!(harness.chart.point_count(), 0);
     assert_eq!(harness.app.app().geometry().len(), 0);
 }
@@ -595,5 +635,230 @@ fn the_chart_should_point_at_the_series_it_was_built_for() {
     assert_eq!(
         SmolStr::new_static("open_interest").as_str(),
         "open_interest"
+    );
+}
+
+#[test]
+fn every_segment_canvas_covers_its_clip() {
+    let mut harness = ChartHarness::new(3);
+    assert!(harness.sync(), "the first frame paints");
+    let window = harness.window;
+    let layout = harness.layout();
+    let segments = harness
+        .chart
+        .segment_canvases_for_test(harness.app.app(), window);
+    assert_eq!(
+        segments.len(),
+        ChartSegment::all().count(),
+        "every segment draws into a canvas of its own"
+    );
+    for (segment, canvas) in segments {
+        let clip = segment_clip(segment, layout);
+        assert_eq!(
+            canvas.bounds(),
+            LogicalRect::from_origin_size(LogicalPoint::ZERO, clip.size),
+            "the {segment:?} canvas is the size of its clip"
+        );
+    }
+}
+
+#[test]
+fn a_steady_frame_should_keep_every_segment_canvas() {
+    let mut harness = ChartHarness::new(3);
+    assert!(harness.sync());
+    harness.app.drain();
+    let drawn = harness.all_segment_canvases();
+
+    assert!(!harness.sync(), "a steady frame paints nothing");
+    let kept = harness.all_segment_canvases();
+    assert_eq!(
+        drawn.len(),
+        kept.len(),
+        "a steady frame keeps every segment canvas"
+    );
+    assert!(
+        drawn
+            .iter()
+            .zip(&kept)
+            .all(|(drawn, kept)| Arc::ptr_eq(drawn, kept)),
+        "a steady frame keeps the segment canvases it is drawn from"
+    );
+}
+
+#[test]
+fn a_hover_should_fill_the_overlay_segment_only() {
+    let mut harness = ChartHarness::new(3);
+    assert!(harness.sync());
+    assert!(
+        harness.segment_canvas(ChartSegment::Hover).is_empty(),
+        "a chart without a hover draws no overlay"
+    );
+
+    assert!(harness.chart.point_at(middle_of_plot(&harness)));
+    assert!(harness.sync(), "the hovered frame paints");
+    assert!(
+        !harness.segment_canvas(ChartSegment::Hover).is_empty(),
+        "the tooltip and its markers are the overlay segment"
+    );
+    assert!(
+        !harness.segment_canvas(ChartSegment::Plot).is_empty(),
+        "the overlay is drawn over the series it points at"
+    );
+}
+
+use market_participants_model::decimal::Ratio;
+
+use super::{canvas::ChartData, ratio::RatioChart, taker_volume::TakerVolumeChart};
+use crate::model::{LongShortRatioPoint, TakerVolumePoint};
+
+const GOLDEN_WIDTH: f32 = 640.0;
+const GOLDEN_HEIGHT: f32 = 360.0;
+
+fn golden(app: &mut WidgetTestApp, window: WindowId, name: &str) {
+    let target = app.app().window(window).expect("window");
+    let image = ui_core::test_support::pixels::render_offscreen(
+        app.app(),
+        target,
+        (640, 360),
+        ui_core::math::DevicePixelRatio::ONE,
+        &[],
+    )
+    .expect("offscreen render");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var("KYS_CAPTURE_CHART_GOLDEN").is_ok() {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("golden dir");
+        std::fs::write(&path, &image.rgba8).expect("golden write");
+    }
+    let expected = std::fs::read(&path).expect("golden read");
+    assert_eq!(image.rgba8.len(), expected.len(), "golden size");
+    let differing = image
+        .rgba8
+        .iter()
+        .zip(expected.iter())
+        .filter(|(drawn, reference)| drawn != reference)
+        .count();
+    eprintln!(
+        "{name}: compared {} bytes, differing {differing}",
+        expected.len()
+    );
+    assert_eq!(differing, 0, "{name} differs from the reference");
+}
+
+fn chart_app<D: ChartData>(data: D) -> (WidgetTestApp, Chart<D>, WindowId) {
+    let mut app = WidgetTestApp::with_translate(translate(LanguageCode::En));
+    let window = app.window();
+    let page = page(&mut app, GOLDEN_WIDTH, GOLDEN_HEIGHT);
+    let mut chart = Chart::new(data);
+    app.with_cx(|cx| chart.build(cx, page))
+        .expect("the chart builds");
+    app.drain();
+    (app, chart, window)
+}
+
+fn hover_and_golden<D: ChartData>(
+    app: &mut WidgetTestApp,
+    chart: &mut Chart<D>,
+    window: WindowId,
+    name: &str,
+) {
+    let layout = chart.layout_for_test().expect("the chart was laid out");
+    let position = LogicalPoint::new(
+        layout.plot.origin.x + layout.plot.size.width / 2.0,
+        layout.plot.origin.y + layout.plot.size.height / 2.0,
+    );
+    assert!(chart.point_at(position), "the pointer is over an interval");
+    assert!(app.with_cx(|cx| chart.sync(cx)).expect("the chart syncs"));
+    app.drain();
+    golden(app, window, name);
+}
+
+fn volume_snapshot() -> StatisticsStreamMessage {
+    let points: Vec<TakerVolumePoint> = (0..8usize)
+        .map(|index| {
+            let step = u64::try_from(index).unwrap_or(0) + 1;
+            TakerVolumePoint {
+                timestamp: i64::try_from(index).unwrap_or(0) * 300_000,
+                buy_volume: Quantity::from(step * 700 + 300),
+                sell_volume: Quantity::from(step * 500 + 100),
+            }
+        })
+        .collect();
+    StatisticsStreamMessage::Snapshot(Arc::new(StatisticsSnapshot {
+        revision: 1,
+        metadata: None,
+        points: StatisticsPoints::TakerVolume(points.into()),
+    }))
+}
+
+fn ratio_snapshot() -> StatisticsStreamMessage {
+    let ratios = [2_u64, 3, 1, 5, 4, 2, 3, 1];
+    let points: Vec<LongShortRatioPoint> = ratios
+        .iter()
+        .enumerate()
+        .map(|(index, ratio)| LongShortRatioPoint {
+            timestamp: i64::try_from(index).unwrap_or(0) * 300_000,
+            ratio: Ratio::from(*ratio),
+        })
+        .collect();
+    StatisticsStreamMessage::Snapshot(Arc::new(StatisticsSnapshot {
+        revision: 1,
+        metadata: None,
+        points: StatisticsPoints::LongShortRatio(points.into()),
+    }))
+}
+
+#[test]
+fn open_interest_pixels_match_the_reference() {
+    let translate = translate(LanguageCode::En);
+    let (mut app, mut chart, window) = chart_app(OpenInterestChart::new(
+        &translate,
+        "BTC",
+        "USDT",
+        UtcOffset::UTC,
+    ));
+    app.with_cx(|_| chart.set_snapshot(&snapshot(1, 8)));
+    assert!(app.with_cx(|cx| chart.sync(cx)).expect("the chart syncs"));
+    app.drain();
+    golden(&mut app, window, "open_interest_640x360_dpr1_quiet.rgba");
+    hover_and_golden(
+        &mut app,
+        &mut chart,
+        window,
+        "open_interest_640x360_dpr1_hovered.rgba",
+    );
+}
+
+#[test]
+fn taker_volume_pixels_match_the_reference() {
+    let translate = translate(LanguageCode::En);
+    let (mut app, mut chart, window) =
+        chart_app(TakerVolumeChart::new(&translate, "BTC", UtcOffset::UTC));
+    app.with_cx(|_| chart.set_snapshot(&volume_snapshot()));
+    assert!(app.with_cx(|cx| chart.sync(cx)).expect("the chart syncs"));
+    app.drain();
+    golden(&mut app, window, "taker_volume_640x360_dpr1_quiet.rgba");
+}
+
+#[test]
+fn ratio_pixels_match_the_reference() {
+    let translate = translate(LanguageCode::En);
+    let (mut app, mut chart, window) = chart_app(RatioChart::new(
+        &translate,
+        "widget.perpetual_statistics.long_accounts",
+        "widget.perpetual_statistics.short_accounts",
+        "widget.perpetual_statistics.account_ratio",
+        UtcOffset::UTC,
+    ));
+    app.with_cx(|_| chart.set_snapshot(&ratio_snapshot()));
+    assert!(app.with_cx(|cx| chart.sync(cx)).expect("the chart syncs"));
+    app.drain();
+    golden(&mut app, window, "ratio_640x360_dpr1_quiet.rgba");
+    hover_and_golden(
+        &mut app,
+        &mut chart,
+        window,
+        "ratio_640x360_dpr1_hovered.rgba",
     );
 }

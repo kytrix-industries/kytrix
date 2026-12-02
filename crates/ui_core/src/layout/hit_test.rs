@@ -6,7 +6,7 @@ use crate::{
     paint::style::Clip,
 };
 
-const MAX_CLIP_DEPTH: usize = crate::paint::scene::MAX_CLIP_DEPTH as usize;
+const MAX_CLIP_DEPTH: usize = crate::render::chain::MAX_CLIP_DEPTH as usize;
 
 #[derive(Clone)]
 pub enum HitShape {
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(hit.node, leaf);
         assert_eq!(
             hit.clip_chain.len(),
-            crate::paint::scene::MAX_CLIP_DEPTH as usize,
+            super::MAX_CLIP_DEPTH,
             "超过深度上限时截断，不 panic"
         );
     }

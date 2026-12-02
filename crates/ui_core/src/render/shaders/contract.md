@@ -159,7 +159,7 @@ write_mask = R | G | B | A
 （k ≤ `KYTRIX_MAX_CLIP_DEPTH`）」。全部轴对齐矩形 clip 在编码期**求交合并**成一条（无损），
 因此矩形层的覆盖率只有 0/1；圆角层才做解析 AA。完全相同的圆角层在编码期**去重**（交集幂等：
 `A ∩ A = A`，重复层再乘一次覆盖率恒为错）。链长上界 = `KYTRIX_MAX_CLIP_ITEMS = MAX_CLIP_DEPTH + 1`
-（矩形项不占圆角预算：`Canvas::push_clip` 与编码器都按 `MAX_CLIP_DEPTH` 计圆角层数，所以
+（矩形项不占圆角预算：节点 `Clip` 的圆角项与编码器都按 `MAX_CLIP_DEPTH` 计圆角层数，所以
 「8 层圆角 + 祖先矩形 clip」合法）；圆角层数超限时编码期返回 `EngineError::ClipDepthExceeded`。
 
 ## 5. 顶点外扩、坐标与 NDC

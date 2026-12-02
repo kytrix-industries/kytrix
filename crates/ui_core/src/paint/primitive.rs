@@ -21,7 +21,6 @@ pub enum Primitive {
     Image(Image),
     Path(Path),
     Shadow(Shadow),
-    Clip(ClipOp),
     Geometry(GeometryDraw),
     Canvas(CanvasDraw),
 }
@@ -250,18 +249,6 @@ pub struct Shadow {
     pub corner_radius: [LogicalPx; 4],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ClipOp {
-    Push(ClipRect),
-    Pop,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ClipRect {
-    pub rect: LogicalRect,
-    pub corner_radius: [LogicalPx; 4],
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeometryDraw {
     pub id: GeometryId,
@@ -290,8 +277,8 @@ mod tests {
     };
 
     use super::{
-        Border, CanvasDraw, ClipOp, ClipRect, GLYPH_UV_UNITS, GeometryDraw, GlyphQuad, GlyphRun,
-        Gradient, GradientKind, Image, Path, PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
+        Border, CanvasDraw, GLYPH_UV_UNITS, GeometryDraw, GlyphQuad, GlyphRun, Gradient,
+        GradientKind, Image, Path, PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
     };
     use crate::{
         math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, Transform, px},
@@ -387,13 +374,6 @@ mod tests {
                 }),
             ),
             (
-                "Clip",
-                Primitive::Clip(ClipOp::Push(ClipRect {
-                    rect: rect(),
-                    corner_radius: [px(0.0); 4],
-                })),
-            ),
-            (
                 "Geometry",
                 Primitive::Geometry(GeometryDraw::full(
                     geometry_id(),
@@ -411,7 +391,7 @@ mod tests {
     #[test]
     fn all_variants_clone_eq_and_debug() {
         let samples = samples();
-        assert_eq!(samples.len(), 9);
+        assert_eq!(samples.len(), 8);
         for (name, sample) in &samples {
             let clone = sample.clone();
             assert_eq!(&clone, sample, "variant {name}");
@@ -508,23 +488,6 @@ mod tests {
             assert!(!format!("{left:?}").is_empty());
         }
         assert_eq!(format!("{:?}", GradientKind::Radial), "Radial");
-    }
-
-    #[test]
-    fn clip_op_push_pop_roundtrip() {
-        let clip = ClipRect {
-            rect: rect(),
-            corner_radius: [px(2.0), px(0.0), px(2.0), px(0.0)],
-        };
-        assert_eq!(ClipOp::Push(clip), ClipOp::Push(clip));
-        assert_ne!(ClipOp::Pop, ClipOp::Push(clip));
-        let other = ClipRect {
-            rect: rect(),
-            corner_radius: [px(0.0); 4],
-        };
-        assert_ne!(ClipOp::Push(clip), ClipOp::Push(other));
-        assert!(format!("{:?}", ClipOp::Push(clip)).contains("Push"));
-        assert!(format!("{:?}", ClipOp::Pop).contains("Pop"));
     }
 
     #[test]

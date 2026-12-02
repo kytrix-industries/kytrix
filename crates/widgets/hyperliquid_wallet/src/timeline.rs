@@ -16,16 +16,21 @@ use market_participants_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    a11y::{A11yPatch, A11yRole},
+    a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
+    node::{
+        builder::NodeBuilder,
+        id::NodeId,
+        signal::Signal,
+        tree::{HitFocusSkip, NodeTree},
+    },
     paint::{
         canvas::Canvas,
         color::Color,
-        primitive::{Border, ClipRect, Quad, QuadPaint},
-        style::StylePatch,
+        primitive::{Border, Quad, QuadPaint},
+        style::{Style, StylePatch},
         style_builder::StyleBuilder,
     },
     text::{TextContent, TextStylePatch},
@@ -720,8 +725,21 @@ impl PreparedKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TimelineNodes {
+    canvas: NodeId,
+    tooltip: NodeId,
+    tooltip_canvas: NodeId,
+}
+
+impl TimelineNodes {
+    pub(super) const fn canvas(self) -> NodeId {
+        self.canvas
+    }
+}
+
 pub(super) struct TimelinePaint {
-    node: Option<NodeId>,
+    nodes: Option<TimelineNodes>,
     data: TimelineData,
     cache: PaintCache,
     labels: Option<LabelMetrics>,
@@ -732,9 +750,9 @@ pub(super) struct TimelinePaint {
 }
 
 impl TimelinePaint {
-    pub(super) fn new(node: NodeId) -> Self {
+    pub(super) fn new(nodes: TimelineNodes) -> Self {
         Self {
-            node: Some(node),
+            nodes: Some(nodes),
             data: TimelineData::default(),
             cache: PaintCache::default(),
             labels: None,
@@ -753,10 +771,10 @@ impl TimelinePaint {
         language: Signal<LanguageCode>,
         hover: Option<LogicalPoint>,
     ) -> Result<(), EngineError> {
-        let Some(node) = self.node else {
+        let Some(nodes) = self.nodes else {
             return Ok(());
         };
-        let Ok(target) = cx.tree().get(node) else {
+        let Ok(target) = cx.tree().get(nodes.canvas) else {
             return Ok(());
         };
         let bounds = target.layout().bounds;
@@ -770,7 +788,8 @@ impl TimelinePaint {
             if self.empty_size == Some(size) {
                 return Ok(());
             }
-            cx.set_canvas(node, Canvas::new(bounds))?;
+            cx.set_canvas(nodes.canvas, Canvas::new(bounds))?;
+            self.write_tooltip(cx, None)?;
             self.empty_size = Some(size);
             self.prepared = None;
             self.hovered = None;
@@ -824,7 +843,7 @@ impl TimelinePaint {
 
         if self.a11y_language != Some(language_now) {
             cx.set_a11y_patch(
-                node,
+                nodes.canvas,
                 A11yPatch {
                     role: Some(A11yRole::Image),
                     label: Some(t_smol!(
@@ -858,8 +877,9 @@ impl TimelinePaint {
             },
             hovered,
         };
-        let canvas = frame.paint(&mut self.cache);
-        cx.set_canvas(node, canvas)?;
+        let painted = frame.paint(&mut self.cache);
+        cx.set_canvas(nodes.canvas, painted.canvas)?;
+        self.write_tooltip(cx, painted.tooltip)?;
         self.prepared = Some(PreparedKey {
             snapshot: self.data.snapshot.clone(),
             size,
@@ -872,8 +892,26 @@ impl TimelinePaint {
         Ok(())
     }
 
+    fn write_tooltip(
+        &self,
+        cx: &mut WidgetCx<'_>,
+        tooltip: Option<(LogicalRect, Canvas)>,
+    ) -> Result<(), EngineError> {
+        let Some(nodes) = self.nodes else {
+            return Ok(());
+        };
+        if cx.tree().get(nodes.tooltip).is_err() || cx.tree().get(nodes.tooltip_canvas).is_err() {
+            return Ok(());
+        }
+        let (panel, canvas) = tooltip.unwrap_or_default();
+        cx.tree_mut()
+            .set_style(nodes.tooltip, tooltip_style(panel))?;
+        cx.set_canvas(nodes.tooltip_canvas, canvas)?;
+        Ok(())
+    }
+
     pub(super) fn release(&mut self, _cx: &mut WidgetCx<'_>) {
-        self.node = None;
+        self.nodes = None;
         self.data = TimelineData::default();
         self.cache = PaintCache::default();
         self.labels = None;
@@ -962,21 +1000,59 @@ pub(super) fn build_canvas(
     tree: &mut NodeTree,
     parent: NodeId,
     theme: ThemeHandle,
-) -> Result<NodeId, EngineError> {
-    NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+) -> Result<TimelineNodes, EngineError> {
+    let root = NodeBuilder::boxed()
         .id(TIMELINE_SELECTOR)
         .style(
             StyleBuilder::new()
                 .size_full()
                 .min_width_0()
                 .min_height_0()
+                .relative()
+                .overflow_hidden()
                 .build(),
         )
+        .hit_focus_skip(HitFocusSkip::Container)
+        .build(tree, parent)?;
+    let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+        .style(StyleBuilder::new().size_full().build())
         .bind_style(move |read| {
             let _ = theme.appearance(read);
             StylePatch::default()
         })
-        .build(tree, parent)
+        .build(tree, root)?;
+    let tooltip = NodeBuilder::boxed()
+        .style(tooltip_style(LogicalRect::default()))
+        .hit_focus_skip(HitFocusSkip::Container)
+        .a11y(A11yOverride {
+            hidden: true,
+            ..A11yOverride::default()
+        })
+        .build(tree, root)?;
+    let tooltip_canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+        .style(StyleBuilder::new().size_full().build())
+        .hit_focus_skip(HitFocusSkip::Container)
+        .a11y(A11yOverride {
+            hidden: true,
+            ..A11yOverride::default()
+        })
+        .build(tree, tooltip)?;
+    Ok(TimelineNodes {
+        canvas,
+        tooltip,
+        tooltip_canvas,
+    })
+}
+
+fn tooltip_style(panel: LogicalRect) -> Style {
+    StyleBuilder::new()
+        .absolute()
+        .left(panel.origin.x)
+        .top(panel.origin.y)
+        .width(panel.size.width)
+        .height(panel.size.height)
+        .overflow_hidden()
+        .build()
 }
 
 fn tooltip_row_limit(height: LogicalPx) -> usize {
@@ -1047,8 +1123,13 @@ struct Frame<'a> {
     hovered: Option<(Side, usize)>,
 }
 
+struct PaintedTimeline {
+    canvas: Canvas,
+    tooltip: Option<(LogicalRect, Canvas)>,
+}
+
 impl Frame<'_> {
-    fn paint(self, cache: &mut PaintCache) -> Canvas {
+    fn paint(self, cache: &mut PaintCache) -> PaintedTimeline {
         let Self {
             app,
             bounds,
@@ -1066,10 +1147,6 @@ impl Frame<'_> {
             hovered,
         } = self;
         let mut canvas = Canvas::new(bounds);
-        let _ = canvas.push_clip(ClipRect {
-            rect: bounds,
-            corner_radius: [px(0.0); 4],
-        });
         let mut text = TextPainter { app, cache };
 
         for tick in [geometry.axis, geometry.start_tick, geometry.end_tick] {
@@ -1130,36 +1207,49 @@ impl Frame<'_> {
             let _ = canvas.push_text(content.clone(), position);
         }
 
-        if let Some((side, index)) = hovered
-            && let Some(bucket) = buckets
-                .iter()
-                .find(|bucket| bucket.side == side && bucket.index == index)
-        {
-            TooltipFrame {
-                bounds,
-                colors,
-                border_width,
-                font: axis_font,
-                geometry,
-                snapshot,
-                precision,
-                translate,
-                now,
-                side,
-                bucket,
-            }
-            .paint(&mut canvas, &mut text);
-        }
+        let tooltip = hovered
+            .and_then(|(side, index)| {
+                buckets
+                    .iter()
+                    .find(|bucket| bucket.side == side && bucket.index == index)
+                    .and_then(|bucket| {
+                        TooltipFrame {
+                            bounds,
+                            colors,
+                            font: axis_font,
+                            geometry,
+                            snapshot,
+                            precision,
+                            translate,
+                            now,
+                            side,
+                            bucket,
+                        }
+                        .paint(&mut text)
+                    })
+            })
+            .map(|(panel, tooltip)| {
+                canvas.push_quad(Quad {
+                    bounds: panel,
+                    corner_radius: [TOOLTIP_CORNER_RADIUS; 4],
+                    paint: QuadPaint::Solid {
+                        fill: colors.panel,
+                        border: Some(Border {
+                            width: border_width,
+                            color: colors.divider,
+                        }),
+                    },
+                });
+                (panel, tooltip)
+            });
 
-        let _ = canvas.pop_clip();
-        canvas
+        PaintedTimeline { canvas, tooltip }
     }
 }
 
 struct TooltipFrame<'a> {
     bounds: LogicalRect,
     colors: TimelineColors,
-    border_width: LogicalPx,
     font: LogicalPx,
     geometry: &'a TimelineGeometry,
     snapshot: &'a TimelineSnapshot,
@@ -1171,15 +1261,13 @@ struct TooltipFrame<'a> {
 }
 
 impl TooltipFrame<'_> {
-    fn paint(self, canvas: &mut Canvas, text: &mut TextPainter<'_>) {
-        let Some(marker) = self.geometry.marker(self.side, self.bucket.index) else {
-            return;
-        };
+    fn paint(self, text: &mut TextPainter<'_>) -> Option<(LogicalRect, Canvas)> {
+        let marker = self.geometry.marker(self.side, self.bucket.index)?;
         let rows = tooltip_rows(self.snapshot, self.bucket, self.precision);
         let limit = tooltip_row_limit(self.bounds.size.height);
         let shown = rows.len().min(limit);
         if shown == 0 {
-            return;
+            return None;
         }
         let panel = tooltip_panel(
             marker,
@@ -1187,27 +1275,16 @@ impl TooltipFrame<'_> {
             self.bounds.size.height,
             shown,
         );
-        canvas.push_quad(Quad {
-            bounds: panel,
-            corner_radius: [TOOLTIP_CORNER_RADIUS; 4],
-            paint: QuadPaint::Solid {
-                fill: self.colors.panel,
-                border: Some(Border {
-                    width: self.border_width,
-                    color: self.colors.divider,
-                }),
-            },
-        });
-        let _ = canvas.push_clip(ClipRect {
-            rect: panel,
-            corner_radius: [px(0.0); 4],
-        });
+        let mut canvas = Canvas::new(LogicalRect::from_origin_size(
+            LogicalPoint::ZERO,
+            panel.size,
+        ));
 
         let quantity_style = text_style(self.font, self.colors.neutral);
         let muted_style = text_style(self.font, self.colors.muted);
-        let right = panel.max().x - TOOLTIP_PADDING;
+        let right = panel.size.width - TOOLTIP_PADDING;
         for (offset, row) in rows.iter().take(shown).enumerate() {
-            let top = panel.origin.y + TOOLTIP_PADDING + TOOLTIP_ROW_HEIGHT * offset as f32;
+            let top = TOOLTIP_PADDING + TOOLTIP_ROW_HEIGHT * offset as f32;
             let quantity = format_smolstr!(
                 "{} @ {}",
                 row.quantity_text(self.precision, self.translate),
@@ -1221,10 +1298,7 @@ impl TooltipFrame<'_> {
                 continue;
             };
             let line_top = top + (TOOLTIP_ROW_HEIGHT - quantity_size.height) / 2.0;
-            let _ = canvas.push_text(
-                quantity_line,
-                LogicalPoint::new(panel.origin.x + TOOLTIP_PADDING, line_top),
-            );
+            let _ = canvas.push_text(quantity_line, LogicalPoint::new(TOOLTIP_PADDING, line_top));
 
             let age_line = text.line(&age, &muted_style);
             let label_line = text.line(&label, &label_style);
@@ -1241,13 +1315,17 @@ impl TooltipFrame<'_> {
             }
         }
 
-        let _ = canvas.pop_clip();
+        Some((panel, canvas))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ui_core::{node::tree::NodeKind, test_support::record::PrimitiveKind};
+    use ui_core::{
+        node::tree::NodeKind,
+        paint::{primitive::Primitive, style::Clip},
+        test_support::record::PrimitiveKind,
+    };
     use widget::test_support::WidgetTestApp;
 
     use super::*;
@@ -1631,7 +1709,7 @@ mod tests {
 
     struct TimelineHarness {
         app: WidgetTestApp,
-        node: NodeId,
+        nodes: TimelineNodes,
         paint: TimelinePaint,
         precision: DisplayPrecision,
         snapshot: Option<Arc<TimelineSnapshot>>,
@@ -1659,11 +1737,49 @@ mod tests {
         }
 
         fn canvas(&self) -> Option<Arc<Canvas>> {
-            self.app.canvas_handle(self.node)
+            self.app.canvas_handle(self.nodes.canvas)
+        }
+
+        fn tooltip_canvas(&self) -> Option<Arc<Canvas>> {
+            self.app.canvas_handle(self.nodes.tooltip_canvas)
+        }
+
+        fn row_origin(&self) -> LogicalPoint {
+            let tree = self.app.tree();
+            let root = tree
+                .parent(self.nodes.canvas)
+                .expect("the canvas sits inside the timeline's clip container");
+            tree.get(root)
+                .expect("the clip container is alive")
+                .layout()
+                .bounds
+                .origin
+        }
+
+        fn tooltip_origin(&self) -> LogicalPoint {
+            let tree = self.app.tree();
+            let row = self.row_origin();
+            let tooltip = tree
+                .get(self.nodes.tooltip)
+                .expect("the tooltip container is alive")
+                .layout()
+                .bounds;
+            LogicalPoint::new(tooltip.origin.x - row.x, tooltip.origin.y - row.y)
         }
 
         fn primitives(&self) -> Vec<widget::test_support::CanvasPrimitive> {
-            self.app.canvas_primitives(self.node)
+            let mut primitives = self.app.canvas_primitives(self.nodes.canvas);
+            let origin = self.tooltip_origin();
+            primitives.extend(
+                self.app
+                    .canvas_primitives(self.nodes.tooltip_canvas)
+                    .into_iter()
+                    .map(|primitive| widget::test_support::CanvasPrimitive {
+                        bounds: primitive.bounds.map(|bounds| bounds.translate(origin)),
+                        ..primitive
+                    }),
+            );
+            primitives
         }
 
         fn change_appearance(&mut self, appearance: ui_kit::theme::appearance::Appearance) {
@@ -1695,7 +1811,7 @@ mod tests {
     fn harness(snapshot: Option<Arc<TimelineSnapshot>>) -> TimelineHarness {
         let mut app = WidgetTestApp::with_translate(product_translate(LanguageCode::En));
         let window_page = page(&mut app, px(720.0), HEIGHT);
-        let node = app
+        let nodes = app
             .with_cx(|cx| {
                 let theme = cx.theme().clone();
                 build_canvas(cx.tree_mut(), window_page, theme)
@@ -1703,8 +1819,8 @@ mod tests {
             .expect("the canvas builds");
         let mut harness = TimelineHarness {
             app,
-            node,
-            paint: TimelinePaint::new(node),
+            nodes,
+            paint: TimelinePaint::new(nodes),
             precision: precision(),
             snapshot,
         };
@@ -1739,25 +1855,80 @@ mod tests {
             .count()
     }
 
-    #[test]
-    fn the_canvas_node_carries_the_private_debug_id() {
-        let harness = harness(None);
-
-        assert_eq!(
-            harness.app.tree().debug_id(harness.node),
-            Some(TIMELINE_SELECTOR)
+    fn hover_the_buy_marker(harness: &mut TimelineHarness) -> (MarkerGeometry, LogicalRect, usize) {
+        let marker = harness
+            .paint
+            .cache
+            .geometry
+            .as_ref()
+            .expect("the geometry is cached")
+            .geometry
+            .marker(Side::Buy, 0)
+            .copied()
+            .expect("the buy bucket has a marker");
+        let point = LogicalPoint::new(
+            marker.bounds.origin.x + marker.bounds.size.width / 2.0,
+            marker.bounds.origin.y + marker.bounds.size.height / 2.0,
         );
-        assert!(matches!(
-            harness.app.tree().get(harness.node).expect("node").kind(),
-            NodeKind::Canvas(_)
-        ));
+
+        harness.sync(Some(point));
+        harness.app.drain();
+
+        let size = harness
+            .app
+            .tree()
+            .get(harness.nodes.canvas)
+            .expect("the canvas is alive")
+            .layout()
+            .bounds
+            .size;
+        let rows = {
+            let bucket = harness
+                .paint
+                .data
+                .bucket(Side::Buy, 0)
+                .expect("the buy bucket is drawn");
+            let snapshot = harness
+                .snapshot
+                .as_ref()
+                .expect("the harness holds a snapshot");
+            tooltip_rows(snapshot, bucket, &harness.precision).len()
+        };
+        let shown = rows.min(tooltip_row_limit(size.height));
+        let panel = tooltip_panel(&marker, size.width, size.height, shown);
+        (marker, panel, shown)
+    }
+
+    #[test]
+    fn the_timeline_node_clips_its_canvas_to_the_row() {
+        let harness = harness(None);
+        let nodes = harness.nodes;
+        let tree = harness.app.tree();
+        let root_id = tree
+            .parent(nodes.canvas)
+            .expect("the canvas sits inside the timeline's clip container");
+        let root = tree.get(root_id).expect("the clip container is alive");
+        let row = root.layout().bounds;
+        let canvas = tree.get(nodes.canvas).expect("the canvas is alive");
+        let filled = canvas.layout().bounds;
+
+        assert_eq!(tree.debug_id(root_id), Some(TIMELINE_SELECTOR));
+        assert_eq!(root.clip(), Clip::Bounds);
+        assert!(
+            (filled.origin.x - row.origin.x).abs() <= px(0.01)
+                && (filled.origin.y - row.origin.y).abs() <= px(0.01)
+                && (filled.size.width - row.size.width).abs() <= px(0.01)
+                && (filled.size.height - row.size.height).abs() <= px(0.01),
+            "the canvas fills the clip container, so its node-local coordinates are the row's"
+        );
+        assert!(matches!(canvas.kind(), NodeKind::Canvas(_)));
     }
 
     #[test]
     fn a_canvas_that_was_never_written_paints_no_primitives() {
         let mut app = WidgetTestApp::with_translate(product_translate(LanguageCode::En));
         let page = page(&mut app, px(720.0), HEIGHT);
-        let node = app
+        let nodes = app
             .with_cx(|cx| {
                 let theme = cx.theme().clone();
                 build_canvas(cx.tree_mut(), page, theme)
@@ -1765,10 +1936,11 @@ mod tests {
             .expect("the canvas builds");
         app.drain();
 
-        assert!(app.canvas_handle(node).is_some());
-        assert!(app.canvas_primitives(node).is_empty());
+        assert!(app.canvas_handle(nodes.canvas).is_some());
+        assert!(app.canvas_primitives(nodes.canvas).is_empty());
+        assert!(app.canvas_primitives(nodes.tooltip_canvas).is_empty());
         assert!(
-            app.paint_entries(node)
+            app.paint_entries(nodes.canvas)
                 .iter()
                 .any(|entry| entry.kind == PrimitiveKind::Canvas),
             "the self-drawn node is still an opaque canvas to the frame"
@@ -1945,6 +2117,100 @@ mod tests {
     }
 
     #[test]
+    fn the_tooltip_canvas_is_clipped_to_the_panel_it_pops_out_of() {
+        let mut harness = a_timeline();
+        let (_, panel, shown) = hover_the_buy_marker(&mut harness);
+        let nodes = harness.nodes;
+        let row_origin = harness.row_origin();
+        let tree = harness.app.tree();
+        let tooltip = tree
+            .get(nodes.tooltip)
+            .expect("the tooltip container is alive");
+        let placed = tooltip.layout().bounds;
+
+        assert_eq!(tooltip.clip(), Clip::Bounds);
+        assert!((placed.origin.x - row_origin.x - panel.origin.x).abs() <= px(0.01));
+        assert!((placed.origin.y - row_origin.y - panel.origin.y).abs() <= px(0.01));
+        assert!((placed.size.width - panel.size.width).abs() <= px(0.01));
+        assert!((placed.size.height - panel.size.height).abs() <= px(0.01));
+
+        let tooltip_canvas = harness
+            .tooltip_canvas()
+            .expect("the tooltip writes a canvas of its own");
+        assert_eq!(
+            tooltip_canvas.bounds(),
+            LogicalRect::from_origin_size(LogicalPoint::ZERO, panel.size),
+            "the tooltip canvas is panel-local; the container places it where the panel is"
+        );
+        let quantity_x = tooltip_canvas
+            .primitives()
+            .iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::Text(text) => Some(text.origin.x),
+                _ => None,
+            })
+            .filter(|x| *x == TOOLTIP_PADDING)
+            .count();
+        assert_eq!(
+            quantity_x, shown,
+            "each shown row starts its quantity line at the panel's padding"
+        );
+
+        let main_glyphs = harness
+            .app
+            .canvas_primitives(nodes.canvas)
+            .iter()
+            .filter(|primitive| primitive.kind == PrimitiveKind::GlyphRun)
+            .count();
+        let tooltip_glyphs = harness
+            .app
+            .canvas_primitives(nodes.tooltip_canvas)
+            .iter()
+            .filter(|primitive| primitive.kind == PrimitiveKind::GlyphRun)
+            .count();
+        assert_eq!(main_glyphs, 2 + 2, "the labels and the two marker letters");
+        assert_eq!(
+            tooltip_glyphs,
+            shown * 3,
+            "the quantity, age and label of every shown row is clipped with the panel"
+        );
+    }
+
+    #[test]
+    fn the_segmented_canvases_keep_every_primitive_where_the_row_draws_it() {
+        let mut harness = a_timeline();
+        let (_, panel, _) = hover_the_buy_marker(&mut harness);
+        let geometry = harness
+            .paint
+            .cache
+            .geometry
+            .as_ref()
+            .expect("the geometry is cached")
+            .geometry
+            .clone();
+        let mut expected = vec![geometry.axis, geometry.start_tick, geometry.end_tick];
+        expected.extend(geometry.markers.iter().map(|marker| marker.connector));
+        expected.extend(geometry.markers.iter().map(|marker| marker.bounds));
+        expected.push(panel);
+        let drawn = quads(&harness);
+
+        assert_eq!(
+            drawn, expected,
+            "every quad keeps the node-local position the row drew it at"
+        );
+        let bounds = harness.canvas().expect("the row draws a canvas").bounds();
+        assert!(
+            drawn.iter().all(|quad| {
+                quad.origin.x >= bounds.origin.x
+                    && quad.origin.y >= bounds.origin.y
+                    && quad.max().x <= bounds.max().x
+                    && quad.max().y <= bounds.max().y
+            }),
+            "the clip the row moved to a container guards content the row already bounds"
+        );
+    }
+
+    #[test]
     fn switching_the_language_repaints_the_labels() {
         let mut harness = a_timeline();
         let english = harness.canvas().expect("the timeline drew a canvas");
@@ -1970,13 +2236,13 @@ mod tests {
     fn a_canvas_that_the_layout_has_not_measured_is_left_alone() {
         let mut app = WidgetTestApp::with_translate(product_translate(LanguageCode::En));
         let page = page(&mut app, px(720.0), HEIGHT);
-        let node = app
+        let nodes = app
             .with_cx(|cx| {
                 let theme = cx.theme().clone();
                 build_canvas(cx.tree_mut(), page, theme)
             })
             .expect("the canvas builds");
-        let mut paint = TimelinePaint::new(node);
+        let mut paint = TimelinePaint::new(nodes);
         let snapshot = Arc::new(snapshot(vec![fill(
             &address("1"),
             &listing(),
@@ -1993,7 +2259,7 @@ mod tests {
             .expect("the timeline syncs");
         app.drain();
 
-        assert!(app.canvas_primitives(node).is_empty());
+        assert!(app.canvas_primitives(nodes.canvas).is_empty());
     }
 
     #[test]
@@ -2029,5 +2295,50 @@ mod tests {
                 .canvas()
                 .expect("the row's node still holds its last canvas")
         ));
+    }
+
+    fn golden_pixels(harness: &WidgetTestApp, size: (u32, u32), name: &str) {
+        use ui_core::math::DevicePixelRatio;
+
+        let window = harness.window();
+        let target = harness.app().window(window).expect("the harness window");
+        let image = ui_core::test_support::pixels::render_offscreen(
+            harness.app(),
+            target,
+            size,
+            DevicePixelRatio::ONE,
+            &[],
+        )
+        .expect("the timeline renders offscreen");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name);
+        if std::env::var("KYS_CAPTURE_GOLDEN").is_ok() {
+            std::fs::create_dir_all(path.parent().expect("the golden directory"))
+                .expect("golden dir");
+            std::fs::write(&path, &image.rgba8).expect("golden write");
+        }
+        let reference = std::fs::read(&path).expect("golden read");
+        assert_eq!(
+            image.rgba8.len(),
+            reference.len(),
+            "{name}: the golden size"
+        );
+        let differing = image
+            .rgba8
+            .iter()
+            .zip(reference.iter())
+            .filter(|(drawn, reference)| drawn != reference)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{name} differs from the reference in {differing} bytes"
+        );
+    }
+
+    #[test]
+    fn the_timeline_pixels_match_the_reference() {
+        let harness = a_timeline();
+        golden_pixels(&harness.app, (720, 136), "timeline_720x136_dpr1.rgba");
     }
 }

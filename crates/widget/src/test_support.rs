@@ -21,7 +21,7 @@ use ui_core::{
         canvas::Canvas,
         color::Color,
         geometry::GeometryId,
-        primitive::{ClipOp, GradientKind, Primitive, QuadPaint},
+        primitive::{GradientKind, Primitive, QuadPaint},
     },
     test_support::{
         app::TestApp,
@@ -670,26 +670,6 @@ fn canvas_primitive(primitive: &Primitive) -> CanvasPrimitive {
             glyphs: 0,
             geometry: None,
         },
-        Primitive::Clip(ClipOp::Push(clip)) => CanvasPrimitive {
-            kind: PrimitiveKind::ClipPush,
-            bounds: Some(clip.rect),
-            corner_radius: Some(clip.corner_radius),
-            color: None,
-            border: None,
-            gradient: None,
-            glyphs: 0,
-            geometry: None,
-        },
-        Primitive::Clip(ClipOp::Pop) => CanvasPrimitive {
-            kind: PrimitiveKind::ClipPop,
-            bounds: None,
-            corner_radius: None,
-            color: None,
-            border: None,
-            gradient: None,
-            glyphs: 0,
-            geometry: None,
-        },
         Primitive::Geometry(draw) => CanvasPrimitive {
             kind: PrimitiveKind::Geometry,
             bounds: None,
@@ -827,7 +807,7 @@ mod tests {
             canvas::Canvas,
             color::Color,
             geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
-            primitive::{ClipRect, Path, Quad, QuadPaint},
+            primitive::{Path, Quad, QuadPaint},
             style::StylePatch,
         },
         test_support::record::PrimitiveKind,
@@ -1360,13 +1340,6 @@ mod tests {
             let fill = theme.theme_for(appearance).role(Role::MarketUp);
             let text_color = theme.theme_for(appearance).role(Role::FgDefault);
             let mut canvas = Canvas::new(CANVAS_BOX);
-            assert!(
-                canvas.push_clip(ClipRect {
-                    rect: CANVAS_BOX,
-                    corner_radius: [px(4.0); 4],
-                }),
-                "the fixture's clip is one rounded layer, under the depth limit"
-            );
             canvas.push_quad(Quad {
                 bounds: LogicalRect::new(
                     px(0.0),
@@ -1391,7 +1364,6 @@ mod tests {
                 ),
                 "the fixture records its text recipe"
             );
-            assert!(canvas.pop_clip(), "the fixture closes its clip");
             cx.set_canvas(node, canvas)?;
             self.painted = Some(key);
             if self.progress < CANVAS_TICKS {
@@ -1464,18 +1436,13 @@ mod tests {
         assert_eq!(
             kinds(&primitives),
             [
-                PrimitiveKind::ClipPush,
                 PrimitiveKind::Quad,
                 PrimitiveKind::Path,
-                PrimitiveKind::GlyphRun,
-                PrimitiveKind::ClipPop,
+                PrimitiveKind::GlyphRun
             ],
             "the canvas contents in push order: {primitives:?}"
         );
-        let clip = &primitives[0];
-        assert_eq!(clip.bounds, Some(CANVAS_BOX));
-        assert_eq!(clip.corner_radius, Some([px(4.0); 4]));
-        let quad = &primitives[1];
+        let quad = &primitives[0];
         assert_eq!(
             quad.bounds,
             Some(LogicalRect::new(px(0.0), px(0.0), px(10.0), px(20.0))),
@@ -1487,12 +1454,12 @@ mod tests {
             Some(role_color(&harness, Appearance::Light, Role::MarketUp)),
             "the quad carries the colour the widget wrote"
         );
-        let path = &primitives[2];
+        let path = &primitives[1];
         assert!(
             path.geometry.is_some(),
             "the path names the geometry it draws: {path:?}"
         );
-        let run = &primitives[3];
+        let run = &primitives[2];
         assert!(
             run.glyphs > 0,
             "one GlyphRun entry per text run, with its placed glyphs: {run:?}"
@@ -1505,7 +1472,7 @@ mod tests {
         harness.drain();
         let grown = harness.canvas_primitives(node);
         assert_eq!(
-            grown[1].bounds,
+            grown[0].bounds,
             Some(LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0))),
             "the next frame repainted the quad at the next progress"
         );
@@ -1525,7 +1492,7 @@ mod tests {
             .expect("the node holds a canvas");
         let painted = harness.canvas_primitives(node);
         assert_eq!(
-            painted[1].bounds,
+            painted[0].bounds,
             Some(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(20.0))),
             "the animation reached its last progress"
         );
@@ -1574,7 +1541,7 @@ mod tests {
         harness.drain();
         let node = canvas_node(&harness, &widget);
         let light = harness.canvas_primitives(node);
-        let light_fill = light[1].color.expect("the quad is filled");
+        let light_fill = light[0].color.expect("the quad is filled");
         assert_eq!(
             light_fill,
             role_color(&harness, Appearance::Light, Role::MarketUp)
@@ -1592,7 +1559,7 @@ mod tests {
         );
         harness.drain();
         let dark = harness.canvas_primitives(node);
-        let dark_fill = dark[1].color.expect("the quad is filled");
+        let dark_fill = dark[0].color.expect("the quad is filled");
         assert_eq!(
             dark_fill,
             role_color(&harness, Appearance::Dark, Role::MarketUp)
@@ -1602,7 +1569,7 @@ mod tests {
             "the dark appearance resolves another colour"
         );
         assert_eq!(
-            dark[3].color,
+            dark[2].color,
             Some(role_color(&harness, Appearance::Dark, Role::FgDefault)),
             "the text run follows the theme too"
         );

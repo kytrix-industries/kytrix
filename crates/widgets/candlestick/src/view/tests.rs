@@ -56,6 +56,7 @@ use widget::{
 
 use super::*;
 use crate::{
+    chart::paint::ChartSegment,
     directory::{listing_answer, proves_absent},
     indicator::IndicatorId,
     model::CandlestickSeries,
@@ -429,13 +430,30 @@ impl Pane {
     }
 
     fn canvas_primitives(&self, harness: &WidgetTestApp) -> Vec<CanvasPrimitive> {
-        harness.canvas_primitives(self.canvas(harness))
+        ChartSegment::all()
+            .filter_map(|segment| self.widget.chart.segment_node(segment))
+            .flat_map(|node| harness.canvas_primitives(node))
+            .collect()
     }
 
-    fn canvas_handle(&self, harness: &WidgetTestApp) -> Arc<ui_core::paint::canvas::Canvas> {
-        harness
-            .canvas_handle(self.canvas(harness))
-            .expect("the chart is a canvas node")
+    fn canvas_handles(&self, harness: &WidgetTestApp) -> Vec<Arc<ui_core::paint::canvas::Canvas>> {
+        ChartSegment::all()
+            .filter_map(|segment| self.widget.chart.segment_node(segment))
+            .filter_map(|node| harness.canvas_handle(node))
+            .collect()
+    }
+
+    fn kept_canvases(
+        &self,
+        harness: &WidgetTestApp,
+        before: &[Arc<ui_core::paint::canvas::Canvas>],
+    ) -> bool {
+        let after = self.canvas_handles(harness);
+        before.len() == after.len()
+            && before
+                .iter()
+                .zip(&after)
+                .all(|(before, after)| Arc::ptr_eq(before, after))
     }
 
     fn layout_width(&self) -> Option<LogicalPx> {
@@ -1619,7 +1637,7 @@ fn the_scope_should_be_settled_against_what_the_route_publishes() {
 fn moving_the_data_time_zone_should_repaint_the_chart() {
     let mut harness = harness();
     let mut pane = drawn_pane(&mut harness, live_edge_snapshot(20, 20));
-    let before = pane.canvas_handle(&harness);
+    let before = pane.canvas_handles(&harness);
 
     let signal = harness.services().config;
     let mut settings = (*harness.app().read(&signal)).clone();
@@ -1629,7 +1647,7 @@ fn moving_the_data_time_zone_should_repaint_the_chart() {
     pane.frame(&mut harness);
 
     assert!(
-        !Arc::ptr_eq(&before, &pane.canvas_handle(&harness)),
+        !pane.kept_canvases(&harness, &before),
         "the time axis labels follow the zone they are formatted in"
     );
 }
@@ -1685,7 +1703,7 @@ fn the_countdown_should_repaint_only_when_its_label_moves() {
             remaining_time_label(newest, TimeFrame::Minute1, &route().venue, *timestamp) != current
         })
         .expect("a label that differs exists within one candle");
-    let before = pane.canvas_handle(&harness);
+    let before = pane.canvas_handles(&harness);
 
     pane.write(&mut harness, wake, Some(moved));
     let requests = harness.frame_requests();
@@ -1696,10 +1714,10 @@ fn the_countdown_should_repaint_only_when_its_label_moves() {
         harness.frame_requests() > requests,
         "a moved countdown asks for the frame that draws it"
     );
-    assert!(!Arc::ptr_eq(&before, &pane.canvas_handle(&harness)));
+    assert!(!pane.kept_canvases(&harness, &before));
 
     pane.write(&mut harness, wake, Some(moved));
-    let settled = pane.canvas_handle(&harness);
+    let settled = pane.canvas_handles(&harness);
     let requests = harness.frame_requests();
     pane.sync(&mut harness);
     harness.drain();
@@ -1707,7 +1725,7 @@ fn the_countdown_should_repaint_only_when_its_label_moves() {
     assert!(!harness.rendered(), "an unchanged label draws nothing (I3)");
     assert_eq!(harness.frame_requests(), requests);
     assert!(
-        Arc::ptr_eq(&settled, &pane.canvas_handle(&harness)),
+        pane.kept_canvases(&harness, &settled),
         "and the canvas is not rebuilt"
     );
 }
@@ -1748,7 +1766,7 @@ fn the_chart_should_draw_its_candles_on_the_canvas() {
 
     assert!(
         harness.has_canvas(pane.canvas(&harness)),
-        "the body's node is a canvas"
+        "the body's node holds the chart's canvases"
     );
     let primitives = pane.canvas_primitives(&harness);
     assert!(
@@ -1763,22 +1781,26 @@ fn the_chart_should_draw_its_candles_on_the_canvas() {
             .any(|primitive| primitive.kind == PrimitiveKind::GlyphRun),
         "the axes and the readout are labelled"
     );
-    let pushed = primitives
-        .iter()
-        .filter(|primitive| primitive.kind == PrimitiveKind::ClipPush)
+    let painted = ChartSegment::all()
+        .filter(|segment| {
+            pane.widget
+                .chart
+                .segment_node(*segment)
+                .and_then(|node| harness.canvas_handle(node))
+                .is_some_and(|canvas| !canvas.is_empty())
+        })
         .count();
-    let popped = primitives
-        .iter()
-        .filter(|primitive| primitive.kind == PrimitiveKind::ClipPop)
-        .count();
-    assert_eq!(pushed, popped, "every clip the chart opened is closed");
+    assert!(
+        painted > 1,
+        "the chart spreads its drawing across clipped segments"
+    );
 }
 
 #[test]
 fn a_settled_chart_should_not_rewrite_its_canvas_or_ask_for_a_frame() {
     let mut harness = harness();
     let mut pane = drawn_pane(&mut harness, live_edge_snapshot(30, 30));
-    let before = pane.canvas_handle(&harness);
+    let before = pane.canvas_handles(&harness);
     let requests = harness.frame_requests();
 
     pane.sync(&mut harness);
@@ -1787,11 +1809,11 @@ fn a_settled_chart_should_not_rewrite_its_canvas_or_ask_for_a_frame() {
     assert!(!harness.rendered(), "a steady frame draws nothing (I3)");
     assert_eq!(harness.frame_requests(), requests);
     assert!(
-        Arc::ptr_eq(&before, &pane.canvas_handle(&harness)),
-        "a sync that changed nothing must not replace the canvas"
+        pane.kept_canvases(&harness, &before),
+        "a sync that changed nothing must not replace the canvases"
     );
     assert!(
-        harness.paint_entries(pane.canvas(&harness)).is_empty(),
+        pane.canvas_primitives(&harness).is_empty(),
         "an idle round paints nothing, so the chart was not redrawn"
     );
 }
@@ -1800,7 +1822,7 @@ fn a_settled_chart_should_not_rewrite_its_canvas_or_ask_for_a_frame() {
 fn panning_the_viewport_should_replace_the_canvas() {
     let mut harness = harness();
     let mut pane = drawn_pane(&mut harness, live_edge_snapshot(60, 60));
-    let before = pane.canvas_handle(&harness);
+    let before = pane.canvas_handles(&harness);
 
     pane.with(&mut harness, |widget, _cx| {
         assert!(widget.pan_by(-10), "panning back moves the viewport");
@@ -1808,7 +1830,7 @@ fn panning_the_viewport_should_replace_the_canvas() {
     pane.frame(&mut harness);
 
     assert!(
-        !Arc::ptr_eq(&before, &pane.canvas_handle(&harness)),
+        !pane.kept_canvases(&harness, &before),
         "a moved viewport is a different drawing"
     );
     assert!(pane.widget.viewport.right_timestamp.is_some());

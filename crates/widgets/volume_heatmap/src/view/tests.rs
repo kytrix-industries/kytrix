@@ -14,7 +14,7 @@ use ui_core::{
     event::{Event, InputEvent},
     interaction::ScrollConfig,
     math::{LogicalPoint, LogicalSize, px},
-    node::{builder::NodeBuilder, tree::NodeKind},
+    node::builder::NodeBuilder,
     paint::canvas::Canvas,
 };
 use ui_kit::theme::appearance::Appearance;
@@ -26,6 +26,7 @@ use widget::{
 
 use super::*;
 use crate::{
+    chart::HeatMapSegment,
     model::{HeatMapEntry, PriceDirection},
     service::{
         VolumeHeatMapResponse, VolumeHeatMapSnapshot, VolumeHeatMapStreamMessage,
@@ -388,19 +389,20 @@ fn publish_generation(harness: &mut WidgetTestApp) {
     harness.app_mut().write(&signal, next);
 }
 
-fn canvas(harness: &WidgetTestApp, pane: &Pane) -> Arc<Canvas> {
-    let node = harness
-        .find_by_debug_prefix(pane.page, "TEST_VOLUME_HEATMAP_CANVAS")
-        .expect("the pane's body draws a canvas");
-    match harness
-        .tree()
-        .get(node)
-        .expect("the canvas node exists")
-        .kind()
-    {
-        NodeKind::Canvas(canvas) => Arc::clone(canvas),
-        other => panic!("the map's node is a canvas, not {other:?}"),
-    }
+fn canvases(harness: &WidgetTestApp, pane: &Pane) -> Vec<Arc<Canvas>> {
+    HeatMapSegment::all()
+        .filter_map(|segment| pane.widget.chart.segment_node(segment))
+        .filter_map(|node| harness.canvas_handle(node))
+        .collect()
+}
+
+fn kept_canvases(harness: &WidgetTestApp, pane: &Pane, before: &[Arc<Canvas>]) -> bool {
+    let after = canvases(harness, pane);
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(&after)
+            .all(|(before, after)| Arc::ptr_eq(before, after))
 }
 
 fn countdown_label(harness: &WidgetTestApp, pane: &Pane) -> Option<SmolStr> {
@@ -1381,13 +1383,13 @@ fn a_steady_canvas_should_be_kept() {
     build_body(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
 
-    let drawn = canvas(&harness, &pane);
+    let drawn = canvases(&harness, &pane);
     frame(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
 
     assert!(
-        Arc::ptr_eq(&drawn, &canvas(&harness, &pane)),
-        "a steady frame keeps the canvas it is drawn from"
+        kept_canvases(&harness, &pane, &drawn),
+        "a steady frame keeps the canvases it is drawn from"
     );
 }
 
@@ -1400,7 +1402,7 @@ fn another_map_should_redraw_the_canvas() {
     a_whole_map(&mut harness, &mut pane);
     build_body(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
-    let drawn = canvas(&harness, &pane);
+    let drawn = canvases(&harness, &pane);
 
     let mut second = (*entries()).to_vec();
     second[0].notional_label = SmolStr::new_static("240");
@@ -1408,7 +1410,7 @@ fn another_map_should_redraw_the_canvas() {
     frame(&mut harness, &mut pane);
 
     assert!(
-        !Arc::ptr_eq(&drawn, &canvas(&harness, &pane)),
+        !kept_canvases(&harness, &pane, &drawn),
         "a new map is a new canvas"
     );
 }
@@ -1422,14 +1424,14 @@ fn a_dark_appearance_should_redraw_the_map() {
     a_whole_map(&mut harness, &mut pane);
     build_body(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
-    let light = canvas(&harness, &pane);
+    let light = canvases(&harness, &pane);
 
     let theme = harness.services().theme.clone();
     theme.set_appearance(harness.app_mut(), Appearance::Dark);
     frame(&mut harness, &mut pane);
 
     assert!(
-        !Arc::ptr_eq(&light, &canvas(&harness, &pane)),
+        !kept_canvases(&harness, &pane, &light),
         "the dark appearance repaints the map in the dark roles"
     );
 }
@@ -1642,7 +1644,7 @@ fn a_display_time_zone_change_should_not_redraw_the_map() {
     build_body(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
     harness.run_until_idle();
-    let drawn = canvas(&harness, &pane);
+    let drawn = canvases(&harness, &pane);
     let fetches = source.fetch_count();
 
     let signal = harness.services().config;
@@ -1652,7 +1654,7 @@ fn a_display_time_zone_change_should_not_redraw_the_map() {
     frame(&mut harness, &mut pane);
 
     assert!(
-        Arc::ptr_eq(&drawn, &canvas(&harness, &pane)),
+        kept_canvases(&harness, &pane, &drawn),
         "the map draws no time, so another data time zone is not a redraw"
     );
     assert_eq!(

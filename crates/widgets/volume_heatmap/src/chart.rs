@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
 use i18n::t_smol;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, id::NodeId},
+    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
     paint::{
         canvas::Canvas,
         color::Color,
-        primitive::{Border, ClipRect, Quad, QuadPaint},
-        style::StylePatch,
+        primitive::{Border, Quad, QuadPaint},
+        style::{Style, StylePatch},
         style_builder::StyleBuilder,
     },
     text::{TextAlign, TextContent, TextStylePatch},
@@ -32,6 +32,31 @@ const TILE_GUTTER: LogicalPx = px(1.0);
 const TEXT_CACHE_CAPACITY: usize = TILE_LIMIT * 2;
 
 pub(crate) const HEATMAP_SELECTOR: &str = "TEST_VOLUME_HEATMAP_CANVAS";
+const FIXED_SEGMENTS: usize = 1;
+pub(crate) const SEGMENT_COUNT: usize = FIXED_SEGMENTS + TILE_LIMIT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeatMapSegment {
+    Blocks,
+    Labels(usize),
+}
+
+impl HeatMapSegment {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::Blocks).chain((0..TILE_LIMIT).map(Self::Labels))
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Blocks => 0,
+            Self::Labels(index) => 1 + index,
+        }
+    }
+
+    fn clips(self) -> bool {
+        matches!(self, Self::Labels(_))
+    }
+}
 
 #[derive(Clone, Debug)]
 struct PreparedTile {
@@ -189,8 +214,18 @@ struct PaintedKey {
     colors: ChartColors,
 }
 
+#[derive(Clone, Copy)]
+struct SegmentNodes {
+    container: NodeId,
+    canvas: NodeId,
+}
+
 pub(crate) struct VolumeHeatMapChart {
     node: Option<NodeId>,
+    frame: Option<NodeId>,
+    frame_rect: Option<LogicalRect>,
+    segments: Vec<SegmentNodes>,
+    rects: Vec<LogicalRect>,
     data: PreparedHeatMap,
     revision: u64,
     layout: Option<Layout>,
@@ -203,6 +238,10 @@ impl VolumeHeatMapChart {
     pub(crate) fn new() -> Self {
         Self {
             node: None,
+            frame: None,
+            frame_rect: None,
+            segments: Vec::with_capacity(SEGMENT_COUNT),
+            rects: vec![LogicalRect::default(); SEGMENT_COUNT],
             data: PreparedHeatMap::new(Arc::from([])),
             revision: 0,
             layout: None,
@@ -240,18 +279,20 @@ impl VolumeHeatMapChart {
         let language = cx.language();
         let translate = cx.translate().clone();
         let theme = cx.theme().clone();
-        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+        let label = t_smol!(translate, "widget.names.volume_heatmap");
+        let node = NodeBuilder::boxed()
             .id(HEATMAP_SELECTOR)
             .style(
                 StyleBuilder::new()
                     .flex_1()
                     .min_width_0()
                     .min_height_0()
+                    .relative()
                     .build(),
             )
             .a11y(A11yOverride {
                 role: Some(A11yRole::Group),
-                label: Some(t_smol!(translate, "widget.names.volume_heatmap")),
+                label: Some(label),
                 ..A11yOverride::default()
             })
             .bind_a11y(move |read| {
@@ -266,6 +307,30 @@ impl VolumeHeatMapChart {
                 StylePatch::default()
             })
             .build(cx.tree_mut(), parent)?;
+        let frame = NodeBuilder::boxed()
+            .style(frame_style(LogicalRect::default()))
+            .hit_focus_skip(HitFocusSkip::Container)
+            .a11y(hidden_a11y())
+            .build(cx.tree_mut(), node)?;
+        self.segments.clear();
+        for segment in HeatMapSegment::all() {
+            let container = NodeBuilder::boxed()
+                .id(format_smolstr!(
+                    "{HEATMAP_SELECTOR}.segment.{}",
+                    segment.index()
+                ))
+                .style(segment_style(LogicalRect::default(), segment.clips()))
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(hidden_a11y())
+                .build(cx.tree_mut(), frame)?;
+            let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+                .style(StyleBuilder::new().size_full().build())
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(hidden_a11y())
+                .build(cx.tree_mut(), container)?;
+            self.segments.push(SegmentNodes { container, canvas });
+        }
+        self.frame = Some(frame);
         self.node = Some(node);
         Ok(())
     }
@@ -308,8 +373,29 @@ impl VolumeHeatMapChart {
         let Some(layout) = layout.as_ref() else {
             return Ok(false);
         };
-        let canvas = paint(cx.app_mut(), data, layout, *hover, colors, text);
-        let changed = cx.set_canvas(node, canvas)?;
+        let chart_bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
+        let segments = paint(cx.app_mut(), data, layout, *hover, colors, text);
+        let mut changed = false;
+        if let Some(frame_node) = self.frame
+            && self.frame_rect != Some(chart_bounds)
+        {
+            cx.tree_mut()
+                .set_style(frame_node, frame_style(chart_bounds))?;
+            self.frame_rect = Some(chart_bounds);
+            changed = true;
+        }
+        for (segment, rect, canvas) in segments {
+            let index = segment.index();
+            if self.rects[index] != rect {
+                self.rects[index] = rect;
+                cx.tree_mut().set_style(
+                    self.segments[index].container,
+                    segment_style(rect, segment.clips()),
+                )?;
+                changed = true;
+            }
+            changed |= cx.set_canvas(self.segments[index].canvas, canvas)?;
+        }
         self.painted = Some(key);
         Ok(changed)
     }
@@ -355,6 +441,23 @@ impl VolumeHeatMapChart {
         self.hover.take().is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn segment_node(&self, segment: HeatMapSegment) -> Option<NodeId> {
+        self.segments.get(segment.index()).map(|nodes| nodes.canvas)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_container(&self, segment: HeatMapSegment) -> Option<NodeId> {
+        self.segments
+            .get(segment.index())
+            .map(|nodes| nodes.container)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_rect(&self, segment: HeatMapSegment) -> Option<LogicalRect> {
+        self.rects.get(segment.index()).copied()
+    }
+
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
         if let Some(node) = self.node.take()
             && cx.tree().get(node).is_ok()
@@ -362,6 +465,10 @@ impl VolumeHeatMapChart {
             let window = cx.window();
             let _ = cx.app_mut().remove_node(window, node);
         }
+        self.frame = None;
+        self.frame_rect = None;
+        self.segments.clear();
+        self.rects.fill(LogicalRect::default());
         self.layout = None;
         self.painted = None;
         self.hover = None;
@@ -379,20 +486,59 @@ impl VolumeHeatMapChart {
             .map(|layout| layout.tiles.to_vec())
             .unwrap_or_default()
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn canvas_for_test<'a>(
-        &self,
-        app: &'a App,
-        window: ui_core::window::WindowId,
-    ) -> Option<&'a Canvas> {
-        let node = self.node?;
-        let target = app.window(window)?.tree().get(node).ok()?;
-        match target.kind() {
-            ui_core::node::tree::NodeKind::Canvas(canvas) => Some(canvas),
-            _ => None,
-        }
+type PaintedSegment = (HeatMapSegment, LogicalRect, Canvas);
+
+struct SegmentCanvas {
+    rect: LogicalRect,
+    canvas: Canvas,
+}
+
+fn hidden_a11y() -> A11yOverride {
+    A11yOverride {
+        hidden: true,
+        ..A11yOverride::default()
     }
+}
+
+fn frame_style(bounds: LogicalRect) -> Style {
+    StyleBuilder::new()
+        .absolute()
+        .left(bounds.origin.x)
+        .top(bounds.origin.y)
+        .width(bounds.size.width.max(px(0.0)))
+        .height(bounds.size.height.max(px(0.0)))
+        .overflow_hidden()
+        .build()
+}
+
+fn segment_style(rect: LogicalRect, clips: bool) -> Style {
+    let style = StyleBuilder::new()
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .width(rect.size.width.max(px(0.0)))
+        .height(rect.size.height.max(px(0.0)));
+    if clips {
+        style.overflow_hidden().build()
+    } else {
+        style.build()
+    }
+}
+
+fn collect_segments(mut slots: Vec<Option<SegmentCanvas>>) -> Vec<PaintedSegment> {
+    HeatMapSegment::all()
+        .map(|segment| {
+            let painted = slots[segment.index()]
+                .take()
+                .unwrap_or_else(|| SegmentCanvas {
+                    rect: LogicalRect::default(),
+                    canvas: Canvas::new(LogicalRect::default()),
+                });
+            (segment, painted.rect, painted.canvas)
+        })
+        .collect()
 }
 
 fn paint(
@@ -402,70 +548,135 @@ fn paint(
     hover: Option<usize>,
     colors: ChartColors,
     text: &mut ChartTextCache,
-) -> Canvas {
-    let mut canvas = Canvas::new(layout.bounds);
-    let _ = canvas.push_clip(ClipRect {
-        rect: layout.bounds,
-        corner_radius: [px(0.0); 4],
-    });
-    for (index, (tile, bounds)) in data.tiles.iter().zip(layout.tiles.iter()).enumerate() {
-        let Some(block) = tile_block_bounds(*bounds) else {
-            continue;
-        };
-        let corner_radius = tile_corner_radii(block);
-        canvas.push_quad(Quad {
-            bounds: block,
-            corner_radius,
-            paint: QuadPaint::Solid {
-                fill: colors.tile(tile.direction),
-                border: Some(Border {
-                    width: TILE_BORDER_WIDTH,
-                    color: colors.border,
-                }),
-            },
-        });
-        if hover == Some(index) {
-            canvas.push_quad(Quad {
-                bounds: block,
-                corner_radius,
-                paint: QuadPaint::Solid {
-                    fill: colors.hover,
-                    border: None,
+) -> Vec<PaintedSegment> {
+    let mut painter = HeatMapPainter {
+        app,
+        text,
+        colors,
+        hover,
+        layout,
+        segments: (0..SEGMENT_COUNT).map(|_| None).collect(),
+    };
+    painter.paint(data);
+    collect_segments(painter.segments)
+}
+
+struct HeatMapPainter<'a> {
+    app: &'a mut App,
+    text: &'a mut ChartTextCache,
+    colors: ChartColors,
+    hover: Option<usize>,
+    layout: &'a Layout,
+    segments: Vec<Option<SegmentCanvas>>,
+}
+
+impl HeatMapPainter<'_> {
+    fn paint(&mut self, data: &PreparedHeatMap) {
+        let bounds = self.layout.bounds;
+        for (index, (tile, tile_bounds)) in
+            data.tiles.iter().zip(self.layout.tiles.iter()).enumerate()
+        {
+            let Some(block) = tile_block_bounds(*tile_bounds) else {
+                continue;
+            };
+            let corner_radius = tile_corner_radii(block);
+            self.push_quad(
+                HeatMapSegment::Blocks,
+                bounds,
+                Quad {
+                    bounds: block,
+                    corner_radius,
+                    paint: QuadPaint::Solid {
+                        fill: self.colors.tile(tile.direction),
+                        border: Some(Border {
+                            width: TILE_BORDER_WIDTH,
+                            color: self.colors.border,
+                        }),
+                    },
                 },
-            });
+            );
+            if self.hover == Some(index) {
+                self.push_quad(
+                    HeatMapSegment::Blocks,
+                    bounds,
+                    Quad {
+                        bounds: block,
+                        corner_radius,
+                        paint: QuadPaint::Solid {
+                            fill: self.colors.hover,
+                            border: None,
+                        },
+                    },
+                );
+            }
+        }
+
+        for (index, (tile, tile_bounds)) in
+            data.tiles.iter().zip(self.layout.tiles.iter()).enumerate()
+        {
+            let Some(block) = tile_block_bounds(*tile_bounds) else {
+                continue;
+            };
+            let font_size = tile_font_size(block, bounds);
+            let line_height = tile_line_height(font_size);
+            let available_width = (block.size.width - TILE_TEXT_INSET * 2.0).max(px(0.0));
+            if available_width <= px(0.0) || block.size.height <= px(0.0) {
+                continue;
+            }
+            let style = label_style(font_size, line_height, self.colors.label(tile.direction));
+            let origin = LogicalPoint::new(
+                block.origin.x + TILE_TEXT_INSET,
+                block.origin.y + TILE_TEXT_INSET,
+            );
+            let base_asset = self.text.content(self.app, &tile.base_asset_label, &style);
+            self.push_content(HeatMapSegment::Labels(index), block, base_asset, origin);
+            let notional = self.text.content(self.app, &tile.notional_label, &style);
+            self.push_content(
+                HeatMapSegment::Labels(index),
+                block,
+                notional,
+                LogicalPoint::new(origin.x, origin.y + line_height),
+            );
         }
     }
 
-    for (tile, bounds) in data.tiles.iter().zip(layout.tiles.iter()) {
-        let Some(block) = tile_block_bounds(*bounds) else {
-            continue;
-        };
-        let font_size = tile_font_size(block, layout.bounds);
-        let line_height = tile_line_height(font_size);
-        let available_width = (block.size.width - TILE_TEXT_INSET * 2.0).max(px(0.0));
-        if available_width <= px(0.0) || block.size.height <= px(0.0) {
-            continue;
-        }
-        let style = label_style(font_size, line_height, colors.label(tile.direction));
-        let _ = canvas.push_clip(ClipRect {
-            rect: block,
-            corner_radius: [px(0.0); 4],
+    fn canvas(&mut self, segment: HeatMapSegment, clip: LogicalRect) -> &mut Canvas {
+        let slot = &mut self.segments[segment.index()];
+        let slot = slot.get_or_insert_with(|| SegmentCanvas {
+            rect: clip,
+            canvas: Canvas::new(LogicalRect::from_origin_size(LogicalPoint::ZERO, clip.size)),
         });
-        let origin = LogicalPoint::new(
-            block.origin.x + TILE_TEXT_INSET,
-            block.origin.y + TILE_TEXT_INSET,
+        debug_assert_eq!(
+            slot.rect, clip,
+            "a map segment is drawn into one clip per frame"
         );
-        let base_asset = text.content(app, &tile.base_asset_label, &style);
-        let _ = canvas.push_text(base_asset, origin);
-        let notional = text.content(app, &tile.notional_label, &style);
-        let _ = canvas.push_text(
-            notional,
-            LogicalPoint::new(origin.x, origin.y + line_height),
-        );
-        let _ = canvas.pop_clip();
+        &mut slot.canvas
     }
-    let _ = canvas.pop_clip();
-    canvas
+
+    fn push_quad(&mut self, segment: HeatMapSegment, clip: LogicalRect, quad: Quad) {
+        let local = LogicalRect::new(
+            quad.bounds.origin.x - clip.origin.x,
+            quad.bounds.origin.y - clip.origin.y,
+            quad.bounds.size.width,
+            quad.bounds.size.height,
+        );
+        let quad = Quad {
+            bounds: local,
+            ..quad
+        };
+        self.canvas(segment, clip).push_quad(quad);
+    }
+
+    fn push_content(
+        &mut self,
+        segment: HeatMapSegment,
+        clip: LogicalRect,
+        content: TextContent,
+        origin: LogicalPoint,
+    ) -> bool {
+        let local = LogicalPoint::new(origin.x - clip.origin.x, origin.y - clip.origin.y);
+        self.canvas(segment, clip).push_text(content, local)
+    }
 }
 
 fn tile_block_bounds(bounds: LogicalRect) -> Option<LogicalRect> {
@@ -649,8 +860,10 @@ fn contains_half_open(bounds: LogicalRect, position: LogicalPoint) -> bool {
 mod tests {
     use market_participants_model::decimal::Quantity;
     use ui_core::{
-        math::LogicalPoint, node::builder::NodeBuilder, paint::primitive::Primitive,
-        test_support::record::PrimitiveKind, window::WindowId,
+        math::{DevicePixelRatio, LogicalPoint},
+        node::builder::NodeBuilder,
+        paint::primitive::Primitive,
+        test_support::record::PrimitiveKind,
     };
     use ui_kit::theme::appearance::Appearance;
     use widget::test_support::WidgetTestApp;
@@ -721,7 +934,6 @@ mod tests {
     struct ChartHarness {
         app: WidgetTestApp,
         chart: VolumeHeatMapChart,
-        window: WindowId,
         page: NodeId,
     }
 
@@ -731,10 +943,20 @@ mod tests {
             app.with_cx(|cx| chart.sync(cx)).expect("the chart syncs")
         }
 
-        fn canvas(&self) -> &Canvas {
-            self.chart
-                .canvas_for_test(self.app.app(), self.window)
-                .expect("the chart drew a canvas")
+        fn canvases(&self) -> Vec<Arc<Canvas>> {
+            HeatMapSegment::all()
+                .filter_map(|segment| self.chart.segment_node(segment))
+                .filter_map(|node| self.app.canvas_handle(node))
+                .collect()
+        }
+
+        fn kept_canvases(&self, before: &[Arc<Canvas>]) -> bool {
+            let after = self.canvases();
+            before.len() == after.len()
+                && before
+                    .iter()
+                    .zip(&after)
+                    .all(|(before, after)| Arc::ptr_eq(before, after))
         }
 
         fn release(&mut self) {
@@ -762,19 +984,13 @@ mod tests {
 
     fn harness_in(width: f32, height: f32, entries: Arc<[HeatMapEntry]>) -> ChartHarness {
         let mut app = WidgetTestApp::new();
-        let window = app.window();
         let page = page(&mut app, width, height);
         let mut chart = app.with_cx(|_| VolumeHeatMapChart::new());
         chart.set_entries(entries);
         app.with_cx(|cx| chart.build(cx, page))
             .expect("the chart builds");
         app.drain();
-        let mut harness = ChartHarness {
-            app,
-            chart,
-            window,
-            page,
-        };
+        let mut harness = ChartHarness { app, chart, page };
         harness.sync();
         harness
     }
@@ -800,27 +1016,23 @@ mod tests {
         })
     }
 
-    fn primitives(harness: &ChartHarness) -> Vec<&Primitive> {
-        harness.canvas().primitives().iter().collect()
-    }
-
-    fn canvas_arc(harness: &ChartHarness) -> Arc<Canvas> {
+    fn primitives(harness: &ChartHarness) -> Vec<Primitive> {
         harness
-            .app
-            .canvas_handle(harness.chart.node().expect("the chart built"))
-            .expect("the chart holds a canvas")
+            .canvases()
+            .iter()
+            .flat_map(|canvas| canvas.primitives().iter().cloned())
+            .collect()
     }
 
     fn glyph_runs(harness: &ChartHarness) -> usize {
-        harness
-            .app
-            .canvas_primitives(harness.chart.node().expect("the chart built"))
-            .iter()
+        HeatMapSegment::all()
+            .filter_map(|segment| harness.chart.segment_node(segment))
+            .flat_map(|node| harness.app.canvas_primitives(node))
             .filter(|primitive| primitive.kind == PrimitiveKind::GlyphRun)
             .count()
     }
 
-    fn quads(harness: &ChartHarness) -> Vec<&Quad> {
+    fn quads(harness: &ChartHarness) -> Vec<Quad> {
         primitives(harness)
             .into_iter()
             .filter_map(|primitive| match primitive {
@@ -1239,19 +1451,19 @@ mod tests {
     #[test]
     fn a_steady_canvas_should_be_kept() {
         let mut harness = harness();
-        let drawn = canvas_arc(&harness);
+        let drawn = harness.canvases();
         assert!(!harness.sync(), "a steady frame paints nothing");
         assert!(!harness.sync(), "and keeps on painting nothing");
         assert!(
-            Arc::ptr_eq(&drawn, &canvas_arc(&harness)),
-            "a steady frame keeps the canvas it is drawn from"
+            harness.kept_canvases(&drawn),
+            "a steady frame keeps the canvases it is drawn from"
         );
     }
 
     #[test]
     fn a_dark_appearance_should_repaint_the_map() {
         let mut harness = harness();
-        let light = canvas_arc(&harness);
+        let light = harness.canvases();
         assert_eq!(
             quads(&harness)[0].paint,
             QuadPaint::Solid {
@@ -1269,10 +1481,9 @@ mod tests {
             harness.sync(),
             "another appearance is a change the pane has to draw"
         );
-        let dark = canvas_arc(&harness);
         assert!(
-            !Arc::ptr_eq(&light, &dark),
-            "the redraw prepared a canvas of its own"
+            !harness.kept_canvases(&light),
+            "the redraw prepared canvases of its own"
         );
         assert_eq!(
             quads(&harness)[0].paint,
@@ -1318,6 +1529,57 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_label_should_be_clipped_to_its_block() {
+        let mut harness = harness();
+        harness.app.drain();
+        let tiles = harness.chart.tile_bounds();
+        assert_eq!(tiles.len(), 3, "the fixture builds three tiles");
+        for (index, tile) in tiles.iter().enumerate() {
+            let block = tile_block_bounds(*tile).expect("a tile this size keeps a block");
+            let container = harness
+                .chart
+                .segment_container(HeatMapSegment::Labels(index))
+                .expect("the chart built the tile's label segment");
+            assert_eq!(
+                harness
+                    .app
+                    .tree()
+                    .get(container)
+                    .expect("the label container is mounted")
+                    .layout()
+                    .bounds,
+                block,
+                "tile {index}'s labels are clipped to its block"
+            );
+            assert_eq!(
+                harness.chart.segment_rect(HeatMapSegment::Labels(index)),
+                Some(block),
+                "the label segment records the clip it is drawn under"
+            );
+            let canvas = harness
+                .app
+                .canvas_handle(
+                    harness
+                        .chart
+                        .segment_node(HeatMapSegment::Labels(index))
+                        .expect("the label segment holds a canvas"),
+                )
+                .expect("the label canvas is mounted");
+            assert_eq!(
+                canvas.bounds(),
+                LogicalRect::from_origin_size(LogicalPoint::ZERO, block.size),
+                "the label canvas is as large as the block it is clipped to"
+            );
+        }
+    }
+
+    #[test]
+    fn every_map_segment_should_have_its_own_slot() {
+        let indices: Vec<usize> = HeatMapSegment::all().map(HeatMapSegment::index).collect();
+        assert_eq!(indices, (0..SEGMENT_COUNT).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_hover_should_not_rebuild_the_label_cache() {
         let mut harness = harness_in(WIDTH, HEIGHT, entries(&["BTC"]));
         harness.app.drain();
@@ -1342,7 +1604,7 @@ mod tests {
     fn a_chart_should_keep_its_canvas_when_the_engine_text_atlas_changes() {
         let mut harness = harness();
         harness.app.drain();
-        let canvas = canvas_arc(&harness);
+        let canvases = harness.canvases();
         assert!(glyph_runs(&harness) > 0, "the map labels its tiles");
 
         let stack = harness.app.app().font_stack().clone();
@@ -1358,8 +1620,8 @@ mod tests {
         harness.app.drain();
 
         assert!(
-            Arc::ptr_eq(&canvas, &canvas_arc(&harness)),
-            "the logical canvas survives an atlas change unchanged"
+            harness.kept_canvases(&canvases),
+            "the logical canvases survive an atlas change unchanged"
         );
         assert!(
             glyph_runs(&harness) > 0,
@@ -1384,11 +1646,11 @@ mod tests {
         harness.chart.set_entries(entries(&["BTC"]));
         assert!(harness.sync(), "the smaller map is a frame");
 
-        let kept = canvas_arc(&harness);
+        let kept = harness.canvases();
         assert!(!harness.sync(), "the smaller map settles at once");
         assert!(
-            Arc::ptr_eq(&kept, &canvas_arc(&harness)),
-            "so the steady frame keeps the canvas it is drawn from"
+            harness.kept_canvases(&kept),
+            "so the steady frame keeps the canvases it is drawn from"
         );
     }
 
@@ -1431,13 +1693,102 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_map_should_draw_nothing_but_its_clip() {
+    fn an_empty_map_should_draw_nothing() {
         let harness = harness_in(WIDTH, HEIGHT, Arc::from([]));
         assert!(harness.chart.is_empty());
         assert_eq!(
             primitives(&harness).len(),
-            2,
-            "an empty map is the frame's own clip and nothing else"
+            0,
+            "an empty map draws no primitive and no plate"
+        );
+        assert!(
+            harness.canvases().iter().all(|canvas| canvas.is_empty()),
+            "and every segment canvas stays empty"
+        );
+    }
+
+    fn golden_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name)
+    }
+
+    fn golden_image(harness: &ChartHarness, size: (u32, u32), scale: f32) -> Vec<u8> {
+        let window = harness.app.window();
+        let target = harness
+            .app
+            .app()
+            .window(window)
+            .expect("the harness window exists");
+        let scale = DevicePixelRatio::new(scale).expect("the golden DPR is a legal ratio");
+        ui_core::test_support::pixels::render_offscreen(harness.app.app(), target, size, scale, &[])
+            .expect("the offscreen renderer draws the map")
+            .rgba8
+    }
+
+    fn golden(name: &str, drawn: &[u8]) {
+        let path = golden_path(name);
+        if std::env::var("KYS_CAPTURE_VOLUME_HEATMAP_GOLDEN").is_ok() {
+            std::fs::create_dir_all(path.parent().expect("the golden path has a directory"))
+                .expect("the golden directory is writable");
+            std::fs::write(&path, drawn).expect("the golden file is writable");
+        }
+        let expected = std::fs::read(&path).expect("the reference golden exists");
+        assert_eq!(
+            drawn.len(),
+            expected.len(),
+            "{name}: the golden size must match the readback"
+        );
+        let differing = drawn
+            .iter()
+            .zip(&expected)
+            .filter(|(drawn, reference)| drawn != reference)
+            .count();
+        eprintln!(
+            "{name}: compared {} bytes, differing {differing}",
+            expected.len()
+        );
+        assert_eq!(
+            differing, 0,
+            "{name}: the map pixels differ from the reference implementation"
+        );
+    }
+
+    #[test]
+    fn map_pixels_match_the_reference() {
+        let mut plain = harness();
+        plain.app.drain();
+        golden(
+            "volume_heatmap_480x320_dpr1.rgba",
+            &golden_image(&plain, (480, 320), 1.0),
+        );
+
+        let mut hovered = harness();
+        assert!(hovered.chart.point_at(middle_of(&hovered, 1)));
+        assert!(hovered.sync());
+        hovered.app.drain();
+        golden(
+            "volume_heatmap_480x320_dpr1_hover.rgba",
+            &golden_image(&hovered, (480, 320), 1.0),
+        );
+
+        let capped_entries: Arc<[HeatMapEntry]> = Arc::from(
+            (0..TILE_LIMIT)
+                .map(|index| {
+                    let volume = u64::try_from(TILE_LIMIT - index).expect("the volume fits u64");
+                    entry(
+                        &format!("ASSET{index}"),
+                        volume,
+                        &format!("{}", volume.saturating_mul(1_000)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut capped = harness_in(320.0, 200.0, capped_entries);
+        capped.app.drain();
+        golden(
+            "volume_heatmap_320x200_dpr1_capped.rgba",
+            &golden_image(&capped, (320, 200), 1.0),
         );
     }
 }

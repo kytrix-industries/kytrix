@@ -13,6 +13,7 @@ use ui_core::{
     paint::{
         canvas::Canvas,
         primitive::{Primitive, QuadPaint},
+        style::Clip,
         style_builder::StyleBuilder,
     },
 };
@@ -1161,6 +1162,24 @@ fn a_collected_reading_should_draw_the_gauge_frame() {
         bounds.size,
         "the canvas covers the node's box"
     );
+    let clip = harness
+        .tree()
+        .parent(node)
+        .expect("the gauge canvas sits in its clip container");
+    let clip = harness
+        .tree()
+        .get(clip)
+        .expect("the gauge's clip container is alive");
+    assert_eq!(
+        clip.clip(),
+        Clip::Bounds,
+        "the gauge is clipped by its node box"
+    );
+    assert_eq!(
+        clip.layout().bounds.size,
+        bounds.size,
+        "the clip covers exactly the gauge box the canvas fills"
+    );
     assert!(
         bounds.size.width > px(96.0) && bounds.size.height > px(72.0),
         "the fixture box is large enough for a gauge: {bounds:?}"
@@ -1935,4 +1954,144 @@ fn two_panes_should_mint_different_header_keys_and_keep_both_handlers() {
         "releasing one pane removed another pane's handler"
     );
     assert!(harness.tree().get(second.parent).is_ok());
+}
+
+fn golden_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name)
+}
+
+fn golden_image(harness: &WidgetTestApp, size: (u32, u32), scale: f32) -> Vec<u8> {
+    let window = harness.window();
+    let target = harness
+        .app()
+        .window(window)
+        .expect("the harness window exists");
+    let scale =
+        ui_core::math::DevicePixelRatio::new(scale).expect("the golden DPR is a legal ratio");
+    ui_core::test_support::pixels::render_offscreen(harness.app(), target, size, scale, &[])
+        .expect("the offscreen renderer draws the gauge")
+        .rgba8
+}
+
+fn opaque_rgba(rgba: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|pixel| {
+            let alpha = u32::from(pixel[3]);
+            let opaque = u32::from(u8::MAX);
+            let mix = |channel: u8| -> u8 {
+                u8::try_from((u32::from(channel) * alpha + opaque * (opaque - alpha)) / opaque)
+                    .expect("a blended channel fits u8")
+            };
+            [mix(pixel[0]), mix(pixel[1]), mix(pixel[2]), u8::MAX]
+        })
+        .collect()
+}
+
+fn golden(name: &str, drawn: &[u8]) {
+    let path = golden_path(name);
+    if std::env::var("KYS_CAPTURE_B1W3_GOLDEN").is_ok() {
+        std::fs::create_dir_all(path.parent().expect("the golden path has a directory"))
+            .expect("the golden directory is writable");
+        std::fs::write(&path, drawn).expect("the golden file is writable");
+    }
+    let expected = std::fs::read(&path).expect("the reference golden exists");
+    assert_eq!(
+        drawn.len(),
+        expected.len(),
+        "{name}: the golden size must match the readback"
+    );
+    let raw_differing = drawn
+        .iter()
+        .zip(&expected)
+        .filter(|(drawn, reference)| drawn != reference)
+        .count();
+    let mut raw_pixels = 0usize;
+    let mut raw_visible_pixels = 0usize;
+    for (drawn, reference) in drawn
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
+    {
+        if drawn == reference {
+            continue;
+        }
+        raw_pixels += 1;
+        if drawn[3] != 0 || reference[3] != 0 {
+            raw_visible_pixels += 1;
+        }
+    }
+    let drawn = opaque_rgba(drawn);
+    let expected = opaque_rgba(&expected);
+    let differing = drawn
+        .iter()
+        .zip(&expected)
+        .filter(|(drawn, reference)| drawn != reference)
+        .count();
+    eprintln!(
+        "{name}: compared {} bytes, raw differing {raw_differing} bytes in {raw_pixels} pixels ({raw_visible_pixels} with coverage), differing over an opaque background {differing}",
+        expected.len()
+    );
+    assert_eq!(
+        raw_visible_pixels, 0,
+        "{name}: a raw difference must stay inside fully transparent pixels"
+    );
+    assert_eq!(
+        differing, 0,
+        "{name}: the gauge pixels differ from the reference implementation"
+    );
+}
+
+#[test]
+fn b1w3_gauge_pixels_should_match_the_reference_implementation() {
+    let mut harness = harness();
+    let mut pane = pane_for(
+        &mut harness,
+        Some(ACCOUNT),
+        FakeSource::new([FetchPlan::Pending]),
+    );
+    load(&mut harness, &mut pane);
+    report_snapshot(&mut harness, &mut pane, snapshot(46));
+    build_body(&mut harness, &mut pane);
+    frame(&mut harness, &mut pane);
+    golden(
+        "fear_and_greed_gauge_800x600_dpr1.rgba",
+        &golden_image(&harness, (800, 600), 1.0),
+    );
+}
+
+fn set_dpr(harness: &mut WidgetTestApp, dpr: f32) {
+    let window = harness.window();
+    harness
+        .app_mut()
+        .window_mut(window)
+        .expect("the harness window exists")
+        .set_device_pixel_ratio(
+            ui_core::math::DevicePixelRatio::new(dpr).expect("the golden DPR is a legal ratio"),
+        );
+    harness.drain();
+}
+
+#[test]
+fn b1w3_gauge_dpr_1_25_pixels_should_match_the_reference_implementation() {
+    let mut harness = harness();
+    let mut pane = pane_for(
+        &mut harness,
+        Some(ACCOUNT),
+        FakeSource::new([FetchPlan::Pending]),
+    );
+    load(&mut harness, &mut pane);
+    report_snapshot(&mut harness, &mut pane, snapshot(46));
+    build_body(&mut harness, &mut pane);
+    frame(&mut harness, &mut pane);
+    set_dpr(&mut harness, 1.25);
+    frame(&mut harness, &mut pane);
+    golden(
+        "fear_and_greed_gauge_800x600_dpr1_25.rgba",
+        &golden_image(&harness, (1000, 750), 1.25),
+    );
 }

@@ -16,7 +16,11 @@ use ui_core::{
 use ui_kit::theme::{appearance::Appearance, role::Role};
 use widget::test_support::WidgetTestApp;
 
-use super::{canvas::ChartCanvas, geometry::ChartLayout};
+use super::{
+    canvas::ChartCanvas,
+    geometry::ChartLayout,
+    paint::{ChartSegment, segment_clip},
+};
 use crate::{
     model::PredictionMarketSnapshot,
     test_support::{charted_market, event_ref, event_with},
@@ -130,23 +134,59 @@ impl ChartHarness {
             .expect("the chart syncs")
     }
 
+    fn primitives(&self) -> Vec<widget::test_support::CanvasPrimitive> {
+        ChartSegment::all()
+            .filter_map(|segment| self.chart.segment_node(segment))
+            .flat_map(|node| self.app.canvas_primitives(node))
+            .collect()
+    }
+
     fn paint(&mut self) -> Vec<widget::test_support::CanvasPrimitive> {
         let _ = self.sync();
         self.app.drain();
-        self.app.canvas_primitives(self.node)
+        self.primitives()
     }
 
-    fn canvas(&self) -> &Canvas {
+    fn segment_canvas(&self, segment: ChartSegment) -> Arc<Canvas> {
+        let node = self
+            .chart
+            .segment_node(segment)
+            .unwrap_or_else(|| panic!("the chart built the {segment:?} segment"));
+        self.app
+            .canvas_handle(node)
+            .unwrap_or_else(|| panic!("the {segment:?} segment holds a canvas"))
+    }
+
+    fn painted_segments(&self) -> usize {
+        let window = self.window;
         self.chart
-            .canvas_for_test(self.app.app(), self.window)
-            .expect("the chart drew a canvas")
+            .segment_canvases_for_test(self.app.app(), window)
+            .into_iter()
+            .filter(|(_, canvas)| !canvas.is_empty())
+            .count()
+    }
+
+    fn all_segment_canvases(&self) -> Vec<Arc<Canvas>> {
+        ChartSegment::all()
+            .map(|segment| self.segment_canvas(segment))
+            .collect()
     }
 
     fn box_of(&self) -> LogicalRect {
-        self.app
-            .canvas_handle(self.node)
-            .expect("the node holds a canvas")
-            .bounds()
+        let bounds = self
+            .app
+            .tree()
+            .get(self.node)
+            .expect("the chart node exists")
+            .layout()
+            .bounds;
+        LogicalRect::from_origin_size(
+            bounds.origin,
+            LogicalSize::new(
+                px(bounds.size.width.value().round()),
+                px(bounds.size.height.value().round()),
+            ),
+        )
     }
 
     fn resize(&mut self, width: LogicalPx, height: LogicalPx) {
@@ -200,6 +240,70 @@ fn kinds(primitives: &[widget::test_support::CanvasPrimitive]) -> Vec<PrimitiveK
 }
 
 #[test]
+fn chart_pixels_match_the_reference() {
+    let mut harness = ChartHarness::new(snapshot());
+    let _ = harness.sync();
+    harness.app.drain();
+    let window = harness.window;
+    let target = harness.app.app().window(window).expect("window");
+    let image = ui_core::test_support::pixels::render_offscreen(
+        harness.app.app(),
+        target,
+        (760, 248),
+        DevicePixelRatio::ONE,
+        &[],
+    )
+    .expect("offscreen render");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/chart_760x248_dpr1.rgba");
+    if std::env::var("KYS_CAPTURE_CHART_GOLDEN").is_ok() {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("golden dir");
+        std::fs::write(&path, &image.rgba8).expect("golden write");
+    }
+    let expected = std::fs::read(&path).expect("golden read");
+    assert_eq!(
+        image.rgba8.len(),
+        expected.len(),
+        "golden size must match the readback"
+    );
+    let differing = image
+        .rgba8
+        .iter()
+        .zip(expected.iter())
+        .filter(|(drawn, reference)| drawn != reference)
+        .count();
+    eprintln!(
+        "chart golden: compared {} bytes, differing {differing}",
+        expected.len()
+    );
+    if differing > 0 {
+        let width = 760usize;
+        let mut shown = 0usize;
+        for pixel in 0..expected.len() / 4 {
+            let range = pixel * 4..pixel * 4 + 4;
+            let drawn = &image.rgba8[range.clone()];
+            let golden = &expected[range];
+            if drawn == golden {
+                continue;
+            }
+            eprintln!(
+                "differing pixel ({}, {}): drawn {drawn:?}, golden {golden:?}",
+                pixel % width,
+                pixel / width
+            );
+            shown += 1;
+            if shown == 20 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        differing, 0,
+        "chart pixels differ from the golden in {differing} bytes"
+    );
+}
+
+#[test]
 fn a_chart_should_fill_the_box_it_is_given() {
     let mut harness = ChartHarness::new(snapshot());
     assert!(harness.sync(), "the first frame paints");
@@ -210,7 +314,7 @@ fn a_chart_should_fill_the_box_it_is_given() {
         "the canvas covers the box the node was given"
     );
     assert!(
-        !harness.canvas().is_empty(),
+        harness.painted_segments() > 0,
         "a chart of two lines draws a grid, axes, meshes and labels"
     );
     let kinds = kinds(&harness.paint());
@@ -225,6 +329,39 @@ fn a_chart_should_fill_the_box_it_is_given() {
     assert!(
         !harness.sync(),
         "a frame that changed nothing builds nothing (I3)"
+    );
+}
+
+#[test]
+fn every_segment_canvas_covers_its_clip() {
+    let mut harness = ChartHarness::new(snapshot());
+    assert!(harness.sync(), "the first frame paints");
+    let window = harness.window;
+    let layout = ChartLayout::new(harness.box_of());
+    let segments = harness
+        .chart
+        .segment_canvases_for_test(harness.app.app(), window);
+    assert_eq!(
+        segments.len(),
+        ChartSegment::all().count(),
+        "every segment draws into a canvas of its own"
+    );
+    for (segment, canvas) in segments {
+        let clip = segment_clip(segment, layout, None);
+        assert_eq!(
+            canvas.bounds(),
+            LogicalRect::from_origin_size(LogicalPoint::ZERO, clip.size),
+            "the {segment:?} canvas is the size of its clip"
+        );
+    }
+    let axis = harness
+        .chart
+        .canvas_for_test(harness.app.app(), window, ChartSegment::AxisLabels)
+        .expect("the axis labels draw into a canvas");
+    assert_eq!(
+        axis.bounds(),
+        layout.bounds,
+        "the unclipped axis segment spans the whole chart"
     );
 }
 
@@ -248,20 +385,22 @@ fn a_steady_canvas_should_be_kept() {
     let mut harness = ChartHarness::new(snapshot());
     assert!(harness.sync());
     harness.app.drain();
-    let drawn = harness
-        .app
-        .canvas_handle(harness.node)
-        .expect("the node holds a canvas");
+    let drawn = harness.all_segment_canvases();
 
     assert!(!harness.sync(), "a steady frame paints nothing");
     assert!(!harness.sync(), "and keeps on painting nothing");
-    let kept = harness
-        .app
-        .canvas_handle(harness.node)
-        .expect("the node holds a canvas");
+    let kept = harness.all_segment_canvases();
+    assert_eq!(
+        drawn.len(),
+        kept.len(),
+        "a steady frame keeps every segment canvas"
+    );
     assert!(
-        Arc::ptr_eq(&drawn, &kept),
-        "a steady frame keeps the canvas it is drawn from"
+        drawn
+            .iter()
+            .zip(&kept)
+            .all(|(drawn, kept)| Arc::ptr_eq(drawn, kept)),
+        "a steady frame keeps the segment canvases it is drawn from"
     );
 }
 
@@ -289,10 +428,7 @@ fn a_chart_should_not_draw_before_it_is_laid_out() {
 fn another_appearance_should_repaint_the_chart_in_the_dark_roles() {
     let mut harness = ChartHarness::new(snapshot());
     assert!(harness.sync());
-    let light = harness
-        .app
-        .canvas_handle(harness.node)
-        .expect("the node holds a canvas");
+    let light = harness.segment_canvas(ChartSegment::GridPlot);
     let light_primitives = harness.paint();
     let light_theme = harness.app.services().theme.theme_for(Appearance::Light);
     assert!(
@@ -308,13 +444,10 @@ fn another_appearance_should_repaint_the_chart_in_the_dark_roles() {
         harness.sync(),
         "another appearance is a change the pane has to draw"
     );
-    let dark = harness
-        .app
-        .canvas_handle(harness.node)
-        .expect("the node holds a canvas");
+    let dark = harness.segment_canvas(ChartSegment::GridPlot);
     assert!(
         !Arc::ptr_eq(&light, &dark),
-        "the redraw prepared a canvas of its own"
+        "the redraw prepared segment canvases of its own"
     );
     let band = harness.paint();
     let dark_theme = harness.app.services().theme.theme_for(Appearance::Dark);
@@ -345,21 +478,15 @@ fn another_appearance_should_repaint_the_chart_in_the_dark_roles() {
 }
 
 #[test]
-fn a_canvas_node_that_was_never_written_paints_no_primitives() {
+fn a_chart_that_was_never_written_paints_no_primitives() {
     let harness = ChartHarness::new(snapshot());
     assert!(
-        harness.app.canvas_primitives(harness.node).is_empty(),
-        "no set_canvas means nothing inside the canvas"
+        ChartSegment::all().all(|segment| harness.segment_canvas(segment).is_empty()),
+        "no sync means no content inside the segment canvases"
     );
-    assert_eq!(
-        harness
-            .app
-            .paint_entries(harness.node)
-            .iter()
-            .filter(|entry| entry.kind == PrimitiveKind::Canvas)
-            .count(),
-        1,
-        "the node is still one opaque canvas in the frame's paint"
+    assert!(
+        harness.app.paint_entries(harness.node).is_empty(),
+        "the chart root holds no canvas of its own"
     );
 }
 
@@ -390,8 +517,8 @@ fn releasing_a_chart_should_hand_its_geometry_and_node_back() {
         "releasing the chart returns its geometry"
     );
     assert!(
-        harness.app.canvas_handle(harness.node).is_none(),
-        "the released chart's canvas node is gone"
+        harness.app.tree().get(harness.node).is_err(),
+        "the released chart's node and its segment canvases are gone"
     );
 }
 
@@ -468,10 +595,7 @@ fn a_font_stack_change_should_not_rewrite_the_chart_canvas() {
     let mut harness = ChartHarness::new(snapshot());
     assert!(harness.sync(), "the first frame paints");
     harness.app.drain();
-    let drawn = harness
-        .app
-        .canvas_handle(harness.node)
-        .expect("the node holds a canvas");
+    let drawn = harness.segment_canvas(ChartSegment::AxisLabels);
 
     let window = harness.app.window();
     let stack = harness.app.app().font_stack().clone();
@@ -488,17 +612,11 @@ fn a_font_stack_change_should_not_rewrite_the_chart_canvas() {
         "the engine re-rasterizes canvas text; the chart owes no frame"
     );
     assert!(
-        Arc::ptr_eq(
-            &drawn,
-            &harness
-                .app
-                .canvas_handle(harness.node)
-                .expect("the node holds a canvas")
-        ),
-        "the canvas value must survive a font stack change"
+        Arc::ptr_eq(&drawn, &harness.segment_canvas(ChartSegment::AxisLabels)),
+        "the canvas values must survive a font stack change"
     );
     assert!(
-        kinds(&harness.app.canvas_primitives(harness.node)).contains(&PrimitiveKind::GlyphRun),
+        kinds(&harness.primitives()).contains(&PrimitiveKind::GlyphRun),
         "the rendered frame still draws the labels"
     );
 }
@@ -514,10 +632,7 @@ fn a_dpi_change_should_not_rewrite_a_hovered_chart_canvas() {
     );
     assert!(harness.sync_at(pointer), "the hovered frame paints");
     harness.app.drain();
-    let drawn = harness
-        .app
-        .canvas_handle(harness.node)
-        .expect("the node holds a canvas");
+    let drawn = harness.segment_canvas(ChartSegment::AxisLabels);
 
     let window = harness.app.window();
     harness
@@ -533,17 +648,11 @@ fn a_dpi_change_should_not_rewrite_a_hovered_chart_canvas() {
         "the engine rasterizes canvas text per window DPR; the chart owes no frame"
     );
     assert!(
-        Arc::ptr_eq(
-            &drawn,
-            &harness
-                .app
-                .canvas_handle(harness.node)
-                .expect("the node holds a canvas")
-        ),
-        "the canvas value must survive a DPI change"
+        Arc::ptr_eq(&drawn, &harness.segment_canvas(ChartSegment::AxisLabels)),
+        "the canvas values must survive a DPI change"
     );
     assert!(
-        kinds(&harness.app.canvas_primitives(harness.node)).contains(&PrimitiveKind::GlyphRun),
+        kinds(&harness.primitives()).contains(&PrimitiveKind::GlyphRun),
         "the rendered frame still draws the labels at the new DPR"
     );
 }
@@ -597,7 +706,7 @@ fn an_empty_snapshot_should_draw_no_series_meshes() {
     let baseline = harness.app.app().geometry().len();
     assert!(
         harness.sync(),
-        "the empty frame is still a canvas of its own"
+        "the empty frame is still a drawing of its own"
     );
 
     assert_eq!(
@@ -605,13 +714,14 @@ fn an_empty_snapshot_should_draw_no_series_meshes() {
         baseline,
         "a snapshot with no samples draws no lines and registers no meshes"
     );
+    assert_eq!(
+        harness.painted_segments(),
+        0,
+        "a snapshot with no samples leaves every segment canvas empty"
+    );
     assert!(
-        harness
-            .app
-            .paint_entries(harness.node)
-            .iter()
-            .any(|entry| entry.kind == PrimitiveKind::Canvas),
-        "the node is still painted"
+        harness.app.tree().get(harness.node).is_ok(),
+        "the chart node is still built"
     );
     assert!(!harness.sync(), "an empty reading is a steady frame too");
 }

@@ -7,12 +7,17 @@ use ui_core::{
     app::App,
     error::EngineError,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
-    node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
+    node::{
+        builder::NodeBuilder,
+        id::NodeId,
+        tree::{HitFocusSkip, NodeTree},
+    },
     paint::{
         canvas::Canvas,
         color::Color,
         geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
-        primitive::{Border, ClipRect, GeometryDraw, Quad, QuadPaint},
+        primitive::{Border, GeometryDraw, Quad, QuadPaint},
+        style::Style,
         style_builder::StyleBuilder,
     },
     text::{TextContent, TextSlant, TextStylePatch},
@@ -112,6 +117,8 @@ const NAV_STATUS_KEYS: [&str; 15] = [
 
 const TEXT_CACHE_CAPACITY: usize = 256;
 
+const HOVER_VALUE_ROWS: usize = HOVER_KEYS.len() - HOVER_STACKED_KEYS.len();
+
 pub(super) struct MapPicture<'a> {
     pub vessels: &'a [Vessel],
     pub present_types: &'a [ShipType],
@@ -199,8 +206,17 @@ struct TierGeometry {
     mesh: paint::LandMesh,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HoverValueSlot {
+    container: NodeId,
+    canvas: NodeId,
+}
+
 pub(super) struct MapCanvas {
     node: Option<NodeId>,
+    clip: Option<NodeId>,
+    hover_values: Vec<HoverValueSlot>,
+    hover_value_rects: Vec<LogicalRect>,
     bounds: Option<LogicalRect>,
     screen_origin: LogicalPoint,
     camera: Camera,
@@ -218,6 +234,9 @@ impl MapCanvas {
     pub(super) fn new() -> Self {
         Self {
             node: None,
+            clip: None,
+            hover_values: Vec::with_capacity(HOVER_VALUE_ROWS),
+            hover_value_rects: vec![LogicalRect::default(); HOVER_VALUE_ROWS],
             bounds: None,
             screen_origin: LogicalPoint::ZERO,
             camera: Camera::default(),
@@ -260,15 +279,19 @@ impl MapCanvas {
         let translate = cx.translate().clone();
         let theme = cx.theme().clone();
         let label = t_smol!(translate, "widget.names.global_shipping_chokepoint");
-        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
-            .id(MAP_SELECTOR)
+        let clip = NodeBuilder::boxed()
             .style(
                 StyleBuilder::new()
                     .flex_1()
                     .min_width_0()
                     .min_height_0()
+                    .overflow_hidden()
                     .build(),
             )
+            .build(cx.tree_mut(), parent)?;
+        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+            .id(MAP_SELECTOR)
+            .style(StyleBuilder::new().size_full().build())
             .a11y(A11yOverride {
                 role: Some(A11yRole::Group),
                 label: Some(label),
@@ -288,8 +311,30 @@ impl MapCanvas {
                 let _appearance = theme.appearance(read);
                 ui_core::paint::style::StylePatch::default()
             })
-            .build(cx.tree_mut(), parent)?;
+            .build(cx.tree_mut(), clip)?;
+        self.hover_values.clear();
+        self.hover_value_rects.fill(LogicalRect::default());
+        for _ in 0..HOVER_VALUE_ROWS {
+            let container = NodeBuilder::boxed()
+                .style(hover_value_style(LogicalRect::default()))
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(A11yOverride {
+                    hidden: true,
+                    ..A11yOverride::default()
+                })
+                .build(cx.tree_mut(), clip)?;
+            let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+                .style(StyleBuilder::new().size_full().build())
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(A11yOverride {
+                    hidden: true,
+                    ..A11yOverride::default()
+                })
+                .build(cx.tree_mut(), container)?;
+            self.hover_values.push(HoverValueSlot { container, canvas });
+        }
         self.node = Some(node);
+        self.clip = Some(clip);
         Ok(())
     }
 
@@ -341,8 +386,23 @@ impl MapCanvas {
             return Ok(false);
         }
 
-        let (canvas, dynamic) = self.paint(cx.app_mut(), picture, scene, translate, &key);
-        let changed = cx.set_canvas(node, canvas)?;
+        let (canvas, dynamic, hover_values) =
+            self.paint(cx.app_mut(), picture, scene, translate, &key);
+        let mut changed = cx.set_canvas(node, canvas)?;
+        for (index, (rect, canvas)) in hover_values.into_iter().enumerate() {
+            let Some(slot) = self.hover_values.get(index).copied() else {
+                continue;
+            };
+            if self.hover_value_rects.get(index).copied() != Some(rect) {
+                cx.tree_mut()
+                    .set_style(slot.container, hover_value_style(rect))?;
+                if let Some(stored) = self.hover_value_rects.get_mut(index) {
+                    *stored = rect;
+                }
+                changed = true;
+            }
+            changed |= cx.set_canvas(slot.canvas, canvas)?;
+        }
         if changed {
             for id in std::mem::take(&mut self.dynamic) {
                 cx.app_mut().geometry_mut().release(id);
@@ -364,13 +424,14 @@ impl MapCanvas {
         scene: Option<&'static Scene>,
         translate: &Translate,
         key: &PaintedKey,
-    ) -> (Canvas, Vec<GeometryId>) {
+    ) -> (Canvas, Vec<GeometryId>, Vec<(LogicalRect, Canvas)>) {
         let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, key.size);
         let viewport = [bounds.size.width.value(), bounds.size.height.value()];
         let projection = Projection::new(self.camera, viewport);
         let origin = [bounds.origin.x.value(), bounds.origin.y.value()];
         let colors = key.colors;
         let mut dynamic = Vec::with_capacity(4 + SHIP_TYPES.len() + 1);
+        let mut segments = hover_value_canvases();
         let mut canvas = Canvas::new(bounds);
 
         canvas.push_quad(Quad {
@@ -380,10 +441,6 @@ impl MapCanvas {
                 fill: colors.ocean,
                 border: None,
             },
-        });
-        let _ = canvas.push_clip(ClipRect {
-            rect: bounds,
-            corner_radius: [px(0.0); 4],
         });
 
         if projection.drawable()
@@ -438,6 +495,7 @@ impl MapCanvas {
                 self.paint_hover_card(
                     app,
                     &mut canvas,
+                    &mut segments,
                     projection,
                     bounds,
                     picture,
@@ -447,8 +505,7 @@ impl MapCanvas {
             }
         }
 
-        let _ = canvas.pop_clip();
-        (canvas, dynamic)
+        (canvas, dynamic, segments)
     }
 
     fn ensure_tier(&mut self, app: &mut App, scene: &'static Scene, tier: usize) {
@@ -472,12 +529,14 @@ impl MapCanvas {
                 cx.app_mut().geometry_mut().release(tier.id);
             }
         }
-        if let Some(node) = self.node.take()
-            && cx.tree().get(node).is_ok()
+        if let Some(root) = self.clip.take().or_else(|| self.node.take())
+            && cx.tree().get(root).is_ok()
         {
             let window = cx.window();
-            let _ = cx.app_mut().remove_node(window, node);
+            let _ = cx.app_mut().remove_node(window, root);
         }
+        self.node = None;
+        self.hover_values.clear();
         self.painted = None;
         self.bounds = None;
         self.hovered = None;
@@ -660,6 +719,7 @@ impl MapCanvas {
         &mut self,
         app: &mut App,
         canvas: &mut Canvas,
+        segments: &mut [(LogicalRect, Canvas)],
         projection: Projection,
         bounds: LogicalRect,
         picture: &MapPicture<'_>,
@@ -702,6 +762,7 @@ impl MapCanvas {
         let values = hover_values(details, translate);
         let value_left = card.origin.x + pad;
         let value_right = card.origin.x + card.size.width - pad;
+        let mut value_index = 0usize;
         let mut y = card.origin.y + pad;
         for (key, value) in HOVER_KEYS.iter().zip(values.iter()) {
             let label = t_smol!(translate, *key);
@@ -728,19 +789,15 @@ impl MapCanvas {
                 let width = self.text.width(app, value, &value_style);
                 let x = (value_right - width)
                     .max(value_left + width_of(&label, &muted, app, &mut self.text) + gap);
-                let _ = canvas.push_clip(ClipRect {
-                    rect: LogicalRect::new(x, y, value_right - x, line),
-                    corner_radius: [px(0.0); 4],
-                });
-                push_line(
-                    app,
-                    &mut self.text,
-                    canvas,
-                    value,
-                    LogicalPoint::new(x, y),
-                    &value_style,
-                );
-                let _ = canvas.pop_clip();
+                let clip = LogicalRect::new(x, y, (value_right - x).max(LogicalPx::ZERO), line);
+                if let Some((rect, segment)) = segments.get_mut(value_index) {
+                    *rect = clip;
+                    *segment =
+                        Canvas::new(LogicalRect::from_origin_size(LogicalPoint::ZERO, clip.size));
+                    let content = self.text.content(app, value, &value_style);
+                    let _ = segment.push_text(content, LogicalPoint::ZERO);
+                }
+                value_index += 1;
                 y += line + gap;
             }
         }
@@ -1108,6 +1165,23 @@ fn push_line(
     let _ = canvas.push_text(content, origin);
 }
 
+fn hover_value_style(rect: LogicalRect) -> Style {
+    StyleBuilder::new()
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .width(rect.size.width)
+        .height(rect.size.height)
+        .overflow_hidden()
+        .build()
+}
+
+fn hover_value_canvases() -> Vec<(LogicalRect, Canvas)> {
+    (0..HOVER_VALUE_ROWS)
+        .map(|_| (LogicalRect::default(), Canvas::new(LogicalRect::default())))
+        .collect()
+}
+
 fn hover_values(details: &VesselDetails, translate: &Translate) -> [SmolStr; 16] {
     let unavailable = t_smol!(translate, "widget.global_shipping_chokepoint.unavailable");
     let text = |value: Option<&SmolStr>| value.cloned().unwrap_or_else(|| unavailable.clone());
@@ -1145,8 +1219,11 @@ mod tests {
 
     use i18n::{language::codes::LanguageCode, translate::Translate};
     use ui_core::{
-        interaction::ScrollConfig, math::LogicalSize, node::builder::NodeBuilder,
-        paint::primitive::Primitive, test_support::record::PrimitiveKind,
+        interaction::ScrollConfig,
+        math::LogicalSize,
+        node::builder::NodeBuilder,
+        paint::{primitive::Primitive, style::Clip},
+        test_support::record::PrimitiveKind,
     };
     use ui_kit::theme::appearance::Appearance;
     use widget::test_support::{CanvasPrimitive, WidgetTestApp};
@@ -1182,6 +1259,24 @@ mod tests {
 
         fn primitives(&self) -> Vec<CanvasPrimitive> {
             self.app.canvas_primitives(self.node())
+        }
+
+        fn sync_hovered(&mut self, vessels: &[Vessel], details: VesselDetails) -> bool {
+            let translate = self.app.services().translate.clone();
+            let present_types = [ShipType::Tanker];
+            let picture = MapPicture {
+                vessels,
+                present_types: &present_types,
+                filter: ShipTypeFilter::All,
+                revision: 1,
+                zone: 0,
+                hover: Some(details),
+            };
+            let scene = crate::scene::scene().ok();
+            let map = &mut self.map;
+            self.app
+                .with_cx(|cx| map.sync(cx, &picture, scene, &translate))
+                .expect("the map syncs")
         }
 
         fn node(&self) -> NodeId {
@@ -1261,6 +1356,21 @@ mod tests {
             .count()
     }
 
+    fn canvas_texts(harness: &CanvasHarness, node: NodeId) -> Vec<(LogicalPoint, SmolStr)> {
+        let canvas = harness
+            .app
+            .canvas_handle(node)
+            .expect("the node holds a canvas");
+        canvas
+            .primitives()
+            .iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::Text(text) => Some((text.origin, text.content.text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn the_frame_should_clip_to_the_canvas_box_and_paint_the_sea_first() {
         let mut harness = harness();
@@ -1287,13 +1397,36 @@ mod tests {
         assert!(
             primitives
                 .iter()
-                .any(|primitive| primitive.kind == PrimitiveKind::ClipPush),
-            "the map is clipped to its node box"
+                .any(|primitive| primitive.kind == PrimitiveKind::Geometry
+                    || primitive.kind == PrimitiveKind::Text),
+            "the map paints its content through the clipped canvas"
+        );
+        let node = harness.node();
+        let clip = harness
+            .app
+            .tree()
+            .parent(node)
+            .expect("the map canvas is the clip container's child");
+        assert_eq!(
+            harness
+                .app
+                .tree()
+                .get(clip)
+                .expect("the clip container is alive")
+                .clip(),
+            Clip::Bounds,
+            "the map is clipped by its node box"
         );
         assert_eq!(
-            primitives.last().map(|primitive| primitive.kind),
-            Some(PrimitiveKind::ClipPop),
-            "the clip is balanced"
+            harness
+                .app
+                .tree()
+                .get(clip)
+                .expect("the clip container is alive")
+                .layout()
+                .bounds,
+            harness.bounds(),
+            "the clip covers exactly the map box the canvas fills"
         );
     }
 
@@ -1397,6 +1530,94 @@ mod tests {
             geometry_draws(&harness),
             without_ring + 1,
             "the hovered hull gains one ring mesh"
+        );
+    }
+
+    #[test]
+    fn the_hover_card_should_clip_every_value_into_a_segment_of_its_own() {
+        let mut harness = labelled_harness();
+        let vessels = [vessel(1)];
+        harness.sync(&vessels, &[ShipType::Tanker]);
+        harness.app.drain();
+        let without_card = canvas_texts(&harness, harness.node()).len();
+
+        let details = golden_hover_details(1);
+        harness.map.hovered = Some(1);
+        harness.sync_hovered(&vessels, details.clone());
+        harness.app.drain();
+
+        let translate = product_translate();
+        let expected = hover_values(&details, &translate);
+        let rects = harness.map.hover_value_rects.clone();
+        assert_eq!(rects.len(), HOVER_VALUE_ROWS);
+        assert!(
+            rects.iter().all(|rect| !rect.size.is_empty()),
+            "every clipped value owns a segment: {rects:?}"
+        );
+        let map_clip = harness
+            .map
+            .clip
+            .expect("the map canvas sits in its clip container");
+        let main = canvas_texts(&harness, harness.node());
+        let mut segment_texts = 0usize;
+        for (index, slot) in harness.map.hover_values.iter().enumerate() {
+            let rect = rects[index];
+            let container = harness
+                .app
+                .tree()
+                .get(slot.container)
+                .expect("the value segment is alive");
+            assert_eq!(
+                container.clip(),
+                Clip::Bounds,
+                "segment {index} clips its value to its own box"
+            );
+            assert_eq!(
+                container.layout().bounds,
+                rect,
+                "segment {index} covers exactly the value box"
+            );
+            assert_eq!(
+                harness.app.tree().parent(slot.container),
+                Some(map_clip),
+                "segment {index} lives inside the map's own clip"
+            );
+            let value = canvas_texts(&harness, slot.canvas);
+            assert_eq!(value.len(), 1, "segment {index} holds one text run");
+            segment_texts += value.len();
+            assert_eq!(
+                value[0].0,
+                LogicalPoint::ZERO,
+                "segment {index} draws in clip-local coordinates"
+            );
+            assert_eq!(
+                value[0].1, expected[index],
+                "segment {index} carries the value the card's row measures"
+            );
+            assert!(
+                rect.origin.x >= LogicalPx::ZERO && rect.max().x <= harness.bounds().size.width,
+                "segment {index} stays inside the map it is clipped by"
+            );
+        }
+        assert_eq!(
+            main.len() - without_card,
+            HOVER_KEYS.len() + HOVER_STACKED_KEYS.len(),
+            "the card keeps its sixteen labels and the two stacked values unclipped"
+        );
+        assert_eq!(
+            main.len() + segment_texts - without_card,
+            HOVER_KEYS.len() * 2,
+            "every value of the card is drawn once: the clipped ones in their segments"
+        );
+        let bounds = harness.bounds();
+        let probe = LogicalPoint::new(
+            bounds.origin.x + rects[0].origin.x + rects[0].size.width / 2.0,
+            bounds.origin.y + rects[0].origin.y + rects[0].size.height / 2.0,
+        );
+        assert_eq!(
+            harness.app.tree().hit_test(probe).map(|hit| hit.node),
+            Some(harness.node()),
+            "a clipped value segment must not intercept the map's pointer"
         );
     }
 
@@ -1688,6 +1909,182 @@ mod tests {
             harness.map.vessel_at(window, &vessels),
             Some(1),
             "指针必须换算到画布局部坐标（不再整体偏移 scroll offset）"
+        );
+    }
+
+    fn golden_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(name)
+    }
+
+    fn golden_image(harness: &CanvasHarness, size: (u32, u32), scale: f32) -> Vec<u8> {
+        let window = harness.app.window();
+        let target = harness
+            .app
+            .app()
+            .window(window)
+            .expect("the harness window exists");
+        let scale =
+            ui_core::math::DevicePixelRatio::new(scale).expect("the golden DPR is a legal ratio");
+        ui_core::test_support::pixels::render_offscreen(harness.app.app(), target, size, scale, &[])
+            .expect("the offscreen renderer draws the map")
+            .rgba8
+    }
+
+    fn opaque_rgba(rgba: &[u8]) -> Vec<u8> {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                let alpha = u32::from(pixel[3]);
+                let opaque = u32::from(u8::MAX);
+                let mix = |channel: u8| -> u8 {
+                    u8::try_from((u32::from(channel) * alpha + opaque * (opaque - alpha)) / opaque)
+                        .expect("a blended channel fits u8")
+                };
+                [mix(pixel[0]), mix(pixel[1]), mix(pixel[2]), u8::MAX]
+            })
+            .collect()
+    }
+
+    fn golden(name: &str, drawn: &[u8]) {
+        let path = golden_path(name);
+        if std::env::var("KYS_CAPTURE_B1W3_GOLDEN").is_ok() {
+            std::fs::create_dir_all(path.parent().expect("the golden path has a directory"))
+                .expect("the golden directory is writable");
+            std::fs::write(&path, drawn).expect("the golden file is writable");
+        }
+        let expected = std::fs::read(&path).expect("the reference golden exists");
+        assert_eq!(
+            drawn.len(),
+            expected.len(),
+            "{name}: the golden size must match the readback"
+        );
+        let raw_differing = drawn
+            .iter()
+            .zip(&expected)
+            .filter(|(drawn, reference)| drawn != reference)
+            .count();
+        let mut raw_pixels = 0usize;
+        let mut raw_visible_pixels = 0usize;
+        for (drawn, reference) in drawn
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0.iter())
+        {
+            if drawn == reference {
+                continue;
+            }
+            raw_pixels += 1;
+            if drawn[3] != 0 || reference[3] != 0 {
+                raw_visible_pixels += 1;
+            }
+        }
+        let drawn = opaque_rgba(drawn);
+        let expected = opaque_rgba(&expected);
+        let differing = drawn
+            .iter()
+            .zip(&expected)
+            .filter(|(drawn, reference)| drawn != reference)
+            .count();
+        eprintln!(
+            "{name}: compared {} bytes, raw differing {raw_differing} bytes in {raw_pixels} pixels ({raw_visible_pixels} with coverage), differing over an opaque background {differing}",
+            expected.len()
+        );
+        assert_eq!(
+            raw_visible_pixels, 0,
+            "{name}: a raw difference must stay inside fully transparent pixels"
+        );
+        assert_eq!(
+            differing, 0,
+            "{name}: the map pixels differ from the reference implementation"
+        );
+    }
+
+    fn golden_hover_details(mmsi: u32) -> VesselDetails {
+        VesselDetails {
+            name: Some(SmolStr::new_static("MV Horizon")),
+            mmsi: format_smolstr!("{mmsi}"),
+            imo: Some(SmolStr::new_static("9123456")),
+            call_sign: Some(SmolStr::new_static("TESTFLAG")),
+            ship_type: Some(ShipType::Tanker),
+            flag: Some("PA"),
+            destination: Some(SmolStr::new_static("JEBEL ALI")),
+            eta: Some(SmolStr::new_static("01-02 03:04")),
+            draught: Some(SmolStr::new_static("9.5 m")),
+            dimensions: Some(SmolStr::new_static("180 × 32 m")),
+            speed: Some(SmolStr::new_static("12.4 kn")),
+            course: Some(SmolStr::new_static("87.0°")),
+            heading: Some(SmolStr::new_static("87°")),
+            nav_status: None,
+            updated: Some(SmolStr::new_static("2026-01-02 03:04:05")),
+            static_updated_at: Some(SmolStr::new_static("2026-01-03 04:05:06")),
+        }
+    }
+
+    #[test]
+    fn b1w3_map_pixels_should_match_the_reference_implementation() {
+        let mut plain = labelled_harness();
+        let vessels = [vessel(1)];
+        plain.sync(&vessels, &[ShipType::Tanker]);
+        plain.app.drain();
+        golden(
+            "chokepoint_map_800x600_dpr1.rgba",
+            &golden_image(&plain, (800, 600), 1.0),
+        );
+
+        let mut hovered = labelled_harness();
+        let details = golden_hover_details(1);
+        hovered.map.hovered = Some(1);
+        let translate = hovered.app.services().translate.clone();
+        let present_types = [ShipType::Tanker];
+        let picture = MapPicture {
+            vessels: &vessels,
+            present_types: &present_types,
+            filter: ShipTypeFilter::All,
+            revision: 1,
+            zone: 0,
+            hover: Some(details),
+        };
+        let scene = crate::scene::scene().ok();
+        let map = &mut hovered.map;
+        hovered
+            .app
+            .with_cx(|cx| map.sync(cx, &picture, scene, &translate))
+            .expect("the map syncs");
+        hovered.app.drain();
+        golden(
+            "chokepoint_map_800x600_dpr1_hover.rgba",
+            &golden_image(&hovered, (800, 600), 1.0),
+        );
+    }
+    fn set_dpr(harness: &mut CanvasHarness, dpr: f32) {
+        let window = harness.app.window();
+        harness
+            .app
+            .app_mut()
+            .window_mut(window)
+            .expect("the harness window exists")
+            .set_device_pixel_ratio(
+                ui_core::math::DevicePixelRatio::new(dpr).expect("the golden DPR is a legal ratio"),
+            );
+        harness.app.drain();
+    }
+
+    #[test]
+    fn b1w3_map_dpr_1_25_pixels_should_match_the_reference_implementation() {
+        let mut scaled = labelled_harness();
+        let vessels = [vessel(1)];
+        scaled.sync(&vessels, &[ShipType::Tanker]);
+        scaled.app.drain();
+        set_dpr(&mut scaled, 1.25);
+        scaled.sync(&vessels, &[ShipType::Tanker]);
+        scaled.app.drain();
+        golden(
+            "chokepoint_map_800x600_dpr1_25.rgba",
+            &golden_image(&scaled, (1000, 750), 1.25),
         );
     }
 }

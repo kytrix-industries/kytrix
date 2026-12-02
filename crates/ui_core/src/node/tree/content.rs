@@ -9,7 +9,7 @@ use crate::paint::style::Style;
 use crate::{
     error::EngineError,
     interaction::{NodeInteraction, ScrollSlot, VirtualSlot},
-    math::{DeviceRect, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     node::{
         dependency::ReadCtx,
         dirty::DirtyFlags,
@@ -1455,18 +1455,6 @@ pub(crate) fn set_chunk_origin(tree: &mut NodeTree, node: NodeId, origin: Option
     tree.chunk_origins[index] = origin;
 }
 
-pub(crate) fn chunk_clip_hash_at(tree: &NodeTree, index: usize) -> u64 {
-    tree.chunk_clip_hashes.get(index).copied().unwrap_or(0)
-}
-
-pub(crate) fn set_chunk_clip_hash(tree: &mut NodeTree, node: NodeId, hash: u64) {
-    let index = node.index() as usize;
-    if tree.chunk_clip_hashes.len() <= index {
-        tree.chunk_clip_hashes.resize(index + 1, 0);
-    }
-    tree.chunk_clip_hashes[index] = hash;
-}
-
 pub(crate) fn set_baked_screen_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) {
     let index = node.index() as usize;
     if tree.baked_screen_bounds.len() <= index {
@@ -1575,8 +1563,6 @@ pub(crate) fn paint_state(
     slot: NodeSlot,
     screen_offset: LogicalPoint,
     bake_offset: LogicalPoint,
-    clip_key: (u8, Option<DeviceRect>),
-    clip_hash: u64,
     inherited_opacity: f32,
     paint_scale: (f32, LogicalPoint),
 ) -> Option<super::PaintNodeState> {
@@ -1615,19 +1601,26 @@ pub(crate) fn paint_state(
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
         && paint_scale_at(tree, index) == paint_scale
         && stored_screen_bounds == current_screen_bounds
-        && if externalized {
-            tree.chunk_clip_hash_at(index) == clip_hash
-        } else {
-            tree.clip_keys.get(index).copied().flatten() == Some(clip_key)
-                && target.chunk_offset() == effective_bake
-        };
-    let clip_bounds = (style.clip == crate::paint::style::Clip::Bounds).then(|| {
-        target
-            .layout
-            .bounds
-            .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
-            .inset(target.layout.border)
-    });
+        && (externalized || target.chunk_offset() == effective_bake);
+    let clip = match style.clip {
+        crate::paint::style::Clip::None => None,
+        crate::paint::style::Clip::Bounds => Some((
+            target
+                .layout
+                .bounds
+                .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
+                .inset(target.layout.border),
+            [crate::math::LogicalPx::ZERO; 4],
+        )),
+        crate::paint::style::Clip::Rounded(radii) => Some((
+            target
+                .layout
+                .bounds
+                .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
+                .inset(target.layout.border),
+            radii,
+        )),
+    };
     let scroll = target
         .interaction()
         .and_then(|slot| slot.scroll)
@@ -1644,7 +1637,7 @@ pub(crate) fn paint_state(
         origin,
         geometry,
         children_range: target.children,
-        clip_bounds,
+        clip,
         scroll,
         needs_screen_bake,
         opacity,
@@ -1711,26 +1704,6 @@ fn paint_scale_at(tree: &NodeTree, index: usize) -> (f32, LogicalPoint) {
         .get(index)
         .copied()
         .unwrap_or((1.0, LogicalPoint::ZERO))
-}
-
-#[cfg(test)]
-pub(crate) fn clip_key(tree: &NodeTree, node: NodeId) -> Option<(u8, Option<DeviceRect>)> {
-    tree.clip_keys.get(node.index() as usize).copied().flatten()
-}
-
-pub(crate) fn set_clip_key(tree: &mut NodeTree, node: NodeId, key: (u8, Option<DeviceRect>)) {
-    let index = node.index() as usize;
-    if tree.clip_keys.len() <= index {
-        tree.clip_keys.resize_with(index + 1, || None);
-    }
-    tree.clip_keys[index] = Some(key);
-}
-
-pub(crate) fn clear_clip_key(tree: &mut NodeTree, node: NodeId) {
-    let index = node.index() as usize;
-    if let Some(slot) = tree.clip_keys.get_mut(index) {
-        *slot = None;
-    }
 }
 
 pub(crate) fn set_reusable(tree: &mut NodeTree, node: NodeId) {

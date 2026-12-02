@@ -2,20 +2,29 @@ use std::sync::Arc;
 
 use i18n::{t_smol, translate::Translate};
 use market_participants_model::listing::rules::ListingPrecision;
+use smol_str::format_smolstr;
 use time::UtcOffset;
 use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     error::EngineError,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, id::NodeId},
-    paint::{canvas::Canvas, geometry::GeometryId, style::StylePatch, style_builder::StyleBuilder},
+    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
+    paint::{
+        canvas::Canvas,
+        geometry::GeometryId,
+        style::{Clip, Style, StylePatch},
+        style_builder::StyleBuilder,
+    },
 };
 use ui_kit::theme::appearance::Appearance;
 use widget::cx::WidgetCx;
 
 use super::{
     axes::{AxisScale, ChartLayout, nearest_index},
-    paint::{Frame, Hover, Measurements, Prepared, Tooltip, line_geometry_mesh, measure, paint},
+    paint::{
+        ChartSegment, Frame, Hover, Measurements, Prepared, SEGMENT_COUNT, Tooltip,
+        line_geometry_mesh, measure, paint, segment_clip,
+    },
     palette::SeriesLabel,
     text::ChartTextCache,
 };
@@ -23,6 +32,12 @@ use crate::{
     model::{MetricKind, StatisticsPoints},
     service::StatisticsStreamMessage,
 };
+
+#[derive(Clone, Copy, Debug)]
+struct SegmentNodes {
+    container: NodeId,
+    canvas: NodeId,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CacheKey {
@@ -53,6 +68,8 @@ pub(crate) struct Chart<D: ChartData> {
     cache: ChartCache,
     hover: Option<Hover>,
     node: Option<NodeId>,
+    segments: Vec<SegmentNodes>,
+    rects: Vec<LogicalRect>,
 }
 
 impl<D: ChartData> Chart<D> {
@@ -63,6 +80,8 @@ impl<D: ChartData> Chart<D> {
             cache: ChartCache::default(),
             hover: None,
             node: None,
+            segments: Vec::with_capacity(SEGMENT_COUNT),
+            rects: vec![LogicalRect::default(); SEGMENT_COUNT],
         }
     }
 
@@ -83,13 +102,14 @@ impl<D: ChartData> Chart<D> {
         let translate = cx.translate().clone();
         let theme = cx.theme().clone();
         let label = t_smol!(translate, "widget.perpetual_statistics.chart");
-        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+        let node = NodeBuilder::boxed()
             .id("TEST_PERPETUAL_STATISTICS_CHART")
             .style(
                 StyleBuilder::new()
                     .flex_1()
                     .min_width_0()
                     .min_height_0()
+                    .relative()
                     .build(),
             )
             .a11y(A11yOverride {
@@ -109,6 +129,31 @@ impl<D: ChartData> Chart<D> {
                 StylePatch::default()
             })
             .build(cx.tree_mut(), parent)?;
+        self.segments.clear();
+        self.rects.fill(LogicalRect::default());
+        for segment in ChartSegment::all() {
+            let container = NodeBuilder::boxed()
+                .id(format_smolstr!(
+                    "TEST_PERPETUAL_STATISTICS_CHART.segment.{}",
+                    segment.index()
+                ))
+                .style(segment_style(LogicalRect::default(), segment.clips()))
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(A11yOverride {
+                    hidden: true,
+                    ..A11yOverride::default()
+                })
+                .build(cx.tree_mut(), node)?;
+            let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+                .style(StyleBuilder::new().size_full().build())
+                .hit_focus_skip(HitFocusSkip::Container)
+                .a11y(A11yOverride {
+                    hidden: true,
+                    ..A11yOverride::default()
+                })
+                .build(cx.tree_mut(), container)?;
+            self.segments.push(SegmentNodes { container, canvas });
+        }
         self.node = Some(node);
         Ok(node)
     }
@@ -133,12 +178,41 @@ impl<D: ChartData> Chart<D> {
     }
 
     #[cfg(test)]
+    pub(crate) fn segment_node(&self, segment: ChartSegment) -> Option<NodeId> {
+        self.segments.get(segment.index()).map(|nodes| nodes.canvas)
+    }
+
+    #[cfg(test)]
     pub(crate) fn canvas_for_test<'a>(
         &self,
         app: &'a ui_core::app::App,
         window: ui_core::window::WindowId,
     ) -> Option<&'a Canvas> {
-        let node = self.node?;
+        self.canvas_for_segment_for_test(app, window, ChartSegment::Base)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_canvases_for_test<'a>(
+        &self,
+        app: &'a ui_core::app::App,
+        window: ui_core::window::WindowId,
+    ) -> Vec<(ChartSegment, &'a Canvas)> {
+        ChartSegment::all()
+            .filter_map(|segment| {
+                self.canvas_for_segment_for_test(app, window, segment)
+                    .map(|canvas| (segment, canvas))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn canvas_for_segment_for_test<'a>(
+        &self,
+        app: &'a ui_core::app::App,
+        window: ui_core::window::WindowId,
+        segment: ChartSegment,
+    ) -> Option<&'a Canvas> {
+        let node = self.segment_node(segment)?;
         let target = app.window(window)?.tree().get(node).ok()?;
         match target.kind() {
             ui_core::node::tree::NodeKind::Canvas(canvas) => Some(canvas),
@@ -277,7 +351,7 @@ impl<D: ChartData> Chart<D> {
             legend: self.data.legend(),
             legend_measurements: measurements.legend,
         };
-        let canvas = paint(
+        let segments = paint(
             cx.app_mut(),
             &theme,
             &mut self.cache.text,
@@ -287,7 +361,21 @@ impl<D: ChartData> Chart<D> {
             tooltip.as_ref(),
             &self.cache.meshes,
         );
-        let changed = cx.set_canvas(node, canvas)?;
+        let mut changed = false;
+        for (segment, canvas) in segments {
+            let clip = segment_clip(segment, layout);
+            if self.rects[segment.index()] != clip {
+                self.rects[segment.index()] = clip;
+                if let Some(nodes) = self.segments.get(segment.index()).copied() {
+                    cx.tree_mut()
+                        .set_style(nodes.container, segment_style(clip, segment.clips()))?;
+                    changed = true;
+                }
+            }
+            if let Some(nodes) = self.segments.get(segment.index()).copied() {
+                changed |= cx.set_canvas(nodes.canvas, canvas)?;
+            }
+        }
         self.cache.painted = Some(painted);
         Ok(changed)
     }
@@ -327,6 +415,7 @@ impl<D: ChartData> Chart<D> {
             let window = cx.window();
             let _ = cx.app_mut().remove_node(window, node);
         }
+        self.segments.clear();
         self.cache.prepared = None;
         self.cache.painted = None;
         self.cache.layout = None;
@@ -550,4 +639,19 @@ impl ChartDispatch {
             Self::Ratio(chart) => chart.canvas_for_test(app, window),
         }
     }
+}
+
+fn segment_style(rect: LogicalRect, clips: bool) -> Style {
+    let mut style = StyleBuilder::new()
+        .absolute()
+        .left(rect.origin.x)
+        .top(rect.origin.y)
+        .width(rect.size.width)
+        .height(rect.size.height);
+    if clips {
+        style = style.overflow_hidden();
+    }
+    let mut style = style.build();
+    style.clip = if clips { Clip::Bounds } else { Clip::None };
+    style
 }

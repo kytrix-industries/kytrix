@@ -11,7 +11,7 @@ use ui_core::{
     paint::{
         canvas::Canvas,
         color::Color,
-        primitive::{ClipRect, Quad, QuadPaint},
+        primitive::{Quad, QuadPaint},
         style::{Clip, PaintSpec, ShadowSpec, Shadows},
         style_builder::StyleBuilder,
     },
@@ -367,8 +367,6 @@ enum GateError {
         glyph_runs: u32,
         expected: u32,
     },
-    #[error("Canvas 拒绝了第 {depth} 层圆角 clip")]
-    ClipPushRejected { depth: u32 },
     #[error(
         "场景 `{scenario}` 的 solid_draws={observed:?} 必须是 {expected}（solid 快路径命中证据）"
     )]
@@ -944,73 +942,32 @@ fn build_scene(
             }
         }
         GateVariant::Clip => {
-            let mut style = StyleBuilder::new()
-                .size(VIEWPORT.width, VIEWPORT.height)
-                .build();
-            style.clip = Clip::Bounds;
-            let container = NodeBuilder::boxed()
-                .style(style)
-                .build(tree, root)
-                .map_err(GateError::Engine)?;
+            let container = clip_container(tree, root, Clip::Bounds)?;
             let inner = MAX_CLIP_ITEMS - 1;
             for _ in 0..overdraw {
-                let mut canvas = Canvas::new(full);
+                let mut parent = container;
                 for depth in 0..inner {
-                    let pushed = canvas.push_clip(ClipRect {
-                        rect: full,
-                        corner_radius: [px(ROUND_RADIUS + depth as f32); 4],
-                    });
-                    if !pushed {
-                        return Err(GateError::ClipPushRejected { depth });
-                    }
+                    parent = clip_container(
+                        tree,
+                        parent,
+                        Clip::Rounded([px(ROUND_RADIUS + depth as f32); 4]),
+                    )?;
                 }
-                canvas.push_quad(Quad {
-                    bounds: full,
-                    corner_radius: [px(ROUND_RADIUS); 4],
-                    paint: QuadPaint::Solid {
-                        fill: Color::WHITE,
-                        border: None,
-                    },
-                });
-                for _ in 0..inner {
-                    let _ = canvas.pop_clip();
-                }
-                NodeBuilder::canvas(canvas)
+                NodeBuilder::canvas(clip_canvas(full))
                     .layout_override(full)
-                    .build(tree, container)
+                    .build(tree, parent)
                     .map_err(GateError::Engine)?;
             }
         }
 
         GateVariant::ClipSingle | GateVariant::ClipInterp => {
-            let mut style = StyleBuilder::new()
-                .size(VIEWPORT.width, VIEWPORT.height)
-                .build();
-            style.clip = Clip::Bounds;
-            let container = NodeBuilder::boxed()
-                .style(style)
-                .build(tree, root)
-                .map_err(GateError::Engine)?;
+            let container = clip_container(tree, root, Clip::Bounds)?;
             for _ in 0..overdraw {
-                let mut canvas = Canvas::new(full);
-                if !canvas.push_clip(ClipRect {
-                    rect: full,
-                    corner_radius: [px(ROUND_RADIUS); 4],
-                }) {
-                    return Err(GateError::ClipPushRejected { depth: 0 });
-                }
-                canvas.push_quad(Quad {
-                    bounds: full,
-                    corner_radius: [px(ROUND_RADIUS); 4],
-                    paint: QuadPaint::Solid {
-                        fill: Color::WHITE,
-                        border: None,
-                    },
-                });
-                let _ = canvas.pop_clip();
-                NodeBuilder::canvas(canvas)
+                let rounded =
+                    clip_container(tree, container, Clip::Rounded([px(ROUND_RADIUS); 4]))?;
+                NodeBuilder::canvas(clip_canvas(full))
                     .layout_override(full)
-                    .build(tree, container)
+                    .build(tree, rounded)
                     .map_err(GateError::Engine)?;
             }
         }
@@ -1033,6 +990,37 @@ fn build_scene(
         }
     }
     Ok(())
+}
+
+fn clip_container(
+    tree: &mut ui_core::node::tree::NodeTree,
+    parent: NodeId,
+    clip: Clip,
+) -> Result<NodeId, GateError> {
+    let mut style = StyleBuilder::new()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size(VIEWPORT.width, VIEWPORT.height)
+        .build();
+    style.clip = clip;
+    NodeBuilder::boxed()
+        .style(style)
+        .build(tree, parent)
+        .map_err(GateError::Engine)
+}
+
+fn clip_canvas(full: LogicalRect) -> Canvas {
+    let mut canvas = Canvas::new(full);
+    canvas.push_quad(Quad {
+        bounds: full,
+        corner_radius: [px(ROUND_RADIUS); 4],
+        paint: QuadPaint::Solid {
+            fill: Color::WHITE,
+            border: None,
+        },
+    });
+    canvas
 }
 
 fn clear_children(app: &mut App, window: WindowId, root: NodeId) -> Result<(), GateError> {

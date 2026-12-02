@@ -605,22 +605,27 @@ fn the_depth_bars_should_be_one_quad_per_visible_row_in_the_side_colour() {
     fixture.draw();
 
     let canvas = fixture.canvas();
-    let primitives = fixture.harness.canvas_primitives(canvas);
-    assert_eq!(
-        primitives.first().map(|primitive| primitive.kind),
-        Some(PrimitiveKind::ClipPush),
-        "the bars are clipped to the ladder area"
-    );
-    assert_eq!(
-        primitives.last().map(|primitive| primitive.kind),
-        Some(PrimitiveKind::ClipPop)
-    );
+    let bounds = fixture
+        .harness
+        .tree()
+        .get(canvas)
+        .expect("the canvas node")
+        .layout()
+        .bounds;
     let quads = fixture.quads();
     assert_eq!(
         quads.len(),
         3,
         "one bar per visible level: two asks, one bid"
     );
+    for quad in &quads {
+        let bar = quad.bounds.expect("a quad has bounds");
+        assert!(
+            bar.origin.y >= -px(0.01)
+                && bar.origin.y + bar.size.height <= bounds.size.height + px(0.01),
+            "a depth bar never leaves the ladder canvas: {bar:?} vs {bounds:?}"
+        );
+    }
 
     let theme = fixture.harness.services().theme.clone();
     let light = theme.theme_for(Appearance::Light);
@@ -630,13 +635,6 @@ fn the_depth_bars_should_be_one_quad_per_visible_row_in_the_side_colour() {
     assert_eq!(quads[1].color, Some(ask_color), "then the best ask");
     assert_eq!(quads[2].color, Some(bid_color), "then the bid side");
 
-    let bounds = fixture
-        .harness
-        .tree()
-        .get(canvas)
-        .expect("the canvas node")
-        .layout()
-        .bounds;
     let widths: Vec<f32> = quads
         .iter()
         .map(|quad| {
@@ -784,10 +782,20 @@ fn the_depth_bars_should_follow_the_lists_scroll_offset() {
     let expected_top = ROW_HEIGHT * first as f32 - offset;
     let first_quad = quads[0].bounds.expect("a quad has bounds");
     assert!(
-        (first_quad.origin.y - expected_top).abs() < px(0.01),
-        "the first bar is the first row of the scrolled window: {} vs {expected_top}",
-        first_quad.origin.y
+        (first_quad.origin.y - expected_top.max(px(0.0))).abs() < px(0.01),
+        "the first bar is the first row of the scrolled window, clamped to the canvas top: {} vs {}",
+        first_quad.origin.y,
+        expected_top.max(px(0.0))
     );
+    for quad in &quads {
+        let bar = quad.bounds.expect("a quad has bounds");
+        assert!(
+            bar.origin.y >= -px(0.01)
+                && bar.origin.y + bar.size.height <= bounds.size.height + px(0.01),
+            "a partly visible row is clamped to the ladder canvas instead of overflowing it: \
+             {bar:?} vs {bounds:?}"
+        );
+    }
     let visible_rows = ((bounds.size.height / ROW_HEIGHT).ceil() as usize) + 1;
     assert!(
         quads.len() + 1 >= visible_rows.min(121 - first),
@@ -815,7 +823,7 @@ fn the_depth_bars_should_follow_the_lists_scroll_offset() {
     let expected_top = ROW_HEIGHT * first as f32 - scrolled;
     let first_quad = fixture.quads()[0].bounds.expect("a quad has bounds");
     assert!(
-        (first_quad.origin.y - expected_top).abs() < px(0.01),
+        (first_quad.origin.y - expected_top.max(px(0.0))).abs() < px(0.01),
         "the bars follow the offset the list is scrolled to: {} vs {expected_top}",
         first_quad.origin.y
     );

@@ -39,9 +39,7 @@ use crate::{
         Axis, LayoutOverride, LayoutReport, MeasureFn,
         hit_test::{HitResult, HitShape},
     },
-    math::{
-        DeviceRect, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform,
-    },
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform},
     node::{
         dependency::ReadCtx,
         dirty::{DirtyFlags, DirtySet},
@@ -727,7 +725,7 @@ pub(crate) struct PaintNodeState {
 
     pub geometry: Option<GeometryId>,
     pub children_range: ChildRange,
-    pub clip_bounds: Option<LogicalRect>,
+    pub clip: Option<(LogicalRect, [LogicalPx; 4])>,
     pub scroll: Option<LogicalPoint>,
     pub needs_screen_bake: bool,
     pub opacity: f32,
@@ -782,13 +780,11 @@ pub struct NodeTree {
     text_slots: Vec<Option<TextSlot>>,
     editable_slots: Vec<Option<Box<EditableText>>>,
     debug_ids: Vec<Option<SmolStr>>,
-    clip_keys: Vec<Option<(u8, Option<DeviceRect>)>>,
     baked_screen_bounds: Vec<Option<LogicalRect>>,
     painted_extents: Vec<Option<PaintedExtent>>,
     popup_transforms: Vec<Option<PopupTransform>>,
     paint_scales: Vec<(f32, LogicalPoint)>,
     chunk_origins: Vec<Option<LogicalPoint>>,
-    chunk_clip_hashes: Vec<u64>,
     popup_pointer_transparent: Vec<bool>,
     subtree_bounds: Vec<LogicalRect>,
     a11y_slots: Vec<Option<Box<crate::a11y::tree::NodeA11y>>>,
@@ -2096,13 +2092,6 @@ impl NodeTree {
         content::set_chunk_origin(self, node, origin)
     }
 
-    #[must_use]
-    pub(crate) fn chunk_clip_hash_at(&self, index: usize) -> u64 {
-        content::chunk_clip_hash_at(self, index)
-    }
-    pub(crate) fn set_chunk_clip_hash(&mut self, node: NodeId, hash: u64) {
-        content::set_chunk_clip_hash(self, node, hash)
-    }
     pub(crate) fn set_baked_screen_bounds(&mut self, node: NodeId, bounds: LogicalRect) {
         content::set_baked_screen_bounds(self, node, bounds)
     }
@@ -2146,10 +2135,6 @@ impl NodeTree {
         }
         false
     }
-    #[cfg(test)]
-    pub(crate) fn clip_key(&self, node: NodeId) -> Option<(u8, Option<DeviceRect>)> {
-        content::clip_key(self, node)
-    }
     pub(crate) fn set_paint_scale(&mut self, node: NodeId, scale: f32, pivot: LogicalPoint) {
         content::set_paint_scale(self, node, scale, pivot)
     }
@@ -2158,8 +2143,6 @@ impl NodeTree {
         slot: NodeSlot,
         screen_offset: LogicalPoint,
         bake_offset: LogicalPoint,
-        clip_key: (u8, Option<DeviceRect>),
-        clip_hash: u64,
         inherited_opacity: f32,
         paint_scale: (f32, LogicalPoint),
     ) -> Option<PaintNodeState> {
@@ -2168,17 +2151,9 @@ impl NodeTree {
             slot,
             screen_offset,
             bake_offset,
-            clip_key,
-            clip_hash,
             inherited_opacity,
             paint_scale,
         )
-    }
-    pub(crate) fn set_clip_key(&mut self, node: NodeId, key: (u8, Option<DeviceRect>)) {
-        content::set_clip_key(self, node, key)
-    }
-    pub(crate) fn clear_clip_key(&mut self, node: NodeId) {
-        content::clear_clip_key(self, node)
     }
     pub(crate) fn set_reusable(&mut self, node: NodeId) {
         content::set_reusable(self, node)

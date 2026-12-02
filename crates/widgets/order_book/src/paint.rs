@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use ui_core::{
+    a11y::A11yOverride,
     error::EngineError,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, id::NodeId},
+    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
     paint::{
         canvas::Canvas,
         color::Color,
-        primitive::{ClipRect, Quad, QuadPaint},
+        primitive::{Quad, QuadPaint},
         style::StylePatch,
         style_builder::StyleBuilder,
     },
@@ -86,10 +87,6 @@ pub(super) fn bars_canvas(
 ) -> Canvas {
     let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
     let mut canvas = Canvas::new(bounds);
-    let _ = canvas.push_clip(ClipRect {
-        rect: bounds,
-        corner_radius: [px(0.0); 4],
-    });
     for (index, level) in levels.iter().enumerate() {
         let row = row_bounds(bounds, index, font_size, offset, asks);
         let ratio = interpolated_ratio(level.previous_ratio, level.current_ratio, progress);
@@ -106,7 +103,6 @@ pub(super) fn bars_canvas(
             },
         });
     }
-    let _ = canvas.pop_clip();
     canvas
 }
 
@@ -118,10 +114,6 @@ pub(super) fn imbalance_canvas(
 ) -> Canvas {
     let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
     let mut canvas = Canvas::new(bounds);
-    let _ = canvas.push_clip(ClipRect {
-        rect: bounds,
-        corner_radius: [px(0.0); 4],
-    });
     let ask_ratio = if ask_ratio.is_finite() {
         ask_ratio.clamp(0.0, 1.0)
     } else {
@@ -158,7 +150,6 @@ pub(super) fn imbalance_canvas(
             },
         });
     }
-    let _ = canvas.pop_clip();
     canvas
 }
 
@@ -193,15 +184,47 @@ impl BarsKey {
     }
 }
 
+fn build_clipped_canvas(
+    cx: &mut WidgetCx<'_>,
+    parent: NodeId,
+    selector: &'static str,
+    theme: ThemeHandle,
+) -> Result<NodeId, EngineError> {
+    let container = NodeBuilder::boxed()
+        .style(
+            StyleBuilder::new()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .overflow_hidden()
+                .build(),
+        )
+        .hit_focus_skip(HitFocusSkip::Container)
+        .a11y(A11yOverride {
+            hidden: true,
+            ..A11yOverride::default()
+        })
+        .build(cx.tree_mut(), parent)?;
+    NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+        .id(selector)
+        .style(StyleBuilder::new().size_full().build())
+        .bind_style(move |read| {
+            let _ = theme.appearance(read);
+            StylePatch::default()
+        })
+        .build(cx.tree_mut(), container)
+}
+
 pub(super) struct SideCanvas {
-    node: Option<NodeId>,
+    canvas: Option<NodeId>,
     prepared: Option<BarsKey>,
 }
 
 impl SideCanvas {
     pub(super) const fn new() -> Self {
         Self {
-            node: None,
+            canvas: None,
             prepared: None,
         }
     }
@@ -213,21 +236,7 @@ impl SideCanvas {
         selector: &'static str,
         theme: ThemeHandle,
     ) -> Result<(), EngineError> {
-        let style = StyleBuilder::new()
-            .absolute()
-            .left(px(0.0))
-            .top(px(0.0))
-            .size_full()
-            .build();
-        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
-            .id(selector)
-            .style(style)
-            .bind_style(move |read| {
-                let _ = theme.appearance(read);
-                StylePatch::default()
-            })
-            .build(cx.tree_mut(), parent)?;
-        self.node = Some(node);
+        self.canvas = Some(build_clipped_canvas(cx, parent, selector, theme)?);
         Ok(())
     }
 
@@ -241,10 +250,10 @@ impl SideCanvas {
         color: Color,
         asks: bool,
     ) -> Result<(), EngineError> {
-        let Some(node) = self.node else {
+        let Some(canvas_node) = self.canvas else {
             return Ok(());
         };
-        let Ok(target) = cx.tree().get(node) else {
+        let Ok(target) = cx.tree().get(canvas_node) else {
             return Ok(());
         };
         let bounds = target.layout().bounds;
@@ -258,7 +267,7 @@ impl SideCanvas {
             return Ok(());
         }
         let canvas = bars_canvas(size, levels, progress, font_size, offset, color, asks);
-        cx.set_canvas(node, canvas)?;
+        cx.set_canvas(canvas_node, canvas)?;
         self.prepared = Some(BarsKey {
             levels: levels.clone(),
             size,
@@ -295,14 +304,14 @@ impl ImbalanceKey {
 }
 
 pub(super) struct Imbalance {
-    node: Option<NodeId>,
+    canvas: Option<NodeId>,
     prepared: Option<ImbalanceKey>,
 }
 
 impl Imbalance {
     pub(super) const fn new() -> Self {
         Self {
-            node: None,
+            canvas: None,
             prepared: None,
         }
     }
@@ -313,21 +322,7 @@ impl Imbalance {
         parent: NodeId,
         theme: ThemeHandle,
     ) -> Result<(), EngineError> {
-        let style = StyleBuilder::new()
-            .absolute()
-            .left(px(0.0))
-            .top(px(0.0))
-            .size_full()
-            .build();
-        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
-            .id(IMBALANCE_SELECTOR)
-            .style(style)
-            .bind_style(move |read| {
-                let _ = theme.appearance(read);
-                StylePatch::default()
-            })
-            .build(cx.tree_mut(), parent)?;
-        self.node = Some(node);
+        self.canvas = Some(build_clipped_canvas(cx, parent, IMBALANCE_SELECTOR, theme)?);
         Ok(())
     }
 
@@ -338,10 +333,10 @@ impl Imbalance {
         ask_color: Color,
         bid_color: Color,
     ) -> Result<(), EngineError> {
-        let Some(node) = self.node else {
+        let Some(canvas_node) = self.canvas else {
             return Ok(());
         };
-        let Ok(target) = cx.tree().get(node) else {
+        let Ok(target) = cx.tree().get(canvas_node) else {
             return Ok(());
         };
         let bounds = target.layout().bounds;
@@ -362,7 +357,7 @@ impl Imbalance {
             return Ok(());
         }
         let canvas = imbalance_canvas(size, ask_ratio, ask_color, bid_color);
-        cx.set_canvas(node, canvas)?;
+        cx.set_canvas(canvas_node, canvas)?;
         self.prepared = Some(ImbalanceKey {
             size,
             ask_ratio,

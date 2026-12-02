@@ -36,11 +36,12 @@ use market_participants_model::{
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     event::{Action, ActionSource},
-    math::{LogicalPx, px},
+    math::{LogicalPx, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
     paint::{
         canvas::Canvas,
-        primitive::{ClipOp, Primitive, Quad, QuadPaint},
+        primitive::{Primitive, Quad, QuadPaint},
+        style::Clip,
     },
 };
 use widget::{
@@ -561,6 +562,38 @@ fn canvas_of(harness: &WidgetTestApp, node: NodeId) -> &Canvas {
     {
         NodeKind::Canvas(canvas) => canvas,
         _ => panic!("`{node:?}` is not a canvas node"),
+    }
+}
+
+struct CanvasClip {
+    clip: Clip,
+    container: LogicalRect,
+    canvas: LogicalRect,
+}
+
+impl CanvasClip {
+    fn holds_the_canvas(&self) -> bool {
+        (self.container.origin.x - self.canvas.origin.x).abs() <= px(0.01)
+            && (self.container.origin.y - self.canvas.origin.y).abs() <= px(0.01)
+            && (self.container.size.width - self.canvas.size.width).abs() <= px(0.01)
+            && (self.container.size.height - self.canvas.size.height).abs() <= px(0.01)
+    }
+}
+
+fn canvas_clip(harness: &WidgetTestApp, canvas: NodeId) -> CanvasClip {
+    let tree = harness.tree();
+    let container = tree
+        .parent(canvas)
+        .expect("the canvas is wrapped in its clip container");
+    let container = tree.get(container).expect("the clip container is alive");
+    CanvasClip {
+        clip: container.clip(),
+        container: container.layout().bounds,
+        canvas: tree
+            .get(canvas)
+            .expect("the canvas node is alive")
+            .layout()
+            .bounds,
     }
 }
 
@@ -1631,17 +1664,32 @@ fn the_depth_bars_should_be_drawn_on_the_canvases_it_owns() {
 
     let ask_node = canvas_node(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
     let ask_canvas = canvas_of(&fixture.harness, ask_node);
-    assert!(
-        matches!(
-            ask_canvas.primitives().first(),
-            Some(Primitive::Clip(ClipOp::Push(_)))
-        ),
+    let ask_clip = canvas_clip(&fixture.harness, ask_node);
+    assert_eq!(
+        ask_clip.clip,
+        Clip::Bounds,
         "the bars are clipped to the ladder area"
     );
-    assert!(matches!(
-        ask_canvas.primitives().last(),
-        Some(Primitive::Clip(ClipOp::Pop))
-    ));
+    assert!(
+        ask_clip.holds_the_canvas(),
+        "the canvas is ladder-local, so its clip container holds exactly its own box"
+    );
+    let asks_area = fixture
+        .node("TEST_ORDER_BOOK_ASKS")
+        .expect("the asks area is built");
+    let asks_area = fixture
+        .tree()
+        .get(asks_area)
+        .expect("the asks area is alive")
+        .layout()
+        .bounds;
+    assert!(
+        (ask_clip.container.origin.x - asks_area.origin.x).abs() <= px(0.01)
+            && (ask_clip.container.origin.y - asks_area.origin.y).abs() <= px(0.01)
+            && (ask_clip.container.size.width - asks_area.size.width).abs() <= px(0.01)
+            && (ask_clip.container.size.height - asks_area.size.height).abs() <= px(0.01),
+        "the clip is the ladder area the bars used to be clipped to on the canvas"
+    );
     let ask_bounds = ask_canvas.bounds();
     let ask_right = ask_bounds.origin.x + ask_bounds.size.width;
     let ask_quads = canvas_quads(ask_canvas);
@@ -1660,6 +1708,11 @@ fn the_depth_bars_should_be_drawn_on_the_canvases_it_owns() {
             (quad.bounds.origin.x + quad.bounds.size.width - ask_right).abs() < px(0.01),
             "ask bar {index} hangs off the row's right edge"
         );
+        assert!(
+            quad.bounds.origin.y >= ask_bounds.origin.y
+                && quad.bounds.max().y <= ask_bounds.max().y,
+            "ask bar {index} stays inside the clipped ladder area"
+        );
     }
     let ask_ratios = ask_quads
         .iter()
@@ -1672,6 +1725,9 @@ fn the_depth_bars_should_be_drawn_on_the_canvases_it_owns() {
 
     let bid_node = canvas_node(&fixture.harness, fixture.page, BID_BARS_SELECTOR);
     let bid_canvas = canvas_of(&fixture.harness, bid_node);
+    let bid_clip = canvas_clip(&fixture.harness, bid_node);
+    assert_eq!(bid_clip.clip, Clip::Bounds);
+    assert!(bid_clip.holds_the_canvas());
     let bid_quads = canvas_quads(bid_canvas);
     assert_eq!(bid_quads.len(), 1, "one quad per visible bid level");
     assert_eq!(
@@ -1689,6 +1745,9 @@ fn the_depth_bars_should_be_drawn_on_the_canvases_it_owns() {
         crate::paint::IMBALANCE_SELECTOR,
     );
     let imbalance_canvas = canvas_of(&fixture.harness, imbalance_node);
+    let imbalance_clip = canvas_clip(&fixture.harness, imbalance_node);
+    assert_eq!(imbalance_clip.clip, Clip::Bounds);
+    assert!(imbalance_clip.holds_the_canvas());
     let imbalance_quads = canvas_quads(imbalance_canvas);
     assert_eq!(imbalance_quads.len(), 2);
     assert_eq!(
@@ -2351,4 +2410,56 @@ fn a_widget_should_keep_its_identity_and_persisted_options() {
     assert!(
         OrderBookWidget::DESCRIPTION.is_some_and(|key| key.starts_with("widget.descriptions."))
     );
+}
+
+fn golden_pixels(harness: &WidgetTestApp, size: (u32, u32), name: &str) {
+    use ui_core::math::DevicePixelRatio;
+
+    let window = harness.window();
+    let target = harness.app().window(window).expect("the harness window");
+    let image = ui_core::test_support::pixels::render_offscreen(
+        harness.app(),
+        target,
+        size,
+        DevicePixelRatio::ONE,
+        &[],
+    )
+    .expect("the ladder renders offscreen");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var("KYS_CAPTURE_GOLDEN").is_ok() {
+        std::fs::create_dir_all(path.parent().expect("the golden directory")).expect("golden dir");
+        std::fs::write(&path, &image.rgba8).expect("golden write");
+    }
+    let reference = std::fs::read(&path).expect("golden read");
+    assert_eq!(
+        image.rgba8.len(),
+        reference.len(),
+        "{name}: the golden size"
+    );
+    let differing = image
+        .rgba8
+        .iter()
+        .zip(reference.iter())
+        .filter(|(drawn, reference)| drawn != reference)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "{name} differs from the reference in {differing} bytes"
+    );
+}
+
+#[test]
+fn the_ladder_pixels_match_the_reference() {
+    let mut fixture = pane(true);
+    let reduce_motion = fixture.harness.services().reduce_motion;
+    fixture.harness.app_mut().write(&reduce_motion, true);
+    fixture.accept(snapshot(
+        1,
+        &[("101", "1"), ("102", "3"), ("103", "2")],
+        &[("100", "2"), ("99", "1")],
+    ));
+    fixture.draw();
+    golden_pixels(&fixture.harness, (640, 360), "ladder_640x360_dpr1.rgba");
 }

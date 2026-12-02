@@ -4,8 +4,9 @@ use ui_core::{
     paint::{
         canvas::Canvas,
         color::Color,
-        primitive::{Border, ClipRect, Quad, QuadPaint},
-        style::PaintSpec,
+        primitive::{Border, Quad, QuadPaint},
+        style::{Clip, PaintSpec},
+        style_builder::StyleBuilder,
     },
     test_support::{
         app::TestApp,
@@ -404,6 +405,7 @@ fn rounded_clip_scene() -> TestApp {
     let window = app.window_id();
     let root = app.app().window(window).expect("window").tree().root();
     let full = LogicalRect::new(px(0.0), px(0.0), px(200.0), px(140.0));
+    let clip = LogicalRect::new(px(20.5), px(15.25), px(150.75), px(100.5));
     {
         let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
         NodeBuilder::boxed()
@@ -415,16 +417,22 @@ fn rounded_clip_scene() -> TestApp {
             .id("reference.clip.backdrop")
             .build(tree, root)
             .expect("backdrop");
-        let mut canvas = Canvas::new(full);
-        assert!(
-            canvas.push_clip(ClipRect {
-                rect: LogicalRect::new(px(20.5), px(15.25), px(150.75), px(100.5)),
-                corner_radius: [px(24.0), px(2.5), px(8.0), px(16.0)],
-            }),
-            "rounded clip must be accepted"
-        );
+        let mut container_style = StyleBuilder::new()
+            .absolute()
+            .left(clip.origin.x)
+            .top(clip.origin.y)
+            .size(clip.size.width, clip.size.height)
+            .build();
+        container_style.clip = Clip::Rounded([px(24.0), px(2.5), px(8.0), px(16.0)]);
+        let container = NodeBuilder::boxed()
+            .style(container_style)
+            .id("reference.clip.container")
+            .build(tree, root)
+            .expect("clip container");
+        let local = LogicalRect::new(px(0.0), px(0.0), clip.size.width, clip.size.height);
+        let mut canvas = Canvas::new(local);
         canvas.push_quad(Quad {
-            bounds: LogicalRect::new(px(-40.0), px(-30.0), px(400.0), px(300.0)),
+            bounds: LogicalRect::new(px(-60.5), px(-45.25), px(400.0), px(300.0)),
             corner_radius: [px(0.0); 4],
             paint: QuadPaint::Solid {
                 fill: Color::from_rgba8([0xFF, 0x91, 0x00, 0xFF]),
@@ -432,7 +440,7 @@ fn rounded_clip_scene() -> TestApp {
             },
         });
         canvas.push_quad(Quad {
-            bounds: LogicalRect::new(px(40.75), px(35.5), px(80.25), px(50.5)),
+            bounds: LogicalRect::new(px(20.25), px(20.25), px(80.25), px(50.5)),
             corner_radius: [px(10.0); 4],
             paint: QuadPaint::Solid {
                 fill: Color::from_rgba8([0xFF, 0xFF, 0xFF, 0xCC]),
@@ -442,11 +450,10 @@ fn rounded_clip_scene() -> TestApp {
                 }),
             },
         });
-        assert!(canvas.pop_clip(), "clip pop must succeed");
         NodeBuilder::canvas(canvas)
-            .layout_override(full)
+            .layout_override(local)
             .id("reference.clip.canvas")
-            .build(tree, root)
+            .build(tree, container)
             .expect("canvas");
     }
     app.drain().expect("reference clip frame");

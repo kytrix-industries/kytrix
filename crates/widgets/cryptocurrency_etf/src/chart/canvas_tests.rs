@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use i18n::language::codes::LanguageCode;
 use ui_core::{
-    math::{DevicePixelRatio, LogicalPoint, px},
+    math::{DevicePixelRatio, LogicalPoint, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::style_builder::StyleBuilder,
     test_support::record::PrimitiveKind,
@@ -13,7 +13,7 @@ use widget::test_support::WidgetTestApp;
 use super::{
     axes::nearest_index,
     canvas::CryptocurrencyEtfChart,
-    paint::Hover,
+    paint::{ChartSegment, Hover, segment_clip},
     test_support::{dataset, translate},
 };
 use crate::model::{CryptocurrencyEtfFundSelection, CryptocurrencyEtfWindow};
@@ -54,6 +54,53 @@ impl ChartHarness {
         self.chart
             .canvas_for_test(self.app.app(), self.window)
             .expect("the chart drew a canvas")
+    }
+
+    fn segment_canvas(&self, segment: ChartSegment) -> Arc<ui_core::paint::canvas::Canvas> {
+        let node = self
+            .chart
+            .segment_node(segment)
+            .unwrap_or_else(|| panic!("the chart built the {segment:?} segment"));
+        self.app
+            .canvas_handle(node)
+            .unwrap_or_else(|| panic!("the {segment:?} segment holds a canvas"))
+    }
+
+    fn base_node(&self) -> NodeId {
+        self.chart
+            .segment_node(ChartSegment::Base)
+            .expect("the chart built its base segment")
+    }
+
+    fn painted_segments(&self) -> usize {
+        let window = self.window;
+        self.chart
+            .segment_canvases_for_test(self.app.app(), window)
+            .into_iter()
+            .filter(|(_, canvas)| !canvas.is_empty())
+            .count()
+    }
+
+    fn primitive_count(&self) -> usize {
+        let window = self.window;
+        self.chart
+            .segment_canvases_for_test(self.app.app(), window)
+            .into_iter()
+            .map(|(_, canvas)| canvas.primitives().len())
+            .sum()
+    }
+
+    fn all_segment_canvases(&self) -> Vec<Arc<ui_core::paint::canvas::Canvas>> {
+        ChartSegment::all()
+            .map(|segment| self.segment_canvas(segment))
+            .collect()
+    }
+
+    fn primitives(&self) -> Vec<widget::test_support::CanvasPrimitive> {
+        ChartSegment::all()
+            .filter_map(|segment| self.chart.segment_node(segment))
+            .flat_map(|node| self.app.canvas_primitives(node))
+            .collect()
     }
 
     fn layout(&self) -> super::axes::ChartLayout {
@@ -135,6 +182,11 @@ fn a_chart_should_fill_the_box_it_is_given() {
     assert!(
         !harness.canvas().is_empty(),
         "a chart of three days draws axes, a grid and three bars"
+    );
+    assert_eq!(
+        harness.painted_segments(),
+        2,
+        "a chart without a hover paints its axes and its series"
     );
     assert!(
         !harness.sync(),
@@ -240,11 +292,11 @@ fn a_leaving_pointer_should_stop_hovering() {
 fn a_hover_should_draw_a_crosshair_and_a_tooltip_on_the_canvas() {
     let mut harness = harness();
     assert!(harness.sync());
-    let quiet = harness.canvas().primitives().len();
+    let quiet = harness.primitive_count();
 
     assert!(harness.chart.point_at(middle_of_plot(&harness)));
     assert!(harness.sync(), "the hovered frame paints");
-    let hovered = harness.canvas().primitives().len();
+    let hovered = harness.primitive_count();
     assert!(
         hovered > quiet,
         "a hover adds a crosshair, a marker and a tooltip ({quiet} → {hovered})"
@@ -278,7 +330,7 @@ fn a_pointers_height_should_be_kept_at_whole_pixels() {
 fn a_language_change_should_rewrite_the_labels_a_chart_is_already_showing() {
     let mut harness = harness();
     assert!(harness.sync());
-    let english_primitives = harness.canvas().primitives().len();
+    let english_primitives = harness.primitive_count();
 
     harness.app.switch_language(LanguageCode::ZhCn);
     assert!(
@@ -291,7 +343,7 @@ fn a_language_change_should_rewrite_the_labels_a_chart_is_already_showing() {
     );
     assert!(harness.sync(), "the new labels are drawn");
     assert!(
-        !harness.canvas().is_empty(),
+        harness.primitive_count() > 0,
         "the same chart says the same things in another language ({english_primitives} primitives before)"
     );
 }
@@ -301,12 +353,12 @@ fn a_font_stack_or_dpi_change_should_not_rewrite_a_charts_canvas() {
     let mut harness = harness();
     assert!(harness.sync(), "the first frame paints");
     harness.app.drain();
-    let node = harness.chart.node().expect("the chart built a canvas node");
+    let node = harness.base_node();
     let drawn = harness
         .app
         .canvas_handle(node)
         .expect("the node holds a canvas");
-    let labels = harness.canvas().primitives().len();
+    let labels = harness.primitive_count();
 
     let window = harness.window;
     let stack = harness.app.app().font_stack().clone();
@@ -333,14 +385,13 @@ fn a_font_stack_or_dpi_change_should_not_rewrite_a_charts_canvas() {
         "the canvas value must survive a font stack change"
     );
     assert_eq!(
-        harness.canvas().primitives().len(),
+        harness.primitive_count(),
         labels,
         "the labels are the recipe the chart already recorded"
     );
     assert!(
         harness
-            .app
-            .canvas_primitives(node)
+            .primitives()
             .iter()
             .any(|primitive| primitive.kind == PrimitiveKind::GlyphRun),
         "the rendered frame still draws the labels"
@@ -369,8 +420,7 @@ fn a_font_stack_or_dpi_change_should_not_rewrite_a_charts_canvas() {
     );
     assert!(
         harness
-            .app
-            .canvas_primitives(node)
+            .primitives()
             .iter()
             .any(|primitive| primitive.kind == PrimitiveKind::GlyphRun),
         "the rendered frame still draws the labels at the new DPR"
@@ -470,4 +520,118 @@ fn the_plot_should_be_a_rectangle_inside_the_content() {
         layout.plot.origin.x + layout.plot.size.width,
         "the right axis starts where the plot ends"
     );
+}
+
+#[test]
+fn every_segment_canvas_covers_its_clip() {
+    let mut harness = harness();
+    assert!(harness.sync(), "the first frame paints");
+    let window = harness.window;
+    let layout = harness.layout();
+    let segments = harness
+        .chart
+        .segment_canvases_for_test(harness.app.app(), window);
+    assert_eq!(
+        segments.len(),
+        ChartSegment::all().count(),
+        "every segment draws into a canvas of its own"
+    );
+    for (segment, canvas) in segments {
+        let clip = segment_clip(segment, layout);
+        assert_eq!(
+            canvas.bounds(),
+            LogicalRect::from_origin_size(LogicalPoint::ZERO, clip.size),
+            "the {segment:?} canvas is the size of its clip"
+        );
+    }
+}
+
+#[test]
+fn a_steady_frame_should_keep_every_segment_canvas() {
+    let mut harness = harness();
+    assert!(harness.sync());
+    harness.app.drain();
+    let drawn = harness.all_segment_canvases();
+
+    assert!(!harness.sync(), "a steady frame paints nothing");
+    let kept = harness.all_segment_canvases();
+    assert_eq!(
+        drawn.len(),
+        kept.len(),
+        "a steady frame keeps every segment canvas"
+    );
+    assert!(
+        drawn
+            .iter()
+            .zip(&kept)
+            .all(|(drawn, kept)| Arc::ptr_eq(drawn, kept)),
+        "a steady frame keeps the segment canvases it is drawn from"
+    );
+}
+
+#[test]
+fn a_hover_should_fill_the_overlay_segment_only() {
+    let mut harness = harness();
+    assert!(harness.sync());
+    assert!(
+        harness.segment_canvas(ChartSegment::Hover).is_empty(),
+        "a chart without a hover draws no overlay"
+    );
+
+    assert!(harness.chart.point_at(middle_of_plot(&harness)));
+    assert!(harness.sync(), "the hovered frame paints");
+    assert!(
+        !harness.segment_canvas(ChartSegment::Hover).is_empty(),
+        "the crosshair and the tooltip are the overlay segment"
+    );
+    assert!(
+        !harness.segment_canvas(ChartSegment::Plot).is_empty(),
+        "the overlay is drawn over the series it points at"
+    );
+}
+
+fn golden(harness: &ChartHarness, name: &str) {
+    let window = harness.window;
+    let target = harness.app.app().window(window).expect("window");
+    let image = ui_core::test_support::pixels::render_offscreen(
+        harness.app.app(),
+        target,
+        (640, 360),
+        DevicePixelRatio::ONE,
+        &[],
+    )
+    .expect("offscreen render");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var("KYS_CAPTURE_CHART_GOLDEN").is_ok() {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("golden dir");
+        std::fs::write(&path, &image.rgba8).expect("golden write");
+    }
+    let expected = std::fs::read(&path).expect("golden read");
+    assert_eq!(image.rgba8.len(), expected.len(), "golden size");
+    let differing = image
+        .rgba8
+        .iter()
+        .zip(expected.iter())
+        .filter(|(drawn, reference)| drawn != reference)
+        .count();
+    eprintln!(
+        "{name}: compared {} bytes, differing {differing}",
+        expected.len()
+    );
+    assert_eq!(differing, 0, "{name} differs from the reference");
+}
+
+#[test]
+fn chart_pixels_match_the_reference() {
+    let mut harness = harness_in(WIDTH, HEIGHT, &[1_000.0, -500.0, 2_000.0, 750.0, -250.0]);
+    assert!(harness.sync());
+    harness.app.drain();
+    golden(&harness, "chart_640x360_dpr1_quiet.rgba");
+
+    assert!(harness.chart.point_at(middle_of_plot(&harness)));
+    assert!(harness.sync());
+    harness.app.drain();
+    golden(&harness, "chart_640x360_dpr1_hovered.rgba");
 }

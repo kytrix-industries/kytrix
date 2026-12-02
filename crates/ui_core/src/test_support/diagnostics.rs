@@ -589,74 +589,62 @@ mod tests {
 
     #[test]
     fn frame_dump_exposes_the_clip_kind_and_the_snapped_rect() {
-        use crate::paint::{
-            canvas::Canvas,
-            primitive::{ClipRect, Quad, QuadPaint},
-            style::Clip,
-        };
+        use crate::paint::style::Clip;
 
         let mut app = TestApp::new();
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
-        let container = NodeBuilder::boxed()
-            .style(absolute_style(
-                crate::math::LogicalRect::new(px(8.25), px(4.5), px(40.5), px(20.25)),
-                Clip::Bounds,
-            ))
-            .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)
-            .expect("container");
-        let _ = NodeBuilder::boxed()
-            .layout_override(crate::math::LogicalRect::new(
-                px(0.0),
-                px(0.0),
-                px(10.0),
-                px(10.0),
-            ))
-            .paint(PaintSpec {
-                background: Color::WHITE,
-                shadows: crate::paint::style::Shadows::from(crate::paint::style::ShadowSpec {
-                    offset: crate::math::LogicalPoint::new(px(0.0), px(0.0)),
-                    blur: px(1.0),
-                    spread: px(0.0),
-                    color: Color::BLACK,
-                }),
-                ..PaintSpec::default()
-            })
-            .id("content")
-            .build(
-                app.app_mut().window_mut(window).unwrap().tree_mut(),
-                container,
-            )
-            .expect("content");
-        let mut canvas = Canvas::new(crate::math::LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(40.0),
-            px(20.0),
-        ));
-        assert!(canvas.push_clip(ClipRect {
-            rect: crate::math::LogicalRect::new(px(0.0), px(0.0), px(40.0), px(20.0)),
-            corner_radius: [px(3.0); 4],
-        }));
-        canvas.push_quad(Quad {
-            bounds: crate::math::LogicalRect::new(px(1.0), px(1.0), px(10.0), px(10.0)),
-            corner_radius: [px(0.0); 4],
-            paint: QuadPaint::Solid {
-                fill: Color::WHITE,
-                border: None,
-            },
-        });
-        assert!(canvas.pop_clip(), "Canvas 必须 clip 平衡");
-        let _ = NodeBuilder::canvas(canvas)
-            .layout_override(crate::math::LogicalRect::new(
-                px(8.0),
-                px(4.0),
-                px(40.0),
-                px(20.0),
-            ))
-            .id("canvas")
-            .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)
-            .expect("canvas node");
+        {
+            let tree = app.app_mut().window_mut(window).unwrap().tree_mut();
+            let container = NodeBuilder::boxed()
+                .style(absolute_style(
+                    crate::math::LogicalRect::new(px(8.25), px(4.5), px(40.5), px(20.25)),
+                    Clip::Bounds,
+                ))
+                .build(tree, root)
+                .expect("container");
+            let _ = NodeBuilder::boxed()
+                .layout_override(crate::math::LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(10.0),
+                    px(10.0),
+                ))
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    shadows: crate::paint::style::Shadows::from(crate::paint::style::ShadowSpec {
+                        offset: crate::math::LogicalPoint::new(px(0.0), px(0.0)),
+                        blur: px(1.0),
+                        spread: px(0.0),
+                        color: Color::BLACK,
+                    }),
+                    ..PaintSpec::default()
+                })
+                .id("content")
+                .build(tree, container)
+                .expect("content");
+            let rounded = NodeBuilder::boxed()
+                .style(absolute_style(
+                    crate::math::LogicalRect::new(px(8.0), px(4.0), px(40.0), px(20.0)),
+                    Clip::Rounded([px(3.0); 4]),
+                ))
+                .build(tree, root)
+                .expect("rounded clip");
+            let _ = NodeBuilder::boxed()
+                .layout_override(crate::math::LogicalRect::new(
+                    px(1.0),
+                    px(1.0),
+                    px(10.0),
+                    px(10.0),
+                ))
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .id("rounded.content")
+                .build(tree, rounded)
+                .expect("rounded content");
+        }
         let _ = app.drain().expect("frame");
 
         let dump = frame_dump(&app);
@@ -678,7 +666,12 @@ mod tests {
             rounded.kind, 2,
             "圆角项的 meta.y（KYTRIX_CLIP_KIND_ROUNDED）"
         );
-        assert_eq!(rounded.parent, None, "根层 Canvas 的圆角 clip 没有父项");
+        assert_eq!(rounded.parent, None, "根层 clip 节点的圆角项没有父项");
+        assert_eq!(
+            rounded.rect,
+            [8.0, 4.0, 40.0, 20.0],
+            "圆角项矩形必须收紧到裁剪节点自己的布局盒"
+        );
         assert!(dump.to_string().contains("kind=2"), "{dump}");
     }
 

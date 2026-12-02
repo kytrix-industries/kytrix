@@ -27,7 +27,7 @@ use ui_core::{
     paint::{
         canvas::Canvas,
         color::Color,
-        primitive::{ClipRect, Quad, QuadPaint},
+        primitive::{Quad, QuadPaint},
         style::StylePatch,
         style_builder::StyleBuilder,
     },
@@ -896,10 +896,6 @@ fn depth_canvas(
 ) -> Canvas {
     let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
     let mut canvas = Canvas::new(bounds);
-    let _ = canvas.push_clip(ClipRect {
-        rect: bounds,
-        corner_radius: [px(0.0); 4],
-    });
     if let Some(grouped) = grouped {
         let count = grouped.asks.len() + 1 + grouped.bids.len();
         let first = (offset / ROW_HEIGHT).floor().max(0.0) as usize;
@@ -907,12 +903,17 @@ fn depth_canvas(
         let last = (first + visible).min(count);
         for index in first..last {
             let top = bounds.origin.y + ROW_HEIGHT * index as f32 - offset;
-            let row = LogicalRect::new(bounds.origin.x, top, bounds.size.width, ROW_HEIGHT);
-            if row.origin.y + row.size.height <= bounds.origin.y
-                || row.origin.y >= bounds.origin.y + bounds.size.height
-            {
+            let clipped_top = top.max(bounds.origin.y);
+            let clipped_bottom = (top + ROW_HEIGHT).min(bounds.origin.y + bounds.size.height);
+            if clipped_bottom <= clipped_top {
                 continue;
             }
+            let row = LogicalRect::new(
+                bounds.origin.x,
+                clipped_top,
+                bounds.size.width,
+                clipped_bottom - clipped_top,
+            );
             let (ratio, color) = match row_at(grouped, index) {
                 Some(PanelRow::Ask(level)) => (snapshot.ratio(true, level.price), ask_color),
                 Some(PanelRow::Bid(level)) => (snapshot.ratio(false, level.price), bid_color),
@@ -932,6 +933,5 @@ fn depth_canvas(
             });
         }
     }
-    let _ = canvas.pop_clip();
     canvas
 }

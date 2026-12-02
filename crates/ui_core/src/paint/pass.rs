@@ -20,14 +20,16 @@ use crate::{
         color::Color,
         extent::PaintedExtent,
         primitive::{
-            CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphQuad, GlyphRun, Gradient, Image,
-            PositionedGlyph, Primitive, Quad, QuadPaint, Shadow,
+            CanvasDraw, GeometryDraw, GlyphQuad, GlyphRun, Gradient, Image, PositionedGlyph,
+            Primitive, Quad, QuadPaint, Shadow,
         },
         scene::{ChainId, ChunkId},
-        style::{Clip, PaintSpec, StylePatch},
+        style::{PaintSpec, StylePatch},
     },
     render::{
-        chain::{ChainOwn, Channel, ClipId, EffectId, EffectNode, TransformId},
+        chain::{
+            ChainOwn, Channel, ClipId, ClipNode, EffectId, EffectNode, MAX_CLIP_DEPTH, TransformId,
+        },
         damage::{DamageAccumulator, DamageSummary},
         layer::{
             LayerContent, LayerOp, LayerTarget, layer_clips, nearest_layer_of_chain,
@@ -183,7 +185,6 @@ impl PaintPass<'_> {
                     total: LogicalPoint::ZERO,
                     slot_offset: LogicalPoint::ZERO,
                     slot: 0,
-                    boundary: 0,
                     inherited_opacity: 1.0,
                     inherited_scale: None,
                     chain: ChainId::NONE,
@@ -336,41 +337,10 @@ fn offset_between(total: LogicalPoint, slot_offset: LogicalPoint) -> LogicalPoin
     LogicalPoint::new(total.x - slot_offset.x, total.y - slot_offset.y)
 }
 
-const CLIP_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-const CLIP_HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn clip_hash_mix(hash: u64, value: u32) -> u64 {
-    (hash ^ u64::from(value)).wrapping_mul(CLIP_HASH_PRIME)
-}
-
-fn baked_clip_hash(rects: &[ClipRect], slot: u32, boundary: usize, shift: LogicalPoint) -> u64 {
-    let clips = if slot == 0 {
-        rects
-    } else {
-        &rects[boundary.min(rects.len())..]
-    };
-    let mut hash = clip_hash_mix(CLIP_HASH_OFFSET, clips.len() as u32);
-    for clip in clips {
-        let rect = clip.rect.translate(shift);
-        hash = clip_hash_mix(hash, rect.origin.x.value().to_bits());
-        hash = clip_hash_mix(hash, rect.origin.y.value().to_bits());
-        hash = clip_hash_mix(hash, rect.size.width.value().to_bits());
-        hash = clip_hash_mix(hash, rect.size.height.value().to_bits());
-        for radius in clip.corner_radius {
-            hash = clip_hash_mix(hash, radius.value().to_bits());
-        }
-    }
-    hash
-}
-
 fn chunk_is_quad_image(primitives: &[Primitive]) -> bool {
-    primitives.iter().all(|primitive| {
-        matches!(
-            primitive,
-            Primitive::Quad(_) | Primitive::Image(_) | Primitive::Clip(_)
-        )
-    })
+    primitives
+        .iter()
+        .all(|primitive| matches!(primitive, Primitive::Quad(_) | Primitive::Image(_)))
 }
 
 fn shift_primitive(primitive: &mut Primitive, delta: LogicalPoint) {
@@ -379,8 +349,7 @@ fn shift_primitive(primitive: &mut Primitive, delta: LogicalPoint) {
         Primitive::Image(image) => image.bounds = image.bounds.translate(delta),
         Primitive::Shadow(shadow) => shadow.rect = shadow.rect.translate(delta),
         Primitive::Path(path) => path.bounds = path.bounds.translate(delta),
-        Primitive::Clip(ClipOp::Push(clip)) => clip.rect = clip.rect.translate(delta),
-        Primitive::Clip(ClipOp::Pop) | Primitive::Text(_) => {}
+        Primitive::Text(_) => {}
         Primitive::GlyphRun(run) => {
             for glyph in &mut run.glyphs {
                 glyph.position += delta;
@@ -447,12 +416,6 @@ impl PopupScale {
         )
     }
 
-    fn clip(self, mut clip: ClipRect) -> ClipRect {
-        clip.rect = self.rect(clip.rect);
-        clip.corner_radius = clip.corner_radius.map(|radius| self.length(radius));
-        clip
-    }
-
     fn transform(self) -> crate::math::Transform {
         crate::math::Transform::translate(-self.pivot.x, -self.pivot.y)
             .then(crate::math::Transform::scale(self.factor, self.factor))
@@ -508,8 +471,6 @@ impl PopupScale {
                 draw.transform = draw.transform.then(self.transform());
                 Primitive::Geometry(draw)
             }
-            Primitive::Clip(ClipOp::Push(clip)) => Primitive::Clip(ClipOp::Push(self.clip(clip))),
-            Primitive::Clip(ClipOp::Pop) => Primitive::Clip(ClipOp::Pop),
             Primitive::Canvas(draw) => {
                 let local = Self {
                     factor: self.factor,
@@ -538,26 +499,24 @@ fn scale_canvas(
 
 #[derive(Default)]
 struct ClipContext {
-    rects: SmallVec<[ClipRect; 8]>,
-    pushed: SmallVec<[Option<ClipRect>; 8]>,
+    rects: SmallVec<[ClipNode; 8]>,
+    pushed: SmallVec<[Option<ClipNode>; 8]>,
     covering: Option<DeviceRect>,
 }
 
 impl ClipContext {
-    fn key(&self) -> (u8, Option<DeviceRect>) {
-        (self.rects.len() as u8, self.covering)
-    }
-
-    fn push(&mut self, padding_box: LogicalRect, scale: DevicePixelRatio) {
-        let clip = ClipRect {
-            rect: padding_box,
-            corner_radius: [LogicalPx::ZERO; 4],
+    fn push(&mut self, rect: LogicalRect, corner_radius: [LogicalPx; 4], scale: DevicePixelRatio) {
+        let clip = ClipNode {
+            parent: ClipId::NONE,
+            rect,
+            corner_radius: corner_radius.map(LogicalPx::value),
+            flags: 0,
         };
-        if self.rects.len() >= usize::from(crate::paint::scene::MAX_CLIP_DEPTH) {
+        if self.rects.len() >= usize::from(MAX_CLIP_DEPTH) {
             let last = self.rects.last_mut().expect("刚刚判过非空");
             let previous = *last;
             last.rect = last.rect.intersect(clip.rect);
-            last.corner_radius = [LogicalPx::ZERO; 4];
+            last.corner_radius = [0.0; 4];
             self.pushed.push(Some(previous));
             self.rebuild_covering(scale);
             return;
@@ -600,15 +559,6 @@ enum Content {
     Text(bool),
     Canvas(Arc<crate::paint::canvas::Canvas>),
     Image(ImageContent),
-}
-
-fn content_needs_clip(content: &Content) -> bool {
-    match content {
-        Content::Box => false,
-        Content::Text(laid) => *laid,
-        Content::Canvas(_) => true,
-        Content::Image(_) => false,
-    }
 }
 
 fn canvas_has_text(canvas: &crate::paint::canvas::Canvas) -> bool {
@@ -741,7 +691,6 @@ struct NodePaintInput {
     total: LogicalPoint,
     slot_offset: LogicalPoint,
     slot: u32,
-    boundary: usize,
     inherited_opacity: f32,
     inherited_scale: Option<PopupScale>,
     chain: ChainId,
@@ -752,6 +701,7 @@ struct NodePaintOutput {
     children_range: crate::node::tree::ChildRange,
     child: NodePaintInput,
     child_hidden: bool,
+    own_chain: ChainId,
     clip_pushed: bool,
     group: bool,
 }
@@ -761,6 +711,7 @@ struct PaintCtx {
     clip: ClipContext,
     hidden: bool,
     display_none: bool,
+    owned_chain: Option<ChainId>,
 }
 
 struct GroupFrame {
@@ -813,11 +764,6 @@ fn classify_op(primitive: &Primitive) -> OpKind {
             self_overlap: true,
             is_op: true,
         },
-        Primitive::Clip(_) => OpKind {
-            canvas: false,
-            self_overlap: false,
-            is_op: false,
-        },
     }
 }
 
@@ -847,6 +793,7 @@ fn paint_node(
     let Some(output) = paint_node_emit(context, slot, parent_hidden, clip, input)? else {
         return Ok(());
     };
+    let mut result = Ok(());
     for index in 0..output.children_range.len() {
         let Some(child_slot) = context
             .tree
@@ -856,8 +803,15 @@ fn paint_node(
         else {
             break;
         };
-        paint_node(context, child_slot, output.child_hidden, clip, output.child)?;
+        result = paint_node(context, child_slot, output.child_hidden, clip, output.child);
+        if result.is_err() {
+            break;
+        }
     }
+    if output.child.chain != output.own_chain {
+        context.tree.chains_mut().release_chain(output.child.chain);
+    }
+    result?;
     if output.group {
         finalize_group(context);
     }
@@ -893,23 +847,10 @@ fn paint_node_emit(
         })
         .filter(|scale| scale.factor != 1.0)
         .or(input.inherited_scale);
-    let current_key = clip.key();
-    let chunk_clip_hash = context
-        .tree
-        .chunk_origin_at(slot.index() as usize)
-        .map_or(0, |origin| {
-            let shift = LogicalPoint::new(
-                input.slot_offset.x - origin.x,
-                input.slot_offset.y - origin.y,
-            );
-            baked_clip_hash(&clip.rects, input.slot, input.boundary, shift)
-        });
     let Some(state) = context.tree.paint_state(
         slot,
         total,
         offset_between(total, input.slot_offset),
-        current_key,
-        chunk_clip_hash,
         inherited_opacity,
         popup_scale.map_or((1.0, LogicalPoint::ZERO), |scale| {
             (scale.factor, scale.pivot)
@@ -936,7 +877,8 @@ fn paint_node_emit(
         .render_slots
         .get(slot.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
-    let plain = state.opacity == 1.0 && previous_chain == ChainId::NONE;
+    let plain =
+        state.opacity == 1.0 && previous_chain == ChainId::NONE && input.chain == ChainId::NONE;
     let mut group = false;
     let (chain, effect, palette, in_layer, alpha) = if plain {
         (ChainId::NONE, EffectId::NONE, false, false, 1.0)
@@ -1071,7 +1013,6 @@ fn paint_node_emit(
                 total,
                 node_slot,
                 node_slot_offset,
-                input.boundary,
                 alpha,
                 chain,
                 popup_scale,
@@ -1081,9 +1022,8 @@ fn paint_node_emit(
     }
 
     let children_range = state.children_range;
-    let clip_bounds = state.clip_bounds;
-    if let Some(padding_box) = clip_bounds {
-        clip.push(padding_box, context.scale);
+    if let Some((padding_box, corner_radius)) = state.clip {
+        clip.push(padding_box, corner_radius, context.scale);
     }
 
     let mut child_total = total;
@@ -1097,21 +1037,27 @@ fn paint_node_emit(
     } else {
         input.slot_offset
     };
-    let mut child_boundary = input.boundary;
     if let Some(own) = state.scroll {
         let node = context.tree.id_of_slot(slot);
         let viewport = clip.covering.unwrap_or_else(|| {
-            state.clip_bounds.map_or_else(
+            state.clip.map_or_else(
                 || DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
-                |rect| context.scale.to_covering_device_rect(rect),
+                |(rect, _)| context.scale.to_covering_device_rect(rect),
             )
         });
         let index = scroll_slot_for(context, node, own, viewport);
         child_total = LogicalPoint::new(total.x + own.x, total.y + own.y);
         child_slot = index;
         child_slot_offset = own;
-        child_boundary = clip.rects.len();
     }
+    let child_chain = clip_chain_for(
+        context,
+        chain,
+        state
+            .clip
+            .map(|(rect, radii)| (rect.translate(total), radii)),
+        state.scroll.is_some(),
+    );
     let child_in_layer = in_layer && !palette;
     Ok(Some(NodePaintOutput {
         children_range,
@@ -1119,44 +1065,62 @@ fn paint_node_emit(
             total: child_total,
             slot_offset: child_slot_offset,
             slot: child_slot,
-            boundary: child_boundary,
             inherited_opacity: state.opacity,
             inherited_scale: popup_scale,
-            chain,
+            chain: child_chain,
             in_layer: child_in_layer,
         },
         child_hidden: hidden,
-        clip_pushed: clip_bounds.is_some(),
+        own_chain: chain,
+        clip_pushed: state.clip.is_some(),
         group,
     }))
 }
 fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), EngineError> {
     for node in dirty.iter().copied() {
-        let ctx = ancestor_paint_ctx(context, node);
-        if ctx.display_none {
-            hide_subtree(context, node, &ctx.clip, ctx.input.total);
-            continue;
+        let mut ctx = ancestor_paint_ctx(context, node);
+        let result = paint_dirty_node(context, node, &mut ctx);
+        if let Some(chain) = ctx.owned_chain.take() {
+            context.tree.chains_mut().release_chain(chain);
         }
-        let mut clip = ctx.clip;
-        let Some(output) = paint_node_emit(context, node.into(), ctx.hidden, &mut clip, ctx.input)?
-        else {
-            continue;
-        };
-        if output.child_hidden {
-            paint_children(
-                context,
-                output.children_range,
-                true,
-                &mut clip,
-                output.child,
-            )?;
-        }
-        if output.group {
-            finalize_group(context);
-        }
-        if output.clip_pushed {
-            clip.pop(context.scale);
-        }
+        result?;
+    }
+    Ok(())
+}
+
+fn paint_dirty_node(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    ctx: &mut PaintCtx,
+) -> Result<(), EngineError> {
+    if ctx.display_none {
+        hide_subtree(context, node, &ctx.clip, ctx.input.total);
+        return Ok(());
+    }
+    let mut clip = std::mem::take(&mut ctx.clip);
+    let Some(output) = paint_node_emit(context, node.into(), ctx.hidden, &mut clip, ctx.input)?
+    else {
+        return Ok(());
+    };
+    let mut result = Ok(());
+    if output.child_hidden {
+        result = paint_children(
+            context,
+            output.children_range,
+            true,
+            &mut clip,
+            output.child,
+        );
+    }
+    if output.child.chain != output.own_chain {
+        context.tree.chains_mut().release_chain(output.child.chain);
+    }
+    result?;
+    if output.group {
+        finalize_group(context);
+    }
+    if output.clip_pushed {
+        clip.pop(context.scale);
     }
     Ok(())
 }
@@ -1165,8 +1129,12 @@ fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usiz
     let mut updates = 0usize;
     for node in work.iter().copied() {
         context.tree.clear_effect(node);
-        let ctx = ancestor_paint_ctx(context, node);
+        let mut ctx = ancestor_paint_ctx(context, node);
+        let owned = ctx.owned_chain.take();
         if ctx.display_none || ctx.hidden {
+            if let Some(chain) = owned {
+                context.tree.chains_mut().release_chain(chain);
+            }
             continue;
         }
         let chain = context
@@ -1188,6 +1156,9 @@ fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usiz
                 .damage
                 .push_logical(bounds, physical_px(1.0), ctx.clip.covering);
         }
+        if let Some(chain) = owned {
+            context.tree.chains_mut().release_chain(chain);
+        }
         updates = updates.saturating_add(1);
     }
     updates
@@ -1204,7 +1175,6 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         total: LogicalPoint::ZERO,
         slot_offset: LogicalPoint::ZERO,
         slot: 0,
-        boundary: 0,
         inherited_opacity: 1.0,
         inherited_scale: None,
         chain: ChainId::NONE,
@@ -1213,6 +1183,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
     let mut clip = ClipContext::default();
     let mut hidden = false;
     let mut display_none = false;
+    let mut owned_chain: Option<ChainId> = None;
     for current in chain.iter().rev().copied() {
         let transform = context.tree.popup_transform(current);
         let (total, opacity) = transform.map_or((input.total, input.inherited_opacity), |t| {
@@ -1228,19 +1199,10 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
             })
             .filter(|scale| scale.factor != 1.0)
             .or(input.inherited_scale);
-        let ancestor_clip_hash = context.tree.chunk_origin(current).map_or(0, |origin| {
-            let shift = LogicalPoint::new(
-                input.slot_offset.x - origin.x,
-                input.slot_offset.y - origin.y,
-            );
-            baked_clip_hash(&clip.rects, input.slot, input.boundary, shift)
-        });
         let Some(state) = context.tree.paint_state(
             current.into(),
             total,
             offset_between(total, input.slot_offset),
-            clip.key(),
-            ancestor_clip_hash,
             opacity,
             scale.map_or((1.0, LogicalPoint::ZERO), |s| (s.factor, s.pivot)),
         ) else {
@@ -1249,8 +1211,8 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         };
         display_none |= state.display_none;
         hidden = state.visible.map_or(hidden, |visible| !visible);
-        if let Some(padding_box) = state.clip_bounds {
-            clip.push(padding_box, context.scale);
+        if let Some((padding_box, corner_radius)) = state.clip {
+            clip.push(padding_box, corner_radius, context.scale);
         }
         input.total = total;
         input.inherited_opacity = state.opacity;
@@ -1258,33 +1220,48 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
         let palette_candidate = !input.in_layer && !state.needs_screen_bake;
-        input.chain = resolve_chain(
+        let chunk_chain = resolve_chain(
             context,
             current,
             input.chain,
             alpha_local,
             palette_candidate,
         );
-        input.in_layer |= context.tree.chains().chain_layer(input.chain);
+        input.in_layer |= context.tree.chains().chain_layer(chunk_chain);
         if let Some(own) = state.scroll {
             let viewport = clip.covering.unwrap_or_else(|| {
-                state.clip_bounds.map_or_else(
+                state.clip.map_or_else(
                     || DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
-                    |rect| context.scale.to_covering_device_rect(rect),
+                    |(rect, _)| context.scale.to_covering_device_rect(rect),
                 )
             });
             let index = scroll_slot_for(context, current, own, viewport);
             input.total = LogicalPoint::new(input.total.x + own.x, input.total.y + own.y);
             input.slot = index;
             input.slot_offset = own;
-            input.boundary = clip.rects.len();
         }
+        let child_chain = clip_chain_for(
+            context,
+            chunk_chain,
+            state
+                .clip
+                .map(|(rect, radii)| (rect.translate(total), radii)),
+            state.scroll.is_some(),
+        );
+        if child_chain != chunk_chain {
+            if let Some(previous) = owned_chain.take() {
+                context.tree.chains_mut().release_chain(previous);
+            }
+            owned_chain = Some(child_chain);
+        }
+        input.chain = child_chain;
     }
     PaintCtx {
         input,
         clip,
         hidden,
         display_none,
+        owned_chain,
     }
 }
 
@@ -1389,6 +1366,48 @@ fn resolve_chain(
         slot.chain = chain;
     }
     chain
+}
+
+fn clip_chain_for(
+    context: &mut PaintContext<'_>,
+    parent_chain: ChainId,
+    clip: Option<(LogicalRect, [LogicalPx; 4])>,
+    scrolls: bool,
+) -> ChainId {
+    let chains = context.tree.chains_mut();
+    if scrolls {
+        return chains.extend_chain(
+            parent_chain,
+            ChainOwn {
+                clear_clip: true,
+                ..ChainOwn::default()
+            },
+        );
+    }
+    if let Some((rect, corner_radius)) = clip {
+        let parent = chains.chain_clip(parent_chain);
+        let folded = (chains.clip_depth(parent) >= MAX_CLIP_DEPTH)
+            .then(|| chains.clip_node_value(parent).copied())
+            .flatten();
+        let (parent, rect, corner_radius) = match folded {
+            Some(last) => (last.parent, last.rect.intersect(rect), [LogicalPx::ZERO; 4]),
+            None => (parent, rect, corner_radius),
+        };
+        let node = ClipNode {
+            parent,
+            rect,
+            corner_radius: corner_radius.map(LogicalPx::value),
+            flags: 0,
+        };
+        return chains.extend_chain(
+            parent_chain,
+            ChainOwn {
+                clip: Some(node),
+                ..ChainOwn::default()
+            },
+        );
+    }
+    parent_chain
 }
 
 fn start_group(
@@ -1925,7 +1944,6 @@ fn hide_node_content(
             });
         }
     }
-    context.tree.clear_clip_key(node);
     context.tree.set_reusable(node);
     context.tree.clear_paint(node);
     context.tree.set_painted_extent(node, None);
@@ -1955,7 +1973,6 @@ fn rebuild_chunk(
     total: LogicalPoint,
     slot: u32,
     slot_offset: LogicalPoint,
-    boundary: usize,
     alpha: f32,
     chain: ChainId,
     popup_scale: Option<PopupScale>,
@@ -1984,7 +2001,6 @@ fn rebuild_chunk(
         content,
         node_damage,
         focused,
-        content_clip,
         geometry_transform,
         needs_screen_bake,
         needs_foreground,
@@ -2022,8 +2038,6 @@ fn rebuild_chunk(
         let spec = target.paint_spec().cloned();
         let node_damage = target.damage().union(previous_content.content);
         let content_offset = context.tree.content_offset(node);
-        let content_clip =
-            (target.clip() == Clip::Bounds).then(|| bounds.inset(target.layout().border));
         let focused = context.focus.visible && context.focus_host == Some(node);
         let geometry_transform = crate::math::Transform::IDENTITY;
         let needs_screen_bake = matches!(target.kind(), NodeKind::Canvas(_));
@@ -2035,7 +2049,6 @@ fn rebuild_chunk(
             content,
             node_damage,
             focused,
-            content_clip,
             geometry_transform,
             needs_screen_bake,
             needs_foreground,
@@ -2047,16 +2060,6 @@ fn rebuild_chunk(
         .then(|| context.tree.effective_foreground(node))
         .flatten();
 
-    let inner_clips = if slot == 0 {
-        &clip.rects[..]
-    } else {
-        &clip.rects[boundary.min(clip.rects.len())..]
-    };
-    let clip_shift = if external_candidate {
-        offset_between(total, origin)
-    } else {
-        slot_offset
-    };
     let animated_scale = context.tree.animated_scale_at(node.index() as usize);
     let bake_scale = (!external_candidate && animated_scale != 1.0).then(|| PopupScale {
         factor: animated_scale,
@@ -2098,18 +2101,12 @@ fn rebuild_chunk(
         offset: total,
         damage_shift,
         focused,
-        content_clip,
         geometry_transform,
         opacity: alpha,
         painted: LogicalRect::default(),
         layout_extent_shift,
         popup_scale: chunk_scale,
     };
-    for clip_rect in inner_clips {
-        let mut baked = *clip_rect;
-        baked.rect = baked.rect.translate(clip_shift);
-        emitter.push_clip(context, baked);
-    }
     emitter.emit(context);
     let painted_extent = emitter.painted_extent();
     let painted = emitter.painted;
@@ -2119,10 +2116,6 @@ fn rebuild_chunk(
         context
             .damage
             .push_logical(previous_content.screen, physical_px(1.0), clip.covering);
-    }
-
-    for _ in inner_clips.iter().rev() {
-        context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
     }
 
     let external = external_candidate && chunk_is_quad_image(&context.chunk_scratch);
@@ -2137,15 +2130,11 @@ fn rebuild_chunk(
             factor: animated_scale,
             pivot: LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
         };
-        for primitive in &mut context.chunk_scratch {
-            let owned = std::mem::replace(primitive, Primitive::Clip(ClipOp::Pop));
-            *primitive = scale.primitive(owned);
-        }
+        context.chunk_scratch = std::mem::take(&mut context.chunk_scratch)
+            .into_iter()
+            .map(|primitive| scale.primitive(primitive))
+            .collect();
     }
-    let chunk_clip_hash = external.then(|| {
-        let shift = LogicalPoint::new(slot_offset.x - origin.x, slot_offset.y - origin.y);
-        baked_clip_hash(&clip.rects, slot, boundary, shift)
-    });
 
     let primitives = context.chunk_scratch.len();
     let has_glyphs = context
@@ -2153,17 +2142,15 @@ fn rebuild_chunk(
         .iter()
         .any(|primitive| matches!(primitive, Primitive::GlyphRun(_)));
     context.tree.set_reusable(node);
-    if external {
+    let emit_bake = if external {
         context.tree.set_chunk_origin(node, Some(origin));
         context.tree.set_chunk_offset(node, origin);
-        context
-            .tree
-            .set_chunk_clip_hash(node, chunk_clip_hash.unwrap_or(0));
+        origin
     } else {
         context.tree.set_chunk_origin(node, None);
         context.tree.set_chunk_offset(node, bake);
-    }
-    context.tree.set_clip_key(node, clip.key());
+        bake
+    };
     context.tree.set_paint_scale(
         node,
         popup_scale.map_or(1.0, |scale| scale.factor),
@@ -2276,6 +2263,7 @@ fn rebuild_chunk(
         });
         context.tree.chunks.set_flags(id, flags);
         context.tree.chunks.set_chain(id, chain);
+        context.tree.chunks.set_bake(id, emit_bake);
         set_chunk_effect(context, id, effect);
         context
             .tree
@@ -2317,7 +2305,6 @@ struct GeometryNodeState {
     spec: Option<PaintSpec>,
     node_damage: LogicalRect,
     focused: bool,
-    content_clip: Option<LogicalRect>,
     geometry_transform: crate::math::Transform,
     bake: LogicalPoint,
 }
@@ -2337,8 +2324,6 @@ fn geometry_node_state(
     let spec = target.paint_spec().cloned();
     let node_damage = target.damage();
     let content_offset = context.tree.content_offset(node);
-    let content_clip =
-        (target.clip() == Clip::Bounds).then(|| bounds.inset(target.layout().border));
     let focused = context.focus.visible && context.focus_host == Some(node);
     let geometry_transform = context.tree.geometry_transform(node);
     Some(GeometryNodeState {
@@ -2348,7 +2333,6 @@ fn geometry_node_state(
         spec,
         node_damage,
         focused,
-        content_clip,
         geometry_transform,
         bake,
     })
@@ -2434,7 +2418,6 @@ fn clear_geometry_chunks(
         context.rebuilt += 1;
     }
     context.tree.set_reusable(node);
-    context.tree.set_clip_key(node, clip.key());
     context.tree.set_chunk_offset(node, bake);
     context.tree.clear_paint(node);
 }
@@ -2464,7 +2447,6 @@ fn paint_geometry_node(
         spec,
         node_damage,
         focused,
-        content_clip,
         geometry_transform,
         bake,
     } = node_state;
@@ -2519,7 +2501,6 @@ fn paint_geometry_node(
     }
     context.tree.resize_baked_geometry_chunks(node, desired);
     let mut painted = LogicalRect::default();
-    let inner_clips = &clip.rects[..];
     for chunk in 0..desired {
         let existing = context.tree.chunk_at(node, chunk);
         if !context.rebuild_scratch[chunk] {
@@ -2566,15 +2547,11 @@ fn paint_geometry_node(
             damage_shift: negate(LogicalPoint::ZERO),
             focused: chunk == 0 && focused,
             geometry_transform,
-            content_clip,
             opacity: alpha,
             painted: LogicalRect::default(),
             layout_extent_shift: total,
             popup_scale,
         };
-        for clip_rect in inner_clips {
-            emitter.push_clip(context, *clip_rect);
-        }
         if chunk == 0 {
             emitter.emit_decorations(context, alpha);
         }
@@ -2588,9 +2565,6 @@ fn paint_geometry_node(
             emitter.emit_focus_ring(context, alpha);
             emitter.emit_node_damage(context);
             painted = emitter.painted;
-        }
-        for _ in inner_clips.iter().rev() {
-            context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
         }
         let chunk_bounds = geometry_chunk_local_bounds(snapshot.as_ref(), chunk).unwrap_or(bounds);
         let painted_bounds = if chunk == 0 {
@@ -2622,6 +2596,7 @@ fn paint_geometry_node(
             .chunks
             .set_chunk_geometry(id, Some((geometry_id, chunk as u32)));
         context.tree.chunks.set_chain(id, chain);
+        context.tree.chunks.set_bake(id, bake);
         context.tree.chunks.set_baked_alpha(id, alpha);
         context
             .tree
@@ -2713,7 +2688,6 @@ fn paint_geometry_node(
             .set_painted_extent(node, PaintedExtent::new(extent));
     }
     context.tree.set_reusable(node);
-    context.tree.set_clip_key(node, clip.key());
     context.tree.set_chunk_offset(node, bake);
     context.tree.set_paint_scale(
         node,
@@ -2795,7 +2769,6 @@ struct PrimitiveEmitter {
     damage_shift: LogicalPoint,
     focused: bool,
     geometry_transform: crate::math::Transform,
-    content_clip: Option<LogicalRect>,
     opacity: f32,
     painted: LogicalRect,
     layout_extent_shift: LogicalPoint,
@@ -2915,10 +2888,7 @@ fn painted_content(tree: &NodeTree, node: NodeId, scale: DevicePixelRatio) -> Pa
                         None => (rect, pad),
                     });
                 }
-                Primitive::Path(_)
-                | Primitive::Geometry(_)
-                | Primitive::Clip(_)
-                | Primitive::Text(_) => {}
+                Primitive::Path(_) | Primitive::Geometry(_) | Primitive::Text(_) => {}
             }
         }
     }
@@ -2948,39 +2918,20 @@ fn canvas_content_extent(
     geometry: &crate::paint::geometry_store::GeometryStore,
 ) -> LogicalRect {
     let mut extent = LogicalRect::default();
-    let mut clip: Option<LogicalRect> = None;
-    let mut saved: SmallVec<[Option<LogicalRect>; 8]> = SmallVec::new();
     for primitive in canvas.primitives() {
         match primitive {
-            Primitive::Clip(ClipOp::Push(rect)) => {
-                saved.push(clip);
-                clip = Some(match clip {
-                    Some(current) => current.intersect(rect.rect),
-                    None => rect.rect,
-                });
-            }
-            Primitive::Clip(ClipOp::Pop) => {
-                clip = saved.pop().flatten();
-            }
             Primitive::Canvas(inner) => {
                 let inner_extent =
                     canvas_content_extent(&inner.canvas, scale, geometry).translate(inner.offset);
-                extent = extent.union(clipped_extent(inner_extent, clip));
+                extent = extent.union(inner_extent);
             }
             _ => {
                 let bounds = primitive_extent(primitive, scale, geometry);
-                extent = extent.union(clipped_extent(bounds, clip));
+                extent = extent.union(bounds);
             }
         }
     }
     extent
-}
-
-fn clipped_extent(bounds: LogicalRect, clip: Option<LogicalRect>) -> LogicalRect {
-    match clip {
-        Some(clip) => bounds.intersect(clip),
-        None => bounds,
-    }
 }
 
 fn primitive_extent(
@@ -3010,7 +2961,7 @@ fn primitive_extent(
         }
         Primitive::Path(path) => path.bounds,
         Primitive::Geometry(draw) => geometry_draw_extent(draw, geometry),
-        Primitive::Canvas(_) | Primitive::Clip(_) | Primitive::Text(_) => LogicalRect::default(),
+        Primitive::Canvas(_) | Primitive::Text(_) => LogicalRect::default(),
     }
 }
 
@@ -3072,13 +3023,6 @@ impl PrimitiveEmitter {
         note_group_op(context, self.offset, &primitive);
         context.chunk_scratch.push(primitive);
         self.emitted += 1;
-    }
-
-    fn push_clip(&mut self, context: &mut PaintContext<'_>, clip: ClipRect) {
-        let clip = self.popup_scale.map_or(clip, |scale| scale.clip(clip));
-        context
-            .chunk_scratch
-            .push(Primitive::Clip(ClipOp::Push(clip)));
     }
 
     fn note_painted(&mut self, chunk_bounds: LogicalRect) {
@@ -3280,13 +3224,6 @@ impl PrimitiveEmitter {
         range: std::ops::Range<u32>,
         opacity: f32,
     ) {
-        let content_clip = self.content_clip.map(|rect| ClipRect {
-            rect,
-            corner_radius: [LogicalPx::ZERO; 4],
-        });
-        if let Some(clip_rect) = content_clip {
-            self.push_clip(context, clip_rect);
-        }
         self.push(
             context,
             Primitive::Geometry(GeometryDraw {
@@ -3301,23 +3238,9 @@ impl PrimitiveEmitter {
                 range,
             }),
         );
-        if content_clip.is_some() {
-            context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
-        }
     }
 
     fn emit_content(&mut self, context: &mut PaintContext<'_>, opacity: f32) {
-        let has_content = content_needs_clip(&self.content);
-        let content_clip = self
-            .content_clip
-            .filter(|_| has_content)
-            .map(|rect| ClipRect {
-                rect,
-                corner_radius: [LogicalPx::ZERO; 4],
-            });
-        if let Some(clip_rect) = content_clip {
-            self.push_clip(context, clip_rect);
-        }
         match std::mem::replace(&mut self.content, Content::Box) {
             Content::Box => {}
 
@@ -3360,9 +3283,6 @@ impl PrimitiveEmitter {
                 }
             }
             Content::Image(content) => self.emit_image(context, &content, opacity),
-        }
-        if content_clip.is_some() {
-            context.chunk_scratch.push(Primitive::Clip(ClipOp::Pop));
         }
     }
 
@@ -3778,8 +3698,8 @@ mod tests {
             geometry_store::GeometryStore,
             instance::InstanceEncoder,
             primitive::{
-                Border, CanvasDraw, ClipOp, ClipRect, GeometryDraw, GlyphRun, Gradient,
-                GradientKind, Path, Primitive, Quad, QuadPaint,
+                Border, CanvasDraw, GeometryDraw, GlyphRun, Gradient, GradientKind, Path,
+                Primitive, Quad, QuadPaint,
             },
             scene::{ChainId, ChunkId, ChunkStore},
             style::{Clip, FocusRing, PaintSpec, ShadowSpec, Shadows, Style, StylePatch},
@@ -4099,11 +4019,12 @@ mod tests {
             "视口 = 容器的 padding box（物理像素）"
         );
         let before = chunk_primitives(&h, child);
+        let scroll_chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(child).expect("child chunk"));
         assert!(
-            !before
-                .iter()
-                .any(|primitive| matches!(primitive, Primitive::Clip(_))),
-            "滚动容器的视口 clip 不得烘焙进 chunk：它在内容坐标里随滚动移动，烘焙进去就要求\
+            h.tree.chains().chain_clip(scroll_chain).is_none(),
+            "滚动边界必须清空 chain 的 clip：视口 clip 在内容坐标里随滚动移动，挂进 chain 就要求\
              每滚一像素重编码全部 chunk（改由槽位的屏幕裁剪区做每 op scissor）"
         );
         let quad_bounds = |primitives: &[Primitive]| {
@@ -4509,6 +4430,11 @@ mod tests {
         let root = h.tree.root();
         let mut style = fixed_style(60.0, 20.0);
         style.clip = Clip::Bounds;
+        let clipped = NodeBuilder::boxed()
+            .style(style)
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("挂载");
         let mut canvas = crate::paint::canvas::Canvas::new(LogicalRect::new(
             px(0.0),
             px(0.0),
@@ -4523,52 +4449,46 @@ mod tests {
                 border: None,
             },
         });
-        let clipped = NodeBuilder::canvas(canvas)
-            .style(style)
-            .build(&mut h.tree, root)
-            .expect("挂载");
-        let mut plain_canvas = crate::paint::canvas::Canvas::new(LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(200.0),
-            px(200.0),
-        ));
-        plain_canvas.push_quad(crate::paint::primitive::Quad {
-            bounds: LogicalRect::new(px(0.0), px(0.0), px(200.0), px(200.0)),
-            corner_radius: [px(0.0); 4],
-            paint: QuadPaint::Solid {
-                fill: crate::paint::color::Color::WHITE,
-                border: None,
-            },
-        });
-        let plain = NodeBuilder::canvas(plain_canvas)
+        let child = NodeBuilder::canvas(canvas)
             .style(fixed_style(60.0, 20.0))
-            .build(&mut h.tree, root)
+            .build(&mut h.tree, clipped)
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
 
-        let primitives = chunk_primitives(&h, clipped);
+        let own_chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(clipped).expect("自身 chunk"));
         assert!(
-            matches!(primitives.first(), Some(Primitive::Clip(ClipOp::Push(_)))),
-            "内容前必须有自身 padding box 的 clip：{primitives:?}"
+            h.tree.chains().chain_clip(own_chain).is_none(),
+            "自身 clip 不得裁剪自身 chunk 的内容"
         );
         assert!(
-            matches!(primitives.last(), Some(Primitive::Clip(ClipOp::Pop))),
-            "内容 clip 必须闭合：{primitives:?}"
+            chunk_primitives(&h, clipped)
+                .iter()
+                .any(|primitive| matches!(primitive, Primitive::Quad(_))),
+            "自身内容必须留在自身 chunk 里"
         );
+
+        let child_chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(child).expect("child chunk"));
         assert!(
-            primitives
+            chunk_primitives(&h, child)
                 .iter()
                 .any(|primitive| matches!(primitive, Primitive::Canvas(_))),
-            "Canvas 内容必须在括号内"
+            "Canvas 内容必须留在子 chunk 里"
         );
-        let plain_primitives = chunk_primitives(&h, plain);
-        assert!(
-            !plain_primitives
-                .iter()
-                .any(|primitive| matches!(primitive, Primitive::Clip(_))),
-            "不裁剪的节点不得额外压 clip：{plain_primitives:?}"
+        let clip = h.tree.chains().chain_clip(child_chain);
+        assert!(!clip.is_none(), "子节点 chunk 的 chain 必须带父节点 clip");
+        assert_eq!(
+            h.tree
+                .chains()
+                .clip_node_value(clip)
+                .expect("clip 节点存在")
+                .rect,
+            h.tree.get(clipped).expect("容器").layout().bounds,
+            "chain 的 clip = 父节点的 padding box"
         );
     }
 
@@ -4589,13 +4509,26 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        assert!(matches!(h.tree.clip_key(child), Some((1, Some(_)))));
-        let primitives = chunk_primitives(&h, child);
-        assert!(matches!(primitives[0], Primitive::Clip(ClipOp::Push(_))));
-        assert!(matches!(
-            primitives.last(),
-            Some(Primitive::Clip(ClipOp::Pop))
-        ));
+        let chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(child).expect("child chunk"));
+        let clip = h.tree.chains().chain_clip(chain);
+        assert!(!clip.is_none(), "子 chunk 的 chain 必须带容器 clip");
+        assert_eq!(
+            h.tree
+                .chains()
+                .clip_node_value(clip)
+                .expect("clip 节点存在")
+                .rect,
+            h.tree.get(clipped).expect("容器").layout().bounds,
+            "chain 的 clip = 容器 padding box"
+        );
+        assert!(
+            chunk_primitives(&h, child)
+                .iter()
+                .any(|primitive| matches!(primitive, Primitive::Quad(_))),
+            "子 chunk 只携带自身内容，clip 走 chain"
+        );
     }
 
     #[test]
@@ -5000,50 +4933,86 @@ mod tests {
             .expect("注册几何")
     }
 
+    fn mount_clipped_canvas(
+        h: &mut Harness,
+        canvas: Canvas,
+        bounds: LogicalRect,
+    ) -> (NodeId, NodeId) {
+        let root = h.tree.root();
+        let size = |bounds: LogicalRect| {
+            fixed_style(bounds.size.width.value(), bounds.size.height.value())
+        };
+        let mut style = size(bounds);
+        style.clip = Clip::Bounds;
+        let container = NodeBuilder::boxed()
+            .style(style)
+            .build(&mut h.tree, root)
+            .expect("裁剪容器");
+        let node = NodeBuilder::canvas(canvas)
+            .style(size(bounds))
+            .build(&mut h.tree, container)
+            .expect("画布");
+        set_layout(&mut h.tree, container, bounds);
+        set_layout(&mut h.tree, node, bounds);
+        (container, node)
+    }
+
+    fn chain_clip_rect(h: &Harness, node: NodeId) -> LogicalRect {
+        let chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(node).expect("chunk 存在"));
+        let clip = h.tree.chains().chain_clip(chain);
+        h.tree
+            .chains()
+            .clip_node_value(clip)
+            .expect("chain 必须带 clip")
+            .rect
+    }
+
     #[test]
     fn a_canvas_clip_tightens_a_huge_geometry_extent_to_the_canvas_box() {
         let mut h = Harness::new();
-        let root = h.tree.root();
         let id = register_span_geometry(
             &mut h.geometry,
             LogicalRect::new(px(0.0), px(0.0), px(10_000.0), px(5_000.0)),
         );
         let canvas_rect = LogicalRect::new(px(0.0), px(0.0), px(200.0), px(100.0));
         let mut canvas = Canvas::new(canvas_rect);
-        assert!(canvas.push_clip(ClipRect {
-            rect: canvas_rect,
-            corner_radius: [px(0.0); 4],
-        }));
         canvas.push_geometry(GeometryDraw {
             id,
             transform: Transform::IDENTITY,
             color: Color::WHITE,
             range: crate::paint::geometry::FULL_INDEX_RANGE,
         });
-        assert!(canvas.pop_clip());
-        let node = NodeBuilder::canvas(canvas)
-            .style(fixed_style(200.0, 100.0))
-            .build(&mut h.tree, root)
-            .expect("挂载");
         let node_box = LogicalRect::new(px(40.0), px(30.0), px(200.0), px(100.0));
-        set_layout(&mut h.tree, node, node_box);
+        let (container, node) = mount_clipped_canvas(&mut h, canvas, node_box);
         let report = h.paint();
         assert!(
             !report.damage.full,
-            "裁剪后的巨大 Geometry extent 不得把帧升级为 Full：{:?}",
+            "裁剪后的巨大 Geometry damage 不得把帧升级为 Full：{:?}",
+            h.damage.rects()
+        );
+        let clip = h.scale.to_covering_device_rect(node_box);
+        assert_damage_covers_extent(h.damage.rects(), node_box, "画布可见盒");
+        assert!(
+            h.damage
+                .rects()
+                .iter()
+                .all(|rect| rect.intersect(clip) == *rect),
+            "damage 必须被容器 clip 收紧到画布盒：{:?}",
             h.damage.rects()
         );
         assert_eq!(
-            painted_bounds(&h, node),
-            node_box,
-            "Canvas 内 clip 必须把巨大 Geometry 的 extent 收紧到画布盒"
+            chain_clip_rect(&h, node),
+            LogicalRect::from_origin_size(node_box.origin, node_box.size),
+            "GPU 侧裁剪由子 canvas chunk 的 chain clip 表达"
         );
+        assert_eq!(h.tree.chunk_count(container), 0, "裁剪容器自身没有内容");
     }
 
     #[test]
     fn a_zoomed_map_style_canvas_redraw_stays_local() {
         let mut h = Harness::new();
-        let root = h.tree.root();
         let id = register_span_geometry(
             &mut h.geometry,
             LogicalRect::new(px(0.0), px(0.0), px(20_000.0), px(10_000.0)),
@@ -5058,23 +5027,14 @@ mod tests {
                 border: None,
             },
         });
-        assert!(canvas.push_clip(ClipRect {
-            rect: canvas_rect,
-            corner_radius: [px(0.0); 4],
-        }));
         canvas.push_geometry(GeometryDraw {
             id,
             transform: Transform::scale(2.0, 2.0),
             color: Color::WHITE,
             range: crate::paint::geometry::FULL_INDEX_RANGE,
         });
-        assert!(canvas.pop_clip());
-        let node = NodeBuilder::canvas(canvas)
-            .style(fixed_style(200.0, 100.0))
-            .build(&mut h.tree, root)
-            .expect("挂载");
         let node_box = LogicalRect::new(px(40.0), px(30.0), px(200.0), px(100.0));
-        set_layout(&mut h.tree, node, node_box);
+        let (_container, node) = mount_clipped_canvas(&mut h, canvas, node_box);
 
         let report = h.paint();
         assert!(
@@ -5293,23 +5253,14 @@ mod tests {
 
         let clipped_id = register_triangle_geometry(&mut h.geometry, local);
         let mut clipped = Canvas::new(local);
-        assert!(clipped.push_clip(ClipRect {
-            rect: local,
-            corner_radius: [px(0.0); 4],
-        }));
         clipped.push_path(Path {
             bounds: local,
             geometry: clipped_id,
             fill: Color::WHITE,
         });
-        assert!(clipped.pop_clip());
-        let clipped_node = NodeBuilder::canvas(clipped)
-            .style(fixed_style(20.0, 12.0))
-            .build(&mut h.tree, root)
-            .expect("挂载");
-        set_layout(
-            &mut h.tree,
-            clipped_node,
+        let _ = mount_clipped_canvas(
+            &mut h,
+            clipped,
             LogicalRect::new(px(300.0), px(200.0), px(20.0), px(12.0)),
         );
 
@@ -5484,7 +5435,7 @@ mod tests {
             .geometry
             .insert(long_geometry(4096 + 10))
             .expect("注册几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         let snapshot = h.geometry.snapshot_arc(id).expect("快照");
         let mut chunks = LogicalRect::default();
         for chunk in 0..snapshot.chunks().len() {
@@ -5577,7 +5528,7 @@ mod tests {
     fn hiding_a_geometry_node_clears_its_chunk_extent_and_damages_it() {
         let mut h = Harness::new();
         let id = h.geometry.insert(long_geometry(3)).expect("注册几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         let _ = h.paint();
         let extent = painted_bounds(&h, node);
 
@@ -6833,33 +6784,33 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let before = chunk_primitives(&h, child);
-        let first_rect = match &before[0] {
-            Primitive::Clip(ClipOp::Push(clip)) => clip.rect,
-            _ => panic!("应以 clip push 开始"),
-        };
+        let first_rect = chain_clip_rect(&h, child);
+        let primitives_before = chunk_primitives(&h, child);
+        let chunk = h.tree.chunk_of(child).expect("child chunk");
+        let version = chunk_version(&h, chunk);
 
-        let resize = crate::node::tree::LayoutBox {
-            bounds: LogicalRect::new(px(0.0), px(0.0), px(60.0), px(60.0)),
-            border: crate::math::LogicalEdges::ZERO,
-        };
-        let _ = h.tree.set_layout_for_test(clipped, resize);
+        set_layout(
+            &mut h.tree,
+            clipped,
+            LogicalRect::new(px(0.0), px(0.0), px(60.0), px(60.0)),
+        );
         let report = h.paint();
         assert!(report.rebuilt > 0, "clip 容器尺寸变化必须触发重建");
-        let after = chunk_primitives(&h, child);
-        let second_rect = match &after[0] {
-            Primitive::Clip(ClipOp::Push(clip)) => clip.rect,
-            _ => panic!("应以 clip push 开始"),
-        };
-        assert_ne!(first_rect, second_rect, "前缀矩形必须随 clip 容器更新");
-        let origin = h.tree.get(child).expect("child").layout().bounds.origin;
-        let screen_rect = second_rect.translate(origin);
+        assert!(
+            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > version,
+            "子 chunk 必须重新编码"
+        );
+        let second_rect = chain_clip_rect(&h, child);
+        assert_ne!(first_rect, second_rect, "chain 的 clip 矩形必须随容器更新");
         assert_eq!(
-            h.tree.clip_key(child),
-            Some((
-                1,
-                Some(DevicePixelRatio::ONE.to_covering_device_rect(screen_rect))
-            ))
+            second_rect,
+            LogicalRect::new(px(0.0), px(0.0), px(60.0), px(60.0)),
+            "chain 的 clip = 容器新的 padding box"
+        );
+        assert_eq!(
+            chunk_primitives(&h, child),
+            primitives_before,
+            "clip 只影响 chain，不改图元字节"
         );
     }
 
@@ -6880,13 +6831,28 @@ mod tests {
             .expect("挂载");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        assert_eq!(h.tree.clip_key(child), Some((0, None)));
+        let chunk = h.tree.chunk_of(child).expect("child chunk");
+        assert!(
+            h.tree
+                .chains()
+                .chain_clip(h.scene().chunk_chain(chunk))
+                .is_none(),
+            "初始不在 clip 子树里"
+        );
+        let version = chunk_version(&h, chunk);
 
         h.tree.append_child(clipped, child).expect("重挂");
-        let _ = h.paint();
-        let primitives = chunk_primitives(&h, child);
-        assert!(matches!(primitives[0], Primitive::Clip(ClipOp::Push(_))));
-        assert!(matches!(h.tree.clip_key(child), Some((1, Some(_)))));
+        let report = h.paint();
+        assert!(report.rebuilt > 0, "重挂到 clip 容器必须触发重建");
+        assert!(
+            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > version,
+            "子 chunk 必须重新编码"
+        );
+        assert_eq!(
+            chain_clip_rect(&h, child),
+            h.tree.get(clipped).expect("容器").layout().bounds,
+            "chain 的 clip = 新父容器的 padding box"
+        );
     }
 
     #[test]
@@ -6905,23 +6871,12 @@ mod tests {
             .build(&mut h.tree, clipped)
             .expect("挂载");
         layout_all(&mut h.tree);
-        let empty = crate::node::tree::LayoutBox {
-            bounds: LogicalRect::default(),
-            border: crate::math::LogicalEdges::ZERO,
-        };
-        let _ = h.tree.set_layout_for_test(clipped, empty);
+        set_layout(&mut h.tree, clipped, LogicalRect::default());
         let report = h.paint();
 
-        let primitives = chunk_primitives(&h, child);
-        match &primitives[0] {
-            Primitive::Clip(ClipOp::Push(clip)) => {
-                assert!(clip.rect.is_empty(), "空 padding box 必须原样入栈");
-            }
-            _ => panic!("子 chunk 必须以 ClipPush 开始（即使 rect 为空）"),
-        }
         assert!(
-            h.tree.clip_key(child).is_some_and(|(depth, _)| depth == 1),
-            "空 clip 也要计入深度"
+            chain_clip_rect(&h, child).is_empty(),
+            "空 padding box 必须原样进 chain（即使 rect 为空）"
         );
         assert_eq!(report.damage.rects, 0, "空 clip 内的 damage 必须被裁空");
         assert!(!report.damage.full);
@@ -6949,9 +6904,10 @@ mod tests {
         assert_eq!(report.damage.rects, 0);
     }
 
-    fn nest_clips(h: &mut Harness, depth: usize) -> crate::node::id::NodeId {
+    fn nest_clips(h: &mut Harness, depth: usize) -> NodeId {
         let root = h.tree.root();
         let mut parent = root;
+        let mut containers = Vec::with_capacity(depth);
         for _ in 0..depth {
             let mut style = fixed_style(100.0, 100.0);
             style.clip = Clip::Bounds;
@@ -6959,43 +6915,133 @@ mod tests {
                 .style(style)
                 .build(&mut h.tree, parent)
                 .expect("挂载");
+            containers.push(parent);
         }
+        let leaf = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, parent)
+            .expect("叶子");
         layout_all(&mut h.tree);
-        parent
+        for (level, container) in containers.iter().enumerate() {
+            let offset = px((level as f32) * 2.0);
+            set_layout(
+                &mut h.tree,
+                *container,
+                LogicalRect::new(offset, offset, px(20.0), px(20.0)),
+            );
+        }
+        set_layout(
+            &mut h.tree,
+            leaf,
+            LogicalRect::new(px(10.0), px(10.0), px(10.0), px(10.0)),
+        );
+        leaf
+    }
+
+    fn clip_rect_at_level(depth: usize) -> LogicalRect {
+        let offset = px((depth as f32) * 2.0);
+        LogicalRect::new(offset, offset, px(20.0), px(20.0))
+    }
+
+    fn leaf_clip_depth(h: &Harness, leaf: NodeId) -> u8 {
+        let chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(leaf).expect("叶子 chunk"));
+        h.tree
+            .chains()
+            .clip_depth(h.tree.chains().chain_clip(chain))
     }
 
     #[test]
     fn clip_depth_at_limit_is_allowed() {
         let mut h = Harness::new();
-        let deepest = nest_clips(&mut h, usize::from(crate::paint::scene::MAX_CLIP_DEPTH));
+        let limit = usize::from(crate::render::chain::MAX_CLIP_DEPTH);
+        let leaf = nest_clips(&mut h, limit);
         let _ = h.paint();
-        assert!(
-            h.tree
-                .clip_key(deepest)
-                .is_some_and(|(depth, _)| depth == 7)
+        assert_eq!(
+            leaf_clip_depth(&h, leaf),
+            crate::render::chain::MAX_CLIP_DEPTH,
+            "恰好达到上限的 clip 链必须被允许"
+        );
+        assert_eq!(
+            chain_clip_rect(&h, leaf),
+            clip_rect_at_level(limit - 1),
+            "最内层 clip 是本层容器的 padding box"
         );
     }
 
     #[test]
     fn empty_clipping_containers_do_not_consume_clip_depth() {
         let mut h = Harness::new();
-        let _ = nest_clips(&mut h, usize::from(crate::paint::scene::MAX_CLIP_DEPTH));
+        let root = h.tree.root();
+        let limit = usize::from(crate::render::chain::MAX_CLIP_DEPTH);
+        let mut parent = root;
+        let mut clips = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            let mut style = fixed_style(100.0, 100.0);
+            style.clip = Clip::Bounds;
+            parent = NodeBuilder::boxed()
+                .style(style)
+                .build(&mut h.tree, parent)
+                .expect("挂载");
+            clips.push(parent);
+            parent = NodeBuilder::boxed()
+                .style(fixed_style(100.0, 100.0))
+                .build(&mut h.tree, parent)
+                .expect("不裁剪的容器");
+        }
+        let leaf = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, parent)
+            .expect("叶子");
+        layout_all(&mut h.tree);
+        for (level, container) in clips.iter().enumerate() {
+            let offset = px((level as f32) * 2.0);
+            set_layout(
+                &mut h.tree,
+                *container,
+                LogicalRect::new(offset, offset, px(20.0), px(20.0)),
+            );
+        }
         let _ = h.paint();
+        assert_eq!(
+            leaf_clip_depth(&h, leaf),
+            crate::render::chain::MAX_CLIP_DEPTH,
+            "不裁剪的容器不得占用 clip 深度"
+        );
+        assert_eq!(
+            chain_clip_rect(&h, leaf),
+            clip_rect_at_level(limit - 1),
+            "未发生折叠：最内 clip 仍是最后一层容器"
+        );
     }
 
     #[test]
     fn clip_depth_over_limit_folds_instead_of_failing() {
         let mut h = Harness::new();
-        let deepest = nest_clips(&mut h, usize::from(crate::paint::scene::MAX_CLIP_DEPTH) + 1);
+        let limit = usize::from(crate::render::chain::MAX_CLIP_DEPTH);
+        let leaf = nest_clips(&mut h, limit + 1);
         let report = h.paint();
         assert!(report.rebuilt > 0, "折叠后必须仍能绘制");
-        assert!(
-            h.tree
-                .clip_key(deepest)
-                .is_some_and(|(depth, _)| usize::from(depth)
-                    <= usize::from(crate::paint::scene::MAX_CLIP_DEPTH)),
-            "折叠后每层的 clip 深度不得超过上限"
+        assert_eq!(
+            leaf_clip_depth(&h, leaf),
+            crate::render::chain::MAX_CLIP_DEPTH,
+            "折叠后 chain 的 clip 深度不得超过上限"
         );
+        let expected = clip_rect_at_level(limit - 1).intersect(clip_rect_at_level(limit));
+        let chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(leaf).expect("叶子 chunk"));
+        let clip = h.tree.chains().chain_clip(chain);
+        let node = h
+            .tree
+            .chains()
+            .clip_node_value(clip)
+            .expect("最内 clip 存在");
+        assert_eq!(node.rect, expected, "最内 clip 必须是超限那层的交集");
+        assert_eq!(node.corner_radius, [0.0; 4], "折叠时半径清零");
     }
 
     fn chunk_version(h: &Harness, chunk: ChunkId) -> u32 {
@@ -7136,8 +7182,10 @@ mod tests {
     fn incremental_repaints_the_subtree_after_a_clip_context_change() {
         let mut h = Harness::new();
         let root = h.tree.root();
+        let mut style = fixed_style(100.0, 100.0);
+        style.clip = Clip::Bounds;
         let container = NodeBuilder::boxed()
-            .style(fixed_style(100.0, 100.0))
+            .style(style)
             .build(&mut h.tree, root)
             .expect("container");
         let child = NodeBuilder::boxed()
@@ -7147,27 +7195,36 @@ mod tests {
             .expect("child");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let before = chunk_primitives(&h, child);
-        assert!(
-            !before
-                .iter()
-                .any(|primitive| matches!(primitive, Primitive::Clip(_))),
-            "初始没有 clip 前缀"
-        );
+        let chunk = h.tree.chunk_of(child).expect("child chunk");
+        let before = chunk_version(&h, chunk);
+        let old_rect = chain_clip_rect(&h, child);
 
-        let mut clipped = fixed_style(100.0, 100.0);
-        clipped.clip = Clip::Bounds;
-        h.tree.set_style(container, clipped).expect("container");
+        let new_box = LogicalRect::new(px(4.0), px(6.0), px(70.0), px(80.0));
+        set_layout(&mut h.tree, container, new_box);
+        let mut changed = fixed_style(100.0, 100.0);
+        changed.clip = Clip::Rounded([px(3.0); 4]);
+        h.tree.set_style(container, changed).expect("container");
+
         let report = h.paint_incremental_work();
-        assert!(report.rebuilt >= 1, "clip 变化必须重建子树 chunk");
-        let after = chunk_primitives(&h, child);
+        assert!(report.rebuilt >= 1, "clip 上下文变化必须重建子树 chunk");
         assert!(
-            matches!(after.first(), Some(Primitive::Clip(ClipOp::Push(_)))),
-            "clip 变化必须传播到子树：{after:?}"
+            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > before,
+            "子 chunk 必须重新编码"
         );
-        assert!(
-            h.tree.clip_key(child).is_some_and(|(depth, _)| depth == 1),
-            "子树的 clip_key 必须写回新上下文"
+        let chain = h
+            .scene()
+            .chunk_chain(h.tree.chunk_of(child).expect("child chunk"));
+        let clip = h.tree.chains().chain_clip(chain);
+        let node = h
+            .tree
+            .chains()
+            .clip_node_value(clip)
+            .expect("新 chain 必须带 clip 节点");
+        assert_ne!(node.rect, old_rect, "clip 矩形必须随容器布局更新");
+        assert_eq!(node.rect, new_box, "chain 的 clip = 容器新的 padding box");
+        assert_eq!(
+            node.corner_radius, [3.0; 4],
+            "圆角必须写进 chain 的 clip 节点"
         );
     }
 
@@ -7411,12 +7468,10 @@ mod tests {
         }
     }
 
-    fn mount_geometry(h: &mut Harness, id: GeometryId, clip: Clip) -> NodeId {
+    fn mount_geometry(h: &mut Harness, id: GeometryId) -> NodeId {
         let root = h.tree.root();
-        let mut style = fixed_style(100.0, 100.0);
-        style.clip = clip;
         let node = NodeBuilder::geometry(id)
-            .style(style)
+            .style(fixed_style(100.0, 100.0))
             .build(&mut h.tree, root)
             .expect("挂载几何节点");
         layout_all(&mut h.tree);
@@ -7454,7 +7509,18 @@ mod tests {
             .geometry
             .insert(long_geometry(4096 + 10))
             .expect("注册两块几何");
-        let node = mount_geometry(&mut h, id, Clip::Bounds);
+        let root = h.tree.root();
+        let mut style = fixed_style(100.0, 100.0);
+        style.clip = Clip::Bounds;
+        let container = NodeBuilder::boxed()
+            .style(style)
+            .build(&mut h.tree, root)
+            .expect("裁剪容器");
+        let node = NodeBuilder::geometry(id)
+            .style(fixed_style(100.0, 100.0))
+            .build(&mut h.tree, container)
+            .expect("挂载几何节点");
+        layout_all(&mut h.tree);
         h.paint();
 
         assert_eq!(h.tree.chunk_count(node), 2, "两块 = 两条块 chunk");
@@ -7468,18 +7534,24 @@ mod tests {
             "块间绘制序 = 块序，两条 chunk 相邻"
         );
 
+        let clip_rect = h.tree.get(container).expect("容器").layout().bounds;
         for chunk in [first, second] {
-            let primitives = h.scene().chunk_primitives(chunk).expect("chunk 活着");
-            assert!(
-                matches!(primitives.first(), Some(Primitive::Clip(ClipOp::Push(_)))),
-                "块 chunk 必须以内容 clip 前缀开始"
-            );
-            assert!(
-                matches!(primitives.last(), Some(Primitive::Clip(ClipOp::Pop))),
-                "块 chunk 必须以内容 clip 后缀结束"
+            let chain = h.scene().chunk_chain(chunk);
+            let clip = h.tree.chains().chain_clip(chain);
+            assert!(!clip.is_none(), "块 chunk 的 chain 必须带容器 clip");
+            assert_eq!(
+                h.tree
+                    .chains()
+                    .clip_node_value(clip)
+                    .expect("clip 节点存在")
+                    .rect,
+                clip_rect,
+                "chain 的 clip = 容器 padding box"
             );
             assert_eq!(
-                primitives
+                h.scene()
+                    .chunk_primitives(chunk)
+                    .expect("chunk 活着")
                     .iter()
                     .filter(|primitive| matches!(primitive, Primitive::Geometry(_)))
                     .count(),
@@ -7517,7 +7589,7 @@ mod tests {
             .geometry
             .insert(long_geometry(4096 + 10))
             .expect("注册两块几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         h.paint();
         let old_tail = h
             .geometry
@@ -7585,7 +7657,7 @@ mod tests {
             .geometry
             .insert(long_geometry(4096 + 2))
             .expect("注册两块几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         h.paint();
         let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
         let second = h.tree.chunk_at(node, 1).expect("块 1 chunk");
@@ -7641,7 +7713,7 @@ mod tests {
                 pipeline: GeometryPipeline::Ui,
             })
             .expect("注册单三角形几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         h.paint();
         assert_eq!(h.tree.chunk_count(node), 1, "单块几何只有一条块 chunk");
 
@@ -7673,7 +7745,7 @@ mod tests {
             .geometry
             .insert(long_geometry(4096))
             .expect("注册单块几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         h.paint();
         assert_eq!(h.tree.chunk_count(node), 1);
         let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
@@ -7702,7 +7774,7 @@ mod tests {
             .geometry
             .insert(long_geometry(4096 + 10))
             .expect("注册两块几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         h.paint();
         let versions: Vec<u32> = (0..2)
             .map(|chunk| {
@@ -7726,7 +7798,7 @@ mod tests {
             .geometry
             .insert(long_geometry(4096 + 10))
             .expect("注册两块几何");
-        let node = mount_geometry(&mut h, id, Clip::None);
+        let node = mount_geometry(&mut h, id);
         h.paint();
         let transform = crate::math::Transform::translate(px(7.0), px(9.0));
         h.tree
@@ -7844,11 +7916,10 @@ mod tests {
         assert_eq!(group_alpha_total(&h, group, 0.5), 0.5, "组 α 只施加一次");
 
         let child_primitives = chunk_primitives(&h, child);
-        assert!(
-            child_primitives
-                .iter()
-                .any(|primitive| matches!(primitive, Primitive::Clip(ClipOp::Push(_)))),
-            "`Clip::Bounds` 的裁剪前缀照旧压在子 chunk 里（级联不改 clip 链）"
+        assert_eq!(
+            chain_clip_rect(&h, child),
+            h.tree.get(group).expect("group").layout().bounds,
+            "`Clip::Bounds` 的 clip 挂在子 chunk 的 chain 上（级联不改 clip 链）"
         );
         let fill = child_primitives
             .iter()
@@ -9863,10 +9934,6 @@ mod tests {
                     offset: LogicalPoint::ZERO,
                 }))
                 .canvas
-            );
-            assert!(
-                !super::super::classify_op(&Primitive::Clip(ClipOp::Pop)).is_op,
-                "Clip 不是 op"
             );
         }
 

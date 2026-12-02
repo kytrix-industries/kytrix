@@ -3,10 +3,10 @@ use ui_core::{
     app::App,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     paint::{
-        canvas::Canvas,
+        canvas::{Canvas, CanvasText},
         color::Color,
         geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
-        primitive::{ClipRect, GeometryDraw, Quad, QuadPaint},
+        primitive::{GeometryDraw, Quad, QuadPaint},
     },
     text::TextStylePatch,
 };
@@ -263,6 +263,40 @@ pub(crate) fn line_geometry(
     })
 }
 
+pub(crate) const SEGMENT_COUNT: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChartSegment {
+    Base,
+    Plot,
+    Hover,
+}
+
+impl ChartSegment {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        [Self::Base, Self::Plot, Self::Hover].into_iter()
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Base => 0,
+            Self::Plot => 1,
+            Self::Hover => 2,
+        }
+    }
+
+    pub(crate) fn clips(self) -> bool {
+        matches!(self, Self::Plot)
+    }
+}
+
+pub(crate) fn segment_clip(segment: ChartSegment, layout: ChartLayout) -> LogicalRect {
+    match segment {
+        ChartSegment::Base | ChartSegment::Hover => layout.content,
+        ChartSegment::Plot => layout.plot,
+    }
+}
+
 pub(crate) fn paint(
     app: &mut App,
     data: &PreparedData,
@@ -272,39 +306,103 @@ pub(crate) fn paint(
     theme: &Theme,
     text: &mut ChartTextCache,
     line: Option<(GeometryId, Color)>,
-) -> Canvas {
+) -> Vec<(ChartSegment, Canvas)> {
     let mut context = PaintContext { app, theme, text };
     let chart = theme.components().chart;
-    let mut canvas = Canvas::new(layout.content);
-    paint_plot_rules(&mut canvas, layout, chart.grid);
-    paint_value_grid(&mut canvas, data, layout, chart.grid);
-    paint_axes(&mut canvas, data, layout, &mut context);
-    paint_time_axis(&mut canvas, &prepared.time_ticks, layout, &mut context);
-    let _ = canvas.push_clip(ClipRect {
-        rect: layout.plot,
-        corner_radius: [px(0.0); 4],
-    });
-    paint_bars(&mut canvas, prepared, layout.plot, theme);
+    let mut segments = Vec::with_capacity(SEGMENT_COUNT);
+
+    let base_clip = segment_clip(ChartSegment::Base, layout);
+    let mut base = Canvas::new(LogicalRect::from_origin_size(
+        LogicalPoint::ZERO,
+        base_clip.size,
+    ));
+    paint_plot_rules(&mut base, layout, chart.grid);
+    paint_value_grid(&mut base, data, layout, chart.grid);
+    paint_axes(&mut base, data, layout, &mut context);
+    paint_time_axis(&mut base, &prepared.time_ticks, layout, &mut context);
+    segments.push((ChartSegment::Base, shift_canvas(base, base_clip.origin)));
+
+    let plot_clip = segment_clip(ChartSegment::Plot, layout);
+    let mut plot = Canvas::new(LogicalRect::from_origin_size(
+        LogicalPoint::ZERO,
+        plot_clip.size,
+    ));
+    paint_bars(&mut plot, prepared, layout.plot, theme);
     let foreground = theme.role(Role::FgDefault);
     if let Some((id, color)) = line {
-        canvas.push_geometry(GeometryDraw::full(id, Transform::IDENTITY, color));
+        plot.push_geometry(GeometryDraw::full(id, Transform::IDENTITY, color));
     } else if let Some(center) = prepared.marker {
-        push_quad(&mut canvas, marker_bounds(center), foreground);
+        push_quad(&mut plot, marker_bounds(center), foreground);
     }
     if let Some(hover) = hover.filter(|hover| hover.index < data.points.len()) {
         paint_crosshair(
-            &mut canvas,
+            &mut plot,
             hover.index,
             data.points.len(),
             layout.plot,
             chart.crosshair,
         );
     }
-    let _ = canvas.pop_clip();
+    segments.push((ChartSegment::Plot, shift_canvas(plot, plot_clip.origin)));
+
+    let hover_clip = segment_clip(ChartSegment::Hover, layout);
+    let mut hovered = Canvas::new(LogicalRect::from_origin_size(
+        LogicalPoint::ZERO,
+        hover_clip.size,
+    ));
     if let Some(hover) = hover.filter(|hover| hover.index < data.points.len()) {
-        paint_hover(&mut canvas, data, hover, layout, theme, &mut context);
+        paint_hover(&mut hovered, data, hover, layout, theme, &mut context);
     }
-    canvas
+    segments.push((
+        ChartSegment::Hover,
+        shift_canvas(hovered, hover_clip.origin),
+    ));
+
+    segments
+}
+
+fn shift_canvas(canvas: Canvas, origin: LogicalPoint) -> Canvas {
+    let delta = LogicalPoint::new(-origin.x, -origin.y);
+    let mut shifted = Canvas::new(canvas.bounds());
+    for primitive in canvas.primitives() {
+        match primitive {
+            ui_core::paint::primitive::Primitive::Quad(quad) => {
+                let mut quad = quad.clone();
+                quad.bounds = quad.bounds.translate(delta);
+                shifted.push_quad(quad);
+            }
+            ui_core::paint::primitive::Primitive::Text(text) => {
+                let shifted_text = CanvasText {
+                    content: text.content.clone(),
+                    origin: text.origin + delta,
+                };
+                let _ = shifted.push_text(shifted_text.content, shifted_text.origin);
+            }
+            ui_core::paint::primitive::Primitive::Geometry(draw) => {
+                let mut draw = draw.clone();
+                draw.transform = draw.transform.then(Transform::translate(delta.x, delta.y));
+                shifted.push_geometry(draw);
+            }
+            ui_core::paint::primitive::Primitive::Image(image) => {
+                let mut image = *image;
+                image.bounds = image.bounds.translate(delta);
+                shifted.push_image(image);
+            }
+            ui_core::paint::primitive::Primitive::Path(path) => {
+                let mut path = *path;
+                path.bounds = path.bounds.translate(delta);
+                shifted.push_path(path);
+            }
+            ui_core::paint::primitive::Primitive::Shadow(shadow) => {
+                let mut shadow = *shadow;
+                shadow.rect = shadow.rect.translate(delta);
+                shifted.push_shadow(shadow);
+            }
+            ui_core::paint::primitive::Primitive::GlyphRun(_)
+            | ui_core::paint::primitive::Primitive::Canvas(_) => {}
+        }
+    }
+    shifted
 }
 
 struct PaintContext<'a> {
