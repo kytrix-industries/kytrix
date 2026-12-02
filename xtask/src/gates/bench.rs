@@ -364,6 +364,8 @@ fn commands() -> Vec<BenchCommand> {
                 "gpu_gate",
                 "--",
                 "--warp",
+                "--frames",
+                "120",
             ]
             .iter()
             .map(|argument| (*argument).to_owned())
@@ -5084,7 +5086,7 @@ mod tests {
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench multi_window",
-                "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp",
+                "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp --frames 120",
                 "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate",
             ]
         );
