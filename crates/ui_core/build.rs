@@ -104,7 +104,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 43] = [
+const CONTRACT_ANCHORS: [&str; 44] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -145,8 +145,9 @@ const CONTRACT_ANCHORS: [&str; 43] = [
     "uvec2 高低 32 位",
     "256 + 32 × track_count",
     "layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k）",
-    "layer_alpha[alpha_slot].x",
+    "layer_alpha[alpha_slot.x].x",
     "`alpha_slot`（第 21 word）",
+    "`LayerPush` 的 128 B 是硬上限",
     "layer_slot_count",
 ];
 
@@ -279,6 +280,24 @@ const INSTANCE_BASE_ANCHORS: [(&str, &str); 3] = [
     ("quad.hlsl", "instances[instance_id + base]"),
     ("quad.vert.glsl", "instances[instance]"),
     ("quad.metal", "instances[instance]"),
+];
+
+const LAYER_PUSH_ANCHORS: [(&str, &str, &str); 3] = [
+    (
+        "common.glsl",
+        "Vulkan LayerPush 的 α 槽位是 16 B vec4",
+        "    vec4 alpha_slot;",
+    ),
+    (
+        "layer.hlsl",
+        "D3D12 LayerUniform 的 α 槽位是 16 B float4",
+        "    float4 alpha_slot;",
+    ),
+    (
+        "layer.metal",
+        "Metal LayerUniform 的 α 槽位是 16 B float4",
+        "    float4 alpha_slot;",
+    ),
 ];
 
 const D3D12_ENTRIES: [(&str, &str, &str, &str); 23] = [
@@ -730,6 +749,8 @@ fn validate(manifest: &Path, shader_dir: &Path) {
 
     validate_alpha_channel(shader_dir);
 
+    validate_layer_push(shader_dir);
+
     validate_math_equivalence(shader_dir);
 
     validate_render_state(manifest);
@@ -816,6 +837,59 @@ fn validate_alpha_channel(shader_dir: &Path) {
                 "找不到（组 α 只能经 flat 插值器进片元，且只在片元末尾乘一次）",
             );
         }
+    }
+}
+
+fn validate_layer_push(shader_dir: &Path) {
+    for (file, what, anchor) in LAYER_PUSH_ANCHORS {
+        let contents = read(&shader_dir.join(file));
+        if let Err(detail) = check_anchors(file, &contents, &[(what, anchor)]) {
+            panic!(
+                "\nui_core: 层合成 push constant 布局漂移（F-P0）\n  {detail}\n  \
+                 修复: LayerUniform 的 α 槽位必须是与 CPU 第 21..24 word 对齐的 16 B 四分量；\
+                 std430 下任何 vec3 尾巴都会把 LayerPush 撑过 128 B（VUID-VkGraphicsPipelineCreateInfo-layout-10069）\n"
+            );
+        }
+        if let Err(detail) =
+            check_forbidden(file, &contents, &[("α 槽位的 padding 字段", "alpha_pad")])
+        {
+            panic!(
+                "\nui_core: 层合成 push constant 布局漂移（F-P0）\n  {detail}\n  \
+                 修复: α 槽位是 float4/vec4，不再需要尾部 padding；改回标量 + vec3 会越过 128 B\n"
+            );
+        }
+    }
+
+    let glsl = ShaderSource::new(
+        Language::Glsl,
+        vec![(
+            "common.glsl".to_owned(),
+            read(&shader_dir.join("common.glsl")),
+        )],
+    );
+    let (members, bytes) = std430_push_block(&glsl, "LayerPush").unwrap_or_else(|detail| {
+        panic!(
+            "\nui_core: 无法解析 Vulkan 的 LayerPush push constant 块（F-P0）\n  {detail}\n  \
+             修复: common.glsl 必须保留 `layout(push_constant) uniform LayerPush {{ ... }} layer_root;`\n"
+        )
+    });
+    if let Some(member) = members
+        .iter()
+        .find(|member| !member.offset.is_multiple_of(16) || !member.size.is_multiple_of(16))
+    {
+        panic!(
+            "\nui_core: LayerPush 成员 `{}` 不是 16 B 对齐的四分量（offset {} / size {}）\n  \
+             修复: push constant 块只允许 vec4/float4 成员（contract §1 硬约束 1）\n",
+            member.name, member.offset, member.size
+        );
+    }
+    if bytes > VULKAN_PUSH_CONSTANT_BYTES {
+        panic!(
+            "\nui_core: LayerPush 的 std430 块 {bytes} B 超过 Vulkan 的 push constant 预算 {VULKAN_PUSH_CONSTANT_BYTES} B\n  \
+             后果: VkGraphicsPipelineCreateInfo 触发 VUID-VkGraphicsPipelineCreateInfo-layout-10069（VS/PS 各一次），\
+             而 CPU 只推 LAYER_PUSH_BYTES = 128 B\n  \
+             修复: push constant 块只允许 4 分量成员（标量 + vec3 尾巴按 16 B 对齐会跳到 offset 128）\n"
+        );
     }
 }
 

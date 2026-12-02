@@ -35,8 +35,8 @@ float layer_clip(vec2 world_px) {
 void main() {
     vec4 texel = texture(layer_target, v_uv);
     texel *= layer_clip(v_world_px);
-    float animated = layer_root.alpha_slot > 0.0
-        ? layer_alpha[uint(layer_root.alpha_slot)].x
+    float animated = layer_root.alpha_slot.x > 0.0
+        ? layer_alpha[uint(layer_root.alpha_slot.x)].x
         : 1.0;
     out_color = apply_gamma(texel * (layer_root.params.x * animated));
 }

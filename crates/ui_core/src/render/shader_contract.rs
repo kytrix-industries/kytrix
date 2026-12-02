@@ -507,6 +507,151 @@ pub fn check_forbidden(
     Ok(())
 }
 
+pub const VULKAN_PUSH_CONSTANT_BYTES: u32 = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockMember {
+    pub name: String,
+    pub offset: u32,
+    pub size: u32,
+}
+
+fn std430_vector_layout(word: &str) -> Option<(u32, u32)> {
+    match word {
+        "vec4" | "uvec4" | "ivec4" => Some((16, 16)),
+        "vec3" | "uvec3" | "ivec3" => Some((12, 16)),
+        "vec2" | "uvec2" | "ivec2" => Some((8, 8)),
+        "float" | "uint" | "int" => Some((4, 4)),
+        _ => None,
+    }
+}
+
+fn std430_member_layout(type_word: &str, structs: &[(String, (u32, u32))]) -> Option<(u32, u32)> {
+    structs
+        .iter()
+        .find(|(name, _)| name == type_word)
+        .map(|(_, layout)| *layout)
+        .or_else(|| std430_vector_layout(type_word))
+}
+
+fn std430_block_layout(
+    body: &[Located],
+    structs: &[(String, (u32, u32))],
+) -> Result<(Vec<BlockMember>, u32, u32), String> {
+    let mut members = Vec::new();
+    let mut offset = 0u32;
+    let mut alignment = 1u32;
+    for field in field_slices(body) {
+        let Some(Token::Ident(type_word)) = field.first().map(|located| &located.token) else {
+            return Err("常量块成员缺少类型".to_owned());
+        };
+        let Some(Token::Ident(name)) = field.get(1).map(|located| &located.token) else {
+            return Err(format!("常量块成员 `{type_word}` 缺少字段名"));
+        };
+        let Some((size, member_alignment)) = std430_member_layout(type_word, structs) else {
+            return Err(format!(
+                "常量块成员 `{name}` 的类型 `{type_word}` 不在 std430 布局表里"
+            ));
+        };
+        offset = offset.next_multiple_of(member_alignment);
+        members.push(BlockMember {
+            name: name.clone(),
+            offset,
+            size,
+        });
+        offset += size;
+        alignment = alignment.max(member_alignment);
+    }
+    Ok((members, offset.next_multiple_of(alignment), alignment))
+}
+
+fn std430_struct_layouts(files: &[(String, String)]) -> Result<Vec<(String, (u32, u32))>, String> {
+    let mut structs: Vec<(String, (u32, u32))> = Vec::new();
+    for (_, contents) in files {
+        let tokens = tokenize(&strip_line_comments(contents));
+        for (name, body) in struct_bodies(&tokens) {
+            let (_, size, alignment) = std430_block_layout(body, &structs)?;
+            structs.retain(|(existing, _)| existing != name);
+            structs.push((name.to_owned(), (size, alignment)));
+        }
+    }
+    Ok(structs)
+}
+
+fn push_block_body<'a>(tokens: &'a [Located], block: &str) -> Result<&'a [Located], String> {
+    let wanted = block.to_ascii_lowercase();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let is_push = matches!(&tokens[index].token, Token::Ident(word) if word == "push_constant");
+        if !is_push {
+            index += 1;
+            continue;
+        }
+        let mut cursor = index + 1;
+        let mut named = None;
+        while cursor < tokens.len() {
+            match &tokens[cursor].token {
+                Token::Punct(';') | Token::Punct('{') => break,
+                Token::Ident(word) if *word == wanted => {
+                    named = Some(cursor);
+                    break;
+                }
+                _ => {}
+            }
+            cursor += 1;
+        }
+        let Some(named) = named else {
+            index += 1;
+            continue;
+        };
+        let mut open = named;
+        while open < tokens.len() && !matches!(tokens[open].token, Token::Punct('{')) {
+            open += 1;
+        }
+        if open == tokens.len() {
+            return Err(format!("push constant 块 `{block}` 缺少 `{{`"));
+        }
+        let mut depth = 0i32;
+        for offset in 0..tokens.len() - open {
+            match tokens[open + offset].token {
+                Token::Punct('{') => depth += 1,
+                Token::Punct('}') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(&tokens[open + 1..open + offset]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Err(format!("push constant 块 `{block}` 的花括号不配对"));
+    }
+    Err(format!("找不到 `push_constant` 的 `{block}` 块"))
+}
+
+pub fn std430_push_block(
+    source: &ShaderSource,
+    block: &str,
+) -> Result<(Vec<BlockMember>, u32), String> {
+    let structs = std430_struct_layouts(&source.files)?;
+    let mut last_error = format!("{}: 找不到 `{block}` 块", source.language.name());
+    for (file, contents) in &source.files {
+        let tokens = tokenize(&strip_line_comments(contents));
+        let body = match push_block_body(&tokens, block) {
+            Ok(body) => body,
+            Err(detail) => {
+                last_error = format!("{}: {file}: {detail}", source.language.name());
+                continue;
+            }
+        };
+        let (members, bytes, _) = std430_block_layout(body, &structs).map_err(|detail| {
+            format!("{}: {file} 的 `{block}`: {detail}", source.language.name())
+        })?;
+        return Ok((members, bytes));
+    }
+    Err(last_error)
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PixelLoadVariant {
@@ -972,7 +1117,6 @@ fn block_bytes(tokens: &[Located], structs: &[(String, u32)]) -> u32 {
     total
 }
 
-#[cfg(test)]
 fn struct_bodies(tokens: &[Located]) -> Vec<(&str, &[Located])> {
     let mut bodies = Vec::new();
     let mut index = 0usize;
@@ -1017,7 +1161,6 @@ fn struct_bodies(tokens: &[Located]) -> Vec<(&str, &[Located])> {
     bodies
 }
 
-#[cfg(test)]
 fn field_slices(tokens: &[Located]) -> Vec<&[Located]> {
     let mut fields = Vec::new();
     let mut start = 0usize;
@@ -1699,12 +1842,13 @@ mod tests {
     use super::{
         CLIP_CHANNEL_BYTES, Language, PIXEL_LOAD_BASELINE, PSO_VARIANT_BUDGET_BYTES,
         PSO_VARIANT_LEDGER, PixelLoadVariant, PsoVariant, PsoVariantBudget, ROUNDED_CHANNEL_BYTES,
-        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, block_bytes, check_anchors,
-        check_forbidden, compare_function, compare_math_functions, current_shader_sources,
-        glsl_storage_buffers, normalized_body, pso_variant_budget, registered_baseline,
-        shader_pixel_loads, strip_line_comments, strip_tokens, struct_bodies, validate_baseline,
-        validate_pso_ledger, variant_entry_loads,
+        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, VULKAN_PUSH_CONSTANT_BYTES,
+        block_bytes, check_anchors, check_forbidden, compare_function, compare_math_functions,
+        current_shader_sources, glsl_storage_buffers, normalized_body, pso_variant_budget,
+        registered_baseline, shader_pixel_loads, std430_push_block, strip_line_comments,
+        strip_tokens, struct_bodies, validate_baseline, validate_pso_ledger, variant_entry_loads,
     };
+    use crate::render::layer::LAYER_UNIFORM_DWORDS;
 
     fn hlsl(body: &str) -> ShaderSource {
         ShaderSource::new(
@@ -1910,6 +2054,75 @@ mod tests {
         assert!(check_forbidden("macos/pipeline.rs", macos, &forbidden).is_err());
         assert!(
             check_forbidden("macos/pipeline.rs", "setBlendingEnabled(true);", &forbidden).is_ok()
+        );
+    }
+
+    #[test]
+    fn the_layer_push_constant_block_fits_the_vulkan_push_limit() {
+        let source = current_shader_sources()
+            .into_iter()
+            .find(|source| source.language == Language::Glsl)
+            .expect("GLSL 源码必须在清单里");
+        let (members, bytes) =
+            std430_push_block(&source, "LayerPush").expect("LayerPush 块必须可解析");
+        assert_eq!(
+            bytes, VULKAN_PUSH_CONSTANT_BYTES,
+            "LayerPush 的 std430 块必须恰好用满 Vulkan 的 128 B push constant 预算"
+        );
+        assert_eq!(members[0].name, "frame", "第一个成员必须是 FrameUniform");
+        assert_eq!(members[0].size, 32, "FrameUniform = 2 × vec4");
+        let expected = [
+            ("rect", 0u32),
+            ("params", 16),
+            ("clip_rect", 32),
+            ("clip_radius", 48),
+            ("transform", 64),
+            ("alpha_slot", 80),
+        ];
+        assert_eq!(
+            members.len(),
+            expected.len() + 1,
+            "LayerPush = FrameUniform + 6 个 layer 成员（实际 {:?}）",
+            members
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        let frame_bytes = members[0].size;
+        for (member, (name, offset)) in members[1..].iter().zip(expected) {
+            assert_eq!(member.name, name);
+            assert_eq!(
+                member.offset - frame_bytes,
+                offset,
+                "layer 成员 `{name}` 的块内偏移必须等于 CPU 的第 {} 个 word",
+                offset / 4
+            );
+            assert_eq!(member.size, 16, "layer 成员 `{name}` 必须是 16 B 四分量");
+        }
+        assert_eq!(
+            bytes,
+            frame_bytes + LAYER_UNIFORM_DWORDS * 4,
+            "shader 块必须与 CPU 的 LAYER_UNIFORM_DWORDS 编码逐 word 对齐"
+        );
+    }
+
+    #[test]
+    fn a_vec3_tail_in_the_layer_push_block_breaks_the_vulkan_push_limit() {
+        let common = include_str!("shaders/common.glsl").replace("\r\n", "\n");
+        let mutated = common.replace(
+            "    vec4 alpha_slot;\n} layer_root;",
+            "    vec4 alpha_slot;\n    vec3 alpha_pad;\n} layer_root;",
+        );
+        assert_ne!(common, mutated, "变异必须命中 LayerPush 的成员表");
+        let source = ShaderSource::new(Language::Glsl, vec![("common.glsl".to_owned(), mutated)]);
+        let (_, bytes) = std430_push_block(&source, "LayerPush").expect("变异后的块必须可解析");
+        assert_eq!(
+            bytes, 144,
+            "vec3 尾巴必须按 16 B 对齐跳到 offset 128（最后成员结束于 140 B，结构体 144 B）"
+        );
+        assert!(
+            bytes > VULKAN_PUSH_CONSTANT_BYTES,
+            "多出来的 vec3 尾巴必须被实测为越过 128 B（实测 {bytes} B）"
         );
     }
 

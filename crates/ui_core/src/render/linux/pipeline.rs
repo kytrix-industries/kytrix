@@ -24,6 +24,8 @@ pub(crate) const LAYER_PUSH_DWORDS: u32 = FRAME_UNIFORM_DWORDS + LAYER_UNIFORM_D
 
 const LAYER_PUSH_BYTES: u32 = LAYER_PUSH_DWORDS * 4;
 
+const _: () = assert!(LAYER_PUSH_BYTES <= 128);
+
 pub(crate) const RENDER_FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
 pub(crate) const MAX_WINDOWS: u32 = 64;
@@ -1168,10 +1170,38 @@ pub(crate) fn shader_module(
 #[cfg(test)]
 mod tests {
     use super::{
-        CACHE_MAGIC, CACHE_VERSION, DescriptorPool, MAX_FRAMES_IN_FLIGHT, MAX_WINDOWS,
-        cache_header, cache_payload,
+        CACHE_MAGIC, CACHE_VERSION, DescriptorPool, LAYER_PUSH_BYTES, MAX_FRAMES_IN_FLIGHT,
+        MAX_WINDOWS, cache_header, cache_payload,
     };
     use crate::render::linux::device::{SharedGpu, gpu_test_lock};
+
+    #[test]
+    fn building_the_layer_pipeline_produces_no_validation_errors() {
+        let _guard = gpu_test_lock();
+        let (errors_before, _) = crate::render::linux::instance::validation_counts();
+        let shared = SharedGpu::new_headless_isolated().expect("headless shared gpu");
+        let (errors_after, _) = crate::render::linux::instance::validation_counts();
+        let limits = unsafe {
+            shared
+                .instance()
+                .raw()
+                .get_physical_device_properties(shared.physical())
+        }
+        .limits;
+        assert!(
+            LAYER_PUSH_BYTES <= limits.max_push_constants_size,
+            "LayerPush 的 push constant range {LAYER_PUSH_BYTES} B 超过设备上限 {} B",
+            limits.max_push_constants_size
+        );
+        if !shared.caps().validation {
+            eprintln!("skip: Vulkan validation layer is not enabled");
+            return;
+        }
+        assert_eq!(
+            errors_after, errors_before,
+            "建层合成管线（layer.vs / layer.ps + 128 B push constant range）必须零 validation error"
+        );
+    }
 
     #[test]
     fn the_pipeline_cache_header_identifies_the_device() {

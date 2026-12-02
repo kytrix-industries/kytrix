@@ -6,8 +6,7 @@ struct LayerUniform {
     float4 clip_rect;
     float4 clip_radius;
     float4 transform;
-    float alpha_slot;
-    float3 alpha_pad;
+    float4 alpha_slot;
 };
 
 cbuffer Layer : register(b1) { LayerUniform layer; };
@@ -56,6 +55,6 @@ float layer_clip(float2 world_px) {
 float4 ps_layer(LayerVsOut input) : SV_Target {
     float4 texel = layer_target.Sample(atlas_sampler, input.uv);
     texel *= layer_clip(input.world_px);
-    float animated = layer.alpha_slot > 0.0 ? layer_alpha_table[(uint)layer.alpha_slot].x : 1.0;
+    float animated = layer.alpha_slot.x > 0.0 ? layer_alpha_table[(uint)layer.alpha_slot.x].x : 1.0;
     return apply_gamma(texel * (layer.params.x * animated));
 }

@@ -6,8 +6,7 @@ struct LayerUniform {
     float4 clip_rect;
     float4 clip_radius;
     float4 transform;
-    float alpha_slot;
-    float3 alpha_pad;
+    float4 alpha_slot;
 };
 
 struct LayerVsOut {
@@ -56,6 +55,6 @@ fragment float4 ps_layer(LayerVsOut in [[stage_in]],
                          sampler atlas_sampler [[sampler(0)]]) {
     float4 texel = layer_target.sample(atlas_sampler, in.uv);
     texel *= layer_clip(in.world_px, layer);
-    float animated = layer.alpha_slot > 0.0f ? layer_alpha[uint(layer.alpha_slot)].x : 1.0f;
+    float animated = layer.alpha_slot.x > 0.0f ? layer_alpha[uint(layer.alpha_slot.x)].x : 1.0f;
     return apply_gamma(texel * (layer.params.x * animated));
 }
