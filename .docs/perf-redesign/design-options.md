@@ -808,7 +808,7 @@ holes: Vec<(u32, u32)>,  // (start, cap) 空洞，供 compact
 | `popup_transforms` | `node/tree.rs:440` | 三拆分：`PopupFx{opacity,scale}` → S1（`EffectNode`/`TransformNode`；**`opacity` 不是直接写 `alpha_local`，而是 `alpha_local` 的一个因子**，与 `StylePatch.opacity` 相乘，见 §3.3.1）；`PopupHit{offset,blocked}` → L1（`NodeHot.flags` + `NodeInteraction`）；`pivot` → L1（settle 状态） |
 | `paint_scales` | `node/tree.rs`（13 侧表之一） | **保留侧表**（P6a-3b 现状：scale/pivot 是 chunk 复用键）；烘焙 α 由 `Chunk.baked_alpha` 承担 |
 | `scroll_slot_of` | 同上 | **`Chain.scroll: ScrollId`** |
-| `Primitive::Clip(ClipOp)` 与 push/pop 栈 | `paint/primitive.rs:14-24`（9 变体之一） | **删除**：clip 改 `ClipPalette` + `ClipNode` 平表（§3.2.3、§3.3.4）；`rg` 断言见 §3.7.4 |
+| `Primitive::Clip(ClipOp)` 与 push/pop 栈 | `paint/primitive.rs:14-24`（B1 前 9 变体之一） | **已删除（B1，AD-086）**：clip 改 `ClipPalette` + `ClipNode` 平表（§3.2.3、§3.3.4）；`rg` 断言见 §3.7.4 |
 | `Node.lanes` 的 `SmallVec<[LaneId;2]>` | `node/tree.rs:204` | `RenderSlot.chunk_head` + `Chunk.next` |
 | `subtree_bounds` | —— | **不删除**（保留为稠密侧表，§3.1.4） |
 | `tin/tout` 与消费者索引 | 候选方案（否决） | **不引入**（§3.3.7，改用子树解析 + 覆盖早停） |
@@ -904,7 +904,7 @@ struct ScrollSlot { offset: LogicalPoint, viewport: DeviceRect }                
 - **深度上限**：`MAX_CHAIN_DEPTH = 16`；clip 链深 ≤8（现状）。超限**不 panic**：`Chunk.flags |= ClipBaked`，clip palette 跳过已烘焙项（图元的 clip 已烘焙进几何），并计入诊断。P0 增「最大链深实测」。
 - **`EffectPalette` 不存累乘到根的 α**；「到根的有效 α」只用于诊断（`FrameProfile` 的 `alpha_effective_max`），不参与渲染。
 
-> **不这么做会怎样**：现状 clip 是 lane 内的 `Clip(Push/Pop)` 图元 + `ClipContext` 栈（`paint/pass.rs:526-537`），同一个 clip 在每条 lane 里重复录 push/pop；opacity 是逐图元乘（`paint_opacity`）；scroll 是每 lane 一个 `u16` 槽位（还会静默饱和，`paint/scene.rs:55-61`）。三者都无法「只改属性不重发射」。
+> **不这么做会怎样**：B1 前 clip 是 lane 内的 `Clip(Push/Pop)` 图元 + `ClipContext` 栈（`paint/pass.rs:526-537`），同一个 clip 在每条 lane 里重复录 push/pop；opacity 是逐图元乘（`paint_opacity`）；scroll 是每 lane 一个 `u16` 槽位（还会静默饱和，`paint/scene.rs:55-61`）。三者都无法「只改属性不重发射」。
 
 ### 3.2.4 chunk 内容坐标系不变量（外提分期与唯一通道）
 

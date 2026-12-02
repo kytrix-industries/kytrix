@@ -26,7 +26,7 @@
 > 画布内容：§6.3 的 `RenderedFrame` 增 `canvases: Vec<CanvasRecord>`（`{ node, canvas: Arc<Canvas> }`，E23；只扩
 > `test-support`，不改生产语义），一帧画出的每个画布值因此可读；§13.2 的 `WidgetTestApp` 增三个读点
 > **`paint_entries(node) -> Vec<PrimitiveRecord>`**（节点自有绘制，含不透明的 `Canvas` 条目）、
-> **`canvas_primitives(node) -> Vec<CanvasPrimitive>`**（画布内容：quad / path / clip 括号 / 文本 run / 几何，颜色是
+> **`canvas_primitives(node) -> Vec<CanvasPrimitive>`**（画布内容：quad / path / 文本 run / 几何，颜色是
 > 应用写入的 `Color`，另含圆角与字形数）与 **`canvas_handle(node) -> Option<Arc<Canvas>>`**（节点树上的画布值，无需帧；
 > 稳态 `Arc::ptr_eq` 断言「没有再次 `set_canvas`」）。§13.8 冻结 widget 侧 canvas 测试的四种写法（A 稳态
 > `Arc::ptr_eq` + `frame_requests` 不增长；B 主题切换后断 primitives 颜色；C `set_canvas` 未调用 → `canvas_primitives`
@@ -394,7 +394,7 @@ pub(crate) use windows as backend;
 | 节点 | `node::id::NodeId`、`node::builder::NodeBuilder`、`node::tree::{NodeTree, Node, NodeKind, LayoutBox}`、`node::image::{ImageFit, ImageSource, ImageContent}`、`node::dirty::DirtyFlags`、`NodeTree::{new, root, get, append_child, remove, set_style, set_layout_override, invalidate_measure, hit_test, text_selection_rects, text_caret_rect, set_focus_delegate, is_ancestor, len, is_empty, debug_id}`、`NodeBuilder::{image, image_pending, image_modulation, editable_text}`、`Window::{tree, tree_mut}` | 建树与增删子节点（`NodeTree::{append_child, remove}`）；**E7 图片节点**：`NodeKind::Image(Box<ImageContent>)`（叶子）、`ImageFit::{Fill, Contain, Cover}`、`ImageSource::{Ready, Pending}`、`NodeBuilder::{image, image_pending, image_modulation}`（§11.9）。**没有 `NodeHandle` / `Children` / 声明式子节点 `Slot`**（`node::id::Slot<T>` 是私有 arena 槽，且 workspace lint 禁止半公开）。`NodeTree::{text_byte_index_at, text_line, set_image_resource}` 是 `pub(crate)`，公开入口只有 `Window::*`（§11.5 / §11.9） |
 | 状态 | `node::signal::{Signal, SignalId, Derived, Transient, SignalScope}`、`node::dependency::ReadCtx`、`App::{signal, signal_scope, signal_scoped, window_signal, release_scope, transient, transient_scoped, derived, batch, write, write_with, update, update_with, read, read_with, write_transient, read_transient}` | 状态写入与依赖追踪。`read` 返回 `SignalRef<T>` 读守卫（守卫存活期写同一信号 **panic**）。**E8**：`transient_scoped(scope: SignalScope, initial)` 把瞬态值绑定到作用域，`release_scope` 返回**值槽位数**（信号 + 瞬态值）并在同批取消引用该瞬态值的动画槽（§11.10）。**没有 `TaskHandle`**：异步回投是 `AppHandle::{send, spawn}`；资源解码结果经 `App::take_resource_results()` 取回 |
 | 样式 / 布局 | `paint::style::{Style, PaintSpec, StylePatch, FocusRing, ShadowSpec, Shadows, MAX_SHADOWS, Clip, Cursor}`、`layout::{MeasureFn, LayoutOverride}`、`layout::hit_test::HitShape`、`math::{LogicalPx, PhysicalPx, DevicePx, DevicePixelRatio, Point<T>, Size<T>, Rect<T>, Edges<T>, DeviceRect, Transform}`、`NodeBuilder::{boxed, text, canvas, geometry, style, paint, bind_style, bind_text, bind_a11y, a11y, measure, hit_shape, layout_override, focus, focus_scope, id, inline_boxes, runs, on_click, on_action, on_drag, build}`（焦点行为 `focus(FocusBehavior)`、作用域 `focus_scope(FocusScopeSpec)`；焦点委托宿主在建树后用 `NodeTree::set_focus_delegate` 回填） | 挂载期静态样式 / 动态补丁。`bind_*` **恰好三个**（`bind_text` / `bind_style` / `bind_a11y`），且**只在 `App::frame` 求值**（`Window::frame()` 不求值）。`NodeBuilder::runs` 是多 run 覆盖样式的挂载入口（E2，§11.2）。**E13**：`StylePatch.opacity` 是**组不透明度**（自身 × 祖先链，§11.14）、`PaintSpec.shadows: Shadows`（`MAX_SHADOWS = 4`，数组序 = 绘制序）、`ShadowSpec{offset, blur, spread, color}`（§11.14） |
-| 绘制 | `paint::scene::Scene`（**只能经 `Window::scene()` 取 `&Scene`**，写方法属引擎内部）、`paint::primitive::{Primitive, Quad, QuadPaint, Border, Gradient, GradientKind, GlyphRun, PositionedGlyph, Image, Path, Shadow, ClipOp, ClipRect, GeometryDraw}`（`GeometryDraw` 含 E4 的 `range: Range<u32>` 与 `GeometryDraw::full`）、`paint::canvas::{Canvas, CanvasText}`（E 阶段：canvas 文本配方）、`paint::geometry::{GeometryId, GeometryDesc, GeometryPipeline, GeometryUpdate, IndexType, Topology}`、`paint::geometry_store::GeometryStore`（经 `App::geometry_mut()`）、`paint::color::{Color, ColorResolver}`、`paint::atlas::{AtlasKind, AtlasTile}`（`AtlasTile` 含 E1d 的 CPU 侧 `slot` / `slot_epoch`）、`Window::set_canvas` | 自绘（`Canvas` 只装引擎图元，§5.9；canvas 文本走 `Canvas::push_text(TextContent, origin)`，§11.1）、注册静态几何与子区间绘制（§5.5 / §11.4）、颜色解析。**没有裸类型 `Geometry`、没有 `Brush`** |
+| 绘制 | `paint::scene::ChunkStore`（**只能经 `Window::scene()` 取 `&ChunkStore`**，写方法属引擎内部）、`paint::primitive::{Primitive, CanvasDraw, Quad, QuadPaint, Border, Gradient, GradientKind, GlyphRun, PositionedGlyph, Image, Path, Shadow, GeometryDraw}`（`GeometryDraw` 含 E4 的 `range: Range<u32>` 与 `GeometryDraw::full`）、`paint::canvas::{Canvas, CanvasText}`（E 阶段：canvas 文本配方）、`paint::geometry::{GeometryId, GeometryDesc, GeometryPipeline, GeometryUpdate, IndexType, Topology}`、`paint::geometry_store::GeometryStore`（经 `App::geometry_mut()`）、`paint::color::{Color, ColorResolver}`、`paint::atlas::{AtlasKind, AtlasTile}`（`AtlasTile` 含 E1d 的 CPU 侧 `slot` / `slot_epoch`）、`Window::set_canvas` | 自绘（`Canvas` 只装引擎图元，§5.9；canvas 文本走 `Canvas::push_text(TextContent, origin)`，§11.1）、注册静态几何与子区间绘制（§5.5 / §11.4）、颜色解析。**没有裸类型 `Geometry`、没有 `Brush`** |
 | 文本 | `text::{TextStyle, TextStyleExtras, TextContent, TextRun, TextDecoration, TextDecorations, TextBackground, TextAlign, TextSlant, TextWrap（Wrap / NoWrap / BreakWord / Anywhere；BreakWord = text-wrap: wrap + overflow-wrap: break-word，只在整词放不下时词内应急断行、不改变 min/max-content，见 .docs/text-input-redesign-design.md §11.2 ㊾）, TextDirection, TextOverflow, TextLineBreak, FontStack, FontStackStatus, TextDiagnostic, InlineBoxSpec, InlineBoxPaint, InlineAlign, ThinSlice, FeatureSet, FontVariationSet, TextFeature, TextFontVariation, TextPassReport, TextLayoutReport}`；`App::{refresh_text, layout_text, font_stack, font_stack_version, set_font_stack, reload_system_fonts, text_diagnostics, font_stack_status, measure_text}`；`TextContent::{runs, with_runs}`、`TextStyle::{decorations, background, with_underline, with_strikethrough, with_background}` | 文本组件。**shaping 快照（`ShapedLine` 等）全部 `pub(crate)`**（`NodeTree::text_line` 是 `pub(crate)`；应用不持有租约）；无节点归属的文本走 `Canvas::push_text(TextContent, origin)`、尺寸用 `App::measure_text`（§11.1）；富文本 runs / 装饰 / InlineBox 绘制与诊断为 E2（§11.2） |
 | 资源 | `resources::{ResourceId, ResourceCache, ResourceImage, ImageResourceKind, ImageDiagnostic, DecodeState, DecodeCause, ResourceStats, PendingResource}`、`App::{resources, image_diagnostics, prepare_image_variant, take_resource_results, unload_resource, insert_bitmap_for_window, insert_svg_for_window, insert_bitmap_async_for_window, insert_svg_async_for_window}`、`Window::set_image_resource` | 图标 / 图片 / 远程头像。资源只描述“源 + 内在尺寸”：位图登记原生物理像素并自带 1/2、1/4 LOD，SVG 登记内在逻辑尺寸；栅格目标由引擎按绘制盒 × DPR 接管（`ResourceImage::variant_for(cache, target)`）。`ResourceCache` 的写入口（insert / unload / release_window）全部 `pub(crate)`，应用只能走 `App` 资源 API。`ResourceImage.tile` 已删除；Canvas / 行内图片用 `App::prepare_image_variant` 取目标变体。**E7 生命周期**：`insert_*_async` 产出 `PendingResource`，`poll()` 的结果交给 `App` 后，**挂载了 Pending 图片的节点自动转 Ready**（无需应用插手）；`App::unload_resource` 是唯一的公开卸载入口（遍历全部窗口置脏，R-19 已消除） |
 | 交互 | `interaction::{ScrollHandle, ScrollConfig, ScrollState, ScrollAxes, VirtualList, VirtualListConfig, VirtualListState, ItemAlign, DragState, DragInfo, DragPhase, AnimationId, Easing, AnimatedValue, AnimationSpec, ActionCtx, InputThresholds}`、`app::{AnimationCompletion, AnimationEndKind, TimerId}`、`App::{make_scroll, set_scroll_content, scroll_to, scroll_by, scroll_state, set_scroll_proxy, clear_scroll, capture_pointer, focus, hovered, key_down, set_focus, focus_with, focus_next, focus_prev, set_active_descendant, window_focus_gained, window_focus_lost, focus_diagnostics, make_virtual_list, set_virtual_items, set_virtual_extents, scroll_to_item, virtual_list_state, virtual_row_index, open_popup, close_popup, begin_close_popup, drag_state, drag, cancel_drag, animate, cancel_animation, animations_running, after, after_scoped, cancel_timer, on_animation_complete, modal_scope}` | 通用交互机制。`ScrollConfig { axes: ScrollAxes, line_height }`、`ScrollState { offset, content, viewport, axes }`（原单轴 `ScrollAxis` / `ScrollState.axis` 已删除）。`App::set_scroll_proxy(window, node, target: Option<NodeId>) -> Result<(), EngineError>` 将装饰节点（bar track/thumb、表头等）代理到滚动容器（自指/后代拒绝为 `InvalidScrollProxy`）；`App::clear_scroll(&ScrollHandle) -> Result<(), EngineError>` 清除节点滚动槽，供 `Input::attach` 失败路径清理（不请求帧）。滚动动画 API 已删除（`scroll_to_animated` / `AnimationTarget::Scroll` / `scroll_animation_target`），程序化滚动统一立即 `scroll_to`。`VirtualListConfig { extent, extents, overscan, content_width: Option<LogicalPx> }`：`extents = None` 等高行、`Some(..)` 逐项高度（E3 已实现，§11.3）；`content_width = Some(w)` 启用纵向+横向双轴虚拟列表（`Some` 时 `ScrollSlot.axes = Both`、内容宽 = `w`；`None` 保持单轴纵向，`content_width` 因 `Option` 仍使 `VirtualListConfig` **不是 `Copy`**）。**E10**：`after` / `after_scoped` / `cancel_timer` / `on_animation_complete`（**单槽**，kit 层 `AnimationRouter` 是唯一注册者，§11.12）；**E12**：`PopupSpec` / `FocusPolicy` 的模态语义、`App::modal_scope`。**没有 `AnimationClock`**：动画是 `App::animate(window, AnimatedValue, &[NodeId], AnimationSpec)`。**焦点系统（P0–P6 收口）**：模块 `focus::{apply, behavior, diagnostics, modality, record, repair, reveal, scope, traversal, visible}` 与公开类型 `focus::FocusState`、`focus::record::{FocusOrigin, FocusOptions}`、`focus::behavior::{FocusBehavior, FocusDelegate}`、`focus::scope::FocusScopeSpec`、`focus::visible::{FocusStyle, FocusPaint}`（`focus` 根无 `pub use` 重导出）；查询 `App::{focus(window) -> FocusState, focused_editable, focus_diagnostics(test-support)}`，写面 `App::{set_focus, focus_with, focus_next, focus_prev, set_active_descendant, window_focus_gained, window_focus_lost}`、`Window::is_active()`。每窗口一份 `focus::record::FocusRecord` 是唯一焦点真值（`focus::apply` 是唯一写入口，`paint_target = active_descendant.unwrap_or(node)`），`Window::focus()` / `interaction::FocusScope` / `App::focused` / popup 焦点所有权均已删除 |
@@ -1087,7 +1087,7 @@ D22）；**禁止**在异步任务里直接写状态或改节点（I6）。**没
 |------------------------------------------|--------------------------------------------------|--------------------------------------------------------------------------------------------------------------|
 | 读取绕过 `ReadCtx`                       | 节点读了信号但没登记依赖                         | 编译期：`StateStore` 私有，`Signal` 只暴露 `id`；`ReadCtx::peek` 是 `#[cfg(test)]` 的 crate 内测试专用方法（生产构建不存在、不登记依赖），不构成应用可用的绕过通道 |
 | 条件分支留下幽灵依赖                     | 上一帧读过 `a`，本帧不该读，`a` 写入仍失效本节点 | 每帧用「本帧实际读取」**替换** `deps`（§3.3），不做累积                                                      |
-| lane 复用但祖先 clip / 变换改变          | 绘制内容正确、位置 / 裁剪错误                    | 绘制序 / clip 变化强制重建受影响子树的 lane；`clip` 变更冒泡到子树                                          |
+| lane 复用但祖先 clip / 变换改变          | 绘制内容正确、位置 / 裁剪错误                    | 绘制序 / clip 变化强制重建受影响子树的 chunk；`clip` 变更冒泡到子树                                          |
 | 图集重排使旧 `AtlasTile.generation` 失效 | 显示旧图块                                       | 图集 `generation` 递增 → 所有引用该图集的节点 `PAINT`                                                        |
 | 布局缓存命中但 measure 输入变化          | 文字换行错误                                     | taffy `Cache` 命中条件绑定 `(available_space, measure_version)`；`ShapedLine` 缓存 key 不含 DPR，只含文本/样式/断行宽度/字体栈版本 |
 
@@ -1360,7 +1360,7 @@ link → 链接色 + 下划线、kbd → 下划线、strike → 删除线、code
 
 | 类型 | 职责 | 存放位置 | 写入时机 | 失效通道 |
 |---|---|---|---|---|
-| `Style` | **布局 + 子树裁剪**：`{ inner: taffy::Style<SmolStr>, clip: Clip }` | `Node.style` | 挂载期一次（`NodeBuilder::style`）；结构变化时 `NodeTree::set_style` | `LAYOUT`（clip 变化时另重建子树 lane） |
+| `Style` | **布局 + 子树裁剪**：`{ inner: taffy::Style<SmolStr>, clip: Clip }` | `Node.style` | 挂载期一次（`NodeBuilder::style`）；结构变化时 `NodeTree::set_style` | `LAYOUT`（clip 变化时另重建子树 chunk） |
 | `PaintSpec` | **静态绘制属性**：`background` / `border` / `corner_radius` / `shadows: Shadows`（v2.3 由单层 `shadow: Option<…>` 改为多层，**破坏性变更、无兼容层**；`MAX_SHADOWS = 4`）/ `gradient: Option<Gradient>` | `Node.paint`（`NodeBuilder::paint`） | 挂载期一次 | `PAINT` |
 | `StylePatch` | **动态属性增量**（9 字段）：`background` / `foreground` / `border` / `opacity`（v2.3 起为**组不透明度**）/ `visible` / `interactive` / `cursor` / `focus_ring` / `affects_layout` | `Node.style_patch`（`bind_style` 上次求值结果） | 每帧按依赖求值（`App::refresh_styles`） | `BIND` → 值变才 `PAINT`（`affects_layout` ⇒ 追加 `LAYOUT`） |
 
@@ -1388,7 +1388,7 @@ link → 链接色 + 下划线、kbd → 下划线、strike → 删除线、code
 | 类别 | 例子 | 何时求值 | 变化通道 |
 |---|---|---|---|
 | **静态结构（布局）** | `display` / flex 方向 / `gap` / padding / `align_items` / grid 定义 | 挂载时经 typed setter / `StyleBuilder` 一次写入 | 只有结构变更（增删子节点、`LayoutOverride`）才重写并标 `LAYOUT` |
-| **静态结构（裁剪）** | `Clip::{None, Bounds}` | 挂载时一次写入 `Style.clip` | 重写 `Style` ⇒ `LAYOUT` + 子树 lane 重建 |
+| **静态结构（裁剪）** | `Clip::{None, Bounds, Rounded}` | 挂载时一次写入 `Style.clip` | 重写 `Style` ⇒ `LAYOUT` + 子树 chunk 重建（clip 只作用于后代 chunk 的 chain） |
 | **静态绘制** | 背景 / 内侧边框 / 圆角 / 阴影 / 渐变 | 挂载时一次写入 `PaintSpec` | 重新 `paint(..)` ⇒ `PAINT` |
 | **动态属性** | 背景色、文字色、透明度、`enabled` / `disabled`、hover / 焦点 / 选中态、可见性、光标、命中开关 | **依赖追踪按需重算**，只对被失效节点 | `Signal` / `Transient` + `bind_style` / `bind_text` / `bind_a11y`（§3.3 / §3.10） |
 
@@ -1400,7 +1400,7 @@ link → 链接色 + 下划线、kbd → 下划线、strike → 删除线、code
   （`color` 被乘）。没有隔离组（R2）：重叠的半透明子树按图元逐个相乘，视觉上比 CSS `isolation: isolate` 更「实」。
   详见 §11.14。
 - 内侧边框宽度是**绘制**宽度（编码期吸附成整数物理像素），**不参与布局**；要为边框留空间请用 `Style::border` / `StyleBuilder::border`（taffy 布局边框）。
-- `Clip` v1 只有 `None` / `Bounds`（直角、按 padding box、只裁子树）；圆角裁剪用图元 `ClipRect`（`Canvas::push_clip`）。
+- `Clip` 有 `None` / `Bounds` / `Rounded([LogicalPx; 4])` 三种：裁剪矩形按 padding box（border box 内缩 border）、**只作用于子树**（clip 节点自身内容不裁）；`Bounds` 等价于四角半径全 0 的圆角裁剪，paint 期生成 `ClipNode` 挂到子 chunk 的 chain（§5.3）——矩形项在编码器求交合并成一条、圆角项各占一层并按 `(parent, rect 位模式, radii 位模式)` 去重。`Canvas` 没有 clip API，自绘内容需要裁剪时用节点 clip 容器（§5.9）。
 - taffy 的 `calc()` 不解析：`Dimension::Calc` 在 v1 按 0 处理，应用层不要用 `calc`。
 
 #### 4.9.3 接口草图（与源码一致）
@@ -1409,7 +1409,7 @@ link → 链接色 + 下划线、kbd → 下划线、strike → 删除线、code
 // paint/style.rs —— 三个类型派生 Clone / Debug / Default / PartialEq；布局字段私有，经 typed setter 写入
 pub struct Style {
     inner: taffy::Style<SmolStr>,       // taffy 0.15.0，CustomIdent = SmolStr；字段私有
-    pub clip: Clip,                     // Clip::{None, Bounds}
+    pub clip: Clip,                     // Clip::{None, Bounds, Rounded}
 }
 // impl Style: display / position / flex / gap / padding / margin / border / size / inset / overflow … 共 39 个 typed setter
 pub struct PaintSpec {
@@ -1529,9 +1529,9 @@ app.write(&disabled, true);   // → 一个节点 → 一个 lane → 一个 dam
 
 ## 5. 绘制
 
-### 5.1 `Scene` 与 8 类 `Primitive`
+### 5.1 `ChunkStore` 与 8 类 `Primitive`
 
-`Scene` 是一帧的全部绘制指令，是 CPU 与 GPU 之间**唯一**的数据边界（I2），也是 CPU 帧记录测试的断言对象（I12）。
+`ChunkStore` 是一帧的全部绘制块（`Chunk`：`Arc<[Primitive]>` + batch key + chain），是 CPU 与 GPU 之间**唯一**的数据边界（I2），也是 CPU 帧记录测试的断言对象（I12）。
 
 | # | Primitive | 载荷（`paint/primitive.rs`，字段全 `pub`） | 目标管线 |
 |---|---|---|---|
@@ -1540,13 +1540,13 @@ app.write(&disabled, true);   // → 一个节点 → 一个 lane → 一个 dam
 | 3 | `Image(Image)` | `bounds` / `tile: AtlasTile` / `modulation: Color` | uber-quad |
 | 4 | `Path(Path)` | `bounds` / `geometry: GeometryId` / `fill: Color`（**已注册的三角化网格**，不是内联三角形） | geometry pipeline |
 | 5 | `Shadow(Shadow)` | `rect`（未偏移未模糊）/ `offset` / `blur`（σ = blur/2）/ `color` / `corner_radius` | uber-quad |
-| 6 | `Clip(ClipOp)` | `Push(ClipRect { rect, corner_radius })` / `Pop`；clip 预算 `MAX_CLIP_DEPTH = 8`（圆角层各占一层） | uber-quad 片元 mask |
+| 6 | `Text(Arc<CanvasText>)` | `CanvasText { content: TextContent, origin: LogicalPoint }`（canvas 逃生口的文本配方，`origin` 为画布局部坐标）；paint 期由引擎解析成 `GlyphRun`，应用不持有 tile | uber-quad（解析后） |
 | 7 | `Geometry(GeometryDraw)` | `id: GeometryId` / `transform: Transform` / `color: Color`（**唯一**带 per-primitive 变换的变体） | geometry pipeline（静态 VBO，按块 `DrawIndexed`） |
-| 8 | `Canvas(Arc<Canvas>)` | 一个**引擎图元容器**：应用自绘的唯一写入口，只能装上面 8 类图元（`Canvas` 自身由引擎从 Canvas 节点生成，**没有** `push_canvas`） | 展开为内部图元；**不存在「应用注册自有 pipeline」**（§5.9） |
+| 8 | `Canvas(CanvasDraw)` | `CanvasDraw { canvas: Arc<Canvas>, offset: LogicalPoint }`；一个**引擎图元容器**：应用自绘的唯一写入口，内容是引擎 8 类图元的序列（应用可构造 `Quad` / `Image` / `Path` / `Shadow` / `Geometry`，文本走 `push_text`，`GlyphRun` / `Text` 的解析与嵌套 `Canvas` 由引擎生成，**没有** `push_canvas`） | 展开为内部图元（`offset` = 画布节点绝对原点）；**不存在「应用注册自有 pipeline」**（§5.9） |
 
-坐标全为**绝对窗口逻辑像素**（`GeometryDraw.transform` 是唯一例外：局部空间 → 内容空间）。`Canvas` 载荷是 `Arc<Canvas>` 而
+坐标全为**绝对窗口逻辑像素**（`GeometryDraw.transform` 是唯一例外：局部空间 → 内容空间；`Canvas` 内容用画布局部坐标，编码期由 `CanvasDraw.offset` 加回窗口空间）。`CanvasDraw` 内是 `Arc<Canvas>` 而
 不是 `Rc`：图元要跨线程交给合成线程（`SceneDelta`），`Rc` 会让整棵图元树 `!Send`。`Primitive` 实测 `size_of == 80` B（软上限 128 B）。
-`Scene` 保留 `(order, kind, clip_chain)`，paint lane 按绘制序分桶；`REUSABLE` lane 整桶复用时不重新生成 `Primitive`（§3.4）。
+`Chunk` 保留 `chain`（clip/transform/effect/scroll 的 id 组合），`ChunkStore.order` 按绘制序排列可复用 chunk（复用时不重新生成 `Primitive`，§3.4）。
 
 ### 5.2 `GpuPrimitive` 字节布局
 
@@ -1562,10 +1562,10 @@ X5 的几何增量更新（§5.3 / §5.5）**不改变**本节字节布局与 `c
   `Canvas` 仍是 1 条，**目前只有几何节点按块使用多条 lane**（X5）。
 - **几何节点按块一条 lane**（X5）：`Geometry` 的索引缓冲按 `GEOMETRY_CHUNK_INDICES = 12288`
   （4096 个三角形，`TriangleList`）切块；第 0 条块 lane 同时承载 Shadow / 背景 / 边框 / 焦点环
-  与节点盒 damage，其余块 lane 只有「祖先 clip 前缀 + 内容 clip + 本块几何图元」。
+  与节点盒 damage，其余块 lane 只有「祖先 clip 链 + 本块几何图元」。
   `TriangleStrip` 无法在索引缓冲里独立 draw，固定退化为单块（1 条 lane，已文档化）。
-- **块间绘制序 = 块序 = 索引缓冲顺序**：块 lane 按块号排在 `order` 里，clip 栈语义与单 lane
-  时代完全一致（每块 lane 展开同一份祖先 clip 前缀/后缀 + 内容 clip）；三端 golden 全通过证明像素路径
+- **块间绘制序 = 块序 = 索引缓冲顺序**：块 lane 按块号排在 `order` 里，clip 链语义与单 lane
+  时代完全一致（每块 lane 持有同一份祖先 clip 链，不重复编码逐图元 clip）；三端 golden 全通过证明像素路径
   不变。
 - `order: Vec<NodeId>` 稳定排序；块 lane 顺序在节点内部固定。**纯数据更新不改变 lane 集合 ⇒
   不重排绘制序**（`delta.order == None` 快路径）；只有块数变化（追加跨块）或节点增删才标
@@ -1574,7 +1574,7 @@ X5 的几何增量更新（§5.3 / §5.5）**不改变**本节字节布局与 `c
   烘焙块版本 `(revision, AABB)`，只重建变化的块 lane；块 0 的装饰/焦点环随节点重建。
 - damage：`!REUSABLE` 块 lane 的 damage = 该块「旧 AABB ∪ 新 AABB」经 per-draw 变换后的物理
   并集；块 0 额外并入节点盒 damage（祖先闭包 / 内容收缩）。
-- clip 栈按 `Clip` 压 / 弹，生成 `clip_chain`；uber-quad 片元用 `clip_mask` 求值，一个 clip 区域内
+- 节点 `Style.clip` 生成 `ClipNode` 挂到**子 chunk** 的 chain（`Chain.clip`，只作用于子树；滚动容器的子链先 `clear_clip`，视口裁剪由 scroll 槽在编码期收口）；编码器把链上的矩形 clip 求交成一条、圆角项按 `(parent, rect 位模式, radii 位模式)` 去重后写入 `ClipPalette`（每项 48 B 的 `ClipEntry`），uber-quad 片元用 `clip_mask` 求值，一个 clip 区域内
   一次 draw。
 
 ### 5.4 uber-quad 管线（三套 shader 的语义契约）
@@ -1587,7 +1587,7 @@ X5 的几何增量更新（§5.3 / §5.5）**不改变**本节字节布局与 `c
 | `sd_rounded_rect(p, half_size, radii)`   | 圆角矩形有符号距离；`fwidth` 解析 AA            |
 | `analytic_shadow(d, blur)`               | erf 近似的高斯阴影，避免 blur pass              |
 | `gradient_eval(kind, t, color0, color1)` | 线性 / 径向渐变，`kind` 来自 `params0`          |
-| `clip_mask(p, clip_rect, clip_chain)`    | 圆角 / 矩形裁剪距离                             |
+| `clip_mask(world_px, clip_index, clip_depth)` | 圆角 / 矩形裁剪距离（`clip_index == 0` 恒 1；沿 `parent` 链最多 `MAX_CLIP_ITEMS = MAX_CLIP_DEPTH + 1` 项） |
 | `apply_gamma(linear)`                    | 统一 gamma / 亚像素校正，输出按平台色彩空间转换 |
 
 **三平台最容易漂移的 5 个点**（列入视觉 golden）：clip space / NDC 的 Y 方向、premultiplied alpha 与 blend state、sRGB
@@ -1668,7 +1668,7 @@ pub struct GeometryDesc {
 ### 5.6 图集、批次与 draw call
 
 - 字形与图片分图集，`etagere` 装箱 + 脏行增量上传；`generation` 变化时失效引用节点。
-- 批次按 `(clip_chain, pipeline, texture_index)` 归并；启用平台原生 bindless 后不再因纹理切换切批（§2.8）。
+- 批次按 `BatchKey`（`kind` / `tex_page` / `chain_kind` / `mutability` / `flags`）归并；启用平台原生 bindless 后不再因纹理切换切批（§2.8）。
 - **目标**：典型场景 `draw_calls_per_frame ≤ 8`（uber-quad + geometry）；遮挡区域由 damage 剔除，不生成 `Primitive`。
 - 运行时**不做** SVG 光栅：**55** 个图标必须在**应用层构建期**转成路径数据（`Geometry`）或预生成 PNG 图集；引擎不依赖
   `usvg` / `resvg`。**迁移前引擎基线的「图标构建期转换」尚未落地**（无 `svg_build.rs`、`ResourceCache` 只收 PNG/JPEG/WebP），
@@ -1739,11 +1739,11 @@ scroll hint，其余平台走全帧拷贝。
 
 ```rust
 // paint/canvas.rs —— 值语义：应用构造 → 交给节点（NodeBuilder::canvas / Window::set_canvas）
-pub struct Canvas { /* bounds: Rect<LogicalPx>（逻辑像素 AABB）+ 私有 Lane */ }
+pub struct Canvas { /* bounds: Rect<LogicalPx>（画布局部逻辑像素 AABB）+ 私有图元缓冲 */ }
 impl Canvas {
     pub fn new(bounds: Rect<LogicalPx>) -> Self;
     pub fn push_quad(&mut self, quad: Quad);
-    /// E1：应用画文本的唯一合法入口。只记录逻辑配方（TextContent + 文本盒左上角的绝对窗口逻辑像素 origin）；
+    /// E1：应用画文本的唯一合法入口。只记录逻辑配方（TextContent + 文本盒左上角的画布局部逻辑像素 origin）；
     /// 字形 shaping / 光栅化 / tile 生命周期全归引擎，应用不持有句柄、不需要在 DPI 变化后重建。
     /// 空文本不产生配方并返回 false；其余情况返回 true。
     pub fn push_text(&mut self, content: TextContent, origin: Point<LogicalPx>) -> bool;
@@ -1751,8 +1751,6 @@ impl Canvas {
     pub fn push_path(&mut self, path: Path);
     pub fn push_shadow(&mut self, shadow: Shadow);
     pub fn push_geometry(&mut self, draw: GeometryDraw);
-    pub fn push_clip(&mut self, clip: ClipRect) -> bool;   // 圆角层预算制，超预算返回 false
-    pub fn pop_clip(&mut self) -> bool;
     pub fn bounds(&self) -> Rect<LogicalPx>;
     pub fn primitives(&self) -> &[Primitive];
     pub fn is_empty(&self) -> bool;
@@ -1766,20 +1764,25 @@ pub struct CanvasText {
 
 **能力边界（实现事实）**：
 
-- **只能装引擎 9 类图元**（`Quad` / `GlyphRun` / `Text` / `Image` / `Path` / `Shadow` / `Clip` / `Geometry` + 嵌套 `Canvas` 由引擎从
-  Canvas 节点生成，**没有 `push_canvas`**）。应用可构造 **6 类**：`Quad` / `Image` / `Path` / `Shadow` / `Clip` / `Geometry`；
+- **只能装引擎 8 类图元**（`Quad` / `GlyphRun` / `Text` / `Image` / `Path` / `Shadow` / `Geometry` + 嵌套 `Canvas` 由引擎从
+  Canvas 节点生成，**没有 `push_canvas`**）。应用可构造 **5 类**：`Quad` / `Image` / `Path` / `Shadow` / `Geometry`；
   `GlyphRun` 需要 `AtlasTile`（图集分配器的产物）、`Text` 是引擎内部配方图元 —— 应用通过 `Canvas::push_text(TextContent, origin)`
   记录配方，paint 期由引擎替换成 `Primitive::GlyphRun`，应用**看不到也拿不到**字形 tile。
-- **canvas 文本的坐标与 bounds 契约**：`origin` 是文本盒左上角的**绝对窗口逻辑像素**（与 Canvas 内其它图元同域）；
+- **canvas 文本的坐标与 bounds 契约**：`origin` 是文本盒左上角的**画布局部逻辑像素**（与 Canvas 内其它图元同域）；
   `origin + 逻辑测量尺寸` **必须落在 `Canvas::bounds` 内**（damage / 命中只看 `Canvas::bounds`，引擎**不会**自动 union ——
   F10 的 P3 建议）。应用需要文本尺寸时用 `App::measure_text(&TextContent, max_width) -> Size<LogicalPx>`（逻辑像素、无 DPR）。
-- **坐标系**：`Canvas.bounds` 是逻辑像素 AABB 契约（**必须 ⊇ 内部图元 bounds 并集**，damage / 命中只用它）；内部图元的坐标是
-  **绝对窗口逻辑像素**（不是节点相对）—— 应用自绘时必须自己把内容平移到节点在窗口中的位置（I11）。
-- **clip**：`push_clip` / `pop_clip` 是**圆角层预算制**（`MAX_CLIP_DEPTH = 8`，四角半径非全 0 才占一层；直角 clip 不占预算），
-  超预算返回 `false`（不是 panic）。clip 矩形必须是有限值、尺寸非负。
+- **坐标系**：`Canvas.bounds` 是画布局部逻辑像素 AABB 契约（**必须 ⊇ 内部图元 bounds 并集**，damage / 命中只用它）；内部图元坐标是
+  **画布局部逻辑像素**（相对画布节点左上角），paint 期由引擎加 `CanvasDraw.offset` 变成绝对窗口坐标；应用不需要也不应该自己平移。
+- **clip**：`Canvas` **没有 clip API**。裁剪是**节点属性**：`Style.clip = Clip::{Bounds, Rounded}` 只作用于子树（§4.9.2），paint 期生成
+  `ClipNode` 挂到子 chunk 的 chain（§5.3）；矩形 clip 由编码器求交合并成一条、圆角项按 `MAX_CLIP_DEPTH = 8` 计层并去重，超限由编码期返回
+  `EngineError::ClipDepthExceeded`（不是静默少裁）。clip 矩形必须有限、尺寸非负。
+- **widget 节点 clip 容器（自绘裁剪的唯一方式）**：自绘内容需要裁剪时，建一个**绝对定位的 clip 容器节点**（`Style.clip = Clip::Bounds`，即
+  `StyleBuilder::overflow_hidden()`；圆角写 `Style.clip = Clip::Rounded([LogicalPx; 4])`），其下挂 `size_full` 的 Canvas 节点，`Canvas`
+  的 `bounds`、图元与文本配方按 **clip-local**（`(0,0)` 到容器尺寸）写。没有 per-primitive clip：容器 clip 只作用一次，并与命中测试的
+  clip 链同源。
 - **挂载与更新**：`NodeBuilder::canvas(Canvas)` 在建树时吃一个**值**；每帧替换走
   `Window::set_canvas(&mut self, node: NodeId, canvas: Canvas) -> Result<bool, EngineError>`——官方路径是
-  在 `App::on_frame` 钩子里「读上一帧 `Node::layout().bounds` → 重建 Canvas → `set_canvas`」（本帧稍后重建 lane，不额外请求帧）。
+  在 `App::on_frame` 钩子里「读上一帧 `Node::layout().bounds` → 重建 Canvas → `set_canvas`」（本帧稍后重建 chunk，不额外请求帧）。
 - **文本解析归引擎（E1，已实现）**：`Window::canvas_text` 按 canvas 节点缓存 `ResolvedCanvasText { key, lines, pending }`，
   `key` 含 canvas generation / 窗口 DPR bits / atlas generation / 字形淘汰纪元。`App::frame` 在 `layout_text` 之后、
   `upload_atlas_pages` 之前跑 `resolve_canvas_text(window)`：对每个 `Primitive::Text` 配方走 shaping 缓存（键不含 DPR）+ 按窗口
@@ -1958,7 +1961,7 @@ pub struct RenderedFrame {
 ```
 
 `Primitive::Canvas` 在 `RenderedFrame.primitives` 里仍是**一条**图元（节点自绘的整体落点 + bounds）；应用自绘画布
-**画了什么**（quad / path / clip 括号 / 文本 run / 几何）从 `RenderedFrame.canvases` 下钻：每个 `CanvasRecord` 的
+**画了什么**（quad / path / 文本 run / 几何）从 `RenderedFrame.canvases` 下钻：每个 `CanvasRecord` 的
 `canvas` 就是 paint 交给编码器的那个 `Arc<Canvas>`（逐 tile 编码期安全网过滤后的值），`canvas.primitives()` 是应用写入的
 图元序列，两帧 `Arc::ptr_eq` 为真 ⟺ 画布没被重写。这是 widget 测试的 canvas 读点（§13.2 的
 `WidgetTestApp::{canvas_primitives, canvas_handle}`），只存在于 `test-support`，不影响生产帧记录；Canvas 内容经 `canvas_primitives` 展开断言
@@ -2818,7 +2821,7 @@ M6 kytrix 启动 = P4-1…P4-3；M7 最终验收 = P6-1…P6-3（P5 是 M6 与 M
 | 纯数值 / 几何 / 格式化 / 资产解析 / LOD / 三角形预算（`price_bounds`、`split_child_bounds`、`wrap_fragments`、`map_layers`、`nice_step`） | **直接保留**                                                                                                               |
 | 混用 `Pixels` / `Bounds<Pixels>` / `Point`                                                                                                | 替换为引擎数值类型，算法不动                                                                                               |
 | `impl Element` / `IntoElement` / `RenderOnce` / `Styled`                                                                                  | **重写**为节点 + paint lane                                                                                                |
-| `canvas` / `paint_quad` / `paint_path` / `ShapedLine::paint`                                                                              | 改为 `Canvas::{push_quad, push_path, push_image, push_geometry, push_clip}` / `GeometryId`；`Scene` 由引擎写、应用只读（`Window::scene()`），逻辑抽纯函数 |
+| `canvas` / `paint_quad` / `paint_path` / `ShapedLine::paint`                                                                              | 改为 `Canvas::{push_quad, push_path, push_image, push_shadow, push_geometry}` / `GeometryId` / 节点 `Style.clip`（clip 容器）；`ChunkStore` 由引擎写、应用只读（`Window::scene()`），逻辑抽纯函数 |
 | `Entity` / `Context` / `App` / `Global` / `cx.notify` / `cx.spawn`                                                                        | 改为 `Signal` / 节点依赖 / `AppHandle::{send, spawn}`；`widget_tokio_runtime` 完全删除，`main` 直接持有 `tokio::runtime::Handle` |
 | 纯静态样式链（`.flex().gap_2().px_4().bg(...)`）                                                                                          | 按 **D24** 改为 `StyleBuilder` 高频组合或直接 `Style`，链从 Render 闭包搬到 `build_xxx` 挂载函数                           |
 | `.child()` / `.children()`                                                                                                                | 改为 `NodeBuilder::build(tree, parent) -> Result<NodeId, EngineError>`；顺序即绘制序                                       |
@@ -2952,7 +2955,7 @@ impl App {
 1. **应用永不构造裸 `GlyphRun` / `AtlasTile`**：`Canvas::push_glyph_run` 降 `pub(crate)`（引擎 paint 期专用）；
    `Primitive::Text(Arc<CanvasText>)` 是 CPU 侧中间图元，paint 前必被替换，`InstanceEncoder` / `SceneDelta` / 帧记录只会看到
    `Primitive::GlyphRun`。
-2. **`origin`** 是文本盒左上角的**绝对窗口逻辑像素**（与 Canvas 内其它图元同一坐标系，§5.9）；多行文本的所有行一起偏移。
+2. **`origin`** 是文本盒左上角的**画布局部逻辑像素**（与 Canvas 内其它图元同一坐标系，§5.9）；多行文本的所有行一起偏移。
    **应用义务**：`origin + measure_text(...)` 必须落在 `Canvas::bounds` 内 —— damage / 命中只看 `Canvas::bounds`，引擎**不会**自动
    union（P3 建议 F10；越界内容的自绘责任归应用）。尺寸需要时调 `App::measure_text`。
 3. **Canvas 文本按 max-content 单行绘制**：配方不携带断行宽度；`measure_text(content, Some(w))` 只回答「若在 w 下断行会多高」（`w` 非有限 / 负数按 max-content 处理并记 `TextDiagnostic::InvalidMeasureWidth`），
@@ -4398,7 +4401,7 @@ impl WidgetTestApp {
     pub fn has_text(&self, node: NodeId, text: &str) -> bool;
     pub fn has_canvas(&self, node: NodeId) -> bool;
     pub fn paint_entries(&self, node: NodeId) -> Vec<PrimitiveRecord>;      // 节点自有绘制（含不透明 Canvas 条目；P3-1j）
-    pub fn canvas_primitives(&self, node: NodeId) -> Vec<CanvasPrimitive>;  // 画布内容（quad/path/clip/文本 run/几何；P3-1j）
+    pub fn canvas_primitives(&self, node: NodeId) -> Vec<CanvasPrimitive>;  // 画布内容（quad/path/文本 run/几何/嵌套 canvas；P3-1j）
     pub fn canvas_handle(&self, node: NodeId) -> Option<Arc<Canvas>>;       // 节点树上的画布值（稳态 Arc::ptr_eq；P3-1j）
     pub fn has_inline_boxes(&self, node: NodeId) -> bool;   // 内联图 / kbd
     pub fn node_count(&self) -> usize;                      // mount 回滚无泄漏
@@ -4426,9 +4429,9 @@ pub struct WaitingWidget;                        // WidgetView 最小实现（�
 
 | 字段 | 语义 |
 |---|---|
-| `kind: PrimitiveKind` | 同一套 8 类图元 + `ClipPush` / `ClipPop`（一 entry = 一次 `Canvas::push_*`） |
-| `bounds: Option<Rect>` | 逻辑像素 AABB；`ClipPop` / `Geometry` 为 `None`（无自有几何） |
-| `corner_radius: Option<[f32; 4]>` | `Quad` / `Shadow` / `ClipPush` 的四角半径 |
+| `kind: PrimitiveKind` | 同一套 8 类图元（`Quad` / `GlyphRun` / `Text` / `Image` / `Path` / `Shadow` / `Geometry` / `Canvas`；一 entry = 一次 `Canvas::push_*`） |
+| `bounds: Option<Rect>` | 逻辑像素 AABB；`Text` / `Geometry` 为 `None`（文本配方与几何没有自有 AABB） |
+| `corner_radius: Option<[f32; 4]>` | `Quad` / `Shadow` 的四角半径 |
 | `color: Option<Color>` | 实色填充 / path / 文本 / 阴影颜色，或渐变的起始色 |
 | `border: Option<(f32, Color)>` | quad 的内侧边框（宽, 色） |
 | `gradient: Option<(Color, GradientKind)>` | 渐变终点色 + 方向（起点色在 `color`） |
@@ -4615,7 +4618,7 @@ presentation 信号，不能只删节点）；`Widget::new` 返回 `Err` 时先 
     `click_recovery` 派发跑框架的 `ReloadHandle`，widget 第二次 `load` 的状态被画出）。
   - **canvas 绘制（P3-1j，四种写法冻结）**：自绘 widget 的测试一律断言**画出来的图元**，不只断言「有 canvas 节点」。
     widget crate 里 `test_support::tests::a_canvas_widget_s_draws_are_readable_primitive_by_primitive`（一个 canvas 假
-    widget：quad + clip 括号 + path(几何) + 一条 shaped 文本 run）是这四种写法的样板：
+    widget：quad + path(几何) + 一条 shaped 文本 run）是这四种写法的样板：
     - **A 稳态**：连续 sync（内容没变）后 `canvas_handle(node)` 两次读同一 `Arc`（`Arc::ptr_eq`）、`frame_requests()`
       不增长、该轮 `rendered() == false`——稳态短路失效 / 每帧重建画布都会让这条红
       （`a_settled_canvas_is_not_rewritten_and_asks_for_no_more_frames`）。
@@ -4988,10 +4991,10 @@ impl ColorResolver {
 
 // ── 绘制契约 ──────────────────────────────────────────────────────
 pub enum Primitive {                                                 // 8 类，载荷见附录 C
-    Quad(Quad), GlyphRun(GlyphRun), Image(Image), Path(Path),
-    Shadow(Shadow), Clip(ClipOp), Geometry(GeometryDraw), Canvas(Arc<Canvas>),
+    Quad(Quad), GlyphRun(GlyphRun), Text(Arc<CanvasText>), Image(Image), Path(Path),
+    Shadow(Shadow), Geometry(GeometryDraw), Canvas(CanvasDraw),
 }
-impl Window { pub fn scene(&self) -> &Scene; }                       // 应用只能取 &Scene（写方法属引擎内部）
+impl Window { pub fn scene(&self) -> &ChunkStore; }                  // 应用只能取 &ChunkStore（写方法属引擎内部）
 pub(crate) struct GpuPrimitive { /* 128 B，见附录 B；pub(crate) 内部契约 */ }
 
 // ── 渲染层：编译期单一后端（I1；类型 pub(crate)，不导出） ──────────
@@ -5094,7 +5097,7 @@ pub struct PopupSpec { /* tier, focus: FocusPolicy, scrim: Option<ScrimSpec>, �
 静态断言：`size_of::<GpuPrimitive>() == 128`、`align_of == 16`、各 `offset_of!` 与表中一致；三套 shader
 的结构体声明必须逐字段一致（构建期文本比对，零容差）。颜色空间与插值空间条款同样写在 `contract.md`。
 
-## 附录 C：`Scene` 8 类 `Primitive` 字段（与 `paint/primitive.rs` 一致）
+## 附录 C：`Chunk` 载荷的 8 类 `Primitive` 字段（与 `paint/primitive.rs` 一致）
 
 | 类型 | 载荷字段 | CPU 帧记录可见 | 目标管线 |
 |---|---|---|---|
@@ -5103,11 +5106,11 @@ pub struct PopupSpec { /* tier, focus: FocusPolicy, scrim: Option<ScrimSpec>, �
 | `Image(Image)` | `bounds: Rect`、`tile: AtlasTile`、`modulation: Color` | ✅ | uber-quad |
 | `Path(Path)` | `bounds: Rect`、`geometry: GeometryId`、`fill: Color` | ✅ | geometry pipeline |
 | `Shadow(Shadow)` | `rect: Rect`（未偏移未模糊）、`offset: Point`、`blur: f32`（σ = blur/2）、`color: Color`、`corner_radius: [f32;4]` | ✅ | uber-quad |
-| `Clip(ClipOp)` | `Push(ClipRect { rect: Rect, corner_radius: [f32;4] })` / `Pop` | ✅ | uber-quad mask |
+| `Text(Arc<CanvasText>)` | `CanvasText { content: TextContent, origin: Point }`（画布局部坐标）；paint 期由引擎解析成 `GlyphRun` | ✅（配方，不含 tile） | uber-quad（解析后） |
 | `Geometry(GeometryDraw)` | `id: GeometryId`、`transform: Transform`、`color: Color`、`range: Range<u32>`（E4；`GeometryDraw::full()` = `0..u32::MAX`） | ✅ | geometry（静态 VBO，按块 draw；range 是 CPU 侧裁剪，§11.4） |
-| `Canvas(Arc<Canvas>)` | `Canvas { bounds: Rect, 私有 Lane }`：容器内是 8 类图元的序列（`Canvas::primitives()`） | ✅（逐个内部图元可见） | 展开为内部图元；**没有**「应用注册 pipeline」（§5.9） |
+| `Canvas(CanvasDraw)` | `CanvasDraw { canvas: Arc<Canvas>, offset: Point }`；`Canvas { bounds: Rect, 私有图元缓冲 }`：容器内是 8 类图元的序列（`Canvas::primitives()`） | ✅（逐个内部图元可见） | 展开为内部图元；**没有**「应用注册 pipeline」（§5.9） |
 
-> 坐标全为**绝对窗口逻辑像素**（`GeometryDraw.transform` 是唯一 per-primitive 变换）；`Primitive` 实测 `size_of == 80` B（软上限 128 B）。
+> 坐标全为**绝对窗口逻辑像素**（`GeometryDraw.transform` 是唯一 per-primitive 变换；`Canvas` 内容用画布局部坐标，编码期由 `CanvasDraw.offset` 加回窗口空间）；`Primitive` 实测 `size_of == 80` B（软上限 128 B）。
 ---
 
 *文档完 · 本文描述 D1–D25 定案下的最终设计（**v2.14**，2026-11-23；**迁移完成归档**：引擎 §11（E1–E15，含 E21/E23/E24 观测面与 E25 验收面）、widget 契约层 §13、应用层 §12、迁移收口 §14；P0–P6 全部完成，`gui-engine-migration@752d653`，三端验收见 `.docs/gui-migration/final-report.md` 与 `acceptance-evidence.md`）。已实现部分与 `crates/ui_core/src` 对齐；**E22 已实现**（双轴滚动容器 + Table 横向滚动 + gallery ⑦/⑩；§14.6 原 backlog 条目已关闭），E2b 候选（§11.2）与已接受残余（§11.8 / §13.9）明确标注为未实现 / 限制，不得当作已交付能力引用。*
