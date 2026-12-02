@@ -154,6 +154,16 @@ impl PersistentPixels {
     pub fn readback(&mut self) -> Result<SnapshotImage, EngineError> {
         readback(&mut self.renderer)
     }
+
+    #[cfg(test)]
+    pub(crate) fn render_stats(&self) -> crate::render::RenderStats {
+        self.renderer.observed_stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_pool_report(&self) -> crate::window::resources::LayerPoolReport {
+        crate::window::resources::LayerPoolReport::from(self.renderer.layer_pool_report())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

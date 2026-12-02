@@ -105,7 +105,7 @@ pub(crate) struct GpuRenderer {
     fresh: bool,
     last_sequence: u64,
     window_target: bool,
-    #[cfg(feature = "perf-probe")]
+    #[cfg(any(test, feature = "perf-probe"))]
     observed_stats: crate::render::RenderStats,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
@@ -176,7 +176,7 @@ impl GpuRenderer {
             fresh: true,
             last_sequence: 0,
             window_target,
-            #[cfg(feature = "perf-probe")]
+            #[cfg(any(test, feature = "perf-probe"))]
             observed_stats: crate::render::RenderStats::default(),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
@@ -205,6 +205,11 @@ impl GpuRenderer {
 
     pub(crate) fn surface(&self) -> (u32, u32) {
         self.surface
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
+        self.layer_targets.pool_report()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -336,10 +341,16 @@ impl GpuRenderer {
             Ok(observed)
         }
         #[cfg(not(feature = "perf-probe"))]
-        Ok(stats)
+        {
+            #[cfg(test)]
+            {
+                self.observed_stats = stats;
+            }
+            Ok(stats)
+        }
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(any(test, feature = "perf-probe"))]
     pub(crate) fn observed_stats(&self) -> crate::render::RenderStats {
         self.observed_stats
     }
@@ -710,6 +721,7 @@ impl GpuRenderer {
             full_blit,
             present_full,
         );
+        let cache_stats = self.layer_targets.frame_cache_stats();
         Ok((
             slot,
             command,
@@ -738,6 +750,10 @@ impl GpuRenderer {
                 #[cfg(feature = "perf-probe")]
                 glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
                 geometry_uploaded_bytes,
+                cache_hits: cache_stats.hits,
+                cache_misses: cache_stats.misses,
+                cache_content_draws: cache_stats.content_draws,
+                cache_evictions: cache_stats.evictions,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
                 #[cfg(feature = "perf-probe")]
@@ -1523,6 +1539,9 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
     let mut draws = 0u32;
     for entry in plan.draw_order() {
         if !layer_targets.needs_content(entry.target, entry.content) {
+            if entry.cache.is_some() {
+                layer_targets.note_cache_hit();
+            }
             continue;
         }
         let layer = layers
@@ -1622,6 +1641,10 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
         }
         encoder.endEncoding();
         layer_targets.note_content_drawn(entry.target, entry.content);
+        if entry.cache.is_some() {
+            layer_targets.note_cache_miss();
+            layer_targets.note_cache_content_draw();
+        }
     }
     Ok(draws)
 }

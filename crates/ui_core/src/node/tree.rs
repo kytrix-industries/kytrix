@@ -822,6 +822,8 @@ pub struct NodeTree {
     permutation_marks: Vec<u32>,
     permutation_epoch: u32,
     scroll_slot_of: Vec<u32>,
+    cache_modes: Vec<crate::node::cache::CacheMode>,
+    cache_invalidations: u32,
     structure_epoch: u32,
     painted_structure_epoch: u32,
     scroll_reg_epoch: u32,
@@ -881,6 +883,10 @@ impl NodeTree {
     pub(crate) fn layers(&self) -> &crate::render::layer::LayerTable {
         &self.layers
     }
+    #[must_use]
+    pub(crate) fn has_cache_groups(&self) -> bool {
+        self.layers.has_cache_groups()
+    }
     pub(crate) fn layer_parts(
         &mut self,
     ) -> (
@@ -889,6 +895,106 @@ impl NodeTree {
         &crate::paint::scene::ChunkStore,
     ) {
         (&mut self.layers, &mut self.chains, &self.chunks)
+    }
+    #[must_use]
+    pub(crate) fn cache_mode(&self, node: NodeId) -> crate::node::cache::CacheMode {
+        self.cache_modes
+            .get(node.index() as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+    pub(crate) fn set_cache_mode(
+        &mut self,
+        node: NodeId,
+        mode: crate::node::cache::CacheMode,
+    ) -> bool {
+        let index = node.index() as usize;
+        if index >= self.cache_modes.len() {
+            self.cache_modes
+                .resize(index + 1, crate::node::cache::CacheMode::None);
+        }
+        if self.cache_modes[index] == mode {
+            return false;
+        }
+        self.cache_modes[index] = mode;
+        self.force_full_paint = true;
+        true
+    }
+    pub(crate) fn subtree_has_scrolling_chunk(&self, node: NodeId) -> bool {
+        let mut found = false;
+        self.for_each_subtree(node, |candidate| {
+            if found {
+                return;
+            }
+            if self
+                .arena
+                .get(candidate)
+                .and_then(|target| target.interaction())
+                .and_then(|slot| slot.scroll)
+                .is_some()
+            {
+                found = true;
+                return;
+            }
+            for index in 0..self.chunk_count(candidate) {
+                let Some(chunk) = self.chunk_at(candidate, index) else {
+                    break;
+                };
+                if self.chunks.chunk_scroll(chunk) != 0 {
+                    found = true;
+                    return;
+                }
+            }
+        });
+        found
+    }
+    pub(crate) fn subtree_has_screen_baked(&self, node: NodeId) -> bool {
+        let mut found = false;
+        self.for_each_subtree(node, |candidate| {
+            if found {
+                return;
+            }
+            found = matches!(
+                self.arena.get(candidate).map(|target| target.kind()),
+                Some(NodeKind::Canvas(_) | NodeKind::Geometry(_))
+            );
+        });
+        found
+    }
+    pub(crate) fn invalidate_cache_groups(&mut self, nodes: &[NodeId]) -> usize {
+        let mut bumped: SmallVec<[crate::render::chain::EffectId; 8]> = SmallVec::new();
+        let mut count = 0usize;
+        for node in nodes {
+            let chain = self
+                .render_slots
+                .get(node.index() as usize)
+                .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
+            let mut cursor = self.chains.chain_effect(chain);
+            let mut depth = 0u8;
+            while depth < crate::render::chain::MAX_CHAIN_DEPTH {
+                let Some(effect) = self.chains.effect_node(cursor).copied() else {
+                    break;
+                };
+                if effect.cache_group() && !bumped.contains(&cursor) {
+                    bumped.push(cursor);
+                    if self.chains.bump_content_epoch(cursor) {
+                        count = count.saturating_add(1);
+                    }
+                }
+                cursor = effect.parent;
+                depth = depth.saturating_add(1);
+            }
+        }
+        self.cache_invalidations = self
+            .cache_invalidations
+            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+        count
+    }
+    pub(crate) fn take_cache_invalidations(&mut self) -> usize {
+        usize::try_from(std::mem::take(&mut self.cache_invalidations)).unwrap_or(usize::MAX)
+    }
+    pub(crate) fn note_cache_invalidation(&mut self) {
+        self.cache_invalidations = self.cache_invalidations.saturating_add(1);
     }
     pub(crate) fn install_popup_root(&mut self) -> NodeId {
         arena::install_popup_root(self)

@@ -2,7 +2,10 @@ use crate::{
     paint::instance::FrameOp,
     render::{
         chain::Palettes,
-        layer::{LayerFormat, LayerOp, LayerTarget},
+        layer::{
+            CACHE_GROUP_BUDGET_BYTES, CacheKey, CachedGroup, LayerFormat, LayerOp, LayerTarget,
+            PoolMemoryReport, mix_hash, scale_bucket, seed_hash,
+        },
     },
 };
 
@@ -49,63 +52,187 @@ impl LayerTargetKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WantedTarget {
+    pub key: LayerTargetKey,
+    pub cache: Option<CachedGroup>,
+}
+
+impl WantedTarget {
+    #[cfg(test)]
+    pub(crate) const fn plain(key: LayerTargetKey) -> Self {
+        Self { key, cache: None }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LayerPoolPlan {
     pub create: Vec<LayerTargetKey>,
     pub evict: Vec<LayerTargetKey>,
+    pub cache_evictions: u32,
     pub over_budget: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PoolEntry {
+    key: LayerTargetKey,
+    cache: Option<CachedGroup>,
+    last_used: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LayerTargetPool {
-    live: Vec<LayerTargetKey>,
+    live: Vec<PoolEntry>,
+    tick: u64,
+    report: PoolMemoryReport,
 }
 
 impl LayerTargetPool {
-    pub(crate) fn plan_frame(&mut self, wanted: &[LayerTargetKey]) -> LayerPoolPlan {
-        let mut admitted: Vec<LayerTargetKey> = Vec::with_capacity(wanted.len());
-        let mut admitted_bytes = 0u64;
+    pub(crate) fn plan_frame(&mut self, wanted: &[WantedTarget]) -> LayerPoolPlan {
+        self.tick = self.tick.saturating_add(1).max(1);
+        let tick = self.tick;
+        let mut order: Vec<WantedTarget> = Vec::with_capacity(wanted.len());
+        for item in wanted {
+            if order.iter().any(|existing| existing.key == item.key) {
+                continue;
+            }
+            order.push(*item);
+        }
+        let previous = std::mem::take(&mut self.live);
+        let mut admitted: Vec<PoolEntry> = Vec::with_capacity(order.len());
+        let mut cache_bytes = 0u64;
+        let mut layer_bytes = 0u64;
         let mut over_budget = false;
-        for key in wanted {
-            if admitted.contains(key) {
+        let mut cache_first: Vec<WantedTarget> = order
+            .iter()
+            .copied()
+            .filter(|item| item.cache.is_some())
+            .filter(|item| {
+                previous
+                    .iter()
+                    .any(|entry| entry.key == item.key && entry.cache.is_some())
+            })
+            .collect();
+        cache_first.sort_by_key(|item| {
+            std::cmp::Reverse(
+                previous
+                    .iter()
+                    .find(|entry| entry.key == item.key)
+                    .map_or(0, |entry| entry.last_used),
+            )
+        });
+        let cache_new = order.iter().copied().filter(|item| {
+            item.cache.is_some()
+                && !previous
+                    .iter()
+                    .any(|entry| entry.key == item.key && entry.cache.is_some())
+        });
+        for item in cache_first.into_iter().chain(cache_new) {
+            let Some(group) = item.cache else {
+                continue;
+            };
+            let fits = admitted.len() < LAYER_POOL_MAX_TARGETS
+                && cache_bytes.saturating_add(item.key.bytes()) <= CACHE_GROUP_BUDGET_BYTES;
+            if !fits {
+                continue;
+            }
+            cache_bytes = cache_bytes.saturating_add(item.key.bytes());
+            admitted.push(PoolEntry {
+                key: item.key,
+                cache: Some(group.renew(tick)),
+                last_used: tick,
+            });
+        }
+        for item in &order {
+            if admitted.iter().any(|entry| entry.key == item.key) {
                 continue;
             }
             let fits = admitted.len() < LAYER_POOL_MAX_TARGETS
-                && admitted_bytes.saturating_add(key.bytes()) <= LAYER_POOL_BUDGET_BYTES;
-            if fits {
-                admitted_bytes = admitted_bytes.saturating_add(key.bytes());
-                admitted.push(*key);
-            } else {
+                && layer_bytes.saturating_add(item.key.bytes()) <= LAYER_POOL_BUDGET_BYTES;
+            if !fits {
                 over_budget = true;
+                continue;
             }
+            layer_bytes = layer_bytes.saturating_add(item.key.bytes());
+            admitted.push(PoolEntry {
+                key: item.key,
+                cache: None,
+                last_used: tick,
+            });
+        }
+        let mut idle: Vec<PoolEntry> = previous
+            .iter()
+            .filter(|entry| entry.cache.is_some())
+            .filter(|entry| !admitted.iter().any(|kept| kept.key == entry.key))
+            .cloned()
+            .collect();
+        idle.sort_by_key(|entry| std::cmp::Reverse(entry.last_used));
+        let mut retained: Vec<PoolEntry> = Vec::with_capacity(idle.len());
+        for entry in idle {
+            let fits = admitted.len() + retained.len() < LAYER_POOL_MAX_TARGETS
+                && cache_bytes.saturating_add(entry.key.bytes()) <= CACHE_GROUP_BUDGET_BYTES;
+            if !fits {
+                continue;
+            }
+            cache_bytes = cache_bytes.saturating_add(entry.key.bytes());
+            retained.push(entry);
         }
         let mut plan = LayerPoolPlan {
             create: Vec::with_capacity(admitted.len()),
-            evict: Vec::new(),
+            evict: Vec::with_capacity(previous.len()),
+            cache_evictions: 0,
             over_budget,
         };
-        for key in &self.live {
-            if !admitted.contains(key) {
-                plan.evict.push(*key);
+        for entry in &admitted {
+            if !previous.iter().any(|live| live.key == entry.key) {
+                plan.create.push(entry.key);
             }
         }
-        self.live.retain(|key| admitted.contains(key));
-        for key in &admitted {
-            if !self.live.contains(key) {
-                self.live.push(*key);
-                plan.create.push(*key);
+        for entry in &previous {
+            if !admitted.iter().any(|live| live.key == entry.key)
+                && !retained.iter().any(|kept| kept.key == entry.key)
+            {
+                plan.evict.push(entry.key);
+                if entry.cache.is_some() {
+                    plan.cache_evictions = plan.cache_evictions.saturating_add(1);
+                }
             }
         }
+        self.live = admitted;
+        self.live.extend(retained);
+        self.report.observe(layer_bytes, cache_bytes);
         plan
     }
 
     pub(crate) fn reset(&mut self) {
         self.live.clear();
+        self.report.observe(0, 0);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn memory_report(&self) -> PoolMemoryReport {
+        self.report
     }
 
     #[cfg(test)]
     fn live_bytes(&self) -> u64 {
-        self.live.iter().map(|key| key.bytes()).sum()
+        self.live.iter().map(|entry| entry.key.bytes()).sum()
+    }
+
+    #[cfg(test)]
+    fn cached_effects(&self) -> Vec<u32> {
+        self.live
+            .iter()
+            .filter_map(|entry| entry.cache.map(|group| group.effect.index()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn cached_bytes(&self) -> u64 {
+        self.live
+            .iter()
+            .filter_map(|entry| entry.cache.map(|group| group.bytes))
+            .sum()
     }
 }
 
@@ -126,32 +253,33 @@ impl LayerPassPlan {
     }
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn mix(hash: u64, value: u64) -> u64 {
-    (hash ^ value).wrapping_mul(FNV_PRIME)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayerContentKey {
     epoch: u32,
+    structure: u32,
     origin: [i32; 2],
     dpr: u32,
     scroll: u64,
     nested: u64,
+    cache: Option<CacheKey>,
 }
 
 impl LayerContentKey {
     pub(crate) fn of(layer: &LayerOp, dpr: f32, scroll: u64) -> Self {
         Self {
             epoch: layer.content_epoch,
+            structure: layer.structure_epoch,
             origin: layer.target.physical_origin(),
             dpr: dpr.to_bits(),
             scroll,
             nested: 0,
+            cache: None,
         }
+    }
+
+    fn with_cache(mut self, cache: Option<CacheKey>) -> Self {
+        self.cache = cache;
+        self
     }
 
     pub(crate) fn needs_full_redraw(self, drawn: Self) -> bool {
@@ -159,34 +287,39 @@ impl LayerContentKey {
     }
 
     fn absorb(&mut self, value: u64) {
-        self.nested = mix(self.nested, value);
+        self.nested = mix_hash(self.nested, value);
     }
 
     fn fingerprint(self) -> u64 {
-        let mut hash = FNV_OFFSET;
-        hash = mix(hash, u64::from(self.epoch));
-        hash = mix(hash, u64::from(self.origin[0] as u32));
-        hash = mix(hash, u64::from(self.origin[1] as u32));
-        hash = mix(hash, u64::from(self.dpr));
-        hash = mix(hash, self.scroll);
-        mix(hash, self.nested)
+        let mut hash = seed_hash();
+        hash = mix_hash(hash, u64::from(self.epoch));
+        hash = mix_hash(hash, u64::from(self.structure));
+        hash = mix_hash(hash, u64::from(self.origin[0] as u32));
+        hash = mix_hash(hash, u64::from(self.origin[1] as u32));
+        hash = mix_hash(hash, u64::from(self.dpr));
+        hash = mix_hash(hash, self.scroll);
+        hash = mix_hash(hash, self.nested);
+        if let Some(cache) = self.cache {
+            hash = mix_hash(hash, cache.fingerprint());
+        }
+        hash
     }
 }
 
 fn composite_signature(layer: &LayerOp, palette: &Palettes) -> u64 {
-    let mut hash = mix(FNV_OFFSET, u64::from(layer.composite.to_bits()));
+    let mut hash = mix_hash(seed_hash(), u64::from(layer.composite.to_bits()));
     let [translate_x, translate_y] = palette.transform(layer.transform);
-    hash = mix(hash, u64::from(translate_x.to_bits()));
-    hash = mix(hash, u64::from(translate_y.to_bits()));
+    hash = mix_hash(hash, u64::from(translate_x.to_bits()));
+    hash = mix_hash(hash, u64::from(translate_y.to_bits()));
     let clip = palette.clip(layer.clip);
     for value in clip.rect {
-        hash = mix(hash, u64::from(value.to_bits()));
+        hash = mix_hash(hash, u64::from(value.to_bits()));
     }
     for value in clip.corner_radius {
-        hash = mix(hash, u64::from(value.to_bits()));
+        hash = mix_hash(hash, u64::from(value.to_bits()));
     }
     for value in &clip.meta[..2] {
-        hash = mix(hash, u64::from(*value));
+        hash = mix_hash(hash, u64::from(*value));
     }
     hash
 }
@@ -196,6 +329,7 @@ pub(crate) struct LayerPlanEntry {
     pub layer: usize,
     pub target: LayerTargetKey,
     pub content: LayerContentKey,
+    pub cache: Option<CachedGroup>,
     pub depth: u8,
     pub parent: Option<usize>,
     pub first_op: usize,
@@ -231,7 +365,7 @@ impl LayerPlan {
             }
         }
         let mut first_op: Vec<Option<usize>> = vec![None; layers.len()];
-        let mut scroll_hashes: Vec<u64> = vec![FNV_OFFSET; layers.len()];
+        let mut scroll_hashes: Vec<u64> = vec![seed_hash(); layers.len()];
         for (position, op) in ops.iter().enumerate() {
             let slot = palette.layer_of(op.effect());
             if slot == 0 {
@@ -246,9 +380,9 @@ impl LayerPlan {
                 .get(op.scroll() as usize)
                 .copied()
                 .unwrap_or([0.0, 0.0]);
-            let mut hash = mix(scroll_hashes[index], u64::from(op.scroll()));
-            hash = mix(hash, u64::from(offset[0].to_bits()));
-            scroll_hashes[index] = mix(hash, u64::from(offset[1].to_bits()));
+            let mut hash = mix_hash(scroll_hashes[index], u64::from(op.scroll()));
+            hash = mix_hash(hash, u64::from(offset[0].to_bits()));
+            scroll_hashes[index] = mix_hash(hash, u64::from(offset[1].to_bits()));
             let mut cursor = layers[index].parent;
             let mut depth = 0u8;
             while cursor != 0 && depth < crate::render::chain::MAX_CHAIN_DEPTH {
@@ -306,11 +440,24 @@ impl LayerPlan {
             if !participating[index] {
                 continue;
             }
+            let target = LayerTargetKey::of(layer.target, layer_slot(layer))?;
+            let cache_key = layer.cache.then(|| {
+                CacheKey::new(
+                    layer.structure_epoch,
+                    layer.content_epoch,
+                    scale_bucket(palette.transform_scale(layer.transform)),
+                    palette.clip_chain_hash(layer.clip),
+                    dpr.to_bits(),
+                    layer.target.format(),
+                )
+            });
             entry_of[index] = Some(entries.len());
             entries.push(LayerPlanEntry {
                 layer: index,
-                target: LayerTargetKey::of(layer.target, layer_slot(layer))?,
-                content: LayerContentKey::of(layer, dpr, scroll_hashes[index]),
+                target,
+                content: LayerContentKey::of(layer, dpr, scroll_hashes[index])
+                    .with_cache(cache_key),
+                cache: cache_key.map(|key| CachedGroup::new(layer.effect, target, key)),
                 depth: layer.depth,
                 parent: None,
                 first_op: first_op[index]?,
@@ -377,8 +524,11 @@ impl LayerPlan {
             .filter_map(|index| self.entries.get(*index))
     }
 
-    pub(crate) fn targets(&self) -> impl Iterator<Item = LayerTargetKey> + '_ {
-        self.entries.iter().map(|entry| entry.target)
+    pub(crate) fn wanted(&self) -> impl Iterator<Item = WantedTarget> + '_ {
+        self.entries.iter().map(|entry| WantedTarget {
+            key: entry.target,
+            cache: entry.cache,
+        })
     }
 
     pub(crate) fn needs_full_damage(&self, targets: &impl LayerContentState) -> bool {
@@ -512,11 +662,12 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerFormat, LayerPassPlan, LayerPlan,
-        LayerPoolPlan, LayerTargetKey, LayerTargetPool, layer_slot,
+        CACHE_GROUP_BUDGET_BYTES, CacheKey, CachedGroup, LAYER_POOL_BUDGET_BYTES,
+        LAYER_POOL_MAX_TARGETS, LayerFormat, LayerPassPlan, LayerPlan, LayerPoolPlan,
+        LayerTargetKey, LayerTargetPool, WantedTarget, layer_slot,
     };
     use crate::{
-        math::{DevicePixelRatio, DeviceRect, LogicalRect, dp, px},
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
         paint::{instance::FrameOp, scene::ChunkId},
         render::{
             chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
@@ -538,6 +689,8 @@ mod tests {
             bounds: target.logical_rect(),
             origin: [0.0, 0.0],
             content_epoch: 0,
+            structure_epoch: 0,
+            cache: false,
             complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk: ChunkId::for_test(0, 1),
@@ -577,10 +730,12 @@ mod tests {
         )
     }
 
-    fn keys(layers: &[LayerOp]) -> Vec<LayerTargetKey> {
+    fn keys(layers: &[LayerOp]) -> Vec<WantedTarget> {
         layers
             .iter()
-            .filter_map(|layer| LayerTargetKey::of(layer.target, layer_slot(layer)))
+            .filter_map(|layer| {
+                LayerTargetKey::of(layer.target, layer_slot(layer)).map(WantedTarget::plain)
+            })
             .collect()
     }
 
@@ -701,7 +856,7 @@ mod tests {
         second.effect = EffectId::new(1, 1);
         let palette = Palettes::for_test(&[0.5, 0.5], &[1, 2]);
         let plan = plan_of(&[first, second], &palette, &[instances(0), instances(1)]);
-        let pool_plan = pool.plan_frame(&plan.targets().collect::<Vec<_>>());
+        let pool_plan = pool.plan_frame(&plan.wanted().collect::<Vec<_>>());
         assert!(
             !LayerPassPlan::evaluate(&pool_plan).enabled,
             "超预算必须整图回退（不半启用）"
@@ -809,7 +964,7 @@ mod tests {
             "根层合成位置 = 该层首个 op 在流里的位置"
         );
         let mut pool = LayerTargetPool::default();
-        let pool_plan = pool.plan_frame(&plan.targets().collect::<Vec<_>>());
+        let pool_plan = pool.plan_frame(&plan.wanted().collect::<Vec<_>>());
         assert!(
             LayerPassPlan::evaluate(&pool_plan).enabled,
             "跳过的 α=0 层不得让 pass 整体 blocked"
@@ -975,5 +1130,336 @@ mod tests {
         assert_eq!(plan.create.len(), 1);
         assert_eq!(plan.create[0].physical(), [4096, 4096]);
         assert!(plan.over_budget);
+    }
+
+    fn cache_palette(
+        alpha: f32,
+        scale: f32,
+        translate: LogicalPoint,
+        clip: LogicalRect,
+    ) -> (Palettes, TransformId, ClipId, EffectId) {
+        use crate::render::chain::{
+            ClipNode, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_LAYER_PASS, EffectNode, TransformNode,
+        };
+
+        let mut store = crate::render::chain::ChainStore::new();
+        let parent = store.alloc_effect(EffectNode::new(EffectId::NONE, alpha, 0));
+        let parent_chain = store.extend_chain(
+            ChainId::NONE,
+            crate::render::chain::ChainOwn {
+                effect: Some(parent),
+                ..crate::render::chain::ChainOwn::default()
+            },
+        );
+        let effect = store.alloc_effect(EffectNode::new(
+            parent,
+            1.0,
+            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
+        ));
+        let chain = store.extend_chain(
+            parent_chain,
+            crate::render::chain::ChainOwn {
+                effect: Some(effect),
+                transform: Some(TransformNode {
+                    parent: TransformId::NONE,
+                    translate,
+                    scale,
+                    base: LogicalPoint::ZERO,
+                }),
+                clip: Some(ClipNode {
+                    parent: ClipId::NONE,
+                    rect: clip,
+                    corner_radius: [0.0; 4],
+                    flags: 0,
+                }),
+                ..crate::render::chain::ChainOwn::default()
+            },
+        );
+        let value = *store.chain_value(chain).expect("chain");
+        store.set_effect_layer(
+            effect,
+            crate::render::chain::Channel::Layer,
+            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
+            LayerTarget::bucket(clip, DevicePixelRatio::ONE),
+        );
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let palette = (*store.palette_payload()).clone();
+        (
+            palette,
+            value.transform,
+            value.clip,
+            store.chain_effect(chain),
+        )
+    }
+
+    fn cache_layer(
+        effect: EffectId,
+        transform: TransformId,
+        clip: ClipId,
+        target: LayerTarget,
+    ) -> LayerOp {
+        let mut layer = op(target, 1.0, 0, 0);
+        layer.effect = effect;
+        layer.transform = transform;
+        layer.clip = clip;
+        layer.cache = true;
+        layer
+    }
+
+    fn cache_plan(layer: &LayerOp, palette: &Palettes, dpr: f32) -> LayerPlan {
+        let ops = [instances(layer.effect.index())];
+        LayerPlan::new(std::slice::from_ref(layer), palette, &ops, &[], dpr).expect("缓存组层图")
+    }
+
+    #[test]
+    fn a_cache_group_key_pins_structure_content_scale_clip_and_dpr() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, 1.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        let base = cache_plan(&layer, &palette, 1.0);
+        let key = base.entry(0).expect("entry").cache.expect("缓存键").key;
+        assert_eq!(
+            key,
+            cache_plan(&layer, &palette, 1.0)
+                .entry(0)
+                .expect("entry")
+                .cache
+                .expect("缓存键")
+                .key
+        );
+
+        let mut content = layer.clone();
+        content.content_epoch = content.content_epoch.wrapping_add(1);
+        assert_ne!(
+            cache_plan(&content, &palette, 1.0)
+                .entry(0)
+                .expect("entry")
+                .cache
+                .expect("缓存键")
+                .key,
+            key,
+            "内容版本变必须换缓存键"
+        );
+        let mut structure = layer.clone();
+        structure.structure_epoch = structure.structure_epoch.wrapping_add(1);
+        assert_ne!(
+            cache_plan(&structure, &palette, 1.0)
+                .entry(0)
+                .expect("entry")
+                .cache
+                .expect("缓存键")
+                .key,
+            key,
+            "结构版本变必须换缓存键"
+        );
+        assert_ne!(
+            cache_plan(&layer, &palette, 2.0)
+                .entry(0)
+                .expect("entry")
+                .cache
+                .expect("缓存键")
+                .key,
+            key,
+            "DPR 变化必须换缓存键"
+        );
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) =
+            cache_palette(1.0, 2.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let scaled_layer = cache_layer(
+            scaled_effect,
+            scaled_transform,
+            scaled_clip,
+            bucket(64.0, 0.0),
+        );
+        assert_ne!(
+            cache_plan(&scaled_layer, &scaled, 1.0)
+                .entry(0)
+                .expect("entry")
+                .cache
+                .expect("缓存键")
+                .key
+                .scale_bucket(),
+            key.scale_bucket(),
+            "累计缩放跨桶必须换缓存键"
+        );
+        let narrowed = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(64.0));
+        let (clipped, clipped_transform, clipped_clip, clipped_effect) =
+            cache_palette(1.0, 1.0, LogicalPoint::new(px(0.0), px(0.0)), narrowed);
+        let clipped_layer = cache_layer(
+            clipped_effect,
+            clipped_transform,
+            clipped_clip,
+            bucket(64.0, 0.0),
+        );
+        assert_ne!(
+            cache_plan(&clipped_layer, &clipped, 1.0)
+                .entry(0)
+                .expect("entry")
+                .cache
+                .expect("缓存键")
+                .key
+                .clip_hash(),
+            key.clip_hash(),
+            "祖先 clip 值变必须换缓存键"
+        );
+    }
+
+    #[test]
+    fn a_parent_alpha_or_translate_change_keeps_the_cache_content_key() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, 1.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        let before = cache_plan(&layer, &palette, 1.0);
+        let before_content = before.entry(0).expect("entry").content;
+
+        let (alpha_palette, alpha_transform, alpha_clip, alpha_effect) =
+            cache_palette(0.5, 1.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let alpha_layer = cache_layer(alpha_effect, alpha_transform, alpha_clip, bucket(64.0, 0.0));
+        assert_eq!(
+            cache_plan(&alpha_layer, &alpha_palette, 1.0)
+                .entry(0)
+                .expect("entry")
+                .content,
+            before_content,
+            "父级 α 只进合成，不得让缓存位图失效"
+        );
+        let (moved, moved_transform, moved_clip, moved_effect) =
+            cache_palette(1.0, 1.0, LogicalPoint::new(px(100.0), px(50.0)), rect);
+        let moved_layer = cache_layer(moved_effect, moved_transform, moved_clip, bucket(64.0, 0.0));
+        assert_eq!(
+            cache_plan(&moved_layer, &moved, 1.0)
+                .entry(0)
+                .expect("entry")
+                .content,
+            before_content,
+            "父级平移只进合成 quad，不得让缓存位图失效"
+        );
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) =
+            cache_palette(1.0, 2.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let scaled_layer = cache_layer(
+            scaled_effect,
+            scaled_transform,
+            scaled_clip,
+            bucket(64.0, 0.0),
+        );
+        assert_ne!(
+            cache_plan(&scaled_layer, &scaled, 1.0)
+                .entry(0)
+                .expect("entry")
+                .content,
+            before_content,
+            "累计缩放跨桶必须让缓存位图按新桶重画"
+        );
+    }
+
+    fn physical_target(width: f32, height: f32) -> LayerTarget {
+        LayerTarget::bucket(
+            LogicalRect::new(px(0.0), px(0.0), px(width), px(height)),
+            DevicePixelRatio::ONE,
+        )
+    }
+
+    fn cache_wanted(index: u32) -> WantedTarget {
+        let target = physical_target(1024.0, 1024.0);
+        let key = LayerTargetKey::of(target, index).expect("target");
+        WantedTarget {
+            key,
+            cache: Some(CachedGroup::new(
+                EffectId::new(index, 1),
+                key,
+                CacheKey::new(1, 1, 0, 0, 1.0f32.to_bits(), LayerFormat::Bgra8),
+            )),
+        }
+    }
+
+    #[test]
+    fn the_cache_pool_enforces_the_32mb_sub_budget_and_demotes_the_excess() {
+        let mut pool = LayerTargetPool::default();
+        let eight: Vec<WantedTarget> = (0..8).map(cache_wanted).collect();
+        let plan = pool.plan_frame(&eight);
+        assert!(plan.create.len() == 8 && !plan.over_budget);
+        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
+        assert_eq!(pool.memory_report().cache_bytes, CACHE_GROUP_BUDGET_BYTES);
+        assert_eq!(pool.memory_report().layer_bytes, 0);
+
+        let mut over = eight.clone();
+        over.push(cache_wanted(8));
+        let plan = pool.plan_frame(&over);
+        assert_eq!(plan.create.len(), 1, "第 9 个缓存组不得再进缓存子预算");
+        assert!(!plan.over_budget);
+        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
+        assert_eq!(
+            pool.memory_report().layer_bytes,
+            4 * 1024 * 1024,
+            "超出缓存子预算的组必须退化为普通层目标（仍可渲染）"
+        );
+        assert_eq!(pool.memory_report().total_bytes, 36 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_cache_pool_retains_idle_cache_targets_and_evicts_the_lru_one_under_pressure() {
+        let mut pool = LayerTargetPool::default();
+        let first = cache_wanted(0);
+        let second = cache_wanted(1);
+        let third = cache_wanted(2);
+        let _ = pool.plan_frame(&[first, second, third]);
+        assert_eq!(pool.cached_bytes(), 12 * 1024 * 1024);
+
+        let plan = pool.plan_frame(&[first, second, third]);
+        assert!(plan.create.is_empty() && plan.evict.is_empty());
+        assert_eq!(plan.cache_evictions, 0);
+
+        let plan = pool.plan_frame(&[third]);
+        assert_eq!(
+            plan.evict.len(),
+            0,
+            "不再绘制的缓存组必须保留位图（缓存不是每帧分配）"
+        );
+        assert_eq!(pool.cached_bytes(), 12 * 1024 * 1024);
+
+        let mut fresh: Vec<WantedTarget> = (10..18).map(cache_wanted).collect();
+        fresh.push(third);
+        let plan = pool.plan_frame(&fresh);
+        assert_eq!(
+            plan.cache_evictions, 2,
+            "新缓存组需要空间时必须先淘汰最久未用的空闲缓存组"
+        );
+        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
+        let cached = pool.cached_effects();
+        assert!(cached.contains(&10), "最新的缓存组必须留在缓存里");
+        assert!(!cached.contains(&0), "最久未用的缓存组必须被淘汰");
+
+        let plan = pool.plan_frame(&fresh);
+        assert_eq!(plan.cache_evictions, 0);
+        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn a_plain_layer_target_evicts_idle_cache_targets_to_stay_inside_the_target_cap() {
+        let mut pool = LayerTargetPool::default();
+        let cache: Vec<WantedTarget> = (0..8).map(cache_wanted).collect();
+        let _ = pool.plan_frame(&cache);
+        assert_eq!(pool.cached_bytes(), 32 * 1024 * 1024);
+        let small = physical_target(64.0, 64.0);
+        let plain: Vec<WantedTarget> = (0..9)
+            .map(|index| {
+                let key = LayerTargetKey::of(small, 20 + index).expect("target");
+                WantedTarget::plain(key)
+            })
+            .collect();
+        let plan = pool.plan_frame(&plain);
+        assert_eq!(
+            plan.cache_evictions, 1,
+            "目标数上限 16 时普通层必须挤掉一个空闲缓存组，而不是整图回退"
+        );
+        assert!(!plan.over_budget);
+        assert_eq!(pool.memory_report().layer_bytes, 9 * 64 * 64 * 4);
+        assert_eq!(pool.memory_report().cache_bytes, 28 * 1024 * 1024);
+        assert_eq!(
+            pool.memory_report().total_peak_bytes,
+            32 * 1024 * 1024,
+            "缓存峰值只统计缓存组子预算"
+        );
     }
 }

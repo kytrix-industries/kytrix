@@ -107,6 +107,8 @@ pub(crate) fn new() -> NodeTree {
         permutation_marks: Vec::new(),
         permutation_epoch: 0,
         scroll_slot_of: vec![0],
+        cache_modes: vec![crate::node::cache::CacheMode::None],
+        cache_invalidations: 0,
         structure_epoch: 0,
         painted_structure_epoch: 0,
         scroll_reg_epoch: 0,
@@ -375,6 +377,8 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if tree.scroll_slot_of.len() < len {
         tree.scroll_slot_of.resize(len, 0);
+        tree.cache_modes
+            .resize(len, crate::node::cache::CacheMode::None);
     }
     if tree.render_slots.len() < len {
         tree.render_slots
@@ -433,6 +437,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
         *slot = 0;
+    }
+    if let Some(slot) = tree.cache_modes.get_mut(index) {
+        *slot = crate::node::cache::CacheMode::None;
     }
     if let Some(slot) = tree.render_slots.get_mut(index) {
         let chain = slot.chain;

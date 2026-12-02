@@ -8,8 +8,13 @@ use crate::{
     render::chain::{ChainStore, ClipId, EffectId, TransformId},
 };
 
+mod cache;
 mod plan;
 
+pub(crate) use cache::{
+    CACHE_GROUP_BUDGET_BYTES, CacheFrameStats, CacheKey, CachedGroup, PoolMemoryReport, mix_hash,
+    scale_bucket, seed_hash,
+};
 pub(crate) use plan::{
     DrawScope, DrawView, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerContentKey,
     LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
@@ -142,6 +147,8 @@ pub(crate) struct LayerOp {
     pub bounds: LogicalRect,
     pub origin: [f32; 2],
     pub content_epoch: u32,
+    pub structure_epoch: u32,
+    pub cache: bool,
     pub complete: bool,
     pub content: SmallVec<[LayerContent; 4]>,
 }
@@ -174,6 +181,8 @@ pub(crate) struct LayerAudit {
     pub alpha_out_of_range: usize,
     pub empty_targets: usize,
     pub target_bytes: u64,
+    pub cache_layers: usize,
+    pub cache_target_bytes: u64,
 }
 
 pub(crate) fn audit(layers: &[LayerOp], chunks: &ChunkStore) -> LayerAudit {
@@ -196,6 +205,12 @@ pub(crate) fn audit(layers: &[LayerOp], chunks: &ChunkStore) -> LayerAudit {
         audit.target_bytes = audit
             .target_bytes
             .saturating_add(layer.target.physical_bytes());
+        if layer.cache {
+            audit.cache_layers = audit.cache_layers.saturating_add(1);
+            audit.cache_target_bytes = audit
+                .cache_target_bytes
+                .saturating_add(layer.target.physical_bytes());
+        }
     }
     audit
 }
@@ -270,6 +285,10 @@ impl LayerTable {
         self.ops.is_empty()
     }
 
+    pub(crate) fn has_cache_groups(&self) -> bool {
+        self.ops.iter().any(|op| op.cache)
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn published(&self) -> Arc<[LayerOp]> {
         Arc::clone(&self.published)
@@ -299,6 +318,9 @@ impl LayerTable {
             op.content_epoch = chains
                 .effect_node(op.effect)
                 .map_or(op.content_epoch, |node| node.content_epoch);
+            op.structure_epoch = chains
+                .effect_node(op.effect)
+                .map_or(op.structure_epoch, |node| node.structure_epoch);
         }
     }
 
@@ -407,6 +429,8 @@ mod tests {
             bounds: bounds(),
             origin: [0.0, 0.0],
             content_epoch: 0,
+            structure_epoch: 0,
+            cache: false,
             complete: true,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk,
@@ -556,6 +580,8 @@ mod tests {
                 alpha_out_of_range: 0,
                 empty_targets: 0,
                 target_bytes: op.target.physical_bytes(),
+                cache_layers: 0,
+                cache_target_bytes: 0,
             }
         );
     }

@@ -1197,6 +1197,11 @@ impl Window {
     pub fn window_resources(&self) -> WindowResourceReport {
         resources::submit_state(self)
     }
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[must_use]
+    pub fn layer_pool_report(&self) -> Option<crate::window::resources::LayerPoolReport> {
+        resources::window_layer_pool_report(self)
+    }
     pub(crate) fn resources_estimate_bytes(&self) -> u64 {
         self.resources.estimate_bytes()
     }

@@ -1383,6 +1383,8 @@ mod tests {
             bounds,
             origin: [0.0, 0.0],
             content_epoch: 0,
+            structure_epoch: 0,
+            cache: false,
             complete: true,
             content,
         }

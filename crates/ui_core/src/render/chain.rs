@@ -19,6 +19,8 @@ pub(crate) const EFFECT_FLAG_LAYER_PASS: u8 = 1 << 1;
 
 pub(crate) const EFFECT_FLAG_PALETTE_SUBTREE: u8 = 1 << 2;
 
+pub(crate) const EFFECT_FLAG_CACHE_GROUP: u8 = 1 << 3;
+
 const NONE: u32 = u32::MAX;
 
 macro_rules! chain_id {
@@ -112,6 +114,7 @@ pub(crate) struct EffectNode {
     pub content_bounds_local: LogicalRect,
     pub target: LayerTarget,
     pub content_epoch: u32,
+    pub structure_epoch: u32,
     pub op_count: u16,
     pub subtree_op_count: u16,
 }
@@ -126,6 +129,7 @@ impl EffectNode {
             content_bounds_local: LogicalRect::default(),
             target: LayerTarget::NONE,
             content_epoch: 0,
+            structure_epoch: 0,
             op_count: 0,
             subtree_op_count: 0,
         }
@@ -142,6 +146,10 @@ impl EffectNode {
 
     pub(crate) const fn palette_subtree(self) -> bool {
         self.flags & EFFECT_FLAG_PALETTE_SUBTREE != 0
+    }
+
+    pub(crate) const fn cache_group(self) -> bool {
+        self.flags & EFFECT_FLAG_CACHE_GROUP != 0
     }
 }
 
@@ -334,6 +342,42 @@ impl Palettes {
             return None;
         }
         self.clip_nodes.get(index).copied()
+    }
+
+    pub(crate) fn clip_chain_hash(&self, id: ClipId) -> u64 {
+        use crate::render::layer::{mix_hash, seed_hash};
+        let mut hash = seed_hash();
+        let mut cursor = id;
+        let mut depth = 0u8;
+        while depth < MAX_CHAIN_DEPTH {
+            let Some(node) = self.clip_node(cursor) else {
+                break;
+            };
+            for value in [
+                node.rect.origin.x.value(),
+                node.rect.origin.y.value(),
+                node.rect.size.width.value(),
+                node.rect.size.height.value(),
+            ] {
+                hash = mix_hash(hash, u64::from(value.to_bits()));
+            }
+            for value in node.corner_radius {
+                hash = mix_hash(hash, u64::from(value.to_bits()));
+            }
+            hash = mix_hash(hash, u64::from(node.flags));
+            cursor = node.parent;
+            depth = depth.saturating_add(1);
+        }
+        hash
+    }
+
+    pub(crate) fn transform_scale(&self, id: TransformId) -> f32 {
+        if id.is_none() {
+            return 1.0;
+        }
+        self.device_transforms
+            .get(id.index() as usize + 1)
+            .map_or(1.0, |transform| transform[2])
     }
 
     pub(crate) fn chain(&self, id: ChainId) -> Option<Chain> {
@@ -838,6 +882,18 @@ impl ChainStore {
         true
     }
 
+    pub(crate) fn set_effect_parent(&mut self, id: EffectId, parent: EffectId) -> bool {
+        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
+            return false;
+        };
+        if effect.parent == parent {
+            return false;
+        }
+        effect.parent = parent;
+        self.dirty = true;
+        true
+    }
+
     pub(crate) fn effect_is_layer(&self, id: EffectId) -> bool {
         self.effect_node(id)
             .is_some_and(|node| node.channel.is_layer())
@@ -1010,6 +1066,9 @@ impl ChainStore {
             && effect.subtree_op_count == subtree_op_count
         {
             return false;
+        }
+        if effect.op_count != op_count || effect.subtree_op_count != subtree_op_count {
+            effect.structure_epoch = effect.structure_epoch.wrapping_add(1).max(1);
         }
         effect.content_bounds_local = bounds;
         effect.op_count = op_count;
@@ -1582,8 +1641,9 @@ mod tests {
 
     use super::{
         CLIP_FLAG_ROUNDED, Chain, ChainId, ChainOwn, ChainStore, Channel, ClipId, ClipItem,
-        ClipNode, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS, EffectAlpha, EffectId,
-        EffectNode, MAX_CLIP_DEPTH, PaletteDelta, ScrollId, ScrollSlot, TransformId, TransformNode,
+        ClipNode, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS,
+        EffectAlpha, EffectId, EffectNode, MAX_CLIP_DEPTH, PaletteDelta, ScrollId, ScrollSlot,
+        TransformId, TransformNode,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
@@ -1643,7 +1703,126 @@ mod tests {
         assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
         assert_eq!(core::mem::size_of::<ClipItem>(), 48);
         assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
-        assert_eq!(core::mem::size_of::<EffectNode>(), 64);
+        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
+    }
+
+    #[test]
+    fn a_cache_group_flag_and_structure_epoch_track_the_content_shape() {
+        let mut store = ChainStore::new();
+        let group = store.alloc_effect(EffectNode::new(
+            EffectId::NONE,
+            1.0,
+            EFFECT_FLAG_CACHE_GROUP,
+        ));
+        assert!(store.effect_node(group).expect("effect").cache_group());
+        assert_eq!(store.effect_node(group).expect("effect").structure_epoch, 0);
+        let bounds = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0));
+        assert!(store.set_effect_content(group, bounds, 2, 3));
+        let node = *store.effect_node(group).expect("effect");
+        assert_eq!(node.structure_epoch, 1);
+        assert_eq!(node.content_epoch, 1);
+        assert!(
+            !store.set_effect_content(group, bounds, 2, 3),
+            "内容不变不发布"
+        );
+        let wider = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(30.0));
+        assert!(store.set_effect_content(group, wider, 2, 3));
+        let node = *store.effect_node(group).expect("effect");
+        assert_eq!(node.structure_epoch, 1, "只有包围盒变不算结构变化");
+        assert_eq!(node.content_epoch, 2);
+        assert!(store.set_effect_content(group, wider, 4, 3));
+        let node = *store.effect_node(group).expect("effect");
+        assert_eq!(node.structure_epoch, 2, "图元数变必须递增结构版本");
+        assert_eq!(node.content_epoch, 3);
+    }
+
+    #[test]
+    fn the_cache_clip_hash_folds_the_whole_ancestor_chain() {
+        let mut store = ChainStore::new();
+        let outer = clip_chain(
+            &mut store,
+            LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)),
+            [0.0; 4],
+        );
+        let outer_clip = store.chain_value(outer).expect("chain").clip;
+        let inner = store.extend_chain(
+            outer,
+            ChainOwn {
+                clip: Some(rect_clip(
+                    outer_clip,
+                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
+                    [2.0; 4],
+                )),
+                ..ChainOwn::default()
+            },
+        );
+        let inner_clip = store.chain_value(inner).expect("chain").clip;
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let palettes = store.palettes();
+        let inner_hash = palettes.clip_chain_hash(inner_clip);
+        assert_ne!(inner_hash, palettes.clip_chain_hash(outer_clip));
+        assert_ne!(inner_hash, palettes.clip_chain_hash(ClipId::NONE));
+
+        let mut other = ChainStore::new();
+        let outer = clip_chain(
+            &mut other,
+            LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)),
+            [0.0; 4],
+        );
+        let outer_clip = other.chain_value(outer).expect("chain").clip;
+        let inner = other.extend_chain(
+            outer,
+            ChainOwn {
+                clip: Some(rect_clip(
+                    outer_clip,
+                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
+                    [2.0; 4],
+                )),
+                ..ChainOwn::default()
+            },
+        );
+        let same_clip = other.chain_value(inner).expect("chain").clip;
+        other.rebuild_palettes(DevicePixelRatio::ONE);
+        assert_eq!(
+            other.palettes().clip_chain_hash(same_clip),
+            inner_hash,
+            "同一条祖先 clip 链必须得到同一个缓存键哈希"
+        );
+    }
+
+    #[test]
+    fn the_cache_transform_scale_accumulates_through_the_parent_chain() {
+        let mut store = ChainStore::new();
+        let parent = store.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                transform: Some(TransformNode {
+                    parent: TransformId::NONE,
+                    translate: LogicalPoint::ZERO,
+                    scale: 2.0,
+                    base: LogicalPoint::ZERO,
+                }),
+                ..ChainOwn::default()
+            },
+        );
+        let parent_transform = store.chain_value(parent).expect("chain").transform;
+        let child = store.extend_chain(
+            parent,
+            ChainOwn {
+                transform: Some(TransformNode {
+                    parent: parent_transform,
+                    translate: LogicalPoint::ZERO,
+                    scale: 1.5,
+                    base: LogicalPoint::ZERO,
+                }),
+                ..ChainOwn::default()
+            },
+        );
+        let child_transform = store.chain_value(child).expect("chain").transform;
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        assert_eq!(store.palettes().transform_scale(parent_transform), 2.0);
+        assert_eq!(store.palettes().transform_scale(child_transform), 3.0);
+        assert_eq!(store.palettes().transform_scale(TransformId::NONE), 1.0);
     }
 
     #[test]

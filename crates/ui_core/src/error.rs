@@ -251,6 +251,8 @@ pub enum EngineError {
 
     #[error("clipboard access failed: {detail}")]
     Clipboard { detail: SmolStr },
+    #[error("cache mode conflict for {node:?}: {detail}")]
+    CacheModeConflict { node: NodeId, detail: SmolStr },
     #[error("node {node:?} is not scrollable (make_scroll / Clip::Bounds required)")]
     NotScrollable { node: NodeId },
     #[error(

@@ -264,7 +264,7 @@ pub(crate) struct GpuRenderer {
     suboptimal_rebuilds: u32,
     last_rebuild_sequence: u64,
     rebuild_abandoned: bool,
-    #[cfg(feature = "perf-probe")]
+    #[cfg(any(test, feature = "perf-probe"))]
     observed_stats: RenderStats,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
@@ -369,7 +369,7 @@ impl GpuRenderer {
             suboptimal_rebuilds: 0,
             last_rebuild_sequence: 0,
             rebuild_abandoned: false,
-            #[cfg(feature = "perf-probe")]
+            #[cfg(any(test, feature = "perf-probe"))]
             observed_stats: RenderStats::default(),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
@@ -386,6 +386,11 @@ impl GpuRenderer {
 
     pub(crate) fn surface(&self) -> (u32, u32) {
         self.surface
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
+        self.layer_targets.pool_report()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -624,13 +629,17 @@ impl GpuRenderer {
         }
         #[cfg(not(feature = "perf-probe"))]
         {
+            #[cfg(test)]
+            {
+                self.observed_stats = stats;
+            }
             self.fresh = false;
             frame.presented();
             Ok(stats)
         }
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(any(test, feature = "perf-probe"))]
     pub(crate) fn observed_stats(&self) -> RenderStats {
         self.observed_stats
     }
@@ -855,6 +864,7 @@ impl GpuRenderer {
         );
         #[cfg(not(feature = "perf-probe"))]
         let _ = upload;
+        let cache_stats = self.layer_targets.frame_cache_stats();
         Ok((
             RenderStats {
                 draw_calls,
@@ -881,6 +891,10 @@ impl GpuRenderer {
                 #[cfg(feature = "perf-probe")]
                 glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
                 geometry_uploaded_bytes,
+                cache_hits: cache_stats.hits,
+                cache_misses: cache_stats.misses,
+                cache_content_draws: cache_stats.content_draws,
+                cache_evictions: cache_stats.evictions,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
                 #[cfg(feature = "perf-probe")]
@@ -2455,7 +2469,11 @@ fn draw_layer_contents(
         let needs_content =
             forced[entry.layer] || layer_targets.needs_content(entry.target, entry.content);
         if !needs_content {
-            layer_targets.note_content_reused();
+            if entry.cache.is_some() {
+                layer_targets.note_cache_hit();
+            } else {
+                layer_targets.note_content_reused();
+            }
             continue;
         }
         let layer = layers.get(entry.layer)?;
@@ -2581,6 +2599,10 @@ fn draw_layer_contents(
         unsafe { shared.raw().cmd_end_render_pass(command) };
         layer_targets.end_content(shared, command, entry.target);
         layer_targets.note_content_drawn(entry.target, entry.content);
+        if entry.cache.is_some() {
+            layer_targets.note_cache_miss();
+            layer_targets.note_cache_content_draw();
+        }
         if let Some(parent) = entry.parent {
             let parent_layer = plan.entry(parent)?.layer;
             forced[parent_layer] = true;

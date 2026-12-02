@@ -24,6 +24,8 @@ use objc2_quartz_core::{
 };
 use smol_str::{SmolStr, format_smolstr};
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::render::layer::PoolMemoryReport;
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::macos::readback::ReadbackImage;
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -203,6 +205,14 @@ impl Renderer {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
             RenderTarget::Window(window) => window.target_bytes(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
+            RenderTarget::Window(window) => window.layer_pool_report(),
         }
     }
 
@@ -577,6 +587,11 @@ impl WindowRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
+        self.shared.layer_pool_report()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -787,6 +802,8 @@ struct State {
     background: Option<[f32; 4]>,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: u64,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    layer_pool: Option<PoolMemoryReport>,
 }
 
 impl State {
@@ -807,6 +824,8 @@ impl State {
             background: None,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: 0,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            layer_pool: None,
         }
     }
 
@@ -994,6 +1013,16 @@ impl Shared {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.lock().target_bytes
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_layer_pool_report(&self, report: PoolMemoryReport) {
+        self.lock().layer_pool = Some(report);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
+        self.lock().layer_pool
     }
 
     fn alive(&self) -> bool {
@@ -1312,6 +1341,8 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
     let guard = PanicGuard::new(Arc::clone(&shared));
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     shared.note_target_bytes(renderer.gpu_target_bytes());
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_layer_pool_report(renderer.layer_pool_report());
     let mut feedback = FeedbackQueue::new();
     let mut surface = SurfaceMismatch::new();
     let mut frontier: Option<FrameIndex> = None;
@@ -1330,6 +1361,8 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
         }
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_layer_pool_report(renderer.layer_pool_report());
         let flow = with_frame_pool(|| {
             frame_tick(
                 &mut renderer,

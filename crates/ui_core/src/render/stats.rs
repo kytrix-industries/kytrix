@@ -40,6 +40,10 @@ pub(crate) struct RenderStats {
     #[cfg(feature = "perf-probe")]
     pub glyph_quad_bytes_uploaded: usize,
     pub geometry_uploaded_bytes: usize,
+    pub cache_hits: u32,
+    pub cache_misses: u32,
+    pub cache_content_draws: u32,
+    pub cache_evictions: u32,
     #[cfg(feature = "perf-probe")]
     pub clip_ops: u32,
     #[cfg(feature = "perf-probe")]

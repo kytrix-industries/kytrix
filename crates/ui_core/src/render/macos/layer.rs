@@ -7,8 +7,8 @@ use crate::{
     error::EngineError,
     render::{
         layer::{
-            LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerContentState, LayerFormat, LayerPassPlan,
-            LayerPlan, LayerTargetKey, LayerTargetPool,
+            CacheFrameStats, LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerContentState,
+            LayerFormat, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
         },
         macos::{
             device::{Device, GpuObject, init_error},
@@ -21,6 +21,7 @@ use crate::{
 pub(crate) struct LayerTargets {
     resident: Vec<LayerResident>,
     pool: LayerTargetPool,
+    cache_frame: CacheFrameStats,
     active: bool,
 }
 
@@ -52,12 +53,37 @@ impl LayerTargets {
         Self {
             resident: Vec::with_capacity(LAYER_POOL_MAX_TARGETS),
             pool: LayerTargetPool::default(),
+            cache_frame: CacheFrameStats::default(),
             active: false,
         }
     }
 
     pub(crate) const fn active(&self) -> bool {
         self.active
+    }
+    pub(crate) fn frame_cache_stats(&self) -> CacheFrameStats {
+        self.cache_frame
+    }
+
+    pub(crate) fn note_cache_hit(&mut self) {
+        self.cache_frame.hits = self.cache_frame.hits.saturating_add(1);
+    }
+
+    pub(crate) fn note_cache_miss(&mut self) {
+        self.cache_frame.misses = self.cache_frame.misses.saturating_add(1);
+    }
+
+    pub(crate) fn note_cache_content_draw(&mut self) {
+        self.cache_frame.content_draws = self.cache_frame.content_draws.saturating_add(1);
+    }
+
+    pub(crate) fn note_cache_evictions(&mut self, evictions: u32) {
+        self.cache_frame.evictions = self.cache_frame.evictions.saturating_add(evictions);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn pool_report(&self) -> crate::render::layer::PoolMemoryReport {
+        self.pool.memory_report()
     }
 
     pub(crate) fn sync(
@@ -67,8 +93,10 @@ impl LayerTargets {
         signal: u64,
         plan: &LayerPlan,
     ) -> bool {
-        let wanted: Vec<LayerTargetKey> = plan.targets().collect();
+        self.cache_frame = CacheFrameStats::default();
+        let wanted = plan.wanted().collect::<Vec<_>>();
         let pool_plan = self.pool.plan_frame(&wanted);
+        self.note_cache_evictions(pool_plan.cache_evictions);
         if !LayerPassPlan::evaluate(&pool_plan).enabled {
             self.release_all(queue, signal);
             return false;

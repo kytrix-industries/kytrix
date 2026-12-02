@@ -705,6 +705,7 @@ pub(super) fn record(
     #[cfg(not(feature = "perf-probe"))]
     let _ = upload;
 
+    let cache_stats = recorder.layer_targets.frame_cache_stats();
     let stats = RenderStats {
         draw_calls,
         instances: payload.drawn_instances() + payload.drawn_runs(),
@@ -730,6 +731,10 @@ pub(super) fn record(
         #[cfg(feature = "perf-probe")]
         glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
         geometry_uploaded_bytes,
+        cache_hits: cache_stats.hits,
+        cache_misses: cache_stats.misses,
+        cache_content_draws: cache_stats.content_draws,
+        cache_evictions: cache_stats.evictions,
         #[cfg(feature = "perf-probe")]
         clip_ops: upload.clips,
         #[cfg(feature = "perf-probe")]
@@ -1270,7 +1275,11 @@ pub(super) fn draw_layer_contents(
                 .layer_targets
                 .needs_content(entry.target, entry.content);
         if !needs_content {
-            pass.layer_targets.note_content_reused();
+            if entry.cache.is_some() {
+                pass.layer_targets.note_cache_hit();
+            } else {
+                pass.layer_targets.note_content_reused();
+            }
             continue;
         }
         let layer = layers.get(entry.layer)?;
@@ -1376,6 +1385,10 @@ pub(super) fn draw_layer_contents(
         }
         pass.layer_targets
             .note_content_drawn(entry.target, entry.content);
+        if entry.cache.is_some() {
+            pass.layer_targets.note_cache_miss();
+            pass.layer_targets.note_cache_content_draw();
+        }
         if let Some(parent) = entry.parent {
             let parent_layer = plan.entry(parent)?.layer;
             forced[parent_layer] = true;

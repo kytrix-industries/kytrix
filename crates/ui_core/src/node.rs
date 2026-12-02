@@ -1,4 +1,5 @@
 pub mod builder;
+pub mod cache;
 pub mod dependency;
 pub mod dirty;
 pub mod id;

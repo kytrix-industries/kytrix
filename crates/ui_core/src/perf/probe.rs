@@ -296,6 +296,27 @@ pub(crate) fn note_effect_work(updates: usize, repaints: usize) {
     });
 }
 
+pub(crate) fn note_cache_invalidations(count: usize) {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    PROBE.with(|probe| {
+        let Ok(mut probe) = probe.try_borrow_mut() else {
+            return;
+        };
+        if !probe.open {
+            return;
+        }
+        let profile = &mut probe.profile;
+        if count > 0 {
+            profile.cache_invalidations = Some(
+                profile
+                    .cache_invalidations
+                    .unwrap_or(0)
+                    .saturating_add(count),
+            );
+        }
+    });
+}
+
 pub(crate) fn note_paint_counts(scanned: usize, emitted: usize) {
     let scanned = u32::try_from(scanned).unwrap_or(u32::MAX);
     let emitted = u32::try_from(emitted).unwrap_or(u32::MAX);
@@ -566,6 +587,8 @@ pub(crate) fn apply_observation(
     profile.geometry_uploaded_bytes =
         Some(u64::try_from(stats.geometry_uploaded_bytes).unwrap_or(u64::MAX));
     profile.clip_ops = Some(stats.clip_ops);
+    profile.cache_hits = Some(stats.cache_hits);
+    profile.cache_misses = Some(stats.cache_misses);
     profile.damage_rects = stats.damage_rects;
     profile.copy_rects = stats.copy_rects;
     profile.blit_bytes = stats.blit_bytes;
@@ -1219,6 +1242,10 @@ mod tests {
                 glyph_quad_bytes_uploaded: 960,
                 instance_bytes_uploaded: 1_280,
                 geometry_uploaded_bytes: 256,
+                cache_hits: 0,
+                cache_misses: 0,
+                cache_content_draws: 0,
+                cache_evictions: 0,
                 clip_ops: 2,
                 rounded_draws: 0,
                 shadow_draws: 0,
@@ -1356,6 +1383,10 @@ mod tests {
             glyph_quad_bytes_uploaded: 960,
             instance_bytes_uploaded: 1_280,
             geometry_uploaded_bytes: 256,
+            cache_hits: 0,
+            cache_misses: 0,
+            cache_content_draws: 0,
+            cache_evictions: 0,
             clip_ops: 2,
             rounded_draws: 0,
             shadow_draws: 0,

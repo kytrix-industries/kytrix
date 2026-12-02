@@ -1683,6 +1683,8 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         bounds,
         origin: [0.0, 0.0],
         content_epoch: 0,
+        structure_epoch: 0,
+        cache: false,
         complete: true,
         content: smallvec::SmallVec::from_vec(vec![crate::render::layer::LayerContent {
             chunk: crate::paint::scene::ChunkId::for_test(0, 1),
@@ -2058,6 +2060,8 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         bounds,
         origin: [0.0, 0.0],
         content_epoch: 0,
+        structure_epoch: 0,
+        cache: false,
         complete: true,
         content: chunks
             .iter()
@@ -2242,6 +2246,8 @@ fn production_layer(
         bounds,
         origin,
         content_epoch: epoch,
+        structure_epoch: 0,
+        cache: false,
         complete,
         content: chunks
             .iter()
@@ -2803,6 +2809,8 @@ fn nested_layer(
         bounds,
         origin,
         content_epoch: 0,
+        structure_epoch: 0,
+        cache: false,
         complete: true,
         content: chunks
             .iter()

@@ -196,6 +196,13 @@ impl PaintPass<'_> {
             paint_dirty(&mut context, dirty)?;
         }
         context.tree.chains_mut().rebuild_palettes(scale);
+        if !context.mode.is_full() && context.tree.has_cache_groups() {
+            let mut cache_dirty: Vec<NodeId> =
+                Vec::with_capacity(dirty.len().saturating_add(effect_work.len()));
+            cache_dirty.extend_from_slice(dirty);
+            cache_dirty.extend_from_slice(effect_work);
+            context.tree.invalidate_cache_groups(&cache_dirty);
+        }
         if context.mode.is_full() {
             let layers = build_layer_ops(&mut context);
             context.tree.layers_mut().replace(layers);
@@ -255,10 +262,13 @@ impl PaintPass<'_> {
         #[cfg(feature = "perf-probe")]
         crate::perf::note_paint_counts(visited, emitted);
         let effect_repaints = context.tree.take_effect_repaints();
+        let cache_invalidations = context.tree.take_cache_invalidations();
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_cache_invalidations(cache_invalidations);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_effect_work(effect_updates, effect_repaints);
         #[cfg(not(feature = "perf-probe"))]
-        let _ = (effect_updates, effect_repaints);
+        let _ = (effect_updates, effect_repaints, cache_invalidations);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_order_work(
             order_splices,
@@ -726,6 +736,8 @@ struct GroupFrame {
     overlap: bool,
     baked: bool,
     complete: bool,
+    cache: bool,
+    content_changed: bool,
 }
 
 struct LayerRecord {
@@ -738,6 +750,7 @@ struct LayerRecord {
     bounds: LogicalRect,
     origin: LogicalPoint,
     complete: bool,
+    cache: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -872,22 +885,32 @@ fn paint_node_emit(
         }
         hide_node_content(context, node, clip, total);
     }
+    let node = context.tree.id_of_slot(slot);
     let previous_chain = context
         .tree
         .render_slots
         .get(slot.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
-    let plain =
-        state.opacity == 1.0 && previous_chain == ChainId::NONE && input.chain == ChainId::NONE;
+    let cache = context.tree.cache_mode(node).is_bitmap();
+    let plain = state.opacity == 1.0
+        && previous_chain == ChainId::NONE
+        && input.chain == ChainId::NONE
+        && !cache;
     let mut group = false;
     let (chain, effect, palette, in_layer, alpha) = if plain {
         (ChainId::NONE, EffectId::NONE, false, false, 1.0)
     } else {
-        let node = context.tree.id_of_slot(slot);
         let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
         let palette_candidate = !input.in_layer && !state.needs_screen_bake;
-        let chain = resolve_chain(context, node, input.chain, alpha_local, palette_candidate);
+        let chain = resolve_chain(
+            context,
+            node,
+            input.chain,
+            alpha_local,
+            palette_candidate,
+            cache,
+        );
         let effect = context.tree.chains().chain_effect(chain);
         let (effect_alpha, palette) = context.effect_alpha(effect);
         let palette = palette && !state.needs_screen_bake;
@@ -899,7 +922,7 @@ fn paint_node_emit(
         } else {
             effect_alpha.content()
         };
-        group = alpha_local != 1.0 && context.mode.is_full();
+        group = (alpha_local != 1.0 || cache) && context.mode.is_full();
         (chain, effect, palette, in_layer, alpha)
     };
     let effect_index = if palette {
@@ -926,7 +949,7 @@ fn paint_node_emit(
             render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
         }
         if group {
-            start_group(context, effect, chain, total);
+            start_group(context, effect, chain, total, cache);
         }
         if state.needs_screen_bake {
             note_baked_group_content(context);
@@ -1220,12 +1243,14 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
         let palette_candidate = !input.in_layer && !state.needs_screen_bake;
+        let cache = context.tree.cache_mode(current).is_bitmap();
         let chunk_chain = resolve_chain(
             context,
             current,
             input.chain,
             alpha_local,
             palette_candidate,
+            cache,
         );
         input.in_layer |= context.tree.chains().chain_layer(chunk_chain);
         if let Some(own) = state.scroll {
@@ -1304,16 +1329,17 @@ fn resolve_chain(
     parent_chain: ChainId,
     alpha_local: f32,
     palette_candidate: bool,
+    cache: bool,
 ) -> ChainId {
     let previous = context
         .tree
         .render_slots
         .get(node.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
-    if alpha_local == 1.0 && previous == ChainId::NONE && parent_chain == ChainId::NONE {
+    if !cache && alpha_local == 1.0 && previous == ChainId::NONE && parent_chain == ChainId::NONE {
         return ChainId::NONE;
     }
-    if alpha_local == 1.0 && previous == parent_chain {
+    if !cache && alpha_local == 1.0 && previous == parent_chain {
         return parent_chain;
     }
     let mut reset_cache = false;
@@ -1321,21 +1347,56 @@ fn resolve_chain(
         let chains = context.tree.chains_mut();
         let parent_effect = chains.chain_effect(parent_chain);
         let existing = chains.chain_effect(previous);
-        let reuse = alpha_local != 1.0
-            && existing != EffectId::NONE
+        let existing_cache = existing != EffectId::NONE
+            && chains
+                .effect_node(existing)
+                .is_some_and(|effect| effect.cache_group());
+        let same_parent = existing != EffectId::NONE
             && chains
                 .effect_node(existing)
                 .is_some_and(|effect| effect.parent == parent_effect);
-        if reuse {
+        let reuse = if cache {
+            existing_cache
+        } else {
+            alpha_local != 1.0 && same_parent
+        };
+        if reuse && cache {
+            let parent_value = chains
+                .chain_value(parent_chain)
+                .copied()
+                .unwrap_or(crate::render::chain::Chain::IDENTITY);
+            chains.set_effect_parent(existing, parent_effect);
+            if let Some(effect) = chains.effect_node(existing) {
+                let flags = effect.flags;
+                let channel = effect.channel;
+                let target = effect.target;
+                chains.set_effect_layer(existing, channel, flags, target);
+            }
+            chains.set_effect_alpha(existing, alpha_local);
+            let chain = chains.intern_chain(crate::render::chain::Chain {
+                transform: parent_value.transform,
+                clip: parent_value.clip,
+                effect: existing,
+                scroll: parent_value.scroll,
+            });
+            reset_cache = true;
+            (chain, true)
+        } else if reuse {
             reset_cache = chains.set_effect_alpha(existing, alpha_local);
             (previous, false)
-        } else if alpha_local != 1.0 {
-            let flags = if palette_candidate {
+        } else if cache || alpha_local != 1.0 {
+            let layer_flags = if palette_candidate {
                 crate::render::chain::EFFECT_FLAG_LAYER_PASS
                     | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE
             } else {
                 0
             };
+            let flags = layer_flags
+                | if cache {
+                    crate::render::chain::EFFECT_FLAG_CACHE_GROUP
+                } else {
+                    0
+                };
             let effect = chains.alloc_effect(EffectNode::new(parent_effect, alpha_local, flags));
             reset_cache = true;
             let chain = chains.extend_chain(
@@ -1415,6 +1476,7 @@ fn start_group(
     effect: EffectId,
     chain: ChainId,
     origin: LogicalPoint,
+    cache: bool,
 ) {
     context.group_stack.push(GroupFrame {
         effect,
@@ -1428,7 +1490,15 @@ fn start_group(
         overlap: false,
         baked: false,
         complete: context.mode.is_full(),
+        cache,
+        content_changed: false,
     });
+}
+
+fn mark_group_content_changed(context: &mut PaintContext<'_>) {
+    for frame in context.group_stack.iter_mut() {
+        frame.content_changed = true;
+    }
 }
 
 fn note_baked_group_content(context: &mut PaintContext<'_>) {
@@ -1570,7 +1640,12 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     if frame.effect.is_none() || !frame.complete {
         return;
     }
-    let channel = judge_channel(&frame);
+    let cache = frame.cache && !frame.baked;
+    let channel = if cache {
+        Channel::Layer
+    } else {
+        judge_channel(&frame)
+    };
     let previous_flags = context
         .tree
         .chains()
@@ -1582,12 +1657,18 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     } else {
         0
     };
+    let cache_flag = if cache {
+        crate::render::chain::EFFECT_FLAG_CACHE_GROUP
+    } else {
+        0
+    };
     let flags = if frame.canvas {
         crate::render::chain::EFFECT_FLAG_HAS_CANVAS
     } else {
         0
     } | layer_pass
-        | palette_subtree;
+        | palette_subtree
+        | cache_flag;
     let composite = if channel.is_layer() {
         context.tree.chains().effect_alpha(frame.effect).composite()
     } else {
@@ -1605,8 +1686,13 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     if switched {
         context.effect_cache = None;
     }
+    if cache && frame.content_changed {
+        context.tree.chains_mut().bump_content_epoch(frame.effect);
+        context.tree.note_cache_invalidation();
+    }
     if channel.is_layer() {
-        let chain = context.tree.chains().chain_value(frame.chain).copied();
+        let chains = context.tree.chains();
+        let chain = chains.chain_value(frame.chain).copied();
         context.layer_records.push(LayerRecord {
             effect: frame.effect,
             base: frame.chain,
@@ -1617,6 +1703,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
             bounds: frame.bounds,
             origin: frame.origin,
             complete: !frame.baked,
+            cache,
         });
     }
     let Some(parent) = context.group_stack.last_mut() else {
@@ -1725,11 +1812,9 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
     }
     let mut ops = Vec::with_capacity(records.len());
     for (index, record) in records.into_iter().enumerate() {
-        let content_epoch = context
-            .tree
-            .chains()
-            .effect_node(record.effect)
-            .map_or(0, |node| node.content_epoch);
+        let effect = context.tree.chains().effect_node(record.effect).copied();
+        let content_epoch = effect.map_or(0, |node| node.content_epoch);
+        let structure_epoch = effect.map_or(0, |node| node.structure_epoch);
         ops.push(LayerOp {
             effect: record.effect,
             base: record.base,
@@ -1743,6 +1828,8 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             bounds: record.bounds,
             origin: [record.origin.x.value(), record.origin.y.value()],
             content_epoch,
+            structure_epoch,
+            cache: record.cache,
             complete: record.complete,
             content: std::mem::take(&mut content[index]),
         });
@@ -1979,6 +2066,21 @@ fn rebuild_chunk(
     effect: u32,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
+    let previous_chunk = existing.and_then(|id| {
+        context.tree.chunks.get(id).map(|chunk| {
+            let visual = context
+                .tree
+                .chains()
+                .chain_value(chunk.chain)
+                .copied()
+                .unwrap_or(crate::render::chain::Chain::IDENTITY);
+            (
+                (visual.transform, visual.clip, visual.scroll),
+                chunk.baked_alpha.to_bits(),
+                std::sync::Arc::clone(&chunk.payload),
+            )
+        })
+    });
     #[cfg(feature = "test-support")]
     let created = existing.is_none();
     let previous_content = painted_content(context.tree, node, context.scale);
@@ -2165,6 +2267,27 @@ fn rebuild_chunk(
         context.tree.set_baked_screen_bounds(node, bounds);
     }
 
+    let current_visual = context
+        .tree
+        .chains()
+        .chain_value(chain)
+        .copied()
+        .unwrap_or(crate::render::chain::Chain::IDENTITY);
+    let current_visual = (
+        current_visual.transform,
+        current_visual.clip,
+        current_visual.scroll,
+    );
+    let content_changed = previous_chunk.as_ref().is_none_or(
+        |(previous_visual, previous_alpha, previous_payload)| {
+            *previous_visual != current_visual
+                || *previous_alpha != alpha.to_bits()
+                || previous_payload.as_ref() != context.chunk_scratch.as_slice()
+        },
+    );
+    if content_changed {
+        mark_group_content_changed(context);
+    }
     let mut chunk = existing;
     if primitives == 0 {
         context.chunks_cleared += 1;
@@ -2433,6 +2556,7 @@ fn paint_geometry_node(
     chain: ChainId,
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
+    mark_group_content_changed(context);
     let snapshot = context.geometry.snapshot_arc(geometry_id);
     let desired = snapshot
         .as_ref()

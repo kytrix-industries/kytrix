@@ -2,6 +2,8 @@ mod a11y;
 mod animation;
 #[cfg(feature = "automation")]
 mod automation;
+#[cfg(test)]
+mod cache_tests;
 mod canvas_text;
 #[cfg(feature = "hud")]
 mod debug;
@@ -1046,6 +1048,67 @@ impl App {
         patch: crate::paint::style::StylePatch,
     ) -> Result<(), EngineError> {
         inherit::set_root_style(self, window, patch)
+    }
+
+    pub fn set_cache_mode(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        mode: crate::node::cache::CacheMode,
+    ) -> Result<(), EngineError> {
+        let state = self
+            .windows
+            .get(&window)
+            .ok_or(EngineError::UnknownWindow { window })?;
+        state.tree().get(node)?;
+        if mode.is_bitmap() {
+            let tree = state.tree();
+            let detail = if tree.subtree_has_scrolling_chunk(node) {
+                Some(smol_str::SmolStr::new_static(
+                    "a bitmap cache group cannot contain a scrolling chunk",
+                ))
+            } else if tree.subtree_has_screen_baked(node) {
+                Some(smol_str::SmolStr::new_static(
+                    "a bitmap cache group cannot contain screen-baked canvas or geometry content",
+                ))
+            } else {
+                self.animations
+                    .iter()
+                    .filter(|slot| slot.window == window)
+                    .find_map(|slot| match &slot.track {
+                        AnimationTrack::Node { node: target, .. }
+                            if *target == node || tree.is_ancestor(node, *target) =>
+                        {
+                            Some(smol_str::SmolStr::new_static(
+                                "a bitmap cache group cannot contain an animation target",
+                            ))
+                        }
+                        _ => None,
+                    })
+            };
+            if let Some(detail) = detail {
+                return Err(EngineError::CacheModeConflict { node, detail });
+            }
+        }
+        let changed = self
+            .windows
+            .get_mut(&window)
+            .is_some_and(|state| state.tree_mut().set_cache_mode(node, mode));
+        if changed {
+            self.request_repaint(window)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn cache_mode(
+        &self,
+        window: WindowId,
+        node: NodeId,
+    ) -> Option<crate::node::cache::CacheMode> {
+        self.windows
+            .get(&window)
+            .map(|state| state.tree().cache_mode(node))
     }
 
     #[must_use]

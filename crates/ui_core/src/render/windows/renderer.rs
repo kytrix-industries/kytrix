@@ -27,6 +27,8 @@ use windows::Win32::{
 #[cfg(feature = "test-support")]
 use crate::paint::instance::InstanceBuffer;
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::render::layer::PoolMemoryReport;
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 use crate::render::timer::FrameTimings;
 #[cfg(feature = "perf-probe")]
 use crate::render::timer::GpuTimings;
@@ -119,6 +121,14 @@ impl Renderer {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
             RenderTarget::Window(window) => window.target_bytes(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
+            RenderTarget::Window(window) => window.layer_pool_report(),
         }
     }
 
@@ -453,6 +463,8 @@ impl WindowRenderer {
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            layer_pool: Mutex::new(None),
             #[cfg(test)]
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
@@ -501,6 +513,11 @@ impl WindowRenderer {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.shared.target_bytes()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
+        self.shared.layer_pool_report()
     }
 
     fn presented_surface(&self) -> (u32, u32) {
@@ -653,6 +670,8 @@ struct Shared {
     ready: AtomicBool,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: AtomicU64,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    layer_pool: Mutex<Option<PoolMemoryReport>>,
     #[cfg(test)]
     notify_ui_calls: AtomicU64,
     flips: Mutex<VecDeque<(FrameIndex, PresentFlip)>>,
@@ -947,6 +966,18 @@ impl Shared {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.target_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_layer_pool_report(&self, report: PoolMemoryReport) {
+        if let Ok(mut slot) = self.layer_pool.lock() {
+            *slot = Some(report);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
+        self.layer_pool.lock().ok().and_then(|slot| *slot)
     }
 
     #[cfg(test)]
@@ -1245,6 +1276,8 @@ fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
     enter_gpu_thread();
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     shared.note_target_bytes(renderer.gpu_target_bytes());
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_layer_pool_report(renderer.layer_pool_report());
     let guard = PanicGuard::new(Arc::clone(&shared));
     let mut renderer = Some(renderer);
     let mut submitted = VecDeque::with_capacity(MAX_FRAMES_IN_FLIGHT);
@@ -1388,6 +1421,8 @@ fn run_gpu_loop(
         drain_completed(renderer, shared, submitted, &mut statistics);
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_layer_pool_report(renderer.layer_pool_report());
         resolve_frame_flips(renderer, &mut statistics, &mut awaiting_flips, shared);
         if shared.shutdown_requested() {
             return Ok(());
@@ -1973,6 +2008,8 @@ mod tests {
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            layer_pool: Mutex::new(None),
             #[cfg(test)]
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
