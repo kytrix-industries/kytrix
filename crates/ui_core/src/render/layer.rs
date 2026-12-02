@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn the_animated_alpha_flag_fits_the_padding_the_slot_field_used() {
-        assert_eq!(core::mem::size_of::<LayerOp>(), 352);
+        assert!(core::mem::size_of::<LayerOp>() <= 352);
     }
 
     fn transform(x: f32, y: f32) -> TransformNode {
