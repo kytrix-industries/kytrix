@@ -43,11 +43,13 @@ pub(crate) struct MotionInputs<'a> {
     pub palette: Option<&'a Palettes>,
     pub base_palette: (vk::Buffer, u64),
     pub base_alpha: (vk::Buffer, u64),
+    pub layer_slots: u32,
 }
 
 pub(crate) struct MotionBinding {
     pub palette: vk::Buffer,
     pub alpha: vk::Buffer,
+    pub layer_alpha: vk::Buffer,
 }
 
 pub(crate) struct MotionPipeline {
@@ -72,6 +74,8 @@ struct MotionSlot {
     palette_slots: u32,
     alpha: Option<GpuBuffer>,
     alpha_slots: u32,
+    layer_alpha: Option<GpuBuffer>,
+    layer_alpha_slots: u32,
     report: Option<GpuBuffer>,
     report_capacity: u64,
     base_token: Option<BaseToken>,
@@ -96,6 +100,8 @@ impl MotionSlot {
             palette_slots: 0,
             alpha: None,
             alpha_slots: 0,
+            layer_alpha: None,
+            layer_alpha_slots: 0,
             report: None,
             report_capacity: 0,
             base_token: None,
@@ -143,7 +149,7 @@ impl MotionPipeline {
         let pipeline = create_motion_pipeline(&device, layout)?;
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(9 * MAX_FRAMES_IN_FLIGHT as u32)];
+            .descriptor_count(10 * MAX_FRAMES_IN_FLIGHT as u32)];
         let pool = match unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -221,6 +227,7 @@ impl MotionPipeline {
                 slot.plan.as_ref(),
                 slot.palette.as_ref(),
                 slot.alpha.as_ref(),
+                slot.layer_alpha.as_ref(),
                 slot.report.as_ref(),
             ]
             .into_iter()
@@ -304,6 +311,14 @@ impl MotionPipeline {
             retired,
             "motion-alpha",
         )?;
+        ensure_palette_buffer(
+            shared,
+            &mut target.layer_alpha,
+            &mut target.layer_alpha_slots,
+            palette_slots(inputs.layer_slots.max(1)),
+            retired,
+            "motion-layer-alpha",
+        )?;
         let report_reallocated = ensure_buffer(
             shared,
             &mut target.report,
@@ -357,12 +372,17 @@ impl MotionPipeline {
         constants[6] = plan.alpha_pair_count();
         constants[7] = inputs.data.seq as u32;
         constants[8] = (inputs.data.seq >> 32) as u32;
+        constants[9] = inputs.layer_slots.max(1);
         let plan_buffer = target.plan.as_ref().ok_or_else(missing_motion_resource)?;
         let palette_buffer = target
             .palette
             .as_ref()
             .ok_or_else(missing_motion_resource)?;
         let alpha_buffer = target.alpha.as_ref().ok_or_else(missing_motion_resource)?;
+        let layer_alpha_buffer = target
+            .layer_alpha
+            .as_ref()
+            .ok_or_else(missing_motion_resource)?;
         let report_buffer = target.report.as_ref().ok_or_else(missing_motion_resource)?;
         write_descriptors(
             &self.device,
@@ -374,6 +394,7 @@ impl MotionPipeline {
             palette_buffer.buffer,
             alpha_buffer.buffer,
             report_buffer.buffer,
+            layer_alpha_buffer.buffer,
         );
         unsafe {
             let raw = shared.raw();
@@ -405,11 +426,16 @@ impl MotionPipeline {
                     vk::AccessFlags::SHADER_WRITE,
                     vk::AccessFlags::SHADER_READ,
                 ),
+                buffer_barrier(
+                    layer_alpha_buffer.buffer,
+                    vk::AccessFlags::SHADER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                ),
             ];
             raw.cmd_pipeline_barrier(
                 command,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::VERTEX_SHADER,
+                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[],
                 &palette_barriers,
@@ -436,6 +462,7 @@ impl MotionPipeline {
         Ok(MotionBinding {
             palette: palette_buffer.buffer,
             alpha: alpha_buffer.buffer,
+            layer_alpha: layer_alpha_buffer.buffer,
         })
     }
 
@@ -475,7 +502,7 @@ impl Drop for MotionPipeline {
     }
 }
 
-fn motion_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 9] {
+fn motion_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 10] {
     let storage = |binding: u32| {
         vk::DescriptorSetLayoutBinding::default()
             .binding(binding)
@@ -493,6 +520,7 @@ fn motion_bindings() -> [vk::DescriptorSetLayoutBinding<'static>; 9] {
         storage(6),
         storage(7),
         storage(8),
+        storage(9),
     ]
 }
 
@@ -506,6 +534,7 @@ fn write_descriptors(
     palette: vk::Buffer,
     alpha: vk::Buffer,
     report: vk::Buffer,
+    layer_alpha: vk::Buffer,
 ) {
     let tracks = [vk::DescriptorBufferInfo::default()
         .buffer(plan)
@@ -541,6 +570,10 @@ fn write_descriptors(
         .range(vk::WHOLE_SIZE)];
     let report_header = [vk::DescriptorBufferInfo::default()
         .buffer(report)
+        .offset(0)
+        .range(vk::WHOLE_SIZE)];
+    let motion_layer_alpha = [vk::DescriptorBufferInfo::default()
+        .buffer(layer_alpha)
         .offset(0)
         .range(vk::WHOLE_SIZE)];
     let writes = [
@@ -589,6 +622,11 @@ fn write_descriptors(
             .dst_binding(8)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&report_header),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(9)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&motion_layer_alpha),
     ];
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 }

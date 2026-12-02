@@ -1956,6 +1956,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
         let effect = chains.effect_node(record.effect).copied();
         let content_epoch = effect.map_or(0, |node| node.content_epoch);
         let structure_epoch = effect.map_or(0, |node| node.structure_epoch);
+        let alpha_slot = effect.map_or(0, |node| node.alpha_slot);
         let composite = chains.effect_alpha(record.effect).composite();
         ops.push(LayerOp {
             effect: record.effect,
@@ -1965,6 +1966,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             clip: record.clip,
             target: record.target,
             composite,
+            alpha_slot,
             depth: depth[index],
             nested: nested[index],
             parent: parent_slots[index],

@@ -90,6 +90,7 @@ pub(crate) struct WindowComposer {
     gpu_motion: bool,
     motion_seq: u64,
     cpu_evaluations: u64,
+    layers_patched: bool,
     last_header: Option<crate::render::delta::FrameHeader>,
     motion_index: u32,
 }
@@ -122,6 +123,7 @@ impl WindowComposer {
             gpu_motion: false,
             motion_seq: 0,
             cpu_evaluations: 0,
+            layers_patched: false,
             last_header: None,
             motion_index: 0,
         }
@@ -209,6 +211,29 @@ impl WindowComposer {
         )
     }
 
+    fn motion_layers(
+        &mut self,
+        evaluation: &crate::render::motion::MotionEvaluation,
+    ) -> Option<std::sync::Arc<[crate::render::layer::LayerOp]>> {
+        if evaluation.layer_alpha.is_empty() {
+            if !self.layers_patched {
+                return None;
+            }
+            self.layers_patched = false;
+            return Some(std::sync::Arc::from(self.layers.as_slice()));
+        }
+        let mut patched = self.layers.clone();
+        for layer in &mut patched {
+            for (slot, factor) in evaluation.layer_alpha.iter() {
+                if layer.alpha_slot == *slot {
+                    layer.composite *= factor;
+                }
+            }
+        }
+        self.layers_patched = true;
+        Some(std::sync::Arc::from(patched.as_slice()))
+    }
+
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
         if !self.motion_active() {
             return None;
@@ -271,6 +296,7 @@ impl WindowComposer {
                 .iter()
                 .all(|slide| slide.finished_at(now));
         let palette = self.motion_palette(&evaluation);
+        let layers = self.motion_layers(&evaluation);
         let bounds_reliable = evaluation.translates.is_empty() && evaluation.scales.is_empty();
         let scale = header.scale;
         let mut scroll = Vec::new();
@@ -280,6 +306,7 @@ impl WindowComposer {
         let mut payload =
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll, scroll_clip);
         payload.set_palette(palette);
+        payload.set_layers(layers);
         payload.set_bounds_reliable(bounds_reliable);
         self.motion_index = self.motion_index.max(header.index.get()).saturating_add(1);
         let mut frame_header = header;
@@ -484,6 +511,11 @@ impl WindowComposer {
             );
             if delta.layers.is_some() || full {
                 payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
+            }
+            if !self.gpu_motion
+                && let Some(patched) = self.motion_layers(&motion_evaluation)
+            {
+                payload.set_layers(Some(patched));
             }
             if self.gpu_motion && !self.motion.is_empty() {
                 let table = std::sync::Arc::clone(&self.motion);
@@ -1501,6 +1533,7 @@ mod tests {
             clip: ClipId::NONE,
             target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
             composite: 0.5,
+            alpha_slot: 0,
             depth: 0,
             nested: 0,
             parent: 0,

@@ -18,6 +18,11 @@ pub(crate) enum MotionBinding {
         alpha: Arc<[u32]>,
         linear_up: Arc<[u32]>,
     },
+    LayerAlpha {
+        layer_slot: u32,
+        alpha: Arc<[u32]>,
+        local: f32,
+    },
     Translate {
         slot: u32,
     },
@@ -31,7 +36,7 @@ impl MotionBinding {
     pub(crate) fn effect(&self) -> Option<u32> {
         match self {
             Self::Alpha { effect, .. } => Some(*effect),
-            Self::Translate { .. } | Self::Scale { .. } => None,
+            Self::LayerAlpha { .. } | Self::Translate { .. } | Self::Scale { .. } => None,
         }
     }
 }
@@ -185,6 +190,20 @@ impl MotionTable {
                         evaluation.linear_up_factor.push((*slot, factor));
                     }
                 }
+                (
+                    MotionBinding::LayerAlpha {
+                        layer_slot,
+                        alpha,
+                        local,
+                    },
+                    MotionSample::Scalar(value),
+                ) => {
+                    let factor = value / local;
+                    evaluation.layer_alpha.push((*layer_slot, factor));
+                    for slot in alpha.iter() {
+                        evaluation.alpha_factor.push((*slot, factor));
+                    }
+                }
                 (MotionBinding::Translate { slot }, MotionSample::DevicePair(value)) => {
                     evaluation.translates.push((*slot, value));
                 }
@@ -192,6 +211,7 @@ impl MotionTable {
                     evaluation.scales.push((*slot, value));
                 }
                 (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::LayerAlpha { .. }, MotionSample::DevicePair(_))
                 | (MotionBinding::Translate { .. }, MotionSample::Scalar(_))
                 | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_)) => {}
             }
@@ -209,6 +229,7 @@ pub(crate) struct MotionEvaluation {
     pub alpha_factor: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
     pub linear_up_factor: SmallVec<[(u32, f32); 8]>,
+    pub layer_alpha: SmallVec<[(u32, f32); 8]>,
     pub active: bool,
 }
 

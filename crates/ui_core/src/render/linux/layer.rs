@@ -529,6 +529,7 @@ mod tests {
             clip: ClipId::NONE,
             target,
             composite,
+            alpha_slot: 0,
             depth: 0,
             nested: 0,
             parent: 0,

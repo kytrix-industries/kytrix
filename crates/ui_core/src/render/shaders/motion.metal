@@ -40,18 +40,19 @@ struct MotionRoot {
     uint alpha_pair_count;
     uint seq_lo;
     uint seq_hi;
+    uint layer_slot_count;
     uint pad0;
     uint pad1;
     uint pad2;
     uint pad3;
     uint pad4;
     uint pad5;
-    uint pad6;
 };
 
 #define KYTRIX_MOTION_KIND_ALPHA 0u
 #define KYTRIX_MOTION_KIND_TRANSLATE 1u
 #define KYTRIX_MOTION_KIND_SCALE 2u
+#define KYTRIX_MOTION_KIND_LAYER_ALPHA 3u
 
 #define KYTRIX_MOTION_ALPHA_WEIGHT 1u
 #define KYTRIX_MOTION_ALPHA_LOCAL_WEIGHT 2u
@@ -173,18 +174,20 @@ void motion_write_alpha(device const GpuMotionTrack* motion_tracks,
                         constant MotionRoot& root) {
     uint current = 0xFFFFFFFFu;
     float4 accumulated = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool content_patched = false;
     for (uint index = 0u; index < root.alpha_pair_count; ++index) {
         GpuMotionAlphaPair pair = alpha_pairs[index];
         if (pair.slot != current) {
             if (current != 0xFFFFFFFFu) {
                 motion_alpha[current] = float4(
                     accumulated.x,
-                    accumulated.z * accumulated.w,
+                    content_patched ? accumulated.z * accumulated.w : accumulated.y,
                     0.0f,
                     0.0f);
             }
             current = pair.slot;
             accumulated = base_alpha[current];
+            content_patched = false;
         }
         GpuMotionTrack track = motion_tracks[pair.track];
         float factor = motion_scalar(track, root) / track.divisor;
@@ -193,17 +196,35 @@ void motion_write_alpha(device const GpuMotionTrack* motion_tracks,
         }
         if ((pair.weights & KYTRIX_MOTION_ALPHA_LOCAL_WEIGHT) != 0u) {
             accumulated.z *= factor;
+            content_patched = true;
         }
         if ((pair.weights & KYTRIX_MOTION_ALPHA_LINEAR_WEIGHT) != 0u) {
             accumulated.w *= factor;
+            content_patched = true;
         }
     }
     if (current != 0xFFFFFFFFu) {
         motion_alpha[current] = float4(
             accumulated.x,
-            accumulated.z * accumulated.w,
+            content_patched ? accumulated.z * accumulated.w : accumulated.y,
             0.0f,
             0.0f);
+    }
+}
+
+void motion_write_layer_alpha(device const GpuMotionTrack* motion_tracks,
+                              device float4* motion_layer_alpha,
+                              constant MotionRoot& root) {
+    for (uint slot = 0u; slot < root.layer_slot_count; ++slot) {
+        motion_layer_alpha[slot] = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+    for (uint track_index = 0u; track_index < root.track_count; ++track_index) {
+        GpuMotionTrack track = motion_tracks[track_index];
+        if (track.kind != KYTRIX_MOTION_KIND_LAYER_ALPHA) {
+            continue;
+        }
+        float factor = motion_scalar(track, root) / track.divisor;
+        motion_layer_alpha[track.slot] = float4(factor, factor, factor, factor);
     }
 }
 
@@ -217,6 +238,7 @@ kernel void cs_main(device const GpuMotionTrack* motion_tracks [[buffer(0)]],
                     device GpuMotionReportEntry* report_entries [[buffer(7)]],
                     device uint* report_header [[buffer(8)]],
                     constant MotionRoot& root [[buffer(9)]],
+                    device float4* motion_layer_alpha [[buffer(10)]],
                     uint3 dispatch [[thread_position_in_grid]]) {
     if (dispatch.x != 0u || dispatch.y != 0u || dispatch.z != 0u) {
         return;
@@ -230,4 +252,5 @@ kernel void cs_main(device const GpuMotionTrack* motion_tracks [[buffer(0)]],
     report_header[5] = root.seq_hi;
     motion_write_palette(motion_tracks, base_palette, transform_slots, motion_palette, root);
     motion_write_alpha(motion_tracks, base_alpha, alpha_pairs, motion_alpha, root);
+    motion_write_layer_alpha(motion_tracks, motion_layer_alpha, root);
 }

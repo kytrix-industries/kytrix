@@ -104,7 +104,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 39] = [
+const CONTRACT_ANCHORS: [&str; 43] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -144,18 +144,52 @@ const CONTRACT_ANCHORS: [&str; 39] = [
     "float palette_alpha()",
     "uvec2 高低 32 位",
     "256 + 32 × track_count",
+    "layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k）",
+    "layer_alpha[alpha_slot].x",
+    "`alpha_slot`（第 21 word）",
+    "layer_slot_count",
 ];
 
-const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 29] = [
-    ("layer.metal", "return apply_gamma(texel * layer.params.x);"),
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 35] = [
+    (
+        "layer.metal",
+        "return apply_gamma(texel * (layer.params.x * animated));",
+    ),
     (
         "layer.frag.glsl",
-        "out_color = apply_gamma(texel * layer_root.params.x);",
+        "out_color = apply_gamma(texel * (layer_root.params.x * animated));",
+    ),
+    (
+        "layer.hlsl",
+        "StructuredBuffer<float4> layer_alpha_table : register(t10);",
+    ),
+    (
+        "layer.metal",
+        "device const float4* layer_alpha [[buffer(6)]]",
+    ),
+    (
+        "layer.frag.glsl",
+        "layout(set = 1, binding = 9) readonly buffer LayerAlphaTable { vec4 layer_alpha[]; };",
+    ),
+    (
+        "motion.hlsl",
+        "RWStructuredBuffer<float4> motion_layer_alpha : register(u4);",
+    ),
+    (
+        "motion.metal",
+        "device float4* motion_layer_alpha [[buffer(10)]]",
+    ),
+    (
+        "motion.comp.glsl",
+        "writeonly buffer MotionLayerAlpha { vec4 motion_layer_alpha[]; };",
     ),
     ("quad.hlsl", "o.alpha = draw.clip.w * palette_alpha();"),
     ("quad.hlsl", "return apply_gamma(color * input.alpha);"),
     ("layer.hlsl", "cbuffer Layer : register(b1)"),
-    ("layer.hlsl", "return apply_gamma(texel * layer.params.x);"),
+    (
+        "layer.hlsl",
+        "return apply_gamma(texel * (layer.params.x * animated));",
+    ),
     ("geometry.hlsl", "o.alpha = draw.clip.w * palette_alpha();"),
     (
         "quad.metal",

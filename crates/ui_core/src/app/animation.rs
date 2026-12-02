@@ -66,6 +66,11 @@ fn motion_value(window: WindowId, effect: u32) -> Option<f32> {
     report.value_for(effect)
 }
 
+fn motion_layer_value(window: WindowId, layer_slot: u32) -> Option<f32> {
+    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    report.layer_value_for(layer_slot)
+}
+
 fn motion_scale(window: WindowId, palette_slot: u32) -> Option<f32> {
     let report = crate::render::compositor_thread::compositor().motion_report(window)?;
     report.scale_for(palette_slot)
@@ -76,6 +81,9 @@ fn current_motion_value(app: &App, slot: &AnimationSlot) -> Option<f32> {
     match binding {
         MotionBinding::Alpha { effect, .. } => {
             motion_value(slot.window, *effect).or_else(|| slot_value_at(slot, app.clock))
+        }
+        MotionBinding::LayerAlpha { layer_slot, .. } => {
+            motion_layer_value(slot.window, *layer_slot).or_else(|| slot_value_at(slot, app.clock))
         }
         MotionBinding::Translate { .. } | MotionBinding::Scale { .. } => None,
     }
@@ -177,6 +185,11 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
                 MotionBinding::Alpha { .. },
                 AnimationTarget::Opacity(to),
                 AnimatedFrom::Opacity(from),
+            )
+            | (
+                MotionBinding::LayerAlpha { .. },
+                AnimationTarget::Opacity(to),
+                AnimatedFrom::Opacity(from),
             ) => MotionValue::Scalar {
                 from: *from,
                 to: *to,
@@ -275,7 +288,9 @@ pub(crate) fn catch_up_handoffs_on_scale_change(app: &mut App, window: WindowId)
     let mut keep = Vec::with_capacity(slots.len());
     for mut slot in slots {
         if slot.window == window && slot.handoff.is_some() {
-            slot.handoff = None;
+            if let Some(binding) = slot.handoff.take() {
+                release_layer_alpha_slot(app, window, &binding);
+            }
             dirty = true;
             catch_up_handoff(app, &slot);
         }
@@ -288,9 +303,9 @@ pub(crate) fn catch_up_handoffs_on_scale_change(app: &mut App, window: WindowId)
 }
 
 fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
-    if slot.handoff.is_none() {
+    let Some(binding) = slot.handoff.clone() else {
         return;
-    }
+    };
     let AnimationTrack::Node { node, target, .. } = &slot.track else {
         return;
     };
@@ -321,6 +336,7 @@ fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
         _ => return,
     }
     sync_motion_table(app, slot.window);
+    release_layer_alpha_slot(app, slot.window, &binding);
 }
 
 pub(crate) fn sync_compositor_motion(app: &mut App, completed: bool) -> bool {
@@ -357,7 +373,9 @@ pub(crate) fn sync_compositor_motion(app: &mut App, completed: bool) -> bool {
                 keep.push(slot);
                 continue;
             }
-            slot.handoff = None;
+            if let Some(binding) = slot.handoff.take() {
+                release_layer_alpha_slot(app, window, &binding);
+            }
             if let AnimationTrack::Node { node, target, .. } = &slot.track {
                 match target {
                     AnimationTarget::Opacity(to) => {
@@ -453,6 +471,7 @@ pub(crate) fn cancel_node_animations(
     let mut count = 0usize;
     let mut cancelled: Vec<AnimationId> = Vec::new();
     let mut motion_dirty = false;
+    let mut released: Vec<MotionBinding> = Vec::new();
     app.animations.retain_mut(|slot| {
         if slot.window != window {
             return true;
@@ -468,12 +487,18 @@ pub(crate) fn cancel_node_animations(
         if alive {
             true
         } else {
-            motion_dirty |= slot.handoff.take().is_some();
+            if let Some(binding) = slot.handoff.take() {
+                motion_dirty = true;
+                released.push(binding);
+            }
             cancelled.push(AnimationId::new(slot.window, slot.id));
             count += 1;
             false
         }
     });
+    for binding in &released {
+        release_layer_alpha_slot(app, window, binding);
+    }
     if motion_dirty {
         sync_motion_table(app, window);
     }
@@ -1064,7 +1089,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
 }
 
 fn handoff_binding(
-    app: &App,
+    app: &mut App,
     window: WindowId,
     node: NodeId,
     target: AnimationTarget,
@@ -1077,16 +1102,40 @@ fn handoff_binding(
     }
 }
 
-fn opacity_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
-    let state = app.windows.get(&window)?;
-    let tree = state.tree();
+fn opacity_handoff_binding(app: &mut App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
+    let state = app.windows.get_mut(&window)?;
+    let tree = state.tree_mut();
+    let channel = tree.animated_opacity_at(node.index() as usize);
+    let chain = tree
+        .render_slots
+        .get(node.index() as usize)
+        .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
+    let layer = tree.chains().chain_effect(chain);
+    if tree.chains().effect_is_layer(layer) {
+        let binding = tree.chains().motion_binding(layer.index(), channel)?;
+        let slot = crate::render::chain::layer_alpha_slot(layer.index());
+        tree.chains_mut().set_effect_alpha_slot(layer, slot);
+        return Some(binding);
+    }
     let chunk = tree.chunk_of(node)?;
     let effect = tree.chunks.chunk_effect(chunk);
     if effect == crate::paint::scene::CHUNK_EFFECT_NONE {
         return None;
     }
-    let channel = tree.animated_opacity_at(node.index() as usize);
     tree.chains().motion_binding(effect, channel)
+}
+
+fn release_layer_alpha_slot(app: &mut App, window: WindowId, binding: &MotionBinding) {
+    let MotionBinding::LayerAlpha { layer_slot, .. } = binding else {
+        return;
+    };
+    let Some(state) = app.windows.get_mut(&window) else {
+        return;
+    };
+    state
+        .tree_mut()
+        .chains_mut()
+        .clear_layer_alpha_slot(*layer_slot);
 }
 
 fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {

@@ -13,7 +13,7 @@ pub(crate) const LAYER_POOL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) const LAYER_POOL_MAX_TARGETS: usize = 16;
 
-pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 20;
+pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LayerTargetKey {
@@ -606,6 +606,10 @@ pub(crate) fn layer_composite_words(
         ty,
         sx,
         sy,
+        layer.alpha_slot as f32,
+        0.0,
+        0.0,
+        0.0,
     ]
 }
 
@@ -701,6 +705,7 @@ mod tests {
             clip: ClipId::NONE,
             target,
             composite,
+            alpha_slot: 0,
             depth,
             nested,
             parent: 0,
@@ -1511,6 +1516,19 @@ mod tests {
             "rect 仍是 target 物理桶（分辨率与 scale 无关）"
         );
         assert_eq!(words[4], 1.0, "α 通道继续在 params.x");
+        assert_eq!(words[20], 0.0, "无动画时 layer α 表槽位 0（恒等）");
+        let mut animated = layer.clone();
+        animated.alpha_slot = 3;
+        let words = layer_composite_words(&animated, Some(&palette), [0, 0], 1.0);
+        assert_eq!(
+            words[20], 3.0,
+            "layer α 表槽位是第 21 个 word（LayerUniform 96 B）"
+        );
+        assert_eq!(
+            &words[21..24],
+            &[0.0, 0.0, 0.0],
+            "尾部 padding 必须是确定的 0（三端结构体同形）"
+        );
         let mut identity = layer;
         identity.transform = TransformId::NONE;
         let words = layer_composite_words(&identity, Some(&palette), [8, 16], 1.0);

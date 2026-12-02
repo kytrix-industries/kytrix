@@ -38,6 +38,7 @@ const BINDING_COLOR_GLYPH_ATLAS: u32 = 6;
 const BINDING_LAYER_TARGET: u32 = 7;
 const BINDING_TRANSFORM_PALETTE: u32 = 7;
 const BINDING_EFFECT_ALPHA: u32 = 8;
+const BINDING_LAYER_ALPHA: u32 = 9;
 
 const LAYER_VS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.vs.spv");
 const LAYER_PS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.ps.spv");
@@ -174,6 +175,11 @@ impl Pipeline {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::VERTEX),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_LAYER_ALPHA)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let set_layout = unsafe {
             device.raw().create_descriptor_set_layout(
@@ -211,7 +217,7 @@ impl Pipeline {
         }
         .map_err(|error| init_error("create_descriptor_set_layout(layer)", format!("{error:?}")))?;
 
-        let layer_set_layouts = [layer_set_layout];
+        let layer_set_layouts = [layer_set_layout, set_layout];
         let layer_push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
@@ -451,6 +457,7 @@ impl Pipeline {
         regions: UploadRegions,
         effect_palette: (vk::Buffer, u64),
         effect_alpha: (vk::Buffer, u64),
+        layer_alpha: (vk::Buffer, u64),
     ) {
         let instance_info = [vk::DescriptorBufferInfo::default()
             .buffer(upload)
@@ -475,6 +482,10 @@ impl Pipeline {
         let alpha_info = [vk::DescriptorBufferInfo::default()
             .buffer(effect_alpha.0)
             .offset(effect_alpha.1)
+            .range(vk::WHOLE_SIZE)];
+        let layer_alpha_info = [vk::DescriptorBufferInfo::default()
+            .buffer(layer_alpha.0)
+            .offset(layer_alpha.1)
             .range(vk::WHOLE_SIZE)];
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -507,6 +518,11 @@ impl Pipeline {
                 .dst_binding(BINDING_EFFECT_ALPHA)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&alpha_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(BINDING_LAYER_ALPHA)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&layer_alpha_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
@@ -717,7 +733,7 @@ impl DescriptorPool {
         let pool_sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(set_count * 6),
+                .descriptor_count(set_count * 7),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(set_count * 3),

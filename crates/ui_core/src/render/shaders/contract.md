@@ -384,7 +384,8 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 | motion α 表（UAV） | `u1` | `[[buffer(6)]]` | binding 6，std430 `writeonly buffer` |
 | report entries（32 B 步进，UAV） | `u2` | `[[buffer(7)]]` | binding 7，std430 `writeonly buffer` |
 | report header（UAV） | `u3` | `[[buffer(8)]]` | binding 8，std430 `writeonly buffer` |
-| 帧常量（`now/generation/seq/count`，64 B） | root constants `b0`（16 DWORD） | `constant MotionRoot& [[buffer(9)]]` | push constants `[0, 64)` |
+| layer α 表（16 B 步进，UAV；`(α, _, _, _)`，索引 0 = 恒等） | `u4` | `[[buffer(10)]]` | binding 9，std430 `writeonly buffer` |
+| 帧常量（`now/generation/seq/count/layer_slot_count`，64 B） | root constants `b0`（16 DWORD） | `constant MotionRoot& [[buffer(9)]]` | push constants `[0, 64)` |
 
 * 时间以 `u64` 纳秒上传；D3D12 用 fp64 拆分秒/余数（`motion_seconds`），Metal 没有 fp64，用
   「整数秒 + 余数 / 1e9」的 f32 拆分保持同一进度语义。Vulkan 不启用可选的 `shaderInt64` 特性：
@@ -396,6 +397,13 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
   α 轨道按 `alpha_pairs` 的稳定排序分区写 `(α, α_content)`。
 * 报告：header `256 B`（`track_count/done/generation/seq`），之后是 `256 + 32 × track_count` 字节的
   逐轨道 entry；GPU 完成后异步回读，只有全部轨道满足 `now >= start + duration` 时 `done` 才为 1。
+* layer α 表（B5）：`layer_slot_count` 个槽先被写成 `(1,1,1,1)`，然后每条形如
+  `kind = 3`（`KYTRIX_MOTION_KIND_LAYER_ALPHA`）的轨道把 `motion_layer_alpha[track.slot]` 写成
+  `(曲线值 / track.divisor)` 四分量；层合成 quad 用 `layer.alpha_slot`（1 基，0 = 无动画）索引该表，
+  因此组 opacity 动画只改 GPU 表、不重发射层内容。`track.divisor` 是交棒瞬间的动画通道 α
+  （`MotionBinding::LayerAlpha::local`），倍率与 CPU 权威的 `effect.local = 样式基础 α × 通道 α` 同口径。
+  `kind = 3` 的 α 轨道同时按 `alpha_pairs`（只带 `KYTRIX_MOTION_ALPHA_WEIGHT`）缩放层子树在 α 表的
+  累乘分量，供「层 pass 关闭 ⇒ 逐图元 α 回退」路径使用；层 pass 打开时内容读 `α_content`，不受影响。
 * Metal 产物是 `motion.metallib`（`build.rs` 的 `METAL_LIBS`），入口 `cs_main`；compute PSO 从该
   metallib 加载，`cs_main` 也写 α 表，因此同一帧的 `palette_alpha` 读到的是求值后的 α。
 * Vulkan 产物是 `motion.cs.spv`（`build.rs` 的 `VULKAN_ENTRIES`），入口 `main`；compute 与图形
@@ -534,13 +542,14 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 
 | 逻辑资源 | D3D12 | 说明 |
 |---|---|---|
-| `layer`（80 B） | root constants `b1`（20 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 合成缩放（§3.3.4 契约③） |
+| `layer`（96 B） | root constants `b1`（24 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 合成缩放（§3.3.4 契约③）；`alpha_slot`（第 21 word）是 layer α 表槽位（0 = 无动画，恒等） |
+| layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k） | SRV `t10`（B5） | 组 α 动画的唯一施加点：合成 PS 输出 `α = layer.params.x × layer_alpha[alpha_slot].x`（`alpha_slot == 0` 时不读表，恒 1） |
 | layer target（BGRA8 sRGB，1 层） | SRV `t8`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t8)` |
 | 投影 | root constants `b0`（既有 28 DWORD） | 只读 `frame.viewport`，`to_ndc` 与 uber-quad 同一份数学 |
 
 * 拓扑 `TriangleStrip`、4 顶点、`cull = NONE`、无 index 缓冲、无深度/模板、MSAA 关闭，RT 格式与主 pass 相同（`B8G8R8A8_UNORM_SRGB`）。
 * **UV V=0 在 target 顶部**：`uv = corner`，`corner.y = 0` 是目的矩形上边；纹理原点左上、v 向下，**采样处只翻一次、shader 内不二次翻转**。
-* **α 只乘一次**：`out = apply_gamma(texel * layer.params.x)`；层内容在层 pass 里已按组内 α 预乘，合成 quad 不再施加层内或逐 chunk 的量。
+* **α 只乘一次**：`out = apply_gamma(texel * (layer.params.x × layer_alpha[alpha_slot].x))`；层内容在层 pass 里已按组内 α 预乘，合成 quad 不再施加层内或逐 chunk 的量。组 opacity 动画只写 layer α 表（B5），`params.x` 仍是交棒时烘焙的合成 α。
 * **采样不乘 `color0`、不做圆角几何**：圆角 AA 由 `ClipPalette` 的单条 `ClipItem`（`layer.clip`）在合成 PS 施加**一次**；`clip_kind = 0` 无裁剪 / `1` 矩形 / `2` 圆角（`aa_coverage(sd_rounded_rect)`），层组自身的 clip 只在这里出现。
 * **transform 只施加一次**：顶点 = `lerp(rect.xy, rect.zw, corner) × transform.zw + transform.xy`。`sx/sy` 是层组合成缩放（`TransformPalette[layer.transform]` 的缩放分量，§3.2.4「scale 的唯一施加点」），**层 target 分辨率与桶与 scale 无关**；`tx/ty` 是枢轴补偿 `(pivot_device − shift) × (1 − sx)`（`shift` = 该层 target 在父 target 内的设备原点，根层为 0），pivot 来自层组的布局原点 / 弹层枢轴，**由 `Palettes` 在 CPU 侧算好**。`sx == sy == 1` 时 `tx == ty == 0`，合成顶点与未缩放路径逐字节一致。
 * 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；`bucket` 是**层组绝对设备 bounds** 的 64 px 逻辑桶，目的矩形直接等于该物理区（1:1 采样，无额外缩放）；缩放只进顶点，采样率不变。
@@ -549,11 +558,12 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 
 | 逻辑资源 | Metal | Vulkan |
 |---|---|---|
-| `layer`（80 B） | `constant LayerUniform& layer [[buffer(5)]]`（vs + ps，`setVertexBytes`/`setFragmentBytes`） | push constant `LayerPush` 的前 80 B（offset 32，总 112 B；前 32 B 是 `FrameUniform`） |
+| `layer`（96 B） | `constant LayerUniform& layer [[buffer(5)]]`（vs + ps，`setVertexBytes`/`setFragmentBytes`） | push constant `LayerPush` 的前 96 B（offset 32，总 128 B；前 32 B 是 `FrameUniform`） |
+| layer α 表（16 B 步进，索引 0 = 恒等） | `device const float4* layer_alpha [[buffer(6)]]`（ps） | set 1 binding 9，std430 `readonly buffer`（ps；set 1 = 主帧描述符集） |
 | layer target（BGRA8 sRGB，1 层） | `texture2d<float> layer_target [[texture(3)]]` + `atlas_sampler [[sampler(0)]]` | `set = 0, binding = 7` 的 `sampler2D layer_target`（每 target 一个 descriptor set，随 target 重建更新；合成后必须重绑主 set 0） |
 | 投影 | 复用 `constant RootUniform& root [[buffer(2)]]` 的 `root.frame`（`to_ndc` 与 uber-quad 同一份数学） | `LayerPush.frame`（`KYTRIX_LAYER_PUSH` 分支的 `to_ndc`） |
 
-* 三端入口：D3D12 `vs_layer`/`ps_layer`（`layer.hlsl`）、Metal `vs_layer`/`ps_layer`（`layer.metal`）、Vulkan `layer.vert.glsl`/`layer.frag.glsl`（产物 `layer.vs.spv`/`layer.ps.spv`）；三者共享同一份 `LayerPlan` 与同一份 `layer_composite_words`（20 word）CPU 侧编码。
+* 三端入口：D3D12 `vs_layer`/`ps_layer`（`layer.hlsl`）、Metal `vs_layer`/`ps_layer`（`layer.metal`）、Vulkan `layer.vert.glsl`/`layer.frag.glsl`（产物 `layer.vs.spv`/`layer.ps.spv`）；三者共享同一份 `LayerPlan` 与同一份 `layer_composite_words`（24 word）CPU 侧编码。
 * Metal 的 `to_ndc` 带 y 翻转（y-up NDC），Vulkan/D3D12 是 y-down；**UV 三端都是 `uv = corner`**（target 顶部 = v 0），因此合成路径不存在第二次翻转。
 
 ### solid 快路径 PSO（P3c，`quad.hlsl`）

@@ -1678,6 +1678,7 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         clip: ClipId::NONE,
         target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
         composite: alpha,
+        alpha_slot: 0,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -1819,6 +1820,7 @@ fn render_layer_composite(
                     layer_root,
                     (layer_size[0], layer_size[1]),
                     renderer.upload.slot(slot.index).alpha_gpu_va(),
+                    renderer.upload.slot(slot.index).alpha_gpu_va(),
                 );
                 unsafe { list.RSSetScissorRects(&[layer_scissor]) };
                 draw_ops(
@@ -1859,6 +1861,7 @@ fn render_layer_composite(
             slot.index,
             root,
             (width, height),
+            renderer.upload.slot(slot.index).alpha_gpu_va(),
             renderer.upload.slot(slot.index).alpha_gpu_va(),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
@@ -2057,6 +2060,7 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         clip: ClipId::NONE,
         target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
         composite: 0.5,
+        alpha_slot: 0,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2165,6 +2169,7 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             root,
             (width, height),
             renderer.upload.slot(slot.index).alpha_gpu_va(),
+            renderer.upload.slot(slot.index).alpha_gpu_va(),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
         let draws = draw_root_composite(
@@ -2243,6 +2248,7 @@ fn production_layer(
         clip,
         target,
         composite: alpha,
+        alpha_slot: 0,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2744,6 +2750,7 @@ fn nested_layer(
         clip: ClipId::NONE,
         target,
         composite,
+        alpha_slot: 0,
         depth,
         nested: 0,
         parent,
@@ -4816,7 +4823,7 @@ fn gpu_motion_translate_palette_matches_the_cpu_authoritative_palette() {
         time_base: start,
     });
     let image = renderer
-        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
         .expect("motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
     assert!(!report.done, "半程不得报告完成");
@@ -4882,7 +4889,7 @@ fn gpu_motion_translate_reports_done_at_the_end_of_the_curve() {
         time_base: start,
     });
     let image = renderer
-        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
         .expect("motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
     assert!(report.done, "到达终点必须报告 done");
@@ -4925,7 +4932,7 @@ fn gpu_motion_scale_palette_matches_the_cpu_authoritative_palette() {
         time_base: start,
     });
     let image = renderer
-        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
         .expect("motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
     assert_eq!(report.scale_for(slot), Some(1.5));
@@ -4999,7 +5006,7 @@ fn gpu_motion_opacity_palette_matches_the_cpu_authoritative_palette() {
         time_base: start,
     });
     let image = renderer
-        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
         .expect("motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
     assert_eq!(report.value_for(effect_index), Some(0.5));
@@ -5110,7 +5117,7 @@ fn gpu_motion_nested_opacity_matches_the_cpu_authoritative_palette() {
         time_base: start,
     });
     let image = renderer
-        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), motion)
+        .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
         .expect("motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
     assert_eq!(report.value_for(outer), Some(0.5));
@@ -5164,7 +5171,7 @@ fn probe_motion_translated_scene_renders() {
         time_base: start,
     });
     let image = renderer
-        .render_motion_snapshot(buffer, Some(palette), motion)
+        .render_motion_snapshot(buffer, Some(palette), None, motion)
         .expect("snapshot");
     let report = renderer.take_motion_report().expect("report");
     eprintln!(
@@ -5200,4 +5207,224 @@ fn probe_motion_translated_scene_renders() {
         }
     }
     eprintln!("bbox=({minx},{miny})..({maxx},{maxy})");
+}
+
+fn layer_alpha_table(
+    entries: &[(u32, f32, f32)],
+    start: std::time::Instant,
+    generation: u64,
+) -> std::sync::Arc<crate::render::motion::MotionTable> {
+    let tracks = entries
+        .iter()
+        .map(|(slot, local, to)| crate::render::motion::MotionTrack {
+            binding: crate::render::motion::MotionBinding::LayerAlpha {
+                layer_slot: *slot,
+                alpha: std::sync::Arc::from([slot.saturating_sub(1)]),
+                local: *local,
+            },
+            value: crate::render::motion::MotionValue::Scalar {
+                from: *local,
+                to: *to,
+            },
+            start,
+            duration: std::time::Duration::from_millis(400),
+            easing: crate::interaction::Easing::Linear,
+        })
+        .collect();
+    std::sync::Arc::new(crate::render::motion::MotionTable::new(tracks, generation))
+}
+
+#[test]
+fn a_layer_group_opacity_animation_composites_through_the_gpu_layer_alpha_table() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let (scene, chunks) = layered_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let layer = layer_op_for(&chunks);
+    assert_eq!(layer.composite, 0.5);
+    let slot = layer_slot(&layer);
+    let mut animated = layer.clone();
+    animated.alpha_slot = slot;
+    let mut authority = layer;
+    authority.composite = 0.375;
+    let palette = std::sync::Arc::new(Palettes::for_test(&[0.5, 1.0], &[0, 1]));
+    let authority_palette = std::sync::Arc::new(Palettes::for_test(&[0.375, 1.0], &[0, 1]));
+    let start = std::time::Instant::now();
+    let table = layer_alpha_table(&[(slot, 0.5, 0.25)], start, 21);
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 21,
+        seq: 5,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(
+            buffer,
+            Some(std::sync::Arc::clone(&palette)),
+            Some(std::sync::Arc::from(vec![animated].as_slice())),
+            motion,
+        )
+        .expect("layer motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.layer_value_for(slot), Some(0.375), "半程曲线值");
+    assert!(!report.done, "半程不得报告完成");
+    assert_eq!(
+        renderer.motion_counters(),
+        (1, 1),
+        "一帧一次 dispatch + 一次回读"
+    );
+    let reference = renderer
+        .render_snapshot(
+            buffer,
+            Some(authority_palette),
+            Some(std::sync::Arc::from(vec![authority].as_slice())),
+        )
+        .expect("authority snapshot");
+    assert_eq!(
+        image.rgba8, reference.rgba8,
+        "层组 α 动画的 GPU 合成表与 CPU 权威合成必须 0 diff"
+    );
+    let overlap = pixel(&image, 64, 24, 24);
+    assert!(
+        (160..=170).contains(&overlap[0]),
+        "0.5 × 0.75 = 0.375 组 α 只合成一次（sRGB ≈164），实际 {overlap:?}"
+    );
+    assert!(
+        (90..=100).contains(&overlap[3]),
+        "重叠区 α 必须是 0.375（逐图元回退会得到 1-(1-α)²），实际 {overlap:?}"
+    );
+    assert_eq!(
+        pixel(&image, 64, 4, 4),
+        overlap,
+        "层内非重叠区与重叠区同为组 α（组 α 只施加一次）"
+    );
+}
+
+#[test]
+fn nested_parent_child_layer_opacity_animations_composite_through_the_gpu_layer_alpha_table() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let outer_bounds = layer_rect(0.0, 0.0, 16.0, 16.0);
+    let inner_bounds = layer_rect(32.0, 0.0, 16.0, 16.0);
+    let outer_target = layer_target(outer_bounds);
+    let inner_target = layer_target(inner_bounds);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let outer = nested_effect(&mut chains, None, 0.5, Some(outer_target));
+    let inner = nested_effect(&mut chains, Some(&outer), 0.5, Some(inner_target));
+    let outer_composite = chains.effect_alpha(outer.effect).composite();
+    let inner_composite = chains.effect_alpha(inner.effect).composite();
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let palette = chains.palette_payload();
+    let mut scene = ChunkStore::empty();
+    let outer_chunk = scene.new_chunk();
+    assert!(scene.push(outer_chunk, quad(outer_bounds, Color::WHITE)));
+    let inner_chunk = scene.new_chunk();
+    assert!(scene.push(inner_chunk, quad(inner_bounds, Color::WHITE)));
+    scene.set_order(&[outer_chunk, inner_chunk]);
+    assert!(scene.set_chunk_effect(outer_chunk, outer.effect.index()));
+    assert!(scene.set_chunk_effect(inner_chunk, inner.effect.index()));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let outer_slot = outer.effect.index() + 1;
+    let inner_slot = inner.effect.index() + 1;
+    let mut inner_op = nested_layer(
+        inner.effect,
+        inner_target,
+        inner_composite,
+        1,
+        outer_slot,
+        layer_rect(0.0, 0.0, 16.0, 16.0),
+        [32.0, 0.0],
+        &[inner_chunk],
+    );
+    inner_op.alpha_slot = inner_slot;
+    let mut outer_op = nested_layer(
+        outer.effect,
+        outer_target,
+        outer_composite,
+        0,
+        0,
+        outer_bounds,
+        [0.0, 0.0],
+        &[outer_chunk],
+    );
+    outer_op.nested = 1;
+    outer_op.alpha_slot = outer_slot;
+    let start = std::time::Instant::now();
+    let table = layer_alpha_table(
+        &[(outer_slot, 0.5, 0.25), (inner_slot, 0.5, 1.0)],
+        start,
+        22,
+    );
+    let now = start + std::time::Duration::from_millis(200);
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 22,
+        seq: 6,
+        now,
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(
+            buffer,
+            Some(std::sync::Arc::clone(&palette)),
+            Some(std::sync::Arc::from(vec![inner_op, outer_op].as_slice())),
+            motion,
+        )
+        .expect("nested layer motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.layer_value_for(outer_slot), Some(0.375));
+    assert_eq!(report.layer_value_for(inner_slot), Some(0.75));
+    let mut authority_inner = nested_layer(
+        inner.effect,
+        inner_target,
+        inner_composite * 1.5,
+        1,
+        outer_slot,
+        layer_rect(0.0, 0.0, 16.0, 16.0),
+        [32.0, 0.0],
+        &[inner_chunk],
+    );
+    authority_inner.alpha_slot = 0;
+    let mut authority_outer = nested_layer(
+        outer.effect,
+        outer_target,
+        outer_composite * 0.75,
+        0,
+        0,
+        outer_bounds,
+        [0.0, 0.0],
+        &[outer_chunk],
+    );
+    authority_outer.nested = 1;
+    authority_outer.alpha_slot = 0;
+    let reference = renderer
+        .render_snapshot(
+            buffer,
+            Some(std::sync::Arc::clone(&palette)),
+            Some(std::sync::Arc::from(
+                vec![authority_inner, authority_outer].as_slice(),
+            )),
+        )
+        .expect("authority snapshot");
+    assert_eq!(
+        image.rgba8, reference.rgba8,
+        "父子两层 opacity 同时动画的 GPU 层 α 表必须与 CPU 权威合成 0 diff"
+    );
+    assert_alpha_between(pixel(&image, 64, 8, 8), 96, 1, "父层 0.5 × 0.75");
+    assert_alpha_between(
+        pixel(&image, 64, 40, 8),
+        71,
+        1,
+        "子层 = 父 0.375 × 子 0.75（组 α 每层只合成一次）",
+    );
 }

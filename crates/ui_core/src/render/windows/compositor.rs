@@ -639,10 +639,12 @@ impl GpuRenderer {
         &mut self,
         buffer: &InstanceBuffer,
         palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
         motion: std::sync::Arc<crate::render::motion_gpu::MotionFrameData>,
     ) -> Result<ReadbackImage, EngineError> {
         let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
         payload.set_palette(palette);
+        payload.set_layers(layers);
         payload.set_motion(Some(motion));
         let mut timings = FrameTimings::new();
         let mut frame = FramePlan::new(Plan::Full, true);
@@ -743,6 +745,7 @@ struct FrameRecorder<'a> {
     palette: &'a mut Option<Arc<crate::render::chain::Palettes>>,
     layer_ops: &'a mut Option<Arc<[crate::render::layer::LayerOp]>>,
     alpha_table: u64,
+    layer_alpha_table: u64,
     prime: bool,
 }
 

@@ -47,6 +47,7 @@ pub(crate) struct MotionReport {
     pub done: bool,
     pub generation: u64,
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
+    pub layers: smallvec::SmallVec<[(u32, f32); 4]>,
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: smallvec::SmallVec<[(u32, f32); 8]>,
     pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
@@ -60,6 +61,7 @@ impl MotionReport {
             done: report.done,
             generation: report.generation,
             values: report.values.clone(),
+            layers: report.layers.clone(),
             translates: report.translates.clone(),
             scales: report.scales.clone(),
             scrolls: smallvec::SmallVec::new(),
@@ -71,6 +73,13 @@ impl MotionReport {
         self.values
             .iter()
             .find(|(index, _)| *index == effect)
+            .map(|(_, value)| *value)
+    }
+
+    pub(crate) fn layer_value_for(&self, layer_slot: u32) -> Option<f32> {
+        self.layers
+            .iter()
+            .find(|(index, _)| *index == layer_slot)
             .map(|(_, value)| *value)
     }
 
@@ -681,6 +690,7 @@ fn tick_motion(
                 done: frame.done,
                 generation: composer.motion_generation(),
                 values: frame.values.clone(),
+                layers: smallvec::SmallVec::new(),
                 translates: frame.translates.clone(),
                 scales: frame.scales.clone(),
                 scrolls: frame.scrolls.clone(),

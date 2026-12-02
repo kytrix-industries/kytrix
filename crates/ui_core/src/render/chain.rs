@@ -117,6 +117,7 @@ pub(crate) struct EffectNode {
     pub structure_epoch: u32,
     pub op_count: u16,
     pub subtree_op_count: u16,
+    pub alpha_slot: u32,
 }
 
 impl EffectNode {
@@ -132,6 +133,7 @@ impl EffectNode {
             structure_epoch: 0,
             op_count: 0,
             subtree_op_count: 0,
+            alpha_slot: 0,
         }
     }
 
@@ -594,6 +596,10 @@ pub(crate) fn translate_slot(translate: u32) -> Option<u32> {
     (translate != NONE).then(|| translate.saturating_add(1))
 }
 
+pub(crate) fn layer_alpha_slot(effect: u32) -> u32 {
+    effect.saturating_add(1)
+}
+
 pub(crate) fn chunk_translate(palette: Option<&Palettes>, translate: u32) -> [f32; 2] {
     match palette {
         Some(palette) if translate != NONE => palette.slot_translate(translate.saturating_add(1)),
@@ -919,6 +925,34 @@ impl ChainStore {
         };
         effect.content_epoch = effect.content_epoch.wrapping_add(1).max(1);
         true
+    }
+
+    pub(crate) fn set_effect_alpha_slot(&mut self, id: EffectId, slot: u32) -> bool {
+        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
+            return false;
+        };
+        if effect.alpha_slot == slot {
+            return false;
+        }
+        effect.alpha_slot = slot;
+        true
+    }
+
+    pub(crate) fn effect_alpha_slot(&self, id: EffectId) -> u32 {
+        self.effect_node(id).map_or(0, |node| node.alpha_slot)
+    }
+
+    pub(crate) fn clear_layer_alpha_slot(&mut self, slot: u32) -> bool {
+        let Some(index) = slot.checked_sub(1) else {
+            return false;
+        };
+        let Some(generation) = self.effects.generations.get(index as usize).copied() else {
+            return false;
+        };
+        if generation == 0 {
+            return false;
+        }
+        self.set_effect_alpha_slot(EffectId::new(index, generation), 0)
     }
 
     pub(crate) fn set_effect_parent(&mut self, id: EffectId, parent: EffectId) -> bool {
@@ -1284,14 +1318,43 @@ impl ChainStore {
             return None;
         }
         let node = self.effects.get(index, generation)?;
-        if node.channel.is_layer() || node.flags & EFFECT_FLAG_PALETTE_SUBTREE == 0 {
-            return None;
-        }
-        let local = node.alpha_local;
-        if !(local > 0.0 && local < 1.0) {
+        if node.flags & EFFECT_FLAG_PALETTE_SUBTREE == 0 {
             return None;
         }
         if !(channel > 0.0 && channel.is_finite()) {
+            return None;
+        }
+        if node.channel.is_layer() {
+            if !(node.alpha_local > 0.0 && node.alpha_local <= 1.0) {
+                return None;
+            }
+            let slots = self.effects.slots.len();
+            let mut alpha: Vec<u32> = Vec::with_capacity(4);
+            for candidate in 0..slots as u32 {
+                let Some(candidate_generation) =
+                    self.effects.generations.get(candidate as usize).copied()
+                else {
+                    break;
+                };
+                let Some(candidate_node) = self.effects.get(candidate, candidate_generation) else {
+                    continue;
+                };
+                if candidate != index && !self.effect_has_ancestor(candidate_node, index) {
+                    continue;
+                }
+                alpha.push(candidate);
+            }
+            if alpha.is_empty() {
+                return None;
+            }
+            return Some(crate::render::motion::MotionBinding::LayerAlpha {
+                layer_slot: layer_alpha_slot(index),
+                alpha: Arc::from(alpha),
+                local: channel,
+            });
+        }
+        let local = node.alpha_local;
+        if !(local > 0.0 && local < 1.0) {
             return None;
         }
         let slots = self.effects.slots.len();
@@ -1328,6 +1391,25 @@ impl ChainStore {
             alpha: Arc::from(alpha),
             linear_up: Arc::from(linear_up),
         })
+    }
+
+    fn effect_has_ancestor(&self, node: &EffectNode, own: u32) -> bool {
+        let mut cursor = node.parent;
+        let mut depth = 0u8;
+        while depth < MAX_CHAIN_DEPTH {
+            if cursor.is_none() {
+                return false;
+            }
+            if cursor.index() == own {
+                return true;
+            }
+            let Some(parent) = self.effects.get(cursor.index(), cursor.generation()) else {
+                return false;
+            };
+            cursor = parent.parent;
+            depth = depth.saturating_add(1);
+        }
+        false
     }
 
     fn intern_transform_owned(&mut self, node: TransformNode) -> TransformId {
@@ -1742,7 +1824,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
         assert_eq!(core::mem::size_of::<ClipItem>(), 48);
         assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
-        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
+        assert_eq!(core::mem::size_of::<EffectNode>(), 72);
     }
 
     #[test]
@@ -2674,14 +2756,52 @@ mod motion_binding_tests {
     }
 
     #[test]
-    fn a_layer_group_or_a_layer_descendant_refuses_the_binding() {
+    fn a_layer_group_binds_the_layer_alpha_table_and_its_whole_subtree() {
         let mut store = ChainStore::new();
-        let (layer, _) = group(&mut store, ChainId::NONE, 0.5);
-        assert!(store.set_effect_layer(layer, Channel::Layer, 0, LayerTarget::NONE));
-        assert!(
-            store.motion_binding(layer.index(), 0.5).is_none(),
-            "Layer 组的合成 α 烘焙在 LayerOp 里，调色板快通道不可用"
+        let (layer, layer_chain) = group(&mut store, ChainId::NONE, 0.5);
+        assert!(store.set_effect_layer(
+            layer,
+            Channel::Layer,
+            crate::render::chain::EFFECT_FLAG_LAYER_PASS
+                | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE,
+            LayerTarget::NONE,
+        ));
+        let (inner, _) = group(&mut store, layer_chain, 0.5);
+        let binding = store
+            .motion_binding(layer.index(), 0.4)
+            .expect("Layer 组必须能交棒到 layer α 表");
+        let crate::render::motion::MotionBinding::LayerAlpha {
+            layer_slot,
+            alpha,
+            local,
+        } = &binding
+        else {
+            panic!("Layer 组必须绑定 layer α 表：{binding:?}");
+        };
+        assert_eq!(
+            *layer_slot,
+            layer.index() + 1,
+            "layer α 表槽位 = 层 effect 索引 + 1（槽 0 恒等）"
         );
+        assert_eq!(
+            alpha.as_ref(),
+            &[layer.index(), inner.index()],
+            "层子树（含嵌套组）的调色板 α 槽位都要按同一倍率缩放（层 pass 关闭的回退路径）"
+        );
+        assert_eq!(
+            *local, 0.4,
+            "local 是交棒瞬间的动画通道 α，GPU 倍率 = 曲线值 / local"
+        );
+        assert_eq!(store.effect_alpha_slot(layer), 0, "未交棒时槽位必须是 0");
+        assert!(store.set_effect_alpha_slot(layer, *layer_slot));
+        assert_eq!(store.effect_alpha_slot(layer), *layer_slot);
+        assert!(store.clear_layer_alpha_slot(*layer_slot));
+        assert_eq!(store.effect_alpha_slot(layer), 0, "收敛/取消后必须清槽");
+    }
+
+    #[test]
+    fn a_linear_group_above_a_layer_still_refuses_the_binding() {
+        let mut store = ChainStore::new();
         let (outer, outer_chain) = group(&mut store, ChainId::NONE, 0.5);
         let (inner, _) = group(&mut store, outer_chain, 0.5);
         assert!(store.set_effect_layer(inner, Channel::Layer, 0, LayerTarget::NONE));

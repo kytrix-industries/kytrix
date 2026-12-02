@@ -142,6 +142,7 @@ pub(crate) struct LayerOp {
     pub clip: ClipId,
     pub target: LayerTarget,
     pub composite: f32,
+    pub alpha_slot: u32,
     pub depth: u8,
     pub nested: u16,
     pub parent: u32,
@@ -311,6 +312,7 @@ impl LayerTable {
             .retain(|layer| chains.effect_is_layer(layer.effect));
         for op in &mut self.ops {
             op.composite = chains.effect_alpha(op.effect).composite();
+            op.alpha_slot = chains.effect_alpha_slot(op.effect);
         }
         for chunk in dirty {
             let Some(chain) = chunks.get(*chunk).map(|stored| stored.chain) else {
@@ -431,6 +433,7 @@ mod tests {
             clip: ClipId::NONE,
             target: chain,
             composite: 0.5,
+            alpha_slot: 0,
             depth: 0,
             nested: 0,
             parent: 0,
@@ -639,6 +642,29 @@ mod tests {
         assert!(table.snapshot().is_none(), "同步之后没有变化不得重复发布");
         table.refresh(&mut chain_store, &chunks, &[]);
         assert!(table.snapshot().is_none(), "α 没变 ⇒ 不发布");
+    }
+
+    #[test]
+    fn the_layer_alpha_slot_follows_the_chain_store_handoff() {
+        let mut chain_store = ChainStore::new();
+        let mut chunks = ChunkStore::new();
+        let (effect, base) = layer_group(&mut chain_store, 0.5);
+        let op = layer_op(effect, base, &mut chunks);
+        let mut table = LayerTable::default();
+        table.replace(vec![op]);
+        assert!(chain_store.set_effect_alpha_slot(effect, effect.index() + 1));
+        table.refresh(&mut chain_store, &chunks, &[]);
+        let published = table.snapshot().expect("交棒槽位变化必须发布");
+        assert_eq!(
+            published[0].alpha_slot,
+            effect.index() + 1,
+            "LayerOp.alpha_slot 必须跟随 effect 的交棒槽位（层合成 PS 用它索引 layer α 表）"
+        );
+        assert_eq!(published[0].composite, 0.5, "交棒只改槽位，不改烘焙 α");
+        assert!(chain_store.clear_layer_alpha_slot(effect.index() + 1));
+        table.refresh(&mut chain_store, &chunks, &[]);
+        let published = table.snapshot().expect("清槽必须发布");
+        assert_eq!(published[0].alpha_slot, 0, "收敛后回到恒等槽 0");
     }
 
     #[test]

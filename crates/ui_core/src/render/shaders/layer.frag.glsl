@@ -7,6 +7,8 @@
 
 layout(set = 0, binding = 7) uniform sampler2D layer_target;
 
+layout(set = 1, binding = 9) readonly buffer LayerAlphaTable { vec4 layer_alpha[]; };
+
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_world_px;
 layout(location = 0) out vec4 out_color;
@@ -33,5 +35,8 @@ float layer_clip(vec2 world_px) {
 void main() {
     vec4 texel = texture(layer_target, v_uv);
     texel *= layer_clip(v_world_px);
-    out_color = apply_gamma(texel * layer_root.params.x);
+    float animated = layer_root.alpha_slot > 0.0
+        ? layer_alpha[uint(layer_root.alpha_slot)].x
+        : 1.0;
+    out_color = apply_gamma(texel * (layer_root.params.x * animated));
 }

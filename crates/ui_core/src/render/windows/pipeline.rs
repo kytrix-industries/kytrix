@@ -643,7 +643,7 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     ];
 
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 6];
+    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 7];
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Constants: D3D12_ROOT_CONSTANTS {
@@ -694,6 +694,14 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     };
     parameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    parameters[6].Anonymous = D3D12_ROOT_PARAMETER_0 {
+        Descriptor: D3D12_ROOT_DESCRIPTOR {
+            ShaderRegister: 10,
+            RegisterSpace: 0,
+        },
+    };
+    parameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -838,7 +846,7 @@ fn root_descriptor_parameter(
 unsafe fn build_motion_root_signature(
     device: &ID3D12Device,
 ) -> Result<ID3D12RootSignature, EngineError> {
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 10];
+    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 11];
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Constants: D3D12_ROOT_CONSTANTS {
@@ -855,7 +863,7 @@ unsafe fn build_motion_root_signature(
             register,
         );
     }
-    for (index, register) in [0u32, 1, 2, 3].into_iter().enumerate() {
+    for (index, register) in [0u32, 1, 2, 3, 4].into_iter().enumerate() {
         root_descriptor_parameter(
             &mut parameters[index + 6],
             D3D12_ROOT_PARAMETER_TYPE_UAV,

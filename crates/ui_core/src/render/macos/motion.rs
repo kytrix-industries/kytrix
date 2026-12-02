@@ -34,12 +34,14 @@ pub(crate) struct MotionInputs<'a> {
     pub base_palette_count: u32,
     pub base_alpha: &'a ProtocolObject<dyn MTLBuffer>,
     pub base_alpha_count: u32,
+    pub layer_slots: u32,
     pub palette_epoch: Option<u32>,
 }
 
 pub(crate) struct MotionBinding {
     pub palette: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub alpha: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub layer_alpha: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 pub(crate) struct MotionPipeline {
@@ -58,6 +60,8 @@ struct MotionSlot {
     palette_capacity: usize,
     alpha: Option<MotionBuffer>,
     alpha_capacity: usize,
+    layer_alpha: Option<MotionBuffer>,
+    layer_alpha_capacity: usize,
     report: Option<MotionBuffer>,
     report_capacity: usize,
     readback: Option<MotionBuffer>,
@@ -82,6 +86,8 @@ impl MotionSlot {
             palette_capacity: 0,
             alpha: None,
             alpha_capacity: 0,
+            layer_alpha: None,
+            layer_alpha_capacity: 0,
             report: None,
             report_capacity: 0,
             readback: None,
@@ -203,6 +209,16 @@ impl MotionPipeline {
         if target.alpha_capacity != previous_alpha_capacity {
             target.base_epoch = None;
         }
+        ensure_buffer(
+            device,
+            &mut target.layer_alpha,
+            &mut target.layer_alpha_capacity,
+            palette_slots(inputs.layer_slots).saturating_mul(MOTION_PALETTE_BYTES),
+            64,
+            MTLResourceOptions::StorageModePrivate,
+            "motion-layer-alpha",
+            retired,
+        )?;
         if target.report_capacity < report_bytes || target.report.is_none() {
             let capacity = report_bytes
                 .next_power_of_two()
@@ -239,6 +255,10 @@ impl MotionPipeline {
             .as_ref()
             .ok_or_else(missing_motion_resource)?;
         let alpha = target.alpha.as_ref().ok_or_else(missing_motion_resource)?;
+        let layer_alpha = target
+            .layer_alpha
+            .as_ref()
+            .ok_or_else(missing_motion_resource)?;
         let report = target.report.as_ref().ok_or_else(missing_motion_resource)?;
         let readback = target
             .readback
@@ -289,6 +309,7 @@ impl MotionPipeline {
         constants[6] = plan.alpha_pair_count();
         constants[7] = inputs.data.seq as u32;
         constants[8] = (inputs.data.seq >> 32) as u32;
+        constants[9] = inputs.layer_slots.max(1);
         let encoder = command
             .computeCommandEncoder()
             .ok_or_else(|| init_error("computeCommandEncoder(motion)", "returned nil"))?;
@@ -308,6 +329,7 @@ impl MotionPipeline {
                 MOTION_ROOT_BYTES,
                 9,
             );
+            encoder.setBuffer_offset_atIndex(Some(&layer_alpha.buffer), 0, 10);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 MTLSize {
                     width: 1,
@@ -341,6 +363,7 @@ impl MotionPipeline {
         Ok(MotionBinding {
             palette: palette.buffer.clone(),
             alpha: alpha.buffer.clone(),
+            layer_alpha: layer_alpha.buffer.clone(),
         })
     }
 

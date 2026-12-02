@@ -39,6 +39,7 @@ pub(crate) fn time_base(now: Instant, table: &MotionTable) -> Instant {
 pub(crate) const MOTION_TRACK_KIND_ALPHA: u32 = 0;
 pub(crate) const MOTION_TRACK_KIND_TRANSLATE: u32 = 1;
 pub(crate) const MOTION_TRACK_KIND_SCALE: u32 = 2;
+pub(crate) const MOTION_TRACK_KIND_LAYER_ALPHA: u32 = 3;
 
 pub(crate) const MOTION_EASING_LINEAR: u32 = 0;
 pub(crate) const MOTION_EASING_EASE_OUT_CUBIC: u32 = 1;
@@ -139,6 +140,19 @@ impl GpuMotionTrack {
                 built.kind = MOTION_TRACK_KIND_SCALE;
                 Some(built)
             }
+            (
+                MotionBinding::LayerAlpha {
+                    layer_slot, local, ..
+                },
+                MotionValue::Scalar { from, to },
+            ) => {
+                built.from = [from, 0.0, 0.0, 0.0];
+                built.to = [to, 0.0, 0.0, 0.0];
+                built.slot = *layer_slot;
+                built.kind = MOTION_TRACK_KIND_LAYER_ALPHA;
+                built.divisor = *local;
+                Some(built)
+            }
             _ => None,
         }
     }
@@ -209,6 +223,18 @@ impl GpuMotionPlan {
                         slot: slot.saturating_add(1),
                         track: track_index,
                         weights: MOTION_ALPHA_LINEAR_WEIGHT,
+                        pad: 0,
+                    });
+                }
+            } else if built.kind == MOTION_TRACK_KIND_LAYER_ALPHA {
+                let MotionBinding::LayerAlpha { alpha, .. } = &track.binding else {
+                    continue;
+                };
+                for slot in alpha.iter() {
+                    alpha_pairs.push(GpuMotionAlphaPair {
+                        slot: slot.saturating_add(1),
+                        track: track_index,
+                        weights: MOTION_ALPHA_WEIGHT,
                         pad: 0,
                     });
                 }
@@ -340,6 +366,7 @@ pub(crate) struct GpuMotionReport {
     pub generation: u64,
     pub seq: u64,
     pub values: SmallVec<[(u32, f32); 4]>,
+    pub layers: SmallVec<[(u32, f32); 4]>,
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: SmallVec<[(u32, f32); 8]>,
 }
@@ -350,6 +377,14 @@ impl GpuMotionReport {
         self.values
             .iter()
             .find(|(index, _)| *index == effect)
+            .map(|(_, value)| *value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn layer_value_for(&self, layer_slot: u32) -> Option<f32> {
+        self.layers
+            .iter()
+            .find(|(index, _)| *index == layer_slot)
             .map(|(_, value)| *value)
     }
 
@@ -376,7 +411,7 @@ impl GpuMotionReport {
 
     #[cfg(test)]
     fn entry_count(&self) -> usize {
-        self.values.len() + self.translates.len() + self.scales.len()
+        self.values.len() + self.layers.len() + self.translates.len() + self.scales.len()
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -399,6 +434,7 @@ impl GpuMotionReport {
             generation,
             seq,
             values: SmallVec::new(),
+            layers: SmallVec::new(),
             translates: SmallVec::new(),
             scales: SmallVec::new(),
         };
@@ -415,6 +451,7 @@ impl GpuMotionReport {
             let kind = u32::from_ne_bytes(entry[20..24].try_into().ok()?);
             match kind {
                 MOTION_TRACK_KIND_ALPHA => report.values.push((slot, value[0])),
+                MOTION_TRACK_KIND_LAYER_ALPHA => report.layers.push((slot, value[0])),
                 MOTION_TRACK_KIND_TRANSLATE => report.translates.push((slot, [value[0], value[1]])),
                 MOTION_TRACK_KIND_SCALE => report.scales.push((slot, value[0])),
                 _ => {}
@@ -454,6 +491,14 @@ impl GpuMotionReport {
             write(
                 *slot,
                 MOTION_TRACK_KIND_ALPHA,
+                [*value, 0.0, 0.0, 0.0],
+                bytes,
+            );
+        }
+        for (slot, value) in self.layers.iter() {
+            write(
+                *slot,
+                MOTION_TRACK_KIND_LAYER_ALPHA,
                 [*value, 0.0, 0.0, 0.0],
                 bytes,
             );
@@ -583,6 +628,58 @@ mod tests {
             duration: Duration::from_millis(80),
             easing: Easing::Linear,
         }
+    }
+
+    #[test]
+    fn a_layer_alpha_track_plans_the_factor_and_scales_the_palette_alpha_slots() {
+        let start = Instant::now();
+        let table = MotionTable::new(
+            vec![MotionTrack {
+                binding: MotionBinding::LayerAlpha {
+                    layer_slot: 4,
+                    alpha: Arc::from([3u32, 7]),
+                    local: 0.5,
+                },
+                value: MotionValue::Scalar {
+                    from: 0.5,
+                    to: 0.25,
+                },
+                start,
+                duration: Duration::from_millis(400),
+                easing: Easing::Linear,
+            }],
+            51,
+        );
+        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let tracks = plan.tracks();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].kind, super::MOTION_TRACK_KIND_LAYER_ALPHA);
+        assert_eq!(tracks[0].slot, 4, "轨道槽位就是 layer α 表槽位");
+        assert_eq!(tracks[0].divisor, 0.5, "倍率分母是交棒瞬间的动画通道 α");
+        let pairs = plan.alpha_pairs();
+        assert!(
+            pairs.iter().all(|pair| pair.weights == MOTION_ALPHA_WEIGHT),
+            "layer 轨道的调色板 α 只缩放累乘分量（层 pass 关闭的回退路径）"
+        );
+        assert_eq!(
+            pairs.iter().map(|pair| pair.slot).collect::<Vec<_>>(),
+            vec![4, 8],
+            "α 槽位 = effect 索引 + 1，按槽位稳定排序"
+        );
+        let mut report = GpuMotionReport {
+            done: false,
+            generation: 51,
+            seq: 3,
+            ..GpuMotionReport::default()
+        };
+        report.layers.push((4, 0.375));
+        report.values.push((4, 0.9));
+        assert_eq!(
+            report.layer_value_for(4),
+            Some(0.375),
+            "layer α 报告键与调色板 α 报告键不共用命名空间"
+        );
+        assert_eq!(report.value_for(4), Some(0.9));
     }
 
     #[test]

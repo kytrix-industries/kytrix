@@ -38,12 +38,14 @@ pub(crate) struct MotionInputs<'a> {
     pub base_palette_count: u32,
     pub base_alpha: &'a ID3D12Resource,
     pub base_alpha_count: u32,
+    pub layer_slots: u32,
     pub base_epoch: Option<u32>,
 }
 
 pub(crate) struct MotionBinding {
     pub palette: ID3D12Resource,
     pub alpha_va: u64,
+    pub layer_alpha_va: u64,
 }
 
 pub(crate) struct MotionPipeline {
@@ -62,6 +64,8 @@ struct MotionSlot {
     palette_capacity: usize,
     alpha: Option<DefaultBuffer>,
     alpha_capacity: usize,
+    layer_alpha: Option<DefaultBuffer>,
+    layer_alpha_capacity: usize,
     report: Option<DefaultBuffer>,
     report_capacity: usize,
     readback: Option<ID3D12Resource>,
@@ -89,6 +93,8 @@ impl MotionSlot {
             palette_capacity: 0,
             alpha: None,
             alpha_capacity: 0,
+            layer_alpha: None,
+            layer_alpha_capacity: 0,
             report: None,
             report_capacity: 0,
             readback: None,
@@ -118,6 +124,7 @@ impl MotionPipeline {
             }
             release_default(shared, slot.palette.take());
             release_default(shared, slot.alpha.take());
+            release_default(shared, slot.layer_alpha.take());
             release_default(shared, slot.report.take());
             if let Some(readback) = slot.readback.take() {
                 release_resource(shared, &readback);
@@ -201,6 +208,14 @@ impl MotionPipeline {
             alpha_capacity,
             retired,
         )?;
+        let layer_capacity = palette_slots(inputs.layer_slots) as usize * ALPHA_BYTES as usize;
+        ensure_default(
+            shared,
+            &mut target.layer_alpha,
+            &mut target.layer_alpha_capacity,
+            layer_capacity,
+            retired,
+        )?;
         if target.report_capacity < report_bytes || target.report.is_none() {
             let capacity = report_bytes
                 .next_power_of_two()
@@ -278,6 +293,16 @@ impl MotionPipeline {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         );
         alpha.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let Some(layer_alpha) = target.layer_alpha.as_mut() else {
+            return Err(missing_motion_resource());
+        };
+        transition(
+            list,
+            &layer_alpha.resource,
+            layer_alpha.state,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        layer_alpha.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let Some(report) = target.report.as_mut() else {
             return Err(missing_motion_resource());
         };
@@ -312,7 +337,7 @@ impl MotionPipeline {
             plan.alpha_pair_count(),
             inputs.data.seq as u32,
             (inputs.data.seq >> 32) as u32,
-            0,
+            inputs.layer_slots.max(1),
             0,
             0,
             0,
@@ -337,6 +362,7 @@ impl MotionPipeline {
                 report_va + MOTION_REPORT_HEADER_BYTES as u64,
             );
             list.SetComputeRootUnorderedAccessView(9, report_va);
+            list.SetComputeRootUnorderedAccessView(10, layer_alpha.resource.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);
             uav_barrier(list);
             transition(
@@ -361,11 +387,19 @@ impl MotionPipeline {
                 SRV_STATES,
             );
             alpha.state = SRV_STATES;
+            transition(
+                list,
+                &layer_alpha.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                SRV_STATES,
+            );
+            layer_alpha.state = SRV_STATES;
             target.pending_report = true;
             self.dispatches = self.dispatches.saturating_add(1);
             Ok(MotionBinding {
                 palette: palette.resource.clone(),
                 alpha_va: alpha.resource.GetGPUVirtualAddress(),
+                layer_alpha_va: layer_alpha.resource.GetGPUVirtualAddress(),
             })
         }
     }

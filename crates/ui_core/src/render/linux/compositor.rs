@@ -303,6 +303,8 @@ struct WrittenSlot {
     palette_offset: u64,
     alpha: vk::Buffer,
     alpha_offset: u64,
+    layer_alpha: vk::Buffer,
+    layer_alpha_offset: u64,
 }
 
 impl GpuRenderer {
@@ -1084,18 +1086,31 @@ impl GpuRenderer {
             self.geometry
                 .prepare(shared, command, payload.geometry(), retired)?;
         let motion_binding = match payload.motion() {
-            Some(data) => Some(self.motion.prepare(
-                shared,
-                command,
-                slot,
-                MotionInputs {
-                    data,
-                    palette: payload.palette().map(|palette| palette.as_ref()),
-                    base_palette: (upload_buffer, regions.palette),
-                    base_alpha: (upload_buffer, regions.alpha),
-                },
-                retired,
-            )?),
+            Some(data) => {
+                let layer_slots = payload
+                    .layers()
+                    .map_or(0, |layers| {
+                        layers
+                            .iter()
+                            .map(|layer| layer.alpha_slot)
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .saturating_add(1);
+                Some(self.motion.prepare(
+                    shared,
+                    command,
+                    slot,
+                    MotionInputs {
+                        data,
+                        palette: payload.palette().map(|palette| palette.as_ref()),
+                        base_palette: (upload_buffer, regions.palette),
+                        base_alpha: (upload_buffer, regions.alpha),
+                        layer_slots,
+                    },
+                    retired,
+                )?)
+            }
             None => None,
         };
         let written = match &motion_binding {
@@ -1106,6 +1121,8 @@ impl GpuRenderer {
                 palette_offset: 0,
                 alpha: binding.alpha,
                 alpha_offset: 0,
+                layer_alpha: binding.layer_alpha,
+                layer_alpha_offset: 0,
             },
             None => WrittenSlot {
                 upload: upload_buffer,
@@ -1114,6 +1131,8 @@ impl GpuRenderer {
                 palette_offset: regions.palette,
                 alpha: upload_buffer,
                 alpha_offset: regions.alpha,
+                layer_alpha: upload_buffer,
+                layer_alpha_offset: regions.alpha,
             },
         };
         if self.written_slots[slot.index] != Some(written) {
@@ -1124,6 +1143,7 @@ impl GpuRenderer {
                 regions,
                 (written.palette, written.palette_offset),
                 (written.alpha, written.alpha_offset),
+                (written.layer_alpha, written.layer_alpha_offset),
             );
             self.written_slots[slot.index] = Some(written);
         }
@@ -2591,6 +2611,7 @@ fn submit_layer_composite(
     command: vk::CommandBuffer,
     pipeline: &Pipeline,
     set: vk::DescriptorSet,
+    main_set: vk::DescriptorSet,
     root: RootUniform,
     words: [f32; LAYER_UNIFORM_DWORDS as usize],
     scissor: [i32; 4],
@@ -2606,7 +2627,7 @@ fn submit_layer_composite(
             vk::PipelineBindPoint::GRAPHICS,
             pipeline.layer_layout(),
             0,
-            &[set],
+            &[set, main_set],
             &[],
         );
         shared.raw().cmd_push_constants(
@@ -2748,6 +2769,7 @@ fn draw_layer_contents(
                 command,
                 pipeline,
                 sample,
+                set,
                 root,
                 layer_composite_words(child_layer, palette, origin, scale),
                 scissor,
@@ -2821,6 +2843,7 @@ fn draw_root_composite(
         command,
         pipeline,
         sample,
+        set,
         root,
         layer_composite_words(layer, palette, [0, 0], scale),
         scissor,
