@@ -14,14 +14,14 @@ layout(location = 6) flat in float v_alpha;
 layout(location = 0) out vec4 out_color;
 
 void main() {
-    float d_outer = sd_rounded_rect(v_local_px, v_half_size, v_radii);
-    float coverage = aa_coverage(d_outer);
+    vec2 frag = gl_FragCoord.xy;
+    float coverage = aa_coverage_sd(v_local_px, v_half_size, v_radii, frag);
     vec4 color = v_color0 * coverage;
     float border = v_border;
     if (border > 0.0) {
         vec4 inner_radii = max(v_radii - border, vec4(0.0));
         vec2 inner_half = max(v_half_size - border, vec2(0.0));
-        float inner = aa_coverage(sd_rounded_rect(v_local_px, inner_half, inner_radii));
+        float inner = aa_coverage_sd(v_local_px, inner_half, inner_radii, frag);
         float ring = max(coverage - inner, 0.0);
         color += (v_color1 - v_color0 * v_color1.a) * ring;
     }

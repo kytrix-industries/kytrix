@@ -233,11 +233,31 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
 }
 
 pub(crate) fn frame_tick(app: &mut App, force: bool) -> Result<FrameTickReport, EngineError> {
+    frame_tick_among(app, force, None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn frame_tick_visible(
+    app: &mut App,
+    force: bool,
+    visible: &[WindowId],
+) -> Result<FrameTickReport, EngineError> {
+    frame_tick_among(app, force, Some(visible))
+}
+
+fn frame_tick_among(
+    app: &mut App,
+    force: bool,
+    visible: Option<&[WindowId]>,
+) -> Result<FrameTickReport, EngineError> {
     app.poll_window_resources();
     let ids: Vec<WindowId> = app.windows.keys().copied().collect();
     let mut candidates: Vec<(bool, Option<std::time::Instant>, u32)> =
         Vec::with_capacity(ids.len());
     for id in ids {
+        if visible.is_some_and(|visible| !visible.contains(&id)) {
+            continue;
+        }
         let Some(window) = app.windows.get(&id) else {
             continue;
         };

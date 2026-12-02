@@ -37,11 +37,10 @@ const PARITY_MATRIX: &[(SnapshotScene, SnapshotTheme, f32)] = &[
     (SnapshotScene::Colors, SnapshotTheme::Light, 1.0),
     (SnapshotScene::Colors, SnapshotTheme::Dark, 1.0),
     (SnapshotScene::Shadow, SnapshotTheme::Light, 1.0),
+    (SnapshotScene::Shadow, SnapshotTheme::Light, 1.25),
     (SnapshotScene::Clip, SnapshotTheme::Light, 1.0),
     (SnapshotScene::ClipSubpixel, SnapshotTheme::Light, 1.0),
 ];
-
-const SHADOW_DPR_125_EXCLUSION: &str = "AD-076: Windows shadow at DPR 1.25 reaches 2 LSB on 2 px (analytic CPU erf vs GPU exp), so it stays out of the <=1 LSB parity matrix; the CPU reference still covers it here and the general tolerance is not widened";
 
 fn covered_cases() -> Vec<SnapshotCase> {
     PARITY_MATRIX
@@ -97,16 +96,6 @@ fn differing_pixels(label: &str, reference: &SnapshotImage, gpu: &SnapshotImage)
         eprintln!("  {label}: reported {reported} pixels above 1 LSB");
     }
     differing
-}
-
-fn parity_end_verified() -> bool {
-    if cfg!(windows) {
-        return true;
-    }
-    eprintln!(
-        "SKIP reference_raster GPU parity on this end: AD-076 rolls the reference-raster parity gate back to the Windows/D3D12+WARP end (macOS shadow reaches 2 LSB on 11 px, Linux border-ring coverage diverges); the CPU-only reference-scope tests still run here"
-    );
-    false
 }
 
 fn compare_with_gpu(case: SnapshotCase) {
@@ -192,9 +181,6 @@ fn compare_with_gpu(case: SnapshotCase) {
 
 #[test]
 fn reference_raster_matches_gpu_within_one_lsb() {
-    if !parity_end_verified() {
-        return;
-    }
     let _guard = gpu_guard();
     for case in covered_cases() {
         compare_with_gpu(case);
@@ -291,7 +277,7 @@ fn reference_stats_cover_quad_shadow_and_clip_classes() {
 fn the_parity_matrix_is_declared_and_every_case_covers_its_classes() {
     assert_eq!(
         PARITY_MATRIX.len(),
-        11,
+        12,
         "parity matrix size is part of the gate"
     );
     let mut names: Vec<String> = covered_cases()
@@ -385,16 +371,16 @@ fn the_parity_matrix_is_declared_and_every_case_covers_its_classes() {
         }
     }
     assert!(
-        !PARITY_MATRIX.iter().any(
+        PARITY_MATRIX.iter().any(
             |(scene, _, scale)| *scene == SnapshotScene::Shadow && (*scale - 1.25).abs() < 1e-6
         ),
-        "{SHADOW_DPR_125_EXCLUSION}"
+        "shadow DPR 1.25 must stay inside the <=1 LSB parity matrix"
     );
     let shadow_125 = reference(case(SnapshotScene::Shadow, SnapshotTheme::Light, 1.25))
-        .expect("the CPU reference still covers the excluded shadow DPR");
+        .expect("the CPU reference covers the shadow DPR 1.25 case");
     assert_eq!(
         shadow_125.stats.shadows, 2,
-        "excluded DPR must still exercise shadows on the CPU scope: {:?}",
+        "shadow DPR 1.25 must exercise shadows on the CPU scope: {:?}",
         shadow_125.stats
     );
     assert_eq!(
@@ -469,9 +455,6 @@ fn rounded_clip_scene() -> TestApp {
 
 #[test]
 fn reference_raster_covers_rounded_clips_and_borders() {
-    if !parity_end_verified() {
-        return;
-    }
     let _guard = gpu_guard();
     let app = rounded_clip_scene();
     let captured = match capture_app(&app) {

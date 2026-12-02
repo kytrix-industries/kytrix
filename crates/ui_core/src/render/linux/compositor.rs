@@ -40,14 +40,14 @@ use crate::{
         RenderStats,
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
-        compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan},
+        compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan, clamped_copy_metrics},
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
             layer_composite_bounds, layer_composite_words, layer_slot,
         },
         retire::GpuResourceHandle,
-        stats::InstanceUpload,
+        stats::{BlitMetrics, InstanceUpload},
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
@@ -56,7 +56,6 @@ use crate::{
 
 const UPLOAD_ALIGN: u64 = 256;
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn surface_bytes(size: (u32, u32)) -> u64 {
     u64::from(size.0.max(1))
         .saturating_mul(u64::from(size.1.max(1)))
@@ -834,8 +833,26 @@ impl GpuRenderer {
         for handle in retired {
             self.sync.retire(slot.signal_value, handle);
         }
-        let (draw_calls, geometry_uploaded_bytes, fast_path_draws) =
+        let (draw_calls, geometry_uploaded_bytes, fast_path_draws, blit) =
             recorded.map_err(|error| self.classify(error))?;
+        let (damage_rects, copy_rects, blit_bytes, full_blit, present_full) = match blit {
+            Some(metrics) => (
+                Some(metrics.damage_rects),
+                Some(metrics.copy_rects),
+                Some(metrics.blit_bytes),
+                Some(metrics.full_blit),
+                Some(metrics.present_full),
+            ),
+            None => (None, None, None, None, None),
+        };
+        #[cfg(not(feature = "perf-probe"))]
+        let _ = (
+            damage_rects,
+            copy_rects,
+            blit_bytes,
+            full_blit,
+            present_full,
+        );
         #[cfg(not(feature = "perf-probe"))]
         let _ = upload;
         Ok((
@@ -867,6 +884,16 @@ impl GpuRenderer {
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
                 #[cfg(feature = "perf-probe")]
+                damage_rects,
+                #[cfg(feature = "perf-probe")]
+                copy_rects,
+                #[cfg(feature = "perf-probe")]
+                blit_bytes,
+                #[cfg(feature = "perf-probe")]
+                full_blit,
+                #[cfg(feature = "perf-probe")]
+                present_full,
+                #[cfg(feature = "perf-probe")]
                 frame: None,
             },
             slot.signal_value,
@@ -882,7 +909,7 @@ impl GpuRenderer {
         image_index: Option<u32>,
         regions: UploadRegions,
         retired: &mut Vec<GpuResourceHandle>,
-    ) -> Result<(u32, usize, FastPathDraws), EngineError> {
+    ) -> Result<(u32, usize, FastPathDraws, Option<BlitMetrics>), EngineError> {
         let full = frame.is_full();
         let rebuild = {
             let atlas = shared.atlas();
@@ -934,7 +961,7 @@ impl GpuRenderer {
         regions: UploadRegions,
         retired: &mut Vec<GpuResourceHandle>,
         full: bool,
-    ) -> Result<(u32, usize, FastPathDraws), EngineError> {
+    ) -> Result<(u32, usize, FastPathDraws, Option<BlitMetrics>), EngineError> {
         let upload_buffer = self.upload.buffer(slot.index);
         let previous = self.written_slots[slot.index];
         if previous != Some((upload_buffer, regions)) {
@@ -970,8 +997,9 @@ impl GpuRenderer {
             self.draw(shared, command, slot, payload, frame, full)?;
         retired.extend(geometry_retired);
         retired.extend(self.layer_targets.take_retired());
+        let mut blit = None;
         if let Some(image_index) = image_index {
-            self.copy_to_swapchain(shared, command, image_index, frame_written(frame))?;
+            blit = self.copy_to_swapchain(shared, command, image_index, frame_written(frame))?;
         }
         if let Some(timer) = self.timer.as_ref() {
             timer.end(command, slot.index);
@@ -985,7 +1013,7 @@ impl GpuRenderer {
         self.submit_commands(shared, slot, command, slot.signal_value, image_index)?;
         self.sync.advance(slot);
         self.last_sequence = slot.signal_value;
-        Ok((draw_calls, geometry_uploaded_bytes, fast_path_draws))
+        Ok((draw_calls, geometry_uploaded_bytes, fast_path_draws, blit))
     }
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn finish_sync(
@@ -1474,12 +1502,15 @@ impl GpuRenderer {
         command: vk::CommandBuffer,
         image_index: u32,
         written: Option<DamageRects>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Option<BlitMetrics>, EngineError> {
         let Some(swapchain) = self.swapchain.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         let extent = swapchain.extent();
         let target = swapchain.image(image_index);
+        let damage_rects = written.map_or(0, |damage| {
+            u32::try_from(damage.as_slice().len()).unwrap_or(u32::MAX)
+        });
         let copy = plan_swapchain_copy(
             self.image_copy_plan.plan(image_index, written),
             extent,
@@ -1487,8 +1518,22 @@ impl GpuRenderer {
         );
         self.image_sync = copy.step;
         self.present_hint = copy.hint;
+        let (copy_rects, blit_bytes) = match copy.step {
+            ImageSyncStep::Nothing => (0, 0),
+            ImageSyncStep::Full => (1, surface_bytes((extent.width, extent.height))),
+            ImageSyncStep::Rects(regions) => {
+                clamped_copy_metrics(&regions, (extent.width, extent.height))
+            }
+        };
+        let metrics = BlitMetrics {
+            damage_rects,
+            copy_rects,
+            blit_bytes,
+            full_blit: matches!(copy.step, ImageSyncStep::Full),
+            present_full: written.is_none(),
+        };
         let copies = match copy.step {
-            ImageSyncStep::Nothing => return Ok(()),
+            ImageSyncStep::Nothing => return Ok(Some(metrics)),
             ImageSyncStep::Full => vec![image_copy(0, 0, extent.width, extent.height)],
             ImageSyncStep::Rects(regions) => regions
                 .as_slice()
@@ -1585,7 +1630,7 @@ impl GpuRenderer {
                 &[back],
             );
         }
-        Ok(())
+        Ok(Some(metrics))
     }
 
     fn submit_commands(
@@ -2740,6 +2785,14 @@ fn plan_swapchain_copy(
             hint: previous_hint,
         };
     }
+    let surface_area = u64::from(extent.width).saturating_mul(u64::from(extent.height));
+    let (_, copy_bytes) = clamped_copy_metrics(&clamped, (extent.width, extent.height));
+    if copy_bytes >= surface_area.saturating_mul(4) {
+        return SwapchainCopy {
+            step: ImageSyncStep::Full,
+            hint: None,
+        };
+    }
     SwapchainCopy {
         step: ImageSyncStep::Rects(clamped),
         hint: Some(clamped),
@@ -2802,7 +2855,7 @@ mod tests {
         render::{
             DirtyRects,
             chain::Palettes,
-            compositor::{CopyPlan, DamageRects, FramePlan, Plan},
+            compositor::{CopyPlan, DamageRects, FramePlan, Plan, clamped_copy_metrics},
             frame::{FramePayload, MAX_FRAMES_IN_FLIGHT},
             linux::device::{SharedGpu, gpu_test_lock},
             timer::FrameTimings,
@@ -2862,6 +2915,36 @@ mod tests {
     }
 
     #[test]
+    fn swapchain_copy_metrics_match_the_windows_copy_extent() {
+        let extent = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let damage = rects(&[
+            DeviceRect::new(dp(0), dp(0), dp(10), dp(20)),
+            DeviceRect::new(dp(40), dp(30), dp(44), dp(34)),
+        ]);
+        let copy = plan_swapchain_copy(CopyPlan::Regions(damage), extent, None);
+        let ImageSyncStep::Rects(regions) = copy.step else {
+            panic!("expected rect copy, got {:?}", copy.step);
+        };
+        assert_eq!(
+            clamped_copy_metrics(&regions, (extent.width, extent.height)),
+            (2, 864),
+            "与 Windows CopyExtent 同值：2 次 copy / (10×20 + 4×4)×4 B"
+        );
+        assert_eq!(copy.hint, Some(regions));
+        let whole = rects(&[DeviceRect::new(dp(0), dp(0), dp(800), dp(600))]);
+        let full = plan_swapchain_copy(CopyPlan::Regions(whole), extent, None);
+        assert_eq!(
+            full.step,
+            ImageSyncStep::Full,
+            "覆盖整面必须降级为整面 copy"
+        );
+        assert_eq!(full.hint, None);
+    }
+
+    #[test]
     fn damage_entirely_outside_the_extent_copies_nothing_and_keeps_the_previous_hint() {
         let extent = vk::Extent2D {
             width: 32,
@@ -2913,6 +2996,28 @@ mod tests {
             errors_after, errors_before,
             "验证层报了 ERROR 级消息（VUID 见 stderr；strict 模式会直接 panic）"
         );
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn an_offscreen_frame_reports_no_damage_or_blit_metrics() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        let stats = renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(1),
+                &FramePayload::empty(),
+                &mut frame,
+                &mut timings,
+            )
+            .expect("headless frame");
+        assert_eq!(stats.damage_rects, None, "离屏无 damage");
+        assert_eq!(stats.copy_rects, None, "离屏无 copy");
+        assert_eq!(stats.blit_bytes, None, "离屏无 blit");
+        assert_eq!(stats.full_blit, None, "离屏无 full_blit");
+        assert_eq!(stats.present_full, None, "离屏无 present_full");
     }
 
     #[test]

@@ -838,6 +838,11 @@ impl SharedGpu {
     pub(crate) fn adapter_name(&self) -> SmolStr {
         self.device_lock().caps().adapter.clone()
     }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn adapter_warp(&self) -> bool {
+        self.device_lock().caps().warp
+    }
 }
 
 impl Drop for SharedGpu {

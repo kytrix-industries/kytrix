@@ -46,6 +46,8 @@ const GPU_VARIANTS: [&str; 11] = [
     "text_run_uber",
 ];
 const GPU_OVERDRAWS: [u32; 4] = [1, 2, 4, 8];
+const E15_HW_ROW: &str = "E15 hardware GPU p95";
+const E15_HW_GPU_P95_LIMIT_NS: f64 = 8_000_000.0;
 const SCENE_PREFIXES: [&str; 26] = [
     "E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "E10", "E11", "E12", "E13", "E14", "E16",
     "E17", "E18", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "S3b",
@@ -144,10 +146,12 @@ const E10_P50_LIMIT_NS: f64 = 3_000_000.0;
 const E10_STAGE_NOTE: &str = "E10 (table 200x8) is hard-gated at p50 <= 3.0 ms (AD-024): P2b measures 2.88 ms, so AD-014's deferred absolute target lands at <=3.0 ms and the original <=1.7 ms design target moves to P3b; the relative P0 comparison still runs next to this absolute row";
 const S3B_MOVE_SCENE: &str = "S3b_g7_selector_pointer_move";
 const S3B_CLICK_SCENE: &str = "S3b_g7_selector_pointer_click";
+const S3B_MOVE_120HZ_SCENE: &str = "S3b_g7_selector_pointer_move_120hz";
+const S3B_CLICK_120HZ_SCENE: &str = "S3b_g7_selector_pointer_click_120hz";
 const S3B_P95_LIMIT_NS: f64 = 800_000.0;
 const S3B_120HZ_P95_LIMIT_NS: f64 = 400_000.0;
 const S3B_MIN_SAMPLES: f64 = 1_000.0;
-const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; application work — action handler callbacks and the focus repair inside dispatch — is booked as FrameProfile.input_action_ns and stays outside T; no pre/commit/present/GPU); the S3b conclusion gate is adjudicated from the real S3 rows of benches/input_present_latency.rs (`input_submit_ns` field), because the headless input_latency rows run without a renderer and only export the T composition split; p95 <= 0.8 ms at 60 Hz is the gate with >= 1000 real input frames, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), and the 120 Hz p95 <= 0.4 ms row needs a 120 Hz panel and stays a registered NOTE";
+const S3B_STAGE_NOTE: &str = "S3b is the input frame submit cost T from FrameProfile.input_submit_ns (dispatch + styles/text/layout/paint/delta/absorb/encode; application work — action handler callbacks and the focus repair inside dispatch — is booked as FrameProfile.input_action_ns and stays outside T; no pre/commit/present/GPU); the S3b conclusion gate is adjudicated from the real S3 rows of benches/input_present_latency.rs (`input_submit_ns` field), because the headless input_latency rows run without a renderer and only export the T composition split; p95 <= 0.8 ms at 60 Hz is the gate with >= 1000 real input frames, p99 is recorded only (design §3.6.4 fixes the phase model so p99 is a consequence of T, not a second budget), and the 120 Hz p95 <= 0.4 ms row is adjudicated from the 120 Hz S3 rows (`S3b_g7_selector_pointer_move_120hz` / `S3b_g7_selector_pointer_click_120hz`) when the panel runs at 120 Hz; without a 120 Hz panel the bench prints `SKIP 120HZ` and the row is a NOTE, never a pass";
 const S3_SCENE_PREFIX: &str = "S3_";
 const S3_MOVE_60HZ_SCENE: &str = "S3_g7_present_pointer_move_60hz";
 const S3_CLICK_60HZ_SCENE: &str = "S3_g7_present_pointer_click_60hz";
@@ -156,7 +160,7 @@ const S3_CLICK_120HZ_SCENE: &str = "S3_g7_present_pointer_click_120hz";
 const S3_120HZ_P95_LIMIT_NS: f64 = 8_300_000.0;
 const S3_MIN_SAMPLES: f64 = 1_000.0;
 const S3_RESIDUAL_LIMIT_NS: f64 = 100_000.0;
-const S3_STAGE_NOTE: &str = "S3 is the end-to-end input latency from the injection timestamp to the frame's flip on-screen instant on a real window + DComp flip swapchain (waitable + SetMaximumFrameLatency(1), benches/input_present_latency.rs): the row value is injection -> flip, where GetLastPresentCount names the present id of that frame's Present1 and DXGI GetFrameStatistics maps that present id to the physical vsync QPC time, so the value is a real flip timestamp instead of a synthetic composition boundary; a sample only counts when flip.at >= FramePresentation.completed_at and presented_at <= flip.at (otherwise it is dropped and counted, never fabricated), and each row also carries `period_ns` (measured refresh period), `input_submit_ns` (real T p95), `input_action_ns` (application work p95) and `residual_ns` (p95 |flip - vsync grid|, which must stay <= 100 us because a flip timestamp that does not land on the vsync grid is not credible evidence); the 60 Hz rows are hard-gated at p95 <= the measured period, p99 <= 2x the measured period and residual p95 <= 100 us with >= 1000 injected input frames, and the S3b input submit T gate is adjudicated from the same rows' `input_submit_ns` (<= 0.8 ms p95); the 120 Hz p95 <= 8.3 ms acceptance row needs a 120 Hz panel and is NOT implemented here (registered as a NOTE); a machine without a real desktop/swapchain prints `SKIP S3` and emits no row, which is reported as a NOTE and never as a pass, and a missing 60 Hz row without `SKIP S3` is a hard failure (no virtual clock may stand in for S3)";
+const S3_STAGE_NOTE: &str = "S3 is the end-to-end input latency from the injection timestamp to the frame's flip on-screen instant on a real window + DComp flip swapchain (waitable + SetMaximumFrameLatency(1), benches/input_present_latency.rs): the row value is injection -> flip, where GetLastPresentCount names the present id of that frame's Present1 and DXGI GetFrameStatistics maps that present id to the physical vsync QPC time, so the value is a real flip timestamp instead of a synthetic composition boundary; a sample only counts when flip.at >= FramePresentation.completed_at and presented_at <= flip.at (otherwise it is dropped and counted, never fabricated), and each row also carries `period_ns` (measured refresh period), `input_submit_ns` (real T p95), `input_action_ns` (application work p95) and `residual_ns` (p95 |flip - vsync grid|, which must stay <= 100 us because a flip timestamp that does not land on the vsync grid is not credible evidence); the 60 Hz rows are hard-gated at p95 <= the measured period, p99 <= 2x the measured period and residual p95 <= 100 us with >= 1000 injected input frames, and the S3b input submit T gate is adjudicated from the same rows' `input_submit_ns` (<= 0.8 ms p95); the 120 Hz rows are hard-gated at p95 <= 8.3 ms, residual p95 <= 100 us with >= 1000 injected input frames when a 120 Hz panel is present, and the S3b 120 Hz T gate reads their `input_submit_ns` (<= 0.4 ms p95); `--refresh 120` requires the measured refresh to fall in 110..=130 Hz, otherwise the bench prints `SKIP 120HZ` and emits no 120 Hz row, which is reported as a NOTE and never as a pass; a machine without a real desktop/swapchain prints `SKIP S3` and emits no row, which is reported as a NOTE and never as a pass, and a missing 60 Hz row without `SKIP S3` is a hard failure (no virtual clock may stand in for S3)";
 const S3B_HEADLESS_PROBE_SCENES: [&str; 2] = [S3B_MOVE_SCENE, S3B_CLICK_SCENE];
 const TEXT_SLOT_LIMIT_BYTES: f64 = 104.0;
 const TEXT_MEMORY_LIMIT_BYTES_PER_NODE: f64 = 614.4;
@@ -198,11 +202,13 @@ enum BenchTarget {
     Criterion,
     CriterionProbe,
     Scenes,
+    Scenes120,
     FirstFrame,
     Memory,
     WindowBench,
     MultiWindow,
     Gpu,
+    GpuHardware,
 }
 
 impl BenchTarget {
@@ -211,11 +217,13 @@ impl BenchTarget {
             Self::Criterion => "criterion",
             Self::CriterionProbe => "criterion_probe",
             Self::Scenes => "scenes",
+            Self::Scenes120 => "scenes_120hz",
             Self::FirstFrame => "first_frame",
             Self::Memory => "memory",
             Self::WindowBench => "window_bench",
             Self::MultiWindow => "multi_window",
             Self::Gpu => "gpu",
+            Self::GpuHardware => "gpu_hardware",
         }
     }
 }
@@ -314,6 +322,15 @@ fn commands() -> Vec<BenchCommand> {
             target: BenchTarget::Scenes,
         },
         BenchCommand {
+            label: "bench(ui_core,input_present_latency,120hz)".to_owned(),
+            args: {
+                let mut args = bench_args(&["perf-probe", "automation"], "input_present_latency");
+                args.extend(["--".to_owned(), "--refresh".to_owned(), "120".to_owned()]);
+                args
+            },
+            target: BenchTarget::Scenes120,
+        },
+        BenchCommand {
             label: "bench(ui_core,first_frame)".to_owned(),
             args: bench_args(&["perf-probe"], "first_frame"),
             target: BenchTarget::FirstFrame,
@@ -352,6 +369,24 @@ fn commands() -> Vec<BenchCommand> {
             .map(|argument| (*argument).to_owned())
             .collect(),
             target: BenchTarget::Gpu,
+        },
+        BenchCommand {
+            label: "gpu_gate(ui_core,hardware)".to_owned(),
+            args: [
+                "run",
+                "--release",
+                "-p",
+                "ui_core",
+                "--no-default-features",
+                "--features",
+                "perf-probe",
+                "--example",
+                "gpu_gate",
+            ]
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect(),
+            target: BenchTarget::GpuHardware,
         },
     ]
 }
@@ -427,7 +462,10 @@ struct MeasuredData {
     memory: MemorySection,
     text_memory: TextMemory,
     gpu: GpuSection,
+    gpu_hardware: Option<GpuSection>,
     s3_skip: Option<String>,
+    s3_120_skip: Option<String>,
+    e15_hw_skip: Option<String>,
 }
 
 impl MeasuredData {
@@ -452,7 +490,10 @@ impl MeasuredData {
                 measured_frames: None,
                 fill_sweep: Vec::new(),
             },
+            gpu_hardware: None,
             s3_skip: None,
+            s3_120_skip: None,
+            e15_hw_skip: None,
         }
     }
 }
@@ -866,6 +907,7 @@ struct GpuGateOutput {
     schema: String,
     adapter: String,
     adapter_name: Option<String>,
+    adapter_warp: Option<bool>,
     measured_frames: u32,
     records: Vec<GpuGateRecordOutput>,
 }
@@ -886,6 +928,17 @@ struct GpuGateRecordOutput {
 }
 
 fn parse_gpu_output(output: &str) -> Result<GpuSection, GateError> {
+    parse_gpu_output_for(output, None)
+}
+
+fn parse_hardware_gpu_output(output: &str) -> Result<GpuSection, GateError> {
+    parse_gpu_output_for(output, Some("hardware"))
+}
+
+fn parse_gpu_output_for(
+    output: &str,
+    expected_adapter: Option<&str>,
+) -> Result<GpuSection, GateError> {
     const TARGET: &str = "gpu";
     let missing = || GateError::BenchNoOutput {
         target: TARGET,
@@ -913,6 +966,22 @@ fn parse_gpu_output(output: &str) -> Result<GpuSection, GateError> {
             target: TARGET,
             field: "adapter",
             value: parsed.adapter,
+        });
+    }
+    if let Some(expected) = expected_adapter
+        && parsed.adapter != expected
+    {
+        return Err(GateError::BenchValue {
+            target: TARGET,
+            field: "adapter",
+            value: parsed.adapter,
+        });
+    }
+    if expected_adapter == Some("hardware") && parsed.adapter_warp != Some(false) {
+        return Err(GateError::BenchValue {
+            target: TARGET,
+            field: "adapter_warp",
+            value: format!("{:?}", parsed.adapter_warp),
         });
     }
     let Some(adapter_name) = parsed.adapter_name.filter(|name| !name.trim().is_empty()) else {
@@ -1001,7 +1070,11 @@ fn parse_gpu_output(output: &str) -> Result<GpuSection, GateError> {
         }
     }
     Ok(GpuSection {
-        build: BaselineBuild::Warp,
+        build: if parsed.adapter == "warp" {
+            BaselineBuild::Warp
+        } else {
+            BaselineBuild::PerfProbe
+        },
         features: probe_features(),
         adapter: Some(parsed.adapter),
         adapter_name: Some(adapter_name),
@@ -1865,6 +1938,129 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             format_duration_ns(period * 2.0),
         ));
     }
+    let mut s3_120_missing: Vec<&'static str> = Vec::new();
+    for (scene, s3b_row) in [
+        (S3_MOVE_120HZ_SCENE, S3B_MOVE_120HZ_SCENE),
+        (S3_CLICK_120HZ_SCENE, S3B_CLICK_120HZ_SCENE),
+    ] {
+        let Some(record) = s3_rows.iter().find(|record| record.name == scene) else {
+            s3_120_missing.push(scene);
+            continue;
+        };
+        let observation = s3_observation(scene);
+        let Some(period_ns) = observation.and_then(|observation| observation.counters.period_ns)
+        else {
+            report.absolute_missing.push(scene);
+            report.stage_notes.push(format!(
+                "{scene}: the 120 Hz S3 row does not export `period_ns`, so the measured-period p99 gate has no measurement; {S3_STAGE_NOTE}"
+            ));
+            continue;
+        };
+        let Some(p95) = record.p95_ns else {
+            report.absolute_missing.push(scene);
+            continue;
+        };
+        push_absolute(
+            report,
+            scene,
+            "p95",
+            p95,
+            S3_120HZ_P95_LIMIT_NS,
+            absolute_verdict(p95, S3_120HZ_P95_LIMIT_NS),
+        );
+        match record.p99_ns {
+            Some(p99) => push_absolute(
+                report,
+                scene,
+                "p99",
+                p99,
+                period_ns as f64 * 2.0,
+                absolute_verdict(p99, period_ns as f64 * 2.0),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        match record.samples.map(f64::from) {
+            Some(samples) => push_absolute(
+                report,
+                scene,
+                "samples",
+                samples,
+                S3_MIN_SAMPLES,
+                absolute_at_least(samples, S3_MIN_SAMPLES),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        match observation.and_then(|observation| observation.counters.input_submit_ns) {
+            Some(t_p95) => push_absolute(
+                report,
+                s3b_row,
+                "input_submit",
+                t_p95 as f64,
+                S3B_120HZ_P95_LIMIT_NS,
+                absolute_verdict(t_p95 as f64, S3B_120HZ_P95_LIMIT_NS),
+            ),
+            None => report.absolute_missing.push(s3b_row),
+        }
+        match observation.and_then(|observation| observation.counters.residual_ns) {
+            Some(residual) => push_absolute(
+                report,
+                scene,
+                "residual",
+                residual as f64,
+                S3_RESIDUAL_LIMIT_NS,
+                absolute_verdict(residual as f64, S3_RESIDUAL_LIMIT_NS),
+            ),
+            None => report.absolute_missing.push(scene),
+        }
+        report.stage_notes.push(format!(
+            "{scene}: measured 120 Hz S3 p50 {} / p95 {} / p99 {} / residual p95 {} / T p95 {} / application p95 {} over {} injected input frames; S3 gate p95 <= {} and p99 <= 2x measured period {}, S3b gate `{s3b_row}` input_submit p95 <= {}; {S3_STAGE_NOTE}",
+            record
+                .p50_ns
+                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            format_duration_ns(p95),
+            record
+                .p99_ns
+                .map_or_else(|| "n/a".to_owned(), format_duration_ns),
+            observation
+                .and_then(|observation| observation.counters.residual_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
+            observation
+                .and_then(|observation| observation.counters.input_submit_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
+            observation
+                .and_then(|observation| observation.counters.input_action_ns)
+                .map_or_else(|| "n/a".to_owned(), |value| format_duration_ns(value as f64)),
+            record
+                .samples
+                .map_or_else(|| "n/a".to_owned(), |samples| samples.to_string()),
+            format_duration_ns(S3_120HZ_P95_LIMIT_NS),
+            format_duration_ns(period_ns as f64 * 2.0),
+            format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
+        ));
+    }
+    if let Some(skip) = measured.s3_120_skip.as_deref() {
+        report.stage_notes.push(format!(
+            "S3/S3b 120 Hz: {skip}；120 Hz 验收行不产出、不判失败，也不冒充通过（需要 120 Hz 面板与 --refresh 120 实测周期在 110..=130 Hz）；{S3_STAGE_NOTE}"
+        ));
+    } else if !s3_120_missing.is_empty() {
+        if let Some(skip) = measured.s3_skip.as_deref() {
+            report.stage_notes.push(format!(
+                "S3/S3b 120 Hz: {skip}；没有真实 present 路径时 120 Hz 行同样不产出、不判失败，也不冒充通过；{S3_STAGE_NOTE}"
+            ));
+        } else {
+            for scene in &s3_120_missing {
+                report.absolute_missing.push(scene);
+            }
+            report.stage_notes.push(format!(
+                "S3/S3b 120 Hz: 没有 `SKIP 120HZ` 但 120 Hz 行（{}）缺失：这是硬失败，120 Hz 门禁不得当作通过；{S3_STAGE_NOTE}",
+                s3_120_missing
+                    .iter()
+                    .map(|scene| (*scene).to_owned())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            ));
+        }
+    }
     if !s3_missing.is_empty() {
         let missing = s3_missing
             .iter()
@@ -1879,8 +2075,9 @@ fn absolute_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
                 "S3: {skip}；本机没有真实 present 路径，60 Hz 验收行（{missing}）缺失只作 NOTE，绝不算通过；{S3_STAGE_NOTE}"
             )),
             None if has_120hz => report.stage_notes.push(format!(
-                "S3: the panel rows are 120 Hz, so the 60 Hz acceptance rows ({missing}) are absent; the 120 Hz p95 <= {} acceptance gate is NOT implemented (registered as a NOTE) and is never adjudicated as a pass; {S3_STAGE_NOTE}",
+                "S3: the panel rows are 120 Hz, so the 60 Hz acceptance rows ({missing}) are absent; the 120 Hz rows are adjudicated above at p95 <= {} / S3b input_submit <= {}, and their absence is covered by `SKIP 120HZ`; a 60 Hz row cannot be produced on a 120 Hz-only panel, so this is a NOTE only; {S3_STAGE_NOTE}",
                 format_duration_ns(S3_120HZ_P95_LIMIT_NS),
+                format_duration_ns(S3B_120HZ_P95_LIMIT_NS),
             )),
             None => {
                 for scene in &s3_missing {
@@ -2058,7 +2255,82 @@ fn glyph_upload_gates(measured: &MeasuredData, report: &mut ComparisonReport) {
             _ => report.absolute_missing.push(probe.row),
         }
     }
+    e15_hardware_gate(measured, report);
     multi_window_absolute_gates(measured, report);
+}
+
+fn e15_hardware_gate(measured: &MeasuredData, report: &mut ComparisonReport) {
+    let Some(gpu) = measured.gpu_hardware.as_ref() else {
+        match measured.e15_hw_skip.as_deref() {
+            Some(skip) => report.stage_notes.push(format!(
+                "E15 hardware: {skip}；没有非 WARP hardware GPU 或没有 D3D12 timestamp，E15-HW 只登记 SKIP、不判失败也不冒充通过；WARP 的相对门禁仍由 gpu_gate --warp 负责"
+            )),
+            None => report.stage_notes.push(
+                "E15 hardware: 本次运行没有 hardware gpu_gate 记录也没有 `SKIP E15-HW`，E15 hardware 绝对门禁没有测量（NOTE，不算通过）".to_owned(),
+            ),
+        }
+        return;
+    };
+    let mut worst: Option<(&str, f64)> = None;
+    let mut missing = 0usize;
+    for record in &gpu.fill_sweep {
+        match record.gpu_ns_p95 {
+            Some(p95) => {
+                if worst.is_none_or(|(_, previous)| (p95 as f64) > previous) {
+                    worst = Some((record.name.as_str(), p95 as f64));
+                }
+            }
+            None => missing = missing.saturating_add(1),
+        }
+    }
+    let Some((worst_name, worst_p95)) = worst else {
+        report.stage_notes.push(
+            "E15 hardware: hardware gpu_gate 记录里没有任何 gpu_ns_p95，E15-HW 不判通过".to_owned(),
+        );
+        return;
+    };
+    if missing > 0 {
+        report.stage_notes.push(format!(
+            "E15 hardware: {missing} 条记录缺 gpu_ns_p95，E15-HW 只按其余记录判定，缺失项不伪造"
+        ));
+    }
+    push_absolute(
+        report,
+        E15_HW_ROW,
+        "gpu p95",
+        worst_p95,
+        E15_HW_GPU_P95_LIMIT_NS,
+        absolute_verdict(worst_p95, E15_HW_GPU_P95_LIMIT_NS),
+    );
+    let p50_min = gpu
+        .fill_sweep
+        .iter()
+        .filter_map(|record| record.gpu_ns_p50)
+        .min()
+        .map_or_else(
+            || "n/a".to_owned(),
+            |value| format_duration_ns(value as f64),
+        );
+    let p50_max = gpu
+        .fill_sweep
+        .iter()
+        .filter_map(|record| record.gpu_ns_p50)
+        .max()
+        .map_or_else(
+            || "n/a".to_owned(),
+            |value| format_duration_ns(value as f64),
+        );
+    report.stage_notes.push(format!(
+        "E15 hardware: adapter=`{}` adapter_warp=false，{} 条 4K fill-sweep 记录（{} measured frames each），最坏 p95 `{worst_name}` = {} against the hardware absolute limit <= {}（p50 range {}..{}）；该行不使用 WARP 的 <=1.1x 相对规则",
+        gpu.adapter_name.as_deref().unwrap_or("unknown"),
+        gpu.fill_sweep.len(),
+        gpu.measured_frames
+            .map_or_else(|| "n/a".to_owned(), |frames| frames.to_string()),
+        format_duration_ns(worst_p95),
+        format_duration_ns(E15_HW_GPU_P95_LIMIT_NS),
+        p50_min,
+        p50_max,
+    ));
 }
 
 fn push_absolute_p95(
@@ -3062,13 +3334,32 @@ fn merge_gpu(runs: &[GpuSection]) -> Result<GpuSection, GateError> {
         });
     }
     Ok(GpuSection {
-        build: BaselineBuild::Warp,
+        build: first.build,
         features: probe_features(),
         adapter: first.adapter.clone(),
         adapter_name: first.adapter_name.clone(),
         measured_frames: first.measured_frames,
         fill_sweep,
     })
+}
+
+fn merge_hardware_gpu(runs: &[MeasuredData]) -> Result<Option<GpuSection>, GateError> {
+    let present = runs.iter().filter(|run| run.gpu_hardware.is_some()).count();
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != runs.len() {
+        return Err(GateError::BenchInconsistent {
+            target: "gpu_hardware",
+            name: "hardware".to_owned(),
+            field: "presence",
+        });
+    }
+    let sections = runs
+        .iter()
+        .filter_map(|run| run.gpu_hardware.clone())
+        .collect::<Vec<_>>();
+    Ok(Some(merge_gpu(&sections)?))
 }
 
 fn merge_observations(runs: &[MeasuredData]) -> Vec<SceneObservation> {
@@ -3249,6 +3540,7 @@ fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
             .collect::<Vec<_>>(),
     )?;
     let gpu = merge_gpu(&runs.iter().map(|run| run.gpu.clone()).collect::<Vec<_>>())?;
+    let gpu_hardware = merge_hardware_gpu(runs)?;
     let text_memory = merge_text_memory(runs);
     Ok(MeasuredData {
         criterion,
@@ -3258,7 +3550,10 @@ fn merge_runs(runs: &[MeasuredData]) -> Result<MeasuredData, GateError> {
         memory,
         text_memory,
         gpu,
+        gpu_hardware,
         s3_skip: runs.iter().find_map(|run| run.s3_skip.clone()),
+        s3_120_skip: runs.iter().find_map(|run| run.s3_120_skip.clone()),
+        e15_hw_skip: runs.iter().find_map(|run| run.e15_hw_skip.clone()),
     })
 }
 
@@ -3403,11 +3698,15 @@ fn overhead_sample(anchor_text: &str, probe_text: &str) -> Result<OverheadSample
     })
 }
 
-fn s3_skip_message(text: &str) -> Option<String> {
+fn skip_message(text: &str, prefix: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim_end_matches('\r').trim_start();
-        line.starts_with("SKIP S3").then(|| line.to_owned())
+        line.starts_with(prefix).then(|| line.to_owned())
     })
+}
+
+fn s3_skip_message(text: &str) -> Option<String> {
+    skip_message(text, "SKIP S3")
 }
 
 fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, GateError> {
@@ -3415,6 +3714,12 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
     for (target, text) in captured {
         if let Some(skip) = s3_skip_message(text) {
             measured.s3_skip = Some(skip);
+        }
+        if let Some(skip) = skip_message(text, "SKIP 120HZ") {
+            measured.s3_120_skip = Some(skip);
+        }
+        if let Some(skip) = skip_message(text, "SKIP E15-HW") {
+            measured.e15_hw_skip = Some(skip);
         }
         match target {
             BenchTarget::Criterion | BenchTarget::CriterionProbe => {
@@ -3437,13 +3742,21 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                 measured.text_memory = text_memory;
             }
             BenchTarget::Gpu => measured.gpu = parse_gpu_output(text)?,
+            BenchTarget::GpuHardware => {
+                if measured.e15_hw_skip.is_none() {
+                    measured.gpu_hardware = Some(parse_hardware_gpu_output(text)?);
+                }
+            }
             BenchTarget::Scenes
+            | BenchTarget::Scenes120
             | BenchTarget::FirstFrame
             | BenchTarget::WindowBench
             | BenchTarget::MultiWindow => {
+                let replace_s3_rows = *target == BenchTarget::Scenes120;
                 let lines = parse_scene_output(text, *target)?;
                 if lines.is_empty() {
-                    if s3_skip_message(text).is_some() {
+                    if s3_skip_message(text).is_some() || skip_message(text, "SKIP 120HZ").is_some()
+                    {
                         continue;
                     }
                     return Err(GateError::BenchNoOutput {
@@ -3453,11 +3766,29 @@ fn parse_captured(captured: &[(BenchTarget, String)]) -> Result<MeasuredData, Ga
                 }
                 for line in lines {
                     let record = line.record;
-                    if measured
+                    let existing = measured
                         .scenes
                         .iter()
-                        .any(|existing| existing.name == record.name)
-                    {
+                        .position(|existing| existing.name == record.name);
+                    if let Some(position) = existing {
+                        if replace_s3_rows && record.name.starts_with(S3_SCENE_PREFIX) {
+                            measured.scenes[position] = record;
+                            let observation = SceneObservation {
+                                name: measured.scenes[position].name.clone(),
+                                paint: line.paint,
+                                counters: line.counters,
+                            };
+                            if let Some(index) = measured
+                                .observations
+                                .iter()
+                                .position(|entry| entry.name == observation.name)
+                            {
+                                measured.observations[index] = observation;
+                            } else {
+                                measured.observations.push(observation);
+                            }
+                            continue;
+                        }
                         return Err(GateError::BenchDuplicate {
                             target: target.name(),
                             name: record.name,
@@ -3775,6 +4106,26 @@ fn record_notes(measured: &MeasuredData, runs: u32) -> Vec<String> {
             "bench: the gpu fill sweep ran on `{adapter_name}`; gpu_ns_p50/p95 are D3D12 timestamp query percentiles, bytes_px/coverage_px are static values compared for exact equality, and uploaded_bytes 0 is the steady-state upload count rather than an upload gate"
         ));
     }
+    if let Some(gpu) = &measured.gpu_hardware {
+        notes.push(format!(
+            "bench: the E15 hardware fill sweep ran on `{}` (adapter_warp=false, {} records, {} measured frames each); its gpu_ns_p50/p95 are hardware D3D12 timestamp percentiles and are gated absolutely at p95 <= {} by the compare step, not recorded into the WARP baseline",
+            gpu.adapter_name.as_deref().unwrap_or("unknown"),
+            gpu.fill_sweep.len(),
+            gpu.measured_frames
+                .map_or_else(|| "n/a".to_owned(), |frames| frames.to_string()),
+            format_duration_ns(E15_HW_GPU_P95_LIMIT_NS),
+        ));
+    }
+    if let Some(skip) = &measured.e15_hw_skip {
+        notes.push(format!(
+            "bench: E15 hardware GPU timing was skipped: {skip} (the WARP baseline is unchanged; E15-HW is never a pass without a non-WARP timestamp)"
+        ));
+    }
+    if let Some(skip) = &measured.s3_120_skip {
+        notes.push(format!(
+            "bench: 120 Hz S3/S3b rows were skipped: {skip} (the 60 Hz S3 rows remain the hard gate; a 120 Hz row is never fabricated without a 110..=130 Hz measured refresh)"
+        ));
+    }
     notes
 }
 
@@ -3811,7 +4162,7 @@ fn absolute_gate_lines(output: &Output) {
     output.line(
         StreamKind::Stdout,
         &format!(
-            "   s3b:       T p95 <= {} is adjudicated from the real S3 rows (`input_submit_ns`) with >= {S3B_MIN_SAMPLES:.0} injected input frames each; the headless {} / {} rows are T composition probes only (no renderer, no present) and are never the conclusion gate; T p99 is recorded as a NOTE and the 120 Hz p95 <= {} row needs a 120 Hz panel; {S3B_STAGE_NOTE}",
+            "   s3b:       T p95 <= {} is adjudicated from the real S3 rows (`input_submit_ns`) with >= {S3B_MIN_SAMPLES:.0} injected input frames each; the headless {} / {} rows are T composition probes only (no renderer, no present) and are never the conclusion gate; T p99 is recorded as a NOTE; the 120 Hz T gate p95 <= {} is adjudicated from the 120 Hz S3 rows (`S3b_g7_selector_pointer_move_120hz` / `S3b_g7_selector_pointer_click_120hz`) and requires a 120 Hz panel; `SKIP 120HZ` is a NOTE, never a pass; {S3B_STAGE_NOTE}",
             format_duration_ns(S3B_P95_LIMIT_NS),
             S3B_MOVE_SCENE,
             S3B_CLICK_SCENE,
@@ -3821,11 +4172,22 @@ fn absolute_gate_lines(output: &Output) {
     output.line(
         StreamKind::Stdout,
         &format!(
-            "   s3:        end-to-end input latency p95 <= the measured period and p99 <= 2x the measured period, residual p95 <= {}, for {} and {} with >= {S3_MIN_SAMPLES:.0} injected input frames each on a 60 Hz panel (real window + DComp flip swapchain, on-screen instant = flip timestamp from GetLastPresentCount + DXGI GetFrameStatistics, flip.at >= completed_at and presented_at <= flip.at or the sample is dropped and counted); a missing 60 Hz row without `SKIP S3` is a hard failure, `SKIP S3` is only a NOTE; the 120 Hz p95 <= {} acceptance gate is NOT implemented ({S3_MOVE_120HZ_SCENE} / {S3_CLICK_120HZ_SCENE} stay NOTE); {S3_STAGE_NOTE}",
+            "   s3:        end-to-end input latency p95 <= the measured period and p99 <= 2x the measured period, residual p95 <= {}, for {} and {} with >= {S3_MIN_SAMPLES:.0} injected input frames each on a 60 Hz panel (real window + DComp flip swapchain, on-screen instant = flip timestamp from GetLastPresentCount + DXGI GetFrameStatistics, flip.at >= completed_at and presented_at <= flip.at or the sample is dropped and counted); a missing 60 Hz row without `SKIP S3` is a hard failure, `SKIP S3` is only a NOTE; the 120 Hz rows {} / {} are adjudicated at p95 <= {} with residual p95 <= {} and >= {S3_MIN_SAMPLES:.0} frames when a 120 Hz panel is present, otherwise `SKIP 120HZ` keeps them a NOTE and never a pass; {S3_STAGE_NOTE}",
             format_duration_ns(S3_RESIDUAL_LIMIT_NS),
             S3_MOVE_60HZ_SCENE,
             S3_CLICK_60HZ_SCENE,
+            S3_MOVE_120HZ_SCENE,
+            S3_CLICK_120HZ_SCENE,
             format_duration_ns(S3_120HZ_P95_LIMIT_NS),
+            format_duration_ns(S3_RESIDUAL_LIMIT_NS),
+        ),
+    );
+    output.line(
+        StreamKind::Stdout,
+        &format!(
+            "   e15-hw:    non-WARP hardware GPU fill sweep p95 <= {} ({}; absolute record, the WARP <=1.1x relative rule does not apply); no non-WARP hardware GPU or no D3D12 timestamp prints `SKIP E15-HW` and is a NOTE, never a pass",
+            format_duration_ns(E15_HW_GPU_P95_LIMIT_NS),
+            E15_HW_ROW,
         ),
     );
 }
@@ -3862,7 +4224,7 @@ fn dry_run_lines(output: &Output, pairs: u32, runs: u32) {
     );
     output.line(
         StreamKind::Stdout,
-        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload, the real S3 rows (p95 <= measured period, p99 <= 2x period, residual p95 <= 100 us, and the S3b T p95 <= 0.8 ms read from their `input_submit_ns`), the multi-window W1/W1b/W2/W2a CPU rows with their resubmitted-chunk counters, are evaluated from the merged SCENE/memory rows; the headless S3b_* rows are T composition probes only; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
+        "   absolute: after the overhead pairs the E1 p50/slope, E5 p50, E1 paint_scanned, P2a text budgets (E7/E8a/E8b/E4b/E17), the 1k/2k glyph upload identities, text memory/TextSlot, upload, the real S3 rows (60 Hz: p95 <= measured period, p99 <= 2x period, residual p95 <= 100 us, S3b T p95 <= 0.8 ms; 120 Hz: p95 <= 8.3 ms, S3b T p95 <= 0.4 ms, or `SKIP 120HZ` NOTE), the E15 non-WARP hardware GPU p95 <= 8 ms absolute row (or `SKIP E15-HW` NOTE), the multi-window W1/W1b/W2/W2a CPU rows with their resubmitted-chunk counters, are evaluated from the merged SCENE/memory/gpu rows; the headless S3b_* rows are T composition probes only; E2 stays relative to the P0 baseline and E10 is hard-gated at p50 <= 3.0 ms (AD-024) next to its relative row",
     );
 }
 
@@ -4324,6 +4686,9 @@ mod tests {
 
     fn measured_full() -> MeasuredData {
         let mut measured = MeasuredData::empty();
+        measured.s3_120_skip =
+            Some("SKIP 120HZ 请求 120 Hz，但当前显示器实测 59.00 Hz（60hz）".to_owned());
+        measured.e15_hw_skip = Some("SKIP E15-HW 本机没有可用的非 WARP hardware GPU".to_owned());
         measured.criterion = CRITERION_NAMES
             .iter()
             .map(|name| record(name, Some(1_000.0), Some(1_100.0)))
@@ -4714,11 +5079,13 @@ mod tests {
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench scenes",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_latency",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_present_latency",
+                "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_present_latency -- --refresh 120",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame",
                 "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,fake-second-window --bench window_bench",
                 "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench multi_window",
                 "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp",
+                "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate",
             ]
         );
     }
@@ -5863,6 +6230,42 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
     }
 
     #[test]
+    fn a_skip_120hz_output_is_parsed_as_a_note() {
+        let captured = vec![(
+            BenchTarget::Scenes120,
+            "SKIP 120HZ 请求 120 Hz，但当前显示器实测 59.00 Hz（60hz）\n".to_owned(),
+        )];
+        let measured = parse_captured(&captured).expect("SKIP 120HZ 不得当成空输出错误");
+        assert!(measured.scenes.is_empty());
+        assert!(
+            measured
+                .s3_120_skip
+                .as_deref()
+                .is_some_and(|skip| skip.contains("59.00 Hz")),
+            "{:?}",
+            measured.s3_120_skip
+        );
+    }
+
+    #[test]
+    fn a_skip_e15_hw_output_is_parsed_as_a_note() {
+        let captured = vec![(
+            BenchTarget::GpuHardware,
+            "SKIP E15-HW 本机没有可用的非 WARP hardware GPU\n".to_owned(),
+        )];
+        let measured = parse_captured(&captured).expect("SKIP E15-HW 不得当成空输出错误");
+        assert!(measured.gpu_hardware.is_none());
+        assert!(
+            measured
+                .e15_hw_skip
+                .as_deref()
+                .is_some_and(|skip| skip.contains("hardware GPU")),
+            "{:?}",
+            measured.e15_hw_skip
+        );
+    }
+
+    #[test]
     fn the_absolute_p1_and_p2a_gates_pass_clean_measurements() {
         let baseline = recorded_baseline();
         let report = compare(&baseline, &measured_full(), Some(overhead(0.0)));
@@ -6361,9 +6764,17 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         );
     }
 
-    #[test]
-    fn a_120hz_s3_row_is_a_note_and_is_not_adjudicated() {
-        let baseline = recorded_baseline();
+    fn s3_120_counters() -> SceneCounters {
+        SceneCounters {
+            period_ns: Some(8_333_333),
+            input_submit_ns: Some(320_000),
+            input_action_ns: Some(2_000),
+            residual_ns: Some(20_000),
+            ..SceneCounters::default()
+        }
+    }
+
+    fn measured_120hz() -> MeasuredData {
         let mut measured = measured_full();
         measured
             .scenes
@@ -6371,28 +6782,211 @@ SCENE scene_a p50_ns=1 p95_ns=2 p99_ns=3 frame_class=bulk uploaded_bytes=null al
         measured
             .observations
             .retain(|observation| !observation.name.starts_with(S3_SCENE_PREFIX));
-        measured.scenes.push(scene(
-            S3_MOVE_120HZ_SCENE,
-            4_000_000.0,
-            5_000_000.0,
-            6_000_000.0,
-            1_000,
-        ));
+        measured.scenes.extend([
+            scene(
+                S3_MOVE_120HZ_SCENE,
+                3_500_000.0,
+                8_300_000.0,
+                9_000_000.0,
+                1_024,
+            ),
+            scene(
+                S3_CLICK_120HZ_SCENE,
+                3_600_000.0,
+                8_200_000.0,
+                9_100_000.0,
+                1_024,
+            ),
+        ]);
+        measured.observations.extend([
+            observation(S3_MOVE_120HZ_SCENE, None, None, s3_120_counters()),
+            observation(S3_CLICK_120HZ_SCENE, None, None, s3_120_counters()),
+        ]);
+        measured
+    }
+
+    #[test]
+    fn a_120hz_s3_row_is_adjudicated_with_the_120hz_limits() {
+        let baseline = recorded_baseline();
+        let report = compare(&baseline, &measured_120hz(), Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_120HZ_SCENE, "p95").limit,
+            S3_120HZ_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_120HZ_SCENE, "p95").verdict,
+            ComparisonVerdict::Pass
+        );
+        assert_eq!(
+            absolute_row(&report, S3B_MOVE_120HZ_SCENE, "input_submit").limit,
+            S3B_120HZ_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, S3B_MOVE_120HZ_SCENE, "input_submit").verdict,
+            ComparisonVerdict::Pass
+        );
+
+        let mut over = measured_120hz();
+        set_scene_p95(&mut over, S3_MOVE_120HZ_SCENE, S3_120HZ_P95_LIMIT_NS + 1.0);
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3_MOVE_120HZ_SCENE, "p95").verdict,
+            ComparisonVerdict::Fail
+        );
+
+        let mut over_t = measured_120hz();
+        set_counters(
+            &mut over_t,
+            S3_CLICK_120HZ_SCENE,
+            SceneCounters {
+                input_submit_ns: Some((S3B_120HZ_P95_LIMIT_NS as u64) + 1),
+                ..s3_120_counters()
+            },
+        );
+        let report = compare(&baseline, &over_t, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, S3B_CLICK_120HZ_SCENE, "input_submit").verdict,
+            ComparisonVerdict::Fail
+        );
+    }
+
+    #[test]
+    fn a_skip_120hz_output_is_a_note_and_never_a_pass() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.s3_120_skip = Some(
+            "SKIP 120HZ 请求 120 Hz，但当前显示器实测 59.00 Hz（60hz）；不伪造 120hz 行".to_owned(),
+        );
         let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
         assert!(
             !report
                 .absolute
                 .iter()
-                .any(|row| row.name == S3_MOVE_120HZ_SCENE),
-            "120 Hz 行只做 NOTE，不做绝对门禁"
+                .any(|row| row.name.starts_with("S3_g7_present") && row.name.ends_with("120hz")),
+            "SKIP 120HZ 不得生成 120 Hz 绝对门禁行"
         );
         assert!(
             report
                 .stage_notes
                 .iter()
-                .any(|note| note.contains("the panel rows are 120 Hz")),
+                .any(|note| note.contains("SKIP 120HZ") && note.contains("不冒充通过")),
             "{:?}",
             report.stage_notes
+        );
+    }
+
+    #[test]
+    fn a_skip_e15_hw_output_is_a_note_and_never_a_pass() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.e15_hw_skip = Some("SKIP E15-HW 本机没有可用的非 WARP hardware GPU".to_owned());
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert!(
+            !report.absolute.iter().any(|row| row.name == E15_HW_ROW),
+            "SKIP E15-HW 不得生成 hardware 绝对门禁行"
+        );
+        assert!(
+            report
+                .stage_notes
+                .iter()
+                .any(|note| note.contains("SKIP E15-HW") && note.contains("不冒充通过")),
+            "{:?}",
+            report.stage_notes
+        );
+    }
+
+    #[test]
+    fn e15_hardware_rows_are_gated_absolutely_not_by_the_warp_relative_rule() {
+        let baseline = recorded_baseline();
+        let mut measured = measured_full();
+        measured.gpu_hardware = Some(GpuSection {
+            build: BaselineBuild::PerfProbe,
+            features: probe_features(),
+            adapter: Some("hardware".to_owned()),
+            adapter_name: Some("NVIDIA GeForce RTX 5080".to_owned()),
+            measured_frames: Some(GPU_MIN_MEASURED_FRAMES),
+            fill_sweep: vec![
+                gpu_record("solid_overdraw_1", 1_000_000, 2_000_000),
+                gpu_record("quad_overdraw_8", 2_000_000, 7_900_000),
+            ],
+        });
+        let report = compare(&baseline, &measured, Some(overhead(0.0)));
+        assert_eq!(report.failures(), 0);
+        assert_eq!(
+            absolute_row(&report, E15_HW_ROW, "gpu p95").limit,
+            E15_HW_GPU_P95_LIMIT_NS
+        );
+        assert_eq!(
+            absolute_row(&report, E15_HW_ROW, "gpu p95").verdict,
+            ComparisonVerdict::Pass
+        );
+
+        let mut over = measured;
+        if let Some(gpu) = over.gpu_hardware.as_mut() {
+            gpu.fill_sweep[1].gpu_ns_p95 = Some((E15_HW_GPU_P95_LIMIT_NS as u64) + 1);
+        }
+        let report = compare(&baseline, &over, Some(overhead(0.0)));
+        assert_eq!(
+            absolute_row(&report, E15_HW_ROW, "gpu p95").verdict,
+            ComparisonVerdict::Fail
+        );
+    }
+
+    fn gpu_gate_json(adapter: &str, adapter_warp: bool, adapter_name: &str) -> String {
+        let records = GPU_VARIANTS
+            .iter()
+            .flat_map(|variant| {
+                GPU_OVERDRAWS.iter().map(move |overdraw| {
+                    let text_run = *variant == "text_run" || *variant == "text_run_uber";
+                    serde_json::json!({
+                        "name": format!("{variant}_overdraw_{overdraw}"),
+                        "variant": variant,
+                        "overdraw": overdraw,
+                        "instances": if text_run { overdraw * 2 } else { *overdraw },
+                        "draw_calls": 1,
+                        "coverage_px": 8_294_400,
+                        "gpu_ns_p50": 500_000,
+                        "gpu_ns_p95": 600_000,
+                        "bytes_px": 8.0,
+                        "uploaded_bytes": 0,
+                        "samples": GPU_MIN_MEASURED_FRAMES
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "schema": GPU_GATE_SCHEMA,
+            "adapter": adapter,
+            "adapter_name": adapter_name,
+            "adapter_warp": adapter_warp,
+            "measured_frames": GPU_MIN_MEASURED_FRAMES,
+            "records": records
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_warp_gate_report_is_never_accepted_as_e15_hardware() {
+        let warp = gpu_gate_json("warp", true, "Microsoft Basic Render Driver");
+        assert!(parse_hardware_gpu_output(&warp).is_err());
+        assert!(parse_gpu_output(&warp).is_ok());
+    }
+
+    #[test]
+    fn a_non_warp_gate_report_is_parsed_as_e15_hardware() {
+        let hardware = gpu_gate_json("hardware", false, "NVIDIA GeForce RTX 5080");
+        let captured = vec![(BenchTarget::GpuHardware, hardware)];
+        let measured = parse_captured(&captured).expect("hardware gpu_gate JSON parses");
+        assert!(measured.e15_hw_skip.is_none());
+        let gpu = measured.gpu_hardware.expect("hardware section");
+        assert_eq!(gpu.adapter.as_deref(), Some("hardware"));
+        assert_eq!(gpu.adapter_name.as_deref(), Some("NVIDIA GeForce RTX 5080"));
+        assert_eq!(
+            gpu.fill_sweep.len(),
+            GPU_VARIANTS.len() * GPU_OVERDRAWS.len()
         );
     }
 

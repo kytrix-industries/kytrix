@@ -23,11 +23,12 @@ use ui_core::{
     window::{FramePresentation, WindowId, WindowOptions, resources::WindowResourceState},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, RECT, WPARAM},
     UI::{
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::{
-            FindWindowW, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SendMessageW, WM_DPICHANGED,
+            FindWindowW, GetClientRect, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+            SendMessageW, WM_DPICHANGED,
         },
     },
 };
@@ -41,6 +42,8 @@ const STABLE_TICKS: u32 = 400;
 const GRACE_TICKS: u32 = 64;
 const SMALL_FRAME_LIMIT: u32 = 12;
 const FIRST_FLIP_WAIT_SECS: u64 = 8;
+const BUFFER_HEADROOM: u32 = 64;
+const BUFFER_ALIGN: u32 = 256;
 const WAIT_TICK: Duration = Duration::from_millis(1);
 const PHASE_TIMEOUT: Duration = Duration::from_secs(30);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
@@ -73,15 +76,37 @@ fn find_window(title: &str) -> Option<HWND> {
     (!hwnd.is_invalid()).then_some(hwnd)
 }
 
-fn send_dpi_change(hwnd: HWND, dpi: u32) {
+fn client_size(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+    Some((
+        (rect.right - rect.left).max(1) as u32,
+        (rect.bottom - rect.top).max(1) as u32,
+    ))
+}
+
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(rect)
+}
+
+fn send_dpi_change(hwnd: HWND, dpi: u32, suggested: RECT) {
     unsafe {
         SendMessageW(
             hwnd,
             WM_DPICHANGED,
             Some(WPARAM(dpi as usize)),
-            Some(LPARAM(0)),
+            Some(LPARAM((&suggested as *const RECT) as isize)),
         );
     }
+}
+
+fn buffer_bytes(client: (u32, u32)) -> u64 {
+    let extent = |value: u32| {
+        u64::from(value.saturating_add(BUFFER_HEADROOM).div_ceil(BUFFER_ALIGN) * BUFFER_ALIGN)
+    };
+    extent(client.0) * extent(client.1) * 4
 }
 
 fn screen_logical_size() -> LogicalSize {
@@ -248,12 +273,18 @@ struct Driver {
     flip_wait: Option<Instant>,
     a_scale_before: f32,
     a_dpi_scale: Option<f32>,
+    a_target_dpi: Option<u32>,
     a_index_before_dpi: u32,
+    a_client_before: Option<(u32, u32)>,
+    a_client_after: Option<(u32, u32)>,
+    a_blit_before: Option<u64>,
     a_dpi_frame: Option<BlitSample>,
     dpi_debug: Option<String>,
     b_before: Option<Vec<FramePresentation>>,
     b_index_before: u32,
     b_last_index: u32,
+    b_last_count_before: Option<u32>,
+    b_last_count_after: Option<u32>,
     b_after_dpi_resubmitted: Option<u32>,
     full_sample: Option<BlitSample>,
     full_ref_bytes: u64,
@@ -283,12 +314,18 @@ impl Driver {
             flip_wait: None,
             a_scale_before: a_scale,
             a_dpi_scale: None,
+            a_target_dpi: None,
             a_index_before_dpi: 0,
+            a_client_before: None,
+            a_client_after: None,
+            a_blit_before: None,
             a_dpi_frame: None,
             dpi_debug: None,
             b_before: None,
             b_index_before: 0,
             b_last_index: 0,
+            b_last_count_before: None,
+            b_last_count_after: None,
             b_after_dpi_resubmitted: None,
             full_sample: None,
             full_ref_bytes: 0,
@@ -459,6 +496,12 @@ impl Driver {
                 .as_ref()
                 .and_then(|history| history.last())
                 .map_or(self.b_index_before, |entry| entry.index.get());
+            self.b_last_count_before = self
+                .b_before
+                .as_ref()
+                .and_then(|history| history.last())
+                .and_then(|entry| entry.flip)
+                .map(|flip| flip.present_count);
             self.enter(Phase::PostDpi);
         }
         self.wait(app);
@@ -469,16 +512,54 @@ impl Driver {
             self.fail(app, "W2a 找不到 A 的真实 HWND（FindWindowW 失败）");
             return;
         };
+        let Some(rect) = window_rect(hwnd) else {
+            self.fail(app, "W2a 读取 A 的窗口矩形失败（GetWindowRect）");
+            return;
+        };
+        let Some(client_before) = client_size(hwnd) else {
+            self.fail(app, "W2a 读取 A 的客户区失败（GetClientRect）");
+            return;
+        };
         let current_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let target_dpi = if current_dpi == 192 { 144 } else { 192 };
+        let target_dpi = if current_dpi >= 192 { 144 } else { 192 };
+        let Some(before) = Self::presented(app, self.window_a) else {
+            self.fail(app, "W2a：A 的 DPI 变化前没有可读的 full blit 样本");
+            return;
+        };
+        if !before.full_blit || before.damage_rects != 0 {
+            self.fail(
+                app,
+                format!(
+                    "W2a：A 的 DPI 变化前基线必须是 full blit（full_blit={} damage_rects={} blit={}B）",
+                    before.full_blit, before.damage_rects, before.blit_bytes
+                ),
+            );
+            return;
+        }
         self.a_scale_before = app
             .window(self.window_a)
             .map(|window| window.device_pixel_ratio().factor())
             .unwrap_or(1.0);
         self.a_index_before_dpi = Self::frame_index(app, self.window_a);
-        send_dpi_change(hwnd, target_dpi);
+        self.a_client_before = Some(client_before);
+        self.a_blit_before = Some(before.blit_bytes);
+        self.a_target_dpi = Some(target_dpi);
+        let ratio = f64::from(target_dpi) / f64::from(current_dpi);
+        let width = f64::from(rect.right - rect.left);
+        let height = f64::from(rect.bottom - rect.top);
+        let suggested = RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + (width * ratio).round() as i32,
+            bottom: rect.top + (height * ratio).round() as i32,
+        };
+        send_dpi_change(hwnd, target_dpi, suggested);
         self.notes.push(format_smolstr!(
-            "A 的 DPI 变化 = 向真实 HWND 同步投递 WM_DPICHANGED（dpi {current_dpi} -> {target_dpi}，与跨屏 DPI 变化同一条 wndproc 路径；该消息只能同步投递）"
+            "A 的 DPI 变化 = 向真实 HWND 同步投递 WM_DPICHANGED（dpi {current_dpi} -> {target_dpi}，lParam 为 suggested RECT [{}, {}, {}, {}]，wndproc 内真实 SetWindowPos 触发 WM_SIZE/resize/swapchain 重建）",
+            suggested.left,
+            suggested.top,
+            suggested.right,
+            suggested.bottom
         ));
         self.enter(Phase::WaitDpiFrame);
         self.wait(app);
@@ -489,7 +570,19 @@ impl Driver {
             self.fail(app, "W2a A 窗口消失");
             return;
         };
+        let Some(hwnd) = find_window(TITLE_A) else {
+            self.fail(app, "W2a A 的 HWND 消失");
+            return;
+        };
+        let Some(client_now) = client_size(hwnd) else {
+            self.fail(app, "W2a 读取 A 的客户区失败（GetClientRect）");
+            return;
+        };
         let scale = window.device_pixel_ratio().factor();
+        let target_scale = self.a_target_dpi.map(|dpi| dpi as f32 / 96.0);
+        let client_before = self.a_client_before.unwrap_or_default();
+        let blit_before = self.a_blit_before.unwrap_or(0);
+        let resized = client_now.0 > client_before.0 && client_now.1 > client_before.1;
         let history = Self::presentations(app, self.window_a);
         let candidate = history.iter().copied().find(|presentation| {
             presentation.index.get() > self.a_index_before_dpi
@@ -501,9 +594,21 @@ impl Driver {
                             .is_some_and(|resubmitted| resubmitted > 0)
                     })
         });
-        if let Some(presentation) = candidate {
-            let sample = BlitSample::read(app, self.window_a, presentation);
-            if let Some(sample) = sample {
+        if let Some(presentation) = candidate
+            && let Some(sample) = BlitSample::read(app, self.window_a, presentation)
+        {
+            let scale_matches =
+                target_scale.is_some_and(|target| (scale - target).abs() <= f32::EPSILON);
+            let blit_changed = sample.blit_bytes > blit_before;
+            let buffer_matches = sample.blit_bytes == buffer_bytes(client_now);
+            if resized
+                && scale_matches
+                && sample.full_blit
+                && sample.damage_rects == 0
+                && blit_changed
+                && buffer_matches
+            {
+                self.a_client_after = Some(client_now);
                 self.a_dpi_scale = Some(scale);
                 self.a_dpi_frame = Some(sample);
                 self.enter(Phase::VerifyBIsolation);
@@ -526,7 +631,8 @@ impl Driver {
             ));
         }
         self.dpi_debug = Some(format!(
-            "scale={scale} before={} frame_index={} history={history_debug}",
+            "scale={scale} target={target_scale:?} client_before={client_before:?} client_now={client_now:?} blit_before={blit_before} buffer_now={} before={} frame_index={} history={history_debug}",
+            buffer_bytes(client_now),
             self.a_index_before_dpi,
             window.frame_index().get()
         ));
@@ -534,7 +640,9 @@ impl Driver {
             let debug = self.dpi_debug.clone().unwrap_or_default();
             self.fail(
                 app,
-                format!("W2a：A 的 DPI 变化没有产生带重提交的呈现（{debug}）"),
+                format!(
+                    "W2a：A 的 WM_DPICHANGED suggested RECT 没有产生真实 resize/swapchain 重建后的 full blit 呈现（{debug}）"
+                ),
             );
             return;
         }
@@ -574,6 +682,21 @@ impl Driver {
                 );
                 return;
             }
+            let last_count_now = current
+                .last()
+                .and_then(|entry| entry.flip)
+                .map(|flip| flip.present_count);
+            if last_count_now != self.b_last_count_before {
+                self.fail(
+                    app,
+                    format!(
+                        "W2a：A 的 DPI 变化期间 B 的 last present count 变了（{:?} != {:?}）",
+                        last_count_now, self.b_last_count_before
+                    ),
+                );
+                return;
+            }
+            self.b_last_count_after = last_count_now;
             self.enter(Phase::RequestBAfterDpi);
         }
         self.wait(app);
@@ -817,7 +940,7 @@ impl Driver {
             return EXIT_FAILED;
         }
         if let Some(error) = run_error {
-            if environment_skip(error) {
+            if environment_skip(error) && self.a_first.is_none() && self.b_first.is_none() {
                 println!(
                     "SKIP W2a 环境不可用（无桌面/无设备）：{error}；这是环境 SKIP（exit {EXIT_SKIPPED}），不是通过"
                 );
@@ -826,20 +949,36 @@ impl Driver {
             println!("FAIL W2a 真实窗口运行失败：{error}");
             return EXIT_FAILED;
         }
-        let (Some(a_first), Some(b_first), Some(full), Some(partial), Some(dpi_frame)) = (
+        let (
+            Some(a_first),
+            Some(b_first),
+            Some(full),
+            Some(partial),
+            Some(dpi_frame),
+            Some(a_client_before),
+            Some(a_client_after),
+            Some(a_blit_before),
+        ) = (
             self.a_first,
             self.b_first,
             self.full_sample,
             self.partial_sample,
             self.a_dpi_frame,
-        ) else {
+            self.a_client_before,
+            self.a_client_after,
+            self.a_blit_before,
+        )
+        else {
             println!(
-                "FAIL W2a 没有采到完整的真实窗口 present 样本（a_first={} b_first={} full={} partial={} dpi={}）",
+                "FAIL W2a 没有采到完整的真实窗口 present/resize 样本（a_first={} b_first={} full={} partial={} dpi={} client_before={} client_after={} blit_before={}）",
                 self.a_first.is_some(),
                 self.b_first.is_some(),
                 self.full_sample.is_some(),
                 self.partial_sample.is_some(),
-                self.a_dpi_frame.is_some()
+                self.a_dpi_frame.is_some(),
+                self.a_client_before.is_some(),
+                self.a_client_after.is_some(),
+                self.a_blit_before.is_some()
             );
             return EXIT_FAILED;
         };
@@ -863,7 +1002,7 @@ impl Driver {
             b_first.flip.map(|flip| flip.present_count),
         );
         println!(
-            "# W2a DPI 隔离: A scale {}->{} dpi 帧 index={} resubmitted_chunks={} damage_rects={} copy_rects={} blit={}B full_blit={} present_full={}；B present 数={} flip 数={} last_present_count={:?} resubmitted_chunks={}",
+            "# W2a DPI 隔离: A scale {}->{} dpi 帧 index={} resubmitted_chunks={} damage_rects={} copy_rects={} blit={}B full_blit={} present_full={}；B present 数={} flip 数={} last_present_count={:?}->{:?} resubmitted_chunks={}",
             self.a_scale_before,
             self.a_dpi_scale.unwrap_or(self.a_scale_before),
             dpi_frame.index,
@@ -876,7 +1015,19 @@ impl Driver {
             before.len(),
             flips_before,
             last_count_before,
+            self.b_last_count_after,
             self.b_after_dpi_resubmitted.unwrap_or(0),
+        );
+        println!(
+            "# W2a DPI resize: A client {}x{} -> {}x{}（真实 WM_DPICHANGED suggested RECT → SetWindowPos → WM_SIZE）；surface/blit {}B -> {}B，期望 buffer_bytes(after)={}B，blit 增量={}B",
+            a_client_before.0,
+            a_client_before.1,
+            a_client_after.0,
+            a_client_after.1,
+            a_blit_before,
+            dpi_frame.blit_bytes,
+            buffer_bytes(a_client_after),
+            dpi_frame.blit_bytes.saturating_sub(a_blit_before),
         );
         println!(
             "# W2a damage/blit: 全屏改帧 index={} blit={}B full_blit={} present_full={} damage_rects={} copy_rects={}；小改整面帧 {} 个；partial 帧 index={} blit={}B full_blit={} present_full={} damage_rects={} copy_rects={} ratio={ratio:.4}%",
@@ -898,8 +1049,17 @@ impl Driver {
             println!("# W2a note: {note}");
         }
         println!(
-            "PASS W2a 两个真实窗口：A 首帧 flip 可见、A 的 WM_DPICHANGED 只重提交本窗（{} 条 chunk），B 的 present/flip 计数不变且 resubmitted=0，B 的小改 partial blit {}B <= 全屏 {}B 的 50%",
-            dpi_frame.resubmitted_chunks, partial.blit_bytes, full.blit_bytes
+            "PASS W2a 两个真实窗口：A 首帧 flip 可见、A 的 WM_DPICHANGED suggested RECT 触发真实 resize（client {}x{} -> {}x{}、surface/blit {}B -> {}B）且只重提交本窗（{} 条 chunk），B 的 present/flip 序列与 last present count {:?} 完全不变且 resubmitted=0，B 的小改 partial blit {}B <= 全屏 {}B 的 50%",
+            a_client_before.0,
+            a_client_before.1,
+            a_client_after.0,
+            a_client_after.1,
+            a_blit_before,
+            dpi_frame.blit_bytes,
+            dpi_frame.resubmitted_chunks,
+            last_count_before,
+            partial.blit_bytes,
+            full.blit_bytes
         );
         EXIT_OK
     }
@@ -908,10 +1068,7 @@ impl Driver {
 fn environment_skip(error: &EngineError) -> bool {
     matches!(
         error,
-        EngineError::UnsupportedGpu { .. }
-            | EngineError::Swapchain { .. }
-            | EngineError::WindowCreate { .. }
-            | EngineError::Composition { .. }
+        EngineError::UnsupportedGpu { .. } | EngineError::WindowCreate { .. }
     )
 }
 
@@ -955,22 +1112,46 @@ pub(crate) fn run() -> i32 {
     };
     let mut app = App::new(runtime.handle().clone());
     let (size_a, size_b) = window_sizes();
-    let window_a = app.create_window(WindowOptions {
+    let window_a = match app.try_create_window(WindowOptions {
         title: SmolStr::new_static(TITLE_A),
         size: size_a,
         position: Some(LogicalPoint::new(px(8.0), px(8.0))),
         always_on_top: true,
         background: color([0x08, 0x0A, 0x0E, 0xFF]),
         ..WindowOptions::default()
-    });
-    let window_b = app.create_window(WindowOptions {
+    }) {
+        Ok(window) => window,
+        Err(error) if environment_skip(&error) => {
+            println!(
+                "SKIP W2a 环境不可用（无桌面/无设备）：{error}；这是环境 SKIP（exit {EXIT_SKIPPED}），不是通过"
+            );
+            return EXIT_SKIPPED;
+        }
+        Err(error) => {
+            println!("FAIL W2a A 窗口创建失败：{error}");
+            return EXIT_FAILED;
+        }
+    };
+    let window_b = match app.try_create_window(WindowOptions {
         title: SmolStr::new_static(TITLE_B),
         size: size_b,
         position: Some(LogicalPoint::new(px(size_a.width.value() + 24.0), px(8.0))),
         always_on_top: true,
         background: color([0x08, 0x0A, 0x0E, 0xFF]),
         ..WindowOptions::default()
-    });
+    }) {
+        Ok(window) => window,
+        Err(error) if environment_skip(&error) => {
+            println!(
+                "SKIP W2a 环境不可用（无桌面/无设备）：{error}；这是环境 SKIP（exit {EXIT_SKIPPED}），不是通过"
+            );
+            return EXIT_SKIPPED;
+        }
+        Err(error) => {
+            println!("FAIL W2a B 窗口创建失败：{error}");
+            return EXIT_FAILED;
+        }
+    };
     mount_text_grid(&mut app, window_a, size_a);
     let signals = mount_damage_scene(&mut app, window_b, size_b);
     let a_scale = app
@@ -999,7 +1180,7 @@ pub(crate) fn run() -> i32 {
         cfg!(feature = "automation"),
     );
     println!(
-        "# W2a 口径: 两个真实全局窗口（DComp flip swapchain）；A 的 DPI 变化用 WM_DPICHANGED 投递到真实 HWND；B 的 present/flip 证据 = DXGI GetLastPresentCount + DXGI_FRAME_STATISTICS；blit 计量 = D3D12 Present1/copy 路径的 damage_rects/blit_bytes/full_blit/present_full（FrameProfile，perf-probe）"
+        "# W2a 口径: 两个真实全局窗口（DComp flip swapchain）；A 的 DPI 变化用带 suggested RECT 的 WM_DPICHANGED 投递到真实 HWND，wndproc 真实 SetWindowPos → WM_SIZE → ResizeBuffers；B 的 present/flip 证据 = DXGI GetLastPresentCount + DXGI_FRAME_STATISTICS；blit 计量 = D3D12 Present1/copy 路径的 damage_rects/blit_bytes/full_blit/present_full（FrameProfile，perf-probe）；partial 帧像素由 test-support 离屏 PersistentPixels 用例校验"
     );
     let waker = spawn_waker(handle, Arc::clone(&stop));
     let run_result = Application::new().run(app);

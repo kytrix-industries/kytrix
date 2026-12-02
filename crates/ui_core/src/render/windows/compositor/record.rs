@@ -682,7 +682,7 @@ pub(super) fn record(
         }
         #[cfg(feature = "perf-probe")]
         {
-            present_full = Some(present.is_none());
+            present_full = recorder.swapchain.map(|_| present.is_none());
         }
         if let Some(timer) = recorder.timer {
             timer.end(list, slot.index);

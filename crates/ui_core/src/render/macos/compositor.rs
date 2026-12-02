@@ -26,7 +26,9 @@ use crate::{
     render::{
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
-        compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
+        compositor::{
+            DamageRects, FramePlan, MAX_DRAW_PASSES, Plan, clamped_copy_metrics, rect_contains,
+        },
         damage::MAX_DAMAGE_RECTS,
         frame::{FramePayload, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         layer::{
@@ -45,7 +47,7 @@ use crate::{
             swapchain::MAXIMUM_DRAWABLE_COUNT,
         },
         retire::GpuResourceHandle,
-        stats::InstanceUpload,
+        stats::{BlitMetrics, InstanceUpload},
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
@@ -54,7 +56,6 @@ use crate::{
 
 const ROOT_UNIFORM_BYTES: usize = 112;
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn surface_bytes(size: (u32, u32)) -> u64 {
     u64::from(size.0.max(1))
         .saturating_mul(u64::from(size.1.max(1)))
@@ -635,6 +636,7 @@ impl GpuRenderer {
         for handle in geometry_retired {
             self.queue.retire(slot.signal_value, handle);
         }
+        let mut blit_metrics = None;
         if let Some(drawable) = drawable {
             let target = drawable.texture();
             let damage = if forced_full {
@@ -645,6 +647,12 @@ impl GpuRenderer {
                     None => FrameDamage::Full,
                 }
             };
+            let damage_rects = match damage {
+                FrameDamage::Full => 0,
+                FrameDamage::Partial(damage) => {
+                    u32::try_from(damage.as_slice().len()).unwrap_or(u32::MAX)
+                }
+            };
             let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = drawable.as_ref();
             let copy = self.drawable_syncs.plan(
                 mtl_drawable.drawableID(),
@@ -652,6 +660,17 @@ impl GpuRenderer {
                 damage,
                 self.surface,
             );
+            let (copy_rects, blit_bytes) = match copy {
+                DrawableCopy::Full => (1, surface_bytes(self.surface)),
+                DrawableCopy::Rects(rects) => clamped_copy_metrics(&rects, self.surface),
+            };
+            blit_metrics = Some(BlitMetrics {
+                damage_rects,
+                copy_rects,
+                blit_bytes,
+                full_blit: matches!(copy, DrawableCopy::Full),
+                present_full: matches!(damage, FrameDamage::Full),
+            });
             let blit = command
                 .blitCommandEncoder()
                 .ok_or_else(|| init_error("blitCommandEncoder", "returned nil"))?;
@@ -673,6 +692,24 @@ impl GpuRenderer {
             }
             blit.endEncoding();
         }
+        let (damage_rects, copy_rects, blit_bytes, full_blit, present_full) = match blit_metrics {
+            Some(metrics) => (
+                Some(metrics.damage_rects),
+                Some(metrics.copy_rects),
+                Some(metrics.blit_bytes),
+                Some(metrics.full_blit),
+                Some(metrics.present_full),
+            ),
+            None => (None, None, None, None, None),
+        };
+        #[cfg(not(feature = "perf-probe"))]
+        let _ = (
+            damage_rects,
+            copy_rects,
+            blit_bytes,
+            full_blit,
+            present_full,
+        );
         Ok((
             slot,
             command,
@@ -703,6 +740,16 @@ impl GpuRenderer {
                 geometry_uploaded_bytes,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
+                #[cfg(feature = "perf-probe")]
+                damage_rects,
+                #[cfg(feature = "perf-probe")]
+                copy_rects,
+                #[cfg(feature = "perf-probe")]
+                blit_bytes,
+                #[cfg(feature = "perf-probe")]
+                full_blit,
+                #[cfg(feature = "perf-probe")]
+                present_full,
                 #[cfg(feature = "perf-probe")]
                 frame: None,
             },
@@ -794,8 +841,9 @@ impl DrawableSyncState {
                 FrameDamage::Partial(damage) => {
                     let mut rects = self.pending;
                     merge_damage(&mut rects, &damage);
-                    let surface_area = u64::from(surface.0) * u64::from(surface.1);
-                    if copy_area(&rects, surface) >= surface_area {
+                    let surface_area = u64::from(surface.0).saturating_mul(u64::from(surface.1));
+                    let (_, copy_bytes) = clamped_copy_metrics(&rects, surface);
+                    if copy_bytes >= surface_area.saturating_mul(4) {
                         DrawableCopy::Full
                     } else {
                         DrawableCopy::Rects(rects)
@@ -825,6 +873,13 @@ impl DrawableSyncState {
 
 fn merge_damage(pending: &mut DamageRects, damage: &DamageRects) {
     for rect in damage.as_slice() {
+        if pending
+            .as_slice()
+            .iter()
+            .any(|existing| rect_contains(*existing, *rect))
+        {
+            continue;
+        }
         if pending.push(*rect) {
             continue;
         }
@@ -834,15 +889,6 @@ fn merge_damage(pending: &mut DamageRects, damage: &DamageRects) {
             "a frame's damage set exceeds the draw-pass budget"
         );
     }
-}
-
-fn copy_area(rects: &DamageRects, surface: (u32, u32)) -> u64 {
-    rects
-        .as_slice()
-        .iter()
-        .filter_map(|rect| clipped_rect(rect, surface))
-        .map(|rect| rect.width as u64 * rect.height as u64)
-        .sum()
 }
 
 struct DrawableSyncs {
@@ -1817,7 +1863,7 @@ mod tests {
     use crate::{
         math::{DeviceRect, dp},
         render::{
-            compositor::{DamageRects, MAX_DRAW_PASSES},
+            compositor::{DamageRects, MAX_DRAW_PASSES, clamped_copy_metrics},
             damage::MAX_DAMAGE_RECTS,
         },
     };
@@ -1843,6 +1889,83 @@ mod tests {
             }
         }
         copy
+    }
+
+    #[test]
+    fn drawable_copy_metrics_match_the_windows_copy_extent() {
+        let surface = (800, 600);
+        let frame = damage(&[(0, 0, 10, 20), (40, 30, 44, 34)]);
+        let mut state = DrawableSyncState::new();
+        assert_eq!(
+            state.take_copy(FrameDamage::Full, surface),
+            DrawableCopy::Full,
+            "首帧必须是整面 copy"
+        );
+        let copy = state.take_copy(FrameDamage::Partial(frame), surface);
+        let DrawableCopy::Rects(rects) = copy else {
+            panic!("expected rect copy, got {copy:?}");
+        };
+        assert_eq!(
+            clamped_copy_metrics(&rects, surface),
+            (2, 864),
+            "与 Windows CopyExtent 同值：2 次 copy / (10×20 + 4×4)×4 B"
+        );
+        let whole = damage(&[(0, 0, 800, 600)]);
+        let full = DrawableSyncState::new().take_copy(FrameDamage::Partial(whole), surface);
+        assert_eq!(full, DrawableCopy::Full, "覆盖整面必须降级为整面 copy");
+    }
+
+    #[test]
+    fn a_contained_damage_rect_is_copied_once() {
+        let surface = (200, 200);
+        let first = damage(&[(0, 0, 10, 10)]);
+        let mut state = DrawableSyncState::new();
+        assert_eq!(
+            state.take_copy(FrameDamage::Full, surface),
+            DrawableCopy::Full
+        );
+        state.record_missed(FrameDamage::Partial(first));
+        let nested = damage(&[(2, 2, 4, 4)]);
+        let copy = state.take_copy(FrameDamage::Partial(nested), surface);
+        let DrawableCopy::Rects(rects) = copy else {
+            panic!("expected rect copy, got {copy:?}");
+        };
+        assert_eq!(
+            rects.as_slice().len(),
+            1,
+            "被已有脏区包含的矩形不得重复 copy"
+        );
+        assert_eq!(clamped_copy_metrics(&rects, surface), (1, 400));
+    }
+
+    #[cfg(feature = "perf-probe")]
+    #[test]
+    fn an_offscreen_frame_reports_no_damage_or_blit_metrics() {
+        use crate::{
+            render::{
+                compositor::{FramePlan, Plan},
+                frame::FramePayload,
+                timer::FrameTimings,
+            },
+            window::FrameIndex,
+        };
+
+        let mut renderer = super::GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        let stats = renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(1),
+                &FramePayload::empty(),
+                &mut frame,
+                &mut timings,
+            )
+            .expect("headless frame");
+        assert_eq!(stats.damage_rects, None, "离屏无 damage");
+        assert_eq!(stats.copy_rects, None, "离屏无 copy");
+        assert_eq!(stats.blit_bytes, None, "离屏无 blit");
+        assert_eq!(stats.full_blit, None, "离屏无 full_blit");
+        assert_eq!(stats.present_full, None, "离屏无 present_full");
     }
 
     #[test]

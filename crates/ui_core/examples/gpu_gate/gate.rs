@@ -57,10 +57,45 @@ pub(super) fn main() -> ExitCode {
 
 fn run() -> Result<(), GateError> {
     let config = parse_args()?;
-    let report = execute(config)?;
-    let line = serde_json::to_string(&report).map_err(GateError::Serialize)?;
-    println!("{line}");
-    Ok(())
+    match execute(config) {
+        Ok(report) => {
+            let line = serde_json::to_string(&report).map_err(GateError::Serialize)?;
+            println!("{line}");
+            Ok(())
+        }
+        Err(error) => match hardware_skip_message(config.adapter, &error) {
+            Some(reason) => {
+                println!("SKIP E15-HW {reason}");
+                Ok(())
+            }
+            None => Err(error),
+        },
+    }
+}
+
+fn hardware_skip_message(adapter: Adapter, error: &GateError) -> Option<String> {
+    if adapter != Adapter::Hardware {
+        return None;
+    }
+    match error {
+        GateError::Engine(EngineError::UnsupportedGpu { actual, .. }) => Some(format!(
+            "本机没有可用的非 WARP hardware GPU（{actual}）；E15 hardware GPU 时间门禁跳过，不伪造绝对时间"
+        )),
+        GateError::MissingGpuTiming { scenario, samples } => Some(format!(
+            "hardware GPU 没有可用的 D3D12 timestamp（场景 `{scenario}` 只有 {samples} 个带时间戳样本）；E15 hardware GPU 时间门禁跳过，不伪造"
+        )),
+        GateError::SampleCountMismatch {
+            scenario,
+            samples,
+            expected,
+        } => Some(format!(
+            "hardware GPU 的 timestamp 采集不完整（场景 `{scenario}` 样本 {samples}/{expected}）；E15 hardware GPU 时间门禁跳过，不伪造"
+        )),
+        GateError::AdapterMismatch { .. } => {
+            Some(format!("{error}；E15 hardware GPU 时间门禁跳过"))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +275,7 @@ struct GateReport {
     schema: &'static str,
     adapter: &'static str,
     adapter_name: Option<String>,
+    adapter_warp: Option<bool>,
     width: u32,
     height: u32,
     coverage_px: u64,
@@ -377,6 +413,14 @@ enum GateError {
     },
     #[error("gpu_gate 记录里缺少 `{name}`：solid 变体的 WARP 相对回归无法判定")]
     MissingRecord { name: SmolStr },
+    #[error(
+        "请求的 adapter 模式是 `{requested}`，但实际设备是 WARP={actual:?}（`{adapter_name}`）：不得把 WARP 当 hardware"
+    )]
+    AdapterMismatch {
+        requested: &'static str,
+        actual: Option<bool>,
+        adapter_name: String,
+    },
     #[error("未知参数 `{argument}`（只支持 --warp 与 --frames <n>）")]
     UnknownArgument { argument: String },
     #[error("--frames 需要 1..={MAX_MEASURED_FRAMES} 的整数，收到 `{value}`")]
@@ -424,7 +468,7 @@ fn execute(config: Config) -> Result<GateReport, GateError> {
         size: VIEWPORT,
         ..WindowOptions::default()
     });
-    let (width, height, adapter_name) = {
+    let (width, height, adapter_name, adapter_warp) = {
         let view = app.window_mut(window).ok_or(GateError::WindowMissing)?;
         check_scale(view)?;
         attach_renderer(view, config.adapter)?;
@@ -435,7 +479,19 @@ fn execute(config: Config) -> Result<GateReport, GateError> {
         let adapter_name = view
             .offscreen_gpu_adapter_name()
             .map(|name| name.to_string());
-        (width, height, adapter_name)
+        let adapter_warp = view.offscreen_gpu_adapter_warp();
+        let matches = match config.adapter {
+            Adapter::Hardware => adapter_warp == Some(false),
+            Adapter::Warp => adapter_warp == Some(true),
+        };
+        if !matches {
+            return Err(GateError::AdapterMismatch {
+                requested: config.adapter.name(),
+                actual: adapter_warp,
+                adapter_name: adapter_name.as_deref().unwrap_or_default().to_owned(),
+            });
+        }
+        (width, height, adapter_name, adapter_warp)
     };
     let coverage_px = u64::from(width) * u64::from(height);
     let mut records = Vec::with_capacity(GateVariant::ALL.len() * OVERDRAWS.len());
@@ -456,6 +512,7 @@ fn execute(config: Config) -> Result<GateReport, GateError> {
         schema: SCHEMA,
         adapter: config.adapter.name(),
         adapter_name,
+        adapter_warp,
         width,
         height,
         coverage_px,
@@ -517,7 +574,7 @@ fn notes() -> Vec<String> {
             .to_owned(),
         "solid_draws / rounded_draws / shadow_draws 断言：solid 档每格恰好 1 条 solid draw、rounded 档恰好 1 条 rounded draw、shadow 档恰好 1 条 shadow draw，其余档全 0——这是快路径真的命中/未命中的实测证据，不只看时间"
             .to_owned(),
-        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber、clip_interp ≤1.1× clip_single、text_run ≤1.1× text_run_uber（SOLID_REGRESSION_PERMILLE=1100）；hardware 的绝对门禁按 §3.5.3/§7-Q5 仍标 ⏳，不在本 example 里断言"
+        "E15 WARP 相对门禁：每个 overdraw 档 solid ≤1.1× quad、rounded ≤1.1× rounded_uber、shadow ≤1.1× shadow_uber、clip_interp ≤1.1× clip_single、text_run ≤1.1× text_run_uber（SOLID_REGRESSION_PERMILLE=1100）；hardware 不做相对门禁，hardware 绝对 GPU 时间由 xtask 按同一份记录判定（无非 WARP 设备或无 timestamp 时打印 `SKIP E15-HW`，绝不把 WARP 当 hardware）"
             .to_owned(),
         "fill sweep 变体集为 11 个有限变体（solid / quad / rounded / shadow / rounded_uber / shadow_uber / clip / clip_single / clip_interp / text_run / text_run_uber）× 4 overdraw = 44 组；P5 把 rounded/shadow/clip 的计时档补上对照，P0 基线 JSON 的 gpu 段需要整体重录后才能由 --step bench 逐记录比较"
             .to_owned(),
@@ -530,9 +587,9 @@ fn notes() -> Vec<String> {
         "clip_single 是单条预合成 clip 的旧 PSO 计时档（插值器关闭，走 quad_clip：128 实例 + 48）；clip_interp 是同一场景、同一覆盖面积的 clip 插值器档（quad_clip_interp：0 实例 + 48 + 8 = 56 B/px）；clip 档是 9 链 ClipBaked（最坏 560 B/px）".to_owned(),
         "text_run / text_run_uber 是同一份 4K 全屏文本场景（container Bounds clip + 每层一条 160px 段落，run 数按行数出现）：text_run 开 run 插值器（quad_run_interp：0 run 头 + 0 quad + 48 单条 ClipEntry + 16 = 64 B/px），text_run_uber 关插值器（quad_run：40 run 头 + 20 quad + 48 单条 = 108 B/px）；instances 在文本场景里 = glyph run 数（每层至少 1 条），text_run_draws 必须等于 glyph_runs"
             .to_owned(),
-        "平台轴：P3c-1/P5 的 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow、quad_run_interp PSO 自 P6a 起三端同批（Windows/D3D12、macOS/Metal、Linux/Vulkan 共用 render/batch.rs 的批次分类）。本 example 只在 Windows/D3D12 + WARP 上计时与断言 draw 数"
+        "平台轴：P3c-1/P5 的 solid、quad_clip、quad_clip_interp、quad_rounded、quad_shadow、quad_run_interp PSO 自 P6a 起三端同批（Windows/D3D12、macOS/Metal、Linux/Vulkan 共用 render/batch.rs 的批次分类）。本 example 在 Windows/D3D12 上对 WARP 做相对回归、对非 WARP hardware 采集 GPU timestamp 供 xtask 做绝对门禁"
             .to_owned(),
-        "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；拿不到时为 null（adapter 字段仍是实测的 hardware/warp 模式）"
+        "adapter_name 取自 ui_core 离屏 renderer 的 GpuCaps.adapter（DXGI_ADAPTER_DESC1 字符串，与 ui_core 设备选择同规则）；adapter_warp 取自同一 GpuCaps.warp（枚举 WARP 适配器时为 true），拿不到时为 null；两者一起证明 hardware/warp 模式与实际设备一致（WARP 不得冒充 hardware）"
             .to_owned(),
         "实例档 instances 断言 == overdraw、文本档 instances 断言 == glyph_runs 且 >= overdraw、draw_calls 断言 >= 1、samples 断言 == measured_frames：都来自同一被计时帧的 render 反馈，缺一个就不是门禁"
             .to_owned(),
@@ -607,6 +664,12 @@ fn measure(
         if let Some(ns) = last.gpu_ns {
             timings.push(ns);
         }
+    }
+    if timings.is_empty() {
+        return Err(GateError::MissingGpuTiming {
+            scenario: name,
+            samples: 0,
+        });
     }
     if timings.len() != measured_frames as usize {
         return Err(GateError::SampleCountMismatch {
@@ -981,5 +1044,43 @@ fn clear_children(app: &mut App, window: WindowId, root: NodeId) -> Result<(), G
             return Ok(());
         };
         app.remove_node(window, child).map_err(GateError::Engine)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_hardware_adapter_is_an_e15_skip_instead_of_a_failure() {
+        let error = GateError::Engine(EngineError::UnsupportedGpu {
+            os: "windows",
+            required: "hardware DXGI adapter",
+            actual: SmolStr::new_static("no hardware DXGI adapter"),
+        });
+        let reason = hardware_skip_message(Adapter::Hardware, &error).expect("hardware skip");
+        assert!(reason.contains("SKIP") || reason.contains("跳过"));
+        assert!(hardware_skip_message(Adapter::Warp, &error).is_none());
+    }
+
+    #[test]
+    fn missing_hardware_timestamps_are_an_e15_skip_but_warp_timestamps_stay_mandatory() {
+        let error = GateError::MissingGpuTiming {
+            scenario: SmolStr::new_static("solid_overdraw_1"),
+            samples: 0,
+        };
+        assert!(hardware_skip_message(Adapter::Hardware, &error).is_some());
+        assert!(hardware_skip_message(Adapter::Warp, &error).is_none());
+    }
+
+    #[test]
+    fn a_warp_device_is_never_reported_as_hardware() {
+        let error = GateError::AdapterMismatch {
+            requested: "hardware",
+            actual: Some(true),
+            adapter_name: "Microsoft Basic Render Driver".to_owned(),
+        };
+        assert!(hardware_skip_message(Adapter::Hardware, &error).is_some());
+        assert!(hardware_skip_message(Adapter::Warp, &error).is_none());
     }
 }

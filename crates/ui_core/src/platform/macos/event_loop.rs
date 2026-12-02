@@ -645,20 +645,12 @@ fn request_full_republish_after_recovery(window: &mut Window) {
 }
 
 fn frame_all(app: &mut App, windows: &[NativeWindow], force: bool) -> Result<(), EngineError> {
-    for native in windows {
-        if !native.is_visible() {
-            continue;
-        }
-        let outcome = if force {
-            app.frame_forced(native.id())
-        } else {
-            app.frame(native.id())
-        };
-        match outcome {
-            None | Some(Ok(_)) => {}
-            Some(Err(error)) => return Err(error),
-        }
-    }
+    let visible: SmallVec<[WindowId; 8]> = windows
+        .iter()
+        .filter(|native| native.is_visible())
+        .map(NativeWindow::id)
+        .collect();
+    app.frame_tick_visible(force, &visible)?;
     Ok(())
 }
 

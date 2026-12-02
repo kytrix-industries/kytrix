@@ -34,7 +34,11 @@ impl DamageRects {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn extend(&mut self, other: DamageRects) -> bool {
         for rect in other.as_slice() {
-            if self.as_slice().contains(rect) {
+            if self
+                .as_slice()
+                .iter()
+                .any(|existing| rect_contains(*existing, *rect))
+            {
                 continue;
             }
             if !self.push(*rect) {
@@ -100,6 +104,33 @@ impl DamageRects {
 }
 
 pub(crate) const MAX_DRAW_PASSES: usize = 4;
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn rect_contains(outer: DeviceRect, inner: DeviceRect) -> bool {
+    outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn clamped_copy_metrics(rects: &DamageRects, surface: (u32, u32)) -> (u32, u64) {
+    let width = surface.0.min(i32::MAX as u32) as i32;
+    let height = surface.1.min(i32::MAX as u32) as i32;
+    let bounds = DeviceRect::new(dp(0), dp(0), dp(width), dp(height));
+    let mut count = 0u32;
+    let mut bytes = 0u64;
+    for rect in rects.as_slice() {
+        let clipped = rect.intersect(bounds);
+        if clipped.is_empty() {
+            continue;
+        }
+        count = count.saturating_add(1);
+        bytes = bytes.saturating_add(
+            u64::from(clipped.width().value() as u32)
+                .saturating_mul(u64::from(clipped.height().value() as u32))
+                .saturating_mul(4),
+        );
+    }
+    (count, bytes)
+}
 
 fn union_rect(a: DeviceRect, b: DeviceRect) -> DeviceRect {
     DeviceRect {
@@ -792,5 +823,51 @@ mod tests {
         );
         assert_eq!(clamped.clamped(64, 64).as_slice(), clamped.as_slice());
         assert!(DamageRects::new().clamped(64, 64).is_empty());
+    }
+
+    #[test]
+    fn clamped_copy_metrics_match_the_windows_copy_extent_anchor() {
+        let damage = rects(&[
+            DeviceRect::new(dp(0), dp(0), dp(10), dp(10)),
+            DeviceRect::new(dp(10), dp(0), dp(20), dp(10)),
+        ]);
+        assert_eq!(
+            super::clamped_copy_metrics(&damage, (100, 48)),
+            (2, 800),
+            "两个 10×10 脏区 = 2 次 copy / 800 B（与 CopyExtent::bytes 同口径）"
+        );
+        let full = rects(&[DeviceRect::new(dp(0), dp(0), dp(100), dp(48))]);
+        assert_eq!(
+            super::clamped_copy_metrics(&full, (100, 48)),
+            (1, 19_200),
+            "整面 100×48 copy = 1 次 / 19200 B"
+        );
+        let windows_anchor = rects(&[
+            DeviceRect::new(dp(0), dp(0), dp(10), dp(20)),
+            DeviceRect::new(dp(40), dp(30), dp(44), dp(34)),
+        ]);
+        assert_eq!(
+            super::clamped_copy_metrics(&windows_anchor, (800, 600)),
+            (2, 864),
+            "与 Windows CopyExtent 单测同场景同 surface：(10×20 + 4×4)×4 = 864 B / 2 次 copy"
+        );
+        let clipped = rects(&[
+            DeviceRect::new(dp(-5), dp(-5), dp(10), dp(10)),
+            DeviceRect::new(dp(95), dp(40), dp(120), dp(60)),
+        ]);
+        assert_eq!(
+            super::clamped_copy_metrics(&clipped, (100, 48)),
+            (2, 560),
+            "越界矩形按 surface 夹紧后才计 copy 数与字节"
+        );
+    }
+
+    #[test]
+    fn extending_damage_skips_rects_already_contained() {
+        let mut pending = rects(&[DeviceRect::new(dp(0), dp(0), dp(10), dp(10))]);
+        assert!(pending.extend(rects(&[DeviceRect::new(dp(2), dp(2), dp(4), dp(4))])));
+        assert_eq!(pending.as_slice().len(), 1, "被包含的重复脏区不得重复 copy");
+        assert!(pending.extend(rects(&[DeviceRect::new(dp(10), dp(0), dp(20), dp(10))])));
+        assert_eq!(pending.as_slice().len(), 2);
     }
 }

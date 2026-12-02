@@ -566,14 +566,11 @@ pub(crate) fn apply_observation(
     profile.geometry_uploaded_bytes =
         Some(u64::try_from(stats.geometry_uploaded_bytes).unwrap_or(u64::MAX));
     profile.clip_ops = Some(stats.clip_ops);
-    #[cfg(windows)]
-    {
-        profile.damage_rects = stats.damage_rects;
-        profile.copy_rects = stats.copy_rects;
-        profile.blit_bytes = stats.blit_bytes;
-        profile.full_blit = stats.full_blit;
-        profile.present_full = stats.present_full;
-    }
+    profile.damage_rects = stats.damage_rects;
+    profile.copy_rects = stats.copy_rects;
+    profile.blit_bytes = stats.blit_bytes;
+    profile.full_blit = stats.full_blit;
+    profile.present_full = stats.present_full;
 }
 
 pub(crate) fn apply_timings(
@@ -1227,15 +1224,10 @@ mod tests {
                 shadow_draws: 0,
                 clip_interp_draws: 0,
                 text_run_draws: 0,
-                #[cfg(windows)]
                 damage_rects: Some(2),
-                #[cfg(windows)]
                 copy_rects: Some(2),
-                #[cfg(windows)]
                 blit_bytes: Some(4_608),
-                #[cfg(windows)]
                 full_blit: Some(false),
-                #[cfg(windows)]
                 present_full: Some(false),
                 frame: Some(current),
             },
@@ -1247,14 +1239,11 @@ mod tests {
         assert_eq!(profile.instance_bytes_uploaded, Some(1_280));
         assert_eq!(profile.geometry_uploaded_bytes, Some(256));
         assert_eq!(profile.clip_ops, Some(2));
-        #[cfg(windows)]
-        {
-            assert_eq!(profile.damage_rects, Some(2));
-            assert_eq!(profile.copy_rects, Some(2));
-            assert_eq!(profile.blit_bytes, Some(4_608));
-            assert_eq!(profile.full_blit, Some(false));
-            assert_eq!(profile.present_full, Some(false));
-        }
+        assert_eq!(profile.damage_rects, Some(2));
+        assert_eq!(profile.copy_rects, Some(2));
+        assert_eq!(profile.blit_bytes, Some(4_608));
+        assert_eq!(profile.full_blit, Some(false));
+        assert_eq!(profile.present_full, Some(false));
     }
 
     #[test]
@@ -1306,6 +1295,11 @@ mod tests {
         assert_eq!(profile.geometry_uploaded_bytes, None);
         assert_eq!(profile.clip_ops, None);
         assert_eq!(profile.gpu_ns, None);
+        assert_eq!(profile.damage_rects, None, "离屏无 damage");
+        assert_eq!(profile.copy_rects, None, "离屏无 copy");
+        assert_eq!(profile.blit_bytes, None, "离屏无 blit");
+        assert_eq!(profile.full_blit, None, "离屏无 full_blit");
+        assert_eq!(profile.present_full, None, "离屏无 present_full");
     }
 
     #[test]
@@ -1327,6 +1321,11 @@ mod tests {
         assert!(profile.instance_bytes_uploaded.is_some());
         assert!(profile.geometry_uploaded_bytes.is_some());
         assert!(profile.clip_ops.is_some());
+        assert_eq!(profile.damage_rects, None);
+        assert_eq!(profile.copy_rects, None);
+        assert_eq!(profile.blit_bytes, None);
+        assert_eq!(profile.full_blit, None);
+        assert_eq!(profile.present_full, None);
     }
 
     #[test]
@@ -1362,15 +1361,10 @@ mod tests {
             shadow_draws: 0,
             clip_interp_draws: 0,
             text_run_draws: 0,
-            #[cfg(windows)]
             damage_rects: Some(0),
-            #[cfg(windows)]
             copy_rects: Some(0),
-            #[cfg(windows)]
             blit_bytes: Some(33_177_600),
-            #[cfg(windows)]
             full_blit: Some(true),
-            #[cfg(windows)]
             present_full: Some(true),
             frame: Some(index),
         };
@@ -1398,14 +1392,11 @@ mod tests {
         assert_eq!(profile.gpu_ns, Some(20_000));
         assert_eq!(profile.upload_cpu_ns, Some(10));
         assert_eq!(profile.present_cpu_ns, Some(30));
-        #[cfg(windows)]
-        {
-            assert_eq!(profile.damage_rects, Some(0));
-            assert_eq!(profile.copy_rects, Some(0));
-            assert_eq!(profile.blit_bytes, Some(33_177_600));
-            assert_eq!(profile.full_blit, Some(true));
-            assert_eq!(profile.present_full, Some(true));
-        }
+        assert_eq!(profile.damage_rects, Some(0));
+        assert_eq!(profile.copy_rects, Some(0));
+        assert_eq!(profile.blit_bytes, Some(33_177_600));
+        assert_eq!(profile.full_blit, Some(true));
+        assert_eq!(profile.present_full, Some(true));
     }
 
     #[test]

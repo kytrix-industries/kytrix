@@ -4,6 +4,16 @@ use std::ops::Range;
 #[cfg(feature = "perf-probe")]
 use crate::window::FrameIndex;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlitMetrics {
+    pub damage_rects: u32,
+    pub copy_rects: u32,
+    pub blit_bytes: u64,
+    pub full_blit: bool,
+    pub present_full: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RenderStats {
     pub draw_calls: u32,
@@ -32,15 +42,15 @@ pub(crate) struct RenderStats {
     pub geometry_uploaded_bytes: usize,
     #[cfg(feature = "perf-probe")]
     pub clip_ops: u32,
-    #[cfg(all(feature = "perf-probe", windows))]
+    #[cfg(feature = "perf-probe")]
     pub damage_rects: Option<u32>,
-    #[cfg(all(feature = "perf-probe", windows))]
+    #[cfg(feature = "perf-probe")]
     pub copy_rects: Option<u32>,
-    #[cfg(all(feature = "perf-probe", windows))]
+    #[cfg(feature = "perf-probe")]
     pub blit_bytes: Option<u64>,
-    #[cfg(all(feature = "perf-probe", windows))]
+    #[cfg(feature = "perf-probe")]
     pub full_blit: Option<bool>,
-    #[cfg(all(feature = "perf-probe", windows))]
+    #[cfg(feature = "perf-probe")]
     pub present_full: Option<bool>,
     #[cfg(feature = "perf-probe")]
     pub frame: Option<FrameIndex>,

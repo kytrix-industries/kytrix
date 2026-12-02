@@ -2273,6 +2273,8 @@ mod tests {
                         .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_present_latency"
                         .to_owned(),
+                    "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench input_present_latency -- --refresh 120"
+                        .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe --bench first_frame"
                         .to_owned(),
                     "cargo bench -p ui_core --no-default-features --features perf-probe --bench memory"
@@ -2282,6 +2284,8 @@ mod tests {
                     "cargo bench -p ui_core --no-default-features --features perf-probe,automation --bench multi_window"
                         .to_owned(),
                     "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate -- --warp"
+                        .to_owned(),
+                    "cargo run --release -p ui_core --no-default-features --features perf-probe --example gpu_gate"
                         .to_owned(),
                 ]
             )]

@@ -16,6 +16,7 @@ const SNAPSHOT_SCROLL_OFFSET: [f32; 2] = [0.0, 0.0];
 
 const SRGB_ENCODE_THRESHOLD: f32 = 0.003_130_8;
 
+#[cfg(test)]
 const SRGB_DECODE_THRESHOLD: f32 = 0.040_45;
 
 const SRGB_SLOPE: f32 = 12.92;
@@ -24,6 +25,7 @@ const SRGB_SCALE: f32 = 1.055;
 
 const SRGB_OFFSET: f32 = 0.055;
 
+#[cfg(test)]
 const SRGB_DECODE_EXPONENT: f32 = 2.4;
 
 const SRGB_ENCODE_EXPONENT: f32 = 1.0 / 2.4;
@@ -141,7 +143,7 @@ impl ScreenMapping {
 struct RasterTarget {
     width: u32,
     height: u32,
-    rgba8: Vec<u8>,
+    linear: Vec<f32>,
 }
 
 impl RasterTarget {
@@ -149,15 +151,24 @@ impl RasterTarget {
         Self {
             width: surface.0,
             height: surface.1,
-            rgba8: vec![0; surface.0 as usize * surface.1 as usize * 4],
+            linear: vec![0.0; surface.0 as usize * surface.1 as usize * 4],
         }
     }
 
     fn finish(self, stats: RasterStats) -> RasterImage {
+        let mut rgba8 = vec![0u8; self.linear.len()];
+        let (pixels, _) = self.linear.as_chunks::<4>();
+        let (bytes, _) = rgba8.as_chunks_mut::<4>();
+        for (pixel, out) in pixels.iter().zip(bytes.iter_mut()) {
+            out[0] = linear_to_srgb_byte(pixel[0]);
+            out[1] = linear_to_srgb_byte(pixel[1]);
+            out[2] = linear_to_srgb_byte(pixel[2]);
+            out[3] = unorm_byte(pixel[3]);
+        }
         RasterImage {
             width: self.width,
             height: self.height,
-            rgba8: self.rgba8,
+            rgba8,
             stats,
         }
     }
@@ -301,17 +312,10 @@ impl RasterTarget {
             return;
         }
         let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        let destination = [
-            srgb_to_linear(f32::from(self.rgba8[offset]) / 255.0),
-            srgb_to_linear(f32::from(self.rgba8[offset + 1]) / 255.0),
-            srgb_to_linear(f32::from(self.rgba8[offset + 2]) / 255.0),
-            f32::from(self.rgba8[offset + 3]) / 255.0,
-        ];
         let inverse = 1.0 - source[3];
-        self.rgba8[offset] = linear_to_srgb_byte(source[0] + destination[0] * inverse);
-        self.rgba8[offset + 1] = linear_to_srgb_byte(source[1] + destination[1] * inverse);
-        self.rgba8[offset + 2] = linear_to_srgb_byte(source[2] + destination[2] * inverse);
-        self.rgba8[offset + 3] = unorm_byte(source[3] + destination[3] * inverse);
+        for (index, value) in source.into_iter().enumerate() {
+            self.linear[offset + index] = value + self.linear[offset + index] * inverse;
+        }
     }
 }
 
@@ -429,30 +433,50 @@ fn aa_coverage_at(d_at: impl Fn(i32, i32) -> f32, x: i32, y: i32) -> f32 {
 }
 
 fn analytic_shadow(point: [f32; 2], half: [f32; 2], radii: [f32; 4], blur: f32) -> f32 {
-    let sigma = (blur * SHADOW_SIGMA_SCALE).max(SHADOW_SIGMA_MIN);
+    let point = [f64::from(point[0]), f64::from(point[1])];
+    let half = [f64::from(half[0]), f64::from(half[1])];
+    let radii = radii.map(f64::from);
+    let sigma = (f64::from(blur) * f64::from(SHADOW_SIGMA_SCALE)).max(f64::from(SHADOW_SIGMA_MIN));
     let ax = point[0].abs();
     let ay = point[1].abs();
     let dx = ax - half[0];
     let dy = ay - half[1];
-    let axis_x = (shadow_cdf(dx / sigma) - shadow_cdf((ax + half[0]) / sigma)).clamp(0.0, 1.0);
-    let axis_y = (shadow_cdf(dy / sigma) - shadow_cdf((ay + half[1]) / sigma)).clamp(0.0, 1.0);
+    let axis_x = (shadow_cdf64(dx / sigma) - shadow_cdf64((ax + half[0]) / sigma)).clamp(0.0, 1.0);
+    let axis_y = (shadow_cdf64(dy / sigma) - shadow_cdf64((ay + half[1]) / sigma)).clamp(0.0, 1.0);
     let rect_part = axis_x * axis_y;
     let corner_radius = radii
         .into_iter()
-        .fold(0.0f32, f32::max)
+        .fold(0.0f64, f64::max)
         .clamp(0.0, half[0].min(half[1]));
-    let sdf_part = shadow_cdf(sd_rounded_rect(point, half, radii) / sigma);
+    let sdf_part = shadow_cdf64(sd_rounded_rect64(point, half, radii) / sigma);
     let corner =
         ((dx + corner_radius).min(dy + corner_radius) / corner_radius.max(1.0e-4)).clamp(0.0, 1.0);
     let blend = corner * (corner_radius / (corner_radius + sigma));
-    rect_part + blend * (sdf_part - rect_part)
+    (rect_part + blend * (sdf_part - rect_part)) as f32
 }
 
-fn shadow_cdf(x: f32) -> f32 {
-    0.5 * (1.0 - erf_approx(x * core::f32::consts::FRAC_1_SQRT_2))
+fn sd_rounded_rect64(point: [f64; 2], half: [f64; 2], radii: [f64; 4]) -> f64 {
+    let radius = if point[0] > 0.0 {
+        if point[1] > 0.0 { radii[2] } else { radii[1] }
+    } else if point[1] > 0.0 {
+        radii[3]
+    } else {
+        radii[0]
+    };
+    let radius = radius.clamp(0.0, half[0].min(half[1]));
+    let q = [
+        point[0].abs() - half[0] + radius,
+        point[1].abs() - half[1] + radius,
+    ];
+    let outside = [q[0].max(0.0), q[1].max(0.0)];
+    q[0].max(q[1]).min(0.0) + (outside[0] * outside[0] + outside[1] * outside[1]).sqrt() - radius
 }
 
-fn erf_approx(x: f32) -> f32 {
+fn shadow_cdf64(x: f64) -> f64 {
+    0.5 * (1.0 - erf_approx64(x * std::f64::consts::FRAC_1_SQRT_2))
+}
+
+fn erf_approx64(x: f64) -> f64 {
     let ax = x.abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * ax);
     let poly = t
@@ -462,6 +486,7 @@ fn erf_approx(x: f32) -> f32 {
     if x < 0.0 { -value } else { value }
 }
 
+#[cfg(test)]
 fn srgb_to_linear(encoded: f32) -> f32 {
     if encoded <= SRGB_DECODE_THRESHOLD {
         encoded / SRGB_SLOPE

@@ -21,7 +21,7 @@ use crate::{
         wayland::{close, drag},
     },
     render::backend::Renderer,
-    window::{FrameOutcome, WindowControl, WindowId},
+    window::{WindowControl, WindowId},
 };
 
 const FRAME_TICK: Duration = Duration::from_millis(16);
@@ -81,7 +81,6 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
     let result = (|| -> Result<(), EngineError> {
         sync_windows(&mut app, &mut state, &mut a11ys, &mut mirrors, &dispatcher)?;
         dispatcher.wake();
-        let mut deferred_frames: Vec<WindowId> = Vec::new();
         loop {
             sync_windows(&mut app, &mut state, &mut a11ys, &mut mirrors, &dispatcher)?;
             if app.windows().next().is_none() {
@@ -194,41 +193,45 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                         && app.window(*id).is_some_and(|window| window.has_renderer())
                 })
                 .collect();
-            deferred_frames.retain(|id| state.window_index(*id).is_some());
             if frame_windows
                 .iter()
                 .any(|(index, _)| state.frame_ready(*index))
             {
                 let wake = dispatcher.take_frame_wake();
-                for (index, id) in frame_windows {
-                    if !state.frame_ready(index) {
-                        if wake && !deferred_frames.contains(&id) {
-                            deferred_frames.push(id);
-                        }
-                        continue;
+                if wake || app.has_deferred_frames() {
+                    let ready: Vec<(usize, WindowId)> = frame_windows
+                        .into_iter()
+                        .filter(|(index, _)| state.frame_ready(*index))
+                        .collect();
+                    let before: Vec<crate::window::FrameIndex> = ready
+                        .iter()
+                        .map(|(_, id)| {
+                            app.window(*id)
+                                .expect("frame window must exist")
+                                .frame_index()
+                        })
+                        .collect();
+                    for (index, _) in &ready {
+                        state.request_frame(*index);
                     }
-                    if !wake && !deferred_frames.contains(&id) {
-                        continue;
-                    }
-                    deferred_frames.retain(|deferred| *deferred != id);
-                    state.request_frame(index);
-                    match app.frame(id) {
-                        None | Some(Ok(FrameOutcome::Idle)) => {
-                            state.note_frame_not_committed(index);
-                            let budget_deferred = app
-                                .window(id)
-                                .is_some_and(crate::window::Window::frame_budget_deferred);
-                            if !budget_deferred {
-                                state.ack_pending_configure(index);
-                            }
-                            if budget_deferred && !deferred_frames.contains(&id) {
-                                deferred_frames.push(id);
-                            }
-                        }
-                        Some(Ok(FrameOutcome::Committed(_))) => {
+                    let ids: Vec<WindowId> = ready.iter().map(|(_, id)| *id).collect();
+                    app.frame_tick_visible(false, &ids)?;
+                    for ((index, id), before) in ready.into_iter().zip(before) {
+                        let committed = app
+                            .window(id)
+                            .is_some_and(|window| window.frame_index() > before);
+                        if committed {
                             state.ack_pending_configure(index);
+                            continue;
                         }
-                        Some(Err(error)) => return Err(error),
+                        let budget_deferred = app
+                            .window(id)
+                            .is_some_and(crate::window::Window::frame_budget_deferred);
+                        if budget_deferred {
+                            continue;
+                        }
+                        state.note_frame_not_committed(index);
+                        state.ack_pending_configure(index);
                     }
                 }
             }

@@ -1177,6 +1177,11 @@ impl Window {
     pub fn offscreen_gpu_adapter_name(&self) -> Option<SmolStr> {
         self.renderer.as_ref()?.offscreen_adapter_name()
     }
+    #[cfg(all(windows, feature = "perf-probe"))]
+    #[must_use]
+    pub fn offscreen_gpu_adapter_warp(&self) -> Option<bool> {
+        self.renderer.as_ref()?.offscreen_adapter_warp()
+    }
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub fn request_offscreen_resources(
         &mut self,

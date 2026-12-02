@@ -12,7 +12,8 @@ layout(location = 0) out vec4 out_color;
 
 void main() {
     GpuPrimitive p = instances[v_instance];
-    vec4 color = shade_primitive(p, v_local_px, v_uv);
-    color *= clip_item_mask(quad_world_px(p, v_local_px), uint(p.params1.x));
+    vec2 frag = gl_FragCoord.xy;
+    vec4 color = shade_primitive(p, v_local_px, v_uv, frag);
+    color *= clip_item_mask(quad_world_px(p, v_local_px), uint(p.params1.x), frag);
     out_color = apply_gamma(color * v_alpha);
 }

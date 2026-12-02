@@ -743,7 +743,6 @@ mod tests {
         assert_eq!(record.skipped_by_budget, 1);
         assert!(!record.rendered, "推迟记录不是提交帧");
 
-        #[cfg(any(windows, target_os = "macos"))]
         {
             let forced = app.frame_forced(window);
             assert!(committed(forced), "force 通道必须绕过帧预算门禁");

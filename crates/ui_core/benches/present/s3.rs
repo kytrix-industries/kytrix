@@ -40,6 +40,7 @@ const SAMPLE_TIMEOUT: Duration = Duration::from_millis(500);
 const DWM_FLUSH_DIAGNOSTIC_FRAMES: u64 = 8;
 const HZ_60_BUCKET: (f32, f32) = (55.0, 65.0);
 const HZ_120_BUCKET: (f32, f32) = (110.0, 130.0);
+const SUPPORTED_REFRESH_RATES: [f32; 2] = [60.0, 120.0];
 const STORM_EVENTS: u64 = 8_192;
 const STORM_BATCH: u64 = 32;
 const STORM_DURATION: Duration = Duration::from_millis(2_000);
@@ -53,6 +54,16 @@ fn color(rgba: [u8; 4]) -> Color {
 
 fn row_center(index: usize) -> LogicalPoint {
     LogicalPoint::new(px(400.0), px(index as f32 * ROW_EXTENT + ROW_INSET_Y))
+}
+
+fn refresh_bucket(hz: f32) -> Option<&'static str> {
+    if (HZ_60_BUCKET.0..=HZ_60_BUCKET.1).contains(&hz) {
+        Some("60hz")
+    } else if (HZ_120_BUCKET.0..=HZ_120_BUCKET.1).contains(&hz) {
+        Some("120hz")
+    } else {
+        None
+    }
 }
 
 fn text_style(size: f32) -> TextStylePatch {
@@ -323,6 +334,7 @@ struct Storm {
 
 struct Driver {
     window: WindowId,
+    requested_hz: Option<f32>,
     refresh_hz: Option<f32>,
     period_ns: u128,
     phase_step: usize,
@@ -333,6 +345,7 @@ struct Driver {
     last_injection: Option<Instant>,
     last_observe: Option<Instant>,
     finished: bool,
+    refresh_skip: Option<String>,
     skip_reason: Option<String>,
     failure: Option<String>,
     resolved_flips: u64,
@@ -351,9 +364,10 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(window: WindowId, warmup: usize, samples: usize) -> Self {
+    fn new(window: WindowId, warmup: usize, samples: usize, requested_hz: Option<f32>) -> Self {
         Self {
             window,
+            requested_hz,
             refresh_hz: None,
             period_ns: FALLBACK_PERIOD_NS,
             phase_step: 0,
@@ -367,6 +381,7 @@ impl Driver {
             last_injection: None,
             last_observe: None,
             finished: false,
+            refresh_skip: None,
             skip_reason: None,
             failure: None,
             resolved_flips: 0,
@@ -390,6 +405,26 @@ impl Driver {
             return;
         }
         let hz = app.frame_refresh_hz(self.window);
+        if let Some(requested) = self.requested_hz {
+            let requested_bucket = refresh_bucket(requested).unwrap_or("?");
+            let matches =
+                hz.is_some_and(|measured| refresh_bucket(measured) == Some(requested_bucket));
+            if !matches {
+                let actual = hz.map_or_else(
+                    || "不可用".to_owned(),
+                    |measured| {
+                        format!(
+                            "{measured:.2} Hz（{}）",
+                            refresh_bucket(measured).unwrap_or("other")
+                        )
+                    },
+                );
+                self.refresh_skip = Some(format!(
+                    "请求 {requested:.0} Hz，但当前显示器实测 {actual}；本机没有可用的 {requested_bucket} 面板或无法设置该刷新率，不伪造 {requested_bucket} 行"
+                ));
+                return;
+            }
+        }
         self.refresh_hz = hz;
         if let Some(hz) = hz
             && hz.is_finite()
@@ -400,14 +435,7 @@ impl Driver {
     }
 
     fn hz_bucket(&self) -> Option<&'static str> {
-        let hz = self.refresh_hz?;
-        if (HZ_60_BUCKET.0..=HZ_60_BUCKET.1).contains(&hz) {
-            Some("60hz")
-        } else if (HZ_120_BUCKET.0..=HZ_120_BUCKET.1).contains(&hz) {
-            Some("120hz")
-        } else {
-            None
-        }
+        refresh_bucket(self.refresh_hz?)
     }
 
     fn step(&mut self, app: &mut App) {
@@ -415,6 +443,10 @@ impl Driver {
             return;
         }
         self.sync_display(app);
+        if self.refresh_skip.is_some() {
+            self.finish(app);
+            return;
+        }
         if let Some(pending) = self.pending {
             let exact = app.window(self.window).and_then(|window| {
                 window
@@ -737,7 +769,11 @@ impl Driver {
             format_duration(RESIDUAL_LIMIT_NS),
         );
         println!(
-            "# 刷新率: measured_hz={} period={}；xtask 以实测 period 判 p95<=period / p99<=2xperiod",
+            "# 刷新率: requested={} measured_hz={} period={}；120Hz 场景必须实测落在 110..=130 Hz，否则打印 SKIP 120HZ 且不产出 120hz 行；xtask 以实测 period 判 60Hz p95<=period / p99<=2xperiod、120Hz p95<=8.3ms",
+            self.requested_hz.map_or_else(
+                || "未请求（按显示器实测分桶）".to_owned(),
+                |hz| format!("{hz:.0}")
+            ),
             self.refresh_hz.map_or_else(
                 || "unavailable(按 60 Hz 相位扫描)".to_owned(),
                 |hz| format!("{hz:.2}")
@@ -747,6 +783,15 @@ impl Driver {
     }
 
     fn report(&self, run_error: Option<&EngineError>) -> i32 {
+        if let Some(reason) = self.refresh_skip.as_ref() {
+            let label = match self.requested_hz.and_then(refresh_bucket) {
+                Some("120hz") => "SKIP 120HZ",
+                Some("60hz") => "SKIP 60HZ",
+                _ => "SKIP REFRESH",
+            };
+            println!("{label} {reason}");
+            return EXIT_OK;
+        }
         if let Some(reason) = self.skip_reason.as_ref() {
             println!("SKIP S3 {reason}");
             return EXIT_OK;
@@ -971,9 +1016,16 @@ impl Driver {
     }
 }
 
-fn parse_args() -> (usize, usize) {
+struct Config {
+    warmup: usize,
+    samples: usize,
+    refresh_hz: Option<f32>,
+}
+
+fn parse_args() -> Config {
     let mut warmup = DEFAULT_WARMUP;
     let mut samples = DEFAULT_SAMPLES;
+    let mut refresh_hz = None;
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
@@ -989,12 +1041,26 @@ fn parse_args() -> (usize, usize) {
                     .and_then(|value| value.parse().ok())
                     .expect("--frames 需要一个帧数");
             }
+            "--refresh" => {
+                let value = args
+                    .next()
+                    .and_then(|value| value.parse::<f32>().ok())
+                    .filter(|hz| SUPPORTED_REFRESH_RATES.contains(hz))
+                    .expect("--refresh 需要 60 或 120");
+                refresh_hz = Some(value);
+            }
             "--bench" => {}
-            other => panic!("未知参数 {other}（支持 --warmup <n> / --frames <n>）"),
+            other => {
+                panic!("未知参数 {other}（支持 --warmup <n> / --frames <n> / --refresh <60|120>）")
+            }
         }
     }
     assert!(samples > 0, "--frames 必须大于 0");
-    (warmup, samples)
+    Config {
+        warmup,
+        samples,
+        refresh_hz,
+    }
 }
 
 fn spawn_waker(handle: AppHandle, stop: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
@@ -1010,7 +1076,7 @@ fn spawn_waker(handle: AppHandle, stop: Arc<AtomicBool>) -> Option<std::thread::
 }
 
 pub(crate) fn run() -> i32 {
-    let (warmup, samples) = parse_args();
+    let config = parse_args();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1031,7 +1097,12 @@ pub(crate) fn run() -> i32 {
         ..WindowOptions::default()
     });
     let _list: VirtualList = mount_selector(&mut app, window);
-    let driver = Rc::new(RefCell::new(Driver::new(window, warmup, samples)));
+    let driver = Rc::new(RefCell::new(Driver::new(
+        window,
+        config.warmup,
+        config.samples,
+        config.refresh_hz,
+    )));
     let hook_driver = Rc::clone(&driver);
     app.on_frame(move |app| {
         hook_driver.borrow_mut().step(app);

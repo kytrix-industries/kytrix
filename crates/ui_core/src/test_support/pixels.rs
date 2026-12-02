@@ -454,14 +454,14 @@ mod tests {
 
     use super::{PersistentPixels, PixelFrame, changed_pixels, compare_pixels, pixel};
     use crate::{
-        math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{
             canvas::Canvas,
             color::Color,
             geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
             primitive::Path,
-            style::{PaintSpec, ShadowSpec, Shadows},
+            style::{PaintSpec, ShadowSpec, Shadows, StylePatch},
             style_builder::StyleBuilder,
         },
         test_support::{
@@ -713,6 +713,79 @@ mod tests {
             "damage 覆盖旧面积后必须重绘成背景"
         );
         assert_matches_baseline(&healed, &app, &[]);
+    }
+
+    #[test]
+    fn a_partial_frame_at_dpr_two_covers_only_the_damage() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_scale(DevicePixelRatio::new(2.0).expect("2x"));
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let cell_bounds = LogicalRect::new(px(120.0), px(90.0), px(40.0), px(40.0));
+        let tint = app.app_mut().signal(Color::srgb(0.0, 0.0, 1.0, 1.0));
+        let cell = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .layout_override(cell_bounds)
+                .paint(blue())
+                .bind_style(move |cx| StylePatch {
+                    background: Some(*cx.read(&tint)),
+                    ..StylePatch::default()
+                })
+                .build(tree, root)
+                .expect("单元格")
+        };
+        let first = drain(&mut app);
+        assert!(first.damage_full, "首帧必须整帧");
+        let surface = app.app().window(window).expect("窗口").physical_surface();
+        assert_eq!(surface, (1600, 1200), "DPR 2 的表面必须是 1600x1200");
+        let full_bytes = u64::from(surface.0) * u64::from(surface.1) * 4;
+        let device_bounds = device_rect(&app, cell_bounds);
+        let center = (
+            u32::try_from((device_bounds.x0.value() + device_bounds.x1.value()) / 2)
+                .expect("设备中心 x"),
+            u32::try_from((device_bounds.y0.value() + device_bounds.y1.value()) / 2)
+                .expect("设备中心 y"),
+        );
+
+        let mut pixels = harness(&app);
+        let baseline_frame = replay_record(&app, &mut pixels, &first);
+        assert!(
+            matches!(baseline_frame, PixelFrame::Full(_)),
+            "首个持久帧必须整帧建立"
+        );
+        assert_baseline_opaque(&app);
+        let before = pixels.readback().expect("读回");
+        assert_eq!(pixel_at(&before, center), BLUE);
+
+        assert!(app.app_mut().write(&tint, Color::srgb(1.0, 0.0, 0.0, 1.0)));
+        let record = drain(&mut app);
+        assert!(!record.damage_full, "单点颜色变化不得整帧");
+        assert_eq!(
+            record.damage.len(),
+            1,
+            "partial 帧必须只有一个 damage rect：{:?}",
+            record.damage
+        );
+        let damage = record.damage[0];
+        let damage_bytes = u64::try_from(damage.area()).unwrap_or(0) * 4;
+        assert!(
+            damage_bytes * 2 < full_bytes,
+            "partial blit 必须 < 全屏 50%：{damage_bytes}B vs {full_bytes}B"
+        );
+        assert!(
+            damage_covers(&record.damage, device_bounds),
+            "damage 必须覆盖变化的单元格：{:?}",
+            record.damage
+        );
+        let partial = replay_record(&app, &mut pixels, &record);
+        assert_incremental(&partial);
+        assert_changes_within_damage(&before, &partial);
+        assert_matches_baseline(&partial, &app, &[]);
+        assert_eq!(pixel_at(pixels_of(&partial), center), RED);
+        assert_eq!(pixel_at(pixels_of(&partial), (8, 8)), WHITE);
+        let _ = cell;
     }
 
     #[test]

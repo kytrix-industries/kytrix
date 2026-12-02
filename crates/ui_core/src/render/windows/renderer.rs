@@ -314,6 +314,14 @@ impl Renderer {
         }
     }
 
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn offscreen_adapter_warp(&self) -> Option<bool> {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => Some(gpu.adapter_warp()),
+            RenderTarget::Window(_) => None,
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn render_snapshot(
         &mut self,

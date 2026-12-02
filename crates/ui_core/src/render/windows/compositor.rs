@@ -475,6 +475,11 @@ impl GpuRenderer {
     }
 
     #[cfg(feature = "perf-probe")]
+    pub(crate) fn adapter_warp(&self) -> bool {
+        self.shared.adapter_warp()
+    }
+
+    #[cfg(feature = "perf-probe")]
     fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
         self.observed_stats = stats;
         self.observed_timings = timings.gpu_timings();

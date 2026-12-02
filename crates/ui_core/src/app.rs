@@ -1821,7 +1821,6 @@ impl App {
         animation::needs_continuous_frames(self)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn has_deferred_frames(&self) -> bool {
         self.windows()
             .any(|(_, window)| window.frame_budget_deferred())
@@ -1911,6 +1910,15 @@ impl App {
         force: bool,
     ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
         window_set::frame_tick(self, force)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn frame_tick_visible(
+        &mut self,
+        force: bool,
+        visible: &[crate::window::WindowId],
+    ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
+        window_set::frame_tick_visible(self, force, visible)
     }
 
     pub fn poll_window_resources(&mut self) {
@@ -2155,7 +2163,7 @@ impl App {
             .map_or(0, Window::frame_budget_deferrals)
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, test))]
     pub(crate) fn frame_forced(
         &mut self,
         window: WindowId,
