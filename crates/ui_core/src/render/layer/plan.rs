@@ -329,6 +329,27 @@ fn composite_signature(layer: &LayerOp, palette: &Palettes) -> u64 {
     hash
 }
 
+fn cumulative_composite_scale(
+    index: usize,
+    layers: &[LayerOp],
+    palette: &Palettes,
+    parent_of: &[Option<usize>],
+) -> crate::math::Vec2 {
+    let mut scale = palette.transform_scale(layers[index].transform);
+    let mut cursor = index;
+    let mut depth = 0u8;
+    while depth < crate::render::chain::MAX_CHAIN_DEPTH {
+        let Some(parent) = parent_of[cursor] else {
+            break;
+        };
+        let ancestor = palette.transform_scale(layers[parent].transform);
+        scale = crate::math::Vec2::new(scale.x * ancestor.x, scale.y * ancestor.y);
+        cursor = parent;
+        depth = depth.saturating_add(1);
+    }
+    scale
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LayerPlanEntry {
     pub layer: usize,
@@ -450,7 +471,9 @@ impl LayerPlan {
                 CacheKey::new(
                     layer.structure_epoch,
                     layer.content_epoch,
-                    scale_bucket(palette.transform_scale(layer.transform).max_axis()),
+                    scale_bucket(
+                        cumulative_composite_scale(index, layers, palette, &parent_of).max_axis(),
+                    ),
                     palette.clip_chain_hash(layer.clip),
                     dpr.to_bits(),
                     layer.target.format(),
@@ -1451,6 +1474,124 @@ mod tests {
             LogicalRect::new(px(0.0), px(0.0), px(width), px(height)),
             DevicePixelRatio::ONE,
         )
+    }
+
+    fn nested_cache_plan(layers: &[LayerOp], palette: &Palettes) -> LayerPlan {
+        let ops: Vec<FrameOp> = layers
+            .iter()
+            .map(|layer| instances(layer.effect.index()))
+            .collect();
+        LayerPlan::new(layers, palette, &ops, &[], 1.0).expect("嵌套缓存层图")
+    }
+
+    #[test]
+    fn a_parent_composite_scale_crossing_a_bucket_changes_the_cached_child_content_key() {
+        use crate::render::chain::{
+            ChainOwn, Channel, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_LAYER_PASS, EffectNode,
+            TransformNode,
+        };
+
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let mut store = crate::render::chain::ChainStore::new();
+        let parent =
+            store.alloc_effect(EffectNode::new(EffectId::NONE, 1.0, EFFECT_FLAG_LAYER_PASS));
+        let parent_chain = store.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                effect: Some(parent),
+                transform: Some(TransformNode {
+                    parent: TransformId::NONE,
+                    translate: LogicalPoint::new(px(10.0), px(12.0)),
+                    scale: Vec2::splat(1.2),
+                    base: LogicalPoint::ZERO,
+                }),
+                ..ChainOwn::default()
+            },
+        );
+        let child = store.alloc_effect(EffectNode::new(
+            parent,
+            1.0,
+            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
+        ));
+        let child_chain = store.extend_chain(
+            parent_chain,
+            ChainOwn {
+                effect: Some(child),
+                ..ChainOwn::default()
+            },
+        );
+        let parent_value = *store.chain_value(parent_chain).expect("父链");
+        let child_value = *store.chain_value(child_chain).expect("子链");
+        let target = LayerTarget::bucket(rect, DevicePixelRatio::ONE);
+        store.set_effect_layer(parent, Channel::Layer, EFFECT_FLAG_LAYER_PASS, target);
+        store.set_effect_layer(
+            child,
+            Channel::Layer,
+            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
+            target,
+        );
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let palette = (*store.palette_payload()).clone();
+
+        let mut parent_layer = op(target, 1.0, 0, 0);
+        parent_layer.effect = parent;
+        parent_layer.transform = parent_value.transform;
+        parent_layer.bounds = rect;
+        let mut child_layer = cache_layer(child, TransformId::NONE, child_value.clip, target);
+        child_layer.parent = layer_slot(&parent_layer);
+        child_layer.depth = 1;
+
+        let plan = nested_cache_plan(&[parent_layer.clone(), child_layer.clone()], &palette);
+        let key = plan.entry(1).expect("子层").cache.expect("缓存键").key;
+        assert_eq!(key.scale_bucket(), 0, "父级 1.2 落在 0 桶");
+        assert_eq!(
+            plan.entry(1).expect("子层").target,
+            LayerTargetKey::of(target, layer_slot(&child_layer)).expect("target"),
+            "父级 scale 不改变缓存 target"
+        );
+
+        store.set_scale_at(parent_value.transform.index(), Vec2::splat(1.21));
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let same_bucket = (*store.palette_payload()).clone();
+        let plan = nested_cache_plan(&[parent_layer.clone(), child_layer.clone()], &same_bucket);
+        assert_eq!(
+            plan.entry(1).expect("子层").cache.expect("缓存键").key,
+            key,
+            "父级累计缩放同桶不得换缓存内容键"
+        );
+
+        store.set_scale_at(parent_value.transform.index(), Vec2::splat(1.3));
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let crossed = (*store.palette_payload()).clone();
+        let plan = nested_cache_plan(&[parent_layer.clone(), child_layer.clone()], &crossed);
+        let crossed_key = plan.entry(1).expect("子层").cache.expect("缓存键").key;
+        assert_eq!(
+            crossed_key.scale_bucket(),
+            1,
+            "父级累计缩放跨 1.25 桶必须进新桶"
+        );
+        assert_ne!(
+            crossed_key, key,
+            "父级累计缩放跨桶必须换缓存内容键（缓存位图重画）"
+        );
+        assert_eq!(
+            plan.entry(1).expect("子层").target,
+            LayerTargetKey::of(target, layer_slot(&child_layer)).expect("target"),
+            "父级累计缩放跨桶仍不得更换缓存 target"
+        );
+
+        store.set_translate_at(
+            parent_value.transform.index(),
+            LogicalPoint::new(px(-40.0), px(8.0)),
+        );
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let moved = (*store.palette_payload()).clone();
+        let plan = nested_cache_plan(&[parent_layer, child_layer], &moved);
+        assert_eq!(
+            plan.entry(1).expect("子层").cache.expect("缓存键").key,
+            crossed_key,
+            "父级平移只进合成 quad，不得换缓存内容键"
+        );
     }
 
     fn cache_wanted(index: u32) -> WantedTarget {

@@ -1671,7 +1671,10 @@ fn clear_palette_ancestors(context: &mut PaintContext<'_>, effect: EffectId) {
     }
     let chains = context.tree.chains_mut();
     for id in effects {
-        chains.clear_palette_subtree(id);
+        let layer_pass = chains.effect_node(id).is_some_and(|node| node.layer_pass());
+        if !layer_pass {
+            chains.clear_palette_subtree(id);
+        }
     }
 }
 
@@ -2772,7 +2775,6 @@ fn paint_geometry_node(
     chain: ChainId,
     popup_scale: Option<PopupScale>,
 ) -> Result<(), EngineError> {
-    mark_group_content_changed(context);
     let snapshot = context.geometry.snapshot_arc(geometry_id);
     let desired = snapshot
         .as_ref()
@@ -2806,6 +2808,9 @@ fn paint_geometry_node(
         context.baked_scratch.extend(baked.iter().copied());
     }
     if !visible || bounds.is_empty() {
+        if old_chunks > 0 {
+            mark_group_content_changed(context);
+        }
         clear_geometry_chunks(
             context,
             node,
@@ -2907,11 +2912,13 @@ fn paint_geometry_node(
             painted = emitter.painted;
         }
         let chunk_bounds = geometry_chunk_local_bounds(snapshot.as_ref(), chunk).unwrap_or(bounds);
-        let painted_bounds = if chunk == 0 {
+        let geometry_extent =
+            geometry_chunk_damage(geometry_transform, chunk_bounds, LogicalPoint::ZERO);
+        let painted_bounds = geometry_extent.union(if chunk == 0 {
             emitter.painted
         } else {
             LogicalRect::default()
-        };
+        });
         let payload: Arc<[Primitive]> = Arc::from(context.chunk_scratch.as_slice());
         let id = match existing {
             Some(id) => {
@@ -3016,6 +3023,9 @@ fn paint_geometry_node(
         context.rebuilt += 1;
     }
     context.tree.resize_baked_geometry_chunks(node, desired);
+    if desired != old_chunks || context.rebuild_scratch.iter().any(|rebuilt| *rebuilt) {
+        mark_group_content_changed(context);
+    }
     let chunk_zero_rebuilt = context.rebuild_scratch.first().copied().unwrap_or(false);
     if context.rebuild_scratch.iter().any(|rebuilt| *rebuilt) || desired != old_chunks {
         let mut extent = bounds.translate(total).union(painted);

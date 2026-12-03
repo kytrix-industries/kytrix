@@ -965,3 +965,704 @@ fn a_cached_popup_layer_hits_within_one_scale_bucket_and_keeps_its_target() {
         "后续 popup scale 必须只改合成槽位"
     );
 }
+
+fn orange() -> Color {
+    Color::srgb(1.0, 0.55, 0.1, 1.0)
+}
+
+fn zero_tween() -> AnimationSpec {
+    AnimationSpec::Tween {
+        duration: std::time::Duration::ZERO,
+        easing: crate::interaction::Easing::Linear,
+    }
+}
+
+const CONTENT_PARENT_SIZE: [f32; 2] = [256.0, 192.0];
+const CONTENT_GROUP: [f32; 4] = [24.0, 24.0, 160.0, 144.0];
+const CONTENT_CANVAS: [f32; 4] = [8.0, 8.0, 64.0, 64.0];
+const CONTENT_GEOMETRY: [f32; 4] = [88.0, 8.0, 48.0, 48.0];
+const CONTENT_TARGET_ORIGIN: [f32; 2] = [64.0, 64.0];
+const CONTENT_TARGET_SIZE: [f32; 2] = [192.0, 128.0];
+
+struct ContentCacheScene {
+    app: TestApp,
+    parent: NodeId,
+    group: NodeId,
+    canvas: NodeId,
+    geometry: NodeId,
+    geometry_id: crate::paint::geometry::GeometryId,
+}
+
+fn content_triangle(app: &mut TestApp) -> crate::paint::geometry::GeometryId {
+    let points = [[0.0f32, 0.0, -1.0], [40.0, 0.0, -1.0], [0.0, 40.0, -1.0]];
+    let vertex_bytes: Vec<u8> = points
+        .iter()
+        .flat_map(|point| point.iter().flat_map(|value| value.to_ne_bytes()))
+        .collect();
+    app.app_mut()
+        .geometry_mut()
+        .insert(crate::paint::geometry::GeometryDesc {
+            vertex_bytes: bytes::Bytes::from(vertex_bytes),
+            index_bytes: bytes::Bytes::from_static(&[0u8, 0, 1, 0, 2, 0]),
+            vertex_stride: 12,
+            index_type: crate::paint::geometry::IndexType::U16,
+            topology: crate::paint::geometry::Topology::TriangleList,
+            bounds: rect(0.0, 0.0, 40.0, 40.0),
+            pipeline: crate::paint::geometry::GeometryPipeline::Ui,
+        })
+        .expect("注册几何")
+}
+
+fn content_cache_scene(
+    cache: bool,
+    parent_origin: [f32; 2],
+    parent_opacity: Option<f32>,
+) -> ContentCacheScene {
+    let mut app = TestApp::new();
+    backdrop(&mut app);
+    let window = app.window_id();
+    let geometry_id = content_triangle(&mut app);
+    let root = root(&app);
+    let parent = mount_wrapper(
+        &mut app,
+        root,
+        rect(
+            parent_origin[0],
+            parent_origin[1],
+            CONTENT_PARENT_SIZE[0],
+            CONTENT_PARENT_SIZE[1],
+        ),
+    );
+    if let Some(opacity) = parent_opacity {
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        assert!(tree.set_style_patch_for_test(
+            parent,
+            StylePatch {
+                opacity: Some(opacity),
+                ..StylePatch::default()
+            }
+        ));
+    }
+    let group = mount_wrapper(
+        &mut app,
+        parent,
+        rect(
+            CONTENT_GROUP[0],
+            CONTENT_GROUP[1],
+            CONTENT_GROUP[2],
+            CONTENT_GROUP[3],
+        ),
+    );
+    let canvas = local_quad_canvas(
+        rect(0.0, 0.0, CONTENT_CANVAS[2], CONTENT_CANVAS[3]),
+        rect(0.0, 0.0, CONTENT_CANVAS[2], CONTENT_CANVAS[3]),
+        orange(),
+    );
+    let (canvas_node, geometry_node) = {
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let canvas_node = NodeBuilder::canvas(canvas)
+            .style(absolute_at(rect(
+                CONTENT_CANVAS[0],
+                CONTENT_CANVAS[1],
+                CONTENT_CANVAS[2],
+                CONTENT_CANVAS[3],
+            )))
+            .build(tree, group)
+            .expect("canvas");
+        let geometry_node = NodeBuilder::geometry(geometry_id)
+            .style(absolute_at(rect(
+                CONTENT_GEOMETRY[0],
+                CONTENT_GEOMETRY[1],
+                CONTENT_GEOMETRY[2],
+                CONTENT_GEOMETRY[3],
+            )))
+            .build(tree, group)
+            .expect("geometry");
+        assert!(tree.set_style_patch_for_test(
+            geometry_node,
+            StylePatch {
+                foreground: Some(blue().with_opacity(0.8)),
+                ..StylePatch::default()
+            }
+        ));
+        (canvas_node, geometry_node)
+    };
+    let geometry_origin = LogicalPoint::new(
+        px(parent_origin[0] + CONTENT_GROUP[0] + CONTENT_GEOMETRY[0]),
+        px(parent_origin[1] + CONTENT_GROUP[1] + CONTENT_GEOMETRY[1]),
+    );
+    app.app_mut()
+        .set_geometry_transform(
+            window,
+            geometry_node,
+            crate::math::Transform::translate(geometry_origin.x, geometry_origin.y),
+        )
+        .expect("几何变换");
+    if cache {
+        app.app_mut()
+            .set_cache_mode(window, group, CacheMode::Bitmap)
+            .expect("缓存组");
+    }
+    let _ = drain(&mut app);
+    ContentCacheScene {
+        app,
+        parent,
+        group,
+        canvas: canvas_node,
+        geometry: geometry_node,
+        geometry_id,
+    }
+}
+
+fn cache_target(app: &TestApp) -> crate::render::layer::LayerTarget {
+    cache_group_layers(app)
+        .first()
+        .expect("缓存组必须产出离屏层")
+        .target
+}
+
+fn composite_parent_layer(app: &TestApp) -> crate::render::layer::LayerOp {
+    app.app()
+        .window(window(app))
+        .expect("窗口")
+        .tree()
+        .layers()
+        .published()
+        .iter()
+        .find(|layer| !layer.cache && !layer.transform.is_none())
+        .cloned()
+        .expect("父组必须产出合成层")
+}
+
+fn palettes_of(app: &TestApp) -> &crate::render::chain::Palettes {
+    app.app()
+        .window(window(app))
+        .expect("窗口")
+        .tree()
+        .chains()
+        .palettes()
+}
+
+fn content_epoch(app: &TestApp, node: NodeId) -> u32 {
+    let effect = effect_of(app, node);
+    app.app()
+        .window(window(app))
+        .expect("窗口")
+        .tree()
+        .chains()
+        .effect_node(effect)
+        .expect("effect")
+        .content_epoch
+}
+
+fn full_repaint(app: &mut TestApp) {
+    let window = app.window_id();
+    let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+    tree.force_full_paint();
+    let root = tree.root();
+    tree.mark_paint(root);
+}
+
+fn diff_of(
+    reference: &SnapshotImage,
+    actual: &SnapshotImage,
+) -> crate::test_support::pixels::PixelDiff {
+    crate::test_support::pixels::compare_pixels(reference, actual, &[])
+}
+
+fn mismatch_count(reference: &SnapshotImage, actual: &SnapshotImage) -> (u32, u8) {
+    let mut count = 0u32;
+    let mut max = 0u8;
+    for y in 0..reference.height {
+        for x in 0..reference.width {
+            let left = crate::test_support::pixels::pixel(reference, x, y);
+            let right = crate::test_support::pixels::pixel(actual, x, y);
+            let span = left
+                .iter()
+                .zip(right.iter())
+                .map(|(left, right)| left.abs_diff(*right))
+                .max()
+                .unwrap_or(0);
+            if span > 0 {
+                count = count.saturating_add(1);
+            }
+            max = max.max(span);
+        }
+    }
+    (count, max)
+}
+
+fn at(image: &SnapshotImage, x: u32, y: u32) -> [u8; 4] {
+    crate::test_support::pixels::pixel(image, x, y)
+}
+
+#[test]
+fn a_cached_canvas_geometry_group_translate_across_buckets_keeps_the_target() {
+    let _guard = gpu_guard();
+    let mut scene = content_cache_scene(true, [64.0, 64.0], None);
+    let window = scene.app.window_id();
+    let target = cache_target(&scene.app);
+    assert_eq!(target.origin(), CONTENT_TARGET_ORIGIN);
+    assert_eq!(target.size(), CONTENT_TARGET_SIZE);
+    let mut pixels = PersistentPixels::new(scene.app.app(), window).expect("持久像素");
+    let cold = present(&scene.app, &mut pixels);
+    assert!(
+        cold.cache_misses >= 1 && cold.cache_content_draws >= 1,
+        "冷目标必须画一次缓存组内容（misses={} draws={}）",
+        cold.cache_misses,
+        cold.cache_content_draws
+    );
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::Translate(LogicalPoint::new(px(8.0), px(8.0))),
+            zero_tween(),
+        )
+        .expect("父级平移");
+    let record = drain(&mut scene.app);
+    assert!(record.rendered, "父级升级为合成层必须出帧");
+    let warm = present(&scene.app, &mut pixels);
+    assert!(
+        warm.cache_content_draws == 0,
+        "父级升级为合成层不得重画缓存位图（draws={}）",
+        warm.cache_content_draws
+    );
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "升级帧不得更换缓存 target"
+    );
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::Translate(LogicalPoint::new(px(96.0), px(40.0))),
+            zero_tween(),
+        )
+        .expect("父级跨桶平移");
+    let record = drain(&mut scene.app);
+    assert!(!record.damage_full, "父级平移调色板帧不得整帧重绘");
+    assert_eq!(record.stats.painted_chunks, 0, "父级平移必须零重发射");
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "父级平移跨 64px 桶不得更换缓存 target（位移只进合成 quad）"
+    );
+    let parent_layer = composite_parent_layer(&scene.app);
+    assert_eq!(
+        palettes_of(&scene.app).composite_translate(parent_layer.transform),
+        [96.0, 40.0],
+        "父级位移必须只改合成 tx/ty"
+    );
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (1, 0, 0),
+        "跨桶平移帧必须命中且零重画（hits={} misses={} draws={}）",
+        stats.cache_hits,
+        stats.cache_misses,
+        stats.cache_content_draws
+    );
+    let animated = pixels.readback().expect("持久像素读回");
+    let authority = pixels_of(&scene.app);
+    assert_eq!(
+        diff_of(&authority, &animated).span,
+        0,
+        "缓存命中帧必须与权威重发射逐字节一致"
+    );
+
+    let laid_out = content_cache_scene(false, [160.0, 104.0], None);
+    let layout_pixels = pixels_of(&laid_out.app);
+    let (mismatched, max_span) = mismatch_count(&layout_pixels, &animated);
+    assert!(
+        max_span <= 1,
+        "缓存平移帧与按平移布局的权威帧只允许 AA 边缘 1 LSB：mismatched={mismatched} max={max_span}"
+    );
+    assert!(
+        mismatched <= 8,
+        "缓存平移帧与布局权威帧的差异像素必须只落在 AA 边缘：{mismatched}"
+    );
+    for point in [(200u32, 150u32), (280, 150)] {
+        assert_eq!(
+            at(&layout_pixels, point.0, point.1),
+            at(&animated, point.0, point.1),
+            "全覆盖内容像素必须逐字节一致：{point:?}"
+        );
+    }
+    assert_eq!(
+        at(&animated, 100, 100),
+        at(&layout_pixels, 100, 100),
+        "组原位置必须回到背景"
+    );
+}
+
+#[test]
+fn a_cached_canvas_geometry_group_rerenders_when_the_parent_scale_crosses_a_bucket() {
+    let _guard = gpu_guard();
+    let mut scene = content_cache_scene(true, [64.0, 64.0], None);
+    let window = scene.app.window_id();
+    let target = cache_target(&scene.app);
+    let mut pixels = PersistentPixels::new(scene.app.app(), window).expect("持久像素");
+    let cold = present(&scene.app, &mut pixels);
+    assert!(cold.cache_content_draws >= 1, "冷目标必须画一次缓存组内容");
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::scale(1.2),
+            zero_tween(),
+        )
+        .expect("父级 scale");
+    let record = drain(&mut scene.app);
+    assert!(record.rendered);
+    let warm = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (warm.cache_hits, warm.cache_misses, warm.cache_content_draws),
+        (1, 0, 0),
+        "同一 1.25 桶内父级 scale 必须命中且零重画"
+    );
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "同一桶不得更换缓存 target"
+    );
+    let parent_layer = composite_parent_layer(&scene.app);
+    assert_eq!(
+        palettes_of(&scene.app).transform_scale(parent_layer.transform),
+        Vec2::splat(1.2)
+    );
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::scale(1.3),
+            zero_tween(),
+        )
+        .expect("父级 scale 跨桶");
+    let record = drain(&mut scene.app);
+    assert!(!record.damage_full, "父级 scale 调色板帧不得整帧重绘");
+    assert_eq!(record.stats.painted_chunks, 0, "父级 scale 必须零重发射");
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "父级 scale 跨桶不得更换缓存 target（分辨率与 scale 无关）"
+    );
+    let parent_layer = composite_parent_layer(&scene.app);
+    assert_eq!(
+        palettes_of(&scene.app).transform_scale(parent_layer.transform),
+        Vec2::splat(1.3)
+    );
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (0, 1, 1),
+        "父级 scale 跨 1.25 桶必须按新桶重画一次缓存位图（hits={} misses={} draws={}）",
+        stats.cache_hits,
+        stats.cache_misses,
+        stats.cache_content_draws
+    );
+    let scaled = pixels.readback().expect("持久像素读回");
+    let authority = pixels_of(&scene.app);
+    assert_eq!(
+        diff_of(&authority, &scaled).span,
+        0,
+        "跨桶重画帧必须与权威重发射逐字节一致"
+    );
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::scale(1.31),
+            zero_tween(),
+        )
+        .expect("父级 scale 同桶");
+    let _ = drain(&mut scene.app);
+    let warm = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (warm.cache_hits, warm.cache_misses, warm.cache_content_draws),
+        (1, 0, 0),
+        "回到同一 scale 桶必须重新命中"
+    );
+}
+
+#[test]
+fn a_cached_canvas_geometry_group_parent_alpha_only_composites() {
+    let _guard = gpu_guard();
+    let mut scene = content_cache_scene(true, [64.0, 64.0], Some(0.5));
+    let window = scene.app.window_id();
+    let target = cache_target(&scene.app);
+    let mut pixels = PersistentPixels::new(scene.app.app(), window).expect("持久像素");
+    let cold = present(&scene.app, &mut pixels);
+    assert!(cold.cache_content_draws >= 1, "冷目标必须画一次缓存组内容");
+    let before = pixels.readback().expect("持久像素读回");
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::Opacity(0.2),
+            zero_tween(),
+        )
+        .expect("父级 α");
+    let record = drain(&mut scene.app);
+    assert!(!record.damage_full, "父级 α 帧不得整帧重绘");
+    assert_eq!(record.stats.painted_chunks, 0, "父级 α 必须零重发射");
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "父级 α 不得更换缓存 target"
+    );
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (1, 0, 0),
+        "父级 α 变化只允许改合成系数（hits={} misses={} draws={}）",
+        stats.cache_hits,
+        stats.cache_misses,
+        stats.cache_content_draws
+    );
+    let alpha = pixels.readback().expect("持久像素读回");
+    assert_ne!(
+        diff_of(&before, &alpha).span,
+        0,
+        "父级 α 变化必须改变合成后的像素"
+    );
+    let authority = pixels_of(&scene.app);
+    assert_eq!(
+        diff_of(&authority, &alpha).span,
+        0,
+        "父级 α 合成帧必须与权威重发射逐字节一致"
+    );
+
+    scene
+        .app
+        .app_mut()
+        .animate(
+            window,
+            scene.parent,
+            AnimationTarget::Opacity(0.4),
+            zero_tween(),
+        )
+        .expect("父级 α 第二段");
+    let _ = drain(&mut scene.app);
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (1, 0, 0),
+        "连续父级 α 动画必须保持缓存命中"
+    );
+}
+
+#[test]
+fn replacing_a_canvas_in_a_cached_group_invalidates_the_content_once() {
+    let _guard = gpu_guard();
+    let mut scene = content_cache_scene(true, [64.0, 64.0], None);
+    let window = scene.app.window_id();
+    let target = cache_target(&scene.app);
+    let mut pixels = PersistentPixels::new(scene.app.app(), window).expect("持久像素");
+    let _ = present(&scene.app, &mut pixels);
+    let warm = present(&scene.app, &mut pixels);
+    assert_eq!(warm.cache_hits, 1, "重复帧必须命中缓存");
+    let before = content_epoch(&scene.app, scene.group);
+
+    let replacement = local_quad_canvas(
+        rect(0.0, 0.0, CONTENT_CANVAS[2], CONTENT_CANVAS[3]),
+        rect(0.0, 0.0, CONTENT_CANVAS[2], CONTENT_CANVAS[3]),
+        green(),
+    );
+    {
+        let tree = scene
+            .app
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut();
+        assert!(tree.set_canvas(scene.canvas, replacement), "替换画布");
+    }
+    scene.app.app_mut().request_repaint(window).expect("重绘");
+    let record = drain(&mut scene.app);
+    assert!(record.rendered, "画布代际变化必须出帧");
+    let after = content_epoch(&scene.app, scene.group);
+    assert!(
+        after > before,
+        "画布代际变化必须递增缓存组 content_epoch（{before} -> {after}）"
+    );
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (0, 1, 1),
+        "画布内容失效必须只重画一次缓存位图（hits={} misses={} draws={}）",
+        stats.cache_hits,
+        stats.cache_misses,
+        stats.cache_content_draws
+    );
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "画布内容更新不得更换缓存 target"
+    );
+    let changed = pixels.readback().expect("持久像素读回");
+    assert_eq!(
+        at(&changed, 108, 108),
+        [0, 255, 0, 255],
+        "缓存位图必须画出新的绿色画布"
+    );
+
+    full_repaint(&mut scene.app);
+    let _ = drain(&mut scene.app);
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (1, 0, 0),
+        "内容失效只允许重画一次；后续整帧重发射必须命中"
+    );
+}
+
+#[test]
+fn updating_geometry_vertices_in_a_cached_group_invalidates_the_content_once() {
+    let _guard = gpu_guard();
+    let mut scene = content_cache_scene(true, [64.0, 64.0], None);
+    let window = scene.app.window_id();
+    let target = cache_target(&scene.app);
+    let mut pixels = PersistentPixels::new(scene.app.app(), window).expect("持久像素");
+    let _ = present(&scene.app, &mut pixels);
+    let warm = present(&scene.app, &mut pixels);
+    assert_eq!(warm.cache_hits, 1, "重复帧必须命中缓存");
+    let geometry_chunk = scene
+        .app
+        .app()
+        .window(window)
+        .expect("窗口")
+        .tree()
+        .chunk_of(scene.geometry)
+        .expect("几何 chunk");
+    assert!(
+        cache_group_layers(&scene.app)
+            .first()
+            .expect("缓存层")
+            .content
+            .iter()
+            .any(|entry| entry.chunk == geometry_chunk),
+        "缓存组内容必须包含 Geometry chunk"
+    );
+    let before = content_epoch(&scene.app, scene.group);
+    let cold = pixels.readback().expect("持久像素读回");
+
+    let mut bytes = Vec::with_capacity(12);
+    for value in [8.0f32, 8.0, -1.0] {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    let update = scene
+        .app
+        .app_mut()
+        .update_geometry_vertices(scene.geometry_id, 0..12, &bytes)
+        .expect("移动顶点");
+    assert!(!update.damaged.is_empty(), "被引用顶点更新必须有 damage");
+    let record = drain(&mut scene.app);
+    assert!(record.rendered, "几何内容变化必须出帧");
+    let after = content_epoch(&scene.app, scene.group);
+    assert!(
+        after > before,
+        "几何顶点更新必须递增缓存组 content_epoch（{before} -> {after}）"
+    );
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (0, 1, 1),
+        "几何内容失效必须只重画一次缓存位图（hits={} misses={} draws={}）",
+        stats.cache_hits,
+        stats.cache_misses,
+        stats.cache_content_draws
+    );
+    assert_eq!(
+        cache_target(&scene.app),
+        target,
+        "几何内容更新不得更换缓存 target"
+    );
+    let changed = pixels.readback().expect("持久像素读回");
+    assert_ne!(
+        diff_of(&cold, &changed).span,
+        0,
+        "几何顶点更新必须改变缓存位图像素"
+    );
+
+    full_repaint(&mut scene.app);
+    let _ = drain(&mut scene.app);
+    let stats = present(&scene.app, &mut pixels);
+    assert_eq!(
+        (
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_content_draws
+        ),
+        (1, 0, 0),
+        "内容失效只允许重画一次；后续整帧重发射必须命中"
+    );
+}
+
+#[test]
+fn a_cached_canvas_geometry_group_stays_within_the_layer_pool_budget() {
+    let _guard = gpu_guard();
+    let scene = content_cache_scene(true, [64.0, 64.0], None);
+    let window = scene.app.window_id();
+    let mut pixels = PersistentPixels::new(scene.app.app(), window).expect("持久像素");
+    let _ = present(&scene.app, &mut pixels);
+    let report = pixels.layer_pool_report();
+    assert!(report.within_budget(), "层/缓存/合计必须都在预算内");
+    assert!(
+        report.cache_bytes <= crate::window::resources::LAYER_POOL_CACHE_BUDGET_BYTES,
+        "缓存子预算不得退化：{} > 32MB",
+        report.cache_bytes
+    );
+    assert_eq!(
+        cache_target(&scene.app).physical_bytes(),
+        192 * 128 * 4,
+        "缓存 target 必须按 64px 桶 × DPR 分配"
+    );
+}
