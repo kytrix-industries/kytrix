@@ -325,6 +325,67 @@ fn transformed_box(bounds: LogicalRect, transform: Transform) -> LogicalRect {
     LogicalRect::from_origin_size(bounds.origin + visual.origin, visual.size)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct VisualMap {
+    scale: f32,
+    offset: LogicalPoint,
+}
+
+impl VisualMap {
+    pub(crate) const IDENTITY: Self = Self {
+        scale: 1.0,
+        offset: LogicalPoint::ZERO,
+    };
+
+    #[must_use]
+    pub(crate) fn rect(self, rect: LogicalRect) -> LogicalRect {
+        LogicalRect::new(
+            self.offset.x + rect.origin.x * self.scale,
+            self.offset.y + rect.origin.y * self.scale,
+            rect.size.width * self.scale,
+            rect.size.height * self.scale,
+        )
+    }
+
+    pub(crate) fn then_inner(
+        self,
+        scale: f32,
+        pivot: LogicalPoint,
+        translate: LogicalPoint,
+    ) -> Option<Self> {
+        if !scale.is_finite() || scale <= 0.0 || !pivot.is_finite() || !translate.is_finite() {
+            return None;
+        }
+        Some(Self {
+            scale: self.scale * scale,
+            offset: LogicalPoint::new(
+                self.offset.x + (pivot.x * (1.0 - scale) + translate.x) * self.scale,
+                self.offset.y + (pivot.y * (1.0 - scale) + translate.y) * self.scale,
+            ),
+        })
+    }
+
+    pub(crate) fn then_translation(self, delta: LogicalPoint) -> Option<Self> {
+        if !delta.is_finite() {
+            return None;
+        }
+        Some(Self {
+            scale: self.scale,
+            offset: self.offset + delta * self.scale,
+        })
+    }
+
+    fn inverse(self, point: LogicalPoint) -> Option<LogicalPoint> {
+        if !self.scale.is_finite() || self.scale <= 0.0 || !point.is_finite() {
+            return None;
+        }
+        Some(LogicalPoint::new(
+            (point.x - self.offset.x) / self.scale,
+            (point.y - self.offset.y) / self.scale,
+        ))
+    }
+}
+
 pub(crate) fn hit_test(tree: &NodeTree, point: LogicalPoint) -> Option<HitResult> {
     if !point.is_finite() {
         tree.note_hit_test_skip();
@@ -340,7 +401,7 @@ pub(crate) fn hit_test(tree: &NodeTree, point: LogicalPoint) -> Option<HitResult
         tree,
         root,
         point,
-        LogicalPoint::ZERO,
+        VisualMap::IDENTITY,
         ClipChain::default(),
         true,
         true,
@@ -353,7 +414,7 @@ fn pick(
     tree: &NodeTree,
     node: NodeId,
     point: LogicalPoint,
-    offset: LogicalPoint,
+    visual: VisualMap,
     mut chain: ClipChain,
     inherited_pointer_events: bool,
     inherited_enabled: bool,
@@ -361,26 +422,39 @@ fn pick(
     transforms: bool,
 ) -> Option<HitResult> {
     let slot = tree.get(node).ok()?;
-    let (offset, blocked) = tree
-        .popup_transform(node)
-        .map_or((offset, false), |transform| {
-            (
-                LogicalPoint::new(offset.x - transform.offset.x, offset.y - transform.offset.y),
-                transform.blocked,
-            )
-        });
-    if blocked {
-        return None;
+    let mut visual = visual;
+    if let Some(transform) = tree.popup_transform(node) {
+        if transform.blocked {
+            return None;
+        }
+        visual = visual.then_translation(transform.offset)?;
     }
     if tree.popup_pointer_transparent(node) {
         return None;
     }
-    let bounds = slot
-        .layout()
-        .bounds
-        .translate(negate(offset))
-        .translate(tree.animated_translate_at(node.index() as usize))
-        .scaled_about_origin(tree.animated_scale_at(node.index() as usize));
+    let layer = tree.layer_scale(node);
+    if let Some(layer) = layer {
+        let scale = tree.chains().palettes().transform_scale(layer.transform);
+        let translate = tree.animated_translate_at(node.index() as usize);
+        let Some(next) = visual.then_inner(scale, layer.pivot, translate) else {
+            tree.note_hit_test_skip();
+            return None;
+        };
+        visual = next;
+    }
+    let layout_bounds = slot.layout().bounds;
+    let content = if layer.is_some() {
+        visual
+    } else {
+        let scale = tree.animated_scale_at(node.index() as usize);
+        let translate = tree.animated_translate_at(node.index() as usize);
+        let Some(next) = visual.then_inner(scale, layout_bounds.origin, translate) else {
+            tree.note_hit_test_skip();
+            return None;
+        };
+        next
+    };
+    let bounds = content.rect(layout_bounds);
     let ancestors = chain;
 
     if matches!(slot.style().inner().display, taffy::style::Display::None) {
@@ -416,39 +490,48 @@ fn pick(
     }
 
     if !clipped {
-        let child_offset = offset
-            + tree
-                .scroll_slot(node)
-                .map_or(LogicalPoint::ZERO, |slot| slot.offset);
-        if !child_offset.is_finite() {
+        let scroll = tree
+            .scroll_slot(node)
+            .map_or(LogicalPoint::ZERO, |slot| slot.offset);
+        let Some(child_visual) = visual.then_translation(negate(scroll)) else {
             tree.note_hit_test_skip();
             return None;
-        }
+        };
         for child in tree.children_ids(node).rev() {
             let Ok(child_slot) = tree.get(child) else {
                 continue;
             };
-            let mut subtree = tree.subtree_bounds(child).translate(negate(child_offset));
+            let mut subtree = tree.subtree_bounds(child);
             if let Some(transform) = tree.popup_transform(child) {
                 subtree = subtree.translate(transform.offset);
             }
-            let child_visual = tree.animated_translate_at(child.index() as usize);
-            if child_visual != LogicalPoint::ZERO {
-                subtree = subtree.union(subtree.translate(child_visual));
-            }
-            let child_scale = tree.animated_scale_at(child.index() as usize);
-            if child_scale != 1.0 {
-                subtree = subtree.union(subtree.scaled_about_origin(child_scale));
+            if let Some(layer) = tree.layer_scale(child) {
+                let scale = tree.chains().palettes().transform_scale(layer.transform);
+                if scale.is_finite() && scale > 0.0 {
+                    subtree = subtree
+                        .scaled_about(layer.pivot, scale)
+                        .translate(tree.animated_translate_at(child.index() as usize));
+                }
+            } else {
+                let child_translate = tree.animated_translate_at(child.index() as usize);
+                if child_translate != LogicalPoint::ZERO {
+                    subtree = subtree.union(subtree.translate(child_translate));
+                }
+                let child_scale = tree.animated_scale_at(child.index() as usize);
+                if child_scale != 1.0 {
+                    subtree = subtree.union(subtree.scaled_about_origin(child_scale));
+                }
             }
             if transforms && child_slot.kind_tag().is_geometry() {
                 let transform = tree.geometry_transform(child);
                 if transform != Transform::IDENTITY {
-                    let child_bounds = child_slot.layout().bounds.translate(negate(child_offset));
+                    let child_bounds = child_slot.layout().bounds;
                     if child_bounds.is_finite() {
                         subtree = subtree.union(transformed_box(child_bounds, transform));
                     }
                 }
             }
+            let subtree = child_visual.rect(subtree);
             if !tree.is_popup_root(child) && !subtree.contains(point) {
                 continue;
             }
@@ -456,7 +539,7 @@ fn pick(
                 tree,
                 child,
                 point,
-                child_offset,
+                child_visual,
                 chain,
                 pointer_events,
                 enabled,
@@ -474,11 +557,17 @@ fn pick(
     if tree.hit_focus_skip(node) == crate::node::tree::HitFocusSkip::Container {
         return None;
     }
-    let local_point = LogicalPoint::new(point.x - bounds.origin.x, point.y - bounds.origin.y);
     if !bounds.is_finite() {
         tree.note_hit_test_skip();
         return None;
     }
+    let local_point = match content.inverse(point) {
+        Some(layout_point) => layout_point - layout_bounds.origin,
+        None => {
+            tree.note_hit_test_skip();
+            return None;
+        }
+    };
     if transforms && slot.kind_tag().is_geometry() {
         let transform = tree.geometry_transform(node);
         if transform != Transform::IDENTITY {
@@ -487,7 +576,8 @@ fn pick(
                 node,
                 slot,
                 point,
-                bounds,
+                layout_bounds,
+                content,
                 transform,
                 local_point,
                 ancestors,
@@ -496,10 +586,16 @@ fn pick(
     }
     let shape = slot.hit_shape();
     let region = match shape.and_then(HitShape::bounds) {
-        Some(shape_bounds) => bounds.union(LogicalRect::from_origin_size(
-            bounds.origin + shape_bounds.origin,
-            shape_bounds.size,
-        )),
+        Some(shape_bounds) => {
+            let content_scale = content.scale;
+            bounds.union(LogicalRect::from_origin_size(
+                LogicalPoint::new(
+                    bounds.origin.x + shape_bounds.origin.x * content_scale,
+                    bounds.origin.y + shape_bounds.origin.y * content_scale,
+                ),
+                shape_bounds.size * content_scale,
+            ))
+        }
         None => bounds,
     };
     if !region.contains(point) {
@@ -523,7 +619,8 @@ fn hit_transformed(
     node: NodeId,
     slot: &crate::node::tree::Node,
     point: LogicalPoint,
-    bounds: LogicalRect,
+    layout_bounds: LogicalRect,
+    content: VisualMap,
     transform: Transform,
     local_point: LogicalPoint,
     ancestors: ClipChain,
@@ -533,15 +630,26 @@ fn hit_transformed(
         return None;
     };
     let local = inverse.apply(local_point);
-    let local_box = LogicalRect::new(px(0.0), px(0.0), bounds.size.width, bounds.size.height);
+    let local_box = LogicalRect::new(
+        px(0.0),
+        px(0.0),
+        layout_bounds.size.width,
+        layout_bounds.size.height,
+    );
     let shape = slot.hit_shape();
     let local_region = match shape.and_then(HitShape::bounds) {
         Some(shape_bounds) => local_box.union(shape_bounds),
         None => local_box,
     };
-    let world_region =
-        LogicalRect::from_origin_size(bounds.origin + local_region.origin, local_region.size);
-    if !local.is_finite() || !transformed_box(world_region, transform).contains(point) {
+    let world_region = LogicalRect::from_origin_size(
+        layout_bounds.origin + local_region.origin,
+        local_region.size,
+    );
+    if !local.is_finite()
+        || !content
+            .rect(transformed_box(world_region, transform))
+            .contains(point)
+    {
         return None;
     }
     if !local_region.contains(local) {
@@ -1772,5 +1880,182 @@ mod tests {
             "显式 pointer_events=true 的后代可复活并命中"
         );
         assert!(!tree.effective_pointer_events(panel));
+    }
+
+    fn attach_composite(tree: &mut NodeTree, node: NodeId, translate: LogicalPoint, scale: f32) {
+        let bounds = tree.get(node).expect("存在").layout().bounds;
+        let transform = tree.chains_mut().alloc_translate(translate);
+        let _ = tree.chains_mut().set_scale_at(transform.index(), scale);
+        let _ = tree.set_animated_translate(node, translate);
+        let _ = tree.set_animated_scale(node, scale);
+        tree.set_layer_scale(
+            node,
+            Some(crate::node::tree::LayerScale {
+                transform,
+                pivot: bounds.origin,
+                bounds,
+            }),
+        );
+        assert!(
+            tree.chains_mut()
+                .rebuild_palettes(crate::math::DevicePixelRatio::ONE)
+        );
+        assert_eq!(tree.chains().palettes().transform_scale(transform), scale);
+    }
+
+    fn absolute_box(tree: &mut NodeTree, parent: NodeId, x: f32, y: f32, w: f32, h: f32) -> NodeId {
+        add(
+            tree,
+            parent,
+            StyleBuilder::new()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .size(px(w), px(h))
+                .build(),
+        )
+    }
+
+    #[test]
+    fn an_ancestor_group_translate_moves_the_hit_of_its_children() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let group = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
+        let child = absolute_box(&mut tree, group, 10.0, 10.0, 20.0, 20.0);
+        layout(&mut tree);
+        attach_composite(&mut tree, group, LogicalPoint::new(px(30.0), px(0.0)), 1.0);
+
+        assert_eq!(
+            hit_node(&tree, px(140.0), px(110.0)),
+            Some(child),
+            "组 translate 后必须按视觉位置命中子节点"
+        );
+        assert_eq!(
+            hit_node(&tree, px(110.0), px(110.0)),
+            Some(root),
+            "旧布局位置必须不命中（组已移开）"
+        );
+        assert_eq!(
+            hit_node(&tree, px(150.0), px(150.0)),
+            Some(group),
+            "组自身背景也必须按视觉盒命中"
+        );
+        let screen = tree.node_screen_rect(child).expect("视觉盒");
+        assert_eq!(
+            screen,
+            LogicalRect::new(px(140.0), px(110.0), px(20.0), px(20.0)),
+            "node_screen_rect 必须与命中同源"
+        );
+    }
+
+    #[test]
+    fn an_ancestor_group_scale_moves_and_scales_the_hit_of_its_children() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let group = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
+        let child = absolute_box(&mut tree, group, 10.0, 10.0, 20.0, 20.0);
+        layout(&mut tree);
+        attach_composite(&mut tree, group, LogicalPoint::new(px(10.0), px(0.0)), 2.0);
+
+        assert_eq!(
+            hit_node(&tree, px(140.0), px(120.0)),
+            Some(child),
+            "组 scale 后必须按视觉位置命中子节点"
+        );
+        assert_eq!(
+            hit_node(&tree, px(120.0), px(120.0)),
+            Some(group),
+            "缩小后旧布局中心落在组背景上而不是子节点"
+        );
+        assert_eq!(
+            hit_node(&tree, px(108.0), px(102.0)),
+            Some(root),
+            "组视觉盒之外不得命中"
+        );
+        let screen = tree.node_screen_rect(child).expect("视觉盒");
+        assert_eq!(
+            screen,
+            LogicalRect::new(px(130.0), px(120.0), px(40.0), px(40.0)),
+            "node_screen_rect 必须包含祖先组 scale"
+        );
+        let a11y =
+            crate::a11y::mapping::bounds_of(&tree, child, crate::math::DevicePixelRatio::ONE);
+        assert_eq!(
+            (
+                a11y.x0.value(),
+                a11y.y0.value(),
+                a11y.x1.value(),
+                a11y.y1.value()
+            ),
+            (130, 120, 170, 160),
+            "a11y 包围盒必须与视觉命中同源"
+        );
+        let anchor =
+            crate::popup::anchor::resolve_anchor(&tree, crate::popup::Anchor::Node { node: child })
+                .expect("popup 锚点");
+        assert_eq!(anchor, screen, "popup 锚点必须与 node_screen_rect/命中同源");
+    }
+
+    #[test]
+    fn nested_group_translate_and_scale_compose_for_hits() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let outer = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
+        let inner = absolute_box(&mut tree, outer, 10.0, 10.0, 60.0, 60.0);
+        let child = absolute_box(&mut tree, inner, 5.0, 5.0, 10.0, 10.0);
+        layout(&mut tree);
+        attach_composite(&mut tree, outer, LogicalPoint::new(px(10.0), px(0.0)), 2.0);
+        attach_composite(&mut tree, inner, LogicalPoint::new(px(5.0), px(0.0)), 1.5);
+
+        assert_eq!(
+            hit_node(&tree, px(175.0), px(160.0)),
+            Some(child),
+            "嵌套组必须按外→内的复合映射命中"
+        );
+        assert_ne!(
+            hit_node(&tree, px(120.0), px(120.0)),
+            Some(child),
+            "旧布局位置不得命中已变换的子节点"
+        );
+        let screen = tree.node_screen_rect(child).expect("视觉盒");
+        assert_eq!(
+            screen.origin,
+            LogicalPoint::new(px(155.0), px(135.0)),
+            "嵌套 node_screen_rect 必须与命中一致"
+        );
+        assert_eq!(
+            screen.size,
+            crate::math::LogicalSize::new(px(30.0), px(30.0)),
+            "两层 scale 必须相乘到视觉尺寸"
+        );
+    }
+
+    #[test]
+    fn a_scroll_offset_inside_a_translated_group_is_applied_before_the_group_transform() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let group = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
+        let scroller = absolute_box(&mut tree, group, 0.0, 0.0, 80.0, 80.0);
+        let leaf = absolute_box(&mut tree, scroller, 10.0, 10.0, 20.0, 20.0);
+        layout(&mut tree);
+        tree.ensure_interaction(scroller).expect("滚动节点").scroll =
+            Some(crate::interaction::ScrollSlot {
+                offset: LogicalPoint::new(px(10.0), px(0.0)),
+                content: crate::math::LogicalSize::new(px(100.0), px(100.0)),
+                axes: crate::interaction::ScrollAxes::Both,
+                line_height: px(20.0),
+            });
+        attach_composite(&mut tree, group, LogicalPoint::new(px(30.0), px(0.0)), 1.0);
+
+        assert_eq!(
+            hit_node(&tree, px(135.0), px(115.0)),
+            Some(leaf),
+            "滚动偏移必须先于组 translate 施加"
+        );
+        assert_ne!(
+            hit_node(&tree, px(115.0), px(115.0)),
+            Some(leaf),
+            "未滚动前的布局位置不得命中"
+        );
     }
 }

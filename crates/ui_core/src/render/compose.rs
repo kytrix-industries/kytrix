@@ -139,6 +139,20 @@ impl WindowComposer {
         self.gpu_motion
     }
 
+    pub(crate) fn motion_uses_layer_transform(&self) -> bool {
+        self.motion.tracks().iter().any(|track| {
+            let slot = match &track.binding {
+                crate::render::motion::MotionBinding::Translate { slot }
+                | crate::render::motion::MotionBinding::Scale { slot } => *slot,
+                _ => return false,
+            };
+            self.layers.iter().any(|layer| {
+                !layer.transform.is_none()
+                    && crate::render::chain::translate_slot(layer.transform.index()) == Some(slot)
+            })
+        })
+    }
+
     pub(crate) fn take_cpu_evaluations(&mut self) -> u64 {
         std::mem::take(&mut self.cpu_evaluations)
     }
@@ -248,11 +262,20 @@ impl WindowComposer {
     }
 
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
+        let gpu = self.gpu_motion;
+        self.motion_frame_for(now, gpu)
+    }
+
+    pub(crate) fn motion_frame_cpu(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
+        self.motion_frame_for(now, false)
+    }
+
+    fn motion_frame_for(&mut self, now: std::time::Instant, gpu: bool) -> Option<MotionFrame> {
         if !self.motion_active() {
             return None;
         }
         let header = self.last_header?;
-        if self.gpu_motion {
+        if gpu {
             let (scrolls, damage) = self.apply_scroll_slides(now);
             let table = std::sync::Arc::clone(&self.motion);
             let generation = table.generation();
@@ -1681,5 +1704,48 @@ mod tests {
         delta.layers = Some(Arc::from(vec![op]));
         let composed = fixture.compose(&delta);
         assert_eq!(composed.stats.layer_missing_chunks, 1);
+    }
+
+    #[test]
+    fn a_motion_track_on_a_layer_transform_selects_the_cpu_palette_path() {
+        use crate::render::{
+            chain::TransformId,
+            motion::{MotionBinding, MotionTrack, MotionValue},
+        };
+
+        let mut fixture = Fixture::new(1);
+        let mut op = layer_op(&fixture);
+        op.transform = TransformId::new(0, 1);
+        let mut delta = fixture.frame(Plan::Full, true, &[]);
+        delta.layers = Some(Arc::from(vec![op]));
+        let _ = fixture.compose(&delta);
+        let slot = crate::render::chain::translate_slot(0).expect("slot");
+        let start = std::time::Instant::now();
+        fixture
+            .composer
+            .set_motion(Arc::new(crate::render::motion::MotionTable::new(
+                vec![MotionTrack {
+                    binding: MotionBinding::Translate { slot },
+                    value: MotionValue::DevicePair {
+                        from: [0.0, 0.0],
+                        to: [16.0, 0.0],
+                    },
+                    start,
+                    duration: std::time::Duration::from_millis(100),
+                    easing: crate::interaction::Easing::Linear,
+                }],
+                1,
+            )));
+        assert!(
+            fixture.composer.motion_uses_layer_transform(),
+            "层变换槽位的轨道必须被识别（GPU 调色板无法回写层合成根常量）"
+        );
+        assert!(
+            fixture
+                .composer
+                .motion_frame_cpu(start + std::time::Duration::from_millis(50))
+                .is_some(),
+            "层变换轨道必须走 CPU 调色板求值帧"
+        );
     }
 }

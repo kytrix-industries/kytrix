@@ -542,7 +542,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 
 | 逻辑资源 | D3D12 | 说明 |
 |---|---|---|
-| `layer`（96 B） | root constants `b1`（24 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 合成缩放（§3.3.4 契约③）；`alpha_slot`（第 21 word）（`float4`/`vec4`，`.x` = 槽位，`.yzw` 保留恒 0）是 layer α 表槽位（0 = 无动画，恒等） |
+| `layer`（96 B） | root constants `b1`（24 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 组动画平移 + 合成缩放（§3.3.4 契约③）；`alpha_slot`（第 21 word）（`float4`/`vec4`，`.x` = 槽位，`.yzw` 保留恒 0）是 layer α 表槽位（0 = 无动画，恒等） |
 | layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k） | SRV `t10`（B5） | 组 α 动画的唯一施加点：合成 PS 输出 `α = layer.params.x × layer_alpha[alpha_slot.x].x`（`alpha_slot.x == 0` 时不读表，恒 1） |
 | layer target（BGRA8 sRGB，1 层） | SRV `t8`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t8)` |
 | 投影 | root constants `b0`（既有 28 DWORD） | 只读 `frame.viewport`，`to_ndc` 与 uber-quad 同一份数学 |
@@ -551,7 +551,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 * **UV V=0 在 target 顶部**：`uv = corner`，`corner.y = 0` 是目的矩形上边；纹理原点左上、v 向下，**采样处只翻一次、shader 内不二次翻转**。
 * **α 只乘一次**：`out = apply_gamma(texel * (layer.params.x × layer_alpha[alpha_slot.x].x))`；层内容在层 pass 里已按组内 α 预乘，合成 quad 不再施加层内或逐 chunk 的量。组 opacity 动画只写 layer α 表（B5），`params.x` 仍是交棒时烘焙的合成 α。
 * **采样不乘 `color0`、不做圆角几何**：圆角 AA 由 `ClipPalette` 的单条 `ClipItem`（`layer.clip`）在合成 PS 施加**一次**；`clip_kind = 0` 无裁剪 / `1` 矩形 / `2` 圆角（`aa_coverage(sd_rounded_rect)`），层组自身的 clip 只在这里出现。
-* **transform 只施加一次**：顶点 = `lerp(rect.xy, rect.zw, corner) × transform.zw + transform.xy`。`sx/sy` 是层组合成缩放（`TransformPalette[layer.transform]` 的缩放分量，§3.2.4「scale 的唯一施加点」），**层 target 分辨率与桶与 scale 无关**；`tx/ty` 是枢轴补偿 `(pivot_device − shift) × (1 − sx)`（`shift` = 该层 target 在父 target 内的设备原点，根层为 0），pivot 来自层组的布局原点 / 弹层枢轴，**由 `Palettes` 在 CPU 侧算好**。`sx == sy == 1` 时 `tx == ty == 0`，合成顶点与未缩放路径逐字节一致。
+* **transform 只施加一次**：顶点 = `lerp(rect.xy, rect.zw, corner) × transform.zw + transform.xy`。`sx/sy` 是层组合成缩放（`TransformPalette[layer.transform]` 的缩放分量，§3.2.4「scale 的唯一施加点」），**层 target 分辨率与桶与 scale 无关**；`tx/ty` = 枢轴补偿 `(pivot_device − shift) × (1 − sx)` + `TransformPalette[layer.transform]` 的平移分量（组 translate 的设备像素整数值；`shift` = 该层 target 在父 target 内的设备原点，根层为 0）。pivot 来自层组的布局原点 / 弹层枢轴 / 弹层×动画缩放按仿射复合后的等效枢轴（`pivot = residual / (1 − sx·sy)`），**由 `Palettes` 在 CPU 侧算好**。`sx == sy == 1` 且平移分量为 0 时 `tx == ty == 0`，合成顶点与未缩放路径逐字节一致；**组 translate 与 scale 各只施加一次**（内容不烘焙，层 target 只随内容 bounds 换桶）。
 * 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；`bucket` 是**层组绝对设备 bounds** 的 64 px 逻辑桶，目的矩形直接等于该物理区（1:1 采样，无额外缩放）；缩放只进顶点，采样率不变。
 
 `layer` 逻辑块在另外两端的位置（P6a 起三端同语义，只有绑定位置不同）：

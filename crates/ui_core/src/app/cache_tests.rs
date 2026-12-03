@@ -763,6 +763,94 @@ fn a_cache_group_keeps_its_target_across_composite_scale_changes() {
 }
 
 #[test]
+fn a_cache_group_translate_keeps_its_target_and_hits_the_bitmap() {
+    let _guard = gpu_guard();
+    let mut app = TestApp::new();
+    backdrop(&mut app);
+    let window = app.window_id();
+    let root = root(&app);
+    let (group, _) = mount_group(&mut app, root, rect(100.0, 100.0, 100.0, 100.0));
+    app.app_mut()
+        .set_cache_mode(window, group, CacheMode::Bitmap)
+        .expect("缓存组");
+    let _ = drain(&mut app);
+    let layers = cache_group_layers(&app);
+    assert_eq!(layers.len(), 1, "缓存组必须产层");
+    let target = layers[0].target;
+    let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+    let cold = present(&app, &mut pixels);
+    assert!(
+        cold.cache_content_draws >= 1,
+        "冷目标必须画一次缓存位图（draws={}）",
+        cold.cache_content_draws
+    );
+    app.app_mut()
+        .animate(
+            window,
+            group,
+            AnimationTarget::Translate(LogicalPoint::new(px(16.0), px(0.0))),
+            AnimationSpec {
+                duration: std::time::Duration::ZERO,
+                easing: crate::interaction::Easing::Linear,
+            },
+        )
+        .expect("translate 动画");
+    let _ = drain(&mut app);
+    let _ = present(&app, &mut pixels);
+    for offset in [
+        LogicalPoint::new(px(-8.0), px(24.0)),
+        LogicalPoint::new(px(40.0), px(-16.0)),
+    ] {
+        app.app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Translate(offset),
+                AnimationSpec {
+                    duration: std::time::Duration::ZERO,
+                    easing: crate::interaction::Easing::Linear,
+                },
+            )
+            .expect("translate 动画");
+        let record = drain(&mut app);
+        assert!(!record.damage_full, "调色板平移帧不得整帧重绘");
+        assert_eq!(record.stats.painted_chunks, 0, "缓存组的平移必须零重发射");
+        let layers = cache_group_layers(&app);
+        assert!(
+            !layers[0].transform.is_none(),
+            "缓存组的 translate 也必须接 TransformPalette 槽位"
+        );
+        assert_eq!(
+            layers[0].target, target,
+            "translate 不换 target（位图分辨率与位移无关）"
+        );
+        let palettes = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .chains()
+            .palettes();
+        assert_eq!(
+            palettes.composite_translate(layers[0].transform),
+            [offset.x.value(), offset.y.value()],
+            "调色板 tx/ty 必须等于缓存组的合成平移"
+        );
+        assert_eq!(
+            palettes.transform_scale(layers[0].transform),
+            1.0,
+            "translate 不得改合成缩放"
+        );
+        let warm = present(&app, &mut pixels);
+        assert_eq!(warm.cache_hits, 1, "同一缓存组必须命中");
+        assert_eq!(
+            warm.cache_content_draws, 0,
+            "平移不得让缓存位图失效（平移不进位图内容键）"
+        );
+    }
+}
+
+#[test]
 fn a_cached_popup_layer_hits_within_one_scale_bucket_and_keeps_its_target() {
     let _guard = gpu_guard();
     let mut app = TestApp::new();

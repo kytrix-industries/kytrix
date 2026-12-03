@@ -765,6 +765,14 @@ pub(crate) struct LayerScale {
     pub bounds: LogicalRect,
 }
 
+impl LayerScale {
+    pub(crate) fn composite_box(self, scale: f32, translate: LogicalPoint) -> LogicalRect {
+        self.bounds
+            .scaled_about(self.pivot, scale)
+            .translate(translate)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PaintCounters {
     pub visited_nodes: usize,
@@ -1106,6 +1114,13 @@ impl NodeTree {
             .copied()
             .flatten()
     }
+    #[must_use]
+    pub(crate) fn composite_eligible(&self, node: NodeId) -> bool {
+        !self.children(node).is_empty()
+            && self.get(node).is_ok_and(|target| {
+                !matches!(target.kind(), NodeKind::Canvas(_) | NodeKind::Geometry(_))
+            })
+    }
     pub(crate) fn set_layer_scale(&mut self, node: NodeId, value: Option<LayerScale>) {
         let index = node.index() as usize;
         if self.layer_scales.len() <= index {
@@ -1363,31 +1378,60 @@ impl NodeTree {
     }
 
     #[must_use]
-    pub(crate) fn node_screen_rect(&self, node: NodeId) -> Option<LogicalRect> {
-        let target = self.get(node).ok()?;
-        let mut offset = LogicalPoint::ZERO;
-        let mut popup_offset = LogicalPoint::ZERO;
-        let mut cursor = self.parent(node);
+    pub(crate) fn visual_map(&self, node: NodeId) -> Option<crate::layout::hit_test::VisualMap> {
+        let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
+        let mut cursor = Some(node);
         while let Some(current) = cursor {
-            offset += self
-                .scroll_slot(current)
-                .map_or(LogicalPoint::ZERO, |slot| slot.offset);
-            if let Some(transform) = self.popup_transform(current) {
-                popup_offset += transform.offset;
-            }
+            chain.push(current);
             cursor = self.parent(current);
         }
-        Some(
-            target
-                .layout()
-                .bounds
-                .translate(LogicalPoint::new(
-                    -offset.x + popup_offset.x,
-                    -offset.y + popup_offset.y,
-                ))
-                .translate(self.animated_translate_at(node.index() as usize))
-                .scaled_about_origin(self.animated_scale_at(node.index() as usize)),
-        )
+        let mut visual = crate::layout::hit_test::VisualMap::IDENTITY;
+        for current in chain.iter().rev().copied() {
+            if let Some(layer) = self.layer_scale(current) {
+                let scale = self.chains().palettes().transform_scale(layer.transform);
+                let translate = self.animated_translate_at(current.index() as usize);
+                visual = visual.then_inner(scale, layer.pivot, translate)?;
+            }
+            if current != node {
+                let mut delta = LogicalPoint::ZERO;
+                if let Some(transform) = self.popup_transform(current) {
+                    delta += transform.offset;
+                }
+                if let Some(slot) = self.scroll_slot(current) {
+                    delta -= slot.offset;
+                }
+                visual = visual.then_translation(delta)?;
+            }
+        }
+        Some(visual)
+    }
+
+    #[must_use]
+    pub(crate) fn node_screen_rect(&self, node: NodeId) -> Option<LogicalRect> {
+        let target = self.get(node).ok()?;
+        self.node_screen_rect_for(node, target.layout().bounds)
+    }
+
+    #[must_use]
+    pub(crate) fn node_screen_rect_for(
+        &self,
+        node: NodeId,
+        content: LogicalRect,
+    ) -> Option<LogicalRect> {
+        let visual = self.visual_map(node)?;
+        let content = if self.layer_scale(node).is_some() {
+            content
+        } else {
+            let translate = self.animated_translate_at(node.index() as usize);
+            let scale = self.animated_scale_at(node.index() as usize);
+            let translated = content.translate(translate);
+            if scale == 1.0 {
+                translated
+            } else {
+                LogicalRect::from_origin_size(translated.origin, translated.size * scale)
+            }
+        };
+        Some(visual.rect(content))
     }
 
     pub(crate) fn mark_order_dirty(&mut self) {

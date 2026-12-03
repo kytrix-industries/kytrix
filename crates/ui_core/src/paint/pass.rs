@@ -731,9 +731,10 @@ struct GroupComposite {
 }
 
 #[derive(Clone, Copy)]
-struct CompositeScale {
-    factor: f32,
+struct CompositeTransform {
     pivot: LogicalPoint,
+    scale: f32,
+    translate: LogicalPoint,
     popup: bool,
 }
 
@@ -906,6 +907,7 @@ fn paint_node_emit(
         .map_or(ChainId::NONE, |slot| slot.chain);
     let cache = context.tree.cache_mode(node).is_bitmap();
     let animated_scale = context.tree.animated_scale_at(node.index() as usize);
+    let animated_translate = context.tree.animated_translate_at(node.index() as usize);
     let layer_scale = context.tree.layer_scale(node);
     let own_popup_scale = transform
         .map(PopupTransform::paint_scale)
@@ -917,40 +919,50 @@ fn paint_node_emit(
     let popup_composite_allowed = !context.tree.popup_scale_baking();
     #[cfg(not(feature = "test-support"))]
     let popup_composite_allowed = true;
-    let composite_scale = if animated_scale != 1.0
-        && composite_layer
-        && (context.mode.is_full() || layer_scale.is_some())
-    {
-        Some(CompositeScale {
-            factor: animated_scale,
-            pivot: state.origin,
-            popup: false,
-        })
-    } else if popup_composite_allowed
-        && let Some(factor) = own_popup_scale
-        && popup_opacity > 0.0
-        && composite_layer
-        && (context.mode.is_full() || layer_scale.is_some())
-    {
-        Some(CompositeScale {
+    let popup_composite = own_popup_scale
+        .filter(|_| popup_composite_allowed && popup_opacity > 0.0)
+        .map(|factor| PopupScale {
             factor,
             pivot: transform.map_or(LogicalPoint::ZERO, |transform| transform.pivot),
-            popup: true,
+        });
+    let animated = animated_scale != 1.0 || animated_translate != LogicalPoint::ZERO;
+    let composite_transform = if composite_layer
+        && (context.mode.is_full() || layer_scale.is_some())
+        && (animated || popup_composite.is_some())
+    {
+        let composed = popup_composite.map_or(
+            PopupScale {
+                factor: animated_scale,
+                pivot: state.origin,
+            },
+            |popup| {
+                popup.then(PopupScale {
+                    factor: animated_scale,
+                    pivot: state.origin,
+                })
+            },
+        );
+        Some(CompositeTransform {
+            pivot: composed.pivot,
+            scale: composed.factor,
+            translate: animated_translate,
+            popup: popup_composite.is_some(),
         })
     } else if own_popup_scale.is_none()
+        && !animated
         && !context.mode.is_full()
-        && animated_scale == 1.0
         && let Some(stale) = layer_scale
     {
-        Some(CompositeScale {
-            factor: 1.0,
+        Some(CompositeTransform {
             pivot: stale.pivot,
+            scale: 1.0,
+            translate: LogicalPoint::ZERO,
             popup: true,
         })
     } else {
         None
     };
-    if composite_scale.is_none()
+    if composite_transform.is_none()
         && context.mode.is_full()
         && let Some(stale) = layer_scale
     {
@@ -964,7 +976,7 @@ fn paint_node_emit(
         && previous_chain == ChainId::NONE
         && input.chain == ChainId::NONE
         && !cache
-        && composite_scale.is_none();
+        && composite_transform.is_none();
     let mut group = false;
     let mut composite = None;
     let (chain, effect, palette, in_layer, alpha) = if plain {
@@ -979,7 +991,7 @@ fn paint_node_emit(
             alpha_local,
             palette_candidate,
             cache,
-            composite_scale.is_some(),
+            composite_transform.is_some(),
         );
         let effect = context.tree.chains().chain_effect(chain);
         let (effect_alpha, palette) = context.effect_alpha(effect);
@@ -992,40 +1004,40 @@ fn paint_node_emit(
         } else {
             effect_alpha.content()
         };
-        group =
-            (alpha_local != 1.0 || cache || composite_scale.is_some()) && context.mode.is_full();
-        if let Some(scale) = composite_scale {
-            let pivot = scale.pivot;
+        group = (alpha_local != 1.0 || cache || composite_transform.is_some())
+            && context.mode.is_full();
+        if let Some(composite_transform) = composite_transform {
+            let pivot = composite_transform.pivot;
+            let translate = composite_transform.translate;
             let transform = {
                 let chains = context.tree.chains_mut();
                 match layer_scale {
                     Some(existing) => {
-                        chains.set_translate_at(existing.transform.index(), pivot);
-                        chains.set_scale_at(existing.transform.index(), scale.factor);
+                        chains.set_translate_at(existing.transform.index(), translate);
+                        chains.set_scale_at(existing.transform.index(), composite_transform.scale);
                         existing.transform
                     }
                     None => {
-                        let id = chains.alloc_translate(pivot);
-                        chains.set_scale_at(id.index(), scale.factor);
+                        let id = chains.alloc_translate(translate);
+                        chains.set_scale_at(id.index(), composite_transform.scale);
                         id
                     }
                 }
             };
             composite = Some(GroupComposite { pivot, transform });
-            if layer_scale.is_none() {
-                context.tree.set_layer_scale(
-                    node,
-                    Some(crate::node::tree::LayerScale {
-                        transform,
-                        pivot,
-                        bounds: LogicalRect::default(),
-                    }),
-                );
-            }
+            context.tree.set_layer_scale(
+                node,
+                Some(crate::node::tree::LayerScale {
+                    transform,
+                    pivot,
+                    bounds: layer_scale.map_or(LogicalRect::default(), |existing| existing.bounds),
+                }),
+            );
         }
         (chain, effect, palette, in_layer, alpha)
     };
-    let popup_bake = popup_scale.filter(|_| composite_scale.is_none_or(|scale| !scale.popup));
+    let popup_bake =
+        popup_scale.filter(|_| composite_transform.is_none_or(|composite| !composite.popup));
     let effect_index = if palette || state.needs_screen_bake {
         context.tree.chains().chain_effect_index(chain)
     } else {
@@ -1283,7 +1295,8 @@ fn apply_effect_updates(context: &mut PaintContext<'_>, work: &[NodeId]) -> usiz
                     .chains()
                     .palettes()
                     .transform_scale(layer.transform);
-                layer.bounds.scaled_about(layer.pivot, scale)
+                let translate = context.tree.animated_translate_at(node.index() as usize);
+                layer.composite_box(scale, translate)
             })
         } else {
             effect.content_bounds_local.translate(ctx.input.total)
@@ -2208,7 +2221,7 @@ fn rebuild_chunk(
     chain: ChainId,
     popup_scale: Option<PopupScale>,
     effect: u32,
-    composite_scale: bool,
+    composite_transform: bool,
 ) -> Result<(), EngineError> {
     let existing = context.tree.chunk_of(node);
     let group_open = !context.group_stack.is_empty();
@@ -2296,7 +2309,11 @@ fn rebuild_chunk(
             NodeKind::Geometry(_) => Content::Box,
         };
         let emit_bake = if external_candidate { origin } else { bake };
-        let animated = context.tree.animated_translate_at(node.index() as usize);
+        let animated = if composite_transform {
+            LogicalPoint::ZERO
+        } else {
+            context.tree.animated_translate_at(node.index() as usize)
+        };
         let emit_bounds = if external_candidate {
             target.layout().bounds
         } else {
@@ -2329,7 +2346,7 @@ fn rebuild_chunk(
         .then(|| context.tree.effective_foreground(node))
         .flatten();
 
-    let animated_scale = if composite_scale {
+    let animated_scale = if composite_transform {
         1.0
     } else {
         context.tree.animated_scale_at(node.index() as usize)
@@ -2515,7 +2532,11 @@ fn rebuild_chunk(
         && context.tree.chunks.get(id).is_some()
     {
         if external {
-            let animated = context.tree.animated_translate_at(node.index() as usize);
+            let animated = if composite_transform {
+                LogicalPoint::ZERO
+            } else {
+                context.tree.animated_translate_at(node.index() as usize)
+            };
             let translate = LogicalPoint::new(
                 origin.x - bake.x + animated.x,
                 origin.y - bake.y + animated.y,
@@ -10974,6 +10995,164 @@ mod tests {
         assert!(
             h.tree.layers().ops().is_empty(),
             "没有 α/重叠/cache 的普通组不得留层"
+        );
+    }
+
+    #[test]
+    fn an_animated_translate_on_a_container_becomes_a_composite_and_stops_baking() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(20.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, group)
+            .expect("child");
+        layout_all(&mut h.tree);
+        let group_bounds = h.tree.get(group).expect("group").layout().bounds;
+        let child_bounds = h.tree.get(child).expect("child").layout().bounds;
+        let offset = LogicalPoint::new(px(12.0), px(-4.0));
+        assert!(h.tree.set_animated_translate(group, offset));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "有子节点的 translate 必须强制 Layer 通道");
+        let layer = &layers[0];
+        assert!(
+            !layer.transform.is_none(),
+            "组平移必须走 TransformPalette 槽位"
+        );
+        let palettes = h.tree.chains().palettes();
+        assert_eq!(
+            palettes.transform_scale(layer.transform),
+            1.0,
+            "纯平移不得引入合成缩放"
+        );
+        assert_eq!(
+            palettes.composite_translate(layer.transform),
+            [12.0, -4.0],
+            "调色板 tx/ty 必须是组平移的设备像素值"
+        );
+        let [tx, ty, sx, sy] =
+            palettes.composite_transform(layer.transform, layer.pivot, [0.0, 0.0]);
+        assert_eq!(
+            (tx, ty, sx, sy),
+            (12.0, -4.0, 1.0, 1.0),
+            "合成 quad 的 tx/ty 必须含组平移（平移只施加一次）"
+        );
+        let entry = h.tree.layer_scale(group).expect("层合成槽位");
+        assert_eq!(entry.transform, layer.transform);
+        assert_eq!(
+            entry.pivot,
+            LogicalPoint::new(group_bounds.origin.x, group_bounds.origin.y)
+        );
+        let Primitive::Quad(quad) = &chunk_primitives(&h, group)[0] else {
+            panic!("组的背景必须是 Quad");
+        };
+        assert_eq!(
+            quad.bounds, group_bounds,
+            "强制 Layer 后组自身 chunk 不得烘焙 translate"
+        );
+        let Primitive::Quad(child_quad) = &chunk_primitives(&h, child)[0] else {
+            panic!("子节点的背景必须是 Quad");
+        };
+        assert_eq!(
+            child_quad.bounds, child_bounds,
+            "子节点内容同样不得烘焙 translate"
+        );
+        assert_eq!(
+            layer.content.len(),
+            2,
+            "层内容 = 组自身 chunk + 子节点 chunk"
+        );
+
+        assert!(h.tree.set_animated_translate(group, LogicalPoint::ZERO));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        assert!(
+            h.tree.layer_scale(group).is_none(),
+            "translate 回到 0 必须释放合成槽位（层退化为普通组）"
+        );
+        assert!(
+            h.tree.layers().ops().is_empty(),
+            "没有 α/重叠/cache 的普通组不得留层"
+        );
+    }
+
+    #[test]
+    fn a_popup_scale_and_an_animated_scale_compose_into_one_pivot() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let _child = NodeBuilder::boxed()
+            .style(fixed_style(20.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, group)
+            .expect("child");
+        layout_all(&mut h.tree);
+        let group_bounds = h.tree.get(group).expect("group").layout().bounds;
+        let origin = group_bounds.origin;
+        let pivot = LogicalPoint::new(px(90.0), px(100.0));
+        h.tree.set_popup_transform(
+            group,
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity: 1.0,
+                scale: 0.9,
+                pivot,
+                blocked: false,
+            }),
+        );
+        assert!(h.tree.set_animated_scale(group, 0.8));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(
+            layers.len(),
+            1,
+            "popup scale 与 animated scale 必须合并在同一合成层"
+        );
+        let layer = &layers[0];
+        let combined = 0.9f32 * 0.8;
+        assert_eq!(
+            h.tree.chains().palettes().transform_scale(layer.transform),
+            combined,
+            "调色板 sx/sy 必须是两个缩放的乘积"
+        );
+        let residual_x = pivot.x.value() * (1.0 - 0.9) + 0.9 * origin.x.value() * (1.0 - 0.8);
+        let residual_y = pivot.y.value() * (1.0 - 0.9) + 0.9 * origin.y.value() * (1.0 - 0.8);
+        assert_eq!(
+            layer.pivot,
+            [residual_x / (1.0 - combined), residual_y / (1.0 - combined)],
+            "两个枢轴必须按仿射复合（popup 在外、动画在内）合并成单一枢轴"
+        );
+        assert_eq!(
+            h.tree
+                .chains()
+                .palettes()
+                .composite_translate(layer.transform),
+            [0.0, 0.0],
+            "没有动画平移时调色板平移只承担枢轴补偿"
+        );
+        assert_eq!(
+            h.tree.chains().palettes().composite_transform(
+                layer.transform,
+                [layer.pivot[0], layer.pivot[1]],
+                [0.0, 0.0]
+            )[..2],
+            [
+                (layer.pivot[0]) * (1.0 - combined),
+                (layer.pivot[1]) * (1.0 - combined)
+            ],
+            "合成 quad 的 tx/ty 必须是合并枢轴的补偿"
         );
     }
 

@@ -1563,10 +1563,7 @@ fn composite_popup_scale(
     let next_scale = transform.map_or(1.0, super::PopupTransform::paint_scale);
     let previous_opacity = previous.map_or(1.0, |transform| transform.opacity);
     let next_opacity = transform.map_or(1.0, |transform| transform.opacity);
-    let eligible = !tree.children(node).is_empty()
-        && tree.get(node).is_ok_and(|target| {
-            !matches!(target.kind(), NodeKind::Canvas(_) | NodeKind::Geometry(_))
-        });
+    let eligible = tree.composite_eligible(node);
     let layer = tree.layer_scale(node);
     let active = eligible
         && ((next_scale != 1.0 && next_opacity > 0.0)
@@ -1574,17 +1571,21 @@ fn composite_popup_scale(
     if !active {
         return false;
     }
+    let animated_scale = tree.animated_scale_at(node.index() as usize);
     if let Some(layer) = layer
         && previous_offset == next_offset
         && previous_opacity > 0.0
         && next_opacity > 0.0
+        && animated_scale == 1.0
     {
         let previous_pivot = previous.map_or(layer.pivot, |transform| transform.pivot);
         let next_pivot = transform.map_or(layer.pivot, |transform| transform.pivot);
+        let translate = tree.animated_translate_at(node.index() as usize);
         let damage = layer
             .bounds
             .scaled_about(previous_pivot, previous_scale)
-            .union(layer.bounds.scaled_about(next_pivot, next_scale));
+            .union(layer.bounds.scaled_about(next_pivot, next_scale))
+            .translate(translate);
         tree.note_damage(node, damage);
         tree.mark_translate_change(node);
         return true;

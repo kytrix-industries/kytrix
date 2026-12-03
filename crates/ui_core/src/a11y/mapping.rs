@@ -164,27 +164,15 @@ pub(crate) fn bounds_of(tree: &NodeTree, node: NodeId, scale: DevicePixelRatio) 
         .get(node)
         .map_or(crate::math::LogicalRect::default(), |target| {
             let bounds = target.layout().bounds;
-            let content = match target.hit_shape().and_then(HitShape::bounds) {
+            match target.hit_shape().and_then(HitShape::bounds) {
                 Some(local) => bounds.union(crate::math::LogicalRect::from_origin_size(
                     bounds.origin + local.origin,
                     local.size,
                 )),
                 None => bounds,
-            };
-            let animated_scale = tree.animated_scale_at(node.index() as usize);
-            let content = if animated_scale == 1.0 {
-                content
-            } else {
-                crate::math::LogicalRect::new(
-                    bounds.origin.x + (content.origin.x - bounds.origin.x) * animated_scale,
-                    bounds.origin.y + (content.origin.y - bounds.origin.y) * animated_scale,
-                    content.size.width * animated_scale,
-                    content.size.height * animated_scale,
-                )
-            };
-            content.translate(tree.animated_translate_at(node.index() as usize))
+            }
         });
-    let screen = crate::interaction::scroll::to_screen(tree, node, content);
+    let screen = tree.node_screen_rect_for(node, content).unwrap_or_default();
     scale.to_covering_device_rect(screen)
 }
 

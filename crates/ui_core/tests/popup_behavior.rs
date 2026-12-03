@@ -5479,15 +5479,29 @@ fn fade_scale_open_composites_the_panel_instead_of_baking_the_scale() {
         center,
         "内容不烘焙缩放 ⇒ 绘制几何保持稳定 rect 与中心"
     );
+    let visual = LogicalRect::new(
+        px(center.x.value() - settled.size.width.value() * early * 0.5),
+        px(center.y.value() - settled.size.height.value() * early * 0.5),
+        px(settled.size.width.value() * early),
+        px(settled.size.height.value() * early),
+    );
     let hit = app
+        .probe()
+        .hit(point(
+            visual.origin.x.value() + 1.0,
+            visual.origin.y.value() + 1.0,
+        ))
+        .map(|result| result.node)
+        .expect("视觉缩放后的 panel 内必须可命中");
+    assert_ne!(hit, root_node(&app), "命中必须跟随绘制缩放");
+    let stale = app
         .probe()
         .hit(point(
             settled.origin.x.value() + 1.0,
             settled.origin.y.value() + 1.0,
         ))
-        .map(|result| result.node)
-        .expect("稳定 rect 内必须可命中");
-    assert_ne!(hit, root_node(&app), "命中不得跟随绘制缩放");
+        .map(|result| result.node);
+    assert_ne!(stale, Some(hit), "布局原点位置不得命中已缩小的 panel");
 
     app.advance(Duration::from_millis(24));
     frame(&mut app);

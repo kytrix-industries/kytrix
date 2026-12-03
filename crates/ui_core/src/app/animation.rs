@@ -98,6 +98,9 @@ fn current_motion_scale(app: &App, slot: &AnimationSlot) -> Option<f32> {
 
 fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
     let tree = app.windows.get(&window)?.tree();
+    if tree.layer_scale(node).is_some() {
+        return Some(LogicalPoint::ZERO);
+    }
     tree.chunk_origin(node)?;
     let chunk = tree.chunk_of(node)?;
     let index = tree.chunks.chunk_translate(chunk);
@@ -811,6 +814,20 @@ fn apply_node_target(
             if old == value {
                 return true;
             }
+            if let Some(layer) = tree.layer_scale(node) {
+                let scale = tree.chains().palettes().transform_scale(layer.transform);
+                tree.set_animated_translate(node, value);
+                tree.note_damage(
+                    node,
+                    layer
+                        .composite_box(scale, old)
+                        .union(layer.composite_box(scale, value)),
+                );
+                tree.chains_mut()
+                    .set_translate_at(layer.transform.index(), value);
+                tree.mark_translate_change(node);
+                return true;
+            }
             let extent = tree.painted_extent(node).map_or_else(
                 || {
                     tree.get(node)
@@ -822,7 +839,10 @@ fn apply_node_target(
             );
             tree.set_animated_translate(node, value);
             tree.note_damage(node, extent.translate(old).union(extent.translate(value)));
-            if tree.chunk_origin(node).is_some() {
+            if tree.composite_eligible(node) {
+                tree.force_full_paint();
+                tree.mark_paint(node);
+            } else if tree.chunk_origin(node).is_some() {
                 tree.mark_translate_change(node);
             } else {
                 tree.mark_paint(node);
@@ -836,13 +856,22 @@ fn apply_node_target(
                 return true;
             }
             if let Some(layer) = tree.layer_scale(node) {
+                if tree
+                    .popup_transform(node)
+                    .is_some_and(|transform| transform.paint_scale() != 1.0)
+                {
+                    tree.set_animated_scale(node, scale);
+                    tree.force_full_paint();
+                    tree.mark_paint(node);
+                    return true;
+                }
+                let translate = tree.animated_translate_at(node.index() as usize);
                 tree.set_animated_scale(node, scale);
                 tree.note_damage(
                     node,
                     layer
-                        .bounds
-                        .scaled_about(layer.pivot, old)
-                        .union(layer.bounds.scaled_about(layer.pivot, scale)),
+                        .composite_box(old, translate)
+                        .union(layer.composite_box(scale, translate)),
                 );
                 tree.chains_mut()
                     .set_scale_at(layer.transform.index(), scale);
@@ -1166,8 +1195,15 @@ fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u
 
 fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
     Some(MotionBinding::Translate {
-        slot: palette_transform_slot(app, window, node)?,
+        slot: palette_transform_slot(app, window, node)
+            .or_else(|| layer_translate_slot(app, window, node))?,
     })
+}
+
+fn layer_translate_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
+    let state = app.windows.get(&window)?;
+    let entry = state.tree().layer_scale(node)?;
+    crate::render::chain::translate_slot(entry.transform.index())
 }
 
 fn layer_scale_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
@@ -3157,81 +3193,6 @@ mod compositor_motion_tests {
         }
         assert!(incremental > 0, "回退路径的动画帧必须走增量 damage 通路");
     }
-    #[test]
-    fn a_node_with_children_translate_animation_stays_on_the_ui_path() {
-        let _guard = crate::render::windows::device::gpu_test_lock();
-        let (mut app, node, _sink) = setup();
-        let window = app.window_id();
-        let root = app.app().window(window).expect("window").tree().root();
-        let parent = NodeBuilder::boxed()
-            .style(
-                crate::paint::style_builder::StyleBuilder::new()
-                    .absolute()
-                    .left(px(200.0))
-                    .top(px(200.0))
-                    .size(px(60.0), px(60.0))
-                    .build(),
-            )
-            .paint(PaintSpec {
-                background: Color::WHITE,
-                ..PaintSpec::default()
-            })
-            .build(
-                app.app_mut().window_mut(window).expect("window").tree_mut(),
-                root,
-            )
-            .expect("parent");
-        let _child = NodeBuilder::boxed()
-            .style(
-                crate::paint::style_builder::StyleBuilder::new()
-                    .absolute()
-                    .left(px(4.0))
-                    .top(px(4.0))
-                    .size(px(10.0), px(10.0))
-                    .build(),
-            )
-            .paint(PaintSpec {
-                background: Color::BLACK,
-                ..PaintSpec::default()
-            })
-            .build(
-                app.app_mut().window_mut(window).expect("window").tree_mut(),
-                parent,
-            )
-            .expect("child");
-        let _ = app.drain().expect("warm frame");
-        animate_translate(
-            &mut app,
-            parent,
-            crate::math::LogicalPoint::new(px(20.0), px(0.0)),
-            100,
-        );
-        assert!(
-            app.app_mut()
-                .animations
-                .iter()
-                .all(|slot| slot.handoff.is_none()),
-            "有子节点时子树视觉不在单个 chunk 内 ⇒ 不得交棒"
-        );
-        drive_frames(&mut app, 6);
-        assert!(
-            app.app().needs_continuous_frames(),
-            "有子节点时回退 UI 连续出帧"
-        );
-        let mid = visual_translate(&app, parent);
-        assert!(
-            mid.x.value() > 0.0 && mid.x.value() < 20.0,
-            "回退路径必须由 UI 逐步求值（实际 {mid:?}）"
-        );
-        app.advance(Duration::from_millis(110));
-        let _ = app.drain().expect("end frame");
-        assert_eq!(
-            visual_translate(&app, parent),
-            crate::math::LogicalPoint::new(px(20.0), px(0.0))
-        );
-        let _ = node;
-    }
-
     fn visual_scale(app: &TestApp, node: NodeId) -> f32 {
         let window = app.window_id();
         app.app()
@@ -3391,6 +3352,248 @@ mod compositor_motion_tests {
             std::sync::Arc::as_ptr(&tree.chunks.get(group_chunk).expect("chunk").payload),
             group_payload,
             "组自身 chunk 不得重建（scale 走合成）"
+        );
+    }
+
+    #[test]
+    fn a_container_translate_target_goes_through_the_composite_slot_without_reemission() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size(px(80.0), px(80.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .size(px(20.0), px(20.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::BLACK,
+                ..PaintSpec::default()
+            })
+            .build(tree, group)
+            .expect("child");
+        let _ = app.drain().expect("warm frame");
+        assert!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .layer_scale(group)
+                .is_none(),
+            "未平移的组不得有合成槽位"
+        );
+        app.app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Translate(LogicalPoint::new(px(24.0), px(0.0))),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("translate 动画");
+        let _ = app.drain().expect("translate frame");
+        let tree = app.app().window(window).expect("window").tree();
+        let entry = tree
+            .layer_scale(group)
+            .expect("组 translate 必须走合成槽位");
+        assert_eq!(
+            tree.chains()
+                .palettes()
+                .composite_translate(entry.transform),
+            [24.0, 0.0],
+            "调色板槽位必须拿到动画平移"
+        );
+        assert_eq!(
+            tree.chains().palettes().transform_scale(entry.transform),
+            1.0,
+            "纯平移不得引入合成缩放"
+        );
+        assert_eq!(
+            entry.pivot,
+            tree.get(group).expect("group").layout().bounds.origin
+        );
+        let child_chunk = tree.chunk_of(child).expect("child chunk");
+        let group_chunk = tree.chunk_of(group).expect("group chunk");
+        let child_payload =
+            std::sync::Arc::as_ptr(&tree.chunks.get(child_chunk).expect("chunk").payload);
+        let group_payload =
+            std::sync::Arc::as_ptr(&tree.chunks.get(group_chunk).expect("chunk").payload);
+
+        assert!(super::apply_node_target(
+            app.app_mut(),
+            window,
+            group,
+            AnimationTarget::Translate(LogicalPoint::new(px(48.0), px(0.0)))
+        ));
+        let record = app.drain().expect("palette frame").clone();
+        assert_eq!(
+            record.stats.painted_chunks, 0,
+            "组平移必须零重发射（不重建任何 chunk）"
+        );
+        let tree = app.app().window(window).expect("window").tree();
+        assert_eq!(
+            tree.chains()
+                .palettes()
+                .composite_translate(tree.layer_scale(group).expect("slot").transform),
+            [48.0, 0.0],
+            "后续平移必须只改调色板"
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(&tree.chunks.get(child_chunk).expect("chunk").payload),
+            child_payload,
+            "子节点 chunk 不得重建（translate 走合成）"
+        );
+        assert_eq!(
+            std::sync::Arc::as_ptr(&tree.chunks.get(group_chunk).expect("chunk").payload),
+            group_payload,
+            "组自身 chunk 不得重建（translate 走合成）"
+        );
+    }
+
+    #[test]
+    fn a_combined_popup_and_animated_scale_repaints_fully_when_either_scale_changes() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size(px(80.0), px(80.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("group");
+        let _child = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .size(px(20.0), px(20.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::BLACK,
+                ..PaintSpec::default()
+            })
+            .build(tree, group)
+            .expect("child");
+        let _ = app.drain().expect("warm frame");
+        let pivot = LogicalPoint::new(px(40.0), px(40.0));
+        let popup = |scale: f32| {
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity: 1.0,
+                scale,
+                pivot,
+                blocked: false,
+            })
+        };
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_popup_transform(group, popup(0.9));
+        let _ = app.drain().expect("popup frame");
+        let origin = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(group)
+            .expect("group")
+            .layout()
+            .bounds
+            .origin;
+
+        assert!(super::apply_node_target(
+            app.app_mut(),
+            window,
+            group,
+            AnimationTarget::Scale(LogicalPoint::new(px(0.5), px(0.5)))
+        ));
+        let record = app.drain().expect("combined frame").clone();
+        assert!(record.rendered, "组合缩放帧必须出帧");
+        let combined_pivot = |popup_scale: f32, animated_scale: f32| {
+            let combined = popup_scale * animated_scale;
+            let residual_x = pivot.x.value() * (1.0 - popup_scale)
+                + popup_scale * origin.x.value() * (1.0 - animated_scale);
+            let residual_y = pivot.y.value() * (1.0 - popup_scale)
+                + popup_scale * origin.y.value() * (1.0 - animated_scale);
+            [residual_x / (1.0 - combined), residual_y / (1.0 - combined)]
+        };
+        let tree = app.app().window(window).expect("window").tree();
+        let slot = tree.layer_scale(group).expect("合成槽位");
+        assert_eq!(
+            tree.chains().palettes().transform_scale(slot.transform),
+            0.9 * 0.5,
+            "调色板 sx/sy 必须是两个缩放的乘积"
+        );
+        let layer = tree
+            .layers()
+            .ops()
+            .iter()
+            .find(|layer| layer.transform == slot.transform)
+            .expect("合成层");
+        assert_eq!(
+            layer.pivot,
+            combined_pivot(0.9, 0.5),
+            "动画缩放变化后层图必须换成新的等效枢轴"
+        );
+
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_popup_transform(group, popup(0.8));
+        let record = app.drain().expect("popup change frame").clone();
+        assert!(record.rendered, "弹层缩放变化帧必须出帧");
+        let tree = app.app().window(window).expect("window").tree();
+        let slot = tree.layer_scale(group).expect("合成槽位");
+        assert_eq!(
+            tree.chains().palettes().transform_scale(slot.transform),
+            0.8 * 0.5,
+            "弹层缩放变化后调色板 sx/sy 必须重算"
+        );
+        let layer = tree
+            .layers()
+            .ops()
+            .iter()
+            .find(|layer| layer.transform == slot.transform)
+            .expect("合成层");
+        assert_eq!(
+            layer.pivot,
+            combined_pivot(0.8, 0.5),
+            "弹层缩放变化后层图必须换成新的等效枢轴"
         );
     }
 
@@ -3894,5 +4097,256 @@ mod compositor_motion_tests {
             "交棒后合成器必须继续推进组缩放（UI 不得再出帧）"
         );
         assert!(visual_scale(&app, parent) > 1.0);
+    }
+
+    #[test]
+    fn a_container_translate_animation_hands_off_through_the_layer_palette_slot() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .enable_offscreen_renderer()
+            .expect("offscreen renderer");
+        let sink = Arc::new(MotionSink::default());
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .attach_compositor_sink(sink.clone());
+        let root = app.app().window(window).expect("window").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(100.0))
+                    .top(px(100.0))
+                    .size(px(80.0), px(80.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(4.0))
+                    .top(px(4.0))
+                    .size(px(20.0), px(20.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::from_rgba8([0xF0, 0x30, 0x30, 0xFF]),
+                ..PaintSpec::default()
+            })
+            .build(tree, group)
+            .expect("child");
+        let _ = app.drain().expect("warm frame");
+        app.app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(crate::math::LogicalPoint::new(px(2.0), px(2.0))),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("settled scale");
+        let _ = app.drain().expect("scale frame");
+        let hook_calls = Rc::new(Cell::new(0u32));
+        let counted = Rc::clone(&hook_calls);
+        app.app_mut().on_frame(move |_| {
+            counted.set(counted.get() + 1);
+        });
+        app.app_mut().run_frame_hook();
+        animate_translate(
+            &mut app,
+            group,
+            crate::math::LogicalPoint::new(px(160.0), px(0.0)),
+            1600,
+        );
+        assert!(
+            drive_until_handoff(&mut app),
+            "有子节点的 translate 动画必须交棒给合成器（层合成槽位）"
+        );
+        let tree = app.app().window(window).expect("window").tree();
+        let entry = tree.layer_scale(group).expect("层合成槽位");
+        let slot =
+            crate::render::chain::translate_slot(entry.transform.index()).expect("调色板槽位");
+        assert_eq!(
+            tree.chains().palettes().transform_scale(entry.transform),
+            2.0,
+            "translate 交棒必须复用已有组 scale 的同一合成槽位"
+        );
+        assert!(
+            app.app().animations.iter().any(|state| matches!(
+                &state.handoff,
+                Some(crate::render::motion::MotionBinding::Translate { slot: bound }) if *bound == slot
+            )),
+            "交棒绑定必须指向层合成调色板槽位"
+        );
+        let hook_before = hook_calls.get();
+        let frames_at_handoff = sink.frames();
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Idle)),
+            "交棒之后 UI 帧必须是空闲：{outcome:?}"
+        );
+        app.app_mut().run_frame_hook();
+        assert_eq!(
+            hook_calls.get(),
+            hook_before,
+            "组 translate 交棒后帧 hook 调用必须为 0"
+        );
+        let factor = app
+            .app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio()
+            .factor();
+        let child_origin = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(child)
+            .expect("child")
+            .layout()
+            .bounds
+            .origin;
+        assert!(
+            wait_until(|| sink
+                .palette()
+                .is_some_and(|palette| palette.slot_translate(slot)[0] > 20.0)),
+            "调色板平移必须沿曲线推进"
+        );
+        let (base, palette) = sink.snapshot().expect("必须有一帧携带节点 chunk");
+        let _ = sink.chunked();
+        let device = palette.slot_translate(slot);
+        assert!(
+            device[0] > 0.0 && device[0] < 160.0 * factor,
+            "像素 A/B 必须取中段平移（实际 {device:?}）"
+        );
+        let surface = sink.surface();
+        let motion_pixels =
+            crate::test_support::pixels::render_payload(app.app(), surface, &base.payload)
+                .expect("render compositor frame");
+        let scale = 2.0f32;
+        let scaled_child = LogicalPoint::new(
+            px(100.0 + (child_origin.x.value() - 100.0) * scale),
+            px(100.0 + (child_origin.y.value() - 100.0) * scale),
+        );
+        let visual_x = (scaled_child.x.value() * factor + device[0]) as u32;
+        let visual_y = (scaled_child.y.value() * factor) as u32;
+        let clear = crate::test_support::pixels::pixel(&motion_pixels, 2, 2);
+        assert_ne!(
+            crate::test_support::pixels::pixel(&motion_pixels, visual_x + 4, visual_y + 4),
+            clear,
+            "中段帧必须在视觉位置画出子节点"
+        );
+        let stale_x = ((child_origin.x.value() + 10.0) * factor) as u32;
+        let stale_y = ((child_origin.y.value() + 10.0) * factor) as u32;
+        assert_eq!(
+            crate::test_support::pixels::pixel(&motion_pixels, stale_x, stale_y),
+            clear,
+            "旧布局位置必须是背景（子节点真的随平移+缩放移开了）"
+        );
+        assert!(
+            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            "合成线程必须按固定间隔继续出帧"
+        );
+        assert!(
+            sink.chunked().is_none(),
+            "组 translate 交棒后不得重传任何 chunk"
+        );
+        let _ = app.app_mut().frame(window).expect("window");
+        let visual = visual_translate(&app, group);
+        assert!(
+            visual.x.value() > 0.0 && visual.x.value() < 160.0,
+            "命中前必须已经从报告同步到中段视觉偏移（实际 {visual:?}）"
+        );
+        let child_center = crate::math::LogicalPoint::new(
+            px(scaled_child.x.value() + 20.0 + visual.x.value()),
+            px(scaled_child.y.value() + 20.0 + visual.y.value()),
+        );
+        let outcome = app.inject(crate::event::InputEvent::pointer_down(
+            child_center,
+            crate::event::PointerButton::Primary,
+            crate::event::Modifiers::empty(),
+        ));
+        assert_eq!(
+            outcome.hit.map(|hit| hit.node),
+            Some(child),
+            "动画期间点击视觉位置必须命中子节点（点击=视觉）"
+        );
+        let layout_probe = crate::math::LogicalPoint::new(
+            px(child_origin.x.value() + 1.0),
+            px(child_origin.y.value() + 1.0),
+        );
+        let outcome = app.inject(crate::event::InputEvent::pointer_down(
+            layout_probe,
+            crate::event::PointerButton::Primary,
+            crate::event::Modifiers::empty(),
+        ));
+        assert_ne!(
+            outcome.hit.map(|hit| hit.node),
+            Some(child),
+            "子节点已随组移开：旧布局位置不得命中"
+        );
+        let _ = app.inject(crate::event::InputEvent::pointer_up(
+            layout_probe,
+            crate::event::PointerButton::Primary,
+            crate::event::Modifiers::empty(),
+        ));
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .and_then(|report| report.translate_for(slot))
+                .is_some_and(|value| value[0] > 0.0)),
+            "MotionReport 必须报告 translate 中间值"
+        );
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "translate 轨道必须收敛到完成"
+        );
+        let report = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .expect("report");
+        assert_eq!(
+            report.translate_for(slot),
+            Some([160.0 * factor, 0.0]),
+            "报告终值必须是权威终值"
+        );
+        let completed = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&completed);
+        app.app_mut().on_animation_complete(move |_, _| {
+            observed.set(observed.get() + 1);
+        });
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(
+                outcome,
+                Ok(FrameOutcome::Committed(_)) | Ok(FrameOutcome::Idle)
+            ),
+            "完成通知之后必须处理收敛帧：{outcome:?}"
+        );
+        assert_eq!(completed.get(), 1, "完成事件只派发一次");
+        assert_eq!(
+            visual_translate(&app, group),
+            crate::math::LogicalPoint::new(px(160.0), px(0.0)),
+            "收敛后权威视觉平移必须是终值"
+        );
+        assert!(
+            !app.app().needs_continuous_frames(),
+            "收敛之后不得再要求连续帧"
+        );
     }
 }

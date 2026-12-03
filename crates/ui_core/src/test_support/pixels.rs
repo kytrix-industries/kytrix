@@ -464,6 +464,7 @@ mod tests {
 
     use super::{PersistentPixels, PixelFrame, changed_pixels, compare_pixels, pixel};
     use crate::{
+        interaction::{AnimationSpec, AnimationTarget, Easing},
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{
@@ -1848,8 +1849,8 @@ mod tests {
         }
     }
 
-    fn scaled_container(app: &mut TestApp) -> NodeId {
-        let bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0));
+    fn container_at(app: &mut TestApp, origin: LogicalPoint) -> NodeId {
+        let bounds = LogicalRect::new(origin.x, origin.y, px(80.0), px(80.0));
         let red = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0));
         let green = LogicalRect::new(px(20.0), px(20.0), px(40.0), px(40.0));
         backdrop(app);
@@ -1872,6 +1873,35 @@ mod tests {
             .build(tree, group)
             .expect("绿块");
         group
+    }
+
+    fn scaled_container(app: &mut TestApp) -> NodeId {
+        container_at(app, LogicalPoint::new(px(100.0), px(100.0)))
+    }
+
+    fn settle_translate(app: &mut TestApp, node: NodeId, offset: LogicalPoint) {
+        let window = app.window_id();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(offset),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("translate 动画");
+    }
+
+    fn composite_translate(app: &TestApp, layer: &crate::render::layer::LayerOp) -> [f32; 2] {
+        app.app()
+            .window(app.window_id())
+            .expect("窗口")
+            .tree()
+            .chains()
+            .palettes()
+            .composite_translate(layer.transform)
     }
 
     fn interior_span(
@@ -2043,6 +2073,555 @@ mod tests {
             pixel_at(&pixels_unscaled, (170, 170)),
             pixel_at(&pixels_composite, (170, 170)),
             "合成缩放必须真的缩小内容"
+        );
+    }
+
+    #[test]
+    fn a_container_translate_animation_composites_the_whole_group() {
+        let _guard = gpu_guard();
+        let mut composite = TestApp::new();
+        let group = container_at(&mut composite, LogicalPoint::new(px(100.0), px(100.0)));
+        let window = composite.window_id();
+        composite
+            .app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Translate(LogicalPoint::new(px(100.0), px(0.0))),
+                AnimationSpec {
+                    duration: Duration::from_millis(100),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("translate 动画");
+        let _ = drain(&mut composite);
+        composite.advance(Duration::from_millis(40));
+        let _ = drain(&mut composite);
+        let layers = published_layers(&composite);
+        assert_eq!(layers.len(), 1, "有子节点的 translate 必须走离屏层合成");
+        assert!(
+            !layers[0].transform.is_none(),
+            "组平移必须接 TransformPalette 槽位"
+        );
+        let translate = composite_translate(&composite, &layers[0]);
+        assert!(
+            translate[0] > 0.0 && translate[0] < 100.0,
+            "A/B 必须取中段平移（实际 {translate:?}）"
+        );
+        assert_eq!(translate[1], 0.0, "纵向没有平移");
+        let offset = LogicalPoint::new(px(translate[0]), px(translate[1]));
+        assert_eq!(
+            popup_scale(&layers[0], &composite),
+            1.0,
+            "纯平移不得引入合成缩放"
+        );
+        let pixels_composite = baseline(&composite);
+        assert_eq!(
+            pixel_at(&pixels_composite, (110, 110)),
+            WHITE,
+            "平移后组原位置必须回到背景"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (150, 110)),
+            RED,
+            "子节点必须随组一起平移"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (170, 130)),
+            [0, 255, 0, 255],
+            "绿块必须落到平移后的位置"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (150, 150)),
+            BLUE,
+            "组背景必须落到平移后的位置"
+        );
+
+        let mut laid_out = TestApp::new();
+        let _ = container_at(
+            &mut laid_out,
+            LogicalPoint::new(px(100.0) + offset.x, px(100.0) + offset.y),
+        );
+        let _ = drain(&mut laid_out);
+        assert!(
+            published_layers(&laid_out).is_empty(),
+            "按平移布局的权威场景不得产层"
+        );
+        let pixels_laid_out = baseline(&laid_out);
+        let edges = [
+            100u32,
+            140,
+            160,
+            180,
+            220,
+            240,
+            (100.0 + offset.x.value()) as u32,
+            (140.0 + offset.x.value()) as u32,
+            (160.0 + offset.x.value()) as u32,
+        ];
+        let (span, compared) = interior_span(&pixels_laid_out, &pixels_composite, &edges);
+        assert!(compared > 0, "必须真的比较了全覆盖像素");
+        assert_eq!(
+            span, 0,
+            "组平移中段合成与按平移布局的权威帧在全覆盖区必须逐字节一致：span={span}"
+        );
+        let overall = compare_pixels(&pixels_laid_out, &pixels_composite, &[]);
+        assert!(
+            overall.span <= 1,
+            "组平移只允许层 target 的 AA 边缘量化差（≤1 LSB）：span={} at {:?}",
+            overall.span,
+            overall.at
+        );
+        for point in [(150u32, 110u32), (170, 130), (150, 150), (215, 175)] {
+            assert_eq!(
+                pixel_at(&pixels_composite, point),
+                pixel_at(&pixels_laid_out, point),
+                "全覆盖像素必须逐字节一致：{point:?}"
+            );
+        }
+
+        let mut later = TestApp::new();
+        let later_group = container_at(&mut later, LogicalPoint::new(px(100.0), px(100.0)));
+        settle_translate(
+            &mut later,
+            later_group,
+            LogicalPoint::new(px(80.0), px(24.0)),
+        );
+        let _ = drain(&mut later);
+        let later_layers = published_layers(&later);
+        assert_eq!(later_layers.len(), 1);
+        assert_eq!(
+            later_layers[0].target, layers[0].target,
+            "平移不得更换 target（位图分辨率与位移无关）"
+        );
+        assert_eq!(
+            later_layers[0].target.physical_origin(),
+            layers[0].target.physical_origin(),
+            "平移不得移动 target 桶原点"
+        );
+    }
+
+    #[test]
+    fn an_incremental_container_translate_frame_damages_the_old_and_new_composite_bounds() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        let group = container_at(&mut app, LogicalPoint::new(px(100.0), px(100.0)));
+        let window = app.window_id();
+        let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+        settle_translate(&mut app, group, LogicalPoint::new(px(20.0), px(0.0)));
+        let first = drain(&mut app);
+        let first_frame = replay_record(&app, &mut pixels, &first);
+        assert!(
+            !matches!(first_frame, PixelFrame::Idle),
+            "首帧必须渲染（rendered={}）",
+            first.rendered
+        );
+        let layer = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layer_scale(group)
+            .expect("层合成槽位");
+        let old_box = layer.composite_box(1.0, LogicalPoint::new(px(20.0), px(0.0)));
+        let new_box = layer.composite_box(1.0, LogicalPoint::new(px(40.0), px(0.0)));
+        settle_translate(&mut app, group, LogicalPoint::new(px(40.0), px(0.0)));
+        let incremental = drain(&mut app);
+        assert!(
+            !incremental.damage_full,
+            "只改合成调色板平移的帧必须是增量帧"
+        );
+        assert_eq!(
+            incremental.stats.painted_chunks, 0,
+            "组平移必须零重发射（不得重建任何 chunk）"
+        );
+        assert!(
+            damage_covers(&incremental.damage, device_rect(&app, old_box)),
+            "damage 必须覆盖旧的合成包围盒"
+        );
+        assert!(
+            damage_covers(&incremental.damage, device_rect(&app, new_box)),
+            "damage 必须覆盖新的合成包围盒"
+        );
+        let frame = replay_record(&app, &mut pixels, &incremental);
+        assert!(
+            matches!(frame, PixelFrame::Incremental { .. }),
+            "调色板平移帧必须走持久目标增量通路"
+        );
+        let incremental_pixels = pixels_of(&frame).clone();
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.force_full_paint();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let reemitted = app.frame_record().clone();
+        let reference = replay_record(&app, &mut pixels, &reemitted);
+        assert_eq!(
+            compare_pixels(pixels_of(&reference), &incremental_pixels, &[]).span,
+            0,
+            "增量平移帧的 damage 必须覆盖旧∪新合成包围盒"
+        );
+    }
+
+    fn alpha_container(app: &mut TestApp, inner_relative: LogicalPoint) -> (NodeId, NodeId) {
+        backdrop(app);
+        let outer = opaque_group(
+            app,
+            LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0)),
+            0.5,
+        );
+        let window = app.window_id();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let inner = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                inner_relative.x,
+                inner_relative.y,
+                px(60.0),
+                px(60.0),
+            )))
+            .paint(blue_fill())
+            .build(tree, outer)
+            .expect("内层组");
+        let _ = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(0.0),
+                px(0.0),
+                px(40.0),
+                px(40.0),
+            )))
+            .paint(red_fill())
+            .build(tree, inner)
+            .expect("红块");
+        let _ = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(20.0),
+                px(20.0),
+                px(40.0),
+                px(40.0),
+            )))
+            .paint(green_fill())
+            .build(tree, inner)
+            .expect("绿块");
+        (outer, inner)
+    }
+
+    #[test]
+    fn a_nested_translate_scale_and_alpha_composition_matches_the_baked_reference() {
+        let _guard = gpu_guard();
+        let mut composite = TestApp::new();
+        let (_outer, inner) =
+            alpha_container(&mut composite, LogicalPoint::new(px(10.0), px(10.0)));
+        let window = composite.window_id();
+        settle_translate(&mut composite, inner, LogicalPoint::new(px(12.0), px(0.0)));
+        composite
+            .app_mut()
+            .animate(
+                window,
+                inner,
+                AnimationTarget::Scale(LogicalPoint::new(px(0.75), px(0.75))),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("scale 动画");
+        let _ = drain(&mut composite);
+        let layers = published_layers(&composite);
+        assert_eq!(
+            layers.len(),
+            1,
+            "父级 α 必须并入内层 translate+scale 的合成层，不得再产一层"
+        );
+        let slot = composite
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layer_scale(inner)
+            .expect("内层合成槽位");
+        let inner_layer = layers
+            .iter()
+            .find(|layer| layer.transform == slot.transform)
+            .expect("内层合成层");
+        assert_eq!(
+            inner_layer.pivot,
+            [110.0, 110.0],
+            "缩放枢轴必须是内层布局原点"
+        );
+        assert_eq!(
+            inner_layer.composite, 0.5,
+            "父级 α 必须只乘进合成 α（不烘进内容）"
+        );
+        assert_eq!(
+            popup_scale(inner_layer, &composite),
+            0.75,
+            "调色板 sx/sy 必须是动画缩放"
+        );
+        assert_eq!(
+            composite_translate(&composite, inner_layer),
+            [12.0, 0.0],
+            "调色板 tx/ty 必须是动画平移"
+        );
+        let pixels_composite = baseline(&composite);
+
+        let mut baked = TestApp::new();
+        let (_baked_outer, baked_inner) =
+            alpha_container(&mut baked, LogicalPoint::new(px(22.0), px(10.0)));
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_scale_baking(true);
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_transform(
+                baked_inner,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: 1.0,
+                    scale: 0.75,
+                    pivot: LogicalPoint::new(px(122.0), px(110.0)),
+                    blocked: false,
+                }),
+            );
+        let _ = drain(&mut baked);
+        let baked_layers = published_layers(&baked);
+        assert_eq!(baked_layers.len(), 1, "参考场景只允许父级 α 层");
+        assert!(
+            baked_layers[0].transform.is_none(),
+            "参考场景不得占用合成缩放槽位（scale 必须逐图元烘焙）"
+        );
+        assert_eq!(baked_layers[0].composite, 0.5, "参考 α 只施加一次");
+        let pixels_baked = baseline(&baked);
+        assert_ne!(
+            pixel_at(&pixels_baked, (135, 120)),
+            WHITE,
+            "烘焙参考必须真的画出了缩放后的红块"
+        );
+
+        let edges = [
+            100u32, 110, 122, 125, 137, 140, 152, 155, 160, 167, 170, 180,
+        ];
+        let (span, compared) = interior_span(&pixels_baked, &pixels_composite, &edges);
+        assert!(compared > 0, "必须真的比较了全覆盖像素");
+        assert_eq!(
+            span, 0,
+            "嵌套 translate+scale+α 合成与逐图元烘焙参考在全覆盖区必须逐字节一致：span={span}"
+        );
+        for point in [(135u32, 120u32), (158, 148), (160, 115)] {
+            assert_eq!(
+                pixel_at(&pixels_composite, point),
+                pixel_at(&pixels_baked, point),
+                "嵌套合成的全覆盖像素必须逐字节一致：{point:?}"
+            );
+        }
+        assert_eq!(
+            pixel_at(&pixels_composite, (135, 120)),
+            [255, 188, 188, 255],
+            "外层 α=0.5 必须只施加一次（线性空间 50% 红 = sRGB 188）"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (110, 110)),
+            WHITE,
+            "内层组原位置在平移后必须回到背景"
+        );
+    }
+
+    #[test]
+    fn a_popup_scale_and_an_animated_scale_compose_into_one_layer() {
+        let _guard = gpu_guard();
+        let popup_scale_factor = 0.9;
+        let animated_scale_factor = 0.8;
+        let mut composite = TestApp::new();
+        backdrop(&mut composite);
+        let (id, content, _panel) = panel_popup(&mut composite, crate::popup::PopupAnimation::None);
+        let window = composite.window_id();
+        let _ = drain(&mut composite);
+        let center = popup_center(id, &composite);
+        composite
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_transform(
+                content,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: 1.0,
+                    scale: popup_scale_factor,
+                    pivot: center,
+                    blocked: false,
+                }),
+            );
+        composite
+            .app_mut()
+            .animate(
+                window,
+                content,
+                AnimationTarget::Scale(LogicalPoint::new(
+                    px(animated_scale_factor),
+                    px(animated_scale_factor),
+                )),
+                AnimationSpec {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("scale 动画");
+        let _ = drain(&mut composite);
+        let tree = composite.app().window(window).expect("窗口").tree();
+        let origin = tree.get(content).expect("content").layout().bounds.origin;
+        let slot = tree.layer_scale(content).expect("popup 合成槽位");
+        let layers = published_layers(&composite);
+        let layer = layers
+            .iter()
+            .find(|layer| layer.transform == slot.transform)
+            .expect("popup 合成层");
+        let combined = popup_scale_factor * animated_scale_factor;
+        let residual_x = center.x.value() * (1.0 - popup_scale_factor)
+            + popup_scale_factor * origin.x.value() * (1.0 - animated_scale_factor);
+        let residual_y = center.y.value() * (1.0 - popup_scale_factor)
+            + popup_scale_factor * origin.y.value() * (1.0 - animated_scale_factor);
+        let expected_pivot = [residual_x / (1.0 - combined), residual_y / (1.0 - combined)];
+        assert_eq!(
+            layer.pivot, expected_pivot,
+            "两个枢轴必须按仿射复合（popup 在外、动画在内）合并成单一枢轴"
+        );
+        assert!(
+            (popup_scale(layer, &composite) - combined).abs() < 1e-6,
+            "调色板 sx/sy 必须是两个缩放的乘积"
+        );
+        assert_eq!(
+            composite_translate(&composite, layer),
+            [0.0, 0.0],
+            "没有动画平移时 tx/ty 只含枢轴补偿"
+        );
+        let target = layer.target;
+        let pixels_composite = baseline(&composite);
+
+        let mut popup_only = TestApp::new();
+        backdrop(&mut popup_only);
+        let (popup_only_id, popup_only_content, _) =
+            panel_popup(&mut popup_only, crate::popup::PopupAnimation::None);
+        let _ = drain(&mut popup_only);
+        let popup_only_center = popup_center(popup_only_id, &popup_only);
+        popup_only
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_transform(
+                popup_only_content,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: 1.0,
+                    scale: popup_scale_factor,
+                    pivot: popup_only_center,
+                    blocked: false,
+                }),
+            );
+        let _ = drain(&mut popup_only);
+        let popup_only_slot = popup_only
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .layer_scale(popup_only_content)
+            .expect("popup 合成槽位");
+        let popup_only_layer = published_layers(&popup_only)
+            .into_iter()
+            .find(|layer| layer.transform == popup_only_slot.transform)
+            .expect("popup 合成层");
+        assert_eq!(
+            popup_only_layer.target, target,
+            "叠加动画缩放不得更换 target（分辨率与 scale 无关）"
+        );
+        assert_eq!(
+            popup_only_layer.target.physical_size(),
+            target.physical_size(),
+            "叠加动画缩放不得改变 target 分辨率"
+        );
+
+        let mut baked = TestApp::new();
+        backdrop(&mut baked);
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_scale_baking(true);
+        let (baked_id, baked_content, _) =
+            panel_popup(&mut baked, crate::popup::PopupAnimation::None);
+        let _ = drain(&mut baked);
+        let baked_center = popup_center(baked_id, &baked);
+        assert_eq!(baked_center, center, "参考场景必须与合成场景同一弹层位置");
+        baked
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .tree_mut()
+            .set_popup_transform(
+                baked_content,
+                Some(crate::node::tree::PopupTransform {
+                    offset: LogicalPoint::ZERO,
+                    opacity: 1.0,
+                    scale: combined,
+                    pivot: LogicalPoint::new(px(expected_pivot[0]), px(expected_pivot[1])),
+                    blocked: false,
+                }),
+            );
+        let _ = drain(&mut baked);
+        assert!(
+            published_layers(&baked).is_empty(),
+            "逐图元烘焙参考不得产层"
+        );
+        let pixels_baked = baseline(&baked);
+
+        let edges = [106u32, 120, 135, 149, 192, 128, 142, 157, 171, 186];
+        let (span, compared) = interior_span(&pixels_baked, &pixels_composite, &edges);
+        assert!(compared > 0, "必须真的比较了全覆盖像素");
+        assert_eq!(
+            span, 0,
+            "popup 0.9 × animated 0.8 合成与权威烘焙在全覆盖区必须逐字节一致：span={span}"
+        );
+        let near_edge = |x: u32, y: u32| {
+            edges
+                .iter()
+                .any(|edge| x.abs_diff(*edge) <= 2 || y.abs_diff(*edge) <= 2)
+        };
+        let mut outside: Vec<(u32, u32)> = Vec::new();
+        for y in 0..pixels_baked.height {
+            for x in 0..pixels_baked.width {
+                if pixel_at(&pixels_composite, (x, y)) != pixel_at(&pixels_baked, (x, y))
+                    && !near_edge(x, y)
+                {
+                    outside.push((x, y));
+                }
+            }
+        }
+        assert!(
+            outside.is_empty(),
+            "差异必须只出现在内容 AA 边缘（层 target 位图重采样），实际有 {} 个全覆盖像素不同：{:?}",
+            outside.len(),
+            &outside[..outside.len().min(8)]
+        );
+        for point in [(120u32, 140u32), (130, 150), (170, 170)] {
+            assert_eq!(
+                pixel_at(&pixels_composite, point),
+                pixel_at(&pixels_baked, point),
+                "popup×animated 合成的全覆盖像素必须逐字节一致：{point:?}"
+            );
+        }
+        assert_ne!(
+            pixel_at(&pixels_composite, (120, 140)),
+            WHITE,
+            "合成帧必须真的画出面板内容"
         );
     }
 

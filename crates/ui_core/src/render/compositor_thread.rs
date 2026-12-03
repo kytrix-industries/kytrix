@@ -650,7 +650,7 @@ fn tick_motion(
         let Some(composer) = composers.get_mut(&window) else {
             continue;
         };
-        if composer.gpu_motion() {
+        if composer.gpu_motion() && !composer.motion_uses_layer_transform() {
             let scroll_done = composer.scroll_finished(now);
             let motion_done = composer.motion_table_empty()
                 || shared.report(window).is_some_and(|report| {
@@ -677,7 +677,7 @@ fn tick_motion(
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
             continue;
         }
-        let Some(frame) = composer.motion_frame(now) else {
+        let Some(frame) = composer.motion_frame_cpu(now) else {
             shared.note_cpu_evaluations(composer.take_cpu_evaluations());
             let deadline = now + MOTION_FRAME_INTERVAL;
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
@@ -1339,5 +1339,75 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         handle.unregister(window);
         assert_eq!(sink.count(), settled, "结束之后不得继续出动画帧");
+    }
+
+    #[test]
+    fn gpu_motion_on_a_layer_transform_falls_back_to_cpu_palette_evaluation() {
+        let handle = Arc::new(CompositorHandle::new());
+        let sink = Arc::new(GpuMotionSink::default());
+        let window = WindowId::from_raw(52);
+        handle.register(window, sink.clone());
+        let start = Instant::now();
+        let mut delta = motion_window_delta(window, start);
+        let bounds = crate::math::LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        delta.layers = Some(Arc::from(vec![crate::render::layer::LayerOp {
+            effect: crate::render::chain::EffectId::new(0, 1),
+            base: crate::paint::scene::ChainId::NONE,
+            transform: crate::render::chain::TransformId::new(0, 1),
+            pivot: [0.0, 0.0],
+            clip: crate::render::chain::ClipId::NONE,
+            target: crate::render::layer::LayerTarget::bucket(
+                bounds,
+                crate::math::DevicePixelRatio::ONE,
+            ),
+            composite: 1.0,
+            alpha_animated: false,
+            depth: 0,
+            nested: 0,
+            parent: 0,
+            bounds,
+            origin: [0.0, 0.0],
+            content_epoch: 0,
+            structure_epoch: 0,
+            cache: false,
+            content: smallvec::SmallVec::new(),
+        }]));
+        delta.motion = Some(Arc::new(crate::render::motion::MotionTable::new(
+            vec![crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding::Translate { slot: 1 },
+                value: crate::render::motion::MotionValue::DevicePair {
+                    from: [0.0, 0.0],
+                    to: [16.0, 0.0],
+                },
+                start,
+                duration: Duration::from_millis(60),
+                easing: crate::interaction::Easing::Linear,
+            }],
+            2,
+        )));
+        handle.publish(delta).expect("publish");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.count() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let frames = sink.frames();
+        let counters = handle.counters();
+        handle.unregister(window);
+        assert!(
+            counters.motion_cpu_evaluations > 0,
+            "层变换槽位的轨道必须回退 CPU 调色板求值（实际 {}）",
+            counters.motion_cpu_evaluations
+        );
+        assert!(
+            frames.iter().skip(1).all(|(motion, _, _)| !*motion),
+            "回退帧不得携带 GPU 轨道计划：{frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .skip(1)
+                .all(|(_, epoch, _)| *epoch >= crate::render::motion::MOTION_EPOCH_BASE),
+            "回退帧必须在 CPU 侧 patch 调色板（epoch 落在高半区）：{frames:?}"
+        );
     }
 }

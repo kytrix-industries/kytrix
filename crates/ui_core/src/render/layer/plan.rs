@@ -619,11 +619,14 @@ pub(crate) fn layer_composite_bounds(
     scale: f32,
 ) -> [i32; 4] {
     let bounds = layer.composite_bounds(palette);
+    let [tx, ty] = palette.map_or([0.0, 0.0], |palette| {
+        palette.composite_translate(layer.transform)
+    });
     [
-        (bounds.origin.x.value() * scale).floor() as i32,
-        (bounds.origin.y.value() * scale).floor() as i32,
-        ((bounds.origin.x.value() + bounds.size.width.value()) * scale).ceil() as i32,
-        ((bounds.origin.y.value() + bounds.size.height.value()) * scale).ceil() as i32,
+        (bounds.origin.x.value() * scale + tx).floor() as i32,
+        (bounds.origin.y.value() * scale + ty).floor() as i32,
+        ((bounds.origin.x.value() + bounds.size.width.value()) * scale + tx).ceil() as i32,
+        ((bounds.origin.y.value() + bounds.size.height.value()) * scale + ty).ceil() as i32,
     ]
 }
 
@@ -1565,6 +1568,56 @@ mod tests {
             layer_composite_bounds(&layer, Some(&palette), 2.0),
             [0, 0, 128, 128],
             "无缩放时包围盒只乘 dpr"
+        );
+    }
+
+    #[test]
+    fn the_composite_transform_carries_the_group_translate_in_tx_ty() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, 1.0, LogicalPoint::new(px(24.0), px(-8.0)), rect);
+        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [10.0, 20.0];
+        let words = layer_composite_words(&layer, Some(&palette), [0, 0], 1.0);
+        assert_eq!(
+            &words[16..20],
+            &[24.0, -8.0, 1.0, 1.0],
+            "组平移必须进合成 quad 的 tx/ty（scale=1 时枢轴补偿为 0）"
+        );
+        assert_eq!(
+            layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [24, -8, 88, 56],
+            "合成设备包围盒必须跟随组平移"
+        );
+        let nested = layer_composite_words(&layer, Some(&palette), [16, 32], 1.0);
+        assert_eq!(
+            &nested[16..20],
+            &[24.0, -8.0, 1.0, 1.0],
+            "组平移与父 target 的设备原点无关（平移不是枢轴补偿）"
+        );
+
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) =
+            cache_palette(1.0, 2.0, LogicalPoint::new(px(24.0), px(-8.0)), rect);
+        let mut scaled_layer = cache_layer(
+            scaled_effect,
+            scaled_transform,
+            scaled_clip,
+            bucket(64.0, 0.0),
+        );
+        scaled_layer.pivot = [10.0, 20.0];
+        let words = layer_composite_words(&scaled_layer, Some(&scaled), [8, 16], 2.0);
+        assert_eq!(
+            &words[16..20],
+            &[12.0, -32.0, 2.0, 2.0],
+            "枢轴补偿与组平移必须相加（平移不乘缩放）"
+        );
+        let mut identity = scaled_layer;
+        identity.transform = TransformId::NONE;
+        let words = layer_composite_words(&identity, Some(&scaled), [8, 16], 2.0);
+        assert_eq!(
+            &words[16..20],
+            &[0.0, 0.0, 1.0, 1.0],
+            "无合成槽位必须与未缩放路径逐字节一致"
         );
     }
 
