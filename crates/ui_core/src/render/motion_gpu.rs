@@ -608,8 +608,8 @@ pub(crate) fn sample_scalar(track: &GpuMotionTrack, now_ns: u64) -> f32 {
 pub(crate) fn sample_scale(track: &GpuMotionTrack, now_ns: u64) -> [f32; 2] {
     let progress = curve_progress(track, now_ns);
     [
-        lerp_sample(track.from[0], track.to[0], progress),
-        lerp_sample(track.from[1], track.to[1], progress),
+        lerp_sample(track.from[0], track.to[0], progress).max(0.0),
+        lerp_sample(track.from[1], track.to[1], progress).max(0.0),
     ]
 }
 
@@ -1181,6 +1181,62 @@ mod spring_tests {
                 "CPU 解析解系数必须逐位进 GPU 轨道（三端求值同源）"
             );
         }
+    }
+
+    #[test]
+    fn a_scale_track_clamps_spring_overshoot_to_zero_instead_of_going_negative() {
+        let start = Instant::now();
+        let spring = spring(220.0, 10.0, 1.0);
+        let spec = AnimationSpec::spring(spring);
+        let table = Arc::new(MotionTable::new(
+            vec![MotionTrack {
+                binding: MotionBinding::Scale { slot: 4 },
+                value: MotionValue::ScalePair {
+                    from: [1.0, 1.0],
+                    to: [0.0, 0.0],
+                },
+                start,
+                curve: spec.curve(),
+            }],
+            9,
+        ));
+        let plan = GpuMotionPlan::build(&table, start, &[]).expect("spring 计划");
+        let gpu = plan.tracks()[0];
+        let settle = spring.settle_duration();
+        let mut overshoot_frames = 0usize;
+        for step in 0..=64u32 {
+            let elapsed = settle.mul_f64(f64::from(step) / 64.0);
+            let now = start + elapsed;
+            let cpu = cpu_scale(&table, now);
+            let gpu_value = sample_scale(&gpu, u64::try_from(elapsed.as_nanos()).expect("ns"));
+            assert_eq!(
+                cpu[0].to_bits(),
+                gpu_value[0].to_bits(),
+                "{step}/64 处 CPU 权威与 GPU 轨道求值的 sx 必须逐位相同"
+            );
+            assert_eq!(
+                cpu[1].to_bits(),
+                gpu_value[1].to_bits(),
+                "{step}/64 处 CPU 权威与 GPU 轨道求值的 sy 必须逐位相同"
+            );
+            assert!(
+                gpu_value[0] >= 0.0 && gpu_value[1] >= 0.0,
+                "GPU 轨道求值不得为负 scale：{step}/64 {gpu_value:?}"
+            );
+            if table.tracks()[0].curve.sample(elapsed) > 1.0 {
+                overshoot_frames += 1;
+                assert_eq!(gpu_value, [0.0, 0.0], "越过目标的帧必须收口到 0：{step}/64");
+            }
+        }
+        assert!(
+            overshoot_frames > 0,
+            "前置条件：采样必须覆盖欠阻尼 spring 的过冲段"
+        );
+        assert_eq!(
+            sample_scale(&gpu, u64::try_from(settle.as_nanos()).expect("ns")),
+            [0.0, 0.0],
+            "settle 必须精确落在 0"
+        );
     }
 
     #[test]

@@ -378,6 +378,7 @@ pub const MOTION_MATH_FUNCTIONS: &[&str] = &[
     "motion_round",
     "motion_spring_value",
     "motion_curve_progress",
+    "motion_scale_value",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

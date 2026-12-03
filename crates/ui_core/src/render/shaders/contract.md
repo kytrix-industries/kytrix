@@ -402,8 +402,10 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
   （`motion_elapsed_seconds`），与 CPU 侧逐位同式；`motion_curve_progress` 在 `t = 0` 精确返回 0、
   在 `elapsed >= duration`（settle clamp）精确返回 1，弹簧参数因此 **零初速、可 seek、帧率无关**。
   过冲只出现在欠阻尼的中间段，`motion_lerp` 只在 `t == 1` 返回精确终值，不做 `t > 1` 截断。
-  三端 `motion_lerp` / `motion_round` / `motion_spring_value` / `motion_curve_progress` 由
-  `build.rs` 逐语句比对（`compare_motion_functions`），任一处分叉即构建失败。
+  缩放通道的输出经 `motion_scale_value`（`max(motion_lerp(from, to, progress), 0.0)`）收口：
+  目标低于起点时欠阻尼过冲会让插值越过 0，scale 不得为负，报告、调色板与 layer 变换表都写收口后的值。
+  三端 `motion_lerp` / `motion_round` / `motion_spring_value` / `motion_curve_progress` /
+  `motion_scale_value` 由 `build.rs` 逐语句比对（`compare_motion_functions`），任一处分叉即构建失败。
 * 语义：`motion_eased_progress`（tween：clamp 到 0..1、`ease_out_cubic = 1 - (1 - t)^3`）、
   `motion_curve_progress`（tween 值直通，spring 走解析式）、`motion_lerp`、
   `motion_round`（half away from zero）；平移轨道按整设备像素 `round`，缩放轨道写 `(sx, sy)`，

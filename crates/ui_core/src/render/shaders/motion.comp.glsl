@@ -177,6 +177,10 @@ float motion_round(float value) {
     return value >= 0.0 ? floor(value + 0.5) : ceil(value - 0.5);
 }
 
+float motion_scale_value(float from, float to, float progress) {
+    return max(motion_lerp(from, to, progress), 0.0);
+}
+
 float motion_scalar(GpuMotionTrack track) {
     return motion_lerp(track.from.x, track.to.x, motion_progress(track));
 }
@@ -196,8 +200,8 @@ vec4 motion_track_value(GpuMotionTrack track) {
     }
     if (track.kind == KYTRIX_MOTION_KIND_SCALE || (track.kind == KYTRIX_MOTION_KIND_LAYER_TRANSFORM && track.channel == KYTRIX_MOTION_CHANNEL_SCALE)) {
         return vec4(
-            motion_lerp(track.from.x, track.to.x, progress),
-            motion_lerp(track.from.y, track.to.y, progress),
+            motion_scale_value(track.from.x, track.to.x, progress),
+            motion_scale_value(track.from.y, track.to.y, progress),
             0.0,
             0.0);
     }
@@ -234,8 +238,8 @@ void motion_write_palette() {
                 value.y = motion_round(motion_lerp(track.from.y, track.to.y, progress));
             } else if (track.kind == KYTRIX_MOTION_KIND_SCALE && track.slot == slot) {
                 float progress = motion_progress(track);
-                value.z = motion_lerp(track.from.x, track.to.x, progress);
-                value.w = motion_lerp(track.from.y, track.to.y, progress);
+                value.z = motion_scale_value(track.from.x, track.to.x, progress);
+                value.w = motion_scale_value(track.from.y, track.to.y, progress);
             }
         }
         motion_palette[slot] = value;
@@ -321,8 +325,8 @@ void motion_write_layer_transform() {
                     motion_round(motion_lerp(other.from.y, other.to.y, progress)));
             } else {
                 scale = vec2(
-                    motion_lerp(other.from.x, other.to.x, progress),
-                    motion_lerp(other.from.y, other.to.y, progress));
+                    motion_scale_value(other.from.x, other.to.x, progress),
+                    motion_scale_value(other.from.y, other.to.y, progress));
             }
         }
         vec2 offset = vec2(track.from.w, track.to.w);

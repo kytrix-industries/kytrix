@@ -62,8 +62,8 @@ fn slot_scale_at(slot: &AnimationSlot, now: Instant) -> Option<crate::math::Vec2
     };
     let progress = slot.curve.sample(now.saturating_duration_since(slot.start));
     Some(crate::math::Vec2::new(
-        anim::curve_lerp(from.x, to.x, progress),
-        anim::curve_lerp(from.y, to.y, progress),
+        crate::render::motion::scale_sample(from.x, to.x, progress),
+        crate::render::motion::scale_sample(from.y, to.y, progress),
     ))
 }
 
@@ -794,8 +794,8 @@ fn interpolate(target: AnimationTarget, from: AnimatedFrom, eased: f32) -> Optio
         }
         (AnimationTarget::Scale(to), AnimatedFrom::Scale(from)) => {
             Some(AnimationTarget::Scale(crate::math::Vec2::new(
-                anim::curve_lerp(from.x, to.x, eased),
-                anim::curve_lerp(from.y, to.y, eased),
+                crate::render::motion::scale_sample(from.x, to.x, eased),
+                crate::render::motion::scale_sample(from.y, to.y, eased),
             )))
         }
         (AnimationTarget::Fill(to), AnimatedFrom::Fill(from)) => Some(AnimationTarget::Fill(
@@ -1911,6 +1911,51 @@ mod target_tests {
             tree.chains().palettes().transform_scale(slot.transform),
             target,
             "收敛后层调色板停在终值"
+        );
+    }
+
+    #[test]
+    fn a_spring_scale_toward_zero_never_applies_a_negative_scale() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let group = group_with_child(&mut app);
+        let spring = Spring::new(220.0, 10.0, 1.0).expect("合法 spring");
+        let settle = spring.settle_duration();
+        app.app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(Vec2::ZERO),
+                AnimationSpec::spring(spring),
+            )
+            .expect("spring scale");
+        let steps = 24u32;
+        for step in 1..=steps {
+            app.app_mut().advance_clock(settle / steps);
+            let _ = app.drain().expect("spring frame");
+            let scale = animated_scale(&app, group);
+            assert!(
+                scale.x >= 0.0 && scale.y >= 0.0,
+                "spring 过冲帧不得把负 scale 施加到节点：step={step} {scale:?}"
+            );
+            let tree = app.app().window(window).expect("window").tree();
+            let slot = tree.layer_scale(group).expect("组必须走层合成");
+            let palette = tree.chains().palettes().transform_scale(slot.transform);
+            assert!(
+                palette.x >= 0.0 && palette.y >= 0.0,
+                "层调色板不得携带负 scale：step={step} {palette:?}"
+            );
+        }
+        app.app_mut().advance_clock(settle);
+        let _ = app.drain().expect("settle frame");
+        assert_eq!(
+            animated_scale(&app, group),
+            Vec2::ZERO,
+            "spring 必须精确收敛到 0"
+        );
+        assert!(
+            !app.app().animations_running(window),
+            "settle 之后动画必须结束"
         );
     }
 

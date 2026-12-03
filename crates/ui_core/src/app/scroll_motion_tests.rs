@@ -2212,3 +2212,573 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
     assert_eq!(inner_visual_before, 0.0);
     let _ = sink;
 }
+
+const TRIPLE_OUTER_CONTENT: f32 = 900.0;
+const TRIPLE_OUTER_ROWS: usize = 45;
+const TRIPLE_MIDDLE_LEFT: f32 = 20.0;
+const TRIPLE_MIDDLE_TOP: f32 = 40.0;
+const TRIPLE_MIDDLE_WIDTH: f32 = 200.0;
+const TRIPLE_MIDDLE_HEIGHT: f32 = 120.0;
+const TRIPLE_MIDDLE_CONTENT: f32 = 500.0;
+const TRIPLE_MIDDLE_ROWS: usize = 25;
+const TRIPLE_INNER_LEFT: f32 = 10.0;
+const TRIPLE_INNER_TOP: f32 = 30.0;
+const TRIPLE_INNER_WIDTH: f32 = 150.0;
+const TRIPLE_INNER_HEIGHT: f32 = 60.0;
+const TRIPLE_INNER_CONTENT: f32 = 400.0;
+const TRIPLE_INNER_ROWS: usize = 20;
+const TRIPLE_OUTER_POINT: (f32, f32) = (350.0, 100.0);
+
+struct TripleNestedScene {
+    outer: NodeId,
+    middle: NodeId,
+    inner: NodeId,
+    outer_rows: Vec<NodeId>,
+    middle_rows: Vec<NodeId>,
+    inner_rows: Vec<NodeId>,
+    outer_handle: ScrollHandle,
+}
+
+fn triple_row(app: &mut TestApp, parent: NodeId, index: usize, width: f32, color: Color) -> NodeId {
+    let window = app.window_id();
+    NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(
+            px(0.0),
+            px(index as f32 * ROW_HEIGHT),
+            px(width),
+            px(ROW_HEIGHT - 2.0),
+        ))
+        .paint(PaintSpec {
+            background: color,
+            ..PaintSpec::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            parent,
+        )
+        .expect("triple row")
+}
+
+fn triple_middle_color(index: usize) -> Color {
+    Color::srgb(0.18 + (index % 4) as f32 * 0.06, 0.42, 0.72, 1.0)
+}
+
+fn triple_inner_color(index: usize) -> Color {
+    Color::srgb(0.82, 0.24 + (index % 5) as f32 * 0.08, 0.36, 1.0)
+}
+
+fn mount_triple_nested(app: &mut TestApp) -> TripleNestedScene {
+    let window = app.window_id();
+    let root = app.app().window(window).expect("window").tree().root();
+    let mut outer_style = StyleBuilder::new()
+        .size(px(VIEWPORT_WIDTH), px(VIEWPORT_HEIGHT))
+        .relative()
+        .build();
+    outer_style.clip = Clip::Bounds;
+    let outer = NodeBuilder::boxed()
+        .style(outer_style)
+        .paint(PaintSpec {
+            background: Color::BLACK,
+            ..PaintSpec::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("outer container");
+    let outer_handle = app
+        .app_mut()
+        .make_scroll(window, outer, ScrollConfig::default())
+        .expect("outer scroll");
+    app.app_mut()
+        .set_scroll_content(
+            &outer_handle,
+            LogicalSize::new(px(VIEWPORT_WIDTH), px(TRIPLE_OUTER_CONTENT)),
+        )
+        .expect("outer content");
+    let outer_rows: Vec<NodeId> = (0..TRIPLE_OUTER_ROWS)
+        .map(|index| triple_row(app, outer, index, VIEWPORT_WIDTH, row_color(index)))
+        .collect();
+
+    let mut middle_style = StyleBuilder::new()
+        .absolute()
+        .left(px(TRIPLE_MIDDLE_LEFT))
+        .top(px(TRIPLE_MIDDLE_TOP))
+        .size(px(TRIPLE_MIDDLE_WIDTH), px(TRIPLE_MIDDLE_HEIGHT))
+        .build();
+    middle_style.clip = Clip::Bounds;
+    let middle = NodeBuilder::boxed()
+        .style(middle_style)
+        .paint(PaintSpec {
+            background: Color::srgb(0.1, 0.3, 0.5, 1.0),
+            ..PaintSpec::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            outer,
+        )
+        .expect("middle container");
+    let middle_handle = app
+        .app_mut()
+        .make_scroll(window, middle, ScrollConfig::default())
+        .expect("middle scroll");
+    app.app_mut()
+        .set_scroll_content(
+            &middle_handle,
+            LogicalSize::new(px(TRIPLE_MIDDLE_WIDTH), px(TRIPLE_MIDDLE_CONTENT)),
+        )
+        .expect("middle content");
+    let middle_rows: Vec<NodeId> = (0..TRIPLE_MIDDLE_ROWS)
+        .map(|index| {
+            triple_row(
+                app,
+                middle,
+                index,
+                TRIPLE_MIDDLE_WIDTH,
+                triple_middle_color(index),
+            )
+        })
+        .collect();
+
+    let mut inner_style = StyleBuilder::new()
+        .absolute()
+        .left(px(TRIPLE_INNER_LEFT))
+        .top(px(TRIPLE_INNER_TOP))
+        .size(px(TRIPLE_INNER_WIDTH), px(TRIPLE_INNER_HEIGHT))
+        .build();
+    inner_style.clip = Clip::Bounds;
+    let inner = NodeBuilder::boxed()
+        .style(inner_style)
+        .paint(PaintSpec {
+            background: Color::srgb(0.04, 0.05, 0.08, 1.0),
+            ..PaintSpec::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            middle,
+        )
+        .expect("inner container");
+    let inner_handle = app
+        .app_mut()
+        .make_scroll(window, inner, ScrollConfig::default())
+        .expect("inner scroll");
+    app.app_mut()
+        .set_scroll_content(
+            &inner_handle,
+            LogicalSize::new(px(TRIPLE_INNER_WIDTH), px(TRIPLE_INNER_CONTENT)),
+        )
+        .expect("inner content");
+    let inner_rows: Vec<NodeId> = (0..TRIPLE_INNER_ROWS)
+        .map(|index| {
+            triple_row(
+                app,
+                inner,
+                index,
+                TRIPLE_INNER_WIDTH,
+                triple_inner_color(index),
+            )
+        })
+        .collect();
+
+    for _ in 0..4 {
+        let _ = app.drain().expect("warm frame");
+    }
+    TripleNestedScene {
+        outer,
+        middle,
+        inner,
+        outer_rows,
+        middle_rows,
+        inner_rows,
+        outer_handle,
+    }
+}
+
+fn take_scroll_frame_matching(
+    app: &mut TestApp,
+    sink: &ScrollSink,
+    window: WindowId,
+    slot: u32,
+    predicate: impl Fn([f32; 2]) -> bool,
+) -> crate::render::frame::FramePayload {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen: Vec<[f32; 2]> = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(request) = sink.take_latest() {
+            let offsets = request.payload.scroll().to_vec();
+            if let Some(value) = offsets.get(slot as usize).copied() {
+                seen.push(value);
+                if predicate(value) {
+                    return request.payload;
+                }
+            }
+        }
+        let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    }
+    panic!("合成器必须在 5 秒内发布匹配槽位 {slot} 的滚动载荷（已见 {seen:?}）");
+}
+
+#[test]
+fn a_three_layer_nested_outer_scroll_keeps_inner_viewports_and_matches_the_authority_pixels() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    let scene = mount_triple_nested(&mut app);
+    let window = app.window_id();
+    let outer_slot = slot_of(&app, window, scene.outer);
+    let middle_slot = slot_of(&app, window, scene.middle);
+    let inner_slot = slot_of(&app, window, scene.inner);
+    let hook_calls = Rc::new(Cell::new(0u32));
+    let counted = Rc::clone(&hook_calls);
+    app.app_mut().on_frame(move |_| {
+        counted.set(counted.get() + 1);
+    });
+
+    let outcome = wheel_at(
+        &mut app,
+        LogicalPoint::new(px(TRIPLE_OUTER_POINT.0), px(TRIPLE_OUTER_POINT.1)),
+        WHEEL_LINES,
+    );
+    let hit = outcome.hit.expect("滚轮必须命中外层行").node;
+    assert_eq!(
+        crate::interaction::scroll::scroll_ancestor(
+            app.app().window(window).expect("window").tree(),
+            hit
+        )
+        .map(|(node, _)| node),
+        Some(scene.outer),
+        "前置条件：命中点必须只属于外层滚动容器"
+    );
+    assert_eq!(offset_of(&app, window, scene.outer), OUTER_TARGET);
+    assert_eq!(offset_of(&app, window, scene.middle), 0.0);
+    assert_eq!(offset_of(&app, window, scene.inner), 0.0);
+    assert_eq!(
+        handoffs(&app, window),
+        1,
+        "外层滚动容器含三层嵌套时仍必须交棒"
+    );
+    app.app_mut().run_frame_hook();
+    let hook_before = hook_calls.get();
+    let handoff = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(handoff, FrameOutcome::Committed(_)),
+        "外层交棒帧必须提交：{handoff:?}"
+    );
+    let frames_at_handoff = sink.frames();
+    let mut baseline_full = None;
+    assert!(
+        wait_until(|| {
+            baseline_full = sink.take_full();
+            baseline_full.is_some()
+        }),
+        "合成器必须发布带 chunk 的首帧载荷"
+    );
+    let baseline_full = baseline_full.expect("首帧带 chunk 的载荷");
+    assert!(
+        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        "合成线程必须自出外层滚动帧（{} -> {}）",
+        frames_at_handoff,
+        sink.frames()
+    );
+    let mid = take_scroll_frame_matching(&mut app, &sink, window, outer_slot, |value| {
+        value[1] <= -2.0 && value[1] >= -(OUTER_TARGET - 2.0)
+    });
+    let mid_offsets = mid.scroll().to_vec();
+    let mid_clips = mid.scroll_clip().to_vec();
+    let delta = -mid_offsets[outer_slot as usize][1];
+    assert!(
+        delta > 2.0 && delta < OUTER_TARGET - 2.0,
+        "中段偏移 {delta}"
+    );
+    assert_eq!(
+        mid_clips[outer_slot as usize],
+        [0, 0, VIEWPORT_WIDTH as i32, VIEWPORT_HEIGHT as i32],
+        "外层裁剪区不得随自身滚动移动"
+    );
+    assert_eq!(
+        mid_offsets[middle_slot as usize][1], mid_offsets[outer_slot as usize][1],
+        "中层槽位的载荷平移必须等于外层累计位移（一次）：中层 {:?} 外层 {:?}",
+        mid_offsets[middle_slot as usize], mid_offsets[outer_slot as usize]
+    );
+    assert_eq!(
+        mid_offsets[inner_slot as usize][1], mid_offsets[outer_slot as usize][1],
+        "内层槽位的载荷平移必须等于外层累计位移（一次）：内层 {:?} 外层 {:?}",
+        mid_offsets[inner_slot as usize], mid_offsets[outer_slot as usize]
+    );
+    let expected_middle = [
+        TRIPLE_MIDDLE_LEFT as i32,
+        (TRIPLE_MIDDLE_TOP - delta).round().max(0.0) as i32,
+        (TRIPLE_MIDDLE_LEFT + TRIPLE_MIDDLE_WIDTH) as i32,
+        (TRIPLE_MIDDLE_TOP + TRIPLE_MIDDLE_HEIGHT - delta).round() as i32,
+    ];
+    assert_eq!(
+        mid_clips[middle_slot as usize], expected_middle,
+        "中层视口不得漂移：裁剪区 = 外层视口 ∩（中层视口 − {delta}）（实际 {:?}）",
+        mid_clips[middle_slot as usize]
+    );
+    let expected_inner = [
+        (TRIPLE_MIDDLE_LEFT + TRIPLE_INNER_LEFT) as i32,
+        (TRIPLE_MIDDLE_TOP + TRIPLE_INNER_TOP - delta)
+            .round()
+            .max(0.0) as i32,
+        (TRIPLE_MIDDLE_LEFT + TRIPLE_INNER_LEFT + TRIPLE_INNER_WIDTH) as i32,
+        (TRIPLE_MIDDLE_TOP + TRIPLE_INNER_TOP + TRIPLE_INNER_HEIGHT - delta).round() as i32,
+    ];
+    assert_eq!(
+        mid_clips[inner_slot as usize], expected_inner,
+        "内层视口不得漂移：裁剪区 = 外层 ∩ 中层 ∩（内层视口 − {delta}）（实际 {:?}）",
+        mid_clips[inner_slot as usize]
+    );
+    let (surface, _scale) = sink.surface();
+    drop(mid);
+
+    for _ in 0..8 {
+        let outcome = app.app_mut().frame(window).expect("window").expect("frame");
+        assert!(
+            matches!(outcome, FrameOutcome::Idle),
+            "外层交棒期间 UI 泵必须空闲（三层嵌套后代不得触发整帧重绘）：{outcome:?}"
+        );
+    }
+    app.app_mut().run_frame_hook();
+    assert_eq!(
+        hook_calls.get(),
+        hook_before,
+        "外层交棒期间不得触发 UI 帧 hook"
+    );
+
+    pump_until_done(window, outer_slot);
+    let final_payload = take_scroll_frame_matching(&mut app, &sink, window, outer_slot, |value| {
+        value == [0.0, -OUTER_TARGET]
+    });
+    let final_offsets = final_payload.scroll().to_vec();
+    let final_clips = final_payload.scroll_clip().to_vec();
+    assert_eq!(
+        final_offsets[outer_slot as usize],
+        [0.0, -OUTER_TARGET],
+        "最后一帧滚动载荷必须精确落在外层目标偏移"
+    );
+    assert_eq!(
+        final_offsets[middle_slot as usize],
+        [0.0, -OUTER_TARGET],
+        "最后一帧中层槽位的累计位移必须正好等于外层目标偏移（只施加一次）"
+    );
+    assert_eq!(
+        final_offsets[inner_slot as usize],
+        [0.0, -OUTER_TARGET],
+        "最后一帧内层槽位的累计位移必须正好等于外层目标偏移（只施加一次）"
+    );
+    assert_eq!(
+        final_clips[middle_slot as usize],
+        [
+            TRIPLE_MIDDLE_LEFT as i32,
+            (TRIPLE_MIDDLE_TOP - OUTER_TARGET).round().max(0.0) as i32,
+            (TRIPLE_MIDDLE_LEFT + TRIPLE_MIDDLE_WIDTH) as i32,
+            (TRIPLE_MIDDLE_TOP + TRIPLE_MIDDLE_HEIGHT - OUTER_TARGET)
+                .round()
+                .min(VIEWPORT_HEIGHT) as i32,
+        ],
+        "收敛帧的中层裁剪区 = 外层视口 ∩（中层视口 − 目标偏移）"
+    );
+    assert_eq!(
+        final_clips[inner_slot as usize],
+        [
+            (TRIPLE_MIDDLE_LEFT + TRIPLE_INNER_LEFT) as i32,
+            (TRIPLE_MIDDLE_TOP + TRIPLE_INNER_TOP - OUTER_TARGET)
+                .round()
+                .max(0.0) as i32,
+            (TRIPLE_MIDDLE_LEFT + TRIPLE_INNER_LEFT + TRIPLE_INNER_WIDTH) as i32,
+            (TRIPLE_MIDDLE_TOP + TRIPLE_INNER_TOP + TRIPLE_INNER_HEIGHT - OUTER_TARGET)
+                .round()
+                .min(VIEWPORT_HEIGHT) as i32,
+        ],
+        "收敛帧的内层裁剪区 = 外层 ∩ 中层 ∩（内层视口 − 目标偏移）"
+    );
+
+    let mut converged = false;
+    for _ in 0..8 {
+        if matches!(
+            app.app_mut().frame(window).expect("window").expect("frame"),
+            FrameOutcome::Committed(_)
+        ) {
+            converged = true;
+            break;
+        }
+    }
+    assert!(converged, "收敛帧必须提交");
+    assert_eq!(handoffs(&app, window), 0, "收敛之后不得再留交棒");
+    assert_eq!(
+        offset_of(&app, window, scene.outer),
+        OUTER_TARGET,
+        "收敛必须精确落到外层目标偏移"
+    );
+    assert_eq!(offset_of(&app, window, scene.middle), 0.0);
+    assert_eq!(offset_of(&app, window, scene.inner), 0.0);
+
+    let slots = app
+        .app()
+        .window(window)
+        .expect("window")
+        .scroll_slots()
+        .to_vec();
+    let (authoritative_offsets, clips) = crate::test_support::pixels::painted_scroll_payload(
+        &slots,
+        app.app()
+            .window(window)
+            .expect("window")
+            .device_pixel_ratio(),
+    );
+    assert_eq!(
+        clips[middle_slot as usize], final_clips[middle_slot as usize],
+        "收敛重绘后的中层裁剪区必须与交棒最后一帧一致（中层视口不漂移）"
+    );
+    assert_eq!(
+        clips[inner_slot as usize], final_clips[inner_slot as usize],
+        "收敛重绘后的内层裁剪区必须与交棒最后一帧一致（内层视口不漂移）"
+    );
+    assert_eq!(
+        authoritative_offsets[outer_slot as usize],
+        [0.0, -OUTER_TARGET],
+        "重绘后外层槽位自身平移仍是绝对偏移（chunk 字节不含自身偏移）"
+    );
+    assert_eq!(
+        authoritative_offsets[middle_slot as usize],
+        [0.0, 0.0],
+        "重绘后中层槽位不得再有累计位移（字节已按外层目标偏移烘焙）"
+    );
+    assert_eq!(
+        authoritative_offsets[inner_slot as usize],
+        [0.0, 0.0],
+        "重绘后内层槽位不得再有累计位移（字节已按外层目标偏移烘焙）"
+    );
+
+    let mut final_frame = final_payload;
+    final_frame.absorb(baseline_full.payload);
+    let compositor_pixels =
+        crate::test_support::pixels::render_payload(app.app(), surface, &final_frame)
+            .expect("render final triple nested outer scroll frame");
+
+    let mut reference = scroller_app();
+    let reference_scene = mount_triple_nested(&mut reference);
+    let reference_window = reference.window_id();
+    reference
+        .app_mut()
+        .scroll_to(
+            &reference_scene.outer_handle,
+            LogicalPoint::new(px(0.0), px(OUTER_TARGET)),
+        )
+        .expect("reference outer scroll");
+    let _ = reference.drain().expect("reference converged frame");
+    let authoritative_pixels = {
+        let view = reference.app().window(reference_window).expect("window");
+        let reference_slots = view.scroll_slots().to_vec();
+        let scale = view.device_pixel_ratio();
+        crate::test_support::pixels::render_offscreen_painted(
+            reference.app(),
+            view,
+            surface,
+            scale,
+            &reference_slots,
+        )
+        .expect("render converged authoritative frame")
+    };
+    let diff =
+        crate::test_support::pixels::compare_pixels(&compositor_pixels, &authoritative_pixels, &[]);
+    assert_eq!(
+        diff.span, 0,
+        "三层嵌套外层交棒的终帧与收敛后 UI 权威重绘必须逐像素一致（Δ={} @ {:?}）",
+        diff.span, diff.at
+    );
+    let inner_pixel = crate::test_support::pixels::pixel(&compositor_pixels, 100, 20);
+    let outer_pixel = crate::test_support::pixels::pixel(&compositor_pixels, 350, 20);
+    assert!(
+        inner_pixel[0] > inner_pixel[2],
+        "内层行是红色主导，终帧必须真的画出内层内容：{inner_pixel:?}"
+    );
+    assert_ne!(
+        inner_pixel, outer_pixel,
+        "内层与外层的内容必须不同（0 diff 不得来自空白整帧）"
+    );
+
+    let outer_visual_row = ((TRIPLE_OUTER_POINT.1 + OUTER_TARGET) / ROW_HEIGHT).floor() as usize;
+    let outer_layout_row = (TRIPLE_OUTER_POINT.1 / ROW_HEIGHT).floor() as usize;
+    assert_ne!(
+        outer_visual_row, outer_layout_row,
+        "前置条件：外层视觉行号必须与布局行号不同"
+    );
+    let outer_hit = app
+        .probe()
+        .hit(LogicalPoint::new(
+            px(TRIPLE_OUTER_POINT.0),
+            px(TRIPLE_OUTER_POINT.1),
+        ))
+        .expect("外层视口内的点必须命中")
+        .node;
+    assert_eq!(
+        outer_hit, scene.outer_rows[outer_visual_row],
+        "外层滚动后点击必须命中视觉行 {outer_visual_row}（布局行 {outer_layout_row}）"
+    );
+
+    let middle_visual_top = TRIPLE_MIDDLE_TOP - OUTER_TARGET;
+    let middle_point = LogicalPoint::new(px(200.0), px(50.0));
+    let middle_content_y = 50.0 - middle_visual_top;
+    let middle_row = (middle_content_y / ROW_HEIGHT).floor() as usize;
+    assert!(
+        middle_content_y % ROW_HEIGHT < ROW_HEIGHT - 2.0,
+        "前置条件：中层命中点必须落在行矩形内"
+    );
+    let middle_hit = app
+        .probe()
+        .hit(middle_point)
+        .expect("中层视口内的点必须命中")
+        .node;
+    assert_eq!(
+        middle_hit, scene.middle_rows[middle_row],
+        "外层滚动后中层内容必须命中中层视觉行 {middle_row}（中层偏移 0，视口随外层上移）"
+    );
+
+    let inner_visual_top = TRIPLE_MIDDLE_TOP + TRIPLE_INNER_TOP - OUTER_TARGET;
+    let inner_point = LogicalPoint::new(px(100.0), px(20.0));
+    let inner_content_y = 20.0 - inner_visual_top;
+    let inner_row = (inner_content_y / ROW_HEIGHT).floor() as usize;
+    assert!(
+        inner_content_y % ROW_HEIGHT < ROW_HEIGHT - 2.0,
+        "前置条件：内层命中点必须落在行矩形内"
+    );
+    let inner_hit = app
+        .probe()
+        .hit(inner_point)
+        .expect("内层视口内的点必须命中")
+        .node;
+    assert_eq!(
+        inner_hit, scene.inner_rows[inner_row],
+        "外层滚动后内层内容必须命中内层视觉行 {inner_row}（内层偏移 0，视口随外层上移）"
+    );
+
+    let below_inner = LogicalPoint::new(px(100.0), px(50.0));
+    let below_content_y = 50.0 - middle_visual_top;
+    let below_row = (below_content_y / ROW_HEIGHT).floor() as usize;
+    let below_hit = app
+        .probe()
+        .hit(below_inner)
+        .expect("内层视口之外、中层视口之内的点必须命中")
+        .node;
+    assert_eq!(
+        below_hit, scene.middle_rows[below_row],
+        "内层视口之外不得命中原内层行，必须落到中层视觉行 {below_row}"
+    );
+
+    let outside_middle = LogicalPoint::new(px(TRIPLE_OUTER_POINT.0), px(20.0));
+    let outside_row = ((20.0 + OUTER_TARGET) / ROW_HEIGHT).floor() as usize;
+    let outside_hit = app.probe().hit(outside_middle).map(|hit| hit.node);
+    assert!(
+        outside_hit.is_none_or(
+            |node| !scene.middle_rows.contains(&node) && !scene.inner_rows.contains(&node)
+        ),
+        "中层/内层视口之外不得命中其行"
+    );
+    assert_eq!(
+        outside_hit,
+        Some(scene.outer_rows[outside_row]),
+        "中层/内层视口之外必须落到外层视觉行 {outside_row}"
+    );
+}

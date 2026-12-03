@@ -5955,6 +5955,79 @@ fn gpu_spring_translate_and_scale_match_the_cpu_authority() {
 }
 
 #[test]
+fn gpu_spring_scale_overshoot_reports_and_draws_zero_instead_of_a_negative_scale() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((48, 48)) else {
+        return;
+    };
+    let mut encoder = InstanceEncoder::new();
+    let (palette, slot) = motion_translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+    let buffer = encoder.buffer();
+    let start = std::time::Instant::now();
+    let spec = crate::interaction::AnimationSpec::spring(
+        crate::interaction::Spring::new(220.0, 10.0, 1.0).expect("合法 spring"),
+    );
+    let settle = spec.duration();
+    let table = spring_motion_table(
+        crate::render::motion::MotionBinding::Scale { slot },
+        crate::render::motion::MotionValue::ScalePair {
+            from: [1.0, 1.0],
+            to: [0.0, 0.0],
+        },
+        spec,
+        start,
+        60,
+    );
+    let mut overshoot_frames = 0usize;
+    for step in 0..=64u32 {
+        let elapsed = settle.mul_f64(f64::from(step) / 64.0);
+        let now = start + elapsed;
+        let motion = motion_frame_at(
+            std::sync::Arc::clone(&table),
+            60,
+            u64::from(step) + 1,
+            now,
+            start,
+        );
+        let image = renderer
+            .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
+            .expect("spring scale overshoot snapshot");
+        let report = renderer.take_motion_report().expect("motion report");
+        let evaluation = table.evaluate(now);
+        let cpu = evaluation.scale_for(slot).expect("cpu scale");
+        let gpu = report.scale_for(slot).expect("gpu scale");
+        assert!(
+            cpu[0] >= 0.0 && cpu[1] >= 0.0,
+            "CPU 权威不得求值出负 scale：step={step} {cpu:?}"
+        );
+        assert!(
+            gpu[0] >= 0.0 && gpu[1] >= 0.0,
+            "GPU 报告不得出现负 scale（过冲必须收口到 0）：step={step} {gpu:?}"
+        );
+        assert_report_matches(cpu[0], Some(gpu[0]), 1e-4, "spring overshoot scale sx");
+        assert_report_matches(cpu[1], Some(gpu[1]), 1e-4, "spring overshoot scale sy");
+        let patched = palette
+            .with_motion(&evaluation, 300 + step)
+            .expect("patched");
+        let reference = renderer
+            .render_snapshot(buffer, Some(patched), None)
+            .expect("authority snapshot");
+        assert_eq!(
+            image.rgba8, reference.rgba8,
+            "缩放过冲收口帧的 GPU 调色板与 CPU 权威调色板必须 0 diff（step={step}）"
+        );
+        if table.tracks()[0].curve.sample(elapsed) > 1.0 {
+            overshoot_frames += 1;
+            assert_eq!(gpu, [0.0, 0.0], "越过目标的帧必须精确报告 0（step={step}）");
+        }
+    }
+    assert!(
+        overshoot_frames > 0,
+        "前置条件：采样必须覆盖欠阻尼 spring 的过冲段"
+    );
+}
+
+#[test]
 fn gpu_spring_opacity_matches_the_cpu_authority() {
     use crate::{
         paint::scene::ChunkStore,

@@ -104,7 +104,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 51] = [
+const CONTRACT_ANCHORS: [&str; 52] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -156,6 +156,7 @@ const CONTRACT_ANCHORS: [&str; 51] = [
     "motion_spring_value",
     "KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED",
     "settle clamp",
+    "motion_scale_value",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 35] = [
@@ -948,8 +949,8 @@ fn validate_math_equivalence(shader_dir: &Path) {
     if let Err(mismatch) = compare_motion_functions(&motion_hlsl, &[&motion_metal, &motion_glsl]) {
         panic!(
             "\nui_core: 三套 motion shader 的曲线函数体不一致（spring/tween 同构）{mismatch}\n  \
-             修复: motion_lerp / motion_round / motion_spring_value / motion_curve_progress \
-             必须逐语句等价（语言拼写差异之外不得分叉）\n  \
+             修复: motion_lerp / motion_round / motion_spring_value / motion_curve_progress / \
+             motion_scale_value 必须逐语句等价（语言拼写差异之外不得分叉）\n  \
              契约: src/render/shaders/contract.md §GPU 动画求值\n"
         );
     }

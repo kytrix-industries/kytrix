@@ -438,7 +438,7 @@ impl WindowComposer {
             self.layers.clear();
             self.layers.extend(layers.iter().cloned());
             self.patched_layers = None;
-            self.layers_snapshot = Some(std::sync::Arc::from(self.layers.as_slice()));
+            self.layers_snapshot = Some(std::sync::Arc::clone(layers));
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();

@@ -65,6 +65,10 @@ pub(crate) enum MotionSample {
     ScalePair([f32; 2]),
 }
 
+pub(crate) fn scale_sample(from: f32, to: f32, progress: f32) -> f32 {
+    anim::curve_lerp(from, to, progress).max(0.0)
+}
+
 impl MotionValue {
     fn sample(self, progress: f32) -> MotionSample {
         match self {
@@ -74,8 +78,8 @@ impl MotionValue {
                 anim::curve_lerp(from[1], to[1], progress).round(),
             ]),
             Self::ScalePair { from, to } => MotionSample::ScalePair([
-                anim::curve_lerp(from[0], to[0], progress),
-                anim::curve_lerp(from[1], to[1], progress),
+                scale_sample(from[0], to[0], progress),
+                scale_sample(from[1], to[1], progress),
             ]),
         }
     }
@@ -624,6 +628,46 @@ mod tests {
         assert_eq!(quarter.values.len(), 0, "缩放轨道不得写 α 报告值");
         assert!(quarter.active);
         assert!(table.finished_at(start + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_scale_track_clamps_spring_overshoot_to_zero_instead_of_going_negative() {
+        let start = Instant::now();
+        let spring = crate::interaction::Spring::new(220.0, 10.0, 1.0).expect("合法 spring");
+        let table = MotionTable::new(
+            vec![MotionTrack {
+                binding: MotionBinding::Scale { slot: 5 },
+                value: MotionValue::ScalePair {
+                    from: [1.0, 1.0],
+                    to: [0.0, 0.0],
+                },
+                start,
+                curve: crate::interaction::AnimationSpec::spring(spring).curve(),
+            }],
+            1,
+        );
+        let settle = spring.settle_duration();
+        let mut peak_progress = 0.0f32;
+        let mut elapsed = 0u64;
+        while elapsed <= settle.as_micros() as u64 {
+            let now = start + Duration::from_micros(elapsed);
+            let scale = table.evaluate(now).scale_for(5).expect("scale 槽位");
+            assert!(
+                scale[0] >= 0.0 && scale[1] >= 0.0,
+                "过冲不得采样出负 scale：t={elapsed}µs {scale:?}"
+            );
+            peak_progress = peak_progress.max(table.tracks()[0].curve.sample(now - start));
+            elapsed += 250;
+        }
+        assert!(
+            peak_progress > 1.0,
+            "前置条件：欠阻尼 spring 必须越过目标（progress 峰值 {peak_progress}）"
+        );
+        assert_eq!(
+            table.evaluate(start + settle).scale_for(5),
+            Some([0.0, 0.0]),
+            "settle 必须精确落在 0（进度收口到 1）"
+        );
     }
 
     #[test]
