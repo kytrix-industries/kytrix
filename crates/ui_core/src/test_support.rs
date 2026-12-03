@@ -7,6 +7,8 @@ pub mod gallery;
 pub mod gui_smoke;
 #[cfg(test)]
 pub(crate) mod layer_alpha;
+#[cfg(test)]
+pub(crate) mod layer_content;
 pub mod pixels;
 pub mod probe;
 pub mod record;

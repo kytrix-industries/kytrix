@@ -15,6 +15,8 @@ pub(crate) use cache::{
     CACHE_GROUP_BUDGET_BYTES, CacheFrameStats, CacheKey, CachedGroup, PoolMemoryReport, mix_hash,
     scale_bucket, seed_hash,
 };
+#[cfg(test)]
+pub(crate) use plan::LAYER_POOL_BUDGET_BYTES;
 pub(crate) use plan::{
     DrawScope, DrawView, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerContentKey,
     LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
