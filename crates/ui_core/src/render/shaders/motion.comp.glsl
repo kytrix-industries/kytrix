@@ -194,6 +194,13 @@ vec4 motion_track_value(GpuMotionTrack track) {
             0.0,
             0.0);
     }
+    if (track.kind == KYTRIX_MOTION_KIND_SCALE || (track.kind == KYTRIX_MOTION_KIND_LAYER_TRANSFORM && track.channel == KYTRIX_MOTION_CHANNEL_SCALE)) {
+        return vec4(
+            motion_lerp(track.from.x, track.to.x, progress),
+            motion_lerp(track.from.y, track.to.y, progress),
+            0.0,
+            0.0);
+    }
     return vec4(motion_lerp(track.from.x, track.to.x, progress), 0.0, 0.0, 0.0);
 }
 
@@ -226,9 +233,9 @@ void motion_write_palette() {
                 value.x = motion_round(motion_lerp(track.from.x, track.to.x, progress));
                 value.y = motion_round(motion_lerp(track.from.y, track.to.y, progress));
             } else if (track.kind == KYTRIX_MOTION_KIND_SCALE && track.slot == slot) {
-                float scale = motion_scalar(track);
-                value.z = scale;
-                value.w = scale;
+                float progress = motion_progress(track);
+                value.z = motion_lerp(track.from.x, track.to.x, progress);
+                value.w = motion_lerp(track.from.y, track.to.y, progress);
             }
         }
         motion_palette[slot] = value;
@@ -301,7 +308,7 @@ void motion_write_layer_transform() {
         }
         vec4 base = base_palette[track.slot];
         vec2 translation = vec2(base.x, base.y);
-        float scale = base.z;
+        vec2 scale = vec2(base.z, base.w);
         for (uint other_index = 0u; other_index < root.track_count; ++other_index) {
             GpuMotionTrack other = motion_tracks[other_index];
             if (other.kind != KYTRIX_MOTION_KIND_LAYER_TRANSFORM || other.slot != track.slot) {
@@ -313,15 +320,17 @@ void motion_write_layer_transform() {
                     motion_round(motion_lerp(other.from.x, other.to.x, progress)),
                     motion_round(motion_lerp(other.from.y, other.to.y, progress)));
             } else {
-                scale = motion_lerp(other.from.x, other.to.x, progress);
+                scale = vec2(
+                    motion_lerp(other.from.x, other.to.x, progress),
+                    motion_lerp(other.from.y, other.to.y, progress));
             }
         }
         vec2 offset = vec2(track.from.w, track.to.w);
         motion_layer_transform[track.slot] = vec4(
-            offset.x * (1.0 - scale) + translation.x,
-            offset.y * (1.0 - scale) + translation.y,
-            scale,
-            scale);
+            offset.x * (1.0 - scale.x) + translation.x,
+            offset.y * (1.0 - scale.y) + translation.y,
+            scale.x,
+            scale.y);
     }
 }
 

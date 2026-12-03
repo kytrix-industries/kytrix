@@ -5467,9 +5467,9 @@ fn fade_scale_open_composites_the_panel_instead_of_baking_the_scale() {
     );
     let early_layer = popup_layer(&app, center);
     assert!(
-        (early_layer.scale - early).abs() < 1e-5,
+        ((early_layer.scale.x - early).abs() < 1e-5 && (early_layer.scale.y - early).abs() < 1e-5),
         "合成槽位必须写入 popup scale：{} vs {early}",
-        early_layer.scale
+        early_layer.scale.x
     );
     assert!(early_layer.content > 0, "合成层必须包含内容 chunk");
     let first = painted_quad(&app, child);
@@ -5513,9 +5513,9 @@ fn fade_scale_open_composites_the_panel_instead_of_baking_the_scale() {
     );
     let mid_layer = popup_layer(&app, center);
     assert!(
-        (mid_layer.scale - mid).abs() < 1e-5,
+        ((mid_layer.scale.x - mid).abs() < 1e-5 && (mid_layer.scale.y - mid).abs() < 1e-5),
         "中段帧必须只改合成槽位缩放：{} vs {mid}",
-        mid_layer.scale
+        mid_layer.scale.x
     );
     assert_eq!(
         mid_layer.pivot, early_layer.pivot,
@@ -5549,7 +5549,7 @@ fn fade_scale_open_composites_the_panel_instead_of_baking_the_scale() {
         "动画结束后绘制回到稳定 rect"
     );
     assert_eq!(
-        popup_layer(&app, center).scale,
+        popup_layer(&app, center).scale.x,
         1.0,
         "动画结束后合成槽位必须回到恒等缩放"
     );
@@ -5581,9 +5581,9 @@ fn fade_scale_close_reverses_the_scale_and_keeps_damage_local() {
     assert!(scale > 0.98 && scale < 1.0, "关闭必须 1→0.98 反向：{scale}");
     let layer = popup_layer(&app, center);
     assert!(
-        (layer.scale - scale).abs() < 1e-5,
+        ((layer.scale.x - scale).abs() < 1e-5 && (layer.scale.y - scale).abs() < 1e-5),
         "关闭帧合成槽位必须承接反向缩放：{} vs {scale}",
-        layer.scale
+        layer.scale.x
     );
     let quad = painted_quad(&app, child);
     assert_rect_close(quad, settled);
@@ -5620,7 +5620,7 @@ fn fade_scale_composites_the_same_logical_geometry_at_dpr_one_and_two() {
         assert_rect_close(quad, settled);
         let layer = popup_layer(&app, rect_center(settled));
         assert!(
-            (layer.scale - scale).abs() < 1e-5,
+            ((layer.scale.x - scale).abs() < 1e-5 && (layer.scale.y - scale).abs() < 1e-5),
             "DPR {factor} 的层合成缩放必须等于逻辑 paint scale"
         );
         let bucket = 64.0 * factor;
@@ -5906,7 +5906,7 @@ fn fade_scale_composites_canvas_content_about_the_popup_center() {
     );
     let layer = popup_layer(&app, center);
     assert!(
-        (layer.scale - scale).abs() < 1e-5,
+        ((layer.scale.x - scale).abs() < 1e-5 && (layer.scale.y - scale).abs() < 1e-5),
         "Canvas 内容也必须随 popup 合成层缩放"
     );
     assert!(layer.content > 0, "合成层必须包含 canvas chunk");
@@ -5990,7 +5990,7 @@ fn fade_scale_composites_the_shadow_with_the_panel() {
     );
     let layer = popup_layer(&app, pivot);
     assert!(
-        (layer.scale - scale).abs() < 1e-5,
+        ((layer.scale.x - scale).abs() < 1e-5 && (layer.scale.y - scale).abs() < 1e-5),
         "阴影所在的 popup 内容必须随合成层整体缩放"
     );
     let child = popup_painted_child(&app, id);
@@ -6046,7 +6046,9 @@ fn fade_scale_composites_the_shadow_with_the_panel() {
         "scale 必须继续收敛"
     );
     let layer = popup_layer(&app, pivot);
-    assert!((layer.scale - later_scale).abs() < 1e-5);
+    assert!(
+        ((layer.scale.x - later_scale).abs() < 1e-5 && (layer.scale.y - later_scale).abs() < 1e-5)
+    );
     let recorded = app
         .rendered()
         .expect("rendered frame")
@@ -6217,7 +6219,7 @@ fn fade_scale_scales_glyph_runs_and_images_in_animation_frames() {
     assert_rect_close(image.1, image_node.1);
     let layer = popup_layer(&app, pivot);
     assert!(
-        (layer.scale - scale).abs() < 1e-5,
+        ((layer.scale.x - scale).abs() < 1e-5 && (layer.scale.y - scale).abs() < 1e-5),
         "GlyphRun/Image 内容必须随 popup 合成层缩放（不逐图元烘焙）"
     );
 
@@ -6238,7 +6240,7 @@ fn fade_scale_scales_glyph_runs_and_images_in_animation_frames() {
     let later = popup_snapshot(&app, id).paint_scale;
     assert!(later > scale && later < 1.0);
     assert!(
-        (popup_layer(&app, pivot).scale - later).abs() < 1e-5,
+        (popup_layer(&app, pivot).scale.x - later).abs() < 1e-5,
         "后续帧必须只改合成槽位缩放"
     );
     let rendered = app.rendered().expect("scaled frame");

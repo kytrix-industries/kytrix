@@ -39,7 +39,7 @@ use crate::{
         Axis, LayoutOverride, LayoutReport, MeasureFn,
         hit_test::{HitResult, HitShape},
     },
-    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, Vec2},
     node::{
         dependency::ReadCtx,
         dirty::{DirtyFlags, DirtySet},
@@ -766,7 +766,7 @@ pub(crate) struct LayerScale {
 }
 
 impl LayerScale {
-    pub(crate) fn composite_box(self, scale: f32, translate: LogicalPoint) -> LogicalRect {
+    pub(crate) fn composite_box(self, scale: Vec2, translate: LogicalPoint) -> LogicalRect {
         self.bounds
             .scaled_about(self.pivot, scale)
             .translate(translate)
@@ -1101,10 +1101,10 @@ impl NodeTree {
         animation::set_translate(self, node, translate)
     }
     #[must_use]
-    pub(crate) fn animated_scale_at(&self, index: usize) -> f32 {
+    pub(crate) fn animated_scale_at(&self, index: usize) -> Vec2 {
         animation::scale_at(self, index)
     }
-    pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: f32) -> bool {
+    pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: Vec2) -> bool {
         animation::set_scale(self, node, scale)
     }
     #[must_use]
@@ -1425,10 +1425,10 @@ impl NodeTree {
             let translate = self.animated_translate_at(node.index() as usize);
             let scale = self.animated_scale_at(node.index() as usize);
             let translated = content.translate(translate);
-            if scale == 1.0 {
+            if scale == Vec2::ONE {
                 translated
             } else {
-                LogicalRect::from_origin_size(translated.origin, translated.size * scale)
+                LogicalRect::from_origin_size(translated.origin, translated.size.scaled_axes(scale))
             }
         };
         Some(visual.rect(content))

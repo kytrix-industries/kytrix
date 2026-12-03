@@ -4927,7 +4927,10 @@ fn gpu_motion_scale_palette_matches_the_cpu_authoritative_palette() {
     let start = std::time::Instant::now();
     let table = motion_table(
         crate::render::motion::MotionBinding::Scale { slot },
-        crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+        crate::render::motion::MotionValue::ScalePair {
+            from: [1.0, 1.0],
+            to: [1.5, 2.5],
+        },
         start,
         13,
     );
@@ -4944,9 +4947,9 @@ fn gpu_motion_scale_palette_matches_the_cpu_authoritative_palette() {
         .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
         .expect("motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
-    assert_eq!(report.scale_for(slot), Some(1.5));
+    assert_eq!(report.scale_for(slot), Some([1.25, 1.75]));
     let mut evaluation = crate::render::motion::MotionEvaluation::default();
-    evaluation.scales.push((slot, 1.5));
+    evaluation.scales.push((slot, [1.25, 1.75]));
     let patched = palette
         .with_motion(&evaluation, 79)
         .expect("patched palette");
@@ -5484,7 +5487,7 @@ fn layer_transform_palette(
             transform: Some(TransformNode {
                 parent: TransformId::NONE,
                 translate: base,
-                scale,
+                scale: crate::math::Vec2::splat(scale),
                 base: LogicalPoint::ZERO,
             }),
             clip: Some(ClipNode {
@@ -5622,7 +5625,10 @@ fn a_layer_group_scale_animation_composites_through_the_gpu_layer_transform_tabl
     let table = std::sync::Arc::new(crate::render::motion::MotionTable::new(
         vec![crate::render::motion::MotionTrack {
             binding: crate::render::motion::MotionBinding::LayerScale { slot },
-            value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+            value: crate::render::motion::MotionValue::ScalePair {
+                from: [1.0, 1.0],
+                to: [1.5, 2.5],
+            },
             start,
             curve: crate::interaction::MotionCurve::Tween {
                 duration: std::time::Duration::from_millis(400),
@@ -5648,10 +5654,14 @@ fn a_layer_group_scale_animation_composites_through_the_gpu_layer_transform_tabl
         )
         .expect("layer scale motion snapshot");
     let report = renderer.take_motion_report().expect("motion report");
-    assert_eq!(report.scale_for(slot), Some(1.5), "半程曲线值");
+    assert_eq!(
+        report.scale_for(slot),
+        Some([1.25, 1.75]),
+        "半程曲线值必须逐轴"
+    );
     assert!(!report.done, "半程不得报告完成");
     let mut evaluation = crate::render::motion::MotionEvaluation::default();
-    evaluation.scales.push((slot, 1.5));
+    evaluation.scales.push((slot, [1.25, 1.75]));
     let patched = palette
         .with_motion(&evaluation, 78)
         .expect("patched palette");
@@ -5720,7 +5730,10 @@ fn a_layer_alpha_and_transform_animation_combine_through_the_gpu_tables() {
             },
             crate::render::motion::MotionTrack {
                 binding: crate::render::motion::MotionBinding::LayerScale { slot },
-                value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+                value: crate::render::motion::MotionValue::ScalePair {
+                    from: [1.0, 1.0],
+                    to: [1.5, 2.5],
+                },
                 start,
                 curve: crate::interaction::MotionCurve::Tween {
                     duration: std::time::Duration::from_millis(400),
@@ -5752,9 +5765,13 @@ fn a_layer_alpha_and_transform_animation_combine_through_the_gpu_tables() {
         Some(0.375),
         "半程 α 曲线值"
     );
-    assert_eq!(report.scale_for(slot), Some(1.5), "半程 scale 曲线值");
+    assert_eq!(
+        report.scale_for(slot),
+        Some([1.25, 1.75]),
+        "半程 scale 曲线值"
+    );
     let mut evaluation = crate::render::motion::MotionEvaluation::default();
-    evaluation.scales.push((slot, 1.5));
+    evaluation.scales.push((slot, [1.25, 1.75]));
     let patched = palette
         .with_motion(&evaluation, 79)
         .expect("patched palette");
@@ -5899,7 +5916,10 @@ fn gpu_spring_translate_and_scale_match_the_cpu_authority() {
 
             let table = spring_motion_table(
                 crate::render::motion::MotionBinding::Scale { slot },
-                crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+                crate::render::motion::MotionValue::ScalePair {
+                    from: [1.0, 1.0],
+                    to: [1.5, 2.5],
+                },
                 spec,
                 start,
                 50 + regime as u64,
@@ -5916,12 +5936,10 @@ fn gpu_spring_translate_and_scale_match_the_cpu_authority() {
                 .expect("spring scale motion snapshot");
             let report = renderer.take_motion_report().expect("motion report");
             let evaluation = table.evaluate(now);
-            assert_report_matches(
-                evaluation.scale_for(slot).expect("cpu scale"),
-                report.scale_for(slot),
-                1e-4,
-                "spring scale",
-            );
+            let cpu = evaluation.scale_for(slot).expect("cpu scale");
+            let gpu = report.scale_for(slot).expect("gpu scale");
+            assert_report_matches(cpu[0], Some(gpu[0]), 1e-4, "spring scale sx");
+            assert_report_matches(cpu[1], Some(gpu[1]), 1e-4, "spring scale sy");
             let patched = palette
                 .with_motion(&evaluation, 90 + regime as u32)
                 .expect("patched");
@@ -6113,7 +6131,10 @@ fn gpu_spring_layer_transform_matches_the_cpu_authority() {
             authority.transform_animated = false;
             let table = spring_motion_table(
                 crate::render::motion::MotionBinding::LayerScale { slot },
-                crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+                crate::render::motion::MotionValue::ScalePair {
+                    from: [1.0, 1.0],
+                    to: [1.5, 2.5],
+                },
                 spec,
                 start,
                 75 + regime as u64,
@@ -6135,12 +6156,10 @@ fn gpu_spring_layer_transform_matches_the_cpu_authority() {
                 .expect("spring layer scale motion snapshot");
             let report = renderer.take_motion_report().expect("motion report");
             let evaluation = table.evaluate(now);
-            assert_report_matches(
-                evaluation.scale_for(slot).expect("cpu layer scale"),
-                report.scale_for(slot),
-                1e-4,
-                "spring layer scale",
-            );
+            let cpu = evaluation.scale_for(slot).expect("cpu layer scale");
+            let gpu = report.scale_for(slot).expect("gpu layer scale");
+            assert_report_matches(cpu[0], Some(gpu[0]), 1e-4, "spring layer scale sx");
+            assert_report_matches(cpu[1], Some(gpu[1]), 1e-4, "spring layer scale sy");
             let patched = palette
                 .with_motion(&evaluation, 110 + regime as u32)
                 .expect("patched");

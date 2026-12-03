@@ -171,9 +171,9 @@ impl GpuMotionTrack {
                 let _ = index;
                 Some(built)
             }
-            (MotionBinding::Scale { slot }, MotionValue::Scalar { from, to }) => {
-                built.from = [from, 0.0, 0.0, 0.0];
-                built.to = [to, 0.0, 0.0, 0.0];
+            (MotionBinding::Scale { slot }, MotionValue::ScalePair { from, to }) => {
+                built.from = [from[0], from[1], 0.0, 0.0];
+                built.to = [to[0], to[1], 0.0, 0.0];
                 built.slot = *slot;
                 built.kind = MOTION_TRACK_KIND_SCALE;
                 Some(built)
@@ -200,10 +200,10 @@ impl GpuMotionTrack {
                 built.channel = MOTION_LAYER_CHANNEL_TRANSLATE;
                 Some(built)
             }
-            (MotionBinding::LayerScale { slot }, MotionValue::Scalar { from, to }) => {
+            (MotionBinding::LayerScale { slot }, MotionValue::ScalePair { from, to }) => {
                 let offset = layer_offset(layer_slots, *slot)?;
-                built.from = [from, 0.0, 0.0, offset[0]];
-                built.to = [to, 0.0, 0.0, offset[1]];
+                built.from = [from[0], from[1], 0.0, offset[0]];
+                built.to = [to[0], to[1], 0.0, offset[1]];
                 built.slot = *slot;
                 built.kind = MOTION_TRACK_KIND_LAYER_TRANSFORM;
                 built.channel = MOTION_LAYER_CHANNEL_SCALE;
@@ -436,7 +436,7 @@ pub(crate) struct GpuMotionReport {
     pub values: SmallVec<[(u32, f32); 4]>,
     pub layers: SmallVec<[(u32, f32); 4]>,
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
-    pub scales: SmallVec<[(u32, f32); 8]>,
+    pub scales: SmallVec<[(u32, [f32; 2]); 8]>,
 }
 
 impl GpuMotionReport {
@@ -465,7 +465,7 @@ impl GpuMotionReport {
     }
 
     #[cfg(test)]
-    pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
+    pub(crate) fn scale_for(&self, slot: u32) -> Option<[f32; 2]> {
         self.scales
             .iter()
             .find(|(index, _)| *index == slot)
@@ -522,12 +522,12 @@ impl GpuMotionReport {
                 MOTION_TRACK_KIND_ALPHA => report.values.push((slot, value[0])),
                 MOTION_TRACK_KIND_LAYER_ALPHA => report.layers.push((slot, value[0])),
                 MOTION_TRACK_KIND_TRANSLATE => report.translates.push((slot, [value[0], value[1]])),
-                MOTION_TRACK_KIND_SCALE => report.scales.push((slot, value[0])),
+                MOTION_TRACK_KIND_SCALE => report.scales.push((slot, [value[0], value[1]])),
                 MOTION_TRACK_KIND_LAYER_TRANSFORM => {
                     if channel == MOTION_LAYER_CHANNEL_TRANSLATE {
                         report.translates.push((slot, [value[0], value[1]]));
                     } else {
-                        report.scales.push((slot, value[0]));
+                        report.scales.push((slot, [value[0], value[1]]));
                     }
                 }
                 _ => {}
@@ -591,7 +591,7 @@ impl GpuMotionReport {
             write(
                 *slot,
                 MOTION_TRACK_KIND_SCALE,
-                [*value, 0.0, 0.0, 0.0],
+                [value[0], value[1], 0.0, 0.0],
                 bytes,
             );
         }
@@ -602,6 +602,15 @@ impl GpuMotionReport {
 #[cfg(test)]
 pub(crate) fn sample_scalar(track: &GpuMotionTrack, now_ns: u64) -> f32 {
     lerp_sample(track.from[0], track.to[0], curve_progress(track, now_ns))
+}
+
+#[cfg(test)]
+pub(crate) fn sample_scale(track: &GpuMotionTrack, now_ns: u64) -> [f32; 2] {
+    let progress = curve_progress(track, now_ns);
+    [
+        lerp_sample(track.from[0], track.to[0], progress),
+        lerp_sample(track.from[1], track.to[1], progress),
+    ]
 }
 
 #[cfg(test)]
@@ -740,7 +749,10 @@ mod tests {
     fn scale_track(slot: u32, start: Instant) -> MotionTrack {
         MotionTrack {
             binding: MotionBinding::Scale { slot },
-            value: MotionValue::Scalar { from: 1.0, to: 2.0 },
+            value: MotionValue::ScalePair {
+                from: [1.0, 1.0],
+                to: [2.0, 2.0],
+            },
             start,
             curve: crate::interaction::MotionCurve::Tween {
                 duration: Duration::from_millis(80),
@@ -772,7 +784,10 @@ mod tests {
                 },
                 MotionTrack {
                     binding: MotionBinding::LayerScale { slot: 6 },
-                    value: MotionValue::Scalar { from: 1.0, to: 2.0 },
+                    value: MotionValue::ScalePair {
+                        from: [1.0, 1.0],
+                        to: [2.0, 3.0],
+                    },
                     start,
                     curve: crate::interaction::MotionCurve::Tween {
                         duration: Duration::from_millis(100),
@@ -801,6 +816,9 @@ mod tests {
         assert_eq!(translate.to[3], -4.0, "夹带层复合偏移 Y（GPU 枢轴补偿）");
         let scale = &tracks[1];
         assert_eq!(scale.channel, super::MOTION_LAYER_CHANNEL_SCALE);
+        assert_eq!(scale.from[0], 1.0);
+        assert_eq!(scale.to[0], 2.0);
+        assert_eq!(scale.to[1], 3.0, "层缩放轨道的 sx/sy 必须逐轴进 from/to");
         assert_eq!(scale.from[3], 12.0);
         assert!(
             GpuMotionPlan::build(&table, start, &[]).is_none(),
@@ -817,9 +835,9 @@ mod tests {
             ..GpuMotionReport::default()
         };
         report.translates.push((6, [18.0, 2.0]));
-        report.scales.push((6, 1.5));
+        report.scales.push((6, [1.5, 2.5]));
         assert_eq!(report.translate_for(6), Some([18.0, 2.0]));
-        assert_eq!(report.scale_for(6), Some(1.5));
+        assert_eq!(report.scale_for(6), Some([1.5, 2.5]));
     }
 
     #[test]
@@ -1000,14 +1018,14 @@ mod tests {
         };
         report.values.push((3, 0.5));
         report.translates.push((7, [12.0, -4.0]));
-        report.scales.push((9, 1.5));
+        report.scales.push((9, [1.5, 2.5]));
         let mut bytes = vec![0u8; report.decoded_bytes()];
         report.encode(&mut bytes).expect("encode");
         let decoded = GpuMotionReport::decode(&bytes).expect("decode");
         assert_eq!(decoded, report);
         assert_eq!(decoded.value_for(3), Some(0.5));
         assert_eq!(decoded.translate_for(7), Some([12.0, -4.0]));
-        assert_eq!(decoded.scale_for(9), Some(1.5));
+        assert_eq!(decoded.scale_for(9), Some([1.5, 2.5]));
     }
 
     #[test]
@@ -1034,7 +1052,7 @@ mod spring_tests {
 
     use super::{
         GpuMotionPlan, MOTION_CURVE_SPRING_CRITICALLY_DAMPED, MOTION_CURVE_SPRING_OVER_DAMPED,
-        MOTION_CURVE_SPRING_UNDER_DAMPED, MotionValue, sample_scalar,
+        MOTION_CURVE_SPRING_UNDER_DAMPED, MotionValue, sample_scale,
     };
     use crate::{
         interaction::{AnimationSpec, MotionCurve, Spring},
@@ -1058,9 +1076,9 @@ mod spring_tests {
         Arc::new(MotionTable::new(
             vec![MotionTrack {
                 binding: MotionBinding::Scale { slot: 4 },
-                value: MotionValue::Scalar {
-                    from: 0.25,
-                    to: 1.75,
+                value: MotionValue::ScalePair {
+                    from: [0.25, 0.5],
+                    to: [1.75, 2.5],
                 },
                 start,
                 curve: spec.curve(),
@@ -1069,11 +1087,13 @@ mod spring_tests {
         ))
     }
 
-    fn cpu_scalar(table: &MotionTable, now: Instant) -> f32 {
+    fn cpu_scale(table: &MotionTable, now: Instant) -> [f32; 2] {
         let sample = table.tracks()[0].sample_at(now);
         match sample {
-            MotionSample::Scalar(value) => value,
-            MotionSample::DevicePair(_) => panic!("标量轨道必须返回标量样本"),
+            MotionSample::ScalePair(value) => value,
+            MotionSample::Scalar(_) | MotionSample::DevicePair(_) => {
+                panic!("缩放轨道必须返回逐轴样本")
+            }
         }
     }
 
@@ -1094,24 +1114,26 @@ mod spring_tests {
             let elapsed = duration.mul_f64(f64::from(fraction) / 100.0);
             let now = start + elapsed;
             let now_ns = u64::try_from(elapsed.as_nanos()).expect("ns");
-            let cpu = cpu_scalar(&table, now);
-            let gpu_value = sample_scalar(&gpu, now_ns);
-            let distance = ulp_distance(cpu, gpu_value);
-            assert_eq!(
-                cpu.to_bits(),
-                gpu_value.to_bits(),
-                "{fraction}% 处 CPU 权威值与 GPU 轨道求值必须逐位相同（ulp={distance}）"
-            );
+            let cpu = cpu_scale(&table, now);
+            let gpu_value = sample_scale(&gpu, now_ns);
+            for axis in 0..2 {
+                let distance = ulp_distance(cpu[axis], gpu_value[axis]);
+                assert_eq!(
+                    cpu[axis].to_bits(),
+                    gpu_value[axis].to_bits(),
+                    "{fraction}% 处 CPU 权威值与 GPU 轨道求值必须逐位相同（axis={axis}, ulp={distance}）"
+                );
+            }
         }
         assert_eq!(
-            sample_scalar(&gpu, 0),
-            0.25,
-            "0% 必须精确等于 from（零初速）"
+            sample_scale(&gpu, 0),
+            [0.25, 0.5],
+            "0% 必须精确等于 from（零初速，逐轴）"
         );
         assert_eq!(
-            sample_scalar(&gpu, u64::try_from(duration.as_nanos()).expect("ns")),
-            1.75,
-            "100% 必须精确等于 to（settle clamp）"
+            sample_scale(&gpu, u64::try_from(duration.as_nanos()).expect("ns")),
+            [1.75, 2.5],
+            "100% 必须精确等于 to（settle clamp，逐轴）"
         );
     }
 
@@ -1171,6 +1193,6 @@ mod spring_tests {
         assert!(!table.tracks()[0].finished_at(start + settle - Duration::from_nanos(1)));
         let evaluation = table.evaluate(start + settle);
         assert!(!evaluation.active, "settle 之后轨道不再活动");
-        assert_eq!(evaluation.scale_for(4), Some(1.75));
+        assert_eq!(evaluation.scale_for(4), Some([1.75, 2.5]));
     }
 }

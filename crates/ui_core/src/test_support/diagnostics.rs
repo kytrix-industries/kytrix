@@ -238,7 +238,7 @@ fn quantize(value: f32) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayerDump {
     pub effect: u32,
-    pub scale: f32,
+    pub scale: crate::math::Vec2,
     pub pivot: [f32; 2],
     pub composite: f32,
     pub target_origin: [i32; 2],

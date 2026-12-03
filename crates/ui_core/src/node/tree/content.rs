@@ -1576,15 +1576,19 @@ fn composite_popup_scale(
         && previous_offset == next_offset
         && previous_opacity > 0.0
         && next_opacity > 0.0
-        && animated_scale == 1.0
+        && animated_scale == crate::math::Vec2::ONE
     {
         let previous_pivot = previous.map_or(layer.pivot, |transform| transform.pivot);
         let next_pivot = transform.map_or(layer.pivot, |transform| transform.pivot);
         let translate = tree.animated_translate_at(node.index() as usize);
         let damage = layer
             .bounds
-            .scaled_about(previous_pivot, previous_scale)
-            .union(layer.bounds.scaled_about(next_pivot, next_scale))
+            .scaled_about(previous_pivot, crate::math::Vec2::splat(previous_scale))
+            .union(
+                layer
+                    .bounds
+                    .scaled_about(next_pivot, crate::math::Vec2::splat(next_scale)),
+            )
             .translate(translate);
         tree.note_damage(node, damage);
         tree.mark_translate_change(node);

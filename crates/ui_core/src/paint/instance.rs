@@ -2216,15 +2216,15 @@ fn segment_translate(palette: Option<&crate::render::chain::Palettes>, translate
     [x as i32, y as i32]
 }
 
-fn map_bounds(bounds: DeviceRect, scale: f32, shift: [i32; 2]) -> DeviceRect {
-    if scale == 1.0 {
+fn map_bounds(bounds: DeviceRect, scale: crate::math::Vec2, shift: [i32; 2]) -> DeviceRect {
+    if scale == crate::math::Vec2::ONE {
         return bounds.translate(DevicePoint::new(dp(shift[0]), dp(shift[1])));
     }
     DeviceRect::from_edges(
-        dp((bounds.x0.value() as f32 * scale).floor() as i32 + shift[0]),
-        dp((bounds.y0.value() as f32 * scale).floor() as i32 + shift[1]),
-        dp((bounds.x1.value() as f32 * scale).ceil() as i32 + shift[0]),
-        dp((bounds.y1.value() as f32 * scale).ceil() as i32 + shift[1]),
+        dp((bounds.x0.value() as f32 * scale.x).floor() as i32 + shift[0]),
+        dp((bounds.y0.value() as f32 * scale.y).floor() as i32 + shift[1]),
+        dp((bounds.x1.value() as f32 * scale.x).ceil() as i32 + shift[0]),
+        dp((bounds.y1.value() as f32 * scale.y).ceil() as i32 + shift[1]),
     )
 }
 

@@ -465,7 +465,7 @@ mod tests {
     use super::{PersistentPixels, PixelFrame, changed_pixels, compare_pixels, pixel};
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing},
-        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Vec2, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{
             canvas::Canvas,
@@ -1782,7 +1782,7 @@ mod tests {
                 .animate(
                     window,
                     group,
-                    AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                    AnimationTarget::scale(scale),
                     AnimationSpec::Tween {
                         duration: Duration::ZERO,
                         easing: Easing::Linear,
@@ -1947,7 +1947,7 @@ mod tests {
             .animate(
                 window,
                 group,
-                AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                AnimationTarget::scale(scale),
                 AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
@@ -1961,18 +1961,16 @@ mod tests {
             !layers[0].transform.is_none(),
             "合成缩放必须接 TransformPalette 槽位"
         );
-        assert!(
-            (composite
+        assert_eq!(
+            composite
                 .app()
                 .window(window)
                 .expect("窗口")
                 .tree()
                 .chains()
                 .palettes()
-                .transform_scale(layers[0].transform)
-                - scale)
-                .abs()
-                < 1e-6,
+                .transform_scale(layers[0].transform),
+            Vec2::splat(scale),
             "调色板 sx/sy 必须等于动画缩放"
         );
         let pixels_composite = baseline(&composite);
@@ -2074,6 +2072,198 @@ mod tests {
             pixel_at(&pixels_composite, (170, 170)),
             "合成缩放必须真的缩小内容"
         );
+    }
+
+    #[test]
+    fn a_non_uniform_container_scale_composites_against_the_scaled_layout_authority() {
+        let _guard = gpu_guard();
+        let scale = Vec2::new(0.5, 1.5);
+        let mut composite = TestApp::new();
+        let group = scaled_container(&mut composite);
+        let window = composite.window_id();
+        composite
+            .app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(scale),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("非均匀 scale 动画");
+        let _ = drain(&mut composite);
+        let layers = published_layers(&composite);
+        assert_eq!(layers.len(), 1, "非均匀 scale 必须走离屏层合成");
+        assert!(!layers[0].transform.is_none(), "层变换必须接调色板槽位");
+        let palettes = composite
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .chains()
+            .palettes();
+        assert_eq!(
+            palettes.transform_scale(layers[0].transform),
+            scale,
+            "层调色板必须逐轴携带 sx/sy"
+        );
+        let dpr = composite
+            .app()
+            .window(window)
+            .expect("窗口")
+            .device_pixel_ratio();
+        let group_bounds = composite
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .get(group)
+            .expect("group")
+            .layout()
+            .bounds;
+        let target = crate::render::layer::LayerTarget::bucket(group_bounds, dpr);
+        assert_eq!(
+            layers[0].target, target,
+            "层 target 桶由 1:1 内容包围盒决定（与缩放无关）"
+        );
+        assert_eq!(
+            layers[0].target.physical_size(),
+            target.physical_size(),
+            "层 target 分辨率是内容 1:1 分辨率（不是缩放后尺寸）"
+        );
+        let pixels_composite = baseline(&composite);
+
+        {
+            let tree = composite
+                .app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut();
+            tree.force_full_paint();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let _ = drain(&mut composite);
+        let pixels_reemitted = baseline(&composite);
+        assert_eq!(
+            compare_pixels(&pixels_reemitted, &pixels_composite, &[]).span,
+            0,
+            "同一非均匀 scale 的权威重发射必须与合成帧逐字节一致"
+        );
+
+        composite
+            .app_mut()
+            .animate(
+                window,
+                group,
+                AnimationTarget::Scale(Vec2::new(0.75, 0.5)),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("换一个非均匀 scale");
+        let _ = drain(&mut composite);
+        assert_eq!(
+            published_layers(&composite)[0].target,
+            target,
+            "非均匀 scale 变化不得更换 target（分辨率与 scale 无关）"
+        );
+
+        let mut laid_out = TestApp::new();
+        let authority_group = scaled_layout_authority(&mut laid_out);
+        let _ = drain(&mut laid_out);
+        assert!(
+            published_layers(&laid_out).is_empty(),
+            "按非均匀缩放重排布局的权威场景不得产层"
+        );
+        let pixels_laid_out = baseline(&laid_out);
+        let authority_window = laid_out.window_id();
+        assert!(
+            laid_out
+                .app()
+                .window(authority_window)
+                .expect("窗口")
+                .tree()
+                .get(authority_group)
+                .is_ok(),
+            "权威场景必须真的挂了组"
+        );
+
+        let edges = [100u32, 110, 120, 130, 140, 160, 190, 220];
+        let (span, compared) = interior_span(&pixels_laid_out, &pixels_composite, &edges);
+        assert!(compared > 0, "必须真的比较了全覆盖像素");
+        assert_eq!(
+            span, 0,
+            "非均匀层合成与按缩放重排布局的权威帧在全覆盖区必须逐字节一致：span={span}"
+        );
+        for point in [(105u32, 120u32), (120, 160), (135, 120), (135, 200)] {
+            assert_eq!(
+                pixel_at(&pixels_composite, point),
+                pixel_at(&pixels_laid_out, point),
+                "全覆盖像素必须逐字节一致：{point:?}"
+            );
+        }
+        assert_eq!(
+            pixel_at(&pixels_composite, (105, 120)),
+            RED,
+            "红色子块必须随组按 0.5×1.5 缩放"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (120, 160)),
+            [0, 255, 0, 255],
+            "绿色子块必须落到逐轴缩放后的位置"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (135, 200)),
+            BLUE,
+            "组背景必须沿 y 轴拉伸到 220"
+        );
+        assert_eq!(
+            pixel_at(&pixels_composite, (160, 120)),
+            WHITE,
+            "组背景沿 x 轴收窄后，旧布局区域必须回到背景"
+        );
+    }
+
+    fn scaled_layout_authority(app: &mut TestApp) -> NodeId {
+        backdrop(app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(100.0),
+                px(100.0),
+                px(40.0),
+                px(120.0),
+            )))
+            .paint(blue_fill())
+            .build(tree, root)
+            .expect("组");
+        let _ = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(0.0),
+                px(0.0),
+                px(20.0),
+                px(60.0),
+            )))
+            .paint(red_fill())
+            .build(tree, group)
+            .expect("红块");
+        let _ = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(10.0),
+                px(30.0),
+                px(20.0),
+                px(60.0),
+            )))
+            .paint(green_fill())
+            .build(tree, group)
+            .expect("绿块");
+        group
     }
 
     #[test]
@@ -2223,8 +2413,8 @@ mod tests {
             .tree()
             .layer_scale(group)
             .expect("层合成槽位");
-        let old_box = layer.composite_box(1.0, LogicalPoint::new(px(20.0), px(0.0)));
-        let new_box = layer.composite_box(1.0, LogicalPoint::new(px(40.0), px(0.0)));
+        let old_box = layer.composite_box(Vec2::splat(1.0), LogicalPoint::new(px(20.0), px(0.0)));
+        let new_box = layer.composite_box(Vec2::splat(1.0), LogicalPoint::new(px(40.0), px(0.0)));
         settle_translate(&mut app, group, LogicalPoint::new(px(40.0), px(0.0)));
         let incremental = drain(&mut app);
         assert!(
@@ -2320,7 +2510,7 @@ mod tests {
             .animate(
                 window,
                 inner,
-                AnimationTarget::Scale(LogicalPoint::new(px(0.75), px(0.75))),
+                AnimationTarget::scale(0.75),
                 AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
@@ -2464,10 +2654,7 @@ mod tests {
             .animate(
                 window,
                 content,
-                AnimationTarget::Scale(LogicalPoint::new(
-                    px(animated_scale_factor),
-                    px(animated_scale_factor),
-                )),
+                AnimationTarget::scale(animated_scale_factor),
                 AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
@@ -2753,6 +2940,7 @@ mod tests {
             .chains()
             .palettes()
             .transform_scale(layer.transform)
+            .x
     }
 
     fn popup_layer_of(app: &TestApp, center: LogicalPoint) -> crate::render::layer::LayerOp {
@@ -2845,7 +3033,7 @@ mod tests {
                     .chains()
                     .palettes()
                     .transform_scale(layer.transform)
-                    == 1.0
+                    == Vec2::ONE
             }),
             "权威逐图元烘焙参考不得占用合成 scale 槽位"
         );
@@ -2940,8 +3128,8 @@ mod tests {
             .layer_scale(content)
             .expect("层合成槽位")
             .bounds;
-        let old_box = bounds.scaled_about(center, 0.9);
-        let new_box = bounds.scaled_about(center, 0.8);
+        let old_box = bounds.scaled_about(center, Vec2::splat(0.9));
+        let new_box = bounds.scaled_about(center, Vec2::splat(0.8));
         {
             let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
             tree.set_popup_transform(content, transform(0.8, 0.7));
@@ -3022,7 +3210,7 @@ mod tests {
                 "无子节点必须回退逐图元烘焙，不得占用层 scale 槽"
             );
             let scaled = LogicalRect::new(px(100.0), px(124.0), px(120.0), px(80.0))
-                .scaled_about(center, 0.9);
+                .scaled_about(center, Vec2::splat(0.9));
             let chunk = tree.chunk_of(panel).expect("panel chunk");
             let primitives = tree.chunks.chunk_primitives(chunk).expect("primitives");
             let crate::paint::primitive::Primitive::Quad(quad) = &primitives[0] else {

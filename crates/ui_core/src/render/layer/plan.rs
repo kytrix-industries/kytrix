@@ -450,7 +450,7 @@ impl LayerPlan {
                 CacheKey::new(
                     layer.structure_epoch,
                     layer.content_epoch,
-                    scale_bucket(palette.transform_scale(layer.transform)),
+                    scale_bucket(palette.transform_scale(layer.transform).max_axis()),
                     palette.clip_chain_hash(layer.clip),
                     dpr.to_bits(),
                     layer.target.format(),
@@ -725,7 +725,7 @@ mod tests {
         layer_composite_words, layer_slot,
     };
     use crate::{
-        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Vec2, dp, px},
         paint::{instance::FrameOp, scene::ChunkId},
         render::{
             chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
@@ -1199,7 +1199,7 @@ mod tests {
 
     fn cache_palette(
         alpha: f32,
-        scale: f32,
+        scale: Vec2,
         translate: LogicalPoint,
         clip: LogicalRect,
     ) -> (Palettes, TransformId, ClipId, EffectId) {
@@ -1279,8 +1279,12 @@ mod tests {
     #[test]
     fn a_cache_group_key_pins_structure_content_scale_clip_and_dpr() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, 1.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let (palette, transform, clip, effect) = cache_palette(
+            1.0,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(0.0), px(0.0)),
+            rect,
+        );
         let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         let base = cache_plan(&layer, &palette, 1.0);
         let key = base.entry(0).expect("entry").cache.expect("缓存键").key;
@@ -1328,8 +1332,12 @@ mod tests {
             key,
             "DPR 变化必须换缓存键"
         );
-        let (scaled, scaled_transform, scaled_clip, scaled_effect) =
-            cache_palette(1.0, 2.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) = cache_palette(
+            1.0,
+            Vec2::splat(2.0),
+            LogicalPoint::new(px(0.0), px(0.0)),
+            rect,
+        );
         let scaled_layer = cache_layer(
             scaled_effect,
             scaled_transform,
@@ -1348,8 +1356,12 @@ mod tests {
             "累计缩放跨桶必须换缓存键"
         );
         let narrowed = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(64.0));
-        let (clipped, clipped_transform, clipped_clip, clipped_effect) =
-            cache_palette(1.0, 1.0, LogicalPoint::new(px(0.0), px(0.0)), narrowed);
+        let (clipped, clipped_transform, clipped_clip, clipped_effect) = cache_palette(
+            1.0,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(0.0), px(0.0)),
+            narrowed,
+        );
         let clipped_layer = cache_layer(
             clipped_effect,
             clipped_transform,
@@ -1372,14 +1384,22 @@ mod tests {
     #[test]
     fn a_parent_alpha_or_translate_change_keeps_the_cache_content_key() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, 1.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let (palette, transform, clip, effect) = cache_palette(
+            1.0,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(0.0), px(0.0)),
+            rect,
+        );
         let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         let before = cache_plan(&layer, &palette, 1.0);
         let before_content = before.entry(0).expect("entry").content;
 
-        let (alpha_palette, alpha_transform, alpha_clip, alpha_effect) =
-            cache_palette(0.5, 1.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let (alpha_palette, alpha_transform, alpha_clip, alpha_effect) = cache_palette(
+            0.5,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(0.0), px(0.0)),
+            rect,
+        );
         let alpha_layer = cache_layer(alpha_effect, alpha_transform, alpha_clip, bucket(64.0, 0.0));
         assert_eq!(
             cache_plan(&alpha_layer, &alpha_palette, 1.0)
@@ -1389,8 +1409,12 @@ mod tests {
             before_content,
             "父级 α 只进合成，不得让缓存位图失效"
         );
-        let (moved, moved_transform, moved_clip, moved_effect) =
-            cache_palette(1.0, 1.0, LogicalPoint::new(px(100.0), px(50.0)), rect);
+        let (moved, moved_transform, moved_clip, moved_effect) = cache_palette(
+            1.0,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(100.0), px(50.0)),
+            rect,
+        );
         let moved_layer = cache_layer(moved_effect, moved_transform, moved_clip, bucket(64.0, 0.0));
         assert_eq!(
             cache_plan(&moved_layer, &moved, 1.0)
@@ -1400,8 +1424,12 @@ mod tests {
             before_content,
             "父级平移只进合成 quad，不得让缓存位图失效"
         );
-        let (scaled, scaled_transform, scaled_clip, scaled_effect) =
-            cache_palette(1.0, 2.0, LogicalPoint::new(px(0.0), px(0.0)), rect);
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) = cache_palette(
+            1.0,
+            Vec2::splat(2.0),
+            LogicalPoint::new(px(0.0), px(0.0)),
+            rect,
+        );
         let scaled_layer = cache_layer(
             scaled_effect,
             scaled_transform,
@@ -1529,9 +1557,82 @@ mod tests {
     }
 
     #[test]
+    fn the_composite_words_carry_non_uniform_scale_per_axis() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) = cache_palette(
+            1.0,
+            Vec2::new(0.5, 1.5),
+            LogicalPoint::new(px(24.0), px(-8.0)),
+            rect,
+        );
+        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [10.0, 20.0];
+        let words = layer_composite_words(&layer, Some(&palette), [8, 16], 1.0);
+        assert_eq!(
+            &words[16..20],
+            &[25.0, -10.0, 0.5, 1.5],
+            "三端层常量必须逐轴携带 sx/sy 与各自的枢轴补偿"
+        );
+        assert_eq!(
+            &words[0..4],
+            &[-8.0, -16.0, 56.0, 48.0],
+            "层 target 物理桶与合成缩放无关（target 仍是 1:1 内容分辨率）"
+        );
+        assert_eq!(
+            layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [29, -18, 61, 78],
+            "合成剔除包围盒必须逐轴缩放并叠加组平移"
+        );
+        let mut identity = layer;
+        identity.transform = TransformId::NONE;
+        let words = layer_composite_words(&identity, Some(&palette), [8, 16], 1.0);
+        assert_eq!(
+            &words[16..20],
+            &[0.0, 0.0, 1.0, 1.0],
+            "无合成槽位必须与未缩放路径逐字节一致"
+        );
+    }
+
+    #[test]
+    fn a_non_uniform_cache_scale_buckets_by_the_largest_axis() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, Vec2::new(0.5, 1.5), LogicalPoint::ZERO, rect);
+        let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
+        let entry = cache_plan(&layer, &palette, 1.0);
+        let key = entry.entry(0).expect("entry").cache.expect("缓存键").key;
+        assert_eq!(key.scale_bucket(), 1, "非均匀缓存键按最大轴 1.5 落桶");
+        let (uniform_palette, uniform_transform, uniform_clip, uniform_effect) =
+            cache_palette(1.0, Vec2::ONE, LogicalPoint::ZERO, rect);
+        let uniform_layer = cache_layer(
+            uniform_effect,
+            uniform_transform,
+            uniform_clip,
+            bucket(64.0, 0.0),
+        );
+        let uniform_key = cache_plan(&uniform_layer, &uniform_palette, 1.0)
+            .entry(0)
+            .expect("entry")
+            .cache
+            .expect("缓存键")
+            .key;
+        assert_ne!(
+            uniform_key.scale_bucket(),
+            key.scale_bucket(),
+            "均匀 1.0 与非均匀 1.5 最大轴必须落在不同缓存桶"
+        );
+        assert_eq!(
+            entry.entry(0).expect("entry").target,
+            LayerTargetKey::of(layer.target, layer_slot(&layer)).expect("target"),
+            "缩放（含非均匀）不得改变层 target 桶"
+        );
+    }
+
+    #[test]
     fn the_composite_words_carry_the_scale_and_the_pivot_compensation() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(1.0, 2.0, LogicalPoint::ZERO, rect);
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, Vec2::splat(2.0), LogicalPoint::ZERO, rect);
         let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         layer.pivot = [10.0, 20.0];
         let words = layer_composite_words(&layer, Some(&palette), [0, 0], 2.0);
@@ -1585,7 +1686,8 @@ mod tests {
     #[test]
     fn the_composite_words_carry_the_layer_transform_slot_in_alpha_slot_y() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(1.0, 1.0, LogicalPoint::ZERO, rect);
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, Vec2::splat(1.0), LogicalPoint::ZERO, rect);
         let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         let words = layer_composite_words(&layer, Some(&palette), [0, 0], 1.0);
         assert_eq!(words[21], 0.0, "未交棒层变换轨道 ⇒ transform_slot = 0");
@@ -1613,7 +1715,8 @@ mod tests {
     #[test]
     fn the_layer_transform_slots_carry_the_pivot_compensation_in_device_pixels() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (_palette, transform, clip, effect) = cache_palette(1.0, 1.0, LogicalPoint::ZERO, rect);
+        let (_palette, transform, clip, effect) =
+            cache_palette(1.0, Vec2::splat(1.0), LogicalPoint::ZERO, rect);
         let mut root = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         root.pivot = [10.0, 20.0];
         let slots = super::layer_transform_slots(std::slice::from_ref(&root), 2.0);
@@ -1657,7 +1760,8 @@ mod tests {
     #[test]
     fn the_composite_device_bounds_scale_about_the_layer_pivot() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(1.0, 2.0, LogicalPoint::ZERO, rect);
+        let (palette, transform, clip, effect) =
+            cache_palette(1.0, Vec2::splat(2.0), LogicalPoint::ZERO, rect);
         let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         layer.pivot = [32.0, 32.0];
         assert_eq!(
@@ -1681,8 +1785,12 @@ mod tests {
     #[test]
     fn the_composite_transform_carries_the_group_translate_in_tx_ty() {
         let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, 1.0, LogicalPoint::new(px(24.0), px(-8.0)), rect);
+        let (palette, transform, clip, effect) = cache_palette(
+            1.0,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(24.0), px(-8.0)),
+            rect,
+        );
         let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
         layer.pivot = [10.0, 20.0];
         let words = layer_composite_words(&layer, Some(&palette), [0, 0], 1.0);
@@ -1703,8 +1811,12 @@ mod tests {
             "组平移与父 target 的设备原点无关（平移不是枢轴补偿）"
         );
 
-        let (scaled, scaled_transform, scaled_clip, scaled_effect) =
-            cache_palette(1.0, 2.0, LogicalPoint::new(px(24.0), px(-8.0)), rect);
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) = cache_palette(
+            1.0,
+            Vec2::splat(2.0),
+            LogicalPoint::new(px(24.0), px(-8.0)),
+            rect,
+        );
         let mut scaled_layer = cache_layer(
             scaled_effect,
             scaled_transform,
@@ -1770,15 +1882,15 @@ mod tests {
                 .expect("entry")
                 .content
         };
-        assert!(store.set_scale_at(transform.index(), 1.2));
+        assert!(store.set_scale_at(transform.index(), Vec2::splat(1.2)));
         let inside = key_of(&mut store, &layer);
-        assert!(store.set_scale_at(transform.index(), 1.21));
+        assert!(store.set_scale_at(transform.index(), Vec2::splat(1.21)));
         assert_eq!(
             key_of(&mut store, &layer),
             inside,
             "同一 scale 桶内缓存位图必须命中（内容键不变）"
         );
-        assert!(store.set_scale_at(transform.index(), 1.3));
+        assert!(store.set_scale_at(transform.index(), Vec2::splat(1.3)));
         assert_ne!(
             key_of(&mut store, &layer),
             inside,
@@ -1805,14 +1917,14 @@ mod tests {
     fn a_composite_scale_change_republishes_the_parent_layer_content() {
         let mut store = crate::render::chain::ChainStore::new();
         let transform = store.alloc_translate(LogicalPoint::ZERO);
-        assert!(store.set_scale_at(transform.index(), 2.0));
+        assert!(store.set_scale_at(transform.index(), Vec2::splat(2.0)));
         store.rebuild_palettes(DevicePixelRatio::ONE);
         let scaled_palette = (*store.palette_payload()).clone();
         let mut layer = filled(EffectId::new(0, 1), 0.5);
         layer.transform = transform;
         layer.pivot = [8.0, 8.0];
         let scaled = super::composite_signature(&layer, &scaled_palette);
-        assert!(store.set_scale_at(transform.index(), 1.0));
+        assert!(store.set_scale_at(transform.index(), Vec2::ONE));
         store.rebuild_palettes(DevicePixelRatio::ONE);
         let flat_palette = (*store.palette_payload()).clone();
         assert_ne!(

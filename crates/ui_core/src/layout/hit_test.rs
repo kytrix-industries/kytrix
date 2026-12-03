@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, Vec2, px},
     node::{id::NodeId, tree::NodeTree},
     paint::style::Clip,
 };
@@ -327,40 +327,47 @@ fn transformed_box(bounds: LogicalRect, transform: Transform) -> LogicalRect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VisualMap {
-    scale: f32,
+    scale: Vec2,
     offset: LogicalPoint,
 }
 
 impl VisualMap {
     pub(crate) const IDENTITY: Self = Self {
-        scale: 1.0,
+        scale: Vec2::ONE,
         offset: LogicalPoint::ZERO,
     };
 
     #[must_use]
     pub(crate) fn rect(self, rect: LogicalRect) -> LogicalRect {
         LogicalRect::new(
-            self.offset.x + rect.origin.x * self.scale,
-            self.offset.y + rect.origin.y * self.scale,
-            rect.size.width * self.scale,
-            rect.size.height * self.scale,
+            px(self.offset.x.value() + rect.origin.x.value() * self.scale.x),
+            px(self.offset.y.value() + rect.origin.y.value() * self.scale.y),
+            px(rect.size.width.value() * self.scale.x),
+            px(rect.size.height.value() * self.scale.y),
         )
     }
 
     pub(crate) fn then_inner(
         self,
-        scale: f32,
+        scale: Vec2,
         pivot: LogicalPoint,
         translate: LogicalPoint,
     ) -> Option<Self> {
-        if !scale.is_finite() || scale <= 0.0 || !pivot.is_finite() || !translate.is_finite() {
+        if !scale.is_finite()
+            || scale.x <= 0.0
+            || scale.y <= 0.0
+            || !pivot.is_finite()
+            || !translate.is_finite()
+        {
             return None;
         }
         Some(Self {
             scale: self.scale * scale,
             offset: LogicalPoint::new(
-                self.offset.x + (pivot.x * (1.0 - scale) + translate.x) * self.scale,
-                self.offset.y + (pivot.y * (1.0 - scale) + translate.y) * self.scale,
+                px(self.offset.x.value()
+                    + (pivot.x.value() * (1.0 - scale.x) + translate.x.value()) * self.scale.x),
+                px(self.offset.y.value()
+                    + (pivot.y.value() * (1.0 - scale.y) + translate.y.value()) * self.scale.y),
             ),
         })
     }
@@ -371,17 +378,24 @@ impl VisualMap {
         }
         Some(Self {
             scale: self.scale,
-            offset: self.offset + delta * self.scale,
+            offset: LogicalPoint::new(
+                px(self.offset.x.value() + delta.x.value() * self.scale.x),
+                px(self.offset.y.value() + delta.y.value() * self.scale.y),
+            ),
         })
     }
 
     fn inverse(self, point: LogicalPoint) -> Option<LogicalPoint> {
-        if !self.scale.is_finite() || self.scale <= 0.0 || !point.is_finite() {
+        if !self.scale.is_finite()
+            || self.scale.x <= 0.0
+            || self.scale.y <= 0.0
+            || !point.is_finite()
+        {
             return None;
         }
         Some(LogicalPoint::new(
-            (point.x - self.offset.x) / self.scale,
-            (point.y - self.offset.y) / self.scale,
+            px((point.x.value() - self.offset.x.value()) / self.scale.x),
+            px((point.y.value() - self.offset.y.value()) / self.scale.y),
         ))
     }
 }
@@ -507,7 +521,7 @@ fn pick(
             }
             if let Some(layer) = tree.layer_scale(child) {
                 let scale = tree.chains().palettes().transform_scale(layer.transform);
-                if scale.is_finite() && scale > 0.0 {
+                if scale.is_finite() && scale.x > 0.0 && scale.y > 0.0 {
                     subtree = subtree
                         .scaled_about(layer.pivot, scale)
                         .translate(tree.animated_translate_at(child.index() as usize));
@@ -518,7 +532,7 @@ fn pick(
                     subtree = subtree.union(subtree.translate(child_translate));
                 }
                 let child_scale = tree.animated_scale_at(child.index() as usize);
-                if child_scale != 1.0 {
+                if child_scale != Vec2::ONE {
                     subtree = subtree.union(subtree.scaled_about_origin(child_scale));
                 }
             }
@@ -590,10 +604,10 @@ fn pick(
             let content_scale = content.scale;
             bounds.union(LogicalRect::from_origin_size(
                 LogicalPoint::new(
-                    bounds.origin.x + shape_bounds.origin.x * content_scale,
-                    bounds.origin.y + shape_bounds.origin.y * content_scale,
+                    px(bounds.origin.x.value() + shape_bounds.origin.x.value() * content_scale.x),
+                    px(bounds.origin.y.value() + shape_bounds.origin.y.value() * content_scale.y),
                 ),
-                shape_bounds.size * content_scale,
+                shape_bounds.size.scaled_axes(content_scale),
             ))
         }
         None => bounds,
@@ -670,7 +684,7 @@ fn hit_transformed(
 mod tests {
     use crate::{
         layout::hit_test::{ClipChain, HitShape, hit_test},
-        math::{LogicalPoint, LogicalPx, LogicalRect, px},
+        math::{LogicalPoint, LogicalPx, LogicalRect, Vec2, px},
         node::{
             builder::NodeBuilder,
             id::NodeId,
@@ -1882,7 +1896,7 @@ mod tests {
         assert!(!tree.effective_pointer_events(panel));
     }
 
-    fn attach_composite(tree: &mut NodeTree, node: NodeId, translate: LogicalPoint, scale: f32) {
+    fn attach_composite(tree: &mut NodeTree, node: NodeId, translate: LogicalPoint, scale: Vec2) {
         let bounds = tree.get(node).expect("存在").layout().bounds;
         let transform = tree.chains_mut().alloc_translate(translate);
         let _ = tree.chains_mut().set_scale_at(transform.index(), scale);
@@ -1923,7 +1937,12 @@ mod tests {
         let group = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
         let child = absolute_box(&mut tree, group, 10.0, 10.0, 20.0, 20.0);
         layout(&mut tree);
-        attach_composite(&mut tree, group, LogicalPoint::new(px(30.0), px(0.0)), 1.0);
+        attach_composite(
+            &mut tree,
+            group,
+            LogicalPoint::new(px(30.0), px(0.0)),
+            Vec2::splat(1.0),
+        );
 
         assert_eq!(
             hit_node(&tree, px(140.0), px(110.0)),
@@ -1955,7 +1974,12 @@ mod tests {
         let group = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
         let child = absolute_box(&mut tree, group, 10.0, 10.0, 20.0, 20.0);
         layout(&mut tree);
-        attach_composite(&mut tree, group, LogicalPoint::new(px(10.0), px(0.0)), 2.0);
+        attach_composite(
+            &mut tree,
+            group,
+            LogicalPoint::new(px(10.0), px(0.0)),
+            Vec2::splat(2.0),
+        );
 
         assert_eq!(
             hit_node(&tree, px(140.0), px(120.0)),
@@ -2004,8 +2028,18 @@ mod tests {
         let inner = absolute_box(&mut tree, outer, 10.0, 10.0, 60.0, 60.0);
         let child = absolute_box(&mut tree, inner, 5.0, 5.0, 10.0, 10.0);
         layout(&mut tree);
-        attach_composite(&mut tree, outer, LogicalPoint::new(px(10.0), px(0.0)), 2.0);
-        attach_composite(&mut tree, inner, LogicalPoint::new(px(5.0), px(0.0)), 1.5);
+        attach_composite(
+            &mut tree,
+            outer,
+            LogicalPoint::new(px(10.0), px(0.0)),
+            Vec2::splat(2.0),
+        );
+        attach_composite(
+            &mut tree,
+            inner,
+            LogicalPoint::new(px(5.0), px(0.0)),
+            Vec2::splat(1.5),
+        );
 
         assert_eq!(
             hit_node(&tree, px(175.0), px(160.0)),
@@ -2031,6 +2065,89 @@ mod tests {
     }
 
     #[test]
+    fn a_non_uniform_group_scale_maps_hits_and_screen_rects_per_axis() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let group = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
+        let child = absolute_box(&mut tree, group, 10.0, 10.0, 20.0, 20.0);
+        layout(&mut tree);
+        attach_composite(&mut tree, group, LogicalPoint::ZERO, Vec2::new(0.5, 1.5));
+
+        assert_eq!(
+            hit_node(&tree, px(110.0), px(130.0)),
+            Some(child),
+            "非均匀缩放后必须按视觉位置命中子节点（x 收窄、y 拉伸）"
+        );
+        assert_eq!(
+            hit_node(&tree, px(128.0), px(112.0)),
+            Some(group),
+            "旧布局位置（视觉上已被 x 收窄挤出子节点）不得命中子节点"
+        );
+        assert_eq!(
+            hit_node(&tree, px(150.0), px(150.0)),
+            Some(root),
+            "x 收窄后的组外区域不得命中"
+        );
+        let screen = tree.node_screen_rect(child).expect("视觉盒");
+        assert_eq!(
+            screen,
+            LogicalRect::new(px(105.0), px(115.0), px(10.0), px(30.0)),
+            "node_screen_rect 必须逐轴反解非均匀缩放"
+        );
+        let group_screen = tree.node_screen_rect(group).expect("组视觉盒");
+        assert_eq!(
+            group_screen,
+            LogicalRect::new(px(100.0), px(100.0), px(40.0), px(120.0)),
+            "组视觉盒必须逐轴缩放"
+        );
+        let a11y =
+            crate::a11y::mapping::bounds_of(&tree, child, crate::math::DevicePixelRatio::ONE);
+        assert_eq!(
+            (
+                a11y.x0.value(),
+                a11y.y0.value(),
+                a11y.x1.value(),
+                a11y.y1.value()
+            ),
+            (105, 115, 115, 145),
+            "a11y 包围盒必须与视觉命中同源（非均匀）"
+        );
+        let anchor =
+            crate::popup::anchor::resolve_anchor(&tree, crate::popup::Anchor::Node { node: child })
+                .expect("popup 锚点");
+        assert_eq!(anchor, screen, "popup 锚点必须与视觉命中同源（非均匀）");
+    }
+
+    #[test]
+    fn a_nested_uniform_and_non_uniform_scale_compose_per_axis_for_hits() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let outer = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 80.0);
+        let inner = absolute_box(&mut tree, outer, 10.0, 10.0, 60.0, 60.0);
+        let child = absolute_box(&mut tree, inner, 5.0, 5.0, 10.0, 10.0);
+        layout(&mut tree);
+        attach_composite(&mut tree, outer, LogicalPoint::ZERO, Vec2::splat(2.0));
+        attach_composite(&mut tree, inner, LogicalPoint::ZERO, Vec2::new(0.5, 1.5));
+
+        assert_eq!(
+            hit_node(&tree, px(130.0), px(150.0)),
+            Some(child),
+            "均匀外层 × 非均匀内层必须按复合映射命中"
+        );
+        assert_ne!(
+            hit_node(&tree, px(120.0), px(120.0)),
+            Some(child),
+            "旧布局位置不得命中已变换的子节点"
+        );
+        let screen = tree.node_screen_rect(child).expect("视觉盒");
+        assert_eq!(
+            screen,
+            LogicalRect::new(px(125.0), px(135.0), px(10.0), px(30.0)),
+            "嵌套 node_screen_rect 必须逐轴复合两层缩放"
+        );
+    }
+
+    #[test]
     fn a_scroll_offset_inside_a_translated_group_is_applied_before_the_group_transform() {
         let mut tree = NodeTree::new();
         let root = tree.root();
@@ -2045,7 +2162,12 @@ mod tests {
                 axes: crate::interaction::ScrollAxes::Both,
                 line_height: px(20.0),
             });
-        attach_composite(&mut tree, group, LogicalPoint::new(px(30.0), px(0.0)), 1.0);
+        attach_composite(
+            &mut tree,
+            group,
+            LogicalPoint::new(px(30.0), px(0.0)),
+            Vec2::splat(1.0),
+        );
 
         assert_eq!(
             hit_node(&tree, px(135.0), px(115.0)),

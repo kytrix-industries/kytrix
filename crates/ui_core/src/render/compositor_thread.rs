@@ -49,7 +49,7 @@ pub(crate) struct MotionReport {
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
     pub layers: smallvec::SmallVec<[(u32, f32); 4]>,
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
-    pub scales: smallvec::SmallVec<[(u32, f32); 8]>,
+    pub scales: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
     pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
     pub scroll_revision: u64,
 }
@@ -90,7 +90,7 @@ impl MotionReport {
             .map(|(_, value)| *value)
     }
 
-    pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
+    pub(crate) fn scale_for(&self, slot: u32) -> Option<[f32; 2]> {
         self.scales
             .iter()
             .find(|(index, _)| *index == slot)

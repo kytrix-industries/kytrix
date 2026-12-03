@@ -3,7 +3,7 @@ use std::{ops::Range, sync::Arc};
 use smallvec::SmallVec;
 
 use crate::{
-    math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, PhysicalPx, px},
+    math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, PhysicalPx, Vec2, px},
     render::layer::LayerTarget,
 };
 
@@ -184,7 +184,7 @@ impl EffectAlpha {
 pub(crate) struct TransformNode {
     pub parent: TransformId,
     pub translate: LogicalPoint,
-    pub scale: f32,
+    pub scale: Vec2,
     pub base: LogicalPoint,
 }
 
@@ -294,8 +294,9 @@ impl Palettes {
         [x, y]
     }
 
-    pub(crate) fn slot_scale(&self, slot: u32) -> f32 {
-        self.slot_transform(slot)[2]
+    pub(crate) fn slot_scale(&self, slot: u32) -> Vec2 {
+        let [_, _, x, y] = self.slot_transform(slot);
+        Vec2::new(x, y)
     }
 
     pub(crate) fn epoch(&self) -> u32 {
@@ -371,13 +372,13 @@ impl Palettes {
         hash
     }
 
-    pub(crate) fn transform_scale(&self, id: TransformId) -> f32 {
+    pub(crate) fn transform_scale(&self, id: TransformId) -> Vec2 {
         if id.is_none() {
-            return 1.0;
+            return Vec2::ONE;
         }
         self.device_transforms
             .get(id.index() as usize + 1)
-            .map_or(1.0, |transform| transform[2])
+            .map_or(Vec2::ONE, |transform| Vec2::new(transform[2], transform[3]))
     }
 
     pub(crate) fn composite_translate(&self, id: TransformId) -> [f32; 2] {
@@ -398,10 +399,10 @@ impl Palettes {
         let scale = self.transform_scale(id);
         let translate = self.composite_translate(id);
         [
-            (pivot[0] - shift[0]) * (1.0 - scale) + translate[0],
-            (pivot[1] - shift[1]) * (1.0 - scale) + translate[1],
-            scale,
-            scale,
+            (pivot[0] - shift[0]) * (1.0 - scale.x) + translate[0],
+            (pivot[1] - shift[1]) * (1.0 - scale.y) + translate[1],
+            scale.x,
+            scale.y,
         ]
     }
 
@@ -552,8 +553,8 @@ impl Palettes {
             }
             for (slot, value) in evaluation.scales.iter() {
                 if let Some(entry) = transforms.get_mut(*slot as usize) {
-                    entry[2] = *value;
-                    entry[3] = *value;
+                    entry[2] = value[0];
+                    entry[3] = value[1];
                 }
             }
             next.device_transforms = Arc::from(transforms);
@@ -615,21 +616,21 @@ pub(crate) fn chunk_translate(palette: Option<&Palettes>, translate: u32) -> [f3
     }
 }
 
-pub(crate) fn chunk_scale(palette: Option<&Palettes>, translate: u32) -> f32 {
+pub(crate) fn chunk_scale(palette: Option<&Palettes>, translate: u32) -> Vec2 {
     match palette {
         Some(palette) if translate != NONE => palette.slot_scale(translate.saturating_add(1)),
-        _ => 1.0,
+        _ => Vec2::ONE,
     }
 }
 
-fn device_transforms(transforms: &[[f32; 2]], scales: &[f32]) -> Vec<[f32; 4]> {
+fn device_transforms(transforms: &[[f32; 2]], scales: &[Vec2]) -> Vec<[f32; 4]> {
     let mut entries: Vec<[f32; 4]> = Vec::with_capacity(transforms.len() + 1);
     entries.push([0.0, 0.0, 1.0, 1.0]);
     entries.extend(
         transforms
             .iter()
             .zip(scales)
-            .map(|([x, y], scale)| [x.round(), y.round(), *scale, *scale]),
+            .map(|([x, y], scale)| [x.round(), y.round(), scale.x, scale.y]),
     );
     entries
 }
@@ -742,7 +743,7 @@ impl<T: Copy> Store<T> {
 struct TransformKey {
     parent: u32,
     translate: [u32; 2],
-    scale: u32,
+    scale: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -774,7 +775,7 @@ fn transform_key(node: &TransformNode) -> TransformKey {
             node.translate.x.value().to_bits(),
             node.translate.y.value().to_bits(),
         ],
-        scale: node.scale.to_bits(),
+        scale: [node.scale.x.to_bits(), node.scale.y.to_bits()],
     }
 }
 
@@ -996,7 +997,7 @@ impl ChainStore {
         let node = TransformNode {
             parent: TransformId::NONE,
             translate,
-            scale: 1.0,
+            scale: Vec2::ONE,
             base: LogicalPoint::ZERO,
         };
         let (index, generation) = self.transforms.alloc(node, 0);
@@ -1018,7 +1019,7 @@ impl ChainStore {
         true
     }
 
-    pub(crate) fn set_scale(&mut self, id: TransformId, scale: f32) -> bool {
+    pub(crate) fn set_scale(&mut self, id: TransformId, scale: Vec2) -> bool {
         let Some(node) = self.transforms.get_mut(id.index(), id.generation()) else {
             return false;
         };
@@ -1056,7 +1057,7 @@ impl ChainStore {
         self.set_translate(TransformId::new(index, generation), translate)
     }
 
-    pub(crate) fn set_scale_at(&mut self, index: u32, scale: f32) -> bool {
+    pub(crate) fn set_scale_at(&mut self, index: u32, scale: Vec2) -> bool {
         let Some(generation) = self.transforms.generations.get(index as usize).copied() else {
             return false;
         };
@@ -1111,7 +1112,7 @@ impl ChainStore {
         self.transforms.get(index, generation).map(|node| node.base)
     }
 
-    pub(crate) fn scale_at(&self, index: u32) -> Option<f32> {
+    pub(crate) fn scale_at(&self, index: u32) -> Option<Vec2> {
         let generation = self.transforms.generations.get(index as usize).copied()?;
         if generation == 0 {
             return None;
@@ -1594,7 +1595,7 @@ impl ChainStore {
         }
         let transforms = self.transforms.live_count();
         let mut palette_transforms: Vec<[f32; 2]> = Vec::with_capacity(transforms);
-        let mut palette_scales: Vec<f32> = Vec::with_capacity(transforms);
+        let mut palette_scales: Vec<Vec2> = Vec::with_capacity(transforms);
         for index in 0..self.transforms.slots.len() {
             palette_transforms.push(self.accumulate_translate(index as u32, scale));
             palette_scales.push(self.accumulate_scale(index as u32));
@@ -1698,12 +1699,12 @@ impl ChainStore {
         [x, y]
     }
 
-    fn accumulate_scale(&self, index: u32) -> f32 {
-        let mut scale = 1.0f32;
+    fn accumulate_scale(&self, index: u32) -> Vec2 {
+        let mut scale = Vec2::ONE;
         let mut cursor = index;
         let mut depth = 0u8;
         while let Some(node) = self.transforms.live(cursor) {
-            scale *= node.scale;
+            scale = scale * node.scale;
             if node.parent.is_none() || depth >= MAX_CHAIN_DEPTH {
                 break;
             }
@@ -1790,7 +1791,7 @@ mod tests {
         TransformId, TransformNode,
     };
     use crate::{
-        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, dp, px},
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Vec2, dp, px},
         render::layer::LayerTarget,
     };
 
@@ -1811,7 +1812,7 @@ mod tests {
         TransformNode {
             parent,
             translate: LogicalPoint::new(px(x), px(y)),
-            scale: 1.0,
+            scale: Vec2::ONE,
             base: LogicalPoint::ZERO,
         }
     }
@@ -1842,7 +1843,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<ClipId>(), 8);
         assert_eq!(core::mem::size_of::<ScrollId>(), 8);
         assert_eq!(core::mem::size_of::<EffectId>(), 8);
-        assert_eq!(core::mem::size_of::<TransformNode>(), 28);
+        assert_eq!(core::mem::size_of::<TransformNode>(), 32);
         assert_eq!(core::mem::size_of::<ClipNode>(), 44);
         assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
         assert_eq!(core::mem::size_of::<ClipItem>(), 48);
@@ -1935,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_transform_scale_accumulates_through_the_parent_chain() {
+    fn the_cache_transform_scale_accumulates_per_axis_through_the_parent_chain() {
         let mut store = ChainStore::new();
         let parent = store.extend_chain(
             ChainId::NONE,
@@ -1943,7 +1944,7 @@ mod tests {
                 transform: Some(TransformNode {
                     parent: TransformId::NONE,
                     translate: LogicalPoint::ZERO,
-                    scale: 2.0,
+                    scale: Vec2::new(2.0, 3.0),
                     base: LogicalPoint::ZERO,
                 }),
                 ..ChainOwn::default()
@@ -1956,7 +1957,7 @@ mod tests {
                 transform: Some(TransformNode {
                     parent: parent_transform,
                     translate: LogicalPoint::ZERO,
-                    scale: 1.5,
+                    scale: Vec2::new(0.5, 1.5),
                     base: LogicalPoint::ZERO,
                 }),
                 ..ChainOwn::default()
@@ -1964,9 +1965,55 @@ mod tests {
         );
         let child_transform = store.chain_value(child).expect("chain").transform;
         store.rebuild_palettes(DevicePixelRatio::ONE);
-        assert_eq!(store.palettes().transform_scale(parent_transform), 2.0);
-        assert_eq!(store.palettes().transform_scale(child_transform), 3.0);
-        assert_eq!(store.palettes().transform_scale(TransformId::NONE), 1.0);
+        assert_eq!(
+            store.palettes().transform_scale(parent_transform),
+            Vec2::new(2.0, 3.0)
+        );
+        assert_eq!(
+            store.palettes().transform_scale(child_transform),
+            Vec2::new(1.0, 4.5),
+            "级联缩放必须逐轴相乘（非均匀不得被当成均匀）"
+        );
+        assert_eq!(
+            store.palettes().transform_scale(TransformId::NONE),
+            Vec2::ONE
+        );
+        let slot = super::translate_slot(child_transform.index()).expect("slot");
+        assert_eq!(
+            store.palettes().slot_transform(slot),
+            [0.0, 0.0, 1.0, 4.5],
+            "设备调色板入口必须逐轴携带 sx/sy"
+        );
+    }
+
+    #[test]
+    fn the_composite_transform_compensates_the_pivot_per_axis() {
+        let mut store = ChainStore::new();
+        let chain = store.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                transform: Some(TransformNode {
+                    parent: TransformId::NONE,
+                    translate: LogicalPoint::new(px(24.0), px(-8.0)),
+                    scale: Vec2::new(0.5, 1.5),
+                    base: LogicalPoint::ZERO,
+                }),
+                ..ChainOwn::default()
+            },
+        );
+        let transform = store.chain_value(chain).expect("chain").transform;
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let palettes = store.palettes();
+        assert_eq!(
+            palettes.composite_transform(transform, [10.0, 20.0], [8.0, 16.0]),
+            [25.0, -10.0, 0.5, 1.5],
+            "枢轴补偿与组平移必须逐轴复合：tx=(px−shift)(1−sx)+tx、ty=(py−shift)(1−sy)+ty"
+        );
+        assert_eq!(
+            palettes.composite_transform(TransformId::NONE, [10.0, 20.0], [8.0, 16.0]),
+            [0.0, 0.0, 1.0, 1.0],
+            "无合成槽位必须逐轴恒等"
+        );
     }
 
     #[test]
@@ -3104,14 +3151,14 @@ mod motion_binding_tests {
     #[test]
     fn the_scale_patch_only_touches_the_bound_palette_slots() {
         use crate::{
-            math::{DevicePixelRatio, LogicalPoint, px},
+            math::{DevicePixelRatio, LogicalPoint, Vec2, px},
             render::motion::MotionEvaluation,
         };
 
         let mut store = ChainStore::new();
         let first = store.alloc_translate(LogicalPoint::new(px(10.0), px(20.0)));
         let second = store.alloc_translate(LogicalPoint::new(px(-4.0), px(6.0)));
-        assert!(store.set_scale_at(first.index(), 1.5));
+        assert!(store.set_scale_at(first.index(), Vec2::splat(1.5)));
         assert!(store.rebuild_palettes(DevicePixelRatio::new(2.0).expect("scale")));
         let slots = [
             super::translate_slot(first.index()).expect("slot"),
@@ -3128,14 +3175,14 @@ mod motion_binding_tests {
             "未缩放的槽位恒 1"
         );
         let evaluation = MotionEvaluation {
-            scales: smallvec::smallvec![(slots[0], 0.25)],
+            scales: smallvec::smallvec![(slots[0], [0.25, 0.25])],
             ..MotionEvaluation::default()
         };
         let patched = store
             .palettes()
             .with_motion(&evaluation, 77)
             .expect("scale patch");
-        assert_eq!(patched.slot_scale(slots[0]), 0.25);
+        assert_eq!(patched.slot_scale(slots[0]), Vec2::splat(0.25));
         assert_eq!(
             patched.slot_translate(slots[0]),
             [20.0, 40.0],
@@ -3148,7 +3195,7 @@ mod motion_binding_tests {
         );
         let both = MotionEvaluation {
             translates: smallvec::smallvec![(slots[0], [70.0, 90.0])],
-            scales: smallvec::smallvec![(slots[0], 2.0)],
+            scales: smallvec::smallvec![(slots[0], [2.0, 2.0])],
             ..MotionEvaluation::default()
         };
         let patched = store

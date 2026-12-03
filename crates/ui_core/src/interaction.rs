@@ -12,7 +12,7 @@ use crate::{
     app::App,
     event::{Action, ActionSource, Modifiers, PointerButton},
     layout::hit_test::HitResult,
-    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Vec2, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{color::Color, style::Cursor},
     window::WindowId,
@@ -701,7 +701,7 @@ pub enum AnimatedValue {
 pub enum AnimationTarget {
     Opacity(f32),
     Translate(LogicalPoint),
-    Scale(LogicalPoint),
+    Scale(Vec2),
     Rotate(f32),
     Fill(Color),
     Clip(LogicalRect),
@@ -712,6 +712,11 @@ pub enum AnimationTarget {
 }
 
 impl AnimationTarget {
+    #[must_use]
+    pub fn scale(uniform: f32) -> Self {
+        Self::Scale(Vec2::splat(uniform))
+    }
+
     #[must_use]
     pub fn is_layout(self) -> bool {
         matches!(
@@ -746,19 +751,13 @@ impl AnimationTarget {
                     )))
                 }
             }
-            Self::Scale(point) => {
-                if point.x.value().is_finite() && point.y.value().is_finite() {
-                    if point.x == point.y {
-                        if point.x.value() >= 0.0 {
-                            Ok(self)
-                        } else {
-                            Err(invalid(smol_str::SmolStr::new_static(
-                                "scale must be non-negative",
-                            )))
-                        }
+            Self::Scale(scale) => {
+                if scale.is_finite() {
+                    if scale.x >= 0.0 && scale.y >= 0.0 {
+                        Ok(self)
                     } else {
                         Err(invalid(smol_str::SmolStr::new_static(
-                            "scale must be uniform on both axes",
+                            "scale must be non-negative",
                         )))
                     }
                 } else {

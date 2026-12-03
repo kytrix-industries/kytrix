@@ -181,7 +181,9 @@ impl LayerOp {
 
     pub(crate) fn composite_bounds(&self, palette: Option<&Palettes>) -> LogicalRect {
         let pivot = crate::math::LogicalPoint::new(px(self.pivot[0]), px(self.pivot[1]));
-        let scale = palette.map_or(1.0, |palette| palette.transform_scale(self.transform));
+        let scale = palette.map_or(crate::math::Vec2::ONE, |palette| {
+            palette.transform_scale(self.transform)
+        });
         self.target.logical_rect().scaled_about(pivot, scale)
     }
 
@@ -387,7 +389,7 @@ mod tests {
         layer_clips, rebase_translate,
     };
     use crate::{
-        math::{DevicePixelRatio, LogicalPoint, LogicalRect, px},
+        math::{DevicePixelRatio, LogicalPoint, LogicalRect, Vec2, px},
         paint::{
             color::Color,
             primitive::{Primitive, Quad, QuadPaint},
@@ -412,7 +414,7 @@ mod tests {
         TransformNode {
             parent: TransformId::NONE,
             translate: LogicalPoint::new(px(x), px(y)),
-            scale: 1.0,
+            scale: Vec2::ONE,
             base: LogicalPoint::ZERO,
         }
     }

@@ -8,7 +8,7 @@ use crate::{
     error::EngineError,
     focus::visible::FocusPaint,
     math::{
-        DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, PhysicalPx, dp,
+        DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, PhysicalPx, Vec2, dp,
         physical_px, px,
     },
     node::{
@@ -496,6 +496,32 @@ impl PopupScale {
     }
 }
 
+fn compose_composite_scale(
+    popup: Option<PopupScale>,
+    animated: Vec2,
+    origin: LogicalPoint,
+) -> (Vec2, LogicalPoint) {
+    let Some(popup) = popup else {
+        return (animated, origin);
+    };
+    let scale = Vec2::new(popup.factor * animated.x, popup.factor * animated.y);
+    let residual_x = popup.pivot.x.value() * (1.0 - popup.factor)
+        + popup.factor * origin.x.value() * (1.0 - animated.x);
+    let residual_y = popup.pivot.y.value() * (1.0 - popup.factor)
+        + popup.factor * origin.y.value() * (1.0 - animated.y);
+    let pivot_x = if (1.0 - scale.x).abs() <= f32::EPSILON {
+        popup.pivot.x
+    } else {
+        px(residual_x / (1.0 - scale.x))
+    };
+    let pivot_y = if (1.0 - scale.y).abs() <= f32::EPSILON {
+        popup.pivot.y
+    } else {
+        px(residual_y / (1.0 - scale.y))
+    };
+    (scale, LogicalPoint::new(pivot_x, pivot_y))
+}
+
 fn scale_canvas(
     canvas: &crate::paint::canvas::Canvas,
     scale: PopupScale,
@@ -733,7 +759,7 @@ struct GroupComposite {
 #[derive(Clone, Copy)]
 struct CompositeTransform {
     pivot: LogicalPoint,
-    scale: f32,
+    scale: Vec2,
     translate: LogicalPoint,
     popup: bool,
 }
@@ -913,8 +939,10 @@ fn paint_node_emit(
         .map(PopupTransform::paint_scale)
         .filter(|scale| *scale != 1.0);
     let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
+    let non_uniform_scale = !animated_scale.is_uniform();
+    let composable_content = !state.needs_screen_bake && state.geometry.is_none();
     let composite_layer =
-        state.children_range.len() > 0 && !state.needs_screen_bake && state.geometry.is_none();
+        composable_content && (state.children_range.len() > 0 || non_uniform_scale);
     #[cfg(feature = "test-support")]
     let popup_composite_allowed = !context.tree.popup_scale_baking();
     #[cfg(not(feature = "test-support"))]
@@ -925,26 +953,15 @@ fn paint_node_emit(
             factor,
             pivot: transform.map_or(LogicalPoint::ZERO, |transform| transform.pivot),
         });
-    let animated = animated_scale != 1.0 || animated_translate != LogicalPoint::ZERO;
+    let animated = animated_scale != Vec2::ONE || animated_translate != LogicalPoint::ZERO;
     let composite_transform = if composite_layer
         && (context.mode.is_full() || layer_scale.is_some())
         && (animated || popup_composite.is_some())
     {
-        let composed = popup_composite.map_or(
-            PopupScale {
-                factor: animated_scale,
-                pivot: state.origin,
-            },
-            |popup| {
-                popup.then(PopupScale {
-                    factor: animated_scale,
-                    pivot: state.origin,
-                })
-            },
-        );
+        let (scale, pivot) = compose_composite_scale(popup_composite, animated_scale, state.origin);
         Some(CompositeTransform {
-            pivot: composed.pivot,
-            scale: composed.factor,
+            pivot,
+            scale,
             translate: animated_translate,
             popup: popup_composite.is_some(),
         })
@@ -955,7 +972,7 @@ fn paint_node_emit(
     {
         Some(CompositeTransform {
             pivot: stale.pivot,
-            scale: 1.0,
+            scale: Vec2::ONE,
             translate: LogicalPoint::ZERO,
             popup: true,
         })
@@ -1732,7 +1749,7 @@ fn sync_chunk_scale(
     if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
         return;
     }
-    let previous = context.tree.chains().scale_at(index).unwrap_or(1.0);
+    let previous = context.tree.chains().scale_at(index).unwrap_or(Vec2::ONE);
     if previous == scale {
         return;
     }
@@ -2348,12 +2365,12 @@ fn rebuild_chunk(
         .flatten();
 
     let animated_scale = if composite_transform {
-        1.0
+        Vec2::ONE
     } else {
         context.tree.animated_scale_at(node.index() as usize)
     };
-    let bake_scale = (!external_candidate && animated_scale != 1.0).then(|| PopupScale {
-        factor: animated_scale,
+    let bake_scale = (!external_candidate && animated_scale != Vec2::ONE).then(|| PopupScale {
+        factor: animated_scale.x,
         pivot: LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
     });
     let chunk_scale = match (
@@ -2416,9 +2433,9 @@ fn rebuild_chunk(
             shift_primitive(primitive, delta);
         }
     }
-    if external_candidate && !external && animated_scale != 1.0 {
+    if external_candidate && !external && animated_scale != Vec2::ONE {
         let scale = PopupScale {
-            factor: animated_scale,
+            factor: animated_scale.x,
             pivot: LogicalPoint::new(origin.x - bake.x, origin.y - bake.y),
         };
         context.chunk_scratch = std::mem::take(&mut context.chunk_scratch)
@@ -4015,8 +4032,8 @@ mod tests {
     use crate::{
         focus::visible::FocusPaint,
         math::{
-            DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, Transform, dp,
-            physical_px, px,
+            DevicePixelRatio, DeviceRect, LogicalPoint, LogicalPx, LogicalRect, Transform, Vec2,
+            dp, physical_px, px,
         },
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         paint::{
@@ -10874,7 +10891,7 @@ mod tests {
             LogicalRect::new(px(20.0), px(20.0), px(40.0), px(40.0)),
         );
         fade(&mut h, outer, 0.5);
-        assert!(h.tree.set_animated_scale(inner, 0.75));
+        assert!(h.tree.set_animated_scale(inner, Vec2::splat(0.75)));
         let _ = h.paint();
         let layers = h.tree.layers().ops();
         assert_eq!(layers.len(), 2, "父 α 层 + 内层 scale 层");
@@ -10900,17 +10917,15 @@ mod tests {
                 .chains()
                 .palettes()
                 .transform_scale(layers[0].transform),
-            0.75
+            Vec2::splat(0.75)
         );
         assert_eq!(layers[0].pivot, [10.0, 10.0], "内层枢轴 = 自己的布局原点");
-        assert!(
-            (h.tree
+        assert_eq!(
+            h.tree
                 .chains()
                 .palettes()
-                .transform_scale(layers[1].transform)
-                - 1.0)
-                .abs()
-                < f32::EPSILON,
+                .transform_scale(layers[1].transform),
+            Vec2::ONE,
             "父层没有 scale，合成缩放必须恒 1"
         );
         let child_quad = chunk_primitives(&h, child);
@@ -10941,7 +10956,7 @@ mod tests {
         layout_all(&mut h.tree);
         let group_bounds = h.tree.get(group).expect("group").layout().bounds;
         let child_bounds = h.tree.get(child).expect("child").layout().bounds;
-        assert!(h.tree.set_animated_scale(group, 1.5));
+        assert!(h.tree.set_animated_scale(group, Vec2::splat(1.5)));
         h.tree.force_full_paint();
         let _ = h.paint();
         let layers = h.tree.layers().ops();
@@ -10953,7 +10968,7 @@ mod tests {
         );
         assert_eq!(
             h.tree.chains().palettes().transform_scale(layer.transform),
-            1.5,
+            Vec2::splat(1.5),
             "调色板 sx/sy 必须接合成"
         );
         assert_eq!(
@@ -10986,7 +11001,7 @@ mod tests {
             "层内容 = 组自身 chunk + 子节点 chunk"
         );
 
-        assert!(h.tree.set_animated_scale(group, 1.0));
+        assert!(h.tree.set_animated_scale(group, Vec2::splat(1.0)));
         h.tree.force_full_paint();
         let _ = h.paint();
         assert!(
@@ -10997,6 +11012,182 @@ mod tests {
             h.tree.layers().ops().is_empty(),
             "没有 α/重叠/cache 的普通组不得留层"
         );
+    }
+
+    #[test]
+    fn a_non_uniform_scale_on_a_container_composites_per_axis_and_stops_baking() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(80.0, 80.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(20.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, group)
+            .expect("child");
+        layout_all(&mut h.tree);
+        let group_bounds = h.tree.get(group).expect("group").layout().bounds;
+        let child_bounds = h.tree.get(child).expect("child").layout().bounds;
+        assert!(h.tree.set_animated_scale(group, Vec2::new(0.5, 1.5)));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "非均匀 scale 必须强制 Layer 通道");
+        let layer = &layers[0];
+        assert_eq!(
+            h.tree.chains().palettes().transform_scale(layer.transform),
+            Vec2::new(0.5, 1.5),
+            "层合成调色板必须逐轴携带 sx/sy"
+        );
+        assert_eq!(
+            layer.pivot,
+            [group_bounds.origin.x.value(), group_bounds.origin.y.value()],
+            "非均匀缩放的枢轴仍是组布局原点"
+        );
+        assert_eq!(
+            layer.target,
+            crate::render::layer::LayerTarget::bucket(group_bounds, h.scale),
+            "层 target 桶由 1:1 内容包围盒决定（与缩放无关）"
+        );
+        let primitives = chunk_primitives(&h, group);
+        let Primitive::Quad(quad) = &primitives[0] else {
+            panic!("组的背景必须是 Quad");
+        };
+        assert_eq!(
+            quad.bounds, group_bounds,
+            "组自身 chunk 不得烘焙非均匀 scale"
+        );
+        let child_primitives = chunk_primitives(&h, child);
+        let Primitive::Quad(child_quad) = &child_primitives[0] else {
+            panic!("子节点背景必须是 Quad");
+        };
+        assert_eq!(
+            child_quad.bounds, child_bounds,
+            "子节点 chunk 不得烘焙非均匀 scale"
+        );
+
+        assert!(h.tree.set_animated_scale(group, Vec2::ONE));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        assert!(
+            h.tree.layer_scale(group).is_none(),
+            "非均匀 scale 回到 1 必须释放合成槽位"
+        );
+    }
+
+    #[test]
+    fn a_non_uniform_scale_on_a_leaf_forces_a_composite_layer() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let leaf = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 40.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("leaf");
+        layout_all(&mut h.tree);
+        let bounds = h.tree.get(leaf).expect("leaf").layout().bounds;
+        assert!(h.tree.set_animated_scale(leaf, Vec2::new(0.5, 1.5)));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "叶子非均匀缩放必须走离屏层合成");
+        let layer = &layers[0];
+        assert_eq!(
+            h.tree.chains().palettes().transform_scale(layer.transform),
+            Vec2::new(0.5, 1.5)
+        );
+        assert_eq!(layer.content.len(), 1, "叶子的层内容必须包含它自己的 chunk");
+        assert_eq!(
+            layer.target,
+            crate::render::layer::LayerTarget::bucket(bounds, h.scale),
+            "叶子层 target 桶由 1:1 内容包围盒决定"
+        );
+        let primitives = chunk_primitives(&h, leaf);
+        let Primitive::Quad(quad) = &primitives[0] else {
+            panic!("叶子的背景必须是 Quad");
+        };
+        assert_eq!(quad.bounds, bounds, "叶子内容不得烘焙非均匀 scale");
+
+        assert!(h.tree.set_animated_scale(leaf, Vec2::splat(2.0)));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        assert!(
+            h.tree.layer_scale(leaf).is_none(),
+            "均匀 scale 的叶子仍走 chunk 调色板（不建层）"
+        );
+        let chunk = h.tree.chunk_of(leaf).expect("leaf chunk");
+        let index = h.tree.chunks.chunk_translate(chunk);
+        assert_eq!(
+            h.tree.chains().scale_at(index),
+            Some(Vec2::splat(2.0)),
+            "均匀 scale 的叶子继续走 chunk 调色板缩放"
+        );
+    }
+
+    #[test]
+    fn nested_uniform_and_non_uniform_scales_become_two_nested_layers() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let outer = NodeBuilder::boxed()
+            .style(fixed_style(80.0, 80.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("outer");
+        let inner = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 40.0))
+            .paint(with_white())
+            .build(&mut h.tree, outer)
+            .expect("inner");
+        let leaf = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, inner)
+            .expect("leaf");
+        layout_all(&mut h.tree);
+        let inner_bounds = h.tree.get(inner).expect("inner").layout().bounds;
+        let leaf_bounds = h.tree.get(leaf).expect("leaf").layout().bounds;
+        assert!(h.tree.set_animated_scale(outer, Vec2::splat(2.0)));
+        assert!(h.tree.set_animated_scale(inner, Vec2::new(0.5, 1.5)));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 2, "均匀外层 × 非均匀内层必须是两层嵌套");
+        let palette = h.tree.chains().palettes();
+        let inner_layer = layers
+            .iter()
+            .find(|layer| palette.transform_scale(layer.transform) == Vec2::new(0.5, 1.5))
+            .expect("非均匀内层");
+        let outer_layer = layers
+            .iter()
+            .find(|layer| palette.transform_scale(layer.transform) == Vec2::splat(2.0))
+            .expect("均匀外层");
+        assert_eq!(
+            inner_layer.parent,
+            outer_layer.effect.index() + 1,
+            "内层必须折叠进外层的层 op"
+        );
+        assert_eq!(
+            inner_layer.pivot,
+            [inner_bounds.origin.x.value(), inner_bounds.origin.y.value()]
+        );
+        assert_eq!(
+            inner_layer.target,
+            crate::render::layer::LayerTarget::bucket(inner_layer.bounds, h.scale),
+            "非均匀内层 target 仍是 1:1 内容桶"
+        );
+        let inner_quad = chunk_primitives(&h, inner);
+        let Primitive::Quad(quad) = &inner_quad[0] else {
+            panic!("内层背景必须是 Quad");
+        };
+        assert_eq!(quad.bounds, inner_bounds, "内层内容不烘焙非均匀 scale");
+        let leaf_quad = chunk_primitives(&h, leaf);
+        let Primitive::Quad(quad) = &leaf_quad[0] else {
+            panic!("叶子背景必须是 Quad");
+        };
+        assert_eq!(quad.bounds, leaf_bounds, "叶子内容不烘焙祖先非均匀 scale");
     }
 
     #[test]
@@ -11030,7 +11221,7 @@ mod tests {
         let palettes = h.tree.chains().palettes();
         assert_eq!(
             palettes.transform_scale(layer.transform),
-            1.0,
+            Vec2::splat(1.0),
             "纯平移不得引入合成缩放"
         );
         assert_eq!(
@@ -11112,7 +11303,7 @@ mod tests {
                 blocked: false,
             }),
         );
-        assert!(h.tree.set_animated_scale(group, 0.8));
+        assert!(h.tree.set_animated_scale(group, Vec2::splat(0.8)));
         h.tree.force_full_paint();
         let _ = h.paint();
         let layers = h.tree.layers().ops();
@@ -11125,7 +11316,7 @@ mod tests {
         let combined = 0.9f32 * 0.8;
         assert_eq!(
             h.tree.chains().palettes().transform_scale(layer.transform),
-            combined,
+            Vec2::splat(combined),
             "调色板 sx/sy 必须是两个缩放的乘积"
         );
         let residual_x = pivot.x.value() * (1.0 - 0.9) + 0.9 * origin.x.value() * (1.0 - 0.8);
@@ -11154,6 +11345,63 @@ mod tests {
                 (layer.pivot[1]) * (1.0 - combined)
             ],
             "合成 quad 的 tx/ty 必须是合并枢轴的补偿"
+        );
+    }
+
+    #[test]
+    fn a_popup_scale_composes_a_non_uniform_animated_scale_per_axis() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let group = NodeBuilder::boxed()
+            .style(fixed_style(100.0, 100.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("group");
+        let _child = NodeBuilder::boxed()
+            .style(fixed_style(20.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, group)
+            .expect("child");
+        layout_all(&mut h.tree);
+        let origin = h.tree.get(group).expect("group").layout().bounds.origin;
+        let pivot = LogicalPoint::new(px(90.0), px(100.0));
+        h.tree.set_popup_transform(
+            group,
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity: 1.0,
+                scale: 0.5,
+                pivot,
+                blocked: false,
+            }),
+        );
+        assert!(h.tree.set_animated_scale(group, Vec2::new(2.0, 0.5)));
+        h.tree.force_full_paint();
+        let _ = h.paint();
+        let layers = h.tree.layers().ops();
+        assert_eq!(layers.len(), 1, "popup 与非均匀动画缩放必须合并在同一层");
+        let layer = &layers[0];
+        assert_eq!(
+            h.tree.chains().palettes().transform_scale(layer.transform),
+            Vec2::new(1.0, 0.25),
+            "逐轴乘积为 (0.5×2.0, 0.5×0.5)"
+        );
+        let residual_y = pivot.y.value() * (1.0 - 0.5) + 0.5 * origin.y.value() * (1.0 - 0.5);
+        assert_eq!(
+            layer.pivot,
+            [pivot.x.value(), residual_y / (1.0 - 0.25)],
+            "一轴合并为 1 时该轴枢轴不参与补偿，另一轴仍必须解出独立枢轴"
+        );
+        let words = h.tree.chains().palettes().composite_transform(
+            layer.transform,
+            [layer.pivot[0], layer.pivot[1]],
+            [0.0, 0.0],
+        );
+        assert_eq!(words[0], 0.0, "sx=1 轴的枢轴补偿必须为 0");
+        assert_eq!(
+            words[1],
+            layer.pivot[1] * (1.0 - 0.25),
+            "sy 轴的枢轴补偿必须逐轴独立"
         );
     }
 
@@ -11199,7 +11447,7 @@ mod tests {
         let layer = &layers[0];
         assert_eq!(
             h.tree.chains().palettes().transform_scale(layer.transform),
-            0.75,
+            Vec2::splat(0.75),
             "层合成槽位必须写入 popup scale"
         );
         assert_eq!(

@@ -21,7 +21,7 @@ pub(crate) struct MotionFrame {
     pub done: bool,
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
-    pub scales: smallvec::SmallVec<[(u32, f32); 8]>,
+    pub scales: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
     pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
     pub scroll_revision: u64,
 }

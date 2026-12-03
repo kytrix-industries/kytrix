@@ -1,7 +1,7 @@
 use crate::{
     error::EngineError,
     interaction::{AnimationSpec, AnimationTarget, ScrollConfig},
-    math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, Vec2, px},
     node::{builder::NodeBuilder, cache::CacheMode, id::NodeId},
     paint::{
         canvas::Canvas,
@@ -728,7 +728,7 @@ fn a_cache_group_keeps_its_target_across_composite_scale_changes() {
             .animate(
                 window,
                 group,
-                AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
+                AnimationTarget::scale(scale),
                 AnimationSpec::Tween {
                     duration: std::time::Duration::ZERO,
                     easing: crate::interaction::Easing::Linear,
@@ -753,6 +753,7 @@ fn a_cache_group_keeps_its_target_across_composite_scale_changes() {
                 .chains()
                 .palettes()
                 .transform_scale(layers[0].transform)
+                .x
                 - scale)
                 .abs()
                 < 1e-6,
@@ -838,7 +839,7 @@ fn a_cache_group_translate_keeps_its_target_and_hits_the_bitmap() {
         );
         assert_eq!(
             palettes.transform_scale(layers[0].transform),
-            1.0,
+            Vec2::splat(1.0),
             "translate 不得改合成缩放"
         );
         let warm = present(&app, &mut pixels);
@@ -929,6 +930,7 @@ fn a_cached_popup_layer_hits_within_one_scale_bucket_and_keeps_its_target() {
             .chains()
             .palettes()
             .transform_scale(layers[0].transform)
+            .x
     };
     assert!(
         (palette_scale(&app) - popup_scale(&app)).abs() < 1e-6,

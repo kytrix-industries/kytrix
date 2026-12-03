@@ -1113,7 +1113,10 @@ mod tests {
         let start = Instant::now();
         let table = motion_table(
             MotionBinding::Scale { slot },
-            MotionValue::Scalar { from: 1.0, to: 2.0 },
+            MotionValue::ScalePair {
+                from: [1.0, 1.0],
+                to: [1.5, 2.5],
+            },
             start,
             13,
         );
@@ -1123,9 +1126,9 @@ mod tests {
             .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
             .expect("motion snapshot");
         let report = renderer.take_motion_report().expect("motion report");
-        assert_eq!(report.scale_for(slot), Some(1.5));
+        assert_eq!(report.scale_for(slot), Some([1.25, 1.75]));
         let mut evaluation = MotionEvaluation::default();
-        evaluation.scales.push((slot, 1.5));
+        evaluation.scales.push((slot, [1.25, 1.75]));
         let patched = palette
             .with_motion(&evaluation, 79)
             .expect("patched palette");
@@ -1437,7 +1440,10 @@ mod tests {
                 },
                 MotionTrack {
                     binding: MotionBinding::LayerScale { slot },
-                    value: MotionValue::Scalar { from: 1.0, to: 2.0 },
+                    value: MotionValue::ScalePair {
+                        from: [1.0, 1.0],
+                        to: [1.5, 2.5],
+                    },
                     start,
                     curve: crate::interaction::MotionCurve::Tween {
                         duration: Duration::from_millis(400),
@@ -1463,7 +1469,11 @@ mod tests {
             Some([8.0, 0.0]),
             "半程平移曲线值"
         );
-        assert_eq!(report.scale_for(slot), Some(1.5), "半程缩放曲线值");
+        assert_eq!(
+            report.scale_for(slot),
+            Some([1.25, 1.75]),
+            "半程缩放曲线值必须逐轴"
+        );
         assert!(!report.done, "半程不得报告完成");
         assert_eq!(
             renderer.motion_counters(),
@@ -1519,7 +1529,10 @@ mod tests {
                     ),
                     (
                         MotionBinding::Scale { slot },
-                        MotionValue::Scalar { from: 1.0, to: 2.0 },
+                        MotionValue::ScalePair {
+                            from: [1.0, 1.0],
+                            to: [1.5, 2.5],
+                        },
                     ),
                 ] {
                     generation += 1;
@@ -1554,12 +1567,10 @@ mod tests {
                             "spring translate y",
                         );
                     } else {
-                        assert_report_matches(
-                            evaluation.scale_for(slot).expect("cpu scale"),
-                            report.scale_for(slot),
-                            1e-4,
-                            "spring scale",
-                        );
+                        let cpu = evaluation.scale_for(slot).expect("cpu scale");
+                        let gpu = report.scale_for(slot).expect("gpu scale");
+                        assert_report_matches(cpu[0], Some(gpu[0]), 1e-4, "spring scale sx");
+                        assert_report_matches(cpu[1], Some(gpu[1]), 1e-4, "spring scale sy");
                     }
                     let patched = palette
                         .with_motion(&evaluation, 200 + generation as u32)

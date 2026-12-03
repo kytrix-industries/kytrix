@@ -309,6 +309,95 @@ pub type DeviceSize = Size<DevicePx>;
 
 pub type LogicalEdges = Edges<LogicalPx>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    pub const ONE: Self = Self { x: 1.0, y: 1.0 };
+
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    pub const fn splat(value: f32) -> Self {
+        Self { x: value, y: value }
+    }
+
+    #[must_use]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
+    #[must_use]
+    pub fn is_uniform(self) -> bool {
+        self.x == self.y
+    }
+
+    #[must_use]
+    pub fn min_axis(self) -> f32 {
+        self.x.min(self.y)
+    }
+
+    #[must_use]
+    pub fn max_axis(self) -> f32 {
+        self.x.max(self.y)
+    }
+
+    #[must_use]
+    pub fn to_array(self) -> [f32; 2] {
+        [self.x, self.y]
+    }
+}
+
+impl Mul for Vec2 {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            x: self.x * rhs.x,
+            y: self.y * rhs.y,
+        }
+    }
+}
+
+impl Mul<f32> for Vec2 {
+    type Output = Self;
+
+    fn mul(self, rhs: f32) -> Self {
+        Self {
+            x: self.x * rhs,
+            y: self.y * rhs,
+        }
+    }
+}
+
+impl Div for Vec2 {
+    type Output = Self;
+
+    fn div(self, rhs: Self) -> Self {
+        Self {
+            x: self.x / rhs.x,
+            y: self.y / rhs.y,
+        }
+    }
+}
+
+impl Div<f32> for Vec2 {
+    type Output = Self;
+
+    fn div(self, rhs: f32) -> Self {
+        Self {
+            x: self.x / rhs,
+            y: self.y / rhs,
+        }
+    }
+}
+
 macro_rules! point_size {
     ($t:ident) => {
         impl Point<$t> {
@@ -667,21 +756,21 @@ rect_edges!(LogicalPx);
 
 impl LogicalRect {
     #[must_use]
-    pub fn scaled_about_origin(self, scale: f32) -> Self {
+    pub fn scaled_about_origin(self, scale: Vec2) -> Self {
         Self {
             origin: self.origin,
-            size: self.size * scale,
+            size: self.size.scaled_axes(scale),
         }
     }
 
     #[must_use]
-    pub fn scaled_about(self, pivot: LogicalPoint, scale: f32) -> Self {
+    pub fn scaled_about(self, pivot: LogicalPoint, scale: Vec2) -> Self {
         Self {
             origin: LogicalPoint::new(
-                px(pivot.x.value() + (self.origin.x.value() - pivot.x.value()) * scale),
-                px(pivot.y.value() + (self.origin.y.value() - pivot.y.value()) * scale),
+                px(pivot.x.value() + (self.origin.x.value() - pivot.x.value()) * scale.x),
+                px(pivot.y.value() + (self.origin.y.value() - pivot.y.value()) * scale.y),
             ),
-            size: self.size * scale,
+            size: self.size.scaled_axes(scale),
         }
     }
 }
@@ -698,6 +787,14 @@ impl Size<LogicalPx> {
     #[must_use]
     pub fn area(self) -> f32 {
         self.width.value() * self.height.value()
+    }
+
+    #[must_use]
+    pub fn scaled_axes(self, scale: Vec2) -> Self {
+        Self {
+            width: px(self.width.value() * scale.x),
+            height: px(self.height.value() * scale.y),
+        }
     }
 }
 
@@ -1265,6 +1362,46 @@ mod tests {
 
     fn device(x0: i32, y0: i32, x1: i32, y1: i32) -> DeviceRect {
         DeviceRect::new(dp(x0), dp(y0), dp(x1), dp(y1))
+    }
+
+    #[test]
+    fn vec2_carries_two_independent_axes() {
+        assert_eq!(Vec2::splat(2.0), Vec2::new(2.0, 2.0));
+        assert!(Vec2::splat(2.0).is_uniform());
+        assert!(!Vec2::new(2.0, 3.0).is_uniform());
+        assert!(Vec2::new(2.0, 3.0).is_finite());
+        assert!(!Vec2::new(f32::NAN, 3.0).is_finite());
+        assert_eq!(
+            Vec2::new(1.0, 2.0) * Vec2::new(3.0, 4.0),
+            Vec2::new(3.0, 8.0)
+        );
+        assert_eq!(
+            Vec2::new(3.0, 8.0) / Vec2::new(3.0, 4.0),
+            Vec2::new(1.0, 2.0)
+        );
+        assert_eq!(Vec2::new(1.0, 2.0) * 0.5, Vec2::new(0.5, 1.0));
+        assert_eq!(Vec2::new(0.5, 1.5).max_axis(), 1.5);
+        assert_eq!(Vec2::new(0.5, 1.5).min_axis(), 0.5);
+        assert_eq!(Vec2::new(0.5, 1.5).to_array(), [0.5, 1.5]);
+        assert_eq!(Vec2::ZERO.to_array(), [0.0, 0.0]);
+        assert_eq!(Vec2::ONE.to_array(), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn non_uniform_rect_scaling_is_per_axis() {
+        let bounds = rect(10.0, 20.0, 40.0, 60.0);
+        assert_eq!(
+            bounds.scaled_about_origin(Vec2::new(0.5, 1.5)),
+            rect(10.0, 20.0, 20.0, 90.0)
+        );
+        assert_eq!(
+            bounds.scaled_about(LogicalPoint::new(px(0.0), px(0.0)), Vec2::new(0.5, 1.5)),
+            rect(5.0, 30.0, 20.0, 90.0)
+        );
+        assert_eq!(
+            LogicalSize::new(px(10.0), px(20.0)).scaled_axes(Vec2::new(3.0, 0.25)),
+            LogicalSize::new(px(30.0), px(5.0))
+        );
     }
 
     #[test]

@@ -55,12 +55,14 @@ impl MotionBinding {
 pub(crate) enum MotionValue {
     Scalar { from: f32, to: f32 },
     DevicePair { from: [f32; 2], to: [f32; 2] },
+    ScalePair { from: [f32; 2], to: [f32; 2] },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MotionSample {
     Scalar(f32),
     DevicePair([f32; 2]),
+    ScalePair([f32; 2]),
 }
 
 impl MotionValue {
@@ -70,6 +72,10 @@ impl MotionValue {
             Self::DevicePair { from, to } => MotionSample::DevicePair([
                 anim::curve_lerp(from[0], to[0], progress).round(),
                 anim::curve_lerp(from[1], to[1], progress).round(),
+            ]),
+            Self::ScalePair { from, to } => MotionSample::ScalePair([
+                anim::curve_lerp(from[0], to[0], progress),
+                anim::curve_lerp(from[1], to[1], progress),
             ]),
         }
     }
@@ -165,7 +171,7 @@ impl MotionTable {
             }
             match track.sample_at(now) {
                 MotionSample::Scalar(value) => Some(value),
-                MotionSample::DevicePair(_) => None,
+                MotionSample::DevicePair(_) | MotionSample::ScalePair(_) => None,
             }
         })
     }
@@ -222,15 +228,21 @@ impl MotionTable {
                 | (MotionBinding::LayerTranslate { slot }, MotionSample::DevicePair(value)) => {
                     evaluation.translates.push((*slot, value));
                 }
-                (MotionBinding::Scale { slot }, MotionSample::Scalar(value))
-                | (MotionBinding::LayerScale { slot }, MotionSample::Scalar(value)) => {
+                (MotionBinding::Scale { slot }, MotionSample::ScalePair(value))
+                | (MotionBinding::LayerScale { slot }, MotionSample::ScalePair(value)) => {
                     evaluation.scales.push((*slot, value));
                 }
                 (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::Alpha { .. }, MotionSample::ScalePair(_))
                 | (MotionBinding::LayerAlpha { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::LayerAlpha { .. }, MotionSample::ScalePair(_))
                 | (MotionBinding::Translate { .. }, MotionSample::Scalar(_))
+                | (MotionBinding::Translate { .. }, MotionSample::ScalePair(_))
+                | (MotionBinding::Scale { .. }, MotionSample::Scalar(_))
                 | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_))
                 | (MotionBinding::LayerTranslate { .. }, MotionSample::Scalar(_))
+                | (MotionBinding::LayerTranslate { .. }, MotionSample::ScalePair(_))
+                | (MotionBinding::LayerScale { .. }, MotionSample::Scalar(_))
                 | (MotionBinding::LayerScale { .. }, MotionSample::DevicePair(_)) => {}
             }
             evaluation.active |= active;
@@ -243,7 +255,7 @@ impl MotionTable {
 pub(crate) struct MotionEvaluation {
     pub values: SmallVec<[(u32, f32); 4]>,
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
-    pub scales: SmallVec<[(u32, f32); 8]>,
+    pub scales: SmallVec<[(u32, [f32; 2]); 8]>,
     pub alpha_factor: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
     pub linear_up_factor: SmallVec<[(u32, f32); 8]>,
@@ -261,7 +273,7 @@ impl MotionEvaluation {
     }
 
     #[cfg(test)]
-    pub(crate) fn scale_for(&self, slot: u32) -> Option<f32> {
+    pub(crate) fn scale_for(&self, slot: u32) -> Option<[f32; 2]> {
         self.scales
             .iter()
             .find(|(index, _)| *index == slot)
@@ -322,10 +334,10 @@ mod tests {
         }
     }
 
-    fn scale_track(slot: u32, from: f32, to: f32, start: Instant) -> MotionTrack {
+    fn scale_track(slot: u32, from: [f32; 2], to: [f32; 2], start: Instant) -> MotionTrack {
         MotionTrack {
             binding: MotionBinding::Scale { slot },
-            value: MotionValue::Scalar { from, to },
+            value: MotionValue::ScalePair { from, to },
             start,
             curve: crate::interaction::MotionCurve::Tween {
                 duration: Duration::from_millis(100),
@@ -505,12 +517,12 @@ mod tests {
     #[test]
     fn a_scale_track_evaluates_the_curve_without_touching_the_alpha_report() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![scale_track(5, 1.0, 2.0, start)], 4);
+        let table = MotionTable::new(vec![scale_track(5, [1.0, 1.0], [2.0, 4.0], start)], 4);
         let quarter = table.evaluate(start + Duration::from_millis(25));
         assert_eq!(
             quarter.scale_for(5),
-            Some(1.25),
-            "缩放轨道按曲线求值，不做整像素取整"
+            Some([1.25, 1.75]),
+            "缩放轨道按曲线逐轴求值，不做整像素取整"
         );
         assert_eq!(quarter.translates.len(), 0, "缩放轨道不得改动平移槽位");
         assert_eq!(quarter.alpha_factor.len(), 0, "缩放轨道不得改动 α 槽位");
