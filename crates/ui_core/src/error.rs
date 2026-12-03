@@ -108,6 +108,9 @@ pub enum EngineError {
     #[error("invalid animation target for {node:?}: {detail}")]
     AnimationTargetInvalid { node: NodeId, detail: SmolStr },
 
+    #[error("invalid spring animation parameters: {detail}")]
+    AnimationSpringInvalid { detail: SmolStr },
+
     #[error("invalid DPI scale factor {factor}: must be finite and greater than zero")]
     InvalidDpiScale { factor: f32 },
 

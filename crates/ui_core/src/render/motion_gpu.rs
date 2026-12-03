@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Instant};
 use smallvec::SmallVec;
 
 use crate::{
-    interaction::Easing,
+    interaction::{Easing, MotionCurve, SpringKind},
     render::motion::{MotionBinding, MotionTable, MotionValue},
     window::WindowId,
 };
@@ -45,14 +45,17 @@ pub(crate) const MOTION_TRACK_KIND_LAYER_TRANSFORM: u32 = 4;
 pub(crate) const MOTION_LAYER_CHANNEL_TRANSLATE: u32 = 0;
 pub(crate) const MOTION_LAYER_CHANNEL_SCALE: u32 = 1;
 
-pub(crate) const MOTION_EASING_LINEAR: u32 = 0;
-pub(crate) const MOTION_EASING_EASE_OUT_CUBIC: u32 = 1;
+pub(crate) const MOTION_CURVE_LINEAR: u32 = 0;
+pub(crate) const MOTION_CURVE_EASE_OUT_CUBIC: u32 = 1;
+pub(crate) const MOTION_CURVE_SPRING_UNDER_DAMPED: u32 = 2;
+pub(crate) const MOTION_CURVE_SPRING_CRITICALLY_DAMPED: u32 = 3;
+pub(crate) const MOTION_CURVE_SPRING_OVER_DAMPED: u32 = 4;
 
 pub(crate) const MOTION_ALPHA_WEIGHT: u32 = 1;
 pub(crate) const MOTION_ALPHA_LOCAL_WEIGHT: u32 = 2;
 pub(crate) const MOTION_ALPHA_LINEAR_WEIGHT: u32 = 4;
 
-pub(crate) const MOTION_TRACK_BYTES: usize = 80;
+pub(crate) const MOTION_TRACK_BYTES: usize = 96;
 pub(crate) const MOTION_TRANSFORM_SLOT_BYTES: usize = 4;
 pub(crate) const MOTION_ALPHA_PAIR_BYTES: usize = 16;
 pub(crate) const MOTION_UPLOAD_SECTION_ALIGN: usize = 256;
@@ -76,10 +79,11 @@ pub(crate) struct GpuMotionTrack {
     pub generation: u64,
     pub slot: u32,
     pub kind: u32,
-    pub easing: u32,
+    pub curve: u32,
     pub effect: u32,
     pub divisor: f32,
     pub channel: u32,
+    pub spring: [f32; 4],
 }
 
 #[repr(C)]
@@ -93,8 +97,30 @@ pub(crate) struct GpuMotionAlphaPair {
 
 fn easing_code(easing: Easing) -> u32 {
     match easing {
-        Easing::Linear => MOTION_EASING_LINEAR,
-        Easing::EaseOutCubic => MOTION_EASING_EASE_OUT_CUBIC,
+        Easing::Linear => MOTION_CURVE_LINEAR,
+        Easing::EaseOutCubic => MOTION_CURVE_EASE_OUT_CUBIC,
+    }
+}
+
+fn spring_code(kind: SpringKind) -> u32 {
+    match kind {
+        SpringKind::UnderDamped => MOTION_CURVE_SPRING_UNDER_DAMPED,
+        SpringKind::CriticallyDamped => MOTION_CURVE_SPRING_CRITICALLY_DAMPED,
+        SpringKind::OverDamped => MOTION_CURVE_SPRING_OVER_DAMPED,
+    }
+}
+
+fn curve_code(curve: MotionCurve) -> u32 {
+    match curve {
+        MotionCurve::Tween { easing, .. } => easing_code(easing),
+        MotionCurve::Spring { spring, .. } => spring_code(spring.kind),
+    }
+}
+
+fn spring_params(curve: MotionCurve) -> [f32; 4] {
+    match curve {
+        MotionCurve::Tween { .. } => [0.0; 4],
+        MotionCurve::Spring { spring, .. } => [spring.a, spring.b, spring.c, spring.d],
     }
 }
 
@@ -116,9 +142,10 @@ impl GpuMotionTrack {
     ) -> Option<Self> {
         let mut built = Self {
             start_ns: relative_ns(track.start, base),
-            duration_ns: duration_ns(track.duration),
+            duration_ns: duration_ns(track.curve.duration()),
             generation,
-            easing: easing_code(track.easing),
+            curve: curve_code(track.curve),
+            spring: spring_params(track.curve),
             ..Self::default()
         };
         match (&track.binding, track.value) {
@@ -574,17 +601,54 @@ impl GpuMotionReport {
 
 #[cfg(test)]
 pub(crate) fn sample_scalar(track: &GpuMotionTrack, now_ns: u64) -> f32 {
-    let eased = easing_sample(track.easing, progress_ns(track, now_ns));
-    lerp_sample(track.from[0], track.to[0], eased)
+    lerp_sample(track.from[0], track.to[0], curve_progress(track, now_ns))
 }
 
 #[cfg(test)]
 pub(crate) fn sample_pair(track: &GpuMotionTrack, now_ns: u64) -> [f32; 2] {
-    let eased = easing_sample(track.easing, progress_ns(track, now_ns));
+    let progress = curve_progress(track, now_ns);
     [
-        lerp_sample(track.from[0], track.to[0], eased).round(),
-        lerp_sample(track.from[1], track.to[1], eased).round(),
+        lerp_sample(track.from[0], track.to[0], progress).round(),
+        lerp_sample(track.from[1], track.to[1], progress).round(),
     ]
+}
+
+#[cfg(test)]
+pub(crate) fn curve_progress(track: &GpuMotionTrack, now_ns: u64) -> f32 {
+    if track.curve < MOTION_CURVE_SPRING_UNDER_DAMPED {
+        return easing_sample(track.curve, progress_ns(track, now_ns));
+    }
+    if now_ns <= track.start_ns {
+        return 0.0;
+    }
+    if now_ns >= track.start_ns.saturating_add(track.duration_ns) {
+        return 1.0;
+    }
+    spring_sample(
+        track.curve,
+        track.spring,
+        elapsed_seconds(now_ns - track.start_ns),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn spring_sample(curve: u32, spring: [f32; 4], seconds: f32) -> f32 {
+    if curve == MOTION_CURVE_SPRING_UNDER_DAMPED {
+        let phase = spring[1] * seconds;
+        return 1.0 - (-spring[0] * seconds).exp() * (phase.cos() + spring[2] * phase.sin());
+    }
+    if curve == MOTION_CURVE_SPRING_CRITICALLY_DAMPED {
+        let unit = spring[0] * seconds;
+        return 1.0 - (-unit).exp() * (1.0 + unit);
+    }
+    1.0 - (spring[0] * (spring[1] * seconds).exp() + spring[2] * (spring[3] * seconds).exp())
+}
+
+#[cfg(test)]
+pub(crate) fn elapsed_seconds(nanos: u64) -> f32 {
+    let low = nanos as u32;
+    let high = (nanos >> 32) as u32;
+    low as f32 / 1_000_000_000.0 + high as f32 * 4.294_967
 }
 
 #[cfg(test)]
@@ -604,7 +668,7 @@ pub(crate) fn easing_sample(code: u32, t: f32) -> f32 {
         return 1.0;
     }
     match code {
-        MOTION_EASING_EASE_OUT_CUBIC => {
+        MOTION_CURVE_EASE_OUT_CUBIC => {
             let inverse = 1.0 - t;
             1.0 - inverse * inverse * inverse
         }
@@ -614,7 +678,7 @@ pub(crate) fn easing_sample(code: u32, t: f32) -> f32 {
 
 #[cfg(test)]
 pub(crate) fn lerp_sample(from: f32, to: f32, t: f32) -> f32 {
-    if t >= 1.0 {
+    if t == 1.0 {
         return to;
     }
     from + (to - from) * t
@@ -651,8 +715,10 @@ mod tests {
                 to: 0.25,
             },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
         }
     }
 
@@ -664,8 +730,10 @@ mod tests {
                 to: [40.0, 30.0],
             },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::EaseOutCubic,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::EaseOutCubic,
+            },
         }
     }
 
@@ -674,8 +742,10 @@ mod tests {
             binding: MotionBinding::Scale { slot },
             value: MotionValue::Scalar { from: 1.0, to: 2.0 },
             start,
-            duration: Duration::from_millis(80),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(80),
+                easing: Easing::Linear,
+            },
         }
     }
 
@@ -695,15 +765,19 @@ mod tests {
                         to: [40.0, 20.0],
                     },
                     start,
-                    duration: Duration::from_millis(100),
-                    easing: Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: Duration::from_millis(100),
+                        easing: Easing::Linear,
+                    },
                 },
                 MotionTrack {
                     binding: MotionBinding::LayerScale { slot: 6 },
                     value: MotionValue::Scalar { from: 1.0, to: 2.0 },
                     start,
-                    duration: Duration::from_millis(100),
-                    easing: Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: Duration::from_millis(100),
+                        easing: Easing::Linear,
+                    },
                 },
             ],
             61,
@@ -763,8 +837,10 @@ mod tests {
                     to: 0.25,
                 },
                 start,
-                duration: Duration::from_millis(400),
-                easing: Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
             }],
             51,
         );
@@ -849,12 +925,12 @@ mod tests {
         assert_eq!(translate.slot, 7);
         assert_eq!(translate.from, [0.0, 10.0, 0.0, 0.0]);
         assert_eq!(translate.to, [40.0, 30.0, 0.0, 0.0]);
-        assert_eq!(translate.easing, super::MOTION_EASING_EASE_OUT_CUBIC);
+        assert_eq!(translate.curve, super::MOTION_CURVE_EASE_OUT_CUBIC);
         let scale = &plan.tracks()[2];
         assert_eq!(scale.slot, 9);
         assert_eq!(scale.from[0], 1.0);
         assert_eq!(scale.to[0], 2.0);
-        assert_eq!(scale.easing, super::MOTION_EASING_LINEAR);
+        assert_eq!(scale.curve, super::MOTION_CURVE_LINEAR);
         let alpha = &plan.tracks()[0];
         assert_eq!(alpha.effect, 3);
         assert_eq!(alpha.divisor, 1.0);
@@ -946,5 +1022,155 @@ mod tests {
         report.encode(&mut bytes).expect("encode");
         assert!(GpuMotionReport::decode(&bytes[..8]).is_none());
         assert!(GpuMotionReport::decode(&bytes[..bytes.len() - 1]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::{
+        GpuMotionPlan, MOTION_CURVE_SPRING_CRITICALLY_DAMPED, MOTION_CURVE_SPRING_OVER_DAMPED,
+        MOTION_CURVE_SPRING_UNDER_DAMPED, MotionValue, sample_scalar,
+    };
+    use crate::{
+        interaction::{AnimationSpec, MotionCurve, Spring},
+        render::motion::{MotionBinding, MotionSample, MotionTable, MotionTrack},
+    };
+
+    const FRACTIONS: [u32; 5] = [0, 25, 50, 75, 100];
+
+    fn ulp_distance(left: f32, right: f32) -> u32 {
+        let left = left.to_bits() as i64;
+        let right = right.to_bits() as i64;
+        left.abs_diff(right) as u32
+    }
+
+    fn spring(stiffness: f32, damping: f32, mass: f32) -> Spring {
+        Spring::new(stiffness, damping, mass).expect("合法 spring 参数")
+    }
+
+    fn spring_table(spring: Spring, start: Instant) -> Arc<MotionTable> {
+        let spec = AnimationSpec::spring(spring);
+        Arc::new(MotionTable::new(
+            vec![MotionTrack {
+                binding: MotionBinding::Scale { slot: 4 },
+                value: MotionValue::Scalar {
+                    from: 0.25,
+                    to: 1.75,
+                },
+                start,
+                curve: spec.curve(),
+            }],
+            7,
+        ))
+    }
+
+    fn cpu_scalar(table: &MotionTable, now: Instant) -> f32 {
+        let sample = table.tracks()[0].sample_at(now);
+        match sample {
+            MotionSample::Scalar(value) => value,
+            MotionSample::DevicePair(_) => panic!("标量轨道必须返回标量样本"),
+        }
+    }
+
+    fn assert_curve_matches_gpu(spring: Spring, expected_code: u32) {
+        let start = Instant::now();
+        let table = spring_table(spring, start);
+        let plan = GpuMotionPlan::build(&table, start, &[]).expect("spring 计划");
+        let gpu = plan.tracks()[0];
+        assert_eq!(gpu.curve, expected_code, "曲线码必须落在对应阻尼分支");
+        assert_ne!(gpu.spring, [0.0; 4], "spring 参数必须进 GPU 轨道布局");
+        let duration = spring.settle_duration();
+        assert_eq!(
+            gpu.duration_ns,
+            u64::try_from(duration.as_nanos()).expect("ns"),
+            "GPU 轨道的时长是 settle clamp"
+        );
+        for fraction in FRACTIONS {
+            let elapsed = duration.mul_f64(f64::from(fraction) / 100.0);
+            let now = start + elapsed;
+            let now_ns = u64::try_from(elapsed.as_nanos()).expect("ns");
+            let cpu = cpu_scalar(&table, now);
+            let gpu_value = sample_scalar(&gpu, now_ns);
+            let distance = ulp_distance(cpu, gpu_value);
+            assert_eq!(
+                cpu.to_bits(),
+                gpu_value.to_bits(),
+                "{fraction}% 处 CPU 权威值与 GPU 轨道求值必须逐位相同（ulp={distance}）"
+            );
+        }
+        assert_eq!(
+            sample_scalar(&gpu, 0),
+            0.25,
+            "0% 必须精确等于 from（零初速）"
+        );
+        assert_eq!(
+            sample_scalar(&gpu, u64::try_from(duration.as_nanos()).expect("ns")),
+            1.75,
+            "100% 必须精确等于 to（settle clamp）"
+        );
+    }
+
+    #[test]
+    fn the_underdamped_spring_curve_matches_between_cpu_and_gpu() {
+        assert_curve_matches_gpu(spring(220.0, 26.0, 1.0), MOTION_CURVE_SPRING_UNDER_DAMPED);
+    }
+
+    #[test]
+    fn the_critical_spring_curve_matches_between_cpu_and_gpu() {
+        assert_curve_matches_gpu(
+            spring(100.0, 20.0, 1.0),
+            MOTION_CURVE_SPRING_CRITICALLY_DAMPED,
+        );
+    }
+
+    #[test]
+    fn the_overdamped_spring_curve_matches_between_cpu_and_gpu() {
+        assert_curve_matches_gpu(spring(100.0, 40.0, 1.0), MOTION_CURVE_SPRING_OVER_DAMPED);
+    }
+
+    #[test]
+    fn the_gpu_track_carries_the_analytic_coefficients_for_each_regime() {
+        for (spring, code) in [
+            (spring(220.0, 26.0, 1.0), MOTION_CURVE_SPRING_UNDER_DAMPED),
+            (
+                spring(100.0, 20.0, 1.0),
+                MOTION_CURVE_SPRING_CRITICALLY_DAMPED,
+            ),
+            (spring(100.0, 40.0, 1.0), MOTION_CURVE_SPRING_OVER_DAMPED),
+        ] {
+            let start = Instant::now();
+            let table = spring_table(spring, start);
+            let plan = GpuMotionPlan::build(&table, start, &[]).expect("spring 计划");
+            let MotionCurve::Spring {
+                spring: expected, ..
+            } = AnimationSpec::spring(spring).curve()
+            else {
+                panic!("spring 规格必须求值为 spring 曲线");
+            };
+            assert_eq!(plan.tracks()[0].curve, code);
+            assert_eq!(
+                plan.tracks()[0].spring,
+                [expected.a, expected.b, expected.c, expected.d],
+                "CPU 解析解系数必须逐位进 GPU 轨道（三端求值同源）"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spring_track_finishes_at_its_settle_clamp_not_at_the_first_zero_crossing() {
+        let start = Instant::now();
+        let spring = spring(220.0, 26.0, 1.0);
+        let table = spring_table(spring, start);
+        let settle = spring.settle_duration();
+        assert!(table.tracks()[0].finished_at(start + settle));
+        assert!(!table.tracks()[0].finished_at(start + settle - Duration::from_nanos(1)));
+        let evaluation = table.evaluate(start + settle);
+        assert!(!evaluation.active, "settle 之后轨道不再活动");
+        assert_eq!(evaluation.scale_for(4), Some(1.75));
     }
 }

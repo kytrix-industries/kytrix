@@ -9,10 +9,11 @@ struct GpuMotionTrack {
     ulong  generation;
     uint   slot;
     uint   kind;
-    uint   easing;
+    uint   curve;
     uint   effect;
     float  divisor;
-    uint  channel;
+    uint   channel;
+    float4 spring;
 };
 
 struct GpuMotionAlphaPair {
@@ -58,6 +59,12 @@ struct MotionRoot {
 #define KYTRIX_MOTION_CHANNEL_TRANSLATE 0u
 #define KYTRIX_MOTION_CHANNEL_SCALE 1u
 
+#define KYTRIX_MOTION_CURVE_LINEAR 0u
+#define KYTRIX_MOTION_CURVE_EASE_OUT_CUBIC 1u
+#define KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED 2u
+#define KYTRIX_MOTION_CURVE_SPRING_CRITICALLY_DAMPED 3u
+#define KYTRIX_MOTION_CURVE_SPRING_OVER_DAMPED 4u
+
 #define KYTRIX_MOTION_ALPHA_WEIGHT 1u
 #define KYTRIX_MOTION_ALPHA_LOCAL_WEIGHT 2u
 #define KYTRIX_MOTION_ALPHA_LINEAR_WEIGHT 4u
@@ -72,59 +79,102 @@ float motion_seconds(ulong nanos) {
     return float(seconds) + float(remainder) / 1000000000.0f;
 }
 
-float motion_eased(GpuMotionTrack track, constant MotionRoot& root) {
-    float total = motion_seconds(track.duration_ns);
-    if (total <= 0.0f) {
-        return 1.0f;
-    }
+ulong motion_elapsed(GpuMotionTrack track, constant MotionRoot& root) {
     ulong now = motion_now(root);
-    ulong elapsed_ns = now > track.start_ns ? now - track.start_ns : 0ul;
-    float ratio = motion_seconds(elapsed_ns) / total;
-    ratio = clamp(ratio, 0.0f, 1.0f);
-    float progress = ratio;
-    if (progress >= 1.0f) {
-        return 1.0f;
-    }
-    if (track.easing == 1u) {
-        float inverse = 1.0f - progress;
-        return 1.0f - inverse * inverse * inverse;
-    }
-    return progress;
+    return now > track.start_ns ? now - track.start_ns : 0ul;
 }
 
-float motion_lerp(float from, float to, float t) {
-    if (t >= 1.0f) {
-        return to;
-    }
-    return from + (to - from) * t;
+float motion_elapsed_seconds(GpuMotionTrack track, constant MotionRoot& root) {
+    ulong elapsed = motion_elapsed(track, root);
+    uint low = (uint)(elapsed & 0xFFFFFFFFul);
+    uint high = (uint)(elapsed >> 32);
+    return float(low) / 1000000000.0f + float(high) * 4.294967296f;
 }
 
-float motion_round(float value) {
-    return value >= 0.0f ? floor(value + 0.5f) : ceil(value - 0.5f);
-}
-
-float motion_scalar(GpuMotionTrack track, constant MotionRoot& root) {
-    return motion_lerp(track.from.x, track.to.x, motion_eased(track, root));
-}
-
-uint motion_report_slot(GpuMotionTrack track) {
-    return track.kind == KYTRIX_MOTION_KIND_ALPHA ? track.effect : track.slot;
+bool motion_started(GpuMotionTrack track, constant MotionRoot& root) {
+    return motion_now(root) >= track.start_ns;
 }
 
 bool motion_finished(GpuMotionTrack track, constant MotionRoot& root) {
     return motion_now(root) >= track.start_ns + track.duration_ns;
 }
 
+float motion_eased_progress(GpuMotionTrack track, constant MotionRoot& root) {
+    float total = motion_seconds(track.duration_ns);
+    if (total <= 0.0f) {
+        return 1.0f;
+    }
+    float ratio = motion_seconds(motion_elapsed(track, root)) / total;
+    ratio = clamp(ratio, 0.0f, 1.0f);
+    float progress = ratio;
+    if (progress >= 1.0f) {
+        return 1.0f;
+    }
+    if (track.curve == KYTRIX_MOTION_CURVE_EASE_OUT_CUBIC) {
+        float inverse = 1.0f - progress;
+        return 1.0f - inverse * inverse * inverse;
+    }
+    return progress;
+}
+
+float motion_spring_value(GpuMotionTrack track, float seconds) {
+    if (track.curve == KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED) {
+        float phase = track.spring.y * seconds;
+        return 1.0 - exp(-track.spring.x * seconds) * (cos(phase) + track.spring.z * sin(phase));
+    }
+    if (track.curve == KYTRIX_MOTION_CURVE_SPRING_CRITICALLY_DAMPED) {
+        float unit = track.spring.x * seconds;
+        return 1.0 - exp(-unit) * (1.0 + unit);
+    }
+    return 1.0 - (track.spring.x * exp(track.spring.y * seconds) + track.spring.z * exp(track.spring.w * seconds));
+}
+
+float motion_curve_progress(GpuMotionTrack track, float tween_progress, float seconds, bool started, bool finished) {
+    if (track.curve < KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED) {
+        return tween_progress;
+    }
+    if (!started) {
+        return 0.0;
+    }
+    if (finished) {
+        return 1.0;
+    }
+    return motion_spring_value(track, seconds);
+}
+
+float motion_progress(GpuMotionTrack track, constant MotionRoot& root) {
+    return motion_curve_progress(track, motion_eased_progress(track, root), motion_elapsed_seconds(track, root), motion_started(track, root), motion_finished(track, root));
+}
+
+float motion_lerp(float from, float to, float t) {
+    if (t == 1.0) {
+        return to;
+    }
+    return from + (to - from) * t;
+}
+
+float motion_round(float value) {
+    return value >= 0.0 ? floor(value + 0.5) : ceil(value - 0.5);
+}
+
+float motion_scalar(GpuMotionTrack track, constant MotionRoot& root) {
+    return motion_lerp(track.from.x, track.to.x, motion_progress(track, root));
+}
+
+uint motion_report_slot(GpuMotionTrack track) {
+    return track.kind == KYTRIX_MOTION_KIND_ALPHA ? track.effect : track.slot;
+}
+
 float4 motion_track_value(GpuMotionTrack track, constant MotionRoot& root) {
-    float eased = motion_eased(track, root);
+    float progress = motion_progress(track, root);
     if (track.kind == KYTRIX_MOTION_KIND_TRANSLATE || (track.kind == KYTRIX_MOTION_KIND_LAYER_TRANSFORM && track.channel == KYTRIX_MOTION_CHANNEL_TRANSLATE)) {
         return float4(
-            motion_round(motion_lerp(track.from.x, track.to.x, eased)),
-            motion_round(motion_lerp(track.from.y, track.to.y, eased)),
+            motion_round(motion_lerp(track.from.x, track.to.x, progress)),
+            motion_round(motion_lerp(track.from.y, track.to.y, progress)),
             0.0f,
             0.0f);
     }
-    return float4(motion_lerp(track.from.x, track.to.x, eased), 0.0f, 0.0f, 0.0f);
+    return float4(motion_lerp(track.from.x, track.to.x, progress), 0.0f, 0.0f, 0.0f);
 }
 
 uint motion_write_report(device const GpuMotionTrack* motion_tracks,
@@ -158,9 +208,9 @@ void motion_write_palette(device const GpuMotionTrack* motion_tracks,
         for (uint track_index = 0u; track_index < root.track_count; ++track_index) {
             GpuMotionTrack track = motion_tracks[track_index];
             if (track.kind == KYTRIX_MOTION_KIND_TRANSLATE && track.slot == slot) {
-                float eased = motion_eased(track, root);
-                value.x = motion_round(motion_lerp(track.from.x, track.to.x, eased));
-                value.y = motion_round(motion_lerp(track.from.y, track.to.y, eased));
+                float progress = motion_progress(track, root);
+                value.x = motion_round(motion_lerp(track.from.x, track.to.x, progress));
+                value.y = motion_round(motion_lerp(track.from.y, track.to.y, progress));
             } else if (track.kind == KYTRIX_MOTION_KIND_SCALE && track.slot == slot) {
                 float scale = motion_scalar(track, root);
                 value.z = scale;
@@ -250,13 +300,13 @@ void motion_write_layer_transform(device const GpuMotionTrack* motion_tracks,
             if (other.kind != KYTRIX_MOTION_KIND_LAYER_TRANSFORM || other.slot != track.slot) {
                 continue;
             }
-            float eased = motion_eased(other, root);
+            float progress = motion_progress(other, root);
             if (other.channel == KYTRIX_MOTION_CHANNEL_TRANSLATE) {
                 translation = float2(
-                    motion_round(motion_lerp(other.from.x, other.to.x, eased)),
-                    motion_round(motion_lerp(other.from.y, other.to.y, eased)));
+                    motion_round(motion_lerp(other.from.x, other.to.x, progress)),
+                    motion_round(motion_lerp(other.from.y, other.to.y, progress)));
             } else {
-                scale = motion_lerp(other.from.x, other.to.x, eased);
+                scale = motion_lerp(other.from.x, other.to.x, progress);
             }
         }
         float2 offset = float2(track.from.w, track.to.w);

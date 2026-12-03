@@ -5,7 +5,7 @@ use std::{
 
 use smallvec::SmallVec;
 
-use crate::interaction::{Easing, animation as anim};
+use crate::interaction::{Easing, MotionCurve, animation as anim};
 
 pub(crate) const MOTION_EPOCH_BASE: u32 = 1 << 31;
 
@@ -64,12 +64,12 @@ pub(crate) enum MotionSample {
 }
 
 impl MotionValue {
-    fn sample(self, eased: f32) -> MotionSample {
+    fn sample(self, progress: f32) -> MotionSample {
         match self {
-            Self::Scalar { from, to } => MotionSample::Scalar(anim::lerp(from, to, eased)),
+            Self::Scalar { from, to } => MotionSample::Scalar(anim::curve_lerp(from, to, progress)),
             Self::DevicePair { from, to } => MotionSample::DevicePair([
-                anim::lerp(from[0], to[0], eased).round(),
-                anim::lerp(from[1], to[1], eased).round(),
+                anim::curve_lerp(from[0], to[0], progress).round(),
+                anim::curve_lerp(from[1], to[1], progress).round(),
             ]),
         }
     }
@@ -80,23 +80,27 @@ pub(crate) struct MotionTrack {
     pub binding: MotionBinding,
     pub value: MotionValue,
     pub start: Instant,
-    pub duration: Duration,
-    pub easing: Easing,
+    pub curve: MotionCurve,
 }
 
-fn curve_value(now: Instant, start: Instant, duration: Duration, easing: Easing) -> f32 {
-    let elapsed = now.saturating_duration_since(start);
-    easing.sample(anim::progress(elapsed, duration))
+fn curve_value(now: Instant, start: Instant, curve: MotionCurve) -> f32 {
+    curve.sample(now.saturating_duration_since(start))
+}
+
+fn tween_value(now: Instant, start: Instant, duration: Duration, easing: Easing) -> f32 {
+    easing.sample(anim::progress(
+        now.saturating_duration_since(start),
+        duration,
+    ))
 }
 
 impl MotionTrack {
     pub(crate) fn sample_at(&self, now: Instant) -> MotionSample {
-        self.value
-            .sample(curve_value(now, self.start, self.duration, self.easing))
+        self.value.sample(curve_value(now, self.start, self.curve))
     }
 
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start) >= self.duration
+        now.saturating_duration_since(self.start) >= self.curve.duration()
     }
 }
 
@@ -113,7 +117,7 @@ pub(crate) struct ScrollSlide {
 
 impl ScrollSlide {
     pub(crate) fn sample_at(&self, now: Instant) -> [f32; 2] {
-        let eased = curve_value(now, self.start, self.duration, self.easing);
+        let eased = tween_value(now, self.start, self.duration, self.easing);
         [
             anim::lerp(self.from[0], self.to[0], eased),
             anim::lerp(self.from[1], self.to[1], eased),
@@ -299,8 +303,10 @@ mod tests {
             binding: binding(3),
             value: MotionValue::Scalar { from, to },
             start,
-            duration: Duration::from_millis(millis),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(millis),
+                easing: Easing::Linear,
+            },
         }
     }
 
@@ -309,8 +315,10 @@ mod tests {
             binding: MotionBinding::Translate { slot },
             value: MotionValue::DevicePair { from, to },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
         }
     }
 
@@ -319,8 +327,10 @@ mod tests {
             binding: MotionBinding::Scale { slot },
             value: MotionValue::Scalar { from, to },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
         }
     }
 
@@ -382,8 +392,10 @@ mod tests {
                 },
                 value: MotionValue::Scalar { from: 0.5, to: 1.0 },
                 start,
-                duration: Duration::from_millis(100),
-                easing: Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(100),
+                    easing: Easing::Linear,
+                },
             }],
             3,
         );
@@ -414,8 +426,10 @@ mod tests {
             },
             value: MotionValue::Scalar { from: 0.8, to: 0.4 },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
         };
         let inner = MotionTrack {
             binding: MotionBinding::Alpha {
@@ -427,8 +441,10 @@ mod tests {
             },
             value: MotionValue::Scalar { from: 0.8, to: 0.4 },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
         };
         let table = MotionTable::new(vec![outer, inner], 2);
         let half = table.evaluate(start + Duration::from_millis(50));

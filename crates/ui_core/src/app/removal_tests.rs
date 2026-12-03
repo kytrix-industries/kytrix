@@ -83,7 +83,7 @@ fn binding(key: KeyCode, action: Action) -> KeyBinding {
 }
 
 fn animation(duration: Duration) -> AnimationSpec {
-    AnimationSpec {
+    AnimationSpec::Tween {
         duration,
         easing: Easing::Linear,
     }

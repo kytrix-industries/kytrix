@@ -1113,7 +1113,7 @@ mod p10_tests {
                     to: 1.0,
                 },
                 &[],
-                crate::interaction::AnimationSpec {
+                crate::interaction::AnimationSpec::Tween {
                     duration: std::time::Duration::from_millis(50),
                     easing: crate::interaction::Easing::Linear,
                 },

@@ -2858,8 +2858,10 @@ mod motion_binding_tests {
                     to: 0.25,
                 },
                 start,
-                duration: Duration::from_millis(1),
-                easing: Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(1),
+                    easing: Easing::Linear,
+                },
             }],
             7,
         );
@@ -2918,8 +2920,10 @@ mod motion_binding_tests {
                 binding,
                 value: MotionValue::Scalar { from: 0.5, to: 1.0 },
                 start,
-                duration: Duration::from_millis(100),
-                easing: Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(100),
+                    easing: Easing::Linear,
+                },
             }],
             9,
         );
@@ -2980,8 +2984,10 @@ mod motion_binding_tests {
             binding,
             value: MotionValue::Scalar { from, to },
             start,
-            duration: Duration::from_millis(100),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
         };
         let table = MotionTable::new(
             vec![

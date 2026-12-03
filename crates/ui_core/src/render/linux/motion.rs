@@ -938,8 +938,10 @@ mod tests {
                 binding,
                 value,
                 start,
-                duration: Duration::from_millis(400),
-                easing: Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
             }],
             generation,
         ))
@@ -992,7 +994,7 @@ mod tests {
 
     #[test]
     fn the_motion_buffer_strides_match_the_shared_layout() {
-        assert_eq!(MOTION_TRACK_BYTES, 80);
+        assert_eq!(MOTION_TRACK_BYTES, 96);
         assert_eq!(MOTION_PALETTE_BYTES, 16);
         assert_eq!(MOTION_REPORT_HEADER_BYTES, 256);
         assert_eq!(MOTION_REPORT_ENTRY_BYTES, 32);
@@ -1261,8 +1263,10 @@ mod tests {
                     },
                     value: MotionValue::Scalar { from: 1.0, to: 0.0 },
                     start,
-                    duration: Duration::from_millis(400),
-                    easing: Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: Duration::from_millis(400),
+                        easing: Easing::Linear,
+                    },
                 },
                 MotionTrack {
                     binding: MotionBinding::Alpha {
@@ -1274,8 +1278,10 @@ mod tests {
                     },
                     value: MotionValue::Scalar { from: 1.0, to: 0.0 },
                     start,
-                    duration: Duration::from_millis(400),
-                    easing: Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: Duration::from_millis(400),
+                        easing: Easing::Linear,
+                    },
                 },
             ],
             15,
@@ -1424,15 +1430,19 @@ mod tests {
                         to: [16.0, 0.0],
                     },
                     start,
-                    duration: Duration::from_millis(400),
-                    easing: Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: Duration::from_millis(400),
+                        easing: Easing::Linear,
+                    },
                 },
                 MotionTrack {
                     binding: MotionBinding::LayerScale { slot },
                     value: MotionValue::Scalar { from: 1.0, to: 2.0 },
                     start,
-                    duration: Duration::from_millis(400),
-                    easing: Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: Duration::from_millis(400),
+                        easing: Easing::Linear,
+                    },
                 },
             ],
             61,
@@ -1460,5 +1470,160 @@ mod tests {
             (1, 1),
             "一帧一次 dispatch + 一次回读（层变换表走同一 compute）"
         );
+    }
+
+    fn spring_spec(stiffness: f32, damping: f32, mass: f32) -> crate::interaction::AnimationSpec {
+        crate::interaction::AnimationSpec::spring(
+            crate::interaction::Spring::new(stiffness, damping, mass).expect("合法 spring 参数"),
+        )
+    }
+
+    fn spring_regimes() -> [crate::interaction::AnimationSpec; 3] {
+        [
+            spring_spec(220.0, 26.0, 1.0),
+            spring_spec(100.0, 20.0, 1.0),
+            spring_spec(100.0, 40.0, 1.0),
+        ]
+    }
+
+    const SPRING_PHASES: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+    fn assert_report_matches(expected: f32, actual: Option<f32>, tolerance: f32, label: &str) {
+        let actual = actual.unwrap_or_else(|| panic!("{label}: 报告缺少该槽位"));
+        assert!(
+            (expected - actual).abs() <= tolerance,
+            "{label}: CPU 权威 {expected:?} 与 GPU 报告 {actual:?} 必须在 {tolerance} 内（硬件超越函数库与 libm 可差数个 ULP）"
+        );
+    }
+
+    #[test]
+    fn gpu_spring_curves_match_the_cpu_authority() {
+        let _guard = crate::render::linux::device::gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let mut encoder = InstanceEncoder::new();
+        let (palette, slot) = translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+        let buffer = encoder.buffer();
+        let mut generation = 120u64;
+        for spec in spring_regimes() {
+            let settle = spec.duration();
+            for phase in SPRING_PHASES {
+                let start = Instant::now();
+                let now = start + settle.mul_f64(f64::from(phase));
+                for (binding, value) in [
+                    (
+                        MotionBinding::Translate { slot },
+                        MotionValue::DevicePair {
+                            from: [0.0, 0.0],
+                            to: [16.0, 12.0],
+                        },
+                    ),
+                    (
+                        MotionBinding::Scale { slot },
+                        MotionValue::Scalar { from: 1.0, to: 2.0 },
+                    ),
+                ] {
+                    generation += 1;
+                    let translate = matches!(binding, MotionBinding::Translate { .. });
+                    let table = Arc::new(MotionTable::new(
+                        vec![MotionTrack {
+                            binding,
+                            value,
+                            start,
+                            curve: spec.curve(),
+                        }],
+                        generation,
+                    ));
+                    let motion = motion_frame(Arc::clone(&table), generation, 1, now, start);
+                    let image = renderer
+                        .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
+                        .expect("spring motion snapshot");
+                    let report = renderer.take_motion_report().expect("motion report");
+                    let evaluation = table.evaluate(now);
+                    if translate {
+                        let cpu = evaluation.translate_for(slot).expect("cpu translate");
+                        assert_report_matches(
+                            cpu[0],
+                            report.translate_for(slot).map(|value| value[0]),
+                            1.0,
+                            "spring translate x",
+                        );
+                        assert_report_matches(
+                            cpu[1],
+                            report.translate_for(slot).map(|value| value[1]),
+                            1.0,
+                            "spring translate y",
+                        );
+                    } else {
+                        assert_report_matches(
+                            evaluation.scale_for(slot).expect("cpu scale"),
+                            report.scale_for(slot),
+                            1e-4,
+                            "spring scale",
+                        );
+                    }
+                    let patched = palette
+                        .with_motion(&evaluation, 200 + generation as u32)
+                        .expect("patched palette");
+                    let reference = renderer
+                        .render_snapshot(buffer, Some(patched), None)
+                        .expect("authority snapshot");
+                    assert_eq!(
+                        image.rgba8, reference.rgba8,
+                        "spring 曲线 GPU 求值帧与 CPU 权威调色板帧必须 0 diff（phase={phase}）"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_spring_endpoints_hit_the_exact_from_and_to_values() {
+        let mut renderer = GpuRenderer::new_offscreen((24, 24)).expect("offscreen renderer");
+        let mut encoder = InstanceEncoder::new();
+        let (palette, slot) = translate_scene(LogicalPoint::new(px(0.0), px(0.0)), &mut encoder);
+        let buffer = encoder.buffer();
+        for (generation, spec) in spring_regimes().into_iter().enumerate() {
+            let start = Instant::now();
+            let table = Arc::new(MotionTable::new(
+                vec![MotionTrack {
+                    binding: MotionBinding::Translate { slot },
+                    value: MotionValue::DevicePair {
+                        from: [0.0, 0.0],
+                        to: [8.0, 8.0],
+                    },
+                    start,
+                    curve: spec.curve(),
+                }],
+                300 + generation as u64,
+            ));
+            let settle = spec.duration();
+            let motion = motion_frame(Arc::clone(&table), 300 + generation as u64, 1, start, start);
+            renderer
+                .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
+                .expect("spring start snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            assert_eq!(
+                report.translate_for(slot),
+                Some([0.0, 0.0]),
+                "0% 必须精确等于 from（零初速）"
+            );
+            let motion = motion_frame(
+                Arc::clone(&table),
+                300 + generation as u64,
+                2,
+                start + settle,
+                start,
+            );
+            renderer
+                .render_motion_snapshot(buffer, Some(Arc::clone(&palette)), None, motion)
+                .expect("spring settle snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            assert_eq!(
+                report.translate_for(slot),
+                Some([8.0, 8.0]),
+                "100% 必须精确等于 to（settle clamp）"
+            );
+            assert!(report.done, "settle 之后必须报告完成");
+        }
     }
 }

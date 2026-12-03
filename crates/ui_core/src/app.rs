@@ -46,7 +46,7 @@ use crate::{
     focus::FocusState,
     interaction::{
         ActionCtx, AnimatedValue, AnimationId, AnimationSpec, AnimationTarget, DragInfo, DragState,
-        Easing, InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
+        InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
         VirtualListConfig, VirtualListState,
     },
     layout::hit_test::HitResult,
@@ -150,6 +150,7 @@ pub struct App {
     last_click: Option<ClickRecord>,
     animations: Vec<AnimationSlot>,
     next_animation: u32,
+    reduce_motion: bool,
     next_motion_generation: u64,
     next_scroll_revision: u64,
     compositor_waker_installed: bool,
@@ -200,8 +201,7 @@ struct AnimationSlot {
     window: WindowId,
     track: AnimationTrack,
     start: Instant,
-    duration: Duration,
-    easing: Easing,
+    curve: crate::interaction::MotionCurve,
     handoff: Option<crate::render::motion::MotionBinding>,
 }
 
@@ -452,6 +452,7 @@ impl App {
             last_click: None,
             animations: Vec::new(),
             next_animation: 1,
+            reduce_motion: false,
             next_motion_generation: 1,
             next_scroll_revision: 1,
             compositor_waker_installed: false,
@@ -1745,6 +1746,15 @@ impl App {
         spec: AnimationSpec,
     ) -> Result<AnimationId, EngineError> {
         animation::animate_values(self, window, value, nodes, spec)
+    }
+
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+    }
+
+    #[must_use]
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
     }
 
     pub fn animate(

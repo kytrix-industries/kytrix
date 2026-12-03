@@ -17,8 +17,8 @@ use crate::{
 
 fn lerp_point(from: LogicalPoint, to: LogicalPoint, eased: f32) -> LogicalPoint {
     LogicalPoint::new(
-        px(anim::lerp(from.x.value(), to.x.value(), eased)),
-        px(anim::lerp(from.y.value(), to.y.value(), eased)),
+        px(anim::curve_lerp(from.x.value(), to.x.value(), eased)),
+        px(anim::curve_lerp(from.y.value(), to.y.value(), eased)),
     )
 }
 
@@ -35,8 +35,8 @@ fn slot_value_at(slot: &AnimationSlot, now: Instant) -> Option<f32> {
     let (AnimationTarget::Opacity(to), AnimatedFrom::Opacity(from)) = (target, from) else {
         return None;
     };
-    let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
-    Some(anim::lerp(*from, *to, slot.easing.sample(t)))
+    let progress = slot.curve.sample(now.saturating_duration_since(slot.start));
+    Some(anim::curve_lerp(*from, *to, progress))
 }
 
 fn slot_translate_at(slot: &AnimationSlot, now: Instant) -> Option<LogicalPoint> {
@@ -46,8 +46,11 @@ fn slot_translate_at(slot: &AnimationSlot, now: Instant) -> Option<LogicalPoint>
     let (AnimationTarget::Translate(to), AnimatedFrom::Translate(from)) = (target, from) else {
         return None;
     };
-    let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
-    Some(lerp_point(*from, *to, slot.easing.sample(t)))
+    let progress = slot.curve.sample(now.saturating_duration_since(slot.start));
+    Some(LogicalPoint::new(
+        px(anim::curve_lerp(from.x.value(), to.x.value(), progress)),
+        px(anim::curve_lerp(from.y.value(), to.y.value(), progress)),
+    ))
 }
 
 fn slot_scale_at(slot: &AnimationSlot, now: Instant) -> Option<f32> {
@@ -57,8 +60,8 @@ fn slot_scale_at(slot: &AnimationSlot, now: Instant) -> Option<f32> {
     let (AnimationTarget::Scale(to), AnimatedFrom::Scale(from)) = (target, from) else {
         return None;
     };
-    let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
-    Some(anim::lerp(*from, to.x.value(), slot.easing.sample(t)))
+    let progress = slot.curve.sample(now.saturating_duration_since(slot.start));
+    Some(anim::curve_lerp(*from, to.x.value(), progress))
 }
 
 fn motion_value(window: WindowId, effect: u32) -> Option<f32> {
@@ -242,8 +245,7 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
             binding: binding.clone(),
             value,
             start: slot.start,
-            duration: slot.duration,
-            easing: slot.easing,
+            curve: slot.curve,
         });
     }
     let generation = app.next_motion_generation;
@@ -569,7 +571,8 @@ pub(crate) fn animate_values(
         nodes: nodes.to_vec(),
     };
     let animation = AnimationId::new(window, id);
-    if spec.duration.is_zero() {
+    let curve = spec.curve();
+    if app.reduce_motion() || curve.duration().is_zero() {
         settle_immediately(app, &track, window, animation);
         return Ok(animation);
     }
@@ -579,8 +582,7 @@ pub(crate) fn animate_values(
         window,
         track,
         start: app.clock,
-        duration: spec.duration,
-        easing: spec.easing,
+        curve,
         handoff: None,
     });
     app.request_frame();
@@ -645,7 +647,8 @@ pub(crate) fn animate_node(
     let id = app.next_animation;
     app.next_animation = app.next_animation.wrapping_add(1);
     let animation = AnimationId::new(window, id);
-    if spec.duration.is_zero() {
+    let curve = spec.curve();
+    if app.reduce_motion() || curve.duration().is_zero() {
         settle_immediately(app, &track, window, animation);
         return Ok(animation);
     }
@@ -655,8 +658,7 @@ pub(crate) fn animate_node(
         window,
         track,
         start: app.clock,
-        duration: spec.duration,
-        easing: spec.easing,
+        curve,
         handoff: None,
     });
     app.request_frame();
@@ -766,13 +768,13 @@ fn current_gap(tree: &crate::node::tree::NodeTree, node: NodeId) -> LogicalPx {
 fn interpolate(target: AnimationTarget, from: AnimatedFrom, eased: f32) -> Option<AnimationTarget> {
     match (target, from) {
         (AnimationTarget::Opacity(to), AnimatedFrom::Opacity(from)) => {
-            Some(AnimationTarget::Opacity(anim::lerp(from, to, eased)))
+            Some(AnimationTarget::Opacity(anim::curve_lerp(from, to, eased)))
         }
         (AnimationTarget::Translate(to), AnimatedFrom::Translate(from)) => {
             Some(AnimationTarget::Translate(lerp_point(from, to, eased)))
         }
         (AnimationTarget::Scale(to), AnimatedFrom::Scale(from)) => {
-            let scale = anim::lerp(from, to.x.value(), eased);
+            let scale = anim::curve_lerp(from, to.x.value(), eased);
             Some(AnimationTarget::Scale(LogicalPoint::new(
                 px(scale),
                 px(scale),
@@ -1062,8 +1064,10 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
             keep.push(slot);
             continue;
         }
-        let t = anim::progress(now.saturating_duration_since(slot.start), slot.duration);
-        let eased = slot.easing.sample(t);
+        let curve = slot.curve;
+        let elapsed = now.saturating_duration_since(slot.start);
+        let eased = curve.sample(elapsed);
+        let done = elapsed >= curve.duration();
         let mut alive = true;
         let trackable = match &slot.track {
             AnimationTrack::Node { node, target, .. } => Some((*node, *target)),
@@ -1078,7 +1082,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
                         to,
                     } => {
                         app.store
-                            .set_transient(transient.id(), anim::lerp(*from, *to, eased));
+                            .set_transient(transient.id(), anim::curve_lerp(*from, *to, eased));
                     }
                     TransientTrack::Color {
                         transient,
@@ -1102,7 +1106,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
         if !alive {
             continue;
         }
-        if t < 1.0
+        if !done
             && compositor
             && let Some((node, target)) = trackable
             && let Some(binding) = handoff_binding(app, window, node, target)
@@ -1112,7 +1116,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
             keep.push(slot);
             continue;
         }
-        if t < 1.0 {
+        if !done {
             if trackable.is_some() {
                 app.request_frame();
             }
@@ -1252,7 +1256,7 @@ mod target_tests {
 
     use crate::{
         error::EngineError,
-        interaction::{AnimationSpec, AnimationTarget, Easing},
+        interaction::{AnimationSpec, AnimationTarget, Easing, Spring},
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::builder::NodeBuilder,
         paint::{color::Color, style::PaintSpec, style_builder::StyleBuilder},
@@ -1260,7 +1264,7 @@ mod target_tests {
     };
 
     fn spec() -> AnimationSpec {
-        AnimationSpec {
+        AnimationSpec::Tween {
             duration: Duration::from_millis(100),
             easing: Easing::Linear,
         }
@@ -1612,6 +1616,117 @@ mod target_tests {
         app.app_mut().run_frame_hook();
         assert_eq!(calls.get(), 2, "request_frame_hook 是显式触发源");
     }
+
+    fn animated_translate(app: &TestApp, node: crate::node::id::NodeId) -> LogicalPoint {
+        let window = app.window_id();
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .animated_translate_at(node.index() as usize)
+    }
+
+    #[test]
+    fn a_spring_animation_overshoots_then_settles_exactly_on_the_target() {
+        let (mut app, node) = app_with_styled_box();
+        let window = app.window_id();
+        let spring = Spring::new(220.0, 26.0, 1.0).expect("合法 spring");
+        let settle = spring.settle_duration();
+        let crate::interaction::MotionCurve::Spring {
+            spring: coefficients,
+            ..
+        } = AnimationSpec::spring(spring).curve()
+        else {
+            panic!("spring 规格必须求值为 spring 曲线");
+        };
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(LogicalPoint::new(px(100.0), px(0.0))),
+                AnimationSpec::spring(spring),
+            )
+            .expect("animate");
+        assert!(app.app().animations_running(window), "spring 槽必须注册");
+
+        app.app_mut().advance_clock(settle / 4);
+        let _ = app.drain().expect("quarter frame");
+        let quarter = animated_translate(&app, node).x.value();
+        assert!(
+            quarter > 0.0 && quarter < 100.0,
+            "欠阻尼前段必须在起点与目标之间：{quarter}"
+        );
+
+        let peak = Duration::from_secs_f64(std::f64::consts::PI / f64::from(coefficients.b));
+        app.app_mut().advance_clock(peak - settle / 4);
+        let _ = app.drain().expect("peak frame");
+        let overshoot = animated_translate(&app, node).x.value();
+        assert!(overshoot > 100.0, "欠阻尼必须越过目标：{overshoot}");
+        assert!(app.app().animations_running(window), "越过目标不等于结束");
+
+        app.app_mut().advance_clock(settle);
+        let _ = app.drain().expect("settle frame");
+        assert_eq!(
+            animated_translate(&app, node).x.value(),
+            100.0,
+            "settle clamp 必须精确落在终值"
+        );
+        assert!(
+            !app.app().animations_running(window),
+            "settle 之后动画必须结束"
+        );
+    }
+
+    #[test]
+    fn reduce_motion_settles_spring_and_tween_animations_immediately() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (mut app, node) = app_with_styled_box();
+        let window = app.window_id();
+        app.app_mut().set_reduce_motion(true);
+        assert!(app.app().reduce_motion());
+        let completions = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&completions);
+        app.app_mut()
+            .on_animation_complete(move |_, _| observed.set(observed.get() + 1));
+
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(LogicalPoint::new(px(100.0), px(0.0))),
+                AnimationSpec::spring(Spring::new(220.0, 26.0, 1.0).expect("合法 spring")),
+            )
+            .expect("spring animate");
+        assert!(
+            !app.app().animations_running(window),
+            "reduce_motion 必须跳过活动动画槽"
+        );
+        assert_eq!(
+            animated_translate(&app, node).x.value(),
+            100.0,
+            "reduce_motion 必须直接落终值"
+        );
+        let _ = app.drain().expect("frame");
+        assert_eq!(completions.get(), 1, "Finished 只派发一次");
+
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(LogicalPoint::new(px(0.0), px(0.0))),
+                AnimationSpec::tween(Duration::from_millis(400), Easing::Linear),
+            )
+            .expect("tween animate");
+        assert!(
+            !app.app().animations_running(window),
+            "reduce_motion 对 tween 同样直接落终值"
+        );
+        assert_eq!(animated_translate(&app, node).x.value(), 0.0);
+
+        app.app_mut().set_reduce_motion(false);
+        assert!(!app.app().reduce_motion());
+    }
 }
 
 #[cfg(all(test, feature = "hud"))]
@@ -1660,7 +1775,7 @@ mod tests {
                 to: 1.0,
             },
             &[node],
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: Duration::from_millis(50),
                 easing: Easing::Linear,
             },
@@ -1855,17 +1970,17 @@ mod compositor_motion_tests {
     }
 
     fn animate_opacity(app: &mut TestApp, node: NodeId, to: f32, millis: u64) {
+        let spec = AnimationSpec::Tween {
+            duration: Duration::from_millis(millis),
+            easing: Easing::Linear,
+        };
+        animate_opacity_spec(app, node, to, spec);
+    }
+
+    fn animate_opacity_spec(app: &mut TestApp, node: NodeId, to: f32, spec: AnimationSpec) {
         let window = app.window_id();
         app.app_mut()
-            .animate(
-                window,
-                node,
-                AnimationTarget::Opacity(to),
-                AnimationSpec {
-                    duration: Duration::from_millis(millis),
-                    easing: Easing::Linear,
-                },
-            )
+            .animate(window, node, AnimationTarget::Opacity(to), spec)
             .expect("animate");
     }
 
@@ -2049,6 +2164,125 @@ mod compositor_motion_tests {
         );
     }
 
+    fn spring_spec(stiffness: f32, damping: f32, mass: f32) -> AnimationSpec {
+        AnimationSpec::spring(
+            crate::interaction::Spring::new(stiffness, damping, mass).expect("合法 spring 参数"),
+        )
+    }
+
+    #[test]
+    fn a_spring_handoff_keeps_the_ui_idle_and_converges_to_the_settle_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, sink) = setup();
+        let window = app.window_id();
+        let hook_calls = Rc::new(Cell::new(0u32));
+        let counted = Rc::clone(&hook_calls);
+        app.app_mut().on_frame(move |_| {
+            counted.set(counted.get() + 1);
+        });
+        app.app_mut().run_frame_hook();
+        let hook_before = hook_calls.get();
+        animate_opacity_spec(&mut app, node, 0.25, spring_spec(220.0, 26.0, 1.0));
+        assert!(
+            drive_until_handoff(&mut app),
+            "spring opacity 轨道必须交给合成器求值"
+        );
+        let effect = effect_of(&app, node);
+        assert_ne!(effect, CHUNK_EFFECT_NONE, "交棒前必须已经建立调色板组");
+        let frames_at_handoff = sink.frames();
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Idle)),
+            "spring 交棒之后 UI 帧必须是空闲：{outcome:?}"
+        );
+        app.app_mut().run_frame_hook();
+        assert_eq!(
+            hook_calls.get(),
+            hook_before,
+            "spring 动画期间 hook 调用必须为 0"
+        );
+        assert!(
+            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            "合成线程必须继续出帧（{} -> {}）",
+            frames_at_handoff,
+            sink.frames()
+        );
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .is_some_and(|report| report.done)),
+            "spring 必须收敛（settle clamp）"
+        );
+        let report = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .expect("report");
+        assert_eq!(
+            report.value_for(effect),
+            Some(0.25),
+            "报告终值必须是 settle 终值"
+        );
+        let completed = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&completed);
+        app.app_mut().on_animation_complete(move |_, _| {
+            observed.set(observed.get() + 1);
+        });
+        let outcome = app.app_mut().frame(window).expect("window");
+        assert!(
+            matches!(outcome, Ok(FrameOutcome::Committed(_))),
+            "完成通知之后必须跑一帧收敛：{outcome:?}"
+        );
+        assert_eq!(completed.get(), 1, "完成事件只派发一次");
+        let tree = app.app().window(window).expect("window").tree();
+        assert!(
+            (tree.chains().palettes().alpha(effect) - 0.25).abs() < 1e-4,
+            "收敛后权威调色板必须停在终值：{}",
+            tree.chains().palettes().alpha(effect)
+        );
+        assert!(
+            !app.app().needs_continuous_frames(),
+            "收敛之后不得再要求连续帧"
+        );
+    }
+
+    #[test]
+    fn interrupting_a_spring_track_starts_from_the_reported_value() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let (mut app, node, _sink) = setup();
+        let window = app.window_id();
+        animate_opacity_spec(&mut app, node, 0.1, spring_spec(220.0, 26.0, 1.0));
+        assert!(drive_until_handoff(&mut app), "spring 必须交棒");
+        let effect = effect_of(&app, node);
+        assert!(
+            wait_until(|| crate::render::compositor_thread::compositor()
+                .motion_report(window)
+                .and_then(|report| report.value_for(effect))
+                .is_some_and(|value| value < 0.95)),
+            "合成器必须先报告一个中间视觉值"
+        );
+        let reported = crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .and_then(|report| report.value_for(effect))
+            .expect("report");
+        animate_opacity_spec(&mut app, node, 1.0, spring_spec(220.0, 26.0, 1.0));
+        let mut replacement = None;
+        for slot in app.app().animations.iter() {
+            if let AnimationTrack::Node {
+                node: tracked,
+                from: AnimatedFrom::Opacity(from),
+                ..
+            } = &slot.track
+                && *tracked == node
+            {
+                replacement = Some(*from);
+            }
+        }
+        let from = replacement.expect("new spring slot");
+        assert!(
+            (from - reported).abs() < 1e-4,
+            "spring 中断必须从合成器报告的当前视觉值起算（from={from}, reported={reported}）"
+        );
+    }
+
     fn reference_pixels(
         app: &mut TestApp,
         opacity: f32,
@@ -2072,7 +2306,7 @@ mod compositor_motion_tests {
                 window,
                 node,
                 AnimationTarget::Opacity(opacity),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -2241,7 +2475,7 @@ mod compositor_motion_tests {
                 window,
                 node,
                 AnimationTarget::Opacity(opacity),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -2431,7 +2665,7 @@ mod compositor_motion_tests {
                     reference_window,
                     node,
                     AnimationTarget::Opacity(local),
-                    AnimationSpec {
+                    AnimationSpec::Tween {
                         duration: Duration::ZERO,
                         easing: Easing::Linear,
                     },
@@ -2493,7 +2727,7 @@ mod compositor_motion_tests {
                 window,
                 node,
                 AnimationTarget::Translate(to),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::from_millis(millis),
                     easing: Easing::Linear,
                 },
@@ -2523,7 +2757,7 @@ mod compositor_motion_tests {
                 window,
                 node,
                 AnimationTarget::Translate(offset),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -3222,7 +3456,7 @@ mod compositor_motion_tests {
                 window,
                 node,
                 AnimationTarget::Scale(LogicalPoint::new(px(to), px(to))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::from_millis(millis),
                     easing: Easing::Linear,
                 },
@@ -3251,7 +3485,7 @@ mod compositor_motion_tests {
                 window,
                 node,
                 AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -3316,7 +3550,7 @@ mod compositor_motion_tests {
                 window,
                 group,
                 AnimationTarget::Scale(LogicalPoint::new(px(0.5), px(0.5))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -3419,7 +3653,7 @@ mod compositor_motion_tests {
                 window,
                 group,
                 AnimationTarget::Translate(LogicalPoint::new(px(24.0), px(0.0))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -4166,7 +4400,7 @@ mod compositor_motion_tests {
                 window,
                 group,
                 AnimationTarget::Scale(crate::math::LogicalPoint::new(px(2.0), px(2.0))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },

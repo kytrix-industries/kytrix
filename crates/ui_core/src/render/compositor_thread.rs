@@ -1087,8 +1087,10 @@ mod tests {
                 },
                 value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
                 start,
-                duration: Duration::from_millis(60),
-                easing: crate::interaction::Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(60),
+                    easing: crate::interaction::Easing::Linear,
+                },
             }],
             1,
         )));
@@ -1381,8 +1383,10 @@ mod tests {
                     to: [16.0, 0.0],
                 },
                 start,
-                duration: Duration::from_millis(60),
-                easing: crate::interaction::Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(60),
+                    easing: crate::interaction::Easing::Linear,
+                },
             }],
             2,
         )));

@@ -1766,8 +1766,10 @@ mod tests {
                         to: [16.0, 0.0],
                     },
                     start,
-                    duration: std::time::Duration::from_millis(100),
-                    easing: crate::interaction::Easing::Linear,
+                    curve: crate::interaction::MotionCurve::Tween {
+                        duration: std::time::Duration::from_millis(100),
+                        easing: crate::interaction::Easing::Linear,
+                    },
                 }],
                 1,
             )));

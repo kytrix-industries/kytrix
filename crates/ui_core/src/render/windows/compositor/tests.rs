@@ -4794,8 +4794,10 @@ fn motion_table(
             binding,
             value,
             start,
-            duration: std::time::Duration::from_millis(400),
-            easing: crate::interaction::Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
         }],
         generation,
     ))
@@ -5095,8 +5097,10 @@ fn gpu_motion_nested_opacity_matches_the_cpu_authoritative_palette() {
                 },
                 value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
                 start,
-                duration: std::time::Duration::from_millis(400),
-                easing: crate::interaction::Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: std::time::Duration::from_millis(400),
+                    easing: crate::interaction::Easing::Linear,
+                },
             },
             crate::render::motion::MotionTrack {
                 binding: crate::render::motion::MotionBinding::Alpha {
@@ -5108,8 +5112,10 @@ fn gpu_motion_nested_opacity_matches_the_cpu_authoritative_palette() {
                 },
                 value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 0.0 },
                 start,
-                duration: std::time::Duration::from_millis(400),
-                easing: crate::interaction::Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: std::time::Duration::from_millis(400),
+                    easing: crate::interaction::Easing::Linear,
+                },
             },
         ],
         15,
@@ -5234,8 +5240,10 @@ fn layer_alpha_table(
                 to: *to,
             },
             start,
-            duration: std::time::Duration::from_millis(400),
-            easing: crate::interaction::Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
         })
         .collect();
     std::sync::Arc::new(crate::render::motion::MotionTable::new(tracks, generation))
@@ -5534,8 +5542,10 @@ fn a_layer_group_translate_animation_composites_through_the_gpu_layer_transform_
                 to: [16.0, 0.0],
             },
             start,
-            duration: std::time::Duration::from_millis(400),
-            easing: crate::interaction::Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
         }],
         31,
     ));
@@ -5614,8 +5624,10 @@ fn a_layer_group_scale_animation_composites_through_the_gpu_layer_transform_tabl
             binding: crate::render::motion::MotionBinding::LayerScale { slot },
             value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
             start,
-            duration: std::time::Duration::from_millis(400),
-            easing: crate::interaction::Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
         }],
         32,
     ));
@@ -5701,15 +5713,19 @@ fn a_layer_alpha_and_transform_animation_combine_through_the_gpu_tables() {
                     to: 0.25,
                 },
                 start,
-                duration: std::time::Duration::from_millis(400),
-                easing: crate::interaction::Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: std::time::Duration::from_millis(400),
+                    easing: crate::interaction::Easing::Linear,
+                },
             },
             crate::render::motion::MotionTrack {
                 binding: crate::render::motion::MotionBinding::LayerScale { slot },
                 value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
                 start,
-                duration: std::time::Duration::from_millis(400),
-                easing: crate::interaction::Easing::Linear,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: std::time::Duration::from_millis(400),
+                    easing: crate::interaction::Easing::Linear,
+                },
             },
         ],
         33,
@@ -5759,4 +5775,387 @@ fn a_layer_alpha_and_transform_animation_combine_through_the_gpu_tables() {
         (90..=100).contains(&overlap[3]),
         "组 α 只合成一次：0.5 × 0.75 = 0.375，实际 {overlap:?}"
     );
+}
+
+fn spring_spec(stiffness: f32, damping: f32, mass: f32) -> crate::interaction::AnimationSpec {
+    crate::interaction::AnimationSpec::spring(
+        crate::interaction::Spring::new(stiffness, damping, mass).expect("合法 spring 参数"),
+    )
+}
+
+fn spring_regimes() -> [crate::interaction::AnimationSpec; 3] {
+    [
+        spring_spec(220.0, 26.0, 1.0),
+        spring_spec(100.0, 20.0, 1.0),
+        spring_spec(100.0, 40.0, 1.0),
+    ]
+}
+
+fn spring_motion_table(
+    binding: crate::render::motion::MotionBinding,
+    value: crate::render::motion::MotionValue,
+    spec: crate::interaction::AnimationSpec,
+    start: std::time::Instant,
+    generation: u64,
+) -> std::sync::Arc<crate::render::motion::MotionTable> {
+    std::sync::Arc::new(crate::render::motion::MotionTable::new(
+        vec![crate::render::motion::MotionTrack {
+            binding,
+            value,
+            start,
+            curve: spec.curve(),
+        }],
+        generation,
+    ))
+}
+
+fn motion_frame_at(
+    table: std::sync::Arc<crate::render::motion::MotionTable>,
+    generation: u64,
+    seq: u64,
+    now: std::time::Instant,
+    base: std::time::Instant,
+) -> std::sync::Arc<crate::render::motion_gpu::MotionFrameData> {
+    std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation,
+        seq,
+        now,
+        time_base: base,
+    })
+}
+
+fn assert_report_matches(expected: f32, actual: Option<f32>, tolerance: f32, label: &str) {
+    let actual = actual.unwrap_or_else(|| panic!("{label}: 报告缺少该槽位"));
+    assert!(
+        (expected - actual).abs() <= tolerance,
+        "{label}: CPU 权威 {expected:?} 与 GPU 报告 {actual:?} 必须在 {tolerance} 内（硬件超越函数库与 libm 可差数个 ULP）"
+    );
+}
+
+const SPRING_PHASES: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+#[test]
+fn gpu_spring_translate_and_scale_match_the_cpu_authority() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((48, 48)) else {
+        return;
+    };
+    let mut encoder = InstanceEncoder::new();
+    let (palette, slot) = motion_translate_scene(LogicalPoint::new(px(4.0), px(4.0)), &mut encoder);
+    let buffer = encoder.buffer();
+    for (regime, spec) in spring_regimes().into_iter().enumerate() {
+        let settle = spec.duration();
+        for phase in SPRING_PHASES {
+            let start = std::time::Instant::now();
+            let table = spring_motion_table(
+                crate::render::motion::MotionBinding::Translate { slot },
+                crate::render::motion::MotionValue::DevicePair {
+                    from: [0.0, 0.0],
+                    to: [16.0, 12.0],
+                },
+                spec,
+                start,
+                40 + regime as u64,
+            );
+            let elapsed = settle.mul_f64(f64::from(phase));
+            let now = start + elapsed;
+            let motion = motion_frame_at(
+                std::sync::Arc::clone(&table),
+                40 + regime as u64,
+                (regime * 8 + 1) as u64,
+                now,
+                start,
+            );
+            let image = renderer
+                .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
+                .expect("spring translate motion snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            let evaluation = table.evaluate(now);
+            let cpu = evaluation.translate_for(slot);
+            assert_report_matches(
+                cpu.expect("cpu translate")[0],
+                report.translate_for(slot).map(|value| value[0]),
+                1.0,
+                "spring translate x",
+            );
+            assert_report_matches(
+                cpu.expect("cpu translate")[1],
+                report.translate_for(slot).map(|value| value[1]),
+                1.0,
+                "spring translate y",
+            );
+            let patched = palette
+                .with_motion(&evaluation, 90 + regime as u32)
+                .expect("patched");
+            let reference = renderer
+                .render_snapshot(buffer, Some(patched), None)
+                .expect("authority snapshot");
+            assert_eq!(
+                image.rgba8, reference.rgba8,
+                "spring translate 的 GPU 求值帧与 CPU 权威调色板帧必须 0 diff（regime={regime} phase={phase}）"
+            );
+
+            let table = spring_motion_table(
+                crate::render::motion::MotionBinding::Scale { slot },
+                crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+                spec,
+                start,
+                50 + regime as u64,
+            );
+            let motion = motion_frame_at(
+                std::sync::Arc::clone(&table),
+                50 + regime as u64,
+                (regime * 8 + 2) as u64,
+                now,
+                start,
+            );
+            let image = renderer
+                .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
+                .expect("spring scale motion snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            let evaluation = table.evaluate(now);
+            assert_report_matches(
+                evaluation.scale_for(slot).expect("cpu scale"),
+                report.scale_for(slot),
+                1e-4,
+                "spring scale",
+            );
+            let patched = palette
+                .with_motion(&evaluation, 90 + regime as u32)
+                .expect("patched");
+            let reference = renderer
+                .render_snapshot(buffer, Some(patched), None)
+                .expect("authority snapshot");
+            assert_eq!(
+                image.rgba8, reference.rgba8,
+                "spring scale 的 GPU 求值帧与 CPU 权威调色板帧必须 0 diff（regime={regime} phase={phase}）"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_spring_opacity_matches_the_cpu_authority() {
+    use crate::{
+        paint::scene::ChunkStore,
+        render::chain::{ChainStore, EffectNode},
+    };
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((32, 32)) else {
+        return;
+    };
+    let mut chains = ChainStore::new();
+    let effect = chains.alloc_effect(EffectNode::new(
+        crate::render::chain::EffectId::NONE,
+        0.5,
+        0,
+    ));
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    let palette = chains.palette_payload();
+    let effect_index = effect.index();
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
+            Color::WHITE,
+        )
+    ));
+    assert!(scene.set_chunk_effect(chunk, effect_index));
+    scene.set_order(&[chunk]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    for (regime, spec) in spring_regimes().into_iter().enumerate() {
+        let settle = spec.duration();
+        for phase in SPRING_PHASES {
+            let start = std::time::Instant::now();
+            let table = spring_motion_table(
+                crate::render::motion::MotionBinding::Alpha {
+                    effect: effect_index,
+                    local: 0.5,
+                    divisor: 0.5,
+                    alpha: std::sync::Arc::from([effect_index]),
+                    linear_up: std::sync::Arc::from([]),
+                },
+                crate::render::motion::MotionValue::Scalar { from: 0.5, to: 1.0 },
+                spec,
+                start,
+                60 + regime as u64,
+            );
+            let elapsed = settle.mul_f64(f64::from(phase));
+            let now = start + elapsed;
+            let motion = motion_frame_at(
+                std::sync::Arc::clone(&table),
+                60 + regime as u64,
+                (regime * 8 + 3) as u64,
+                now,
+                start,
+            );
+            let image = renderer
+                .render_motion_snapshot(buffer, Some(std::sync::Arc::clone(&palette)), None, motion)
+                .expect("spring opacity motion snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            let evaluation = table.evaluate(now);
+            assert_report_matches(
+                evaluation.value_for(effect_index).expect("cpu alpha"),
+                report.value_for(effect_index),
+                1e-4,
+                "spring opacity",
+            );
+            let patched = palette
+                .with_motion(&evaluation, 95 + regime as u32)
+                .expect("patched");
+            let reference = renderer
+                .render_snapshot(buffer, Some(patched), None)
+                .expect("authority snapshot");
+            assert_eq!(
+                image.rgba8, reference.rgba8,
+                "spring opacity 的 GPU 求值帧与 CPU 权威调色板帧必须 0 diff（regime={regime} phase={phase}）"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_spring_layer_transform_matches_the_cpu_authority() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let (scene, chunks) = layered_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    for (regime, spec) in spring_regimes().into_iter().enumerate() {
+        let settle = spec.duration();
+        for phase in SPRING_PHASES {
+            let start = std::time::Instant::now();
+            let (palette, effect, transform, slot) =
+                layer_transform_palette(LogicalPoint::new(px(0.0), px(0.0)), 1.0);
+            let mut animated = layer_transform_op(&chunks, transform);
+            animated.effect = effect;
+            animated.transform_animated = true;
+            let mut authority = animated.clone();
+            authority.transform_animated = false;
+            let table = spring_motion_table(
+                crate::render::motion::MotionBinding::LayerTranslate { slot },
+                crate::render::motion::MotionValue::DevicePair {
+                    from: [0.0, 0.0],
+                    to: [16.0, 8.0],
+                },
+                spec,
+                start,
+                70 + regime as u64,
+            );
+            let elapsed = settle.mul_f64(f64::from(phase));
+            let now = start + elapsed;
+            let motion = motion_frame_at(
+                std::sync::Arc::clone(&table),
+                70 + regime as u64,
+                (regime * 8 + 4) as u64,
+                now,
+                start,
+            );
+            let image = renderer
+                .render_motion_snapshot(
+                    buffer,
+                    Some(std::sync::Arc::clone(&palette)),
+                    Some(std::sync::Arc::from(vec![animated].as_slice())),
+                    motion,
+                )
+                .expect("spring layer translate motion snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            let evaluation = table.evaluate(now);
+            let cpu = evaluation.translate_for(slot).expect("cpu layer translate");
+            assert_report_matches(
+                cpu[0],
+                report.translate_for(slot).map(|value| value[0]),
+                1.0,
+                "spring layer translate x",
+            );
+            assert_report_matches(
+                cpu[1],
+                report.translate_for(slot).map(|value| value[1]),
+                1.0,
+                "spring layer translate y",
+            );
+            let patched = palette
+                .with_motion(&evaluation, 100 + regime as u32)
+                .expect("patched");
+            let reference = renderer
+                .render_snapshot(
+                    buffer,
+                    Some(patched),
+                    Some(std::sync::Arc::from(vec![authority.clone()].as_slice())),
+                )
+                .expect("authority snapshot");
+            let (differing, first) = pixel_diff(&image.rgba8, &reference.rgba8, 64);
+            assert_eq!(
+                differing, 0,
+                "spring 层 translate 的 GPU 层变换表与 CPU 权威必须 0 diff（regime={regime} phase={phase}）：首差 {first:?}"
+            );
+
+            let (palette, effect, transform, slot) =
+                layer_transform_palette(LogicalPoint::new(px(0.0), px(0.0)), 1.0);
+            let mut animated = layer_transform_op(&chunks, transform);
+            animated.effect = effect;
+            animated.transform_animated = true;
+            let mut authority = animated.clone();
+            authority.transform_animated = false;
+            let table = spring_motion_table(
+                crate::render::motion::MotionBinding::LayerScale { slot },
+                crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+                spec,
+                start,
+                75 + regime as u64,
+            );
+            let motion = motion_frame_at(
+                std::sync::Arc::clone(&table),
+                75 + regime as u64,
+                (regime * 8 + 5) as u64,
+                now,
+                start,
+            );
+            let image = renderer
+                .render_motion_snapshot(
+                    buffer,
+                    Some(std::sync::Arc::clone(&palette)),
+                    Some(std::sync::Arc::from(vec![animated].as_slice())),
+                    motion,
+                )
+                .expect("spring layer scale motion snapshot");
+            let report = renderer.take_motion_report().expect("motion report");
+            let evaluation = table.evaluate(now);
+            assert_report_matches(
+                evaluation.scale_for(slot).expect("cpu layer scale"),
+                report.scale_for(slot),
+                1e-4,
+                "spring layer scale",
+            );
+            let patched = palette
+                .with_motion(&evaluation, 110 + regime as u32)
+                .expect("patched");
+            let reference = renderer
+                .render_snapshot(
+                    buffer,
+                    Some(patched),
+                    Some(std::sync::Arc::from(vec![authority].as_slice())),
+                )
+                .expect("authority snapshot");
+            let (differing, first) = pixel_diff(&image.rgba8, &reference.rgba8, 64);
+            assert_eq!(
+                differing, 0,
+                "spring 层 scale 的 GPU 层变换表与 CPU 权威必须 0 diff（regime={regime} phase={phase}）：首差 {first:?}"
+            );
+        }
+    }
 }

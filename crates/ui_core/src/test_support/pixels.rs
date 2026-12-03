@@ -1783,7 +1783,7 @@ mod tests {
                     window,
                     group,
                     AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
-                    AnimationSpec {
+                    AnimationSpec::Tween {
                         duration: Duration::ZERO,
                         easing: Easing::Linear,
                     },
@@ -1886,7 +1886,7 @@ mod tests {
                 window,
                 node,
                 AnimationTarget::Translate(offset),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -1948,7 +1948,7 @@ mod tests {
                 window,
                 group,
                 AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -2088,7 +2088,7 @@ mod tests {
                 window,
                 group,
                 AnimationTarget::Translate(LogicalPoint::new(px(100.0), px(0.0))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::from_millis(100),
                     easing: Easing::Linear,
                 },
@@ -2321,7 +2321,7 @@ mod tests {
                 window,
                 inner,
                 AnimationTarget::Scale(LogicalPoint::new(px(0.75), px(0.75))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },
@@ -2468,7 +2468,7 @@ mod tests {
                     px(animated_scale_factor),
                     px(animated_scale_factor),
                 )),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::ZERO,
                     easing: Easing::Linear,
                 },

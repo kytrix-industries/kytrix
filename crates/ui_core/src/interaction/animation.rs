@@ -10,11 +10,26 @@ pub(crate) fn progress(elapsed: std::time::Duration, duration: std::time::Durati
 }
 
 #[must_use]
+pub(crate) fn seconds(elapsed: u128) -> f32 {
+    let low = (elapsed & 0xFFFF_FFFF) as u32;
+    let high = (elapsed >> 32) as u32;
+    low as f32 / 1_000_000_000.0 + high as f32 * 4.294_967
+}
+
+#[must_use]
 pub(crate) fn lerp(from: f32, to: f32, t: f32) -> f32 {
     if t >= 1.0 {
         return to;
     }
     from + (to - from) * t
+}
+
+#[must_use]
+pub(crate) fn curve_lerp(from: f32, to: f32, progress: f32) -> f32 {
+    if progress == 1.0 {
+        return to;
+    }
+    from + (to - from) * progress
 }
 
 #[must_use]

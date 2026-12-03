@@ -41,7 +41,7 @@ mod tests {
         let mut app = test_app();
         let window = app.window_id();
         let opacity = app.app_mut().transient(0.0f32);
-        let spec = AnimationSpec {
+        let spec = AnimationSpec::Tween {
             duration: Duration::from_millis(100),
             easing: Easing::Linear,
         };

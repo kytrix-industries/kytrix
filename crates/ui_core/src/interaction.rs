@@ -425,18 +425,262 @@ impl Easing {
     }
 }
 
+const SPRING_CRITICAL_TOLERANCE: f32 = 1e-4;
+
+const SPRING_SETTLE_EPSILON: f64 = 1e-3;
+
+const SPRING_MIN_DURATION: Duration = Duration::from_millis(16);
+
+const SPRING_MAX_DURATION: Duration = Duration::from_millis(2000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpringKind {
+    UnderDamped,
+    CriticallyDamped,
+    OverDamped,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AnimationSpec {
-    pub duration: Duration,
-    pub easing: Easing,
+pub struct Spring {
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+}
+
+impl Spring {
+    pub fn new(stiffness: f32, damping: f32, mass: f32) -> Result<Self, crate::error::EngineError> {
+        let invalid = |detail| crate::error::EngineError::AnimationSpringInvalid { detail };
+        if !stiffness.is_finite() || stiffness <= 0.0 {
+            return Err(invalid(smol_str::SmolStr::new_static(
+                "spring stiffness must be finite and greater than zero",
+            )));
+        }
+        if !damping.is_finite() || damping < 0.0 {
+            return Err(invalid(smol_str::SmolStr::new_static(
+                "spring damping must be finite and non-negative",
+            )));
+        }
+        if !mass.is_finite() || mass <= 0.0 {
+            return Err(invalid(smol_str::SmolStr::new_static(
+                "spring mass must be finite and greater than zero",
+            )));
+        }
+        Ok(Self {
+            stiffness,
+            damping,
+            mass,
+        })
+    }
+
+    #[must_use]
+    pub const fn stiffness(self) -> f32 {
+        self.stiffness
+    }
+
+    #[must_use]
+    pub const fn damping(self) -> f32 {
+        self.damping
+    }
+
+    #[must_use]
+    pub const fn mass(self) -> f32 {
+        self.mass
+    }
+
+    #[must_use]
+    pub(crate) fn curve(self) -> SpringCurve {
+        let omega = (self.stiffness / self.mass).sqrt();
+        let zeta = self.damping / (2.0 * (self.stiffness * self.mass).sqrt());
+        if (zeta - 1.0).abs() <= SPRING_CRITICAL_TOLERANCE {
+            return SpringCurve {
+                kind: SpringKind::CriticallyDamped,
+                a: omega,
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+            };
+        }
+        if zeta < 1.0 {
+            let sigma = zeta * omega;
+            let omega_d = omega * (1.0 - zeta * zeta).max(0.0).sqrt();
+            return SpringCurve {
+                kind: SpringKind::UnderDamped,
+                a: sigma,
+                b: omega_d,
+                c: sigma / omega_d,
+                d: 0.0,
+            };
+        }
+        let root = (zeta * zeta - 1.0).sqrt();
+        let slow = omega * (root - zeta);
+        let fast = omega * (-root - zeta);
+        let span = fast - slow;
+        SpringCurve {
+            kind: SpringKind::OverDamped,
+            a: fast / span,
+            b: slow,
+            c: -slow / span,
+            d: fast,
+        }
+    }
+
+    #[must_use]
+    pub fn settle_duration(self) -> Duration {
+        self.curve().settle_duration()
+    }
+}
+
+impl Default for Spring {
+    fn default() -> Self {
+        Self {
+            stiffness: 220.0,
+            damping: 26.0,
+            mass: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SpringCurve {
+    pub kind: SpringKind,
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+}
+
+impl SpringCurve {
+    #[must_use]
+    pub(crate) fn sample_seconds(self, seconds: f32) -> f32 {
+        match self.kind {
+            SpringKind::UnderDamped => {
+                let phase = self.b * seconds;
+                1.0 - (-self.a * seconds).exp() * (phase.cos() + self.c * phase.sin())
+            }
+            SpringKind::CriticallyDamped => {
+                let unit = self.a * seconds;
+                1.0 - (-unit).exp() * (1.0 + unit)
+            }
+            SpringKind::OverDamped => {
+                1.0 - (self.a * (self.b * seconds).exp() + self.c * (self.d * seconds).exp())
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn settle_duration(self) -> Duration {
+        let epsilon = SPRING_SETTLE_EPSILON;
+        let seconds = match self.kind {
+            SpringKind::UnderDamped => {
+                ((1.0 + f64::from(self.c) * f64::from(self.c)).sqrt() / epsilon).ln()
+                    / f64::from(self.a)
+            }
+            SpringKind::CriticallyDamped => {
+                let omega = f64::from(self.a);
+                let mut low = 0.0f64;
+                let mut high = 64.0f64;
+                for _ in 0..64 {
+                    let middle = 0.5 * (low + high);
+                    if (-middle).exp() * (1.0 + middle) > epsilon {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                high / omega
+            }
+            SpringKind::OverDamped => (1.0 / epsilon).ln() / -f64::from(self.b),
+        };
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return SPRING_MAX_DURATION;
+        }
+        Duration::from_secs_f64(seconds.clamp(
+            SPRING_MIN_DURATION.as_secs_f64(),
+            SPRING_MAX_DURATION.as_secs_f64(),
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum MotionCurve {
+    Tween {
+        duration: Duration,
+        easing: Easing,
+    },
+    Spring {
+        duration: Duration,
+        spring: SpringCurve,
+    },
+}
+
+impl MotionCurve {
+    #[must_use]
+    pub(crate) const fn duration(self) -> Duration {
+        match self {
+            Self::Tween { duration, .. } | Self::Spring { duration, .. } => duration,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn sample(self, elapsed: Duration) -> f32 {
+        match self {
+            Self::Tween { duration, easing } => {
+                easing.sample(crate::interaction::animation::progress(elapsed, duration))
+            }
+            Self::Spring { duration, spring } => {
+                if elapsed.is_zero() {
+                    return 0.0;
+                }
+                if elapsed >= duration {
+                    return 1.0;
+                }
+                spring.sample_seconds(crate::interaction::animation::seconds(elapsed.as_nanos()))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnimationSpec {
+    Tween { duration: Duration, easing: Easing },
+    Spring { spring: Spring },
 }
 
 impl AnimationSpec {
     #[must_use]
-    pub fn short() -> Self {
-        Self {
+    pub const fn short() -> Self {
+        Self::Tween {
             duration: Duration::from_millis(120),
             easing: Easing::EaseOutCubic,
+        }
+    }
+
+    #[must_use]
+    pub const fn tween(duration: Duration, easing: Easing) -> Self {
+        Self::Tween { duration, easing }
+    }
+
+    #[must_use]
+    pub const fn spring(spring: Spring) -> Self {
+        Self::Spring { spring }
+    }
+
+    #[must_use]
+    pub fn duration(self) -> Duration {
+        match self {
+            Self::Tween { duration, .. } => duration,
+            Self::Spring { spring } => spring.settle_duration(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn curve(self) -> MotionCurve {
+        match self {
+            Self::Tween { duration, easing } => MotionCurve::Tween { duration, easing },
+            Self::Spring { spring } => MotionCurve::Spring {
+                duration: spring.settle_duration(),
+                spring: spring.curve(),
+            },
         }
     }
 }
@@ -803,5 +1047,175 @@ mod tests {
         assert!(ScrollAxes::Horizontal.horizontal());
         assert!(ScrollAxes::Both.vertical());
         assert!(ScrollAxes::Both.horizontal());
+    }
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use std::time::Duration;
+
+    use super::{AnimationSpec, Easing, MotionCurve, Spring, SpringKind};
+    use crate::error::EngineError;
+
+    fn spring(stiffness: f32, damping: f32, mass: f32) -> Spring {
+        Spring::new(stiffness, damping, mass).expect("合法 spring 参数")
+    }
+
+    fn curve(spring: Spring) -> MotionCurve {
+        AnimationSpec::spring(spring).curve()
+    }
+
+    fn sampled(curve: MotionCurve, seconds: f64) -> f32 {
+        curve.sample(Duration::from_secs_f64(seconds))
+    }
+
+    #[test]
+    fn spring_parameters_reject_non_physical_values() {
+        for (stiffness, damping, mass) in [
+            (0.0, 10.0, 1.0),
+            (-1.0, 10.0, 1.0),
+            (f32::NAN, 10.0, 1.0),
+            (f32::INFINITY, 10.0, 1.0),
+            (100.0, -1.0, 1.0),
+            (100.0, f32::NAN, 1.0),
+            (100.0, 10.0, 0.0),
+            (100.0, 10.0, -2.0),
+            (100.0, 10.0, f32::NAN),
+        ] {
+            let error =
+                Spring::new(stiffness, damping, mass).expect_err("非法 spring 参数必须拒绝");
+            assert!(
+                matches!(error, EngineError::AnimationSpringInvalid { .. }),
+                "{stiffness}/{damping}/{mass} -> {error}"
+            );
+        }
+        let valid = Spring::new(220.0, 26.0, 1.0).expect("默认参数合法");
+        assert_eq!(valid.stiffness(), 220.0);
+        assert_eq!(valid.damping(), 26.0);
+        assert_eq!(valid.mass(), 1.0);
+    }
+
+    #[test]
+    fn damping_ratio_selects_the_analytic_regime() {
+        assert_eq!(
+            spring(220.0, 26.0, 1.0).curve().kind,
+            SpringKind::UnderDamped,
+            "ζ≈0.876 ⇒ 欠阻尼"
+        );
+        let critical = spring(100.0, 20.0, 1.0);
+        assert_eq!(
+            critical.curve().kind,
+            SpringKind::CriticallyDamped,
+            "damping = 2√(km) ⇒ 临界阻尼"
+        );
+        assert_eq!(
+            spring(100.0, 40.0, 1.0).curve().kind,
+            SpringKind::OverDamped,
+            "ζ=2 ⇒ 过阻尼"
+        );
+    }
+
+    #[test]
+    fn an_underdamped_spring_overshoots_then_returns_to_the_target() {
+        let spring = spring(220.0, 26.0, 1.0);
+        let curve = curve(spring);
+        let MotionCurve::Spring {
+            spring: coefficients,
+            ..
+        } = curve
+        else {
+            panic!("spring 规格必须求值为 spring 曲线");
+        };
+        let peak = std::f64::consts::PI / f64::from(coefficients.b);
+        assert!(
+            sampled(curve, peak) > 1.0,
+            "欠阻尼必须在 π/ωd 越过目标：{}",
+            sampled(curve, peak)
+        );
+        assert_eq!(sampled(curve, 0.0), 0.0, "零初速从 0 起步");
+        assert_eq!(
+            curve.sample(spring.settle_duration()),
+            1.0,
+            "settle 点必须精确落在终值"
+        );
+        assert_eq!(
+            curve.sample(spring.settle_duration() + Duration::from_secs(5)),
+            1.0,
+            "结束后钉在终值"
+        );
+    }
+
+    #[test]
+    fn a_critically_damped_spring_never_overshoots_and_is_monotonic() {
+        let spring = spring(100.0, 20.0, 1.0);
+        let curve = curve(spring);
+        let settle = spring.settle_duration().as_secs_f64();
+        let mut previous = 0.0f32;
+        for step in 0..=64 {
+            let value = sampled(curve, settle * f64::from(step) / 64.0);
+            assert!(value <= 1.0 + 1e-6, "临界阻尼不得越过目标：{value}");
+            assert!(
+                value + 1e-6 >= previous,
+                "临界阻尼必须单调不减：{previous} -> {value}"
+            );
+            previous = value;
+        }
+    }
+
+    #[test]
+    fn an_overdamped_spring_never_overshoots_and_is_slower_than_the_critical_one() {
+        let overdamped = spring(100.0, 40.0, 1.0);
+        let critical = spring(100.0, 20.0, 1.0);
+        let over_curve = curve(overdamped);
+        let settle = overdamped.settle_duration().as_secs_f64();
+        let mut previous = 0.0f32;
+        for step in 0..=64 {
+            let value = sampled(over_curve, settle * f64::from(step) / 64.0);
+            assert!(value <= 1.0 + 1e-6, "过阻尼不得越过目标：{value}");
+            assert!(
+                value + 1e-6 >= previous,
+                "过阻尼必须单调不减：{previous} -> {value}"
+            );
+            previous = value;
+        }
+        assert!(
+            sampled(over_curve, settle / 2.0) < sampled(curve(critical), settle / 2.0),
+            "同一时刻过阻尼必须落后临界阻尼"
+        );
+    }
+
+    #[test]
+    fn the_settle_duration_is_clamped_to_the_supported_window() {
+        let soft = spring(1.0, 1.0, 1.0);
+        assert_eq!(
+            soft.settle_duration(),
+            Duration::from_millis(2000),
+            "过软的 spring 必须夹到上限（否则动画永不收敛）"
+        );
+        let stiff = spring(1_000_000.0, 2000.0, 1.0);
+        assert_eq!(
+            stiff.settle_duration(),
+            Duration::from_millis(16),
+            "过硬的 spring 必须夹到下限（否则一帧内结束）"
+        );
+        assert_eq!(
+            AnimationSpec::spring(soft).duration(),
+            soft.settle_duration(),
+            "spring spec 的时长就是 settle clamp"
+        );
+    }
+
+    #[test]
+    fn spring_and_tween_specs_stay_distinct_and_copyable() {
+        let spring_spec = AnimationSpec::spring(spring(220.0, 26.0, 1.0));
+        assert!(matches!(spring_spec, AnimationSpec::Spring { .. }));
+        assert!(matches!(spring_spec.curve(), MotionCurve::Spring { .. }));
+        let tween = AnimationSpec::tween(Duration::from_millis(100), Easing::Linear);
+        assert!(!matches!(tween, AnimationSpec::Spring { .. }));
+        assert!(
+            matches!(tween.curve(), MotionCurve::Tween { .. }),
+            "既有 tween 必须仍是 tween 曲线"
+        );
+        assert_eq!(tween.duration(), Duration::from_millis(100));
     }
 }

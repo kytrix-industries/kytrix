@@ -176,8 +176,10 @@ pub(crate) fn layer_alpha_scene() -> LayerAlphaScene {
                 to: CURVE_END_ALPHA,
             },
             start,
-            duration: Duration::from_millis(CURVE_MILLIS),
-            easing: Easing::Linear,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(CURVE_MILLIS),
+                easing: Easing::Linear,
+            },
         }],
         21,
     ));

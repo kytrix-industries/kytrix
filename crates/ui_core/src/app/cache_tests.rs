@@ -573,7 +573,7 @@ fn a_cached_group_only_composites_the_bitmap_until_its_content_changes() {
             window,
             wrapper,
             AnimationTarget::Opacity(0.2),
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: std::time::Duration::from_millis(40),
                 easing: crate::interaction::Easing::Linear,
             },
@@ -729,7 +729,7 @@ fn a_cache_group_keeps_its_target_across_composite_scale_changes() {
                 window,
                 group,
                 AnimationTarget::Scale(LogicalPoint::new(px(scale), px(scale))),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: std::time::Duration::ZERO,
                     easing: crate::interaction::Easing::Linear,
                 },
@@ -789,7 +789,7 @@ fn a_cache_group_translate_keeps_its_target_and_hits_the_bitmap() {
             window,
             group,
             AnimationTarget::Translate(LogicalPoint::new(px(16.0), px(0.0))),
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: std::time::Duration::ZERO,
                 easing: crate::interaction::Easing::Linear,
             },
@@ -806,7 +806,7 @@ fn a_cache_group_translate_keeps_its_target_and_hits_the_bitmap() {
                 window,
                 group,
                 AnimationTarget::Translate(offset),
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: std::time::Duration::ZERO,
                     easing: crate::interaction::Easing::Linear,
                 },

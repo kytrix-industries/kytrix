@@ -2054,7 +2054,7 @@ fn animation_ticks_write_the_transient_and_end_in_idle() {
                 to: 1.0,
             },
             &[node],
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: std::time::Duration::from_millis(100),
                 easing: Easing::Linear,
             },
@@ -2341,7 +2341,7 @@ fn animation_retarget_replaces_the_previous_slot() {
     );
     frame(&mut app, window);
     let value = app.transient(0.0_f32);
-    let spec = AnimationSpec {
+    let spec = AnimationSpec::Tween {
         duration: std::time::Duration::from_millis(100),
         easing: Easing::Linear,
     };
@@ -2394,7 +2394,7 @@ fn zero_duration_animation_cancels_the_previous_slot_on_the_same_target() {
             to: 1.0,
         },
         &[],
-        AnimationSpec {
+        AnimationSpec::Tween {
             duration: std::time::Duration::from_millis(100),
             easing: Easing::Linear,
         },
@@ -2414,7 +2414,7 @@ fn zero_duration_animation_cancels_the_previous_slot_on_the_same_target() {
             to: 0.25,
         },
         &[],
-        AnimationSpec {
+        AnimationSpec::Tween {
             duration: std::time::Duration::ZERO,
             easing: Easing::Linear,
         },

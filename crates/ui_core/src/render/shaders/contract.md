@@ -375,7 +375,7 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 
 | 逻辑资源 | D3D12 | Metal | Vulkan |
 |---|---|---|---|
-| `GpuMotionTrack`（80 B 步进） | SRV `t0` | `device const GpuMotionTrack* [[buffer(0)]]` | set 0 binding 0，std430 |
+| `GpuMotionTrack`（96 B 步进） | SRV `t0` | `device const GpuMotionTrack* [[buffer(0)]]` | set 0 binding 0，std430 |
 | `base_palette`（16 B 步进） | SRV `t1` | `[[buffer(1)]]` | binding 1，std430 |
 | `base_alpha`（16 B 步进，即 §7 的 α 表） | SRV `t2` | `[[buffer(2)]]` | binding 2，std430 |
 | `alpha_pairs`（16 B 步进） | SRV `t3` | `[[buffer(3)]]` | binding 3，std430 |
@@ -390,10 +390,22 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 
 * 时间以 `u64` 纳秒上传；D3D12 用 fp64 拆分秒/余数（`motion_seconds`），Metal 没有 fp64，用
   「整数秒 + 余数 / 1e9」的 f32 拆分保持同一进度语义。Vulkan 不启用可选的 `shaderInt64` 特性：
-  同一 80 B 布局按 uvec2 高低 32 位承载 `u64` 纳秒（std430 下与 `u64` 同偏移/同对齐），
+  同一 96 B 布局按 uvec2 高低 32 位承载 `u64` 纳秒（std430 下与 `u64` 同偏移/同对齐），
   `motion_at_least` / `motion_minus` / `motion_plus` 做进位比较与加减，进度按
   `float(lo) + float(hi) * 2^32` 的纳秒比求值（`1e-9` 在比值里消掉）。
-* 语义：`motion_eased`（clamp 到 0..1、`ease_out_cubic = 1 - (1 - t)^3`）、`motion_lerp`、
+* 弹簧曲线（C2）：`track.curve` 是曲线码 —— `KYTRIX_MOTION_CURVE_LINEAR`（0）、
+  `KYTRIX_MOTION_CURVE_EASE_OUT_CUBIC`（1）、`KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED`（2）、
+  `KYTRIX_MOTION_CURVE_SPRING_CRITICALLY_DAMPED`（3）、`KYTRIX_MOTION_CURVE_SPRING_OVER_DAMPED`（4）。`curve >= 2` 时 `track.spring = (a, b, c, d)` 是 CPU
+  **解析解**在 f32 下算出的系数，GPU 只做无分支近似的代入（`motion_spring_value`）：
+  欠阻尼 `1 − e^{−a·t}·(cos(b·t) + c·sin(b·t))`、临界 `1 − e^{−u}·(1 + u)`（`u = a·t`）、
+  过阻尼 `1 − (a·e^{b·t} + c·e^{d·t})`。秒数按 `float(lo)/1e9 + float(hi)·2^32/1e9` 从纳秒拆出
+  （`motion_elapsed_seconds`），与 CPU 侧逐位同式；`motion_curve_progress` 在 `t = 0` 精确返回 0、
+  在 `elapsed >= duration`（settle clamp）精确返回 1，弹簧参数因此 **零初速、可 seek、帧率无关**。
+  过冲只出现在欠阻尼的中间段，`motion_lerp` 只在 `t == 1` 返回精确终值，不做 `t > 1` 截断。
+  三端 `motion_lerp` / `motion_round` / `motion_spring_value` / `motion_curve_progress` 由
+  `build.rs` 逐语句比对（`compare_motion_functions`），任一处分叉即构建失败。
+* 语义：`motion_eased_progress`（tween：clamp 到 0..1、`ease_out_cubic = 1 - (1 - t)^3`）、
+  `motion_curve_progress`（tween 值直通，spring 走解析式）、`motion_lerp`、
   `motion_round`（half away from zero）；平移轨道按整设备像素 `round`，缩放轨道写 `(sx, sy)`，
   α 轨道按 `alpha_pairs` 的稳定排序分区写 `(α, α_content)`。
 * 报告：header `256 B`（`track_count/done/generation/seq`），之后是 `256 + 32 × track_count` 字节的

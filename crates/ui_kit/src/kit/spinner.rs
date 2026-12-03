@@ -266,7 +266,7 @@ impl Spinner {
                 to: target,
             },
             &[node],
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: self.inner.duration * (ROTATIONS_PER_ANIMATION as u32),
                 easing: Easing::Linear,
             },

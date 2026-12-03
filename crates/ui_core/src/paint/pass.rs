@@ -9038,7 +9038,7 @@ mod tests {
                         to: 0.0,
                     },
                     &[group],
-                    AnimationSpec {
+                    AnimationSpec::Tween {
                         duration: Duration::from_millis(100),
                         easing: Easing::Linear,
                     },

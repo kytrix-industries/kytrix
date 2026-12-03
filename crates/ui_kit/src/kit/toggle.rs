@@ -293,7 +293,7 @@ impl Toggle {
                     to: target,
                 },
                 &nodes,
-                ui_core::interaction::AnimationSpec {
+                ui_core::interaction::AnimationSpec::Tween {
                     duration: self.inner.theme.tokens().animation_tick,
                     easing: ui_core::interaction::Easing::EaseOutCubic,
                 },

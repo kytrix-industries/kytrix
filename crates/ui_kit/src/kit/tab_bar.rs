@@ -521,7 +521,7 @@ impl TabBar {
             self.inner.indicator_target.set(Some(target));
             let (left, width, height) = target;
             let nodes: Vec<NodeId> = self.inner.geometry.borrow().indicator.into_iter().collect();
-            let spec = AnimationSpec {
+            let spec = AnimationSpec::Tween {
                 duration: self.inner.theme.tokens().animation_tick,
                 easing: Easing::EaseOutCubic,
             };

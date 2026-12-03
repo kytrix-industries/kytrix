@@ -558,7 +558,7 @@ impl Interactive {
                     to: 1.0,
                 },
                 &nodes,
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: self.inner.theme.tokens().animation_tick,
                     easing: Easing::EaseOutCubic,
                 },

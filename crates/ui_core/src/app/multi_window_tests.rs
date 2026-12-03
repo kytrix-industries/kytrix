@@ -761,7 +761,7 @@ fn frame_tick_keeps_pumping_a_running_animation_into_damage() {
         window,
         node,
         AnimationTarget::Opacity(0.25),
-        AnimationSpec {
+        AnimationSpec::Tween {
             duration: Duration::from_millis(400),
             easing: Easing::Linear,
         },

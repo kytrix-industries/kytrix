@@ -52,7 +52,7 @@ fn animate_scalar(
             window,
             AnimatedValue::Scalar { target, to },
             nodes,
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: Duration::from_millis(millis),
                 easing: Easing::Linear,
             },
@@ -345,7 +345,7 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
                             to: 1.0,
                         },
                         &[node],
-                        AnimationSpec {
+                        AnimationSpec::Tween {
                             duration: Duration::from_millis(40),
                             easing: Easing::Linear,
                         },
@@ -884,7 +884,7 @@ fn a_delayed_timer_then_a_transient_fade_drives_a_tooltip_like_sequence() {
                 window,
                 AnimatedValue::Scalar { target, to: 1.0 },
                 &[node],
-                AnimationSpec {
+                AnimationSpec::Tween {
                     duration: Duration::from_millis(150),
                     easing: Easing::EaseOutCubic,
                 },

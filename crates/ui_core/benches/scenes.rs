@@ -1902,7 +1902,7 @@ fn g1_multi_pane(handle: &tokio::runtime::Handle, reporter: &mut Reporter) {
             fixture.window,
             animated,
             AnimationTarget::Opacity(0.5),
-            AnimationSpec {
+            AnimationSpec::Tween {
                 duration: std::time::Duration::from_secs(5),
                 easing: Easing::Linear,
             },

@@ -480,7 +480,7 @@ fn registration_rejects_unknown_windows_and_stale_scopes() {
 }
 
 fn animation(duration: Duration) -> AnimationSpec {
-    AnimationSpec {
+    AnimationSpec::Tween {
         duration,
         easing: Easing::Linear,
     }

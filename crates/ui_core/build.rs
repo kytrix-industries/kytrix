@@ -104,7 +104,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 47] = [
+const CONTRACT_ANCHORS: [&str; 51] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -152,6 +152,10 @@ const CONTRACT_ANCHORS: [&str; 47] = [
     "layer 变换表（16 B 步进",
     "layer_transform_table",
     "KYTRIX_MOTION_KIND_LAYER_TRANSFORM",
+    "GpuMotionTrack`（96 B 步进）",
+    "motion_spring_value",
+    "KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED",
+    "settle clamp",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 35] = [
@@ -930,6 +934,23 @@ fn validate_math_equivalence(shader_dir: &Path) {
             "\nui_core: 三套 shader 的数学函数体不一致（R06-5）{mismatch}\n  \
              修复: 三份源码必须逐语句等价（只允许语言拼写差异：类型名 / lerp↔mix / root. 前缀）\n  \
              契约: src/render/shaders/contract.md §4\n"
+        );
+    }
+    let motion_load = |files: &[&str]| {
+        files
+            .iter()
+            .map(|file| ((*file).to_owned(), read(&shader_dir.join(file))))
+            .collect::<Vec<_>>()
+    };
+    let motion_hlsl = ShaderSource::new(Language::Hlsl, motion_load(&["motion.hlsl"]));
+    let motion_metal = ShaderSource::new(Language::Metal, motion_load(&["motion.metal"]));
+    let motion_glsl = ShaderSource::new(Language::Glsl, motion_load(&["motion.comp.glsl"]));
+    if let Err(mismatch) = compare_motion_functions(&motion_hlsl, &[&motion_metal, &motion_glsl]) {
+        panic!(
+            "\nui_core: 三套 motion shader 的曲线函数体不一致（spring/tween 同构）{mismatch}\n  \
+             修复: motion_lerp / motion_round / motion_spring_value / motion_curve_progress \
+             必须逐语句等价（语言拼写差异之外不得分叉）\n  \
+             契约: src/render/shaders/contract.md §GPU 动画求值\n"
         );
     }
 }
