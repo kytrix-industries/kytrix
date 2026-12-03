@@ -1594,8 +1594,13 @@ fn composite_popup_scale(
         tree.mark_translate_change(node);
         return true;
     }
-    tree.force_full_paint();
-    tree.mark_paint(node);
+    if layer.is_some() {
+        tree.force_full_paint();
+        tree.mark_paint(node);
+        return true;
+    }
+    tree.mark_subtree_paint(node);
+    tree.request_layer_upgrade(node);
     true
 }
 

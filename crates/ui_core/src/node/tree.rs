@@ -799,6 +799,7 @@ pub struct NodeTree {
     painted_extents: Vec<Option<PaintedExtent>>,
     popup_transforms: Vec<Option<PopupTransform>>,
     layer_scales: Vec<Option<LayerScale>>,
+    layer_upgrades: SmallVec<[NodeId; 2]>,
     #[cfg(feature = "test-support")]
     popup_scale_baking: bool,
     paint_scales: Vec<(f32, LogicalPoint)>,
@@ -1127,6 +1128,18 @@ impl NodeTree {
             self.layer_scales.resize_with(index + 1, || None);
         }
         self.layer_scales[index] = value;
+    }
+    pub(crate) fn request_layer_upgrade(&mut self, node: NodeId) {
+        if !self.layer_upgrades.contains(&node) {
+            self.layer_upgrades.push(node);
+        }
+    }
+    pub(crate) fn take_layer_upgrades(&mut self) -> SmallVec<[NodeId; 2]> {
+        let upgrades = std::mem::take(&mut self.layer_upgrades);
+        upgrades
+            .into_iter()
+            .filter(|node| self.get(*node).is_ok())
+            .collect()
     }
     #[cfg(feature = "test-support")]
     #[must_use]

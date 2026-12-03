@@ -159,6 +159,7 @@ impl PaintPass<'_> {
             group_stack: Vec::new(),
             layer_records: Vec::new(),
             effect_cache: None,
+            upgrading: false,
         };
         let effect_work = self.effect_work;
         let effect_updates = if mode.is_full() {
@@ -169,7 +170,9 @@ impl PaintPass<'_> {
         } else {
             apply_effect_updates(&mut context, effect_work)
         };
+        let created_before_upgrades = context.chunks_created;
         if mode.is_full() {
+            let _ = context.tree.take_layer_upgrades();
             context.tree.begin_full_paint();
             let mut clip = ClipContext::default();
             let root = context.tree.root_slot();
@@ -190,33 +193,26 @@ impl PaintPass<'_> {
             )?;
         } else {
             context.tree.begin_order_frame();
-            paint_dirty(&mut context, dirty)?;
-        }
-        context.tree.chains_mut().rebuild_palettes(scale);
-        if !context.mode.is_full() && context.tree.has_cache_groups() {
-            let mut cache_dirty: Vec<NodeId> =
-                Vec::with_capacity(dirty.len().saturating_add(effect_work.len()));
-            cache_dirty.extend_from_slice(dirty);
-            cache_dirty.extend_from_slice(effect_work);
-            context.tree.invalidate_cache_groups(&cache_dirty);
-        }
-        if context.mode.is_full() {
-            let layers = build_layer_ops(&mut context);
-            context.tree.layers_mut().replace(layers);
-        } else if context.chunks_created > 0 || !context.released_chunks.is_empty() {
-            context.tree.layers_mut().invalidate();
-        } else if !context.tree.layers_mut().is_empty() {
-            let mut dirty_chunks: SmallVec<[ChunkId; 16]> = SmallVec::new();
-            for node in dirty.iter().copied() {
-                for index in 0..context.tree.chunk_count(node) {
-                    if let Some(chunk) = context.tree.chunk_at(node, index) {
-                        dirty_chunks.push(chunk);
-                    }
+            let upgrades = context.tree.take_layer_upgrades();
+            for root in upgrades.iter().copied() {
+                let mut ancestor = ancestor_paint_ctx(&mut context, root);
+                context.upgrading = true;
+                let painted = paint_node(
+                    &mut context,
+                    root.into(),
+                    ancestor.hidden,
+                    &mut ancestor.clip,
+                    ancestor.input,
+                );
+                context.upgrading = false;
+                if let Some(chain) = ancestor.owned_chain.take() {
+                    context.tree.chains_mut().release_chain(chain);
                 }
+                painted?;
             }
-            let (layers, chains, chunks) = context.tree.layer_parts();
-            layers.refresh(chains, chunks, &dirty_chunks);
+            paint_dirty(&mut context, dirty, &upgrades)?;
         }
+        let created_in_upgrades = context.chunks_created - created_before_upgrades;
         let mut order_splices = context.tree.take_order_splices();
         let order_rebuilt = match context.mode {
             PaintMode::Full => {
@@ -246,6 +242,38 @@ impl PaintPass<'_> {
                 }
             }
         };
+        context.tree.chains_mut().rebuild_palettes(scale);
+        if !context.mode.is_full() && context.tree.has_cache_groups() {
+            let mut cache_dirty: Vec<NodeId> =
+                Vec::with_capacity(dirty.len().saturating_add(effect_work.len()));
+            cache_dirty.extend_from_slice(dirty);
+            cache_dirty.extend_from_slice(effect_work);
+            context.tree.invalidate_cache_groups(&cache_dirty);
+        }
+        if context.mode.is_full() {
+            let order = std::mem::take(context.order);
+            let layers = build_layer_ops(&mut context, &order);
+            *context.order = order;
+            context.tree.layers_mut().replace(layers);
+        } else if !context.layer_records.is_empty() {
+            let created_outside =
+                context.chunks_created - created_before_upgrades - created_in_upgrades;
+            if created_outside > 0 || !context.released_chunks.is_empty() {
+                context.tree.force_full_paint();
+            }
+            let dirty_chunks = painted_chunks(context.tree, dirty);
+            let (layers, chains, chunks) = context.tree.layer_parts();
+            layers.refresh(chains, chunks, &dirty_chunks);
+            let order: Vec<ChunkId> = context.tree.chunks.order().to_vec();
+            let upgraded = build_layer_ops(&mut context, &order);
+            context.tree.layers_mut().merge(upgraded);
+        } else if context.chunks_created > 0 || !context.released_chunks.is_empty() {
+            context.tree.layers_mut().invalidate();
+        } else if !context.tree.layers_mut().is_empty() {
+            let dirty_chunks = painted_chunks(context.tree, dirty);
+            let (layers, chains, chunks) = context.tree.layer_parts();
+            layers.refresh(chains, chunks, &dirty_chunks);
+        }
         context.tree.end_order_frame();
         removed_chunks.extend(context.removed_chunks.iter().copied());
         context.tree.note_order_splice_roots(order_splices);
@@ -338,6 +366,7 @@ struct PaintContext<'a> {
     group_stack: Vec<GroupFrame>,
     layer_records: Vec<LayerRecord>,
     effect_cache: Option<(EffectId, crate::render::chain::EffectAlpha, bool)>,
+    upgrading: bool,
 }
 
 fn offset_between(total: LogicalPoint, slot_offset: LogicalPoint) -> LogicalPoint {
@@ -952,7 +981,7 @@ fn paint_node_emit(
         });
     let animated = animated_scale != Vec2::ONE || animated_translate != LogicalPoint::ZERO;
     let composite_transform = if composite_layer
-        && (context.mode.is_full() || layer_scale.is_some())
+        && (context.completes_groups() || layer_scale.is_some())
         && (animated || popup_composite.is_some())
     {
         let (scale, pivot) = compose_composite_scale(popup_composite, animated_scale, state.origin);
@@ -1019,7 +1048,7 @@ fn paint_node_emit(
             effect_alpha.content()
         };
         group = (alpha_local != 1.0 || cache || composite_transform.is_some())
-            && context.mode.is_full();
+            && context.completes_groups();
         if let Some(composite_transform) = composite_transform {
             let pivot = composite_transform.pivot;
             let translate = composite_transform.translate;
@@ -1231,8 +1260,18 @@ fn paint_node_emit(
         group,
     }))
 }
-fn paint_dirty(context: &mut PaintContext<'_>, dirty: &[NodeId]) -> Result<(), EngineError> {
+fn paint_dirty(
+    context: &mut PaintContext<'_>,
+    dirty: &[NodeId],
+    upgrades: &[NodeId],
+) -> Result<(), EngineError> {
     for node in dirty.iter().copied() {
+        if upgrades
+            .iter()
+            .any(|root| *root == node || context.tree.is_ancestor(*root, node))
+        {
+            continue;
+        }
         let mut ctx = ancestor_paint_ctx(context, node);
         let result = paint_dirty_node(context, node, &mut ctx);
         if let Some(chain) = ctx.owned_chain.take() {
@@ -1433,6 +1472,10 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
 }
 
 impl PaintContext<'_> {
+    fn completes_groups(&self) -> bool {
+        self.mode.is_full() || self.upgrading
+    }
+
     fn effect_alpha(&mut self, effect: EffectId) -> (crate::render::chain::EffectAlpha, bool) {
         if let Some((cached, alpha, layer_pass)) = self.effect_cache
             && cached == effect
@@ -1641,7 +1684,7 @@ fn start_group(
         self_overlap: false,
         canvas: false,
         overlap: false,
-        complete: context.mode.is_full(),
+        complete: context.completes_groups(),
         cache,
         content_changed: false,
         composite,
@@ -1907,7 +1950,19 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     parent.bounds = parent.bounds.union(local);
 }
 
-fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
+fn painted_chunks(tree: &crate::node::tree::NodeTree, dirty: &[NodeId]) -> SmallVec<[ChunkId; 16]> {
+    let mut chunks: SmallVec<[ChunkId; 16]> = SmallVec::new();
+    for node in dirty.iter().copied() {
+        for index in 0..tree.chunk_count(node) {
+            if let Some(chunk) = tree.chunk_at(node, index) {
+                chunks.push(chunk);
+            }
+        }
+    }
+    chunks
+}
+
+fn build_layer_ops(context: &mut PaintContext<'_>, order: &[ChunkId]) -> Vec<LayerOp> {
     let records = std::mem::take(&mut context.layer_records);
     if records.is_empty() {
         return Vec::new();
@@ -1953,7 +2008,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
     }
     let mut content: Vec<SmallVec<[LayerContent; 4]>> = Vec::with_capacity(records.len());
     content.resize_with(records.len(), SmallVec::new);
-    for chunk in context.order.iter().copied() {
+    for chunk in order.iter().copied() {
         let chains = context.tree.chains();
         let Some(chain) = context.tree.chunks.get(chunk).map(|stored| stored.chain) else {
             continue;
@@ -2051,7 +2106,7 @@ fn note_group_op(context: &mut PaintContext<'_>, total: LogicalPoint, primitive:
 }
 
 fn note_reusable_chunk_ops(context: &mut PaintContext<'_>, node: NodeId, total: LogicalPoint) {
-    if !context.mode.is_full() || context.group_stack.is_empty() {
+    if !context.completes_groups() || context.group_stack.is_empty() {
         return;
     }
     for index in 0..context.tree.chunk_count(node) {
@@ -10795,6 +10850,132 @@ mod tests {
         );
         assert!(
             layer.content[0].translate[0].is_finite() && layer.content[0].translate[1].is_finite()
+        );
+    }
+
+    #[test]
+    fn a_popup_layer_upgrade_matches_a_full_paint() {
+        fn build() -> (Harness, NodeId) {
+            let mut h = Harness::new();
+            let root = h.tree.root();
+            let content = NodeBuilder::boxed()
+                .style(fixed_style(120.0, 80.0))
+                .build(&mut h.tree, root)
+                .expect("content");
+            for index in 0..4 {
+                let _ = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(
+                        px((index % 2) as f32 * 40.0),
+                        px((index / 2) as f32 * 40.0),
+                        px(40.0),
+                        px(40.0),
+                    ))
+                    .paint(with_white())
+                    .build(&mut h.tree, content)
+                    .expect("child");
+            }
+            layout_all(&mut h.tree);
+            let _ = h.paint();
+            (h, content)
+        }
+        fn transform(h: &Harness, content: NodeId) -> Option<crate::node::tree::PopupTransform> {
+            let bounds = h.tree.get(content).expect("content").layout().bounds;
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity: 0.9,
+                scale: 0.9,
+                pivot: LogicalPoint::new(
+                    bounds.origin.x + bounds.size.width / 2.0,
+                    bounds.origin.y + bounds.size.height / 2.0,
+                ),
+                blocked: false,
+            })
+        }
+        let (mut upgrade, upgrade_content) = build();
+        let (mut authority, authority_content) = build();
+        upgrade
+            .tree
+            .set_popup_transform(upgrade_content, transform(&upgrade, upgrade_content));
+        let report = upgrade.paint_incremental_work();
+        assert!(!report.damage.full, "升级帧不得整帧 damage");
+        authority
+            .tree
+            .set_popup_transform(authority_content, transform(&authority, authority_content));
+        let _ = authority.paint();
+
+        assert_eq!(
+            upgrade.tree.chunks.order(),
+            authority.tree.chunks.order(),
+            "升级帧绘制序必须与权威全量帧一致"
+        );
+        for node in upgrade.tree.dfs_ids() {
+            let chunk = upgrade.tree.chunk_of(node);
+            assert_eq!(chunk, authority.tree.chunk_of(node), "chunk 分配必须一致");
+            if let Some(chunk) = chunk {
+                assert_eq!(
+                    upgrade.scene().chunk_primitives(chunk),
+                    authority.scene().chunk_primitives(chunk),
+                    "chunk 图元必须与权威全量帧一致"
+                );
+            }
+        }
+        let target = {
+            let upgraded = upgrade.tree.layers().ops();
+            let expected = authority.tree.layers().ops();
+            assert_eq!(upgraded.len(), 1, "升级帧必须建立一条合成层");
+            assert_eq!(expected.len(), 1);
+            assert_eq!(upgraded[0].target, expected[0].target, "target 桶必须一致");
+            assert_eq!(
+                upgraded[0].composite.to_bits(),
+                expected[0].composite.to_bits(),
+                "合成 α 必须一致"
+            );
+            assert_eq!(upgraded[0].bounds, expected[0].bounds);
+            assert_eq!(upgraded[0].pivot, expected[0].pivot);
+            assert_eq!(upgraded[0].depth, expected[0].depth);
+            assert_eq!(upgraded[0].content.len(), expected[0].content.len());
+            for (actual, expected) in upgraded[0].content.iter().zip(&expected[0].content) {
+                assert_eq!(actual.chunk, expected.chunk);
+                assert_eq!(actual.translate, expected.translate);
+                assert_eq!(actual.clips.len(), expected.clips.len());
+            }
+            upgraded[0].target
+        };
+        let upgraded_slot = upgrade.tree.layer_scale(upgrade_content).expect("合成槽位");
+        let expected_slot = authority
+            .tree
+            .layer_scale(authority_content)
+            .expect("权威合成槽位");
+        assert_eq!(upgraded_slot.pivot, expected_slot.pivot);
+        assert_eq!(upgraded_slot.bounds, expected_slot.bounds);
+
+        upgrade.tree.set_popup_transform(
+            upgrade_content,
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity: 0.5,
+                scale: 0.8,
+                pivot: transform(&upgrade, upgrade_content)
+                    .expect("transform")
+                    .pivot,
+                blocked: false,
+            }),
+        );
+        let palette_only = upgrade.paint_incremental_work();
+        assert!(palette_only.rebuilt <= 1, "后续帧只允许调色板改动");
+        assert_eq!(
+            upgrade.tree.layers().ops()[0].target,
+            target,
+            "调色板-only 帧不得更换 target 桶"
+        );
+        assert!(
+            upgrade
+                .tree
+                .chunks
+                .order()
+                .iter()
+                .all(|chunk| upgrade.scene().chunk_primitives(*chunk).is_some()),
+            "调色板-only 帧不得丢失 chunk"
         );
     }
 

@@ -1029,7 +1029,7 @@ fn e11_popup_fade_scale(handle: &tokio::runtime::Handle, reporter: &mut Reporter
         &first,
         first_metrics,
         &format!(
-            "生命周期口径：open_popup 返回后的第一个 UI 帧（popup 节点已 mount、首帧做 layout/paint/提交），不是设计 §4.5 的 ≤1.0ms「结构帧」基线（那行不含 popup 创建）；只计帧、popup 挂载不计入；allocs = 被计时帧窗口；profile/metrics 取被计时同一帧；无 renderer ⇒ gpu/draw/inst/clip_ops 为 n/a，P4b 接离屏; {first_note}"
+            "生命周期口径：open_popup 返回后的第一个 UI 帧（popup 节点已 mount、首帧做 layout/paint/提交），不是设计 §4.5 的 ≤1.0ms「结构帧」基线（那行不含 popup 创建）；只计帧、popup 挂载不计入；首帧 = popup 子树结构升级建层（访问子树一次、frame_class structural，AD-101），不是整帧重绘；allocs = 被计时帧窗口；profile/metrics 取被计时同一帧；无 renderer ⇒ gpu/draw/inst/clip_ops 为 n/a，P4b 接离屏; {first_note}"
         ),
     );
     let mut mid = Samples::with_capacity(40);

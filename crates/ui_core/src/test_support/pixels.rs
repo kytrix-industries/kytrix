@@ -3223,6 +3223,100 @@ mod tests {
     }
 
     #[test]
+    fn the_first_visible_popup_frame_upgrades_the_layer_without_a_full_repaint() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let _ = drain(&mut app);
+        let window = app.window_id();
+        let mut pixels = PersistentPixels::new(app.app(), window).expect("持久像素");
+        assert!(matches!(replay(&app, &mut pixels), PixelFrame::Full(_)));
+
+        let (id, _content, _panel) = panel_popup(&mut app, crate::popup::PopupAnimation::FadeScale);
+        app.advance(Duration::from_millis(6));
+        let upgrade = drain(&mut app);
+        assert!(upgrade.rendered, "首可见帧必须提交");
+        assert!(!upgrade.damage_full, "首可见帧建层不得退化为整帧 damage");
+        let full_frames = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .paint_counters()
+            .full_frames;
+        let layer = popup_layer_of(&app, popup_center(id, &app));
+        let target = (layer.target.physical_origin(), layer.target.physical_size());
+        assert!(
+            !layer.content.is_empty(),
+            "首可见帧合成层必须包含内容 chunk"
+        );
+        let frame = replay_record(&app, &mut pixels, &upgrade);
+        assert!(
+            matches!(frame, PixelFrame::Incremental { .. }),
+            "首可见帧必须走持久目标的增量通路"
+        );
+        let upgrade_pixels = pixels_of(&frame).clone();
+        assert_eq!(
+            compare_pixels(&baseline(&app), &upgrade_pixels, &[]).span,
+            0,
+            "首可见帧像素必须与权威整帧逐字节一致"
+        );
+        assert_eq!(
+            app.app()
+                .window(window)
+                .expect("窗口")
+                .tree()
+                .paint_counters()
+                .full_frames,
+            full_frames,
+            "首可见帧不得整帧重绘"
+        );
+
+        app.advance(Duration::from_millis(24));
+        let mid = drain(&mut app);
+        assert!(!mid.damage_full, "后续调色板帧不得整帧 damage");
+        let mid_layer = popup_layer_of(&app, popup_center(id, &app));
+        assert_eq!(
+            (
+                mid_layer.target.physical_origin(),
+                mid_layer.target.physical_size()
+            ),
+            target,
+            "调色板-only 帧不得更换 target 桶"
+        );
+        let frame = replay_record(&app, &mut pixels, &mid);
+        let mid_pixels = pixels_of(&frame).clone();
+        assert_eq!(
+            compare_pixels(&baseline(&app), &mid_pixels, &[]).span,
+            0,
+            "调色板-only 帧像素必须与权威整帧逐字节一致"
+        );
+        assert_eq!(
+            app.app()
+                .window(window)
+                .expect("窗口")
+                .tree()
+                .paint_counters()
+                .full_frames,
+            full_frames,
+            "后续调色板帧不得整帧重绘"
+        );
+
+        app.advance(Duration::from_millis(200));
+        let _ = drain(&mut app);
+        let settled_layer = popup_layer_of(&app, popup_center(id, &app));
+        assert_eq!(
+            (
+                settled_layer.target.physical_origin(),
+                settled_layer.target.physical_size()
+            ),
+            target,
+            "收尾恒等层必须保留同一个 target 桶"
+        );
+        assert!(idle(&mut app), "动画收敛后 UI 必须回到零帧");
+    }
+
+    #[test]
     fn a_popup_scale_without_children_stays_on_the_baked_path() {
         let _guard = gpu_guard();
         let render = |bake: bool| {

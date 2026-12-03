@@ -5461,9 +5461,14 @@ fn fade_scale_open_composites_the_panel_instead_of_baking_the_scale() {
         early > 0.98 && early < 1.0,
         "首可见帧 scale 必须收敛：{early}"
     );
+    assert_eq!(
+        full_paint_frames(&app),
+        full_frames,
+        "首次可见缩放帧必须以结构升级建层，不得整帧重绘"
+    );
     assert!(
-        full_paint_frames(&app) > full_frames,
-        "首次可见缩放帧必须一次性全量重建为合成层"
+        !app.frame_record().damage_full,
+        "首次可见缩放帧的 damage 不得整帧"
     );
     let early_layer = popup_layer(&app, center);
     assert!(
@@ -5884,9 +5889,14 @@ fn fade_scale_composites_canvas_content_about_the_popup_center() {
     assert_eq!(settled, rect(100.0, 124.0, 60.0, 40.0));
     let scale = popup_snapshot(&app, id).paint_scale;
     assert!(scale > 0.98 && scale < 1.0, "scale 必须收敛：{scale}");
+    assert_eq!(
+        full_paint_frames(&app),
+        full_frames,
+        "首次可见缩放帧必须以结构升级建层，不得整帧重绘"
+    );
     assert!(
-        full_paint_frames(&app) > full_frames,
-        "首次可见缩放帧必须一次性全量重建为合成层"
+        !app.frame_record().damage_full,
+        "首次可见缩放帧的 damage 不得整帧"
     );
     let canvas_node = popup_painted_child(&app, id);
     let quad_world = LogicalRect::new(px(110.0), px(132.0), px(30.0), px(20.0));
@@ -5984,9 +5994,14 @@ fn fade_scale_composites_the_shadow_with_the_panel() {
         (scale - 0.991_562_5).abs() < 1e-5,
         "30ms 处 scale 必须是 0.9915625：{scale}"
     );
+    assert_eq!(
+        full_paint_frames(&app),
+        full_frames,
+        "首次可见缩放帧必须以结构升级建层，不得整帧重绘"
+    );
     assert!(
-        full_paint_frames(&app) > full_frames,
-        "首次可见缩放帧必须一次性全量重建为合成层"
+        !app.frame_record().damage_full,
+        "首次可见缩放帧的 damage 不得整帧"
     );
     let layer = popup_layer(&app, pivot);
     assert!(
@@ -6197,9 +6212,14 @@ fn fade_scale_scales_glyph_runs_and_images_in_animation_frames() {
     assert_eq!(app.app().popup_rect(id).expect("rect").hit, settled);
     let scale = popup_snapshot(&app, id).paint_scale;
     assert!(scale > 0.98 && scale < 1.0, "scale 必须收敛：{scale}");
+    assert_eq!(
+        full_paint_frames(&app),
+        full_frames,
+        "首次可见缩放帧必须以结构升级建层，不得整帧重绘"
+    );
     assert!(
-        full_paint_frames(&app) > full_frames,
-        "首次可见缩放帧必须一次性全量重建为合成层"
+        !app.frame_record().damage_full,
+        "首次可见缩放帧的 damage 不得整帧"
     );
     let pivot = rect_center(settled);
     let rendered = app.rendered().expect("scaled frame");

@@ -975,4 +975,87 @@ mod perf_tests {
         assert_eq!(profile.frame_class, FrameClass::Incremental);
         assert!(profile.paint_ns > 0);
     }
+
+    #[test]
+    fn the_first_visible_popup_frame_builds_its_layer_as_a_structural_frame() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions {
+            title: smol_str::SmolStr::new_static("popup layer upgrade"),
+            size: LogicalSize::new(px(640.0), px(480.0)),
+            ..WindowOptions::default()
+        });
+        let _ = app.frame(window).expect("窗口存在").expect("首帧");
+        let mut spec = crate::popup::PopupSpec::new(
+            crate::popup::Anchor::WindowRect(LogicalRect::new(
+                px(100.0),
+                px(100.0),
+                px(60.0),
+                px(20.0),
+            )),
+            crate::popup::PlacementSpec::default(),
+        );
+        spec.animation = crate::popup::PopupAnimation::FadeScale;
+        spec.focus = crate::popup::FocusPolicy::None;
+        app.open_popup(
+            window,
+            spec,
+            |app, window, node| {
+                let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+                NodeBuilder::boxed()
+                    .style(
+                        crate::paint::style_builder::StyleBuilder::new()
+                            .size(px(120.0), px(80.0))
+                            .build(),
+                    )
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, node)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("popup");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let full_frames = app
+            .window(window)
+            .expect("窗口存在")
+            .tree()
+            .paint_counters()
+            .full_frames;
+        let outcome = app.frame(window).expect("窗口存在").expect("首可见帧");
+        assert!(matches!(outcome, FrameOutcome::Committed(_)));
+        let target = app.window(window).expect("窗口存在");
+        let profile = *target.frame_profile().expect("profile");
+        assert_eq!(
+            profile.frame_class,
+            FrameClass::Structural,
+            "首可见帧建层必须归入结构变化，而不是整帧"
+        );
+        assert_eq!(
+            target.tree().paint_counters().full_frames,
+            full_frames,
+            "首可见帧不得整帧重绘"
+        );
+        let node = app
+            .popup_stack(window)
+            .expect("stack")
+            .entries
+            .last()
+            .expect("entry")
+            .node;
+        assert!(
+            target.tree().layer_scale(node).is_some(),
+            "首可见帧必须建立合成槽位"
+        );
+        assert!(
+            !target.tree().layers().is_empty(),
+            "首可见帧必须把合成层写进层表"
+        );
+    }
 }

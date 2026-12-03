@@ -304,6 +304,19 @@ impl LayerTable {
         self.ops.clear();
     }
 
+    pub(crate) fn merge(&mut self, upgraded: Vec<LayerOp>) {
+        for op in upgraded {
+            match self
+                .ops
+                .iter_mut()
+                .find(|existing| existing.effect == op.effect)
+            {
+                Some(existing) => *existing = op,
+                None => self.ops.push(op),
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn ops(&self) -> &[LayerOp] {
         &self.ops
