@@ -25,7 +25,7 @@ fn attach_palette(window: &Window, payload: &mut FramePayload) {
     payload.set_palette(Some(window.tree().chains().palette_payload()));
 }
 
-fn attach_layers(window: &Window, payload: &mut FramePayload) {
+pub(crate) fn attach_layers(window: &Window, payload: &mut FramePayload) {
     let layers = window.tree().layers().published();
     payload.set_layers(Some(layers));
 }
@@ -38,6 +38,28 @@ pub fn render_offscreen(
     scroll: &[ScrollSlot],
 ) -> Result<SnapshotImage, EngineError> {
     let (offsets, clip) = scroll_payload(scroll, scale);
+    render_offscreen_payload(app, window, size, offsets, clip)
+}
+
+#[cfg(test)]
+pub(crate) fn render_offscreen_painted(
+    app: &App,
+    window: &Window,
+    size: (u32, u32),
+    scale: DevicePixelRatio,
+    scroll: &[crate::render::delta::ScrollSlotPaint],
+) -> Result<SnapshotImage, EngineError> {
+    let (offsets, clip) = painted_scroll_payload(scroll, scale);
+    render_offscreen_payload(app, window, size, offsets, clip)
+}
+
+fn render_offscreen_payload(
+    app: &App,
+    window: &Window,
+    size: (u32, u32),
+    offsets: Vec<[f32; 2]>,
+    clip: Vec<[i32; 4]>,
+) -> Result<SnapshotImage, EngineError> {
     let mut renderer = offscreen_gpu(size)?;
     upload_atlases(app, &mut renderer);
     let buffer = inline_buffer(window)?;
@@ -135,7 +157,8 @@ impl PersistentPixels {
             )
         };
         upload_atlases(app, &mut self.renderer);
-        let (offsets, clip) = scroll_payload(target.scroll_slots(), target.device_pixel_ratio());
+        let (offsets, clip) =
+            painted_scroll_payload(target.scroll_slots(), target.device_pixel_ratio());
         let mut payload = FramePayload::full(buffer, offsets, clip);
         attach_palette(target, &mut payload);
         attach_layers(target, &mut payload);
@@ -348,21 +371,48 @@ fn scroll_payload(
     scroll: &[ScrollSlot],
     scale: DevicePixelRatio,
 ) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
-    let mut table = ScrollTable::new();
     let deltas: Vec<ScrollDelta> = scroll
         .iter()
         .enumerate()
         .map(|(slot, (offset, viewport))| ScrollDelta {
             slot: slot as u32,
+            parent: 0,
             offset: *offset,
-            viewport: *viewport,
+            own_viewport: *viewport,
+            clean: true,
         })
         .collect();
-    table.apply(&deltas, scale);
-    let mut offsets = Vec::with_capacity(scroll.len());
-    let mut clip = Vec::with_capacity(scroll.len());
+    table_payload(&deltas, scale)
+}
+
+pub(crate) fn painted_scroll_payload(
+    scroll: &[crate::render::delta::ScrollSlotPaint],
+    scale: DevicePixelRatio,
+) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
+    let deltas: Vec<ScrollDelta> = scroll
+        .iter()
+        .enumerate()
+        .map(|(slot, state)| ScrollDelta {
+            slot: slot as u32,
+            parent: state.parent,
+            offset: state.offset,
+            own_viewport: state.viewport,
+            clean: true,
+        })
+        .collect();
+    table_payload(&deltas, scale)
+}
+
+fn table_payload(
+    deltas: &[ScrollDelta],
+    scale: DevicePixelRatio,
+) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
+    let mut table = ScrollTable::new();
+    table.apply(deltas, scale);
+    let mut offsets = Vec::with_capacity(deltas.len());
+    let mut clip = Vec::with_capacity(deltas.len());
     table.to_payload(scale, &mut offsets);
-    table.viewports_to_payload(&mut clip);
+    table.viewports_to_payload(scale, &mut clip);
     (offsets, clip)
 }
 
@@ -1094,13 +1144,13 @@ mod tests {
         );
     }
 
-    fn scroll_slots(app: &TestApp) -> Vec<super::ScrollSlot> {
+    fn scroll_slots(app: &TestApp) -> Vec<crate::render::delta::ScrollSlotPaint> {
         let window = app.app().window(app.window_id()).expect("窗口");
         window.scroll_slots().to_vec()
     }
 
     fn baseline_scrolled(app: &TestApp) -> SnapshotImage {
-        app.read_pixels_with_scroll(&scroll_slots(app))
+        app.read_pixels_with_painted_scroll(&scroll_slots(app))
             .expect("WARP / Metal / lavapipe 离屏读回")
     }
 

@@ -190,6 +190,10 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
     }) else {
         return;
     };
+    let range = match target.tree().virtual_slot(node).and_then(|slot| slot.hold) {
+        Some((first, last)) if last > first => range.start.min(first)..range.end.max(last),
+        _ => range,
+    };
     let mut missing: Vec<(usize, LogicalPx, LogicalPx)> = Vec::new();
     if let Some(slot) = target.tree().virtual_slot(node) {
         for index in range.clone() {
@@ -260,6 +264,9 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
         slot.content = LogicalSize::new(content_width, content);
     }
     if changed {
+        if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
+            slot.mounted.sort_unstable_by_key(|(index, _)| *index);
+        }
         target.tree_mut().mark_structure(node);
         app.request_frame();
     }

@@ -327,6 +327,10 @@ impl CompositorShared {
             completed.push(window);
         }
         drop(completed);
+        self.wake_ui();
+    }
+
+    fn wake_ui(&self) {
         let waker = self
             .waker
             .lock()
@@ -335,6 +339,20 @@ impl CompositorShared {
             .map(Arc::clone);
         if let Some(waker) = waker {
             waker.wake();
+        }
+    }
+
+    fn wake_ui_thumb_frame(&self) {
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone);
+        if let Some(waker) = waker {
+            waker.push(crate::platform::dispatcher::UserTask::new(|app| {
+                app.request_frame_hook();
+            }));
         }
     }
 
@@ -673,6 +691,9 @@ fn tick_motion(
             let request = FrameRequest::from_header(frame.header, frame.payload);
             shared.publish_frame(window, request);
             shared.note_motion_frame();
+            if composer.wants_thumb_frame() {
+                shared.wake_ui_thumb_frame();
+            }
             let deadline = now + MOTION_FRAME_INTERVAL;
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
             continue;
@@ -700,6 +721,9 @@ fn tick_motion(
         let request = FrameRequest::from_header(frame.header, frame.payload);
         shared.publish_frame(window, request);
         shared.note_motion_frame();
+        if composer.wants_thumb_frame() {
+            shared.wake_ui_thumb_frame();
+        }
         if frame.done {
             composer.set_motion(std::sync::Arc::new(
                 crate::render::motion::MotionTable::default(),
@@ -794,8 +818,10 @@ mod tests {
             let mut delta = delta(index);
             delta.scroll.push(crate::render::delta::ScrollDelta {
                 slot: 0,
+                parent: 0,
                 offset: crate::math::LogicalPoint::new(px(0.0), px(y)),
-                viewport: DeviceRect::new(dp(0), dp(0), dp(8), dp(8)),
+                own_viewport: DeviceRect::new(dp(0), dp(0), dp(8), dp(8)),
+                clean: true,
             });
             delta
         };
@@ -1219,8 +1245,10 @@ mod tests {
         scrolled.header.window = WindowId::from_raw(5);
         scrolled.scroll.push(crate::render::delta::ScrollDelta {
             slot: 0,
+            parent: 0,
             offset: crate::math::LogicalPoint::new(px(0.0), px(-8.0)),
-            viewport: DeviceRect::new(dp(0), dp(0), dp(8), dp(8)),
+            own_viewport: DeviceRect::new(dp(0), dp(0), dp(8), dp(8)),
+            clean: true,
         });
         handle.publish(scrolled).expect("publish");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

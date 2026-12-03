@@ -1855,14 +1855,19 @@ mod tests {
                         .window(app.window_id())
                         .expect("window")
                         .scroll_slots();
-                    let (offset, viewport) = slots[scroll as usize];
+                    let paint = slots[scroll as usize];
                     assert_eq!(
-                        offset,
+                        paint.offset,
                         LogicalPoint::new(px(0.0), px(48.0)),
                         "滚动槽必须记录实际滚动位移（scroll 语义由 GPU 逐 draw 叠加）"
                     );
                     assert_eq!(
-                        (viewport.x0, viewport.y0, viewport.x1, viewport.y1),
+                        (
+                            paint.viewport.x0,
+                            paint.viewport.y0,
+                            paint.viewport.x1,
+                            paint.viewport.y1
+                        ),
                         (dp(8), dp(8), dp(232), dp(128)),
                         "滚动槽的视口矩形必须收紧到 scroll 容器（payload.scroll_clip 用它做 scissor）"
                     );
@@ -1903,7 +1908,7 @@ mod tests {
                     .expect("window")
                     .scroll_slots()
                     .to_vec();
-                app.read_pixels_with_scroll(&slots)
+                app.read_pixels_with_painted_scroll(&slots)
                     .map_err(GoldenError::Snapshot)
             }
             AbClipScene::Rect | AbClipScene::Rounded => {

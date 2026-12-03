@@ -51,7 +51,11 @@ pub(crate) fn paint_frame(
     if let Some(pending) = window.pending_damage.take() {
         window.damage.push_logical(pending, physical_px(1.0), None);
     }
-    if !has_damage && !window.needs_node_repaint() && removed.is_empty() {
+    if !has_damage
+        && !window.needs_node_repaint()
+        && removed.is_empty()
+        && !window.scroll_slides_dirty()
+    {
         return Ok(PaintReport {
             rebuilt: 0,
             damage: crate::render::damage::DamageSummary::default(),
@@ -85,7 +89,9 @@ pub(crate) fn paint_frame(
     let registry_changed = window.tree.scroll_registry_changed();
     let first_paint = window.tree.paint_counters().full_frames == 0;
     let epoch_full = force_full || registry_changed || first_paint;
+    let handoff_repaint = nested_handoff_repaint(window);
     let report = if !full_damage
+        && !handoff_repaint
         && removed.is_empty()
         && !epoch_full
         && !structure_changed
@@ -97,7 +103,7 @@ pub(crate) fn paint_frame(
     } else {
         None
     };
-    let mut full_paint = full_damage || epoch_full;
+    let mut full_paint = full_damage || epoch_full || handoff_repaint;
     let report = match report {
         Some(damage) => {
             window.tree.note_paint_frame(false, 0);
@@ -194,6 +200,7 @@ pub(crate) fn paint_frame(
             published_at: std::time::Instant::now(),
         });
         let full = window.delta_builder.full_for(scale);
+        let scroll_start = delta.scroll.len();
         {
             let Window {
                 tree,
@@ -204,6 +211,10 @@ pub(crate) fn paint_frame(
             delta_builder.collect(&mut tree.chunks, geometry, scroll_slots, full, &mut delta);
             delta.layers = tree.layers_mut().snapshot();
         }
+        for entry in &mut delta.scroll[scroll_start..] {
+            let nested = entry.slot != 0 && window.scroll_slot_has_nested(entry.slot);
+            entry.clean = full_paint || !nested;
+        }
         for chunk in removed {
             window.delta_builder.note_removed(chunk, &mut delta);
         }
@@ -212,6 +223,7 @@ pub(crate) fn paint_frame(
     delta.palette = window.tree.chains_mut().take_palette();
     delta.motion = window.take_motion();
     delta.scroll_slides = crate::app::scroll_motion::take_slides(window, full_paint);
+    delta.scroll_thumbs = window.has_scroll_thumbs();
     {
         perf_guard!(Absorb);
         if let Some(previous) = window.pending_delta.take() {
@@ -221,6 +233,10 @@ pub(crate) fn paint_frame(
     delta.image_layers = window.image_drawable_layers;
     let scroll_pending = !delta.scroll.is_empty();
     let motion_pending = delta.motion.is_some();
+    let slides_pending = delta
+        .scroll_slides
+        .as_ref()
+        .is_some_and(|slides| !slides.is_empty());
     #[cfg(feature = "test-support")]
     {
         report.delta = DeltaRecord {
@@ -233,7 +249,13 @@ pub(crate) fn paint_frame(
     }
     let publish = perf_stage!(
         Encode,
-        super::frame::publish_decision(window, &report, scroll_pending, motion_pending)
+        super::frame::publish_decision(
+            window,
+            &report,
+            scroll_pending,
+            motion_pending,
+            slides_pending,
+        )
     );
     window.pending_publish = Some(publish);
     if let super::frame::PublishDecision::Publish(_) = publish
@@ -296,10 +318,13 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
         let Some(state) = window.tree.scroll_slot(node) else {
             return false;
         };
+        if window.scroll_handoff(node) {
+            continue;
+        }
         let Some(slot) = window.scroll_slots.get(index + 1) else {
             return false;
         };
-        if slot.0 != state.offset {
+        if slot.offset != state.offset {
             changed.push(node);
         }
     }
@@ -318,11 +343,43 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
         let Some(state) = window.tree.scroll_slot(node) else {
             return false;
         };
+        if window.scroll_handoff(node) {
+            continue;
+        }
         if let Some(slot) = window.scroll_slots.get_mut(index + 1) {
-            slot.0 = state.offset;
+            slot.offset = state.offset;
         }
     }
     true
+}
+
+fn nested_handoff_repaint(window: &mut Window) -> bool {
+    let handoffs: SmallVec<[NodeId; 2]> = window
+        .scroll_handoffs()
+        .iter()
+        .map(|handoff| handoff.node)
+        .collect();
+    if handoffs.is_empty() {
+        return false;
+    }
+    let mut nested: SmallVec<[NodeId; 4]> = SmallVec::new();
+    for container in window.tree().scroll_containers().iter().copied() {
+        if handoffs
+            .iter()
+            .any(|handoff| window.tree().is_ancestor(*handoff, container))
+        {
+            nested.push(container);
+        }
+    }
+    if nested.is_empty() {
+        return false;
+    }
+    let dirty = window.tree_mut().paint_work_snapshot().to_vec();
+    dirty.iter().any(|node| {
+        nested
+            .iter()
+            .any(|container| *container == *node || window.tree().is_ancestor(*container, *node))
+    })
 }
 
 fn has_nested_scroll_slot(window: &Window, container: NodeId) -> bool {
@@ -818,7 +875,7 @@ mod tests {
         struct View {
             chunks: Vec<(usize, Vec<Primitive>, u32)>,
             drawn: Vec<usize>,
-            scroll: Vec<(LogicalPoint, DeviceRect)>,
+            scroll: Vec<crate::render::delta::ScrollSlotPaint>,
             damage: Vec<DeviceRect>,
             damage_full: bool,
             delta: DeltaRecord,

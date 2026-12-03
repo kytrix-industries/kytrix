@@ -291,12 +291,15 @@ impl ScrollBar {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        let (window, track) = {
+        let (window, track, handle) = {
             let geometry = self.inner.geometry.borrow();
-            (geometry.window, geometry.track)
+            (geometry.window, geometry.track, geometry.handle)
         };
         if let (Some(window), Some(track)) = (window, track) {
             detach_proxy(app, window, track);
+        }
+        if let (Some(window), Some(handle)) = (window, handle) {
+            let _ = app.set_scroll_thumb(window, handle.node(), None);
         }
         app.off_action(&self.inner.track_action);
         app.off_action(&self.inner.thumb_action);
@@ -350,6 +353,7 @@ impl ScrollBar {
         let Some(state) = app.scroll_state(&handle) else {
             return Ok(false);
         };
+        let _ = app.set_scroll_thumb(window, handle.node(), Some(thumb));
         let Some(target) = app.window(window) else {
             return Ok(false);
         };
@@ -364,7 +368,10 @@ impl ScrollBar {
         };
         let viewport = self.inner.axis.length(state.viewport);
         let content = self.inner.axis.length(state.content);
-        let offset = self.inner.axis.component(state.offset);
+        let offset = match app.scroll_visual_offset(&handle) {
+            Some(visual) => self.inner.axis.component(visual),
+            None => self.inner.axis.component(state.offset),
+        };
         let max = (content - viewport).max(LogicalPx::ZERO);
         let scrollable = max > px(0.5);
         let rect = thumb_rect(

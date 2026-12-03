@@ -411,7 +411,7 @@ fn frame_impl(
         .get_mut(&window)
         .is_some_and(Window::take_scroll_handoffs_stale)
     {
-        super::scroll_motion::catch_up_all(app, window);
+        super::scroll_motion::catch_up_all(app, window, false);
     }
     #[cfg(feature = "test-support")]
     {

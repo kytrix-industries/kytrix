@@ -1490,6 +1490,15 @@ impl App {
         scroll::set_scroll_proxy(self, window, node, target)
     }
 
+    pub fn set_scroll_thumb(
+        &mut self,
+        window: WindowId,
+        container: NodeId,
+        thumb: Option<NodeId>,
+    ) -> Result<(), EngineError> {
+        scroll::set_scroll_thumb(self, window, container, thumb)
+    }
+
     pub fn set_scroll_content(
         &mut self,
         handle: &ScrollHandle,
@@ -1512,6 +1521,11 @@ impl App {
         offset: LogicalPoint,
     ) -> Result<(), EngineError> {
         scroll::scroll_to(self, handle, offset)
+    }
+
+    #[must_use]
+    pub fn scroll_visual_offset(&self, handle: &ScrollHandle) -> Option<LogicalPoint> {
+        scroll_motion::current_visual(self, handle.window(), handle.node())
     }
 
     fn normalize_scroll_offsets(&mut self, window: WindowId) {

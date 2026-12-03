@@ -474,6 +474,22 @@ impl TestApp {
         super::pixels::render_offscreen(&self.app, window, size, scale, scroll).map_err(gpu_error)
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_pixels_with_painted_scroll(
+        &self,
+        scroll: &[crate::render::delta::ScrollSlotPaint],
+    ) -> Result<SnapshotImage, SnapshotError> {
+        let (size, scale) = self.readback_surface();
+        let window = self
+            .app
+            .window(self.window)
+            .ok_or_else(|| SnapshotError::Gpu {
+                detail: smol_str::SmolStr::new_static("readback: window was closed"),
+            })?;
+        super::pixels::render_offscreen_painted(&self.app, window, size, scale, scroll)
+            .map_err(gpu_error)
+    }
+
     pub fn window(&mut self) -> TestWindow<'_> {
         TestWindow {
             app: &mut self.app,

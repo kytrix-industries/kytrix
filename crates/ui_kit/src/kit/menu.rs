@@ -1828,10 +1828,7 @@ impl Menu {
                     self.register_level(level);
                     return true;
                 }
-                if self.chain().revive(level, rect) {
-                    return true;
-                }
-                false
+                self.chain().revive(level, rect)
             }
             _ => false,
         }

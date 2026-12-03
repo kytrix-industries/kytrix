@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Instant};
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
 use crate::{
-    math::{DevicePixelRatio, DeviceRect, LogicalPoint, dp, px},
+    math::{DevicePixelRatio, DeviceRect, LogicalPoint, dp},
     paint::{
         geometry::GeometryId,
         geometry_store::GeometryStore,
@@ -32,8 +32,27 @@ pub(crate) struct ChunkDelta {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScrollDelta {
     pub slot: u32,
+    pub parent: u32,
+    pub offset: LogicalPoint,
+    pub own_viewport: DeviceRect,
+    pub clean: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollSlotPaint {
     pub offset: LogicalPoint,
     pub viewport: DeviceRect,
+    pub parent: u32,
+}
+
+impl ScrollSlotPaint {
+    pub(crate) fn sentinel() -> Self {
+        Self {
+            offset: LogicalPoint::ZERO,
+            viewport: DeviceRect::default(),
+            parent: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +78,7 @@ pub(crate) struct SceneDelta {
     pub palette: Option<PaletteUpdate>,
     pub motion: Option<Arc<crate::render::motion::MotionTable>>,
     pub scroll_slides: Option<Arc<[crate::render::motion::ScrollSlide]>>,
+    pub scroll_thumbs: bool,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
     pub layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     pub full: bool,
@@ -76,6 +96,7 @@ impl SceneDelta {
             palette: None,
             motion: None,
             scroll_slides: None,
+            scroll_thumbs: false,
             geometries: Vec::with_capacity(0),
             layers: None,
             full: false,
@@ -94,12 +115,14 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         palette,
         motion,
         scroll_slides,
+        scroll_thumbs,
         geometries,
         layers,
         full,
         ..
     } = old;
     new.header.plan = header.plan.merge(new.header.plan);
+    new.scroll_thumbs |= scroll_thumbs;
     let new_was_full = new.full;
     new.full |= full;
     if new.order.is_none() {
@@ -189,11 +212,29 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     }
 }
 
+fn chain_contains(scroll: &[ScrollSlotPaint], mut parent: u32, slot: u32) -> bool {
+    let mut hops = 0;
+    while parent != 0 && hops < crate::interaction::scroll::MAX_CHAIN_HOPS {
+        if parent == slot {
+            return true;
+        }
+        parent = scroll.get(parent as usize).map_or(0, |state| state.parent);
+        hops += 1;
+    }
+    false
+}
+
+fn has_nested_slots(scroll: &[ScrollSlotPaint], slot: u32) -> bool {
+    scroll
+        .iter()
+        .enumerate()
+        .any(|(index, state)| index as u32 != slot && chain_contains(scroll, state.parent, slot))
+}
+
 pub(crate) struct DeltaBuilder {
     versions: Vec<(u32, u32)>,
     order_epoch: Option<u32>,
-    scroll: Vec<LogicalPoint>,
-    scroll_viewports: Vec<DeviceRect>,
+    scroll: Vec<ScrollSlotPaint>,
     geometries: ahash::HashMap<GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>>,
     scale: Option<DevicePixelRatio>,
     force_full: bool,
@@ -210,7 +251,6 @@ impl DeltaBuilder {
             versions: Vec::new(),
             order_epoch: None,
             scroll: Vec::new(),
-            scroll_viewports: Vec::new(),
             geometries: ahash::HashMap::default(),
             scale: None,
             force_full: false,
@@ -252,7 +292,7 @@ impl DeltaBuilder {
         &mut self,
         store: &mut ChunkStore,
         geometry: &GeometryStore,
-        scroll: &[(LogicalPoint, DeviceRect)],
+        scroll: &[ScrollSlotPaint],
         full: bool,
         delta: &mut SceneDelta,
     ) {
@@ -261,7 +301,6 @@ impl DeltaBuilder {
             self.versions.clear();
             self.order_epoch = None;
             self.scroll.clear();
-            self.scroll_viewports.clear();
             self.geometries.clear();
         }
         let mut dirty = std::mem::take(&mut self.dirty);
@@ -295,22 +334,21 @@ impl DeltaBuilder {
         self.dirty = dirty;
         if self.scroll.len() < scroll.len() {
             self.scroll
-                .resize(scroll.len(), LogicalPoint::new(px(f32::NAN), px(f32::NAN)));
-            self.scroll_viewports.resize(
-                scroll.len(),
-                DeviceRect::new(dp(i32::MIN), dp(i32::MIN), dp(i32::MIN), dp(i32::MIN)),
-            );
+                .resize(scroll.len(), ScrollSlotPaint::sentinel());
         }
-        for (slot, (offset, viewport)) in scroll.iter().enumerate() {
-            if full || self.scroll[slot] != *offset || self.scroll_viewports[slot] != *viewport {
-                delta.scroll.push(ScrollDelta {
-                    slot: slot as u32,
-                    offset: *offset,
-                    viewport: *viewport,
-                });
-                self.scroll[slot] = *offset;
-                self.scroll_viewports[slot] = *viewport;
+        for (slot, state) in scroll.iter().enumerate() {
+            if !full && self.scroll[slot] == *state {
+                continue;
             }
+            let clean = full || !has_nested_slots(scroll, slot as u32);
+            delta.scroll.push(ScrollDelta {
+                slot: slot as u32,
+                parent: state.parent,
+                offset: state.offset,
+                own_viewport: state.viewport,
+                clean,
+            });
+            self.scroll[slot] = *state;
         }
     }
 
@@ -496,62 +534,84 @@ impl crate::paint::instance::GeometryLookup for GeometryCatalog {
 
 #[derive(Default)]
 pub(crate) struct ScrollTable {
-    offsets: Vec<LogicalPoint>,
+    paint: Vec<LogicalPoint>,
+    current: Vec<LogicalPoint>,
     viewports: Vec<DeviceRect>,
+    parents: Vec<u32>,
     changed: Vec<u32>,
 }
 
 impl ScrollTable {
     pub(crate) fn new() -> Self {
-        Self {
-            offsets: Vec::new(),
-            viewports: Vec::new(),
-            changed: Vec::new(),
-        }
+        Self::default()
     }
 
     pub(crate) fn apply(&mut self, deltas: &[ScrollDelta], scale: DevicePixelRatio) -> &[u32] {
         self.changed.clear();
         for delta in deltas {
-            let slot = delta.slot as usize;
-            if self.offsets.len() <= slot {
-                self.offsets
-                    .resize(slot + 1, LogicalPoint::new(px(0.0), px(0.0)));
-                self.viewports
-                    .resize(slot + 1, DeviceRect::new(dp(0), dp(0), dp(0), dp(0)));
+            let index = delta.slot as usize;
+            let fresh = index >= self.paint.len();
+            if fresh {
+                self.paint.resize(index + 1, LogicalPoint::ZERO);
+                self.current.resize(index + 1, LogicalPoint::ZERO);
+                self.viewports.resize(index + 1, DeviceRect::default());
+                self.parents.resize(index + 1, 0);
             }
-            if self.offsets[slot] != delta.offset {
-                self.offsets[slot] = delta.offset;
-                self.changed.push(delta.slot);
+            self.viewports[index] = delta.own_viewport;
+            self.parents[index] = delta.parent;
+            if delta.clean || fresh {
+                self.paint[index] = delta.offset;
+                if self.current[index] != delta.offset {
+                    self.current[index] = delta.offset;
+                    self.changed.push(delta.slot);
+                }
             }
-            self.viewports[slot] = delta.viewport;
             let _ = scale;
         }
         &self.changed
     }
 
     pub(crate) fn physical_offset(&self, slot: u32, scale: DevicePixelRatio) -> [f32; 2] {
-        let offset = self
-            .offsets
-            .get(slot as usize)
-            .copied()
-            .unwrap_or_else(|| LogicalPoint::new(px(0.0), px(0.0)));
+        let offset = self.accumulated(slot);
         let factor = scale.factor();
         [(-offset.x * factor).value(), (-offset.y * factor).value()]
     }
 
+    fn accumulated(&self, slot: u32) -> LogicalPoint {
+        let index = slot as usize;
+        let mut total = self
+            .current
+            .get(index)
+            .copied()
+            .unwrap_or(LogicalPoint::ZERO);
+        let mut parent = self.parents.get(index).copied().unwrap_or(0);
+        let mut hops = 0;
+        while parent != 0 && hops < crate::interaction::scroll::MAX_CHAIN_HOPS {
+            let node = parent as usize;
+            total += self
+                .current
+                .get(node)
+                .copied()
+                .unwrap_or(LogicalPoint::ZERO)
+                - self.paint.get(node).copied().unwrap_or(LogicalPoint::ZERO);
+            parent = self.parents.get(node).copied().unwrap_or(0);
+            hops += 1;
+        }
+        total
+    }
+
     pub(crate) fn set_offset(&mut self, slot: u32, offset: LogicalPoint) -> bool {
         let index = slot as usize;
-        if self.offsets.len() <= index {
-            self.offsets
-                .resize(index + 1, LogicalPoint::new(px(0.0), px(0.0)));
-            self.viewports
-                .resize(index + 1, DeviceRect::new(dp(0), dp(0), dp(0), dp(0)));
+        if self.paint.len() <= index {
+            self.paint.resize(index + 1, LogicalPoint::ZERO);
+            self.current.resize(index + 1, LogicalPoint::ZERO);
+            self.viewports.resize(index + 1, DeviceRect::default());
+            self.parents.resize(index + 1, 0);
         }
-        if self.offsets[index] == offset {
+        if self.current[index] == offset {
             return false;
         }
-        self.offsets[index] = offset;
+        self.current[index] = offset;
         true
     }
 
@@ -561,19 +621,77 @@ impl ScrollTable {
 
     pub(crate) fn to_payload(&self, scale: DevicePixelRatio, out: &mut Vec<[f32; 2]>) {
         out.clear();
-        out.extend((0..self.offsets.len() as u32).map(|slot| self.physical_offset(slot, scale)));
+        out.extend((0..self.paint.len() as u32).map(|slot| self.physical_offset(slot, scale)));
     }
 
-    pub(crate) fn viewports_to_payload(&self, out: &mut Vec<[i32; 4]>) {
+    pub(crate) fn viewports_to_payload(&self, scale: DevicePixelRatio, out: &mut Vec<[i32; 4]>) {
         out.clear();
-        out.extend(self.viewports.iter().map(|viewport| {
+        out.extend((0..self.paint.len() as u32).map(|slot| {
+            let rect = self.chained_viewport(slot, scale);
             [
-                viewport.x0.value(),
-                viewport.y0.value(),
-                viewport.x1.value(),
-                viewport.y1.value(),
+                rect.x0.value(),
+                rect.y0.value(),
+                rect.x1.value(),
+                rect.y1.value(),
             ]
         }));
+    }
+
+    fn chained_viewport(&self, slot: u32, scale: DevicePixelRatio) -> DeviceRect {
+        if slot == 0 {
+            return self.viewports.first().copied().unwrap_or_default();
+        }
+        let mut chain = smallvec::SmallVec::<[u32; 8]>::new();
+        let mut cursor = slot;
+        let mut hops = 0;
+        while cursor != 0 && hops <= crate::interaction::scroll::MAX_CHAIN_HOPS {
+            chain.push(cursor);
+            cursor = self.parents.get(cursor as usize).copied().unwrap_or(0);
+            hops += 1;
+        }
+        let mut rect = DeviceRect::default();
+        let mut first = true;
+        let mut above = LogicalPoint::ZERO;
+        for node in chain.iter().rev().copied() {
+            let shifted = self.shift_viewport(node, above, scale);
+            rect = if first {
+                shifted
+            } else {
+                rect.intersect(shifted)
+            };
+            first = false;
+            let index = node as usize;
+            above += self
+                .current
+                .get(index)
+                .copied()
+                .unwrap_or(LogicalPoint::ZERO)
+                - self.paint.get(index).copied().unwrap_or(LogicalPoint::ZERO);
+        }
+        rect
+    }
+
+    fn shift_viewport(
+        &self,
+        slot: u32,
+        above: LogicalPoint,
+        scale: DevicePixelRatio,
+    ) -> DeviceRect {
+        let viewport = self
+            .viewports
+            .get(slot as usize)
+            .copied()
+            .unwrap_or_default();
+        if above == LogicalPoint::ZERO {
+            return viewport;
+        }
+        let factor = scale.factor();
+        let dx = (-above.x * factor).value().round() as i32;
+        let dy = (-above.y * factor).value().round() as i32;
+        viewport.translate(crate::math::DevicePoint {
+            x: dp(dx),
+            y: dp(dy),
+        })
     }
 }
 
@@ -615,8 +733,8 @@ mod tests {
     };
 
     use super::{
-        DeltaBuilder, FrameHeader, GeometryCatalog, SceneDelta, ScrollDelta, ScrollTable, absorb,
-        push_scroll_damage, scroll_damage,
+        DeltaBuilder, FrameHeader, GeometryCatalog, SceneDelta, ScrollDelta, ScrollSlotPaint,
+        ScrollTable, absorb, push_scroll_damage, scroll_damage,
     };
 
     struct DeltaAllocator;
@@ -771,7 +889,7 @@ mod tests {
         builder.collect(
             &mut scene,
             &geometry,
-            &[(LogicalPoint::new(px(0.0), px(0.0)), viewport)],
+            &[paint_slot(LogicalPoint::ZERO, viewport, 0)],
             true,
             &mut first,
         );
@@ -779,7 +897,11 @@ mod tests {
         builder.collect(
             &mut scene,
             &geometry,
-            &[(LogicalPoint::new(px(0.0), px(-12.0)), viewport)],
+            &[paint_slot(
+                LogicalPoint::new(px(0.0), px(-12.0)),
+                viewport,
+                0,
+            )],
             false,
             &mut scrolled,
         );
@@ -970,8 +1092,10 @@ mod tests {
     fn scroll_delta(slot: u32, y: f32) -> ScrollDelta {
         ScrollDelta {
             slot,
+            parent: 0,
             offset: LogicalPoint::new(px(0.0), px(y)),
-            viewport: DeviceRect::new(dp(0), dp(0), dp(64), dp(64)),
+            own_viewport: DeviceRect::new(dp(0), dp(0), dp(64), dp(64)),
+            clean: true,
         }
     }
 
@@ -1026,8 +1150,10 @@ mod tests {
             let _ = sequential.apply(
                 &[ScrollDelta {
                     slot: 0,
+                    parent: 0,
                     offset: LogicalPoint::new(px(0.0), px(y)),
-                    viewport,
+                    own_viewport: viewport,
+                    clean: true,
                 }],
                 scale,
             );
@@ -1352,8 +1478,10 @@ mod tests {
         let scale = DevicePixelRatio::new(2.0).expect("scale");
         let deltas = [ScrollDelta {
             slot: 0,
+            parent: 0,
             offset: LogicalPoint::new(px(0.0), px(-10.0)),
-            viewport: DeviceRect::new(dp(0), dp(0), dp(100), dp(100)),
+            own_viewport: DeviceRect::new(dp(0), dp(0), dp(100), dp(100)),
+            clean: true,
         }];
         assert_eq!(table.apply(&deltas, scale), &[0]);
         assert_eq!(
@@ -1374,17 +1502,153 @@ mod tests {
         let _ = table.apply(
             &[ScrollDelta {
                 slot: 1,
+                parent: 0,
                 offset: LogicalPoint::new(px(0.0), px(5.0)),
-                viewport,
+                own_viewport: viewport,
+                clean: true,
             }],
             DevicePixelRatio::ONE,
         );
         let mut out = Vec::new();
-        table.viewports_to_payload(&mut out);
+        table.viewports_to_payload(DevicePixelRatio::ONE, &mut out);
         assert_eq!(
             out,
             vec![[0, 0, 0, 0], [10, 20, 110, 220]],
             "槽位 0 是哨兵（零面积），槽位 1 = 容器视口"
+        );
+    }
+
+    fn paint_slot(offset: LogicalPoint, viewport: DeviceRect, parent: u32) -> ScrollSlotPaint {
+        ScrollSlotPaint {
+            offset,
+            viewport,
+            parent,
+        }
+    }
+
+    #[test]
+    fn a_nested_slot_accumulates_every_ancestor_delta_into_one_payload_translation() {
+        let scale = DevicePixelRatio::ONE;
+        let outer_viewport = DeviceRect::new(dp(0), dp(0), dp(100), dp(200));
+        let inner_viewport = DeviceRect::new(dp(0), dp(40), dp(100), dp(140));
+        let mut table = ScrollTable::new();
+        let _ = table.apply(
+            &[
+                ScrollDelta {
+                    slot: 1,
+                    parent: 0,
+                    offset: LogicalPoint::ZERO,
+                    own_viewport: outer_viewport,
+                    clean: true,
+                },
+                ScrollDelta {
+                    slot: 2,
+                    parent: 1,
+                    offset: LogicalPoint::ZERO,
+                    own_viewport: inner_viewport,
+                    clean: true,
+                },
+            ],
+            scale,
+        );
+        assert!(table.set_offset(1, LogicalPoint::new(px(0.0), px(48.0))));
+        assert_eq!(
+            table.physical_offset(1, scale),
+            [0.0, -48.0],
+            "外层自身槽位的平移是绝对偏移"
+        );
+        assert_eq!(
+            table.physical_offset(2, scale),
+            [0.0, -48.0],
+            "内层槽位必须叠加外层的累计偏移（一次且仅一次）"
+        );
+        assert!(table.set_offset(2, LogicalPoint::new(px(0.0), px(16.0))));
+        assert_eq!(
+            table.physical_offset(2, scale),
+            [0.0, -64.0],
+            "内层自身偏移与外层累计偏移相加，不得丢失任何一级"
+        );
+        let mut clip = Vec::new();
+        table.viewports_to_payload(scale, &mut clip);
+        assert_eq!(clip[1], [0, 0, 100, 200], "外层裁剪区不随自身滚动移动");
+        assert_eq!(
+            clip[2],
+            [0, 0, 100, 92],
+            "内层裁剪区 = 外层视口 ∩（内层视口 − 外层累计位移）：40−48 = −8 → 收窄到 0..92"
+        );
+
+        let mut delta = SceneDelta::empty(header(7, Plan::Partial(DamageRects::new())));
+        let mut builder = DeltaBuilder::new();
+        let mut scene = ChunkStore::empty();
+        let geometry = store();
+        builder.collect(
+            &mut scene,
+            &geometry,
+            &[
+                paint_slot(LogicalPoint::ZERO, DeviceRect::default(), 0),
+                paint_slot(LogicalPoint::ZERO, outer_viewport, 0),
+                paint_slot(LogicalPoint::ZERO, inner_viewport, 1),
+            ],
+            false,
+            &mut delta,
+        );
+        assert_eq!(delta.scroll.len(), 2);
+        assert_eq!(delta.scroll[0].slot, 1);
+        assert_eq!(delta.scroll[1].slot, 2);
+        assert_eq!(delta.scroll[1].parent, 1, "父链必须逐槽登记");
+        assert!(
+            !delta.scroll[0].clean,
+            "有后代槽位的祖先在增量帧里不得被当成烘焙基准（合成端只更新视觉偏移）"
+        );
+        assert!(delta.scroll[1].clean, "叶子槽位的偏移就是烘焙基准");
+    }
+
+    #[test]
+    fn a_dirty_delta_never_moves_the_paint_baseline_of_its_descendants() {
+        let scale = DevicePixelRatio::ONE;
+        let outer_viewport = DeviceRect::new(dp(0), dp(0), dp(100), dp(200));
+        let inner_viewport = DeviceRect::new(dp(0), dp(40), dp(100), dp(140));
+        let mut table = ScrollTable::new();
+        let _ = table.apply(
+            &[
+                ScrollDelta {
+                    slot: 1,
+                    parent: 0,
+                    offset: LogicalPoint::ZERO,
+                    own_viewport: outer_viewport,
+                    clean: true,
+                },
+                ScrollDelta {
+                    slot: 2,
+                    parent: 1,
+                    offset: LogicalPoint::ZERO,
+                    own_viewport: inner_viewport,
+                    clean: true,
+                },
+            ],
+            scale,
+        );
+        assert!(table.set_offset(1, LogicalPoint::new(px(0.0), px(30.0))));
+        let _ = table.apply(
+            &[ScrollDelta {
+                slot: 1,
+                parent: 0,
+                offset: LogicalPoint::new(px(0.0), px(10.0)),
+                own_viewport: outer_viewport,
+                clean: false,
+            }],
+            scale,
+        );
+        assert_eq!(
+            table.physical_offset(2, scale),
+            [0.0, -30.0],
+            "交棒期间 UI 帧的陈旧偏移不得重设烘焙基准（否则内层会二次位移）"
+        );
+        assert!(table.set_offset(1, LogicalPoint::new(px(0.0), px(40.0))));
+        assert_eq!(
+            table.physical_offset(2, scale),
+            [0.0, -40.0],
+            "交棒继续推进时内层只跟随一次累计位移"
         );
     }
 
@@ -1401,7 +1665,7 @@ mod tests {
         builder.collect(
             &mut scene,
             &geometry,
-            &[(LogicalPoint::new(px(0.0), px(0.0)), first_viewport)],
+            &[paint_slot(LogicalPoint::ZERO, first_viewport, 0)],
             true,
             &mut delta,
         );
@@ -1410,12 +1674,12 @@ mod tests {
         builder.collect(
             &mut scene,
             &geometry,
-            &[(LogicalPoint::new(px(0.0), px(0.0)), resized)],
+            &[paint_slot(LogicalPoint::ZERO, resized, 0)],
             false,
             &mut delta,
         );
         assert_eq!(delta.scroll.len(), 1, "只有视口变了，偏移没变");
-        assert_eq!(delta.scroll[0].viewport, resized);
+        assert_eq!(delta.scroll[0].own_viewport, resized);
     }
 
     #[test]
@@ -1425,8 +1689,10 @@ mod tests {
         let _ = table.apply(
             &[ScrollDelta {
                 slot: 1,
+                parent: 0,
                 offset: LogicalPoint::new(px(0.0), px(1.0)),
-                viewport: DeviceRect::new(dp(0), dp(0), dp(10), dp(10)),
+                own_viewport: DeviceRect::new(dp(0), dp(0), dp(10), dp(10)),
+                clean: true,
             }],
             scale,
         );

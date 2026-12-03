@@ -288,9 +288,10 @@ pub struct Window {
     motion_generation: u64,
     motion_scale: f32,
     delta_builder: crate::render::delta::DeltaBuilder,
-    scroll_slots: Vec<(crate::math::LogicalPoint, DeviceRect)>,
+    scroll_slots: Vec<crate::render::delta::ScrollSlotPaint>,
     scroll_slot_nodes: Vec<crate::node::id::NodeId>,
     scroll_handoffs: Vec<crate::render::motion::ScrollHandoff>,
+    scroll_thumbs: Vec<(crate::node::id::NodeId, crate::node::id::NodeId)>,
     scroll_slides_dirty: bool,
     scroll_handoffs_stale: bool,
     resync: crate::render::frame::ResyncGate,
@@ -396,6 +397,7 @@ impl Window {
             scroll_slots: Vec::new(),
             scroll_slot_nodes: Vec::new(),
             scroll_handoffs: Vec::new(),
+            scroll_thumbs: Vec::new(),
             scroll_slides_dirty: false,
             scroll_handoffs_stale: false,
             resync: crate::render::frame::ResyncGate::default(),
@@ -926,7 +928,7 @@ impl Window {
     }
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn scroll_slots(&self) -> &[(crate::math::LogicalPoint, DeviceRect)] {
+    pub(crate) fn scroll_slots(&self) -> &[crate::render::delta::ScrollSlotPaint] {
         &self.scroll_slots
     }
     #[must_use]
@@ -936,6 +938,30 @@ impl Window {
     #[must_use]
     pub(crate) fn scroll_handoffs(&self) -> &[crate::render::motion::ScrollHandoff] {
         &self.scroll_handoffs
+    }
+    #[must_use]
+    pub(crate) fn scroll_handoff(&self, node: crate::node::id::NodeId) -> bool {
+        self.scroll_handoffs
+            .iter()
+            .any(|handoff| handoff.node == node)
+    }
+    #[must_use]
+    pub(crate) fn scroll_slot_has_nested(&self, slot: u32) -> bool {
+        let Some(container) = slot
+            .checked_sub(1)
+            .and_then(|index| self.scroll_slot_nodes.get(index as usize))
+            .copied()
+        else {
+            return false;
+        };
+        self.scroll_slot_nodes
+            .iter()
+            .copied()
+            .any(|other| other != container && self.tree.is_ancestor(container, other))
+    }
+    #[must_use]
+    pub(crate) fn has_scroll_thumbs(&self) -> bool {
+        !self.scroll_thumbs.is_empty()
     }
     pub(crate) fn replace_scroll_handoff(&mut self, handoff: crate::render::motion::ScrollHandoff) {
         match self
@@ -964,6 +990,25 @@ impl Window {
     }
     pub(crate) fn note_scroll_handoffs_stale(&mut self) {
         self.scroll_handoffs_stale = true;
+    }
+    pub(crate) fn set_scroll_thumb(
+        &mut self,
+        container: crate::node::id::NodeId,
+        thumb: Option<crate::node::id::NodeId>,
+    ) {
+        let existing = self
+            .scroll_thumbs
+            .iter()
+            .position(|(node, _)| *node == container);
+        if existing.is_some_and(|index| Some(self.scroll_thumbs[index].1) == thumb) {
+            return;
+        }
+        if let Some(index) = existing {
+            self.scroll_thumbs.swap_remove(index);
+        }
+        if let Some(thumb) = thumb {
+            self.scroll_thumbs.push((container, thumb));
+        }
     }
     pub(crate) fn take_scroll_handoffs_stale(&mut self) -> bool {
         std::mem::take(&mut self.scroll_handoffs_stale)

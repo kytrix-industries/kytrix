@@ -1673,9 +1673,9 @@ fn assert_scroll_table(
         2,
         "槽位表必须是「哨兵 + 唯一的虚拟列表容器」，不得留下 stale 槽：{slots:?}"
     );
-    assert_eq!(slots[0].0, LogicalPoint::ZERO, "哨兵偏移必须为 0");
+    assert_eq!(slots[0].offset, LogicalPoint::ZERO, "哨兵偏移必须为 0");
     assert_eq!(
-        slots[1].0, expected_offset,
+        slots[1].offset, expected_offset,
         "槽位偏移必须等于容器当前的 scroll offset"
     );
     let bounds = target
@@ -1686,7 +1686,7 @@ fn assert_scroll_table(
         .bounds;
     let expected_viewport = target.device_pixel_ratio().to_covering_device_rect(bounds);
     assert_eq!(
-        slots[1].1, expected_viewport,
+        slots[1].viewport, expected_viewport,
         "槽位视口必须与容器的屏幕裁剪区一致"
     );
 }

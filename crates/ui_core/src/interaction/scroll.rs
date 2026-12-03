@@ -27,12 +27,42 @@ pub(crate) struct ScrollSession {
     pub kind: SessionKind,
     pub last_event_at: Instant,
     pub ended_at: Option<Instant>,
+    pub velocity: LogicalPoint,
 }
 
 impl ScrollSession {
     pub(crate) fn is_expired(self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_event_at) > SCROLL_SEQUENCE_IDLE
     }
+}
+
+const SCROLL_VELOCITY_TAU: Duration = Duration::from_millis(40);
+const SCROLL_VELOCITY_MIN_STEP: Duration = Duration::from_millis(1);
+const SCROLL_VELOCITY_MAX_STEP: Duration = Duration::from_millis(120);
+
+fn tracked_velocity(
+    session: Option<ScrollSession>,
+    timestamp: Instant,
+    applied: LogicalPoint,
+) -> LogicalPoint {
+    let (previous, elapsed) = session.map_or((LogicalPoint::ZERO, SCROLL_VELOCITY_TAU), |active| {
+        (
+            active.velocity,
+            timestamp
+                .saturating_duration_since(active.last_event_at)
+                .clamp(SCROLL_VELOCITY_MIN_STEP, SCROLL_VELOCITY_MAX_STEP),
+        )
+    });
+    let seconds = elapsed.as_secs_f64().max(f64::EPSILON) as f32;
+    let instant = LogicalPoint::new(
+        px(applied.x.value() / seconds),
+        px(applied.y.value() / seconds),
+    );
+    let blend = 1.0 - (-(seconds / SCROLL_VELOCITY_TAU.as_secs_f32())).exp();
+    LogicalPoint::new(
+        px(previous.x.value() + (instant.x.value() - previous.x.value()) * blend),
+        px(previous.y.value() + (instant.y.value() - previous.y.value()) * blend),
+    )
 }
 
 #[must_use]
@@ -454,6 +484,8 @@ pub(crate) fn route_wheel(
         ScrollPhase::Discrete | ScrollPhase::Update | ScrollPhase::End | ScrollPhase::Momentum => {}
     }
     let locked = session.filter(|active| session_target_alive(app, window, active.target));
+    let previous_session =
+        session.filter(|active| session_target_alive(app, window, active.target));
     let target = match locked {
         Some(active) => Some(active.target),
         None => {
@@ -505,13 +537,24 @@ pub(crate) fn route_wheel(
         } else {
             offset
         };
+        let velocity = tracked_velocity(previous_session, timestamp, application.applied);
         let _ = app.scroll_to(&handle, goal);
         if compositor_owned {
             let landed = app
                 .window(window)
                 .and_then(|target_window| target_window.tree().scroll_slot(target))
                 .map_or(goal, |slot| slot.offset);
-            crate::app::scroll_motion::begin(app, window, target, from, landed, Instant::now());
+            if crate::app::scroll_motion::hold_virtual(app, window, target, from, landed) {
+                crate::app::scroll_motion::begin(
+                    app,
+                    window,
+                    target,
+                    from,
+                    landed,
+                    velocity,
+                    Instant::now(),
+                );
+            }
         }
         refresh_hover_under_pointer(app, window);
     }
@@ -527,6 +570,7 @@ pub(crate) fn route_wheel(
             None
         }
     };
+    let velocity = session.map_or(LogicalPoint::ZERO, |active| active.velocity);
     set_scroll_session(
         app,
         window,
@@ -535,6 +579,7 @@ pub(crate) fn route_wheel(
             kind,
             last_event_at: timestamp,
             ended_at,
+            velocity,
         }),
     );
 }

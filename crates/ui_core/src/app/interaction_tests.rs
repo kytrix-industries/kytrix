@@ -807,7 +807,7 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
     frame(&mut app, window);
     let slots = app.window(window).expect("window").scroll_slots().to_vec();
     assert_eq!(slots.len(), 2, "哨兵 + 一个滚动容器");
-    let viewport = slots[1].1;
+    let viewport = slots[1].viewport;
     let fixed_before = chunk_quad_bounds(&app, window, fixed);
     let child_before = chunk_quad_bounds(&app, window, child);
     assert!(!child_before.is_empty() && !fixed_before.is_empty());
@@ -859,7 +859,7 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         "滚动容器之外的固定元素不受偏移影响"
     );
     assert_eq!(
-        app.window(window).expect("window").scroll_slots()[1].0,
+        app.window(window).expect("window").scroll_slots()[1].offset,
         LogicalPoint::new(px(0.0), px(1.0)),
         "偏移进槽位表"
     );
@@ -884,7 +884,11 @@ fn mount_nested_scroll_container(app: &mut App, window: WindowId, outer: NodeId)
         .expect("mount inner")
 }
 
-fn scroll_slot_of(app: &App, window: WindowId, node: NodeId) -> Option<(LogicalPoint, DeviceRect)> {
+fn scroll_slot_of(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+) -> Option<crate::render::delta::ScrollSlotPaint> {
     let view = app.window(window).expect("window");
     let slot = view.tree().scroll_slot_cached(node) as usize;
     view.scroll_slots().get(slot).copied()
@@ -947,14 +951,14 @@ fn a_nested_scroll_container_follows_the_outer_container_scroll() {
         .expect("outer scroll");
     frame(&mut app, window);
 
-    let (offset, viewport) = scroll_slot_of(&app, window, inner).expect("inner slot");
+    let inner_paint = scroll_slot_of(&app, window, inner).expect("inner slot");
     assert_eq!(
-        offset,
+        inner_paint.offset,
         LogicalPoint::new(px(0.0), px(0.0)),
         "内层自身未滚动"
     );
     assert_eq!(
-        viewport,
+        inner_paint.viewport,
         DeviceRect::new(dp(0), dp(0), dp(200), dp(80)),
         "内层槽位的屏幕裁剪区必须随外层滚动重算（旧裁剪区 = 首帧的空交集）"
     );
@@ -1041,9 +1045,9 @@ fn a_virtual_list_inside_a_page_scroll_stays_visible_after_scrolling_the_page() 
         .mounted
         .len();
     assert_eq!(still_mounted, rows.len(), "外层滚动不得丢行");
-    let (_, viewport) = scroll_slot_of(&app, window, inner).expect("inner slot");
+    let inner_paint = scroll_slot_of(&app, window, inner).expect("inner slot");
     assert_eq!(
-        viewport,
+        inner_paint.viewport,
         DeviceRect::new(dp(0), dp(0), dp(200), dp(80)),
         "虚拟列表槽位的屏幕裁剪区必须随页面滚动重算"
     );
@@ -1550,7 +1554,7 @@ fn scrolling_moves_the_offset_into_the_slot_table_without_touching_chunks() {
     assert!(!before.is_empty(), "子节点必须有背景图元");
     let slots_before = app.window(window).expect("window").scroll_slots().to_vec();
     assert_eq!(slots_before.len(), 2, "哨兵 + 一个滚动容器");
-    assert_eq!(slots_before[1].0, LogicalPoint::ZERO, "初始偏移为 0");
+    assert_eq!(slots_before[1].offset, LogicalPoint::ZERO, "初始偏移为 0");
 
     let handle = app.scroll_handle(window, container).expect("scroll handle");
     app.scroll_to(&handle, LogicalPoint::new(px(0.0), px(50.0)))
@@ -1565,14 +1569,15 @@ fn scrolling_moves_the_offset_into_the_slot_table_without_touching_chunks() {
     let slots_after = app.window(window).expect("window").scroll_slots().to_vec();
     assert_eq!(slots_after.len(), 2, "槽位编号逐帧稳定");
     assert_eq!(
-        slots_after[1].0,
+        slots_after[1].offset,
         LogicalPoint::new(px(0.0), px(50.0)),
         "滚动位移进槽位表（正数 = 内容向负方向移动）"
     );
     assert!(
-        slots_after[1].1.x1 > slots_after[1].1.x0 && slots_after[1].1.y1 > slots_after[1].1.y0,
+        slots_after[1].viewport.x1 > slots_after[1].viewport.x0
+            && slots_after[1].viewport.y1 > slots_after[1].viewport.y0,
         "视口必须是非空物理矩形（滚动 damage 的来源）：{:?}",
-        slots_after[1].1
+        slots_after[1].viewport
     );
     assert_eq!(
         app.window(window)
@@ -5342,6 +5347,7 @@ fn closing_a_modal_clears_a_session_targeting_its_background() {
         kind: SessionKind::Discrete,
         last_event_at: Instant::now(),
         ended_at: None,
+        velocity: LogicalPoint::ZERO,
     });
     app.close_popup(modal).expect("关闭模态");
     assert!(

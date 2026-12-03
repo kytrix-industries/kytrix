@@ -51,7 +51,7 @@ pub(crate) struct PaintPass<'a> {
     pub atlases: Option<crate::window::canvas_text::GlyphAtlases>,
     pub resources: Option<&'a ResourceCache>,
     pub canvas_text: &'a ahash::HashMap<NodeId, crate::window::canvas_text::ResolvedCanvasText>,
-    pub scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
+    pub scroll_slots: &'a mut Vec<crate::render::delta::ScrollSlotPaint>,
     pub scroll_slot_nodes: &'a mut Vec<NodeId>,
     pub effect_work: &'a [NodeId],
     #[cfg(feature = "test-support")]
@@ -124,10 +124,7 @@ impl PaintPass<'_> {
         if mode.is_full() {
             tree.begin_full_scroll_slots();
             scroll_slots.clear();
-            scroll_slots.push((
-                LogicalPoint::ZERO,
-                DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
-            ));
+            scroll_slots.push(crate::render::delta::ScrollSlotPaint::sentinel());
             scroll_slot_nodes.clear();
         }
         let mut context = PaintContext {
@@ -316,7 +313,7 @@ struct PaintContext<'a> {
     scale: DevicePixelRatio,
     mode: PaintMode,
     order: &'a mut Vec<ChunkId>,
-    scroll_slots: &'a mut Vec<(LogicalPoint, DeviceRect)>,
+    scroll_slots: &'a mut Vec<crate::render::delta::ScrollSlotPaint>,
     scroll_slot_nodes: &'a mut Vec<NodeId>,
     focus: FocusPaint,
     focus_host: Option<NodeId>,
@@ -1203,7 +1200,7 @@ fn paint_node_emit(
                 |(rect, _)| context.scale.to_covering_device_rect(rect),
             )
         });
-        let index = scroll_slot_for(context, node, own, viewport);
+        let index = scroll_slot_for(context, node, own, viewport, input.slot);
         child_total = LogicalPoint::new(total.x + own.x, total.y + own.y);
         child_slot = index;
         child_slot_offset = own;
@@ -1405,7 +1402,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
                     |(rect, _)| context.scale.to_covering_device_rect(rect),
                 )
             });
-            let index = scroll_slot_for(context, current, own, viewport);
+            let index = scroll_slot_for(context, current, own, viewport, input.slot);
             input.total = LogicalPoint::new(input.total.x + own.x, input.total.y + own.y);
             input.slot = index;
             input.slot_offset = own;
@@ -2098,11 +2095,17 @@ fn scroll_slot_for(
     node: NodeId,
     offset: LogicalPoint,
     viewport: DeviceRect,
+    parent: u32,
 ) -> u32 {
+    let state = crate::render::delta::ScrollSlotPaint {
+        offset,
+        viewport,
+        parent,
+    };
     let cached = context.tree.scroll_slot_cached(node);
     if context.mode.is_full() || cached == 0 {
         let index = u32::try_from(context.scroll_slots.len()).unwrap_or(u32::MAX);
-        context.scroll_slots.push((offset, viewport));
+        context.scroll_slots.push(state);
         context.scroll_slot_nodes.push(node);
         context.tree.set_scroll_slot(node, index);
         return index;
@@ -2114,16 +2117,17 @@ fn scroll_slot_for(
         }
         _ => {
             let index = u32::try_from(context.scroll_slots.len()).unwrap_or(u32::MAX);
-            context.scroll_slots.push((offset, viewport));
+            context.scroll_slots.push(state);
             context.scroll_slot_nodes.push(node);
             context.tree.set_scroll_slot(node, index);
             return index;
         }
     }
-    if let Some(slot) = context.scroll_slots.get_mut(slot) {
-        *slot = (offset, viewport);
+    if let Some(entry) = context.scroll_slots.get_mut(slot) {
+        entry.viewport = viewport;
+        entry.parent = parent;
     }
-    cached
+    slot as u32
 }
 
 fn hide_subtree(
@@ -4076,7 +4080,7 @@ mod tests {
         tree: NodeTree,
         damage: DamageAccumulator,
         order: Vec<ChunkId>,
-        scroll_slots: Vec<(LogicalPoint, DeviceRect)>,
+        scroll_slots: Vec<crate::render::delta::ScrollSlotPaint>,
         scroll_slot_nodes: Vec<crate::node::id::NodeId>,
         atlases: Option<crate::window::canvas_text::GlyphAtlases>,
         resources: Option<crate::resources::ResourceCache>,
@@ -4351,10 +4355,10 @@ mod tests {
         let first = h.paint();
         assert!(first.rebuilt >= 2, "首帧两条 chunk 都要建");
         assert_eq!(h.scroll_slots.len(), 2, "槽位 0 是哨兵，滚动容器占 1");
-        assert_eq!(h.scroll_slots[1].0, LogicalPoint::ZERO);
+        assert_eq!(h.scroll_slots[1].offset, LogicalPoint::ZERO);
         let container_box = h.tree.get(container).expect("container").layout().bounds;
         assert_eq!(
-            h.scroll_slots[1].1,
+            h.scroll_slots[1].viewport,
             DeviceRect::new(
                 dp(container_box.origin.x.value() as i32),
                 dp(container_box.origin.y.value() as i32),
@@ -4405,7 +4409,7 @@ mod tests {
         let second = h.paint();
         assert_eq!(second.rebuilt, 0, "滚动不得重建任何 chunk");
         assert_eq!(
-            h.scroll_slots[1].0,
+            h.scroll_slots[1].offset,
             LogicalPoint::new(px(0.0), px(30.0)),
             "位移进槽位表"
         );
@@ -7398,7 +7402,7 @@ mod tests {
     ) -> (
         Vec<(NodeId, Vec<Primitive>, u32)>,
         Vec<NodeId>,
-        Vec<(LogicalPoint, DeviceRect)>,
+        Vec<crate::render::delta::ScrollSlotPaint>,
     ) {
         let ids = h.tree.dfs_ids();
         let mut chunks = Vec::new();
@@ -7718,9 +7722,9 @@ mod tests {
         assert_eq!(report.rebuilt, 1, "只有脏节点重建");
         assert_eq!(h.scroll_slots.len(), 2, "增量路径不得重排 / 追加槽位");
         assert_eq!(
-            h.scroll_slots[1].0,
-            LogicalPoint::new(px(0.0), px(30.0)),
-            "偏移必须写回缓存的槽位"
+            h.scroll_slots[1].offset,
+            LogicalPoint::ZERO,
+            "增量路径不得改写烘焙基准（基准只由同步滚动偏移的那一帧推进）"
         );
         assert_eq!(h.scene().chunk_scroll(child_chunk), 1, "槽号不得改变");
     }

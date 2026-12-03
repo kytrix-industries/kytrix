@@ -75,6 +75,23 @@ pub(crate) fn set_scroll_proxy(
     Ok(())
 }
 
+pub(crate) fn set_scroll_thumb(
+    app: &mut App,
+    window: WindowId,
+    container: NodeId,
+    thumb: Option<NodeId>,
+) -> Result<(), EngineError> {
+    let Some(target) = app.windows.get_mut(&window) else {
+        return Err(EngineError::UnknownWindow { window });
+    };
+    target.tree().get(container)?;
+    if let Some(thumb) = thumb {
+        target.tree().get(thumb)?;
+    }
+    target.set_scroll_thumb(container, thumb);
+    Ok(())
+}
+
 pub(crate) fn set_scroll_content(
     app: &mut App,
     handle: &ScrollHandle,
@@ -173,14 +190,14 @@ pub(crate) fn scroll_to(
         geometry: true,
         order: false,
     });
-    app.request_frame();
+    app.request_frame_hook();
     app.rewindow_virtual(window, node);
     Ok(())
 }
 
 pub(crate) fn normalize_scroll_offsets(app: &mut App, window: WindowId) {
     if app.clamp_scroll_offsets(window) {
-        app.request_frame();
+        app.request_frame_hook();
     }
 }
 

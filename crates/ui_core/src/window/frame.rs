@@ -79,6 +79,7 @@ impl FrameScheduler {
 pub(crate) fn needs_frame(window: &Window, wake: bool) -> bool {
     wake || window.full_damage_pending
         || window.pending_damage.is_some()
+        || window.scroll_slides_dirty()
         || window.a11y_binding_work()
         || window.tree.has_bind_work()
         || window.tree.has_layout_work()
@@ -144,6 +145,7 @@ pub(crate) fn publish_decision(
     report: &PaintReport,
     scroll_pending: bool,
     motion_pending: bool,
+    slides_pending: bool,
 ) -> PublishDecision {
     if motion_pending {
         return PublishDecision::Publish(Plan::Full);
@@ -152,7 +154,7 @@ pub(crate) fn publish_decision(
         || report.damage.full
         || report.damage.rects > 0
         || scroll_pending
-        || motion_pending;
+        || slides_pending;
     if !has_pixels {
         return PublishDecision::NoPixels;
     }
@@ -161,7 +163,8 @@ pub(crate) fn publish_decision(
     let plan = plan(report.damage, window.damage.rects(), frame);
     #[cfg(windows)]
     let plan = surface_change_plan(plan, renderer_surface, window.surface);
-    if scroll_pending || frame_reaches_gpu(plan, renderer_surface, window.surface) {
+    if scroll_pending || slides_pending || frame_reaches_gpu(plan, renderer_surface, window.surface)
+    {
         PublishDecision::Publish(plan)
     } else {
         PublishDecision::NoGpuWork
@@ -189,7 +192,19 @@ pub(crate) fn commit_frame(
                 .pending_delta
                 .as_ref()
                 .is_some_and(|delta| delta.motion.is_some());
-            publish_decision(window, &report, scroll_pending, motion_pending)
+            let slides_pending = window.pending_delta.as_ref().is_some_and(|delta| {
+                delta
+                    .scroll_slides
+                    .as_ref()
+                    .is_some_and(|slides| !slides.is_empty())
+            });
+            publish_decision(
+                window,
+                &report,
+                scroll_pending,
+                motion_pending,
+                slides_pending,
+            )
         }
     };
     let plan = match decision {
