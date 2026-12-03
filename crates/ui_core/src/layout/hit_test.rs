@@ -339,6 +339,14 @@ impl VisualMap {
 
     #[must_use]
     pub(crate) fn rect(self, rect: LogicalRect) -> LogicalRect {
+        if self.scale == Vec2::ONE {
+            return LogicalRect::new(
+                px(self.offset.x.value() + rect.origin.x.value()),
+                px(self.offset.y.value() + rect.origin.y.value()),
+                rect.size.width,
+                rect.size.height,
+            );
+        }
         LogicalRect::new(
             px(self.offset.x.value() + rect.origin.x.value() * self.scale.x),
             px(self.offset.y.value() + rect.origin.y.value() * self.scale.y),
@@ -361,6 +369,9 @@ impl VisualMap {
         {
             return None;
         }
+        if scale == Vec2::ONE && translate == LogicalPoint::ZERO {
+            return Some(self);
+        }
         Some(Self {
             scale: self.scale * scale,
             offset: LogicalPoint::new(
@@ -375,6 +386,12 @@ impl VisualMap {
     pub(crate) fn then_translation(self, delta: LogicalPoint) -> Option<Self> {
         if !delta.is_finite() {
             return None;
+        }
+        if self.scale == Vec2::ONE {
+            return Some(Self {
+                scale: self.scale,
+                offset: self.offset + delta,
+            });
         }
         Some(Self {
             scale: self.scale,
