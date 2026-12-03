@@ -39,6 +39,8 @@ pub(crate) struct MotionInputs<'a> {
     pub base_alpha: &'a ID3D12Resource,
     pub base_alpha_count: u32,
     pub layer_slots: u32,
+    pub layers: &'a [crate::render::layer::LayerOp],
+    pub scale: f32,
     pub base_epoch: Option<u32>,
 }
 
@@ -46,11 +48,12 @@ pub(crate) struct MotionBinding {
     pub palette: ID3D12Resource,
     pub alpha_va: u64,
     pub layer_alpha_va: u64,
+    pub layer_transform_va: u64,
 }
 
 pub(crate) struct MotionPipeline {
     slots: Vec<MotionSlot>,
-    cached_plan: Option<(u64, Arc<GpuMotionPlan>)>,
+    cached_plan: Option<(u64, u64, Arc<GpuMotionPlan>)>,
     dispatches: u64,
     readbacks: u64,
 }
@@ -66,6 +69,8 @@ struct MotionSlot {
     alpha_capacity: usize,
     layer_alpha: Option<DefaultBuffer>,
     layer_alpha_capacity: usize,
+    layer_transform: Option<DefaultBuffer>,
+    layer_transform_capacity: usize,
     report: Option<DefaultBuffer>,
     report_capacity: usize,
     readback: Option<ID3D12Resource>,
@@ -95,6 +100,8 @@ impl MotionSlot {
             alpha_capacity: 0,
             layer_alpha: None,
             layer_alpha_capacity: 0,
+            layer_transform: None,
+            layer_transform_capacity: 0,
             report: None,
             report_capacity: 0,
             readback: None,
@@ -125,6 +132,7 @@ impl MotionPipeline {
             release_default(shared, slot.palette.take());
             release_default(shared, slot.alpha.take());
             release_default(shared, slot.layer_alpha.take());
+            release_default(shared, slot.layer_transform.take());
             release_default(shared, slot.report.take());
             if let Some(readback) = slot.readback.take() {
                 release_resource(shared, &readback);
@@ -137,15 +145,25 @@ impl MotionPipeline {
         (self.dispatches, self.readbacks)
     }
 
-    fn plan_for(&mut self, data: &MotionFrameData) -> Option<Arc<GpuMotionPlan>> {
+    fn plan_for(
+        &mut self,
+        data: &MotionFrameData,
+        layer_slots: &[crate::render::motion_gpu::LayerTransformSlot],
+    ) -> Option<Arc<GpuMotionPlan>> {
         let generation = data.table.generation();
-        if let Some((cached_generation, plan)) = &self.cached_plan
+        let signature = layer_slot_signature(layer_slots);
+        if let Some((cached_generation, cached_signature, plan)) = &self.cached_plan
             && *cached_generation == generation
+            && *cached_signature == signature
         {
             return Some(Arc::clone(plan));
         }
-        let plan = Arc::new(GpuMotionPlan::build(&data.table, data.time_base)?);
-        self.cached_plan = Some((generation, Arc::clone(&plan)));
+        let plan = Arc::new(GpuMotionPlan::build(
+            &data.table,
+            data.time_base,
+            layer_slots,
+        )?);
+        self.cached_plan = Some((generation, signature, Arc::clone(&plan)));
         Some(plan)
     }
 
@@ -158,7 +176,8 @@ impl MotionPipeline {
         inputs: MotionInputs<'_>,
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<MotionBinding, EngineError> {
-        let Some(plan) = self.plan_for(inputs.data) else {
+        let layer_slots = crate::render::layer::layer_transform_slots(inputs.layers, inputs.scale);
+        let Some(plan) = self.plan_for(inputs.data, &layer_slots) else {
             return Err(EngineError::AppInit {
                 detail: smol_str::SmolStr::new_static("motion frame carries an empty track plan"),
             });
@@ -214,6 +233,15 @@ impl MotionPipeline {
             &mut target.layer_alpha,
             &mut target.layer_alpha_capacity,
             layer_capacity,
+            retired,
+        )?;
+        let transform_capacity =
+            palette_slots(inputs.base_palette_count) as usize * PALETTE_BYTES as usize;
+        ensure_default(
+            shared,
+            &mut target.layer_transform,
+            &mut target.layer_transform_capacity,
+            transform_capacity,
             retired,
         )?;
         if target.report_capacity < report_bytes || target.report.is_none() {
@@ -303,6 +331,16 @@ impl MotionPipeline {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         );
         layer_alpha.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let Some(layer_transform) = target.layer_transform.as_mut() else {
+            return Err(missing_motion_resource());
+        };
+        transition(
+            list,
+            &layer_transform.resource,
+            layer_transform.state,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        layer_transform.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let Some(report) = target.report.as_mut() else {
             return Err(missing_motion_resource());
         };
@@ -363,6 +401,10 @@ impl MotionPipeline {
             );
             list.SetComputeRootUnorderedAccessView(9, report_va);
             list.SetComputeRootUnorderedAccessView(10, layer_alpha.resource.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(
+                11,
+                layer_transform.resource.GetGPUVirtualAddress(),
+            );
             list.Dispatch(1, 1, 1);
             uav_barrier(list);
             transition(
@@ -394,12 +436,20 @@ impl MotionPipeline {
                 SRV_STATES,
             );
             layer_alpha.state = SRV_STATES;
+            transition(
+                list,
+                &layer_transform.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                SRV_STATES,
+            );
+            layer_transform.state = SRV_STATES;
             target.pending_report = true;
             self.dispatches = self.dispatches.saturating_add(1);
             Ok(MotionBinding {
                 palette: palette.resource.clone(),
                 alpha_va: alpha.resource.GetGPUVirtualAddress(),
                 layer_alpha_va: layer_alpha.resource.GetGPUVirtualAddress(),
+                layer_transform_va: layer_transform.resource.GetGPUVirtualAddress(),
             })
         }
     }
@@ -427,6 +477,17 @@ impl MotionPipeline {
 
 fn palette_slots(count: u32) -> u32 {
     count.max(1).next_power_of_two()
+}
+
+fn layer_slot_signature(slots: &[crate::render::motion_gpu::LayerTransformSlot]) -> u64 {
+    use crate::render::layer::{mix_hash, seed_hash};
+    let mut hash = seed_hash();
+    for entry in slots {
+        hash = mix_hash(hash, u64::from(entry.slot));
+        hash = mix_hash(hash, u64::from(entry.offset[0].to_bits()));
+        hash = mix_hash(hash, u64::from(entry.offset[1].to_bits()));
+    }
+    hash
 }
 
 fn missing_motion_resource() -> EngineError {

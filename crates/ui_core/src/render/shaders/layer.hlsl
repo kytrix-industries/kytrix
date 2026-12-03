@@ -15,16 +15,26 @@ Texture2D<float4> layer_target : register(t8);
 
 StructuredBuffer<float4> layer_alpha_table : register(t10);
 
+StructuredBuffer<float4> layer_transform_table : register(t11);
+
 struct LayerVsOut {
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
     float2 world_px : TEXCOORD1;
 };
 
+float4 layer_transform() {
+    float slot = layer.alpha_slot.y;
+    if (slot > 0.0) {
+        return layer_transform_table[(uint)slot];
+    }
+    return layer.transform;
+}
+
 LayerVsOut vs_layer(uint vertex_id : SV_VertexID) {
     float2 corner = float2((float)(vertex_id & 1u), (float)(vertex_id >> 1));
-    float2 device_px = lerp(layer.rect.xy, layer.rect.zw, corner) * layer.transform.zw
-                       + layer.transform.xy;
+    float4 xform = layer_transform();
+    float2 device_px = lerp(layer.rect.xy, layer.rect.zw, corner) * xform.zw + xform.xy;
 
     LayerVsOut o;
     o.position = float4(to_ndc(device_px), 0.0, 1.0);

@@ -92,6 +92,8 @@ pub(crate) struct WindowComposer {
     cpu_evaluations: u64,
     patched_layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     layer_factors: smallvec::SmallVec<[(u32, f32); 4]>,
+    layer_transform_slots: smallvec::SmallVec<[u32; 4]>,
+    layers_snapshot: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     last_header: Option<crate::render::delta::FrameHeader>,
     motion_index: u32,
 }
@@ -126,6 +128,8 @@ impl WindowComposer {
             cpu_evaluations: 0,
             patched_layers: None,
             layer_factors: smallvec::SmallVec::new(),
+            layer_transform_slots: smallvec::SmallVec::new(),
+            layers_snapshot: None,
             last_header: None,
             motion_index: 0,
         }
@@ -137,20 +141,6 @@ impl WindowComposer {
 
     pub(crate) fn gpu_motion(&self) -> bool {
         self.gpu_motion
-    }
-
-    pub(crate) fn motion_uses_layer_transform(&self) -> bool {
-        self.motion.tracks().iter().any(|track| {
-            let slot = match &track.binding {
-                crate::render::motion::MotionBinding::Translate { slot }
-                | crate::render::motion::MotionBinding::Scale { slot } => *slot,
-                _ => return false,
-            };
-            self.layers.iter().any(|layer| {
-                !layer.transform.is_none()
-                    && crate::render::chain::translate_slot(layer.transform.index()) == Some(slot)
-            })
-        })
     }
 
     pub(crate) fn take_cpu_evaluations(&mut self) -> u64 {
@@ -227,17 +217,21 @@ impl WindowComposer {
         )
     }
 
-    fn motion_layers(
+    fn layer_patch(
         &mut self,
-        evaluation: &crate::render::motion::MotionEvaluation,
+        factors: &[(u32, f32)],
+        transforms: &[u32],
     ) -> Option<std::sync::Arc<[crate::render::layer::LayerOp]>> {
-        if evaluation.layer_alpha.is_empty() {
+        if factors.is_empty() && transforms.is_empty() {
             self.patched_layers.as_ref()?;
             self.patched_layers = None;
+            self.layer_factors.clear();
+            self.layer_transform_slots.clear();
             return Some(std::sync::Arc::from(self.layers.as_slice()));
         }
         if self.patched_layers.is_some()
-            && self.layer_factors.as_slice() == evaluation.layer_alpha.as_slice()
+            && self.layer_factors.as_slice() == factors
+            && self.layer_transform_slots.as_slice() == transforms
         {
             return self.patched_layers.clone();
         }
@@ -246,28 +240,56 @@ impl WindowComposer {
             .iter()
             .map(|layer| {
                 let mut layer = layer.clone();
-                for (slot, factor) in evaluation.layer_alpha.iter() {
+                for (slot, factor) in factors {
                     if layer.alpha_slot() == *slot {
                         layer.composite *= factor;
                     }
+                }
+                if !layer.transform.is_none()
+                    && crate::render::chain::translate_slot(layer.transform.index())
+                        .is_some_and(|slot| transforms.contains(&slot))
+                {
+                    layer.transform_animated = true;
                 }
                 layer
             })
             .collect();
         self.layer_factors.clear();
-        self.layer_factors
-            .extend(evaluation.layer_alpha.iter().copied());
+        self.layer_factors.extend(factors.iter().copied());
+        self.layer_transform_slots.clear();
+        self.layer_transform_slots
+            .extend(transforms.iter().copied());
         self.patched_layers = Some(std::sync::Arc::clone(&patched));
         Some(patched)
+    }
+
+    fn motion_layers(
+        &mut self,
+        evaluation: &crate::render::motion::MotionEvaluation,
+    ) -> Option<std::sync::Arc<[crate::render::layer::LayerOp]>> {
+        self.layer_patch(evaluation.layer_alpha.as_slice(), &[])
+    }
+
+    fn gpu_motion_transform_slots(&self) -> smallvec::SmallVec<[u32; 4]> {
+        self.motion
+            .tracks()
+            .iter()
+            .filter_map(|track| match &track.binding {
+                crate::render::motion::MotionBinding::LayerTranslate { slot }
+                | crate::render::motion::MotionBinding::LayerScale { slot } => Some(*slot),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn gpu_motion_layers(&mut self) -> Option<std::sync::Arc<[crate::render::layer::LayerOp]>> {
+        let transforms = self.gpu_motion_transform_slots();
+        self.layer_patch(&[], transforms.as_slice())
     }
 
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
         let gpu = self.gpu_motion;
         self.motion_frame_for(now, gpu)
-    }
-
-    pub(crate) fn motion_frame_cpu(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
-        self.motion_frame_for(now, false)
     }
 
     fn motion_frame_for(&mut self, now: std::time::Instant, gpu: bool) -> Option<MotionFrame> {
@@ -282,6 +304,9 @@ impl WindowComposer {
             let seq = self.next_motion_seq();
             let time_base = crate::render::motion_gpu::time_base(now, &table);
             let scale = header.scale;
+            let layers = self
+                .gpu_motion_layers()
+                .or_else(|| self.layers_snapshot.clone());
             let mut scroll = Vec::new();
             self.scroll.to_payload(scale, &mut scroll);
             let mut scroll_clip = Vec::new();
@@ -289,6 +314,7 @@ impl WindowComposer {
             let mut payload =
                 FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll, scroll_clip);
             payload.set_palette(self.palette.clone());
+            payload.set_layers(layers);
             payload.set_bounds_reliable(false);
             if !table.is_empty() {
                 payload.set_motion(Some(std::sync::Arc::new(
@@ -406,6 +432,7 @@ impl WindowComposer {
             self.layers.clear();
             self.layers.extend(layers.iter().cloned());
             self.patched_layers = None;
+            self.layers_snapshot = Some(std::sync::Arc::from(self.layers.as_slice()));
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
@@ -546,13 +573,19 @@ impl WindowComposer {
                     || (motion_evaluation.translates.is_empty()
                         && motion_evaluation.scales.is_empty()),
             );
-            if delta.layers.is_some() || full {
-                payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
-            }
-            if !self.gpu_motion
-                && let Some(patched) = self.motion_layers(&motion_evaluation)
-            {
-                payload.set_layers(Some(patched));
+            let patched = if self.gpu_motion {
+                self.gpu_motion_layers()
+                    .or_else(|| self.layers_snapshot.clone())
+            } else {
+                self.motion_layers(&motion_evaluation)
+            };
+            match patched {
+                Some(layers) => payload.set_layers(Some(layers)),
+                None => {
+                    if delta.layers.is_some() || full {
+                        payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
+                    }
+                }
             }
             if self.gpu_motion && !self.motion.is_empty() {
                 let table = std::sync::Arc::clone(&self.motion);
@@ -1571,6 +1604,7 @@ mod tests {
             target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
             composite: 0.5,
             alpha_animated: false,
+            transform_animated: false,
             depth: 0,
             nested: 0,
             parent: 0,
@@ -1707,13 +1741,14 @@ mod tests {
     }
 
     #[test]
-    fn a_motion_track_on_a_layer_transform_selects_the_cpu_palette_path() {
+    fn a_layer_transform_track_composes_gpu_motion_frames_with_patched_layers() {
         use crate::render::{
             chain::TransformId,
             motion::{MotionBinding, MotionTrack, MotionValue},
         };
 
         let mut fixture = Fixture::new(1);
+        fixture.composer = WindowComposer::with_gpu_motion(true);
         let mut op = layer_op(&fixture);
         op.transform = TransformId::new(0, 1);
         let mut delta = fixture.frame(Plan::Full, true, &[]);
@@ -1725,7 +1760,7 @@ mod tests {
             .composer
             .set_motion(Arc::new(crate::render::motion::MotionTable::new(
                 vec![MotionTrack {
-                    binding: MotionBinding::Translate { slot },
+                    binding: MotionBinding::LayerTranslate { slot },
                     value: MotionValue::DevicePair {
                         from: [0.0, 0.0],
                         to: [16.0, 0.0],
@@ -1736,16 +1771,42 @@ mod tests {
                 }],
                 1,
             )));
+        let frame = fixture
+            .composer
+            .motion_frame(start + std::time::Duration::from_millis(50))
+            .expect("层变换轨道必须出 GPU 动画面");
         assert!(
-            fixture.composer.motion_uses_layer_transform(),
-            "层变换槽位的轨道必须被识别（GPU 调色板无法回写层合成根常量）"
+            frame.payload.motion().is_some(),
+            "GPU 层变换通道必须携带 GPU 轨道计划"
         );
+        let layers = frame.payload.layers().expect("GPU 动画面必须发布层图补丁");
         assert!(
-            fixture
-                .composer
-                .motion_frame_cpu(start + std::time::Duration::from_millis(50))
-                .is_some(),
-            "层变换轨道必须走 CPU 调色板求值帧"
+            layers[0].transform_animated,
+            "层变换轨道命中槽位时必须标记 GPU 层变换通道"
+        );
+        assert_eq!(
+            layers[0].transform_slot(),
+            slot,
+            "transform_slot 指向调色板槽位"
+        );
+        assert_eq!(
+            fixture.composer.take_cpu_evaluations(),
+            0,
+            "GPU 层变换通道禁止 CPU 求值"
+        );
+
+        fixture
+            .composer
+            .set_motion(Arc::new(crate::render::motion::MotionTable::default()));
+        let idle = fixture.frame(Plan::Idle, false, &[]);
+        let composed = fixture.compose(&idle);
+        assert!(
+            !composed
+                .payload
+                .layers()
+                .expect("收敛帧必须发布未打补丁的层图一次")[0]
+                .transform_animated,
+            "动画收敛后层图必须回到 CPU 根常量通道（不得残留 GPU 表读取）"
         );
     }
 }

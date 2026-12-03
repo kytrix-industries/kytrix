@@ -85,15 +85,19 @@ fn current_motion_value(app: &App, slot: &AnimationSlot) -> Option<f32> {
         MotionBinding::LayerAlpha { layer_slot, .. } => {
             motion_layer_value(slot.window, *layer_slot).or_else(|| slot_value_at(slot, app.clock))
         }
-        MotionBinding::Translate { .. } | MotionBinding::Scale { .. } => None,
+        MotionBinding::Translate { .. }
+        | MotionBinding::Scale { .. }
+        | MotionBinding::LayerTranslate { .. }
+        | MotionBinding::LayerScale { .. } => None,
     }
 }
 
 fn current_motion_scale(app: &App, slot: &AnimationSlot) -> Option<f32> {
-    let MotionBinding::Scale { slot: palette_slot } = slot.handoff.as_ref()? else {
-        return None;
+    let palette_slot = match slot.handoff.as_ref()? {
+        MotionBinding::Scale { slot } | MotionBinding::LayerScale { slot } => *slot,
+        _ => return None,
     };
-    motion_scale(slot.window, *palette_slot).or_else(|| slot_scale_at(slot, app.clock))
+    motion_scale(slot.window, palette_slot).or_else(|| slot_scale_at(slot, app.clock))
 }
 
 fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
@@ -126,11 +130,12 @@ fn reported_translate(
 }
 
 fn current_motion_translate(app: &App, slot: &AnimationSlot, node: NodeId) -> Option<LogicalPoint> {
-    let MotionBinding::Translate { slot: palette_slot } = slot.handoff.as_ref()? else {
-        return None;
+    let palette_slot = match slot.handoff.as_ref()? {
+        MotionBinding::Translate { slot } | MotionBinding::LayerTranslate { slot } => *slot,
+        _ => return None,
     };
     let base = chunk_base_translate(app, slot.window, node)?;
-    reported_translate(app, slot.window, *palette_slot, base)
+    reported_translate(app, slot.window, palette_slot, base)
         .or_else(|| slot_translate_at(slot, app.clock))
 }
 
@@ -201,6 +206,11 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
                 MotionBinding::Translate { .. },
                 AnimationTarget::Translate(to),
                 AnimatedFrom::Translate(from),
+            )
+            | (
+                MotionBinding::LayerTranslate { .. },
+                AnimationTarget::Translate(to),
+                AnimatedFrom::Translate(from),
             ) => {
                 let Some(from_device) = translate_device(app, window, *node, *from) else {
                     continue;
@@ -215,6 +225,11 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
             }
             (
                 MotionBinding::Scale { .. },
+                AnimationTarget::Scale(to),
+                AnimatedFrom::Scale(from),
+            )
+            | (
+                MotionBinding::LayerScale { .. },
                 AnimationTarget::Scale(to),
                 AnimatedFrom::Scale(from),
             ) => MotionValue::Scalar {
@@ -1194,28 +1209,26 @@ fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u
 }
 
 fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
-    Some(MotionBinding::Translate {
-        slot: palette_transform_slot(app, window, node)
-            .or_else(|| layer_translate_slot(app, window, node))?,
+    if let Some(slot) = palette_transform_slot(app, window, node) {
+        return Some(MotionBinding::Translate { slot });
+    }
+    Some(MotionBinding::LayerTranslate {
+        slot: layer_transform_slot(app, window, node)?,
     })
 }
 
-fn layer_translate_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
-    let state = app.windows.get(&window)?;
-    let entry = state.tree().layer_scale(node)?;
-    crate::render::chain::translate_slot(entry.transform.index())
-}
-
-fn layer_scale_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
+fn layer_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
     let state = app.windows.get(&window)?;
     let entry = state.tree().layer_scale(node)?;
     crate::render::chain::translate_slot(entry.transform.index())
 }
 
 fn scale_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
-    Some(MotionBinding::Scale {
-        slot: palette_transform_slot(app, window, node)
-            .or_else(|| layer_scale_slot(app, window, node))?,
+    if let Some(slot) = palette_transform_slot(app, window, node) {
+        return Some(MotionBinding::Scale { slot });
+    }
+    Some(MotionBinding::LayerScale {
+        slot: layer_transform_slot(app, window, node)?,
     })
 }
 
@@ -4061,7 +4074,8 @@ mod compositor_motion_tests {
         assert!(
             app.app().animations.iter().any(|state| matches!(
                 &state.handoff,
-                Some(crate::render::motion::MotionBinding::Scale { slot: bound }) if *bound == slot
+                Some(crate::render::motion::MotionBinding::LayerScale { slot: bound })
+                    if *bound == slot
             )),
             "交棒绑定必须指向层合成调色板槽位"
         );
@@ -4187,7 +4201,8 @@ mod compositor_motion_tests {
         assert!(
             app.app().animations.iter().any(|state| matches!(
                 &state.handoff,
-                Some(crate::render::motion::MotionBinding::Translate { slot: bound }) if *bound == slot
+                Some(crate::render::motion::MotionBinding::LayerTranslate { slot: bound })
+                    if *bound == slot
             )),
             "交棒绑定必须指向层合成调色板槽位"
         );

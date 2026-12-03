@@ -41,6 +41,7 @@ const BINDING_LAYER_TARGET: u32 = 7;
 const BINDING_TRANSFORM_PALETTE: u32 = 7;
 const BINDING_EFFECT_ALPHA: u32 = 8;
 const BINDING_LAYER_ALPHA: u32 = 9;
+const BINDING_LAYER_TRANSFORM: u32 = 10;
 
 const LAYER_VS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.vs.spv");
 const LAYER_PS: &str = concat!(env!("OUT_DIR"), "/shaders/layer.ps.spv");
@@ -182,6 +183,11 @@ impl Pipeline {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDING_LAYER_TRANSFORM)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
         ];
         let set_layout = unsafe {
             device.raw().create_descriptor_set_layout(
@@ -460,6 +466,7 @@ impl Pipeline {
         effect_palette: (vk::Buffer, u64),
         effect_alpha: (vk::Buffer, u64),
         layer_alpha: (vk::Buffer, u64),
+        layer_transform: (vk::Buffer, u64),
     ) {
         let instance_info = [vk::DescriptorBufferInfo::default()
             .buffer(upload)
@@ -488,6 +495,10 @@ impl Pipeline {
         let layer_alpha_info = [vk::DescriptorBufferInfo::default()
             .buffer(layer_alpha.0)
             .offset(layer_alpha.1)
+            .range(vk::WHOLE_SIZE)];
+        let layer_transform_info = [vk::DescriptorBufferInfo::default()
+            .buffer(layer_transform.0)
+            .offset(layer_transform.1)
             .range(vk::WHOLE_SIZE)];
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -525,6 +536,11 @@ impl Pipeline {
                 .dst_binding(BINDING_LAYER_ALPHA)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&layer_alpha_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(BINDING_LAYER_TRANSFORM)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&layer_transform_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }

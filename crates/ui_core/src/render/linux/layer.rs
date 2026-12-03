@@ -530,6 +530,7 @@ mod tests {
             target,
             composite,
             alpha_animated: false,
+            transform_animated: false,
             depth: 0,
             nested: 0,
             parent: 0,

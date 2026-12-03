@@ -9,7 +9,7 @@ struct GpuMotionTrack {
     uint easing;
     uint effect;
     float divisor;
-    uint pad;
+    uint  channel;
 };
 
 struct GpuMotionAlphaPair {
@@ -57,11 +57,16 @@ RWStructuredBuffer<float4> motion_alpha : register(u1);
 RWStructuredBuffer<GpuMotionReportEntry> report_entries : register(u2);
 RWStructuredBuffer<uint> report_header : register(u3);
 RWStructuredBuffer<float4> motion_layer_alpha : register(u4);
+RWStructuredBuffer<float4> motion_layer_transform : register(u5);
 
 #define KYTRIX_MOTION_KIND_ALPHA 0u
 #define KYTRIX_MOTION_KIND_TRANSLATE 1u
 #define KYTRIX_MOTION_KIND_SCALE 2u
 #define KYTRIX_MOTION_KIND_LAYER_ALPHA 3u
+#define KYTRIX_MOTION_KIND_LAYER_TRANSFORM 4u
+
+#define KYTRIX_MOTION_CHANNEL_TRANSLATE 0u
+#define KYTRIX_MOTION_CHANNEL_SCALE 1u
 
 #define KYTRIX_MOTION_ALPHA_WEIGHT 1u
 #define KYTRIX_MOTION_ALPHA_LOCAL_WEIGHT 2u
@@ -122,7 +127,7 @@ bool motion_finished(in GpuMotionTrack track) {
 
 float4 motion_track_value(in GpuMotionTrack track) {
     float eased = motion_eased(track);
-    if (track.kind == KYTRIX_MOTION_KIND_TRANSLATE) {
+    if (track.kind == KYTRIX_MOTION_KIND_TRANSLATE || (track.kind == KYTRIX_MOTION_KIND_LAYER_TRANSFORM && track.channel == KYTRIX_MOTION_CHANNEL_TRANSLATE)) {
         return float4(
             motion_round(motion_lerp(track.from.x, track.to.x, eased)),
             motion_round(motion_lerp(track.from.y, track.to.y, eased)),
@@ -140,7 +145,7 @@ uint motion_write_report() {
         entry.value = motion_track_value(track);
         entry.slot = motion_report_slot(track);
         entry.kind = track.kind;
-        entry.pad0 = 0u;
+        entry.pad0 = track.channel;
         entry.pad1 = 0u;
         report_entries[index] = entry;
         if (!motion_finished(track)) {
@@ -225,6 +230,39 @@ void motion_write_layer_alpha() {
     }
 }
 
+void motion_write_layer_transform() {
+    motion_layer_transform[0] = float4(0.0, 0.0, 1.0, 1.0);
+    for (uint index = 0; index < track_count; ++index) {
+        GpuMotionTrack track = motion_tracks[index];
+        if (track.kind != KYTRIX_MOTION_KIND_LAYER_TRANSFORM) {
+            continue;
+        }
+        float4 base = base_palette[track.slot];
+        float2 translation = float2(base.x, base.y);
+        float scale = base.z;
+        for (uint other_index = 0; other_index < track_count; ++other_index) {
+            GpuMotionTrack other = motion_tracks[other_index];
+            if (other.kind != KYTRIX_MOTION_KIND_LAYER_TRANSFORM || other.slot != track.slot) {
+                continue;
+            }
+            float eased = motion_eased(other);
+            if (other.channel == KYTRIX_MOTION_CHANNEL_TRANSLATE) {
+                translation = float2(
+                    motion_round(motion_lerp(other.from.x, other.to.x, eased)),
+                    motion_round(motion_lerp(other.from.y, other.to.y, eased)));
+            } else {
+                scale = motion_lerp(other.from.x, other.to.x, eased);
+            }
+        }
+        float2 offset = float2(track.from.w, track.to.w);
+        motion_layer_transform[track.slot] = float4(
+            offset.x * (1.0 - scale) + translation.x,
+            offset.y * (1.0 - scale) + translation.y,
+            scale,
+            scale);
+    }
+}
+
 [numthreads(1, 1, 1)]
 void cs_main(uint3 dispatch : SV_DispatchThreadID) {
     if (dispatch.x != 0u || dispatch.y != 0u || dispatch.z != 0u) {
@@ -240,4 +278,5 @@ void cs_main(uint3 dispatch : SV_DispatchThreadID) {
     motion_write_palette();
     motion_write_alpha();
     motion_write_layer_alpha();
+    motion_write_layer_transform();
 }

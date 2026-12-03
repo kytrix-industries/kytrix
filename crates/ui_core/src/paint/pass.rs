@@ -1980,6 +1980,7 @@ fn build_layer_ops(context: &mut PaintContext<'_>) -> Vec<LayerOp> {
             target: record.target,
             composite,
             alpha_animated,
+            transform_animated: false,
             depth: depth[index],
             nested: nested[index],
             parent: parent_slots[index],

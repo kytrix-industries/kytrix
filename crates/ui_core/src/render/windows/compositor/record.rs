@@ -113,6 +113,7 @@ pub(super) fn prime_detached(
             motion: &mut renderer.motion,
             alpha_table: 0,
             layer_alpha_table: 0,
+            layer_transform_table: 0,
             prime: true,
         };
         recorder.record(slot, &payload, &mut frame, &mut timings, Instant::now())?
@@ -272,6 +273,7 @@ fn record_and_submit(
             motion: &mut renderer.motion,
             alpha_table: 0,
             layer_alpha_table: 0,
+            layer_transform_table: 0,
             prime: false,
         };
         recorder.record(slot, payload, frame, timings, frame_started)
@@ -327,6 +329,7 @@ pub(super) fn record(
     };
     recorder.alpha_table = recorder.upload.slot(slot.index).alpha_gpu_va();
     recorder.layer_alpha_table = recorder.alpha_table;
+    recorder.layer_transform_table = recorder.alpha_table;
     let mut motion_retired: Vec<GpuResourceHandle> = Vec::new();
     let srv_heap = recorder.shared.srv_heap();
     if let Some(palette) = payload.palette() {
@@ -454,6 +457,8 @@ pub(super) fn record(
                 base_alpha: &base_alpha,
                 base_alpha_count,
                 layer_slots,
+                layers,
+                scale: recorder.scale,
                 base_epoch: payload.palette().map(|palette| palette.epoch()),
             };
             let binding = recorder.motion.prepare(
@@ -473,6 +478,7 @@ pub(super) fn record(
             );
             recorder.alpha_table = binding.alpha_va;
             recorder.layer_alpha_table = binding.layer_alpha_va;
+            recorder.layer_transform_table = binding.layer_transform_va;
         }
         if let Some(timer) = recorder.timer {
             timer.begin(list, slot.index);
@@ -513,6 +519,7 @@ pub(super) fn record(
                     slot: slot.index,
                     alpha_table: recorder.alpha_table,
                     layer_alpha_table: recorder.layer_alpha_table,
+                    layer_transform_table: recorder.layer_transform_table,
                     solid_bytes: instance_bytes,
                     run_bytes,
                     fast_path_draws: &mut fast_path_draws,
@@ -556,6 +563,7 @@ pub(super) fn record(
                     content,
                     recorder.alpha_table,
                     recorder.layer_alpha_table,
+                    recorder.layer_transform_table,
                 );
                 unsafe { list.RSSetScissorRects(&[scissor_whole]) };
                 draw_calls = draw_scene_pass(
@@ -621,6 +629,7 @@ pub(super) fn record(
                     content,
                     recorder.alpha_table,
                     recorder.layer_alpha_table,
+                    recorder.layer_transform_table,
                 );
                 unsafe { list.RSSetScissorRects(&[scissor_whole]) };
                 draw_calls = draw_scene_pass(
@@ -681,6 +690,7 @@ pub(super) fn record(
                     content,
                     recorder.alpha_table,
                     recorder.layer_alpha_table,
+                    recorder.layer_transform_table,
                 );
                 let bounds_reliable = payload.bounds_reliable();
                 if bounds_reliable {
@@ -849,6 +859,7 @@ pub(super) fn bind_frame(
     content: (u32, u32),
     alpha_table: u64,
     layer_alpha_table: u64,
+    layer_transform_table: u64,
 ) {
     unsafe {
         list.SetDescriptorHeaps(&[Some(srv_heap.heap().clone())]);
@@ -864,6 +875,7 @@ pub(super) fn bind_frame(
         list.SetGraphicsRootDescriptorTable(2, srv_heap.atlas_table(atlas_generation));
         list.SetGraphicsRootShaderResourceView(5, alpha_table);
         list.SetGraphicsRootShaderResourceView(6, layer_alpha_table);
+        list.SetGraphicsRootShaderResourceView(7, layer_transform_table);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -1328,6 +1340,7 @@ pub(super) struct LayerContentPass<'a> {
     pub slot: usize,
     pub alpha_table: u64,
     pub layer_alpha_table: u64,
+    pub layer_transform_table: u64,
     pub solid_bytes: &'a [u8],
     pub run_bytes: &'a [u8],
     pub fast_path_draws: &'a mut FastPathDraws,
@@ -1397,6 +1410,7 @@ pub(super) fn draw_layer_contents(
             (size[0], size[1]),
             pass.alpha_table,
             pass.layer_alpha_table,
+            pass.layer_transform_table,
         );
         unsafe {
             pass.list.RSSetScissorRects(&[scissor]);

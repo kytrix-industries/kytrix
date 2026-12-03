@@ -143,6 +143,7 @@ pub(crate) fn layer_alpha_scene() -> LayerAlphaScene {
         target,
         composite: chains.effect_alpha(effect).composite(),
         alpha_animated: false,
+        transform_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,

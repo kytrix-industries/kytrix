@@ -305,6 +305,8 @@ struct WrittenSlot {
     alpha_offset: u64,
     layer_alpha: vk::Buffer,
     layer_alpha_offset: u64,
+    layer_transform: vk::Buffer,
+    layer_transform_offset: u64,
 }
 
 impl GpuRenderer {
@@ -1109,6 +1111,8 @@ impl GpuRenderer {
                         base_palette: (upload_buffer, regions.palette),
                         base_alpha: (upload_buffer, regions.alpha),
                         layer_slots,
+                        layers: payload.layers().map_or(&[], |layers| layers.as_ref()),
+                        scale: self.scale,
                     },
                     retired,
                 )?)
@@ -1125,6 +1129,8 @@ impl GpuRenderer {
                 alpha_offset: 0,
                 layer_alpha: binding.layer_alpha,
                 layer_alpha_offset: 0,
+                layer_transform: binding.layer_transform,
+                layer_transform_offset: 0,
             },
             None => WrittenSlot {
                 upload: upload_buffer,
@@ -1135,6 +1141,8 @@ impl GpuRenderer {
                 alpha_offset: regions.alpha,
                 layer_alpha: upload_buffer,
                 layer_alpha_offset: regions.alpha,
+                layer_transform: upload_buffer,
+                layer_transform_offset: regions.alpha,
             },
         };
         if self.written_slots[slot.index] != Some(written) {
@@ -1146,6 +1154,7 @@ impl GpuRenderer {
                 (written.palette, written.palette_offset),
                 (written.alpha, written.alpha_offset),
                 (written.layer_alpha, written.layer_alpha_offset),
+                (written.layer_transform, written.layer_transform_offset),
             );
             self.written_slots[slot.index] = Some(written);
         }

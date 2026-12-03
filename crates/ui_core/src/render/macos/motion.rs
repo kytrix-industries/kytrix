@@ -35,6 +35,8 @@ pub(crate) struct MotionInputs<'a> {
     pub base_alpha: &'a ProtocolObject<dyn MTLBuffer>,
     pub base_alpha_count: u32,
     pub layer_slots: u32,
+    pub layers: &'a [crate::render::layer::LayerOp],
+    pub scale: f32,
     pub palette_epoch: Option<u32>,
 }
 
@@ -42,12 +44,13 @@ pub(crate) struct MotionBinding {
     pub palette: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub alpha: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub layer_alpha: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub layer_transform: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 pub(crate) struct MotionPipeline {
     kernel: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     slots: Vec<MotionSlot>,
-    cached_plan: Option<(u64, Arc<GpuMotionPlan>)>,
+    cached_plan: Option<(u64, u64, Arc<GpuMotionPlan>)>,
     dispatches: u64,
     readbacks: u64,
 }
@@ -62,6 +65,8 @@ struct MotionSlot {
     alpha_capacity: usize,
     layer_alpha: Option<MotionBuffer>,
     layer_alpha_capacity: usize,
+    layer_transform: Option<MotionBuffer>,
+    layer_transform_capacity: usize,
     report: Option<MotionBuffer>,
     report_capacity: usize,
     readback: Option<MotionBuffer>,
@@ -88,6 +93,8 @@ impl MotionSlot {
             alpha_capacity: 0,
             layer_alpha: None,
             layer_alpha_capacity: 0,
+            layer_transform: None,
+            layer_transform_capacity: 0,
             report: None,
             report_capacity: 0,
             readback: None,
@@ -117,15 +124,25 @@ impl MotionPipeline {
         (self.dispatches, self.readbacks)
     }
 
-    fn plan_for(&mut self, data: &MotionFrameData) -> Option<Arc<GpuMotionPlan>> {
+    fn plan_for(
+        &mut self,
+        data: &MotionFrameData,
+        layer_slots: &[crate::render::motion_gpu::LayerTransformSlot],
+    ) -> Option<Arc<GpuMotionPlan>> {
         let generation = data.table.generation();
-        if let Some((cached_generation, plan)) = &self.cached_plan
+        let signature = layer_slot_signature(layer_slots);
+        if let Some((cached_generation, cached_signature, plan)) = &self.cached_plan
             && *cached_generation == generation
+            && *cached_signature == signature
         {
             return Some(Arc::clone(plan));
         }
-        let plan = Arc::new(GpuMotionPlan::build(&data.table, data.time_base)?);
-        self.cached_plan = Some((generation, Arc::clone(&plan)));
+        let plan = Arc::new(GpuMotionPlan::build(
+            &data.table,
+            data.time_base,
+            layer_slots,
+        )?);
+        self.cached_plan = Some((generation, signature, Arc::clone(&plan)));
         Some(plan)
     }
 
@@ -137,7 +154,9 @@ impl MotionPipeline {
         inputs: MotionInputs<'_>,
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<MotionBinding, EngineError> {
-        let Some(plan) = self.plan_for(inputs.data) else {
+        let layer_transform_slots =
+            crate::render::layer::layer_transform_slots(inputs.layers, inputs.scale);
+        let Some(plan) = self.plan_for(inputs.data, &layer_transform_slots) else {
             return Err(EngineError::AppInit {
                 detail: smol_str::SmolStr::new_static("motion frame carries an empty track plan"),
             });
@@ -219,6 +238,16 @@ impl MotionPipeline {
             "motion-layer-alpha",
             retired,
         )?;
+        ensure_buffer(
+            device,
+            &mut target.layer_transform,
+            &mut target.layer_transform_capacity,
+            palette_slots(inputs.base_palette_count).saturating_mul(MOTION_PALETTE_BYTES),
+            64,
+            MTLResourceOptions::StorageModePrivate,
+            "motion-layer-transform",
+            retired,
+        )?;
         if target.report_capacity < report_bytes || target.report.is_none() {
             let capacity = report_bytes
                 .next_power_of_two()
@@ -257,6 +286,10 @@ impl MotionPipeline {
         let alpha = target.alpha.as_ref().ok_or_else(missing_motion_resource)?;
         let layer_alpha = target
             .layer_alpha
+            .as_ref()
+            .ok_or_else(missing_motion_resource)?;
+        let layer_transform = target
+            .layer_transform
             .as_ref()
             .ok_or_else(missing_motion_resource)?;
         let report = target.report.as_ref().ok_or_else(missing_motion_resource)?;
@@ -330,6 +363,7 @@ impl MotionPipeline {
                 9,
             );
             encoder.setBuffer_offset_atIndex(Some(&layer_alpha.buffer), 0, 10);
+            encoder.setBuffer_offset_atIndex(Some(&layer_transform.buffer), 0, 11);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 MTLSize {
                     width: 1,
@@ -364,6 +398,7 @@ impl MotionPipeline {
             palette: palette.buffer.clone(),
             alpha: alpha.buffer.clone(),
             layer_alpha: layer_alpha.buffer.clone(),
+            layer_transform: layer_transform.buffer.clone(),
         })
     }
 
@@ -399,6 +434,17 @@ fn missing_motion_resource() -> EngineError {
 
 fn palette_slots(count: u32) -> usize {
     usize::try_from(count.max(1).next_power_of_two()).unwrap_or(usize::MAX)
+}
+
+fn layer_slot_signature(slots: &[crate::render::motion_gpu::LayerTransformSlot]) -> u64 {
+    use crate::render::layer::{mix_hash, seed_hash};
+    let mut hash = seed_hash();
+    for entry in slots {
+        hash = mix_hash(hash, u64::from(entry.slot));
+        hash = mix_hash(hash, u64::from(entry.offset[0].to_bits()));
+        hash = mix_hash(hash, u64::from(entry.offset[1].to_bits()));
+    }
+    hash
 }
 
 fn nanoseconds(duration: std::time::Duration) -> u64 {
@@ -920,6 +966,81 @@ mod tests {
             renderer.motion_counters(),
             (2, 2),
             "每帧一次 dispatch + 一次回读"
+        );
+    }
+
+    #[test]
+    fn gpu_motion_layer_transform_track_writes_and_reports_through_the_layer_table() {
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("metal offscreen renderer");
+        let mut encoder = InstanceEncoder::new();
+        let (palette, slot) = translate_scene(LogicalPoint::new(px(0.0), px(0.0)), &mut encoder);
+        let buffer = encoder.buffer();
+        let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
+        let layer = crate::render::layer::LayerOp {
+            effect: EffectId::new(0, 1),
+            base: crate::paint::scene::ChainId::NONE,
+            transform: crate::render::chain::TransformId::new(slot.saturating_sub(1), 1),
+            pivot: [10.0, 20.0],
+            clip: crate::render::chain::ClipId::NONE,
+            target: crate::render::layer::LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
+            composite: 1.0,
+            alpha_animated: false,
+            transform_animated: true,
+            depth: 0,
+            nested: 0,
+            parent: 0,
+            bounds,
+            origin: [0.0, 0.0],
+            content_epoch: 0,
+            structure_epoch: 0,
+            cache: false,
+            content: smallvec::SmallVec::new(),
+        };
+        let start = Instant::now();
+        let table = Arc::new(MotionTable::new(
+            vec![
+                MotionTrack {
+                    binding: MotionBinding::LayerTranslate { slot },
+                    value: MotionValue::DevicePair {
+                        from: [0.0, 0.0],
+                        to: [16.0, 0.0],
+                    },
+                    start,
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
+                MotionTrack {
+                    binding: MotionBinding::LayerScale { slot },
+                    value: MotionValue::Scalar { from: 1.0, to: 2.0 },
+                    start,
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
+            ],
+            61,
+        ));
+        let now = start + Duration::from_millis(200);
+        let motion = motion_frame(table, 61, 5, now, start);
+        renderer
+            .render_motion_snapshot(
+                buffer,
+                Some(palette),
+                Some(Arc::from(vec![layer].as_slice())),
+                motion,
+            )
+            .expect("layer transform motion snapshot");
+        let report = renderer.take_motion_report().expect("motion report");
+        assert_eq!(
+            report.translate_for(slot),
+            Some([8.0, 0.0]),
+            "半程平移曲线值"
+        );
+        assert_eq!(report.scale_for(slot), Some(1.5), "半程缩放曲线值");
+        assert!(!report.done, "半程不得报告完成");
+        assert_eq!(
+            renderer.motion_counters(),
+            (1, 1),
+            "一帧一次 dispatch + 一次回读（层变换表走同一 compute）"
         );
     }
 }

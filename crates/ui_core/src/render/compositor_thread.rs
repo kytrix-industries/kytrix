@@ -650,7 +650,7 @@ fn tick_motion(
         let Some(composer) = composers.get_mut(&window) else {
             continue;
         };
-        if composer.gpu_motion() && !composer.motion_uses_layer_transform() {
+        if composer.gpu_motion() {
             let scroll_done = composer.scroll_finished(now);
             let motion_done = composer.motion_table_empty()
                 || shared.report(window).is_some_and(|report| {
@@ -677,7 +677,7 @@ fn tick_motion(
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
             continue;
         }
-        let Some(frame) = composer.motion_frame_cpu(now) else {
+        let Some(frame) = composer.motion_frame(now) else {
             shared.note_cpu_evaluations(composer.take_cpu_evaluations());
             let deadline = now + MOTION_FRAME_INTERVAL;
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
@@ -1342,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_motion_on_a_layer_transform_falls_back_to_cpu_palette_evaluation() {
+    fn gpu_motion_on_a_layer_transform_stays_on_the_gpu_table_without_cpu_evaluation() {
         let handle = Arc::new(CompositorHandle::new());
         let sink = Arc::new(GpuMotionSink::default());
         let window = WindowId::from_raw(52);
@@ -1362,6 +1362,7 @@ mod tests {
             ),
             composite: 1.0,
             alpha_animated: false,
+            transform_animated: false,
             depth: 0,
             nested: 0,
             parent: 0,
@@ -1374,7 +1375,7 @@ mod tests {
         }]));
         delta.motion = Some(Arc::new(crate::render::motion::MotionTable::new(
             vec![crate::render::motion::MotionTrack {
-                binding: crate::render::motion::MotionBinding::Translate { slot: 1 },
+                binding: crate::render::motion::MotionBinding::LayerTranslate { slot: 1 },
                 value: crate::render::motion::MotionValue::DevicePair {
                     from: [0.0, 0.0],
                     to: [16.0, 0.0],
@@ -1393,21 +1394,23 @@ mod tests {
         let frames = sink.frames();
         let counters = handle.counters();
         handle.unregister(window);
-        assert!(
-            counters.motion_cpu_evaluations > 0,
-            "层变换槽位的轨道必须回退 CPU 调色板求值（实际 {}）",
-            counters.motion_cpu_evaluations
+        assert_eq!(
+            counters.motion_cpu_evaluations, 0,
+            "层变换槽位的轨道必须走 GPU 层变换表（禁止任何 CPU 求值）"
         );
         assert!(
-            frames.iter().skip(1).all(|(motion, _, _)| !*motion),
-            "回退帧不得携带 GPU 轨道计划：{frames:?}"
+            frames.iter().all(|(motion, _, _)| *motion),
+            "GPU 动画面必须全部携带 GPU 轨道计划：{frames:?}"
+        );
+        assert!(
+            frames.iter().all(|(_, _, chunks)| *chunks == 0),
+            "GPU 层变换动画面不得重传任何 chunk（只写 GPU 表）：{frames:?}"
         );
         assert!(
             frames
                 .iter()
-                .skip(1)
-                .all(|(_, epoch, _)| *epoch >= crate::render::motion::MOTION_EPOCH_BASE),
-            "回退帧必须在 CPU 侧 patch 调色板（epoch 落在高半区）：{frames:?}"
+                .all(|(_, epoch, _)| *epoch < crate::render::motion::MOTION_EPOCH_BASE),
+            "GPU 动画面不得在 CPU 侧 patch 调色板（epoch 必须停在 UI 世代）：{frames:?}"
         );
     }
 }

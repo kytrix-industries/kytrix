@@ -858,6 +858,7 @@ impl SharedGpu {
         effect_palette: (vk::Buffer, u64),
         effect_alpha: (vk::Buffer, u64),
         layer_alpha: (vk::Buffer, u64),
+        layer_transform: (vk::Buffer, u64),
     ) {
         let _guard = self
             .descriptors
@@ -870,6 +871,7 @@ impl SharedGpu {
             effect_palette,
             effect_alpha,
             layer_alpha,
+            layer_transform,
         );
     }
 

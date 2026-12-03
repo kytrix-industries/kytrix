@@ -18,7 +18,7 @@ pub(crate) use cache::{
 pub(crate) use plan::{
     DrawScope, DrawView, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerContentKey,
     LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
-    layer_composite_bounds, layer_composite_words, layer_slot,
+    layer_composite_bounds, layer_composite_words, layer_slot, layer_transform_slots,
 };
 
 pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;
@@ -143,6 +143,7 @@ pub(crate) struct LayerOp {
     pub target: LayerTarget,
     pub composite: f32,
     pub alpha_animated: bool,
+    pub transform_animated: bool,
     pub depth: u8,
     pub nested: u16,
     pub parent: u32,
@@ -161,6 +162,13 @@ impl LayerOp {
         } else {
             0
         }
+    }
+
+    pub(crate) fn transform_slot(&self) -> u32 {
+        if !self.transform_animated || self.transform.is_none() {
+            return 0;
+        }
+        crate::render::chain::translate_slot(self.transform.index()).unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -447,6 +455,7 @@ mod tests {
             target: chain,
             composite: 0.5,
             alpha_animated: false,
+            transform_animated: false,
             depth: 0,
             nested: 0,
             parent: 0,

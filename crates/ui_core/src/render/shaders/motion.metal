@@ -12,7 +12,7 @@ struct GpuMotionTrack {
     uint   easing;
     uint   effect;
     float  divisor;
-    uint   pad;
+    uint  channel;
 };
 
 struct GpuMotionAlphaPair {
@@ -53,6 +53,10 @@ struct MotionRoot {
 #define KYTRIX_MOTION_KIND_TRANSLATE 1u
 #define KYTRIX_MOTION_KIND_SCALE 2u
 #define KYTRIX_MOTION_KIND_LAYER_ALPHA 3u
+#define KYTRIX_MOTION_KIND_LAYER_TRANSFORM 4u
+
+#define KYTRIX_MOTION_CHANNEL_TRANSLATE 0u
+#define KYTRIX_MOTION_CHANNEL_SCALE 1u
 
 #define KYTRIX_MOTION_ALPHA_WEIGHT 1u
 #define KYTRIX_MOTION_ALPHA_LOCAL_WEIGHT 2u
@@ -113,7 +117,7 @@ bool motion_finished(GpuMotionTrack track, constant MotionRoot& root) {
 
 float4 motion_track_value(GpuMotionTrack track, constant MotionRoot& root) {
     float eased = motion_eased(track, root);
-    if (track.kind == KYTRIX_MOTION_KIND_TRANSLATE) {
+    if (track.kind == KYTRIX_MOTION_KIND_TRANSLATE || (track.kind == KYTRIX_MOTION_KIND_LAYER_TRANSFORM && track.channel == KYTRIX_MOTION_CHANNEL_TRANSLATE)) {
         return float4(
             motion_round(motion_lerp(track.from.x, track.to.x, eased)),
             motion_round(motion_lerp(track.from.y, track.to.y, eased)),
@@ -133,7 +137,7 @@ uint motion_write_report(device const GpuMotionTrack* motion_tracks,
         entry.value = motion_track_value(track, root);
         entry.slot = motion_report_slot(track);
         entry.kind = track.kind;
-        entry.pad0 = 0u;
+        entry.pad0 = track.channel;
         entry.pad1 = 0u;
         report_entries[index] = entry;
         if (!motion_finished(track, root)) {
@@ -228,6 +232,42 @@ void motion_write_layer_alpha(device const GpuMotionTrack* motion_tracks,
     }
 }
 
+void motion_write_layer_transform(device const GpuMotionTrack* motion_tracks,
+                                     device const float4* base_palette,
+                                     device float4* motion_layer_transform,
+                                     constant MotionRoot& root) {
+    motion_layer_transform[0] = float4(0.0f, 0.0f, 1.0f, 1.0f);
+    for (uint index = 0u; index < root.track_count; ++index) {
+        GpuMotionTrack track = motion_tracks[index];
+        if (track.kind != KYTRIX_MOTION_KIND_LAYER_TRANSFORM) {
+            continue;
+        }
+        float4 base = base_palette[track.slot];
+        float2 translation = float2(base.x, base.y);
+        float scale = base.z;
+        for (uint other_index = 0u; other_index < root.track_count; ++other_index) {
+            GpuMotionTrack other = motion_tracks[other_index];
+            if (other.kind != KYTRIX_MOTION_KIND_LAYER_TRANSFORM || other.slot != track.slot) {
+                continue;
+            }
+            float eased = motion_eased(other, root);
+            if (other.channel == KYTRIX_MOTION_CHANNEL_TRANSLATE) {
+                translation = float2(
+                    motion_round(motion_lerp(other.from.x, other.to.x, eased)),
+                    motion_round(motion_lerp(other.from.y, other.to.y, eased)));
+            } else {
+                scale = motion_lerp(other.from.x, other.to.x, eased);
+            }
+        }
+        float2 offset = float2(track.from.w, track.to.w);
+        motion_layer_transform[track.slot] = float4(
+            offset.x * (1.0f - scale) + translation.x,
+            offset.y * (1.0f - scale) + translation.y,
+            scale,
+            scale);
+    }
+}
+
 kernel void cs_main(device const GpuMotionTrack* motion_tracks [[buffer(0)]],
                     device const float4* base_palette [[buffer(1)]],
                     device const float4* base_alpha [[buffer(2)]],
@@ -239,6 +279,7 @@ kernel void cs_main(device const GpuMotionTrack* motion_tracks [[buffer(0)]],
                     device uint* report_header [[buffer(8)]],
                     constant MotionRoot& root [[buffer(9)]],
                     device float4* motion_layer_alpha [[buffer(10)]],
+                    device float4* motion_layer_transform [[buffer(11)]],
                     uint3 dispatch [[thread_position_in_grid]]) {
     if (dispatch.x != 0u || dispatch.y != 0u || dispatch.z != 0u) {
         return;
@@ -253,4 +294,5 @@ kernel void cs_main(device const GpuMotionTrack* motion_tracks [[buffer(0)]],
     motion_write_palette(motion_tracks, base_palette, transform_slots, motion_palette, root);
     motion_write_alpha(motion_tracks, base_alpha, alpha_pairs, motion_alpha, root);
     motion_write_layer_alpha(motion_tracks, motion_layer_alpha, root);
+    motion_write_layer_transform(motion_tracks, base_palette, motion_layer_transform, root);
 }

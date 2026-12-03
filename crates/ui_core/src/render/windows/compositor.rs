@@ -746,6 +746,7 @@ struct FrameRecorder<'a> {
     layer_ops: &'a mut Option<Arc<[crate::render::layer::LayerOp]>>,
     alpha_table: u64,
     layer_alpha_table: u64,
+    layer_transform_table: u64,
     prime: bool,
 }
 

@@ -104,7 +104,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 44] = [
+const CONTRACT_ANCHORS: [&str; 47] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -149,6 +149,9 @@ const CONTRACT_ANCHORS: [&str; 44] = [
     "`alpha_slot`（第 21 word）",
     "`LayerPush` 的 128 B 是硬上限",
     "layer_slot_count",
+    "layer 变换表（16 B 步进",
+    "layer_transform_table",
+    "KYTRIX_MOTION_KIND_LAYER_TRANSFORM",
 ];
 
 const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 35] = [

@@ -15,12 +15,22 @@ struct LayerVsOut {
     float2 world_px;
 };
 
+inline float4 layer_transform(constant LayerUniform& layer,
+                              device const float4* layer_transform_table) {
+    float slot = layer.alpha_slot.y;
+    if (slot > 0.0f) {
+        return layer_transform_table[uint(slot)];
+    }
+    return layer.transform;
+}
+
 vertex LayerVsOut vs_layer(uint vertex_id [[vertex_id]],
                            constant LayerUniform& layer [[buffer(5)]],
+                           device const float4* layer_transform_table [[buffer(11)]],
                            constant RootUniform& root [[buffer(2)]]) {
     float2 corner = float2(float(vertex_id & 1u), float(vertex_id >> 1u));
-    float2 device_px = mix(layer.rect.xy, layer.rect.zw, corner) * layer.transform.zw
-                       + layer.transform.xy;
+    float4 xform = layer_transform(layer, layer_transform_table);
+    float2 device_px = mix(layer.rect.xy, layer.rect.zw, corner) * xform.zw + xform.xy;
 
     LayerVsOut o;
     o.position = float4(to_ndc(device_px, root.frame), 0.0, 1.0);

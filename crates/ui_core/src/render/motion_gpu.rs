@@ -40,6 +40,10 @@ pub(crate) const MOTION_TRACK_KIND_ALPHA: u32 = 0;
 pub(crate) const MOTION_TRACK_KIND_TRANSLATE: u32 = 1;
 pub(crate) const MOTION_TRACK_KIND_SCALE: u32 = 2;
 pub(crate) const MOTION_TRACK_KIND_LAYER_ALPHA: u32 = 3;
+pub(crate) const MOTION_TRACK_KIND_LAYER_TRANSFORM: u32 = 4;
+
+pub(crate) const MOTION_LAYER_CHANNEL_TRANSLATE: u32 = 0;
+pub(crate) const MOTION_LAYER_CHANNEL_SCALE: u32 = 1;
 
 pub(crate) const MOTION_EASING_LINEAR: u32 = 0;
 pub(crate) const MOTION_EASING_EASE_OUT_CUBIC: u32 = 1;
@@ -56,6 +60,12 @@ pub(crate) const MOTION_UPLOAD_SECTION_ALIGN: usize = 256;
 pub(crate) const MOTION_REPORT_HEADER_BYTES: usize = 256;
 pub(crate) const MOTION_REPORT_ENTRY_BYTES: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LayerTransformSlot {
+    pub slot: u32,
+    pub offset: [f32; 2],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct GpuMotionTrack {
@@ -69,7 +79,7 @@ pub(crate) struct GpuMotionTrack {
     pub easing: u32,
     pub effect: u32,
     pub divisor: f32,
-    pub pad: u32,
+    pub channel: u32,
 }
 
 #[repr(C)]
@@ -102,6 +112,7 @@ impl GpuMotionTrack {
         index: u32,
         generation: u64,
         base: Instant,
+        layer_slots: &[LayerTransformSlot],
     ) -> Option<Self> {
         let mut built = Self {
             start_ns: relative_ns(track.start, base),
@@ -153,6 +164,24 @@ impl GpuMotionTrack {
                 built.divisor = *local;
                 Some(built)
             }
+            (MotionBinding::LayerTranslate { slot }, MotionValue::DevicePair { from, to }) => {
+                let offset = layer_offset(layer_slots, *slot)?;
+                built.from = [from[0], from[1], 0.0, offset[0]];
+                built.to = [to[0], to[1], 0.0, offset[1]];
+                built.slot = *slot;
+                built.kind = MOTION_TRACK_KIND_LAYER_TRANSFORM;
+                built.channel = MOTION_LAYER_CHANNEL_TRANSLATE;
+                Some(built)
+            }
+            (MotionBinding::LayerScale { slot }, MotionValue::Scalar { from, to }) => {
+                let offset = layer_offset(layer_slots, *slot)?;
+                built.from = [from, 0.0, 0.0, offset[0]];
+                built.to = [to, 0.0, 0.0, offset[1]];
+                built.slot = *slot;
+                built.kind = MOTION_TRACK_KIND_LAYER_TRANSFORM;
+                built.channel = MOTION_LAYER_CHANNEL_SCALE;
+                Some(built)
+            }
             _ => None,
         }
     }
@@ -161,6 +190,13 @@ impl GpuMotionTrack {
     pub(crate) fn finished_ns(&self) -> u64 {
         self.start_ns.saturating_add(self.duration_ns)
     }
+}
+
+fn layer_offset(layer_slots: &[LayerTransformSlot], slot: u32) -> Option<[f32; 2]> {
+    layer_slots
+        .iter()
+        .find(|entry| entry.slot == slot)
+        .map(|entry| entry.offset)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -172,7 +208,11 @@ pub(crate) struct GpuMotionPlan {
 }
 
 impl GpuMotionPlan {
-    pub(crate) fn build(table: &MotionTable, time_base: Instant) -> Option<Self> {
+    pub(crate) fn build(
+        table: &MotionTable,
+        time_base: Instant,
+        layer_slots: &[LayerTransformSlot],
+    ) -> Option<Self> {
         if table.is_empty() {
             return None;
         }
@@ -186,6 +226,7 @@ impl GpuMotionPlan {
                 u32::try_from(index).unwrap_or(u32::MAX),
                 generation,
                 time_base,
+                layer_slots,
             ) else {
                 continue;
             };
@@ -449,11 +490,19 @@ impl GpuMotionReport {
             ];
             let slot = u32::from_ne_bytes(entry[16..20].try_into().ok()?);
             let kind = u32::from_ne_bytes(entry[20..24].try_into().ok()?);
+            let channel = u32::from_ne_bytes(entry[24..28].try_into().ok()?);
             match kind {
                 MOTION_TRACK_KIND_ALPHA => report.values.push((slot, value[0])),
                 MOTION_TRACK_KIND_LAYER_ALPHA => report.layers.push((slot, value[0])),
                 MOTION_TRACK_KIND_TRANSLATE => report.translates.push((slot, [value[0], value[1]])),
                 MOTION_TRACK_KIND_SCALE => report.scales.push((slot, value[0])),
+                MOTION_TRACK_KIND_LAYER_TRANSFORM => {
+                    if channel == MOTION_LAYER_CHANNEL_TRANSLATE {
+                        report.translates.push((slot, [value[0], value[1]]));
+                    } else {
+                        report.scales.push((slot, value[0]));
+                    }
+                }
                 _ => {}
             }
         }
@@ -631,6 +680,75 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_transform_track_carries_the_layer_offset_and_reports_its_channel() {
+        let start = Instant::now();
+        let slots = [super::LayerTransformSlot {
+            slot: 6,
+            offset: [12.0, -4.0],
+        }];
+        let table = MotionTable::new(
+            vec![
+                MotionTrack {
+                    binding: MotionBinding::LayerTranslate { slot: 6 },
+                    value: MotionValue::DevicePair {
+                        from: [0.0, 0.0],
+                        to: [40.0, 20.0],
+                    },
+                    start,
+                    duration: Duration::from_millis(100),
+                    easing: Easing::Linear,
+                },
+                MotionTrack {
+                    binding: MotionBinding::LayerScale { slot: 6 },
+                    value: MotionValue::Scalar { from: 1.0, to: 2.0 },
+                    start,
+                    duration: Duration::from_millis(100),
+                    easing: Easing::Linear,
+                },
+            ],
+            61,
+        );
+        let plan = GpuMotionPlan::build(&table, start, &slots).expect("plan");
+        assert_eq!(plan.track_count(), 2);
+        let tracks = plan.tracks();
+        assert!(
+            tracks
+                .iter()
+                .all(|track| track.kind == super::MOTION_TRACK_KIND_LAYER_TRANSFORM)
+        );
+        assert!(
+            plan.transform_slots().is_empty(),
+            "层变换轨道只写层变换表，不得进逐图元调色板槽位"
+        );
+        let translate = &tracks[0];
+        assert_eq!(translate.slot, 6);
+        assert_eq!(translate.channel, super::MOTION_LAYER_CHANNEL_TRANSLATE);
+        assert_eq!(translate.from[3], 12.0, "夹带层复合偏移 X（GPU 枢轴补偿）");
+        assert_eq!(translate.to[3], -4.0, "夹带层复合偏移 Y（GPU 枢轴补偿）");
+        let scale = &tracks[1];
+        assert_eq!(scale.channel, super::MOTION_LAYER_CHANNEL_SCALE);
+        assert_eq!(scale.from[3], 12.0);
+        assert!(
+            GpuMotionPlan::build(&table, start, &[]).is_none(),
+            "没有层偏移常量的轨道不得生成计划（层变换表无法写）"
+        );
+    }
+
+    #[test]
+    fn layer_transform_reports_split_into_the_translate_and_scale_channels() {
+        let mut report = GpuMotionReport {
+            done: true,
+            generation: 3,
+            seq: 4,
+            ..GpuMotionReport::default()
+        };
+        report.translates.push((6, [18.0, 2.0]));
+        report.scales.push((6, 1.5));
+        assert_eq!(report.translate_for(6), Some([18.0, 2.0]));
+        assert_eq!(report.scale_for(6), Some(1.5));
+    }
+
+    #[test]
     fn a_layer_alpha_track_plans_the_factor_and_scales_the_palette_alpha_slots() {
         let start = Instant::now();
         let table = MotionTable::new(
@@ -650,7 +768,7 @@ mod tests {
             }],
             51,
         );
-        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let plan = GpuMotionPlan::build(&table, start, &[]).expect("plan");
         let tracks = plan.tracks();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].kind, super::MOTION_TRACK_KIND_LAYER_ALPHA);
@@ -708,7 +826,7 @@ mod tests {
             ],
             41,
         );
-        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let plan = GpuMotionPlan::build(&table, start, &[]).expect("plan");
         assert_eq!(plan.generation(), 41);
         assert_eq!(plan.track_count(), 3);
         assert_eq!(plan.transform_slots(), &[7, 9]);
@@ -747,7 +865,7 @@ mod tests {
     fn the_upload_layout_is_section_aligned_and_round_trips() {
         let start = Instant::now();
         let table = MotionTable::new(vec![alpha_track(start), translate_track(7, start)], 5);
-        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let plan = GpuMotionPlan::build(&table, start, &[]).expect("plan");
         let offsets = plan.section_offsets();
         assert_eq!(
             offsets.transform_slots % super::MOTION_UPLOAD_SECTION_ALIGN,
@@ -775,14 +893,14 @@ mod tests {
 
     #[test]
     fn an_empty_table_builds_no_plan() {
-        assert!(GpuMotionPlan::build(&MotionTable::default(), Instant::now()).is_none());
+        assert!(GpuMotionPlan::build(&MotionTable::default(), Instant::now(), &[]).is_none());
     }
 
     #[test]
     fn the_cpu_reference_curve_matches_the_table_endpoints() {
         let start = Instant::now();
         let table = MotionTable::new(vec![translate_track(7, start)], 2);
-        let plan = GpuMotionPlan::build(&table, start).expect("plan");
+        let plan = GpuMotionPlan::build(&table, start, &[]).expect("plan");
         let track = plan.tracks()[0];
         assert_eq!(super::sample_pair(&track, track.start_ns), [0.0, 10.0]);
         assert_eq!(

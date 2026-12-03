@@ -29,6 +29,12 @@ pub(crate) enum MotionBinding {
     Scale {
         slot: u32,
     },
+    LayerTranslate {
+        slot: u32,
+    },
+    LayerScale {
+        slot: u32,
+    },
 }
 
 impl MotionBinding {
@@ -36,7 +42,11 @@ impl MotionBinding {
     pub(crate) fn effect(&self) -> Option<u32> {
         match self {
             Self::Alpha { effect, .. } => Some(*effect),
-            Self::LayerAlpha { .. } | Self::Translate { .. } | Self::Scale { .. } => None,
+            Self::LayerAlpha { .. }
+            | Self::Translate { .. }
+            | Self::Scale { .. }
+            | Self::LayerTranslate { .. }
+            | Self::LayerScale { .. } => None,
         }
     }
 }
@@ -204,16 +214,20 @@ impl MotionTable {
                         evaluation.alpha_factor.push((*slot, factor));
                     }
                 }
-                (MotionBinding::Translate { slot }, MotionSample::DevicePair(value)) => {
+                (MotionBinding::Translate { slot }, MotionSample::DevicePair(value))
+                | (MotionBinding::LayerTranslate { slot }, MotionSample::DevicePair(value)) => {
                     evaluation.translates.push((*slot, value));
                 }
-                (MotionBinding::Scale { slot }, MotionSample::Scalar(value)) => {
+                (MotionBinding::Scale { slot }, MotionSample::Scalar(value))
+                | (MotionBinding::LayerScale { slot }, MotionSample::Scalar(value)) => {
                     evaluation.scales.push((*slot, value));
                 }
                 (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
                 | (MotionBinding::LayerAlpha { .. }, MotionSample::DevicePair(_))
                 | (MotionBinding::Translate { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_)) => {}
+                | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::LayerTranslate { .. }, MotionSample::Scalar(_))
+                | (MotionBinding::LayerScale { .. }, MotionSample::DevicePair(_)) => {}
             }
             evaluation.active |= active;
         }

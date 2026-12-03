@@ -3086,8 +3086,9 @@ mod tests {
                 "report_entries",
                 "report_header",
                 "motion_layer_alpha",
+                "motion_layer_transform",
             ],
-            "Vulkan compute 的 10 个 storage buffer 必须按 motion_gpu.rs 的 binding 0..9 顺序"
+            "Vulkan compute 的 11 个 storage buffer 必须按 motion_gpu.rs 的 binding 0..10 顺序"
         );
     }
 

@@ -385,6 +385,7 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 | report entries（32 B 步进，UAV） | `u2` | `[[buffer(7)]]` | binding 7，std430 `writeonly buffer` |
 | report header（UAV） | `u3` | `[[buffer(8)]]` | binding 8，std430 `writeonly buffer` |
 | layer α 表（16 B 步进，UAV；`(α, _, _, _)`，索引 0 = 恒等） | `u4` | `[[buffer(10)]]` | binding 9，std430 `writeonly buffer` |
+| layer 变换表（16 B 步进，UAV；`(tx, ty, sx, sy)`，索引 0 = 恒等；C1c） | `u5` | `[[buffer(11)]]` | binding 10，std430 `writeonly buffer` |
 | 帧常量（`now/generation/seq/count/layer_slot_count`，64 B） | root constants `b0`（16 DWORD） | `constant MotionRoot& [[buffer(9)]]` | push constants `[0, 64)` |
 
 * 时间以 `u64` 纳秒上传；D3D12 用 fp64 拆分秒/余数（`motion_seconds`），Metal 没有 fp64，用
@@ -404,6 +405,14 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
   （`MotionBinding::LayerAlpha::local`），倍率与 CPU 权威的 `effect.local = 样式基础 α × 通道 α` 同口径。
   `kind = 3` 的 α 轨道同时按 `alpha_pairs`（只带 `KYTRIX_MOTION_ALPHA_WEIGHT`）缩放层子树在 α 表的
   累乘分量，供「层 pass 关闭 ⇒ 逐图元 α 回退」路径使用；层 pass 打开时内容读 `α_content`，不受影响。
+* layer 变换表（C1c）：`kind = 4`（`KYTRIX_MOTION_KIND_LAYER_TRANSFORM`）的轨道按 `channel`
+  （`track.channel`：0 = translate，1 = scale）更新层变换表；`track.from.w` / `track.to.w` 携带该层的
+  复合偏移 `(pivot_device − shift)`，写表公式为
+  `tx = offset.x × (1 − sx) + t.x`、`ty = offset.y × (1 − sy) + t.y`（`t` = 逐帧 `round` 的平移，`s` = 逐帧缩放；
+  translate 轨道的 `s` 与 scale 轨道的 `t` 取 `base_palette[slot]`）。同一槽位的 translate + scale 两条轨道在
+  单线程 compute 内合并后只写一次；表槽位先用 `track.slot` 的调色板基值兜底，索引 0 每帧写恒等。
+  层合成 VS 只在 `alpha_slot.y > 0` 时读表，因此无交棒帧不依赖该表内容；`kind = 4` 的报告 entry 把
+  `pad0` 写成 `channel`，CPU 端据此把值归入 `translates` / `scales`（catch-up/done 与既有交棒链路同口径）。
 * Metal 产物是 `motion.metallib`（`build.rs` 的 `METAL_LIBS`），入口 `cs_main`；compute PSO 从该
   metallib 加载，`cs_main` 也写 α 表，因此同一帧的 `palette_alpha` 读到的是求值后的 α。
 * Vulkan 产物是 `motion.cs.spv`（`build.rs` 的 `VULKAN_ENTRIES`），入口 `main`；compute 与图形
@@ -542,8 +551,9 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 
 | 逻辑资源 | D3D12 | 说明 |
 |---|---|---|
-| `layer`（96 B） | root constants `b1`（24 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 组动画平移 + 合成缩放（§3.3.4 契约③）；`alpha_slot`（第 21 word）（`float4`/`vec4`，`.x` = 槽位，`.yzw` 保留恒 0）是 layer α 表槽位（0 = 无动画，恒等） |
+| `layer`（96 B） | root constants `b1`（24 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 组动画平移 + 合成缩放（§3.3.4 契约③）；`alpha_slot`（第 21 word）（`float4`/`vec4`，`.x` = layer α 表槽位，`.y` = layer 变换表槽位（C1c 复用，0 = 无动画），`.zw` 保留恒 0） |
 | layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k） | SRV `t10`（B5） | 组 α 动画的唯一施加点：合成 PS 输出 `α = layer.params.x × layer_alpha[alpha_slot.x].x`（`alpha_slot.x == 0` 时不读表，恒 1） |
+| layer 变换表（16 B 步进，`(tx, ty, sx, sy)`，索引 0 = 恒等；C1c） | SRV `t11`（root parameter 7） | 组 translate/scale 交棒的唯一施加点：`alpha_slot.y > 0` 时 VS 用 `layer_transform_table[alpha_slot.y]` 替代根常量 `transform`（否则用 `transform`）；索引 = 调色板 transform 槽位，表由 GPU compute 每帧重写（见 GPU 动画求值 §`kind = 4`） |
 | layer target（BGRA8 sRGB，1 层） | SRV `t8`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t8)` |
 | 投影 | root constants `b0`（既有 28 DWORD） | 只读 `frame.viewport`，`to_ndc` 与 uber-quad 同一份数学 |
 
@@ -552,6 +562,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 * **α 只乘一次**：`out = apply_gamma(texel * (layer.params.x × layer_alpha[alpha_slot.x].x))`；层内容在层 pass 里已按组内 α 预乘，合成 quad 不再施加层内或逐 chunk 的量。组 opacity 动画只写 layer α 表（B5），`params.x` 仍是交棒时烘焙的合成 α。
 * **采样不乘 `color0`、不做圆角几何**：圆角 AA 由 `ClipPalette` 的单条 `ClipItem`（`layer.clip`）在合成 PS 施加**一次**；`clip_kind = 0` 无裁剪 / `1` 矩形 / `2` 圆角（`aa_coverage(sd_rounded_rect)`），层组自身的 clip 只在这里出现。
 * **transform 只施加一次**：顶点 = `lerp(rect.xy, rect.zw, corner) × transform.zw + transform.xy`。`sx/sy` 是层组合成缩放（`TransformPalette[layer.transform]` 的缩放分量，§3.2.4「scale 的唯一施加点」），**层 target 分辨率与桶与 scale 无关**；`tx/ty` = 枢轴补偿 `(pivot_device − shift) × (1 − sx)` + `TransformPalette[layer.transform]` 的平移分量（组 translate 的设备像素整数值；`shift` = 该层 target 在父 target 内的设备原点，根层为 0）。pivot 来自层组的布局原点 / 弹层枢轴 / 弹层×动画缩放按仿射复合后的等效枢轴（`pivot = residual / (1 − sx·sy)`），**由 `Palettes` 在 CPU 侧算好**。`sx == sy == 1` 且平移分量为 0 时 `tx == ty == 0`，合成顶点与未缩放路径逐字节一致；**组 translate 与 scale 各只施加一次**（内容不烘焙，层 target 只随内容 bounds 换桶）。
+* **层变换表（C1c）是根常量 `transform` 的唯一替代源**：`alpha_slot.y == 0` 时不读表、VS 用根常量；`alpha_slot.y > 0` 时 VS 用表的 `(tx, ty, sx, sy)`（同一公式、同一顺序：`lerp(rect.xy, rect.zw, corner) × zw + xy`），**VS/PS 对 `alpha_slot` 的解析一致**：VS 只读 `.y`（变换槽位），PS 只读 `.x`（α 槽位），两分量互不干扰。表内容由 GPU compute 用 `offset × (1 − sx) + transform` 写入，`offset` = `(pivot_device − shift)`（与 CPU `layer_composite_words` 的枢轴补偿同口径），所以 GPU 帧与 CPU 权威帧逐位等价；`alpha_slot.y` 由 `LayerOp::transform_slot()`（交棒标记 ∩ 调色板 transform 槽位）编码。
 * 层 target 的物理尺寸 = `ceil(bucket × dpr)`，设备原点 = `floor(bucket_origin × dpr)`；`bucket` 是**层组绝对设备 bounds** 的 64 px 逻辑桶，目的矩形直接等于该物理区（1:1 采样，无额外缩放）；缩放只进顶点，采样率不变。
 
 `layer` 逻辑块在另外两端的位置（P6a 起三端同语义，只有绑定位置不同）：
@@ -560,6 +571,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 |---|---|---|
 | `layer`（96 B） | `constant LayerUniform& layer [[buffer(5)]]`（vs + ps，`setVertexBytes`/`setFragmentBytes`） | push constant `LayerPush` = `FrameUniform` 32 B + `LayerUniform` 96 B = **128 B**（`VkPushConstantRange.size = 128` = Vulkan 保证的 `maxPushConstantsSize` 下限） |
 | layer α 表（16 B 步进，索引 0 = 恒等） | `device const float4* layer_alpha [[buffer(6)]]`（ps） | set 1 binding 9，std430 `readonly buffer`（ps；set 1 = 主帧描述符集） |
+| layer 变换表（16 B 步进，索引 0 = 恒等） | `device const float4* layer_transform_table [[buffer(11)]]`（vs） | set 1 binding 10，std430 `readonly buffer`（vs；set 1 = 主帧描述符集，与 compute 的 set 0 binding 10 同一逻辑资源） |
 | layer target（BGRA8 sRGB，1 层） | `texture2d<float> layer_target [[texture(3)]]` + `atlas_sampler [[sampler(0)]]` | `set = 0, binding = 7` 的 `sampler2D layer_target`（每 target 一个 descriptor set，随 target 重建更新；合成后必须重绑主 set 0） |
 | 投影 | 复用 `constant RootUniform& root [[buffer(2)]]` 的 `root.frame`（`to_ndc` 与 uber-quad 同一份数学） | `LayerPush.frame`（`KYTRIX_LAYER_PUSH` 分支的 `to_ndc`） |
 

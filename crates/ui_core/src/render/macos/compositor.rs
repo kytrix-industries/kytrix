@@ -542,15 +542,12 @@ impl GpuRenderer {
                 let base_alpha_count = payload
                     .palette()
                     .map_or(0, |palette| palette.alpha_table_len());
-                let layer_slots = payload
-                    .layers()
-                    .map_or(0, |layers| {
-                        layers
-                            .iter()
-                            .map(|layer| layer.alpha_slot())
-                            .max()
-                            .unwrap_or(0)
-                    })
+                let layers: &[LayerOp] = payload.layers().map_or(&[], |layers| layers.as_ref());
+                let layer_slots = layers
+                    .iter()
+                    .map(|layer| layer.alpha_slot())
+                    .max()
+                    .unwrap_or(0)
                     .saturating_add(1);
                 let inputs = MotionInputs {
                     data: motion,
@@ -559,6 +556,8 @@ impl GpuRenderer {
                     base_alpha,
                     base_alpha_count,
                     layer_slots,
+                    layers,
+                    scale: self.scale,
                     palette_epoch: payload.palette().map(|palette| palette.epoch()),
                 };
                 Some(self.motion.prepare(
@@ -640,14 +639,21 @@ impl GpuRenderer {
             let instances = self.upload.slot(slot.index).instances.clone();
             let solid_bytes = self.mirror.instances().bytes();
             let run_bytes = self.mirror.runs().bytes();
-            let (palette_buffer, alpha_buffer, layer_alpha_buffer) = match &motion_binding {
-                Some(binding) => (&*binding.palette, &*binding.alpha, &*binding.layer_alpha),
-                None => (
-                    self.upload.slot(slot.index).palette(),
-                    self.upload.slot(slot.index).alpha(),
-                    self.upload.slot(slot.index).alpha(),
-                ),
-            };
+            let (palette_buffer, alpha_buffer, layer_alpha_buffer, layer_transform_buffer) =
+                match &motion_binding {
+                    Some(binding) => (
+                        &*binding.palette,
+                        &*binding.alpha,
+                        &*binding.layer_alpha,
+                        &*binding.layer_transform,
+                    ),
+                    None => (
+                        self.upload.slot(slot.index).palette(),
+                        self.upload.slot(slot.index).alpha(),
+                        self.upload.slot(slot.index).alpha(),
+                        self.upload.slot(slot.index).alpha(),
+                    ),
+                };
             let bindings = PassBindings {
                 pipeline: self
                     .pipeline
@@ -657,6 +663,7 @@ impl GpuRenderer {
                 palette: palette_buffer,
                 alpha: alpha_buffer,
                 layer_alpha: layer_alpha_buffer,
+                layer_transform: layer_transform_buffer,
                 atlas: &self.atlas,
                 sampler: self.core.sampler(),
             };
@@ -885,6 +892,7 @@ struct PassBindings<'a> {
     palette: &'a ProtocolObject<dyn MTLBuffer>,
     alpha: &'a ProtocolObject<dyn MTLBuffer>,
     layer_alpha: &'a ProtocolObject<dyn MTLBuffer>,
+    layer_transform: &'a ProtocolObject<dyn MTLBuffer>,
     atlas: &'a AtlasTextures,
     sampler: &'a ProtocolObject<dyn objc2_metal::MTLSamplerState>,
 }
@@ -914,6 +922,7 @@ fn bind(
         encoder.setVertexBuffer_offset_atIndex(Some(bindings.palette), 0, 5);
         encoder.setVertexBuffer_offset_atIndex(Some(bindings.alpha), 0, 9);
         encoder.setFragmentBuffer_offset_atIndex(Some(bindings.alpha), 0, 9);
+        encoder.setVertexBuffer_offset_atIndex(Some(bindings.layer_transform), 0, 11);
         encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::Glyph)), 0);
         encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::Image)), 1);
         encoder.setFragmentTexture_atIndex(Some(bindings.atlas.texture(AtlasKind::ColorGlyph)), 2);
@@ -1953,6 +1962,7 @@ fn composite_layer(
             5,
         );
         encoder.setFragmentBuffer_offset_atIndex(Some(bindings.layer_alpha), 0, 6);
+        encoder.setVertexBuffer_offset_atIndex(Some(bindings.layer_transform), 0, 11);
         encoder.setFragmentTexture_atIndex(Some(texture), 3);
         encoder.setFragmentSamplerState_atIndex(Some(bindings.sampler), 0);
         encoder.setScissorRect(scissor_rect(scissor));

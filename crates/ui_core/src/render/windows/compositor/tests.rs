@@ -1679,6 +1679,7 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
         composite: alpha,
         alpha_animated: false,
+        transform_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -1821,6 +1822,7 @@ fn render_layer_composite(
                     (layer_size[0], layer_size[1]),
                     renderer.upload.slot(slot.index).alpha_gpu_va(),
                     renderer.upload.slot(slot.index).alpha_gpu_va(),
+                    renderer.upload.slot(slot.index).alpha_gpu_va(),
                 );
                 unsafe { list.RSSetScissorRects(&[layer_scissor]) };
                 draw_ops(
@@ -1861,6 +1863,7 @@ fn render_layer_composite(
             slot.index,
             root,
             (width, height),
+            renderer.upload.slot(slot.index).alpha_gpu_va(),
             renderer.upload.slot(slot.index).alpha_gpu_va(),
             renderer.upload.slot(slot.index).alpha_gpu_va(),
         );
@@ -2061,6 +2064,7 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         target: LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
         composite: 0.5,
         alpha_animated: false,
+        transform_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2170,6 +2174,7 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             (width, height),
             renderer.upload.slot(slot.index).alpha_gpu_va(),
             renderer.upload.slot(slot.index).alpha_gpu_va(),
+            renderer.upload.slot(slot.index).alpha_gpu_va(),
         );
         unsafe { list.RSSetScissorRects(&[scissor]) };
         let draws = draw_root_composite(
@@ -2249,6 +2254,7 @@ fn production_layer(
         target,
         composite: alpha,
         alpha_animated: false,
+        transform_animated: false,
         depth: 0,
         nested: 0,
         parent: 0,
@@ -2751,6 +2757,7 @@ fn nested_layer(
         target,
         composite,
         alpha_animated: false,
+        transform_animated: false,
         depth,
         nested: 0,
         parent,
@@ -5426,5 +5433,330 @@ fn nested_parent_child_layer_opacity_animations_composite_through_the_gpu_layer_
         71,
         1,
         "子层 = 父 0.375 × 子 0.75（组 α 每层只合成一次）",
+    );
+}
+
+fn pixel_diff(
+    left: &[u8],
+    right: &[u8],
+    width: u32,
+) -> (usize, Option<(u32, u32, [u8; 4], [u8; 4])>) {
+    let mut differing = 0usize;
+    let mut first = None;
+    let (left_px, _) = left.as_chunks::<4>();
+    let (right_px, _) = right.as_chunks::<4>();
+    for (index, (a, b)) in left_px.iter().zip(right_px.iter()).enumerate() {
+        if a == b {
+            continue;
+        }
+        differing += 1;
+        if first.is_none() {
+            first = Some(((index as u32) % width, (index as u32) / width, *a, *b));
+        }
+    }
+    (differing, first)
+}
+
+fn layer_transform_palette(
+    base: LogicalPoint,
+    scale: f32,
+) -> (std::sync::Arc<Palettes>, EffectId, TransformId, u32) {
+    use crate::render::chain::{
+        ChainOwn, ChainStore, Channel, ClipNode, EFFECT_FLAG_LAYER_PASS, EffectNode, TransformNode,
+        translate_slot,
+    };
+    let bounds = layer_rect(0.0, 0.0, 64.0, 64.0);
+    let mut chains = ChainStore::new();
+    let parent = chains.alloc_effect(EffectNode::new(EffectId::NONE, 1.0, 0));
+    let effect = chains.alloc_effect(EffectNode::new(parent, 1.0, EFFECT_FLAG_LAYER_PASS));
+    let chain = chains.extend_chain(
+        ChainId::NONE,
+        ChainOwn {
+            effect: Some(effect),
+            transform: Some(TransformNode {
+                parent: TransformId::NONE,
+                translate: base,
+                scale,
+                base: LogicalPoint::ZERO,
+            }),
+            clip: Some(ClipNode {
+                parent: ClipId::NONE,
+                rect: crate::math::LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+                corner_radius: [0.0; 4],
+                flags: 0,
+            }),
+            ..ChainOwn::default()
+        },
+    );
+    let value = *chains.chain_value(chain).expect("chain");
+    chains.set_effect_layer(
+        effect,
+        Channel::Layer,
+        EFFECT_FLAG_LAYER_PASS,
+        LayerTarget::bucket(bounds, DevicePixelRatio::ONE),
+    );
+    chains.rebuild_palettes(DevicePixelRatio::ONE);
+    let palette = chains.palette_payload();
+    let slot = translate_slot(value.transform.index()).expect("layer transform slot");
+    (palette, chains.chain_effect(chain), value.transform, slot)
+}
+
+fn layer_transform_op(chunks: &[crate::paint::scene::ChunkId], transform: TransformId) -> LayerOp {
+    let mut op = layer_op_for(chunks);
+    op.transform = transform;
+    op.pivot = [32.0, 32.0];
+    op.alpha_animated = false;
+    op
+}
+
+#[test]
+fn a_layer_group_translate_animation_composites_through_the_gpu_layer_transform_table() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let (scene, chunks) = layered_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let (palette, effect, transform, slot) =
+        layer_transform_palette(LogicalPoint::new(px(0.0), px(0.0)), 1.0);
+    let mut animated = layer_transform_op(&chunks, transform);
+    animated.effect = effect;
+    animated.transform_animated = true;
+    let mut authority = animated.clone();
+    authority.transform_animated = false;
+    let start = std::time::Instant::now();
+    let table = std::sync::Arc::new(crate::render::motion::MotionTable::new(
+        vec![crate::render::motion::MotionTrack {
+            binding: crate::render::motion::MotionBinding::LayerTranslate { slot },
+            value: crate::render::motion::MotionValue::DevicePair {
+                from: [0.0, 0.0],
+                to: [16.0, 0.0],
+            },
+            start,
+            duration: std::time::Duration::from_millis(400),
+            easing: crate::interaction::Easing::Linear,
+        }],
+        31,
+    ));
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 31,
+        seq: 7,
+        now: start + std::time::Duration::from_millis(200),
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(
+            buffer,
+            Some(std::sync::Arc::clone(&palette)),
+            Some(std::sync::Arc::from(vec![animated].as_slice())),
+            motion,
+        )
+        .expect("layer transform motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.translate_for(slot), Some([8.0, 0.0]), "半程曲线值");
+    assert!(!report.done, "半程不得报告完成");
+    assert_eq!(
+        renderer.motion_counters(),
+        (1, 1),
+        "一帧一次 dispatch + 一次回读"
+    );
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.translates.push((slot, [8.0, 0.0]));
+    let patched = palette
+        .with_motion(&evaluation, 77)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(
+            buffer,
+            Some(patched),
+            Some(std::sync::Arc::from(vec![authority].as_slice())),
+        )
+        .expect("authority snapshot");
+    let (differing, first) = pixel_diff(&image.rgba8, &reference.rgba8, 64);
+    assert_eq!(
+        differing, 0,
+        "层组 translate 动画的 GPU 层变换表与 CPU 权威合成必须 0 diff：首差 {first:?}"
+    );
+    let moved = pixel(&image, 64, 12, 4);
+    assert!(
+        (185..=190).contains(&moved[0]) && (127..=128).contains(&moved[3]),
+        "内容必须随组平移移到视觉位置（层合成 α = 0.5），实际 {moved:?}"
+    );
+    assert_eq!(
+        pixel(&image, 64, 4, 4),
+        [0, 0, 0, 0],
+        "旧位置必须是背景（内容真的移开了）"
+    );
+}
+
+#[test]
+fn a_layer_group_scale_animation_composites_through_the_gpu_layer_transform_table() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let (scene, chunks) = layered_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let (palette, effect, transform, slot) =
+        layer_transform_palette(LogicalPoint::new(px(0.0), px(0.0)), 1.0);
+    let mut animated = layer_transform_op(&chunks, transform);
+    animated.effect = effect;
+    animated.transform_animated = true;
+    let mut authority = animated.clone();
+    authority.transform_animated = false;
+    let start = std::time::Instant::now();
+    let table = std::sync::Arc::new(crate::render::motion::MotionTable::new(
+        vec![crate::render::motion::MotionTrack {
+            binding: crate::render::motion::MotionBinding::LayerScale { slot },
+            value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+            start,
+            duration: std::time::Duration::from_millis(400),
+            easing: crate::interaction::Easing::Linear,
+        }],
+        32,
+    ));
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 32,
+        seq: 8,
+        now: start + std::time::Duration::from_millis(200),
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(
+            buffer,
+            Some(std::sync::Arc::clone(&palette)),
+            Some(std::sync::Arc::from(vec![animated].as_slice())),
+            motion,
+        )
+        .expect("layer scale motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(report.scale_for(slot), Some(1.5), "半程曲线值");
+    assert!(!report.done, "半程不得报告完成");
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.scales.push((slot, 1.5));
+    let patched = palette
+        .with_motion(&evaluation, 78)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(
+            buffer,
+            Some(patched),
+            Some(std::sync::Arc::from(vec![authority].as_slice())),
+        )
+        .expect("authority snapshot");
+    let (differing, first) = pixel_diff(&image.rgba8, &reference.rgba8, 64);
+    assert_eq!(
+        differing, 0,
+        "层组 scale 动画的 GPU 层变换表与 CPU 权威合成必须 0 diff：首差 {first:?}"
+    );
+    let moved = pixel(&image, 64, 14, 14);
+    assert!(
+        (185..=190).contains(&moved[0]) && (127..=128).contains(&moved[3]),
+        "内容必须围绕枢轴 [32,32] 放大到视觉位置（层合成 α = 0.5），实际 {moved:?}"
+    );
+    let dilated = pixel(&image, 64, 55, 55);
+    assert!(
+        (185..=190).contains(&dilated[0]) && (127..=128).contains(&dilated[3]),
+        "枢轴外的内容必须被放大覆盖到（原尺寸下 (55,55) 是背景），实际 {dilated:?}"
+    );
+}
+
+#[test]
+fn a_layer_alpha_and_transform_animation_combine_through_the_gpu_tables() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let (scene, chunks) = layered_overlap_scene();
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encode_layer_content(&mut encoder, &scene);
+    let (palette, effect, transform, slot) =
+        layer_transform_palette(LogicalPoint::new(px(0.0), px(0.0)), 1.0);
+    let mut animated = layer_transform_op(&chunks, transform);
+    animated.effect = effect;
+    animated.alpha_animated = true;
+    animated.transform_animated = true;
+    let alpha_slot = layer_slot(&animated);
+    let mut authority = animated.clone();
+    authority.alpha_animated = false;
+    authority.transform_animated = false;
+    authority.composite = 0.375;
+    let start = std::time::Instant::now();
+    let table = std::sync::Arc::new(crate::render::motion::MotionTable::new(
+        vec![
+            crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding::LayerAlpha {
+                    layer_slot: alpha_slot,
+                    alpha: std::sync::Arc::from([authority.effect.index()]),
+                    local: 0.5,
+                },
+                value: crate::render::motion::MotionValue::Scalar {
+                    from: 0.5,
+                    to: 0.25,
+                },
+                start,
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
+            crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding::LayerScale { slot },
+                value: crate::render::motion::MotionValue::Scalar { from: 1.0, to: 2.0 },
+                start,
+                duration: std::time::Duration::from_millis(400),
+                easing: crate::interaction::Easing::Linear,
+            },
+        ],
+        33,
+    ));
+    let motion = std::sync::Arc::new(crate::render::motion_gpu::MotionFrameData {
+        window: crate::window::WindowId::from_raw(1),
+        table,
+        generation: 33,
+        seq: 9,
+        now: start + std::time::Duration::from_millis(200),
+        time_base: start,
+    });
+    let image = renderer
+        .render_motion_snapshot(
+            buffer,
+            Some(std::sync::Arc::clone(&palette)),
+            Some(std::sync::Arc::from(vec![animated].as_slice())),
+            motion,
+        )
+        .expect("layer alpha+transform motion snapshot");
+    let report = renderer.take_motion_report().expect("motion report");
+    assert_eq!(
+        report.layer_value_for(alpha_slot),
+        Some(0.375),
+        "半程 α 曲线值"
+    );
+    assert_eq!(report.scale_for(slot), Some(1.5), "半程 scale 曲线值");
+    let mut evaluation = crate::render::motion::MotionEvaluation::default();
+    evaluation.scales.push((slot, 1.5));
+    let patched = palette
+        .with_motion(&evaluation, 79)
+        .expect("patched palette");
+    let reference = renderer
+        .render_snapshot(
+            buffer,
+            Some(patched),
+            Some(std::sync::Arc::from(vec![authority].as_slice())),
+        )
+        .expect("authority snapshot");
+    let (differing, first) = pixel_diff(&image.rgba8, &reference.rgba8, 64);
+    assert_eq!(
+        differing, 0,
+        "LayerTransform + LayerAlpha 组合的 GPU 双表与 CPU 权威必须 0 diff：首差 {first:?}"
+    );
+    let overlap = pixel(&image, 64, 24, 24);
+    assert!(
+        (90..=100).contains(&overlap[3]),
+        "组 α 只合成一次：0.5 × 0.75 = 0.375，实际 {overlap:?}"
     );
 }
