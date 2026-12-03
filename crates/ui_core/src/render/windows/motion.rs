@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(feature = "perf-probe")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::{
     Direct3D12::*,
@@ -28,6 +30,30 @@ const ALPHA_BYTES: u64 = 16;
 
 const MOTION_REPORT_CAPACITY_MIN: usize = 64;
 
+#[cfg(feature = "perf-probe")]
+static PIPELINE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "perf-probe")]
+static PIPELINE_READBACKS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "perf-probe")]
+pub(crate) fn pipeline_counters() -> (u64, u64) {
+    (
+        PIPELINE_DISPATCHES.load(Ordering::Acquire),
+        PIPELINE_READBACKS.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(feature = "perf-probe")]
+fn note_pipeline_dispatch() {
+    PIPELINE_DISPATCHES.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(feature = "perf-probe")]
+fn note_pipeline_readback() {
+    PIPELINE_READBACKS.fetch_add(1, Ordering::AcqRel);
+}
+
 const SRV_STATES: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
 );
@@ -54,7 +80,9 @@ pub(crate) struct MotionBinding {
 pub(crate) struct MotionPipeline {
     slots: Vec<MotionSlot>,
     cached_plan: Option<(u64, u64, Arc<GpuMotionPlan>)>,
+    #[cfg(test)]
     dispatches: u64,
+    #[cfg(test)]
     readbacks: u64,
 }
 
@@ -119,7 +147,9 @@ impl MotionPipeline {
                 .map(|_| MotionSlot::new())
                 .collect(),
             cached_plan: None,
+            #[cfg(test)]
             dispatches: 0,
+            #[cfg(test)]
             readbacks: 0,
         }
     }
@@ -444,7 +474,12 @@ impl MotionPipeline {
             );
             layer_transform.state = SRV_STATES;
             target.pending_report = true;
-            self.dispatches = self.dispatches.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.dispatches = self.dispatches.saturating_add(1);
+            }
+            #[cfg(feature = "perf-probe")]
+            note_pipeline_dispatch();
             Ok(MotionBinding {
                 palette: palette.resource.clone(),
                 alpha_va: alpha.resource.GetGPUVirtualAddress(),
@@ -469,7 +504,12 @@ impl MotionPipeline {
         let report = GpuMotionReport::decode(bytes);
         unsafe { readback.Unmap(0, None) };
         if report.is_some() {
-            self.readbacks = self.readbacks.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.readbacks = self.readbacks.saturating_add(1);
+            }
+            #[cfg(feature = "perf-probe")]
+            note_pipeline_readback();
         }
         report
     }

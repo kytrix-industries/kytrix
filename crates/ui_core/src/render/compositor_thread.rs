@@ -503,6 +503,16 @@ impl CompositorHandle {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    #[cfg(all(windows, feature = "perf-probe"))]
+    pub(crate) fn motion_counters(&self) -> (u64, u64) {
+        let counters = self
+            .shared
+            .counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (counters.motion_frames, counters.motion_cpu_evaluations)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_running(&self) -> bool {
         self.shared.running.load(Ordering::Acquire)

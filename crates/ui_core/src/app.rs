@@ -393,6 +393,18 @@ impl Application {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "perf-probe"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionProbeReport {
+    pub motion_frames: u64,
+    pub cpu_evaluations: u64,
+    pub dispatches: u64,
+    pub readbacks: u64,
+    pub report_present: bool,
+    pub report_done: bool,
+    pub report_generation: u64,
+}
+
 impl App {
     #[must_use]
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
@@ -1986,6 +1998,24 @@ impl App {
     #[must_use]
     pub fn window_gpu_budget_report(&self) -> crate::window::resources::WindowGpuBudgetReport {
         window_set::window_gpu_budget_report(self)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "perf-probe"))]
+    #[must_use]
+    pub fn motion_probe(&self, window: WindowId) -> MotionProbeReport {
+        let (motion_frames, cpu_evaluations) =
+            crate::render::compositor_thread::compositor().motion_counters();
+        let (dispatches, readbacks) = crate::render::windows::motion::pipeline_counters();
+        let report = crate::render::compositor_thread::compositor().motion_report(window);
+        MotionProbeReport {
+            motion_frames,
+            cpu_evaluations,
+            dispatches,
+            readbacks,
+            report_present: report.is_some(),
+            report_done: report.as_ref().is_some_and(|report| report.done),
+            report_generation: report.map_or(0, |report| report.generation),
+        }
     }
 
     pub fn frame_tick(
