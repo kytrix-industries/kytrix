@@ -526,6 +526,7 @@ pub fn describe_error(error: &SnapshotError) -> String {
     match error {
         SnapshotError::NoRenderer => String::from("no renderer in this build"),
         SnapshotError::Gpu { detail } => format!("gpu: {detail}"),
+        SnapshotError::Frame { detail } => format!("frame: {detail}"),
     }
 }
 

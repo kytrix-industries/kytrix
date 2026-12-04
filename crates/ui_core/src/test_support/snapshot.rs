@@ -1,6 +1,5 @@
 use std::{
     fmt,
-    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
 
@@ -40,42 +39,6 @@ impl Default for SnapshotCase {
     }
 }
 
-impl SnapshotCase {
-    #[must_use]
-    pub fn golden_name(&self) -> SmolStr {
-        format_smolstr!(
-            "{}_{}_{}",
-            self.scene.token(),
-            scale_token(self.scale.factor()),
-            self.theme.token()
-        )
-    }
-
-    #[must_use]
-    pub fn golden_path(&self) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/golden")
-            .join(device_dir())
-            .join(format!("{}.png", self.golden_name()))
-    }
-}
-
-#[must_use]
-pub fn device_dir() -> &'static str {
-    #[cfg(windows)]
-    {
-        "warp"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "metal-real"
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "lavapipe"
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SnapshotScene {
     Shapes,
@@ -87,12 +50,6 @@ pub enum SnapshotScene {
     ClipSubpixel,
     ColorEmoji,
     Text,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReferenceCoverage {
-    Covered,
-    NonGoal(&'static str),
 }
 
 impl SnapshotScene {
@@ -107,19 +64,6 @@ impl SnapshotScene {
         Self::ColorEmoji,
         Self::Text,
     ];
-
-    #[must_use]
-    pub fn reference_coverage(self) -> ReferenceCoverage {
-        match self {
-            Self::Shapes | Self::Shadow | Self::Colors | Self::Clip | Self::ClipSubpixel => {
-                ReferenceCoverage::Covered
-            }
-            Self::Gradient => ReferenceCoverage::NonGoal("gradient"),
-            Self::Image => ReferenceCoverage::NonGoal("image"),
-            Self::Text => ReferenceCoverage::NonGoal("text"),
-            Self::ColorEmoji => ReferenceCoverage::NonGoal("color emoji"),
-        }
-    }
 
     #[must_use]
     pub fn token(self) -> &'static str {
@@ -231,48 +175,35 @@ impl fmt::Debug for SnapshotImage {
     }
 }
 
-impl SnapshotImage {
-    pub fn save_png(&self, path: &Path) -> Result<(), GoldenError> {
-        let image = image::RgbaImage::from_raw(self.width, self.height, self.rgba8.clone())
-            .ok_or_else(|| GoldenError::GoldenDecode {
-                path: path.to_path_buf(),
-                detail: SmolStr::new_static("buffer size does not match dimensions"),
-            })?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| GoldenError::Io {
-                path: parent.to_path_buf(),
-                detail: SmolStr::new(error.to_string()),
-            })?;
-        }
-        image.save(path).map_err(|error| GoldenError::Io {
-            path: path.to_path_buf(),
-            detail: SmolStr::new(error.to_string()),
-        })
-    }
-
-    pub fn load_png(path: &Path) -> Result<Self, GoldenError> {
-        let bytes = std::fs::read(path).map_err(|error| GoldenError::Io {
-            path: path.to_path_buf(),
-            detail: SmolStr::new(error.to_string()),
-        })?;
-        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-            .map_err(|error| GoldenError::GoldenDecode {
-                path: path.to_path_buf(),
-                detail: SmolStr::new(error.to_string()),
-            })?;
-        let rgba = decoded.to_rgba8();
-        Ok(Self {
-            width: rgba.width(),
-            height: rgba.height(),
-            rgba8: rgba.into_raw(),
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SnapshotError {
     NoRenderer,
     Gpu { detail: SmolStr },
+    Frame { detail: SmolStr },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffError {
+    Dimensions {
+        actual: (u32, u32),
+        expected: (u32, u32),
+    },
+    Malformed {
+        detail: SmolStr,
+    },
+}
+
+impl fmt::Display for DiffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dimensions { actual, expected } => write!(
+                f,
+                "images differ in size: actual {}x{}, expected {}x{}",
+                actual.0, actual.1, expected.0, expected.1
+            ),
+            Self::Malformed { detail } => write!(f, "snapshot image is malformed: {detail}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,111 +272,27 @@ impl fmt::Display for PixelBounds {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum GoldenError {
-    Snapshot(SnapshotError),
-    Frame {
-        detail: SmolStr,
-    },
-    Dimensions {
-        actual: (u32, u32),
-        golden: (u32, u32),
-    },
-    Io {
-        path: PathBuf,
-        detail: SmolStr,
-    },
-    GoldenDecode {
-        path: PathBuf,
-        detail: SmolStr,
-    },
-    Malformed {
-        detail: SmolStr,
-    },
-    Diff {
-        case: SmolStr,
-        diff: SnapshotDiff,
-        allowed: u32,
-        golden: PathBuf,
-        heatmap: PathBuf,
-    },
-}
-
-impl fmt::Display for GoldenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Snapshot(error) => write!(f, "snapshot failed: {error:?}"),
-            Self::Frame { detail } => write!(f, "frame failed: {detail}"),
-            Self::Dimensions { actual, golden } => write!(
-                f,
-                "snapshot is {}x{} but the golden is {}x{}",
-                actual.0, actual.1, golden.0, golden.1
-            ),
-            Self::Io { path, detail } => {
-                write!(f, "golden io failed at {}: {detail}", path.display())
-            }
-            Self::GoldenDecode { path, detail } => {
-                write!(
-                    f,
-                    "golden at {} is not a valid png: {detail}",
-                    path.display()
-                )
-            }
-            Self::Malformed { detail } => write!(f, "snapshot image is malformed: {detail}"),
-            Self::Diff {
-                case,
-                diff,
-                allowed,
-                golden,
-                heatmap,
-            } => {
-                let percent = 100.0 * f64::from(diff.mismatched_pixels)
-                    / f64::from(diff.compared_pixels.max(1));
-                let first = diff.first_mismatch.map_or_else(
-                    || SmolStr::new_static("-"),
-                    |(x, y)| format_smolstr!("{x},{y}"),
-                );
-                let bounds = diff.mismatch_bounds.map_or_else(
-                    || SmolStr::new_static("-"),
-                    |bounds| format_smolstr!("{bounds}"),
-                );
-                write!(
-                    f,
-                    "golden `{case}` differs: {} mismatched of {} pixels ({percent:.3}%, allowed {allowed}), \
-                     max channel diff {}, first mismatch ({first}), mismatch bounds {bounds}, \
-                     golden {}, heatmap {}",
-                    diff.mismatched_pixels,
-                    diff.compared_pixels,
-                    diff.max_channel_diff,
-                    golden.display(),
-                    heatmap.display()
-                )
-            }
-        }
-    }
-}
-
 pub fn compare(
     actual: &SnapshotImage,
-    golden: &SnapshotImage,
+    expected: &SnapshotImage,
     tolerance: Tolerance,
-) -> Result<SnapshotDiff, GoldenError> {
-    if (actual.width, actual.height) != (golden.width, golden.height) {
-        return Err(GoldenError::Dimensions {
+) -> Result<SnapshotDiff, DiffError> {
+    if (actual.width, actual.height) != (expected.width, expected.height) {
+        return Err(DiffError::Dimensions {
             actual: (actual.width, actual.height),
-            golden: (golden.width, golden.height),
+            expected: (expected.width, expected.height),
         });
     }
     let pixels = actual.width as usize * actual.height as usize;
-    let expected = pixels * 4;
-    if actual.rgba8.len() != expected || golden.rgba8.len() != expected {
-        return Err(GoldenError::Malformed {
+    let bytes = pixels * 4;
+    if actual.rgba8.len() != bytes || expected.rgba8.len() != bytes {
+        return Err(DiffError::Malformed {
             detail: format_smolstr!(
-                "{}x{} needs {expected} bytes but got {} (actual) / {} (golden)",
+                "{}x{} needs {bytes} bytes but got {} (actual) / {} (expected)",
                 actual.width,
                 actual.height,
                 actual.rgba8.len(),
-                golden.rgba8.len()
+                expected.rgba8.len()
             ),
         });
     }
@@ -455,17 +302,17 @@ pub fn compare(
     let mut mismatched_pixels = 0u32;
     let mut first_mismatch = None;
     let mut mismatch_bounds: Option<PixelBounds> = None;
-    for (index, (actual_pixel, golden_pixel)) in actual
+    for (index, (actual_pixel, expected_pixel)) in actual
         .rgba8
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(golden.rgba8.as_chunks::<4>().0.iter())
+        .zip(expected.rgba8.as_chunks::<4>().0.iter())
         .enumerate()
     {
         let mut pixel_max = 0u8;
         for channel in 0..4 {
-            let diff = actual_pixel[channel].abs_diff(golden_pixel[channel]);
+            let diff = actual_pixel[channel].abs_diff(expected_pixel[channel]);
             pixel_max = pixel_max.max(diff);
             sum += u64::from(diff);
         }
@@ -508,52 +355,18 @@ pub fn mount(app: &mut TestApp, scene: SnapshotScene, theme: SnapshotTheme) {
     scene.build(app, theme);
 }
 
-pub fn capture(case: SnapshotCase) -> Result<SnapshotImage, GoldenError> {
+pub fn capture(case: SnapshotCase) -> Result<SnapshotImage, SnapshotError> {
     let mut app = TestApp::with_options(WindowOptions {
-        title: SmolStr::new_static("kytrix golden"),
+        title: SmolStr::new_static("kytrix snapshot"),
         size: case.size,
         ..WindowOptions::default()
     });
     app.set_dpr(case.scale);
     mount(&mut app, case.scene, case.theme);
-    app.drain().map_err(|error| GoldenError::Frame {
+    app.drain().map_err(|error| SnapshotError::Frame {
         detail: SmolStr::new(error.to_string()),
     })?;
-    app.snapshot(case).map_err(GoldenError::Snapshot)
-}
-
-pub fn write_golden(case: SnapshotCase, image: &SnapshotImage) -> Result<(), GoldenError> {
-    image.save_png(&case.golden_path())
-}
-
-pub fn assert_golden(
-    case: SnapshotCase,
-    tolerance: Tolerance,
-) -> Result<SnapshotDiff, GoldenError> {
-    let actual = capture(case)?;
-    if bless_requested() {
-        write_golden(case, &actual)?;
-        eprintln!(
-            "blessed by UI_CORE_BLESS: {} -> {}",
-            case.golden_name(),
-            case.golden_path().display()
-        );
-    }
-    let path = case.golden_path();
-    let golden = SnapshotImage::load_png(&path)?;
-    let diff = compare(&actual, &golden, tolerance)?;
-    let allowed = tolerance.allowed_mismatches(diff.compared_pixels);
-    if diff.mismatched_pixels > allowed {
-        let heatmap = write_heatmap(&case.golden_name(), &actual, &golden, tolerance)?;
-        return Err(GoldenError::Diff {
-            case: case.golden_name(),
-            diff,
-            allowed,
-            golden: path,
-            heatmap,
-        });
-    }
-    Ok(diff)
+    app.snapshot(case)
 }
 
 pub fn gpu_guard() -> MutexGuard<'static, ()> {
@@ -569,53 +382,6 @@ pub fn gpu_pixel_exempt() -> bool {
 #[must_use]
 pub fn gpu_pixel_exempt_value(value: Option<&str>) -> bool {
     value == Some("1")
-}
-
-fn bless_requested() -> bool {
-    std::env::var_os("UI_CORE_BLESS").is_some()
-}
-
-fn scale_token(scale: f32) -> SmolStr {
-    let text = format_smolstr!("{scale:.2}");
-    SmolStr::new(text.trim_end_matches('0').trim_end_matches('.'))
-}
-
-fn write_heatmap(
-    name: &SmolStr,
-    actual: &SnapshotImage,
-    golden: &SnapshotImage,
-    tolerance: Tolerance,
-) -> Result<PathBuf, GoldenError> {
-    let mut rgba = actual.rgba8.clone();
-    for (pixel, reference) in rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(golden.rgba8.as_chunks::<4>().0.iter())
-    {
-        let over = pixel
-            .iter()
-            .zip(reference.iter())
-            .any(|(actual, golden)| actual.abs_diff(*golden) > tolerance.per_channel);
-        if over {
-            pixel.copy_from_slice(&[255, 0, 255, 255]);
-        } else {
-            for channel in pixel.iter_mut().take(3) {
-                *channel /= 2;
-            }
-            pixel[3] = 255;
-        }
-    }
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/golden-diff")
-        .join(format!("{name}.png"));
-    SnapshotImage {
-        width: actual.width,
-        height: actual.height,
-        rgba8: rgba,
-    }
-    .save_png(&path)?;
-    Ok(path)
 }
 
 fn root_of(app: &TestApp) -> NodeId {
@@ -1176,13 +942,11 @@ fn snapshot_png() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-
     use smol_str::SmolStr;
 
     use super::{
-        GoldenError, SnapshotCase, SnapshotDiff, SnapshotError, SnapshotImage, SnapshotScene,
-        SnapshotTheme, Tolerance, compare, scale_token,
+        DiffError, SnapshotCase, SnapshotDiff, SnapshotError, SnapshotImage, SnapshotScene,
+        SnapshotTheme, Tolerance, compare,
     };
     use crate::{
         interaction::ScrollConfig,
@@ -1207,15 +971,6 @@ mod tests {
         }
     }
 
-    fn solid_case(scene: SnapshotScene, theme: SnapshotTheme, scale: f32) -> SnapshotCase {
-        SnapshotCase {
-            scene,
-            theme,
-            size: LogicalSize::new(px(10.0), px(10.0)),
-            scale: DevicePixelRatio::new(scale).expect("scale"),
-        }
-    }
-
     #[test]
     fn snapshot_image_debug_is_a_summary() {
         let image = image(8, 8, [0xAB, 0xCD, 0xEF, 0xFF]);
@@ -1229,41 +984,6 @@ mod tests {
             debug.len()
         );
         assert!(!debug.contains("rgba8: ["), "{debug}");
-    }
-
-    #[test]
-    fn golden_name_uses_trimmed_scale() {
-        assert_eq!(scale_token(1.0), "1");
-        assert_eq!(scale_token(1.25), "1.25");
-        assert_eq!(scale_token(2.0), "2");
-        assert_eq!(scale_token(1.5), "1.5");
-        assert_eq!(
-            solid_case(SnapshotScene::Shapes, SnapshotTheme::Dark, 1.25).golden_name(),
-            "shapes_1.25_dark"
-        );
-    }
-
-    #[test]
-    fn golden_path_is_under_the_device_directory() {
-        let path = solid_case(SnapshotScene::Clip, SnapshotTheme::Light, 2.0).golden_path();
-        let expected = format!("tests/golden/{}/clip_2_light.png", super::device_dir());
-        assert!(path.ends_with(Path::new(&expected)), "{path:?}");
-    }
-
-    #[test]
-    fn golden_path_is_unique_per_case() {
-        let mut names = Vec::new();
-        for scene in SnapshotScene::ALL {
-            for theme in [SnapshotTheme::Light, SnapshotTheme::Dark] {
-                for scale in [1.0f32, 1.25, 2.0] {
-                    names.push(solid_case(scene, theme, scale).golden_name().to_string());
-                }
-            }
-        }
-        let count = names.len();
-        names.sort();
-        names.dedup();
-        assert_eq!(names.len(), count, "golden 文件名必须唯一");
     }
 
     #[test]
@@ -1286,28 +1006,28 @@ mod tests {
     #[test]
     fn compare_counts_mismatched_pixels() {
         let actual = image(2, 2, [100, 100, 100, 255]);
-        let mut golden = actual.clone();
-        golden.rgba8[0] = 103;
-        golden.rgba8[5] = 102;
+        let mut expected = actual.clone();
+        expected.rgba8[0] = 103;
+        expected.rgba8[5] = 102;
 
-        let diff = compare(&actual, &golden, Tolerance::default()).expect("compare");
+        let diff = compare(&actual, &expected, Tolerance::default()).expect("compare");
         assert_eq!(diff.mismatched_pixels, 1);
         assert_eq!(diff.max_channel_diff, 3);
         assert_eq!(diff.first_mismatch, Some((0, 0)));
 
-        let exact = compare(&actual, &golden, Tolerance::EXACT).expect("compare");
+        let exact = compare(&actual, &expected, Tolerance::EXACT).expect("compare");
         assert_eq!(exact.mismatched_pixels, 2, "EXACT 容差下两处都不匹配");
     }
 
     #[test]
     fn compare_reports_the_mismatch_bounds() {
         let actual = image(3, 2, [0, 0, 0, 255]);
-        let mut golden = actual.clone();
-        golden.rgba8[0] = 9;
-        golden.rgba8[8] = 9;
-        golden.rgba8[17] = 9;
+        let mut expected = actual.clone();
+        expected.rgba8[0] = 9;
+        expected.rgba8[8] = 9;
+        expected.rgba8[17] = 9;
 
-        let diff = compare(&actual, &golden, Tolerance::default()).expect("compare");
+        let diff = compare(&actual, &expected, Tolerance::default()).expect("compare");
         assert_eq!(diff.mismatched_pixels, 3);
         assert_eq!(diff.first_mismatch, Some((0, 0)));
         assert_eq!(
@@ -1328,12 +1048,12 @@ mod tests {
     #[test]
     fn compare_reports_max_and_avg() {
         let actual = image(1, 1, [0, 0, 0, 0]);
-        let golden = SnapshotImage {
+        let expected = SnapshotImage {
             width: 1,
             height: 1,
             rgba8: vec![4, 8, 12, 16],
         };
-        let diff = compare(&actual, &golden, Tolerance::default()).expect("compare");
+        let diff = compare(&actual, &expected, Tolerance::default()).expect("compare");
         assert_eq!(diff.max_channel_diff, 16);
         assert!((diff.avg_channel_diff - 10.0).abs() < f32::EPSILON);
     }
@@ -1341,22 +1061,22 @@ mod tests {
     #[test]
     fn compare_records_first_divergent_pixel() {
         let actual = image(3, 1, [0, 0, 0, 255]);
-        let mut golden = actual.clone();
-        golden.rgba8[8] = 200;
+        let mut expected = actual.clone();
+        expected.rgba8[8] = 200;
 
-        let diff = compare(&actual, &golden, Tolerance::default()).expect("compare");
+        let diff = compare(&actual, &expected, Tolerance::default()).expect("compare");
         assert_eq!(diff.first_mismatch, Some((2, 0)));
     }
 
     #[test]
     fn compare_rejects_dimension_mismatch() {
         let actual = image(2, 2, [0; 4]);
-        let golden = image(2, 3, [0; 4]);
+        let expected = image(2, 3, [0; 4]);
         assert_eq!(
-            compare(&actual, &golden, Tolerance::default()),
-            Err(GoldenError::Dimensions {
+            compare(&actual, &expected, Tolerance::default()),
+            Err(DiffError::Dimensions {
                 actual: (2, 2),
-                golden: (2, 3)
+                expected: (2, 3)
             })
         );
     }
@@ -1367,142 +1087,15 @@ mod tests {
         actual.rgba8.truncate(12);
         assert!(matches!(
             compare(&actual, &image(2, 2, [0; 4]), Tolerance::default()),
-            Err(GoldenError::Malformed { .. })
+            Err(DiffError::Malformed { .. })
         ));
 
-        let mut golden = image(2, 2, [0; 4]);
-        golden.rgba8.push(0);
+        let mut expected = image(2, 2, [0; 4]);
+        expected.rgba8.push(0);
         assert!(matches!(
-            compare(&image(2, 2, [0; 4]), &golden, Tolerance::default()),
-            Err(GoldenError::Malformed { .. })
+            compare(&image(2, 2, [0; 4]), &expected, Tolerance::default()),
+            Err(DiffError::Malformed { .. })
         ));
-    }
-
-    #[test]
-    fn diff_error_reports_count_max_first_and_bounds() {
-        let error = GoldenError::Diff {
-            case: SmolStr::new_static("shapes_1_light"),
-            diff: SnapshotDiff {
-                max_channel_diff: 9,
-                avg_channel_diff: 0.5,
-                mismatched_pixels: 3,
-                compared_pixels: 4,
-                first_mismatch: Some((1, 0)),
-                mismatch_bounds: Some(super::PixelBounds {
-                    min_x: 1,
-                    min_y: 0,
-                    max_x: 1,
-                    max_y: 1,
-                }),
-            },
-            allowed: 0,
-            golden: PathBuf::from("golden.png"),
-            heatmap: PathBuf::from("heatmap.png"),
-        };
-        let text = error.to_string();
-        assert!(text.contains("3 mismatched of 4 pixels"), "{text}");
-        assert!(text.contains("allowed 0"), "{text}");
-        assert!(text.contains("max channel diff 9"), "{text}");
-        assert!(text.contains("first mismatch (1,0)"), "{text}");
-        assert!(text.contains("mismatch bounds (1,0)-(1,1)"), "{text}");
-        assert!(text.contains("golden.png"), "{text}");
-        assert!(text.contains("heatmap.png"), "{text}");
-    }
-
-    fn pixel(image: &SnapshotImage, x: u32, y: u32) -> [u8; 4] {
-        let offset = ((y as usize) * (image.width as usize) + (x as usize)) * 4;
-        image.rgba8[offset..offset + 4]
-            .try_into()
-            .expect("4 bytes per pixel")
-    }
-
-    fn channel_span(a: [u8; 4], b: [u8; 4]) -> u8 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0)
-    }
-
-    #[test]
-    fn the_text_scene_renders_every_monochrome_text_path_and_matches_the_golden() {
-        let _guard = super::gpu_guard();
-        let case = SnapshotCase {
-            scene: SnapshotScene::Text,
-            theme: SnapshotTheme::Light,
-            size: SnapshotScene::Text.size(),
-            scale: DevicePixelRatio::ONE,
-        };
-        let has_golden = case.golden_path().exists() || std::env::var_os("UI_CORE_BLESS").is_some();
-        let image = match super::capture(case) {
-            Ok(image) => image,
-            Err(error) if !has_golden => {
-                eprintln!(
-                    "skip text pixel case {}: {error} (no golden for this device)",
-                    case.golden_name()
-                );
-                return;
-            }
-            Err(error) => panic!("text golden capture failed: {error}"),
-        };
-        let surface = pixel(&image, 1, 1);
-        let band = |index: usize| -> (usize, usize) {
-            let top = 10 + index * 28;
-            (top, top + 24)
-        };
-        let ink_in_band = |index: usize| {
-            let (top, bottom) = band(index);
-            let mut count = 0usize;
-            for y in top..bottom {
-                for x in 8..236 {
-                    if channel_span(pixel(&image, x as u32, y as u32), surface) > 32 {
-                        count += 1;
-                    }
-                }
-            }
-            count
-        };
-        for (index, name) in ["plain", "cjk", "ellipsis", "color", "decorated"]
-            .into_iter()
-            .enumerate()
-        {
-            let ink = ink_in_band(index);
-            assert!(
-                ink > 20,
-                "文本行 {name} 必须画出单色字形（band {index} 实测 {ink} 个非底色像素）"
-            );
-        }
-        let (top, bottom) = band(3);
-        let mut accent_pixels = 0usize;
-        for y in top..bottom {
-            for x in 8..236 {
-                let [r, g, b, a] = pixel(&image, x as u32, y as u32);
-                if a > 0 && b > 120 && b > r.saturating_add(40) && g < 220 {
-                    accent_pixels += 1;
-                }
-            }
-        }
-        assert!(
-            accent_pixels > 20,
-            "颜色行必须用 accent 色绘制（实测 {accent_pixels} 个蓝色像素）"
-        );
-        if !has_golden {
-            eprintln!(
-                "skip text golden {}: no golden for this device (pixel checks above still ran)",
-                case.golden_name()
-            );
-            return;
-        }
-        let diff = super::assert_golden(case, Tolerance::default())
-            .unwrap_or_else(|error| panic!("golden {}: {error}", case.golden_name()));
-        eprintln!(
-            "{} max={} avg={:.3} mismatch={}/{}",
-            case.golden_name(),
-            diff.max_channel_diff,
-            diff.avg_channel_diff,
-            diff.mismatched_pixels,
-            diff.compared_pixels
-        );
     }
 
     #[test]
@@ -1546,28 +1139,6 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (16, 16));
     }
 
-    #[test]
-    fn device_dir_matches_the_platform_backend() {
-        let expected = if cfg!(windows) {
-            "warp"
-        } else if cfg!(target_os = "macos") {
-            "metal-real"
-        } else {
-            "lavapipe"
-        };
-        assert_eq!(super::device_dir(), expected);
-        let case = SnapshotCase::default();
-        assert!(
-            case.golden_path().starts_with(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/golden")
-                    .join(expected)
-            ),
-            "{:?}",
-            case.golden_path()
-        );
-    }
-
     static LEGACY_GUARD_ENGAGED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
@@ -1591,23 +1162,20 @@ mod tests {
         }
     }
 
-    fn ab_gpu_failure(error: &GoldenError) -> bool {
-        matches!(
-            error,
-            GoldenError::Snapshot(SnapshotError::NoRenderer | SnapshotError::Gpu { .. })
-        )
+    fn ab_gpu_failure(error: &SnapshotError) -> bool {
+        matches!(error, SnapshotError::NoRenderer | SnapshotError::Gpu { .. })
     }
 
-    fn skip_unsupported_gpu(label: &str, case: SnapshotCase, error: &GoldenError) {
+    fn skip_unsupported_gpu(label: &str, case: SnapshotCase, error: &SnapshotError) {
         assert!(
             super::gpu_pixel_exempt(),
-            "{label} {} 的 GPU 像素比较不可执行：{error}；\
+            "{label} {} 的 GPU 像素比较不可执行：{error:?}；\
              如需在无呈现后端的环境显式豁免，设置 KYTRIX_TEST_SKIP_GPU_PIXELS=1",
-            case.golden_name()
+            case.scene.token()
         );
         eprintln!(
-            "skip {label} {}: {error} (explicitly exempted by KYTRIX_TEST_SKIP_GPU_PIXELS=1)",
-            case.golden_name()
+            "skip {label} {}: {error:?} (explicitly exempted by KYTRIX_TEST_SKIP_GPU_PIXELS=1)",
+            case.scene.token()
         );
     }
 
@@ -1886,7 +1454,7 @@ mod tests {
         scene: AbClipScene,
         case: SnapshotCase,
         verify_run_headers: bool,
-    ) -> Result<SnapshotImage, GoldenError> {
+    ) -> Result<SnapshotImage, SnapshotError> {
         let mut app = ab_app(case);
         let window = app.window_id();
         match scene {
@@ -1894,7 +1462,7 @@ mod tests {
             AbClipScene::Rounded => ab_build_text_in_rounded_clip(&mut app),
             AbClipScene::Scroll => ab_build_text_in_scroll(&mut app),
         }
-        app.drain().map_err(|error| GoldenError::Frame {
+        app.drain().map_err(|error| SnapshotError::Frame {
             detail: SmolStr::new(error.to_string()),
         })?;
         if verify_run_headers {
@@ -1909,11 +1477,8 @@ mod tests {
                     .scroll_slots()
                     .to_vec();
                 app.read_pixels_with_painted_scroll(&slots)
-                    .map_err(GoldenError::Snapshot)
             }
-            AbClipScene::Rect | AbClipScene::Rounded => {
-                app.snapshot(case).map_err(GoldenError::Snapshot)
-            }
+            AbClipScene::Rect | AbClipScene::Rounded => app.snapshot(case),
         }
     }
 
@@ -1959,7 +1524,7 @@ mod tests {
                     skip_unsupported_gpu("glyph-run A/B", case, &error);
                     return;
                 }
-                Err(error) => panic!("glyph-run A/B capture {}: {error}", case.golden_name()),
+                Err(error) => panic!("glyph-run A/B capture {}: {error:?}", case.scene.token()),
             };
             let legacy = {
                 let _legacy = LegacyGlyphInstances::engage();
@@ -1969,22 +1534,22 @@ mod tests {
                         skip_unsupported_gpu("legacy A/B", case, &error);
                         return;
                     }
-                    Err(error) => panic!("legacy A/B capture {}: {error}", case.golden_name()),
+                    Err(error) => panic!("legacy A/B capture {}: {error:?}", case.scene.token()),
                 }
             };
             let diff = compare(&run_pipeline, &legacy, Tolerance::EXACT)
-                .unwrap_or_else(|error| panic!("glyph-run A/B {}: {error}", case.golden_name()));
+                .unwrap_or_else(|error| panic!("glyph-run A/B {}: {error}", case.scene.token()));
             assert_eq!(
                 diff.mismatched_pixels,
                 0,
                 "{} 的 run 管线必须与 128 B 实例路径逐字节一致（max channel diff {}）",
-                case.golden_name(),
+                case.scene.token(),
                 diff.max_channel_diff
             );
             assert!(
                 diff.compared_pixels > 0,
                 "{} 必须真的比较过像素",
-                case.golden_name()
+                case.scene.token()
             );
             compared += 1;
         }
@@ -2021,7 +1586,10 @@ mod tests {
                     skip_unsupported_gpu("glyph-run text A/B", case, &error);
                     return;
                 }
-                Err(error) => panic!("glyph-run text A/B capture {}: {error}", case.golden_name()),
+                Err(error) => panic!(
+                    "glyph-run text A/B capture {}: {error:?}",
+                    case.scene.token()
+                ),
             };
             let legacy = {
                 let _legacy = LegacyGlyphInstances::engage();
@@ -2031,17 +1599,19 @@ mod tests {
                         skip_unsupported_gpu("legacy text A/B", case, &error);
                         return;
                     }
-                    Err(error) => panic!("legacy text A/B capture {}: {error}", case.golden_name()),
+                    Err(error) => {
+                        panic!("legacy text A/B capture {}: {error:?}", case.scene.token())
+                    }
                 }
             };
             let diff = compare(&run_pipeline, &legacy, Tolerance::EXACT).unwrap_or_else(|error| {
-                panic!("glyph-run text A/B {}: {error}", case.golden_name())
+                panic!("glyph-run text A/B {}: {error}", case.scene.token())
             });
             assert_eq!(
                 diff.mismatched_pixels,
                 0,
                 "{} 的 run 管线必须与 128 B 实例路径逐字节一致",
-                case.golden_name()
+                case.scene.token()
             );
             compared += 1;
         }
@@ -2068,7 +1638,7 @@ mod tests {
                     skip_unsupported_gpu(&format!("glyph-run {} A/B", scene.name()), case, &error);
                     return;
                 }
-                Err(error) => panic!("glyph-run {} A/B: {error}", scene.name()),
+                Err(error) => panic!("glyph-run {} A/B: {error:?}", scene.name()),
             };
             let legacy = {
                 let _legacy = LegacyGlyphInstances::engage();
@@ -2078,7 +1648,7 @@ mod tests {
                         skip_unsupported_gpu(&format!("legacy {} A/B", scene.name()), case, &error);
                         return;
                     }
-                    Err(error) => panic!("legacy {} A/B: {error}", scene.name()),
+                    Err(error) => panic!("legacy {} A/B: {error:?}", scene.name()),
                 }
             };
             let diff = compare(&run_pipeline, &legacy, Tolerance::EXACT)

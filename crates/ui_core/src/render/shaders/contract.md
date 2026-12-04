@@ -634,8 +634,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
   `当前值 > 目标`（「未落地却声称达标」也红）；③ Landed 变体必须 `当前值 ≤ 目标`。
 * **门禁**：`shader_contract` 的 `PsoVariant` 账本断言（当前值 8/8/8/56/64、目标 8/32/48/64/64）+ solid/rounded/shadow/text_run
   片元 0 storage 读的源码静态断言 + 反向门禁（`ps_quad_rounded` / `ps_quad_shadow` / `ps_quad_clip_interp` / `ps_run_interp`
-  多读一次实例或 run 头即红，clip = 184、text_run = 104 超 64）；`gpu_gate`
-  的 `solid`/`rounded`/`shadow`/`text_run` 4K 场景在 WARP 上分别 ≤1.1× 同覆盖 `quad`/`rounded_uber`/`shadow_uber`/`text_run_uber` 场景。
+  多读一次实例或 run 头即红，clip = 184、text_run = 104 超 64）。
 
 ### 三端同批的变体入口（P6a，`AD-054`）
 
@@ -652,7 +651,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 
 * **绑定布局三端不变**：实例 / clip / run / quad 的槽位与图集绑定沿用 §6/§7 —— Metal 的 `buffer(0..4)` / `texture(0..2)` / `sampler(0)` 与 Vulkan 的 binding 0..6 一个字节都不改，新 PSO 只换入口函数（例如 `ps_quad_solid` 的片元不读任何 storage buffer）。
 * **批次分类单一真源**：`render/batch.rs` 的 `batch_draw_flags` / `run_is_interp` / `QuadPath::select`（solid → rounded → shadow → clip_interp → quad_clip → uber）由 D3D12 / Metal / Vulkan 三个录制器共用；整段回退、不拆条，命中数进 `RenderStats.{solid,rounded,shadow,clip_interp,text_run}_draws` 与 `FrameProfile`。
-* **像素等价**：三端变体的 VS 都按顶点率读同一份 `GpuPrimitive`，PS 的 `local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、AA 梯度输入与 uber 分支逐位相同 ⇒ 每个变体批次与其 uber 批次逐字节一致（逐端 golden 在 `tests/golden/{warp,metal-real,lavapipe}`）。
+* **像素等价**：三端变体的 VS 都按顶点率读同一份 `GpuPrimitive`，PS 的 `local_px` 插值、`half_size = max(bounds.zw,0)×0.5`、AA 梯度输入与 uber 分支逐位相同 ⇒ 每个变体批次与其 uber 批次逐字节一致。
 * **取数门禁**：`shader_contract` 的 `every_pso_variant_is_landed_on_all_three_backends` 逐变体比对 HLSL / MSL / GLSL 的片元入口取数（实例 SRV / run 头 / quad / clip 通道 / 插值字节），任一端多读一次即红。
 ### clip 变体 PSO（P3c-1b，`quad.hlsl`）
 

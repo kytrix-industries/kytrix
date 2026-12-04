@@ -14,8 +14,6 @@ pub(crate) mod layer;
 pub(crate) mod motion;
 pub(crate) mod motion_gpu;
 pub(crate) mod present_evidence;
-#[cfg(feature = "test-support")]
-pub(crate) mod ref_raster;
 pub(crate) mod retire;
 #[cfg(test)]
 mod shader_contract;

@@ -6828,7 +6828,6 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "color",
- "criterion",
  "dispatch2",
  "etagere",
  "fontique",
@@ -6846,7 +6845,6 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
- "skrifa",
  "smallvec",
  "smol_str",
  "swash",
@@ -7847,8 +7845,6 @@ name = "xtask"
 version = "0.0.3"
 dependencies = [
  "semver",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
