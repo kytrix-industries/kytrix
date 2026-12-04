@@ -301,6 +301,24 @@ fn frame_tick_among(
     })
 }
 
+#[cfg(test)]
+pub(crate) fn begin_frame_windows(
+    app: &App,
+) -> Vec<(WindowId, crate::window::frame_clock::BeginFrame)> {
+    let mut ready: Vec<(WindowId, crate::window::frame_clock::BeginFrame)> = app
+        .windows
+        .iter()
+        .filter_map(|(&id, window)| {
+            window
+                .frame_clock()
+                .take_begin_frame()
+                .map(|frame| (id, frame))
+        })
+        .collect();
+    ready.sort_unstable_by_key(|(id, frame)| (frame.present_deadline(), id.to_bits()));
+    ready
+}
+
 pub(crate) fn create_window(app: &mut App, mut options: WindowOptions) -> WindowId {
     if let Some(owner) = options.owner
         && !app.windows.contains_key(&owner)
@@ -577,4 +595,60 @@ pub(crate) fn traffic_light_inset(
 
 pub(crate) fn windows(app: &App) -> impl Iterator<Item = (WindowId, &Window)> {
     app.windows.iter().map(|(id, window)| (*id, window))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use crate::{app::App, window::WindowOptions};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    #[test]
+    fn begin_frame_windows_drains_each_window_clock_in_present_deadline_order() {
+        let runtime = runtime();
+        let mut app = App::new(runtime.handle().clone());
+        let first = app.create_window(WindowOptions::default());
+        let second = app.create_window(WindowOptions::default());
+        let period = Duration::from_millis(8);
+        let t0 = Instant::now();
+        let first_clock = app.window(first).expect("window").frame_clock();
+        let second_clock = app.window(second).expect("window").frame_clock();
+        assert!(
+            first_clock.take_begin_frame().is_none(),
+            "新建窗口没有待取 token"
+        );
+        first_clock.request_frame();
+        first_clock.note_vsync(t0, period);
+        let ready = app.begin_frame_windows();
+        assert_eq!(ready.len(), 1, "只有持有 BeginFrame 的窗口进入调度");
+        assert_eq!(ready[0].0, first);
+        assert_eq!(ready[0].1.sequence(), 1);
+        assert!(
+            second_clock.take_begin_frame().is_none(),
+            "未请求的窗口 clock 不得被唤醒"
+        );
+
+        second_clock.request_frame();
+        second_clock.note_vsync(t0 + period, period);
+        first_clock.request_frame();
+        first_clock.note_vsync(t0 + period * 3, period);
+        let ready = app.begin_frame_windows();
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].0, second, "present_deadline 更早的窗口先调度");
+        assert_eq!(ready[0].1.present_deadline(), t0 + period * 2);
+        assert_eq!(ready[1].0, first);
+        assert_eq!(ready[1].1.present_deadline(), t0 + period * 4);
+        assert_eq!(ready[1].1.sequence(), 2, "sequence 按窗口独立递增");
+        assert!(
+            app.begin_frame_windows().is_empty(),
+            "取走的 token 不得重复调度"
+        );
+    }
 }

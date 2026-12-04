@@ -3,6 +3,8 @@ pub(crate) mod canvas_text;
 mod focus;
 mod frame;
 mod frame_budget;
+#[cfg(test)]
+pub(crate) mod frame_clock;
 mod paint;
 pub(crate) mod record;
 pub mod resources;
@@ -278,6 +280,8 @@ pub struct Window {
     canvas_text_pending_frames: u8,
     canvas_text_skip_frames: u8,
     frame_budget: frame_budget::FrameBudget,
+    #[cfg(test)]
+    frame_clock: frame_clock::FrameClock,
     input_frame_pending: bool,
     scheduler: FrameScheduler,
     composer: Option<WindowComposer>,
@@ -384,6 +388,8 @@ impl Window {
             dpi_epoch: 0,
             scroll_epoch: 0,
             frame_budget: frame_budget::FrameBudget::default(),
+            #[cfg(test)]
+            frame_clock: frame_clock::FrameClock::default(),
             input_frame_pending: false,
             scheduler: FrameScheduler::new(),
             composer: Some(WindowComposer::new()),
@@ -712,6 +718,10 @@ impl Window {
     }
     pub(crate) fn take_input_frame_pending(&mut self) -> bool {
         core::mem::take(&mut self.input_frame_pending)
+    }
+    #[cfg(test)]
+    pub(crate) fn frame_clock(&self) -> &frame_clock::FrameClock {
+        &self.frame_clock
     }
     pub(crate) fn note_frame_start(&mut self, now: std::time::Instant) {
         self.frame_budget.note_start(now);

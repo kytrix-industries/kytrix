@@ -2048,6 +2048,13 @@ impl App {
         window_set::frame_tick_visible(self, force, visible)
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_frame_windows(
+        &self,
+    ) -> Vec<(WindowId, crate::window::frame_clock::BeginFrame)> {
+        window_set::begin_frame_windows(self)
+    }
+
     pub fn poll_window_resources(&mut self) {
         let mut ready: Vec<crate::window::WindowId> = Vec::new();
         for (id, window) in self.windows.iter_mut() {
