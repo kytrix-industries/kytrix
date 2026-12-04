@@ -2048,11 +2048,19 @@ impl App {
         window_set::frame_tick_visible(self, force, visible)
     }
 
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) fn begin_frame_windows(
         &self,
     ) -> Vec<(WindowId, crate::window::frame_clock::BeginFrame)> {
         window_set::begin_frame_windows(self)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn begin_frame_tick(
+        &mut self,
+        begin_frames: &[(WindowId, crate::window::frame_clock::BeginFrame)],
+    ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
+        window_set::begin_frame_tick(self, begin_frames)
     }
 
     pub fn poll_window_resources(&mut self) {

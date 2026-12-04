@@ -648,9 +648,13 @@ pub(super) fn pump_loop(
             app.run_frame_hook();
         }
         let tick = pacer.take_tick();
-        if dispatcher.take_frame_wake() {
+        let begin_frames = {
+            let app = app_cell.borrow();
+            app.begin_frame_windows()
+        };
+        if dispatcher.take_frame_wake() || tick || !begin_frames.is_empty() {
             let mut app = app_cell.borrow_mut();
-            frame_all(&mut app, windows, tick)?;
+            frame_all(&mut app, &begin_frames)?;
         }
 
         {
@@ -694,6 +698,11 @@ pub(super) fn pump_loop(
             let mut app = app_cell.borrow_mut();
             task.run(&mut app);
             app.note_task_wake();
+        }
+
+        {
+            let mut app = app_cell.borrow_mut();
+            sync_begin_frame_clocks(&mut app, windows.as_slice());
         }
 
         {
@@ -774,12 +783,28 @@ pub(super) fn retarget_wake(windows: &[NativeWindow], dispatcher: &Arc<Dispatche
     }
 }
 
+fn sync_begin_frame_clocks(app: &mut App, windows: &[NativeWindow]) {
+    for native in windows {
+        let id = native.id();
+        let minimized = native.is_minimized();
+        let Some(window) = app.window(id) else {
+            continue;
+        };
+        let animating = app.window_needs_service(id);
+        let wants_frame = window.wants_frame();
+        let refresh_hz = window.frame_refresh_hz();
+        window.sync_begin_frame_clock(minimized, animating, wants_frame, refresh_hz);
+    }
+}
+
 pub(super) fn frame_all(
     app: &mut App,
-    _windows: &[NativeWindow],
-    force: bool,
+    begin_frames: &[(WindowId, crate::window::frame_clock::BeginFrame)],
 ) -> Result<(), EngineError> {
-    app.frame_tick(force)?;
+    if begin_frames.is_empty() {
+        return Ok(());
+    }
+    app.begin_frame_tick(begin_frames)?;
     Ok(())
 }
 

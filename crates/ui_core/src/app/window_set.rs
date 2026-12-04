@@ -301,22 +301,44 @@ fn frame_tick_among(
     })
 }
 
-#[cfg(test)]
+#[cfg(any(windows, test))]
 pub(crate) fn begin_frame_windows(
     app: &App,
 ) -> Vec<(WindowId, crate::window::frame_clock::BeginFrame)> {
-    let mut ready: Vec<(WindowId, crate::window::frame_clock::BeginFrame)> = app
-        .windows
-        .iter()
-        .filter_map(|(&id, window)| {
-            window
-                .frame_clock()
-                .take_begin_frame()
-                .map(|frame| (id, frame))
-        })
-        .collect();
-    ready.sort_unstable_by_key(|(id, frame)| (frame.present_deadline(), id.to_bits()));
+    let mut ready: Vec<(WindowId, crate::window::frame_clock::BeginFrame)> =
+        Vec::with_capacity(app.windows.len());
+    ready.extend(app.windows.iter().filter_map(|(&id, window)| {
+        window
+            .frame_clock()
+            .take_begin_frame()
+            .map(|frame| (id, frame))
+    }));
+    ready.sort_unstable_by_key(|(id, frame)| {
+        (frame.present_deadline(), frame.sequence(), id.to_bits())
+    });
     ready
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn begin_frame_tick(
+    app: &mut App,
+    begin_frames: &[(WindowId, crate::window::frame_clock::BeginFrame)],
+) -> Result<FrameTickReport, EngineError> {
+    let pending = u32::try_from(begin_frames.len()).unwrap_or(u32::MAX);
+    let mut built = 0u32;
+    for (window, _) in begin_frames {
+        match super::frame::frame(app, *window, true) {
+            Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
+            Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
+            Some(Err(error)) => return Err(error),
+        }
+    }
+    app.note_window_schedule_tick(built, 0, pending.saturating_sub(built));
+    Ok(FrameTickReport {
+        built,
+        deferred: 0,
+        pending: pending.saturating_sub(built),
+    })
 }
 
 pub(crate) fn create_window(app: &mut App, mut options: WindowOptions) -> WindowId {
@@ -650,5 +672,59 @@ mod tests {
             app.begin_frame_windows().is_empty(),
             "取走的 token 不得重复调度"
         );
+    }
+
+    #[test]
+    fn begin_frame_tick_builds_only_windows_holding_a_begin_frame() {
+        let runtime = runtime();
+        let mut app = App::new(runtime.handle().clone());
+        let first = app.create_window(WindowOptions::default());
+        let second = app.create_window(WindowOptions::default());
+        for id in [first, second] {
+            if let Some(window) = app.window_mut(id) {
+                window.request_repaint();
+            }
+        }
+        let clock = app.window(first).expect("window").frame_clock();
+        clock.request_frame();
+        clock.note_vsync(Instant::now(), Duration::from_millis(8));
+        let begin_frames = app.begin_frame_windows();
+        assert_eq!(begin_frames.len(), 1);
+        let report = app
+            .begin_frame_tick(&begin_frames)
+            .expect("begin frame tick");
+        assert_eq!(report.built, 1);
+        assert_eq!(report.pending, 0);
+        assert!(
+            app.window(first).expect("window").frame_index().get() >= 1,
+            "持 token 窗口必须构建帧"
+        );
+        assert_eq!(
+            app.window(second).expect("window").frame_index().get(),
+            0,
+            "未持 token 的窗口不得构建帧"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn begin_frame_tick_bypasses_the_frame_budget_for_token_windows() {
+        let runtime = runtime();
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions::default());
+        {
+            let target = app.window_mut(window).expect("window");
+            target.set_frame_budget_test_interval(Duration::from_millis(100));
+            target.request_repaint();
+            target.note_frame_start(Instant::now());
+        }
+        let clock = app.window(window).expect("window").frame_clock();
+        clock.request_frame();
+        clock.note_vsync(Instant::now(), Duration::from_millis(8));
+        let begin_frames = app.begin_frame_windows();
+        let report = app
+            .begin_frame_tick(&begin_frames)
+            .expect("begin frame tick");
+        assert_eq!(report.built, 1, "持 token 的窗口必须临时绕过 FrameBudget");
     }
 }

@@ -305,6 +305,8 @@ pub(crate) fn set_renderer(window: &mut Window, renderer: Renderer) {
 }
 
 pub(crate) fn attach_renderer(window: &mut Window, renderer: Renderer, worker_thread: bool) {
+    #[cfg(windows)]
+    renderer.attach_clock(window.frame_clock().clone());
     let ready = renderer.resources_ready();
     window.renderer = Some(renderer);
     if window.resources.state() == super::resources::WindowResourceState::Absent {

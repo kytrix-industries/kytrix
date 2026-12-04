@@ -63,7 +63,7 @@ use crate::{
             queue::WaitOutcome,
         },
     },
-    window::{FrameIndex, PresentFlip},
+    window::{FrameIndex, PresentFlip, frame_clock::FrameClock},
 };
 
 pub(crate) struct Renderer {
@@ -183,6 +183,24 @@ impl Renderer {
             RenderTarget::Window(window) => Some(Arc::new(WindowFrameSink {
                 shared: Arc::clone(&window.shared),
             })),
+        }
+    }
+
+    pub(crate) fn attach_clock(&self, clock: FrameClock) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.attach_clock(clock);
+        }
+    }
+
+    pub(crate) fn note_refresh_hz(&self, hz: f32) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.note_refresh_hz(hz);
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.wake();
         }
     }
 
@@ -472,6 +490,8 @@ impl WindowRenderer {
             #[cfg(test)]
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
+            clock: OnceLock::new(),
+            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
         });
         let worker = Arc::clone(&shared);
         let linear = background_linear(background);
@@ -512,6 +532,18 @@ impl WindowRenderer {
 
     fn resources_ready(&self) -> bool {
         self.shared.resources_ready()
+    }
+
+    fn attach_clock(&self, clock: FrameClock) {
+        self.shared.attach_clock(clock);
+    }
+
+    fn note_refresh_hz(&self, hz: f32) {
+        self.shared.note_refresh_hz(hz);
+    }
+
+    fn wake(&self) {
+        self.shared.wake();
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -679,6 +711,8 @@ struct Shared {
     #[cfg(test)]
     notify_ui_calls: AtomicU64,
     flips: Mutex<VecDeque<(FrameIndex, PresentFlip)>>,
+    clock: OnceLock<FrameClock>,
+    refresh_nanos: AtomicU64,
 }
 
 unsafe impl Send for Shared {}
@@ -815,6 +849,36 @@ impl Shared {
     fn alive(&self) -> bool {
         let state = self.lock();
         !state.shutdown && !state.terminated
+    }
+
+    fn attach_clock(&self, clock: FrameClock) {
+        if self.clock.set(clock).is_err() {
+            return;
+        }
+        self.wake();
+    }
+
+    fn note_refresh_hz(&self, hz: f32) {
+        if !hz.is_finite() || hz <= 0.0 {
+            return;
+        }
+        let nanos = Duration::from_secs_f32(1.0 / hz).as_nanos();
+        let nanos = u64::try_from(nanos).unwrap_or(DEFAULT_REFRESH_NANOS);
+        self.refresh_nanos.store(nanos, Ordering::Release);
+    }
+
+    fn refresh_period(&self) -> Duration {
+        Duration::from_nanos(self.refresh_nanos.load(Ordering::Acquire))
+    }
+
+    fn wants_begin_frame(&self) -> bool {
+        self.clock.get().is_some_and(FrameClock::needs_begin_frame)
+    }
+
+    fn note_begin_frame(&self, vsync_at: Instant) -> bool {
+        self.clock
+            .get()
+            .is_some_and(|clock| clock.note_vsync(vsync_at, self.refresh_period()))
     }
 
     fn set_atlas_participating(&self, participating: bool) {
@@ -1462,7 +1526,8 @@ fn run_gpu_loop(
             wait_for_work_or_completion(shared, Some(OCCLUDED_POLL_INTERVAL))?;
             continue;
         }
-        if !shared.has_pending_frame() {
+        let pending = shared.has_pending_frame();
+        if !pending && !shared.wants_begin_frame() {
             if awaiting_flips.is_empty() {
                 wait_for_work_or_completion(shared, None)?;
             } else {
@@ -1471,14 +1536,22 @@ fn run_gpu_loop(
             continue;
         }
         force_present = false;
-        if !wait_for_waitable(renderer, shared, submitted, &mut statistics)? {
+        let Some(vsync_at) =
+            wait_for_frame_opportunity(renderer, shared, submitted, &mut statistics)?
+        else {
             continue;
-        }
+        };
         if shared.shutdown_requested() {
             return Ok(());
         }
+        let emitted = shared.wants_begin_frame() && shared.note_begin_frame(vsync_at);
+        if emitted {
+            shared.notify_ui();
+        }
         let Some(request) = shared.take_frame() else {
-            debug_assert!(false, "waitable consumed without a pending frame");
+            if emitted {
+                wait_for_work_or_completion(shared, Some(shared.refresh_period()))?;
+            }
             continue;
         };
         drain_completed(renderer, shared, submitted, &mut statistics);
@@ -1665,58 +1738,62 @@ fn wait_for_work_or_completion(
     }
 }
 
-fn wait_for_waitable(
+fn wait_for_frame_opportunity(
     renderer: &mut GpuRenderer,
     shared: &Shared,
     submitted: &mut VecDeque<SubmittedFrame>,
     statistics: &mut FrameStatisticsClock,
-) -> Result<bool, EngineError> {
+) -> Result<Option<Instant>, EngineError> {
     let Some(waitable) = renderer.waitable() else {
-        return Ok(true);
-    };
-    if renderer.take_first_present_skip() {
-        return Ok(true);
-    }
-    loop {
-        match wait_for_pair(waitable, shared.completion, "waitable, completion")? {
-            Some(0) => return Ok(true),
-            Some(_) => {
-                drain_completed(renderer, shared, submitted, statistics);
-                if shared.shutdown_requested() || renderer.window_occluded() {
-                    return Ok(false);
-                }
-            }
-            None => {
-                crate::render::windows::diagnostics::present_waitable_timeout();
-                if let Some(error) = renderer.check_device_lost() {
-                    return Err(error);
-                }
-                if shared.shutdown_requested() || renderer.window_occluded() {
-                    return Ok(false);
-                }
-                std::thread::sleep(PRESENT_STALL_BACKOFF);
-            }
+        wait_for_work_or_completion(shared, Some(shared.refresh_period()))?;
+        if shared.shutdown_requested() || renderer.window_occluded() {
+            return Ok(None);
         }
+        return Ok(Some(Instant::now()));
+    };
+    if !shared.wants_begin_frame() && renderer.take_first_present_skip() {
+        return Ok(Some(Instant::now()));
     }
-}
-
-fn wait_for_pair(low: HANDLE, high: HANDLE, label: &str) -> Result<Option<usize>, EngineError> {
-    let wait = unsafe { WaitForMultipleObjects(&[low, high], false, PRESENT_TIMEOUT_MS) };
+    let millis = waitable_timeout(shared.refresh_period());
+    let wait = unsafe {
+        WaitForMultipleObjects(&[shared.work, shared.completion, waitable], false, millis)
+    };
     match wait.0 {
-        0 => Ok(Some(0)),
-        1 => Ok(Some(1)),
-        timeout if timeout == WAIT_TIMEOUT.0 => Ok(None),
+        0 => Ok(None),
+        1 => {
+            drain_completed(renderer, shared, submitted, statistics);
+            Ok(None)
+        }
+        2 => Ok(Some(Instant::now())),
+        timeout if timeout == WAIT_TIMEOUT.0 => {
+            crate::render::windows::diagnostics::present_waitable_timeout();
+            if let Some(error) = renderer.check_device_lost() {
+                return Err(error);
+            }
+            if shared.shutdown_requested() || renderer.window_occluded() {
+                return Ok(None);
+            }
+            Ok(Some(Instant::now()))
+        }
         _ => Err(EngineError::AppInit {
             detail: format_smolstr!(
-                "WaitForMultipleObjects({label}) failed: {wait:?} ({})",
+                "WaitForMultipleObjects(work, completion, waitable) failed: {wait:?} ({})",
                 std::io::Error::last_os_error()
             ),
         }),
     }
 }
 
-const PRESENT_TIMEOUT_MS: u32 = 1_000;
-const PRESENT_STALL_BACKOFF: Duration = Duration::from_millis(16);
+const DEFAULT_REFRESH_NANOS: u64 = 16_666_667;
+
+fn waitable_timeout(period: Duration) -> u32 {
+    let timeout = period.saturating_mul(2);
+    let millis = timeout.as_nanos().div_ceil(1_000_000);
+    u32::try_from(millis.min(u128::from(u32::MAX)))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
 const OCCLUDED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DISPLAY_REBUILD_ATTEMPTS: u32 = 5;
 const DISPLAY_REBUILD_BACKOFF: Duration = Duration::from_millis(200);
@@ -1798,17 +1875,18 @@ mod tests {
     use std::{
         collections::VecDeque,
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, OnceLock,
             atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         },
+        time::{Duration, Instant},
     };
 
     use smol_str::SmolStr;
 
     use super::{
-        AtlasSlots, CompositionRecovery, DisplayRecovery, FatalDisposition, FrameSink, PanicGuard,
-        Shared, State, StickyError, WindowFrameSink, fatal_disposition, pack_size,
-        recover_display_change, unpack_size,
+        AtlasSlots, CompositionRecovery, DEFAULT_REFRESH_NANOS, DisplayRecovery, FatalDisposition,
+        FrameSink, PanicGuard, Shared, State, StickyError, WindowFrameSink, fatal_disposition,
+        pack_size, recover_display_change, unpack_size, waitable_timeout,
     };
     use crate::{
         error::EngineError,
@@ -1820,6 +1898,7 @@ mod tests {
             frame::LatestFrame,
             windows::{compositor::GpuRenderer, display},
         },
+        window::frame_clock::FrameClock,
     };
 
     fn spec(page: u32, layers: u32) -> crate::render::AtlasArraySpec {
@@ -2033,6 +2112,8 @@ mod tests {
             #[cfg(test)]
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
+            clock: OnceLock::new(),
+            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
         })
     }
 
@@ -2336,5 +2417,66 @@ mod tests {
         terminated.mark_terminated();
         terminated.set_background([0.0, 1.0, 0.0, 1.0]);
         assert_eq!(terminated.take_background(), None);
+    }
+
+    #[test]
+    fn the_attached_clock_reports_begin_frames_on_vsync() {
+        let shared = test_shared();
+        assert!(!shared.wants_begin_frame(), "未接时钟不得要求产帧");
+        let clock = FrameClock::default();
+        shared.attach_clock(clock.clone());
+        assert!(!shared.wants_begin_frame(), "空闲时钟不得要求产帧");
+        assert!(clock.request_frame());
+        assert!(shared.wants_begin_frame());
+        let vsync_at = Instant::now();
+        assert!(shared.note_begin_frame(vsync_at), "有请求时 vsync 必须产帧");
+        let frame = clock.take_begin_frame().expect("必须产出 BeginFrame");
+        assert_eq!(
+            frame.present_deadline(),
+            vsync_at + shared.refresh_period(),
+            "present_deadline 必须等于 vsync + 刷新周期"
+        );
+        assert!(
+            !shared.note_begin_frame(vsync_at + shared.refresh_period()),
+            "请求消费后无新请求不得再产帧"
+        );
+    }
+
+    #[test]
+    fn the_refresh_hint_sets_the_present_period() {
+        let shared = test_shared();
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_nanos(DEFAULT_REFRESH_NANOS)
+        );
+        shared.note_refresh_hz(144.0);
+        let period = shared.refresh_period();
+        let hz = 1.0 / period.as_secs_f64();
+        assert!((hz - 144.0).abs() < 0.01, "144Hz 必须换算成对应周期");
+        shared.note_refresh_hz(0.0);
+        assert_eq!(shared.refresh_period(), period, "非法刷新率必须忽略");
+        shared.note_refresh_hz(f32::NAN);
+        assert_eq!(shared.refresh_period(), period, "NaN 刷新率必须忽略");
+    }
+
+    #[test]
+    fn the_begin_frame_wait_timeout_covers_at_least_two_refresh_periods() {
+        assert_eq!(
+            waitable_timeout(Duration::from_nanos(16_666_667)),
+            34,
+            "60Hz 兜底必须覆盖 2 个刷新周期"
+        );
+        assert_eq!(
+            waitable_timeout(Duration::from_nanos(6_944_444)),
+            14,
+            "144Hz 兜底必须覆盖 2 个刷新周期"
+        );
+        assert_eq!(waitable_timeout(Duration::from_millis(1)), 2);
+        assert!(waitable_timeout(Duration::from_secs(10)) >= 20_000);
+        assert_eq!(
+            waitable_timeout(Duration::ZERO),
+            1,
+            "零周期也必须给出正超时"
+        );
     }
 }

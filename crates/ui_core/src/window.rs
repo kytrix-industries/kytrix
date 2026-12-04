@@ -3,7 +3,7 @@ pub(crate) mod canvas_text;
 mod focus;
 mod frame;
 mod frame_budget;
-#[cfg(test)]
+#[cfg(any(windows, test))]
 pub(crate) mod frame_clock;
 mod paint;
 pub(crate) mod record;
@@ -280,7 +280,7 @@ pub struct Window {
     canvas_text_pending_frames: u8,
     canvas_text_skip_frames: u8,
     frame_budget: frame_budget::FrameBudget,
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     frame_clock: frame_clock::FrameClock,
     input_frame_pending: bool,
     scheduler: FrameScheduler,
@@ -388,7 +388,7 @@ impl Window {
             dpi_epoch: 0,
             scroll_epoch: 0,
             frame_budget: frame_budget::FrameBudget::default(),
-            #[cfg(test)]
+            #[cfg(any(windows, test))]
             frame_clock: frame_clock::FrameClock::default(),
             input_frame_pending: false,
             scheduler: FrameScheduler::new(),
@@ -719,9 +719,41 @@ impl Window {
     pub(crate) fn take_input_frame_pending(&mut self) -> bool {
         core::mem::take(&mut self.input_frame_pending)
     }
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub(crate) fn frame_clock(&self) -> &frame_clock::FrameClock {
         &self.frame_clock
+    }
+    #[cfg(windows)]
+    pub(crate) fn sync_begin_frame_clock(
+        &self,
+        minimized: bool,
+        animating: bool,
+        wants_frame: bool,
+        refresh_hz: Option<f32>,
+    ) {
+        if let Some(hz) = refresh_hz
+            && let Some(renderer) = self.renderer.as_ref()
+        {
+            renderer.note_refresh_hz(hz);
+        }
+        if minimized {
+            if self.frame_clock.pause() {
+                self.wake_renderer();
+            }
+            return;
+        }
+        let resumed = self.frame_clock.resume();
+        let animating_changed = self.frame_clock.set_animating(animating);
+        let requested = wants_frame && self.frame_clock.request_frame();
+        if resumed || requested || (animating_changed && animating) {
+            self.wake_renderer();
+        }
+    }
+    #[cfg(windows)]
+    fn wake_renderer(&self) {
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.wake();
+        }
     }
     pub(crate) fn note_frame_start(&mut self, now: std::time::Instant) {
         self.frame_budget.note_start(now);

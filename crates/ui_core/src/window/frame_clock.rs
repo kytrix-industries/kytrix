@@ -26,6 +26,7 @@ struct FrameClockState {
     paused: bool,
     pending: Option<BeginFrame>,
     sequence: u64,
+    #[cfg(test)]
     completion_deadline: Option<Instant>,
 }
 
@@ -33,26 +34,43 @@ struct FrameClockState {
 pub(crate) struct FrameClock(Arc<Mutex<FrameClockState>>);
 
 impl FrameClock {
-    pub(crate) fn request_frame(&self) {
-        self.lock().requested = true;
+    pub(crate) fn request_frame(&self) -> bool {
+        let mut state = self.lock();
+        if state.requested {
+            return false;
+        }
+        state.requested = true;
+        true
     }
 
-    pub(crate) fn set_animating(&self, animating: bool) {
-        self.lock().animating = animating;
+    pub(crate) fn set_animating(&self, animating: bool) -> bool {
+        let mut state = self.lock();
+        if state.animating == animating {
+            return false;
+        }
+        state.animating = animating;
+        true
     }
 
+    #[cfg(test)]
     pub(crate) fn is_animating(&self) -> bool {
         self.lock().animating
     }
 
+    #[cfg(test)]
     pub(crate) fn is_paused(&self) -> bool {
         self.lock().paused
     }
 
-    pub(crate) fn note_vsync(&self, vsync_at: Instant, period: Duration) {
+    pub(crate) fn needs_begin_frame(&self) -> bool {
+        let state = self.lock();
+        !state.paused && (state.requested || state.animating)
+    }
+
+    pub(crate) fn note_vsync(&self, vsync_at: Instant, period: Duration) -> bool {
         let mut state = self.lock();
         if state.paused || (!state.requested && !state.animating) {
-            return;
+            return false;
         }
         state.requested = false;
         state.sequence = state.sequence.saturating_add(1);
@@ -60,27 +78,35 @@ impl FrameClock {
             present_deadline: vsync_at + period,
             sequence: state.sequence,
         });
+        true
     }
 
     pub(crate) fn take_begin_frame(&self) -> Option<BeginFrame> {
         self.lock().pending.take()
     }
 
-    pub(crate) fn pause(&self) {
+    pub(crate) fn pause(&self) -> bool {
         let mut state = self.lock();
+        let changed = !state.paused;
         state.paused = true;
         state.pending = None;
         state.requested = false;
+        changed
     }
 
-    pub(crate) fn resume(&self) {
-        self.lock().paused = false;
+    pub(crate) fn resume(&self) -> bool {
+        let mut state = self.lock();
+        let changed = state.paused;
+        state.paused = false;
+        changed
     }
 
+    #[cfg(test)]
     pub(crate) fn set_completion_deadline(&self, deadline: Option<Instant>) {
         self.lock().completion_deadline = deadline;
     }
 
+    #[cfg(test)]
     pub(crate) fn next_completion_deadline(&self) -> Option<Instant> {
         self.lock().completion_deadline
     }
@@ -128,6 +154,26 @@ mod tests {
             clock.note_vsync(t0 + PERIOD * step, PERIOD);
         }
         assert!(clock.take_begin_frame().is_none(), "无工作不得产帧");
+    }
+
+    #[test]
+    fn needs_begin_frame_tracks_requests_animation_and_pause() {
+        let clock = FrameClock::default();
+        assert!(!clock.needs_begin_frame(), "空闲时钟不得要求产帧");
+        assert!(clock.request_frame());
+        assert!(!clock.request_frame(), "重复请求必须合并");
+        assert!(clock.needs_begin_frame());
+        clock.note_vsync(Instant::now(), PERIOD);
+        let _ = clock.take_begin_frame();
+        assert!(!clock.needs_begin_frame(), "请求已被 vsync 消费");
+        assert!(clock.set_animating(true));
+        assert!(!clock.set_animating(true));
+        assert!(clock.needs_begin_frame(), "animating 必须持续产帧");
+        assert!(clock.pause());
+        assert!(!clock.needs_begin_frame(), "pause 期间不得要求产帧");
+        assert!(clock.resume());
+        assert!(!clock.resume());
+        assert!(clock.needs_begin_frame(), "resume 后 animating 恢复产帧");
     }
 
     #[test]
