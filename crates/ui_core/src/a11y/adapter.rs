@@ -646,6 +646,9 @@ pub(crate) fn to_accesskit(record: &crate::a11y::A11yNode) -> accesskit::Node {
     if let Some(value) = &record.value {
         node.set_value(value.as_str());
     }
+    if record.role == A11yRole::TextRun && node.value().is_none() {
+        node.set_value("");
+    }
     if let Some(description) = &record.description {
         node.set_description(description.as_str());
     }
