@@ -1615,7 +1615,10 @@ pub(crate) fn logical_depth_of(
 
 pub(crate) fn resolve_focus(tree: &NodeTree, focus: Option<NodeId>) -> (NodeId, Option<NodeId>) {
     match focus {
-        Some(node) if tree.get(node).is_ok() => (node, None),
+        Some(node) if tree.get(node).is_ok() => (
+            lifted_skip_container(tree, node).unwrap_or_else(|| tree.root()),
+            None,
+        ),
         Some(node) => (tree.root(), Some(node)),
         None => (tree.root(), None),
     }
@@ -1633,7 +1636,7 @@ mod tests {
         node::{
             builder::NodeBuilder,
             id::NodeId,
-            tree::{LayoutBox, NodeTree},
+            tree::{HitFocusSkip, LayoutBox, NodeTree},
         },
         paint::style::StylePatch,
         text::TextStylePatch,
@@ -1773,6 +1776,40 @@ mod tests {
         let (focus, missing) = resolve_focus(&tree, Some(doomed));
         assert_eq!(focus, root, "陈旧焦点必须回退到根");
         assert_eq!(missing, Some(doomed), "并记一条 MissingFocusTarget");
+    }
+
+    #[test]
+    fn resolve_focus_skips_non_projectable_nodes() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = NodeBuilder::boxed().build(&mut tree, root).expect("panel");
+        assert_eq!(
+            resolve_focus(&tree, Some(panel)),
+            (panel, None),
+            "可投影节点必须直接命中"
+        );
+        let container = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .build(&mut tree, panel)
+            .expect("container");
+        assert_eq!(
+            resolve_focus(&tree, Some(container)),
+            (panel, None),
+            "不可投影节点必须上溯到最近的可投影祖先"
+        );
+        let outer = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .build(&mut tree, root)
+            .expect("outer");
+        let inner = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .build(&mut tree, outer)
+            .expect("inner");
+        assert_eq!(
+            resolve_focus(&tree, Some(inner)),
+            (root, None),
+            "全链不可投影必须回退 root"
+        );
     }
 
     #[test]

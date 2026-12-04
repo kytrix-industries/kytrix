@@ -9,8 +9,9 @@ use crate::{
     },
     app::App,
     event::{Event, ImeEvent},
+    focus::behavior::FocusBehavior,
     math::px,
-    node::{builder::NodeBuilder, id::NodeId},
+    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
     paint::color::Color,
     text::TextStylePatch,
     text_edit::EditableSpec,
@@ -781,4 +782,36 @@ fn the_plaintext_scan_covers_custom_action_labels() {
     }
     let (snapshot, _tree) = full_tree(&mut app, window);
     assert_no_plaintext(&snapshot, "s3cret");
+}
+
+#[test]
+fn a_container_focus_resolves_before_the_public_a11y_delivery() {
+    let (_runtime, mut app, window) = new_app();
+    let root = app.window(window).expect("window").tree().root();
+    let panel = NodeBuilder::boxed()
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("panel");
+    let container = NodeBuilder::boxed()
+        .hit_focus_skip(HitFocusSkip::Container)
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), panel)
+        .expect("container");
+    assert!(
+        app.set_focus(window, Some(container)),
+        "Container 节点必须能通过公开 API 获得焦点"
+    );
+
+    let (snapshot, tree) = full_tree(&mut app, window);
+    assert_eq!(
+        snapshot.focus_node().engine,
+        panel,
+        "a11y 交付的焦点必须是最近的可投影祖先"
+    );
+    let state = tree.state();
+    let focused = state.focus().expect("TreeUpdate 焦点必须可解析");
+    assert_eq!(
+        focused.id(),
+        node_ref(state, snapshot.focus()).id(),
+        "consumer 解析到的焦点必须与快照的焦点记录一致"
+    );
 }

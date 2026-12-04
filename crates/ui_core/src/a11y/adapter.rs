@@ -436,18 +436,16 @@ impl A11yBridge {
         let mut focus_node =
             if let Some(record) = nodes.iter().find(|record| record.engine == focus_id) {
                 record.clone()
-            } else {
-                let mut record = node_a11y_records_with_cache(
-                    tree,
-                    focus_id,
-                    scale,
-                    title,
-                    &mut self.ids,
-                    &mut self.tables,
-                    &build,
-                    diagnostics,
-                )
-                .expect("resolve_focus 已保证焦点节点存活");
+            } else if let Some(mut record) = node_a11y_records_with_cache(
+                tree,
+                focus_id,
+                scale,
+                title,
+                &mut self.ids,
+                &mut self.tables,
+                &build,
+                diagnostics,
+            ) {
                 let before = record.node.children.len();
                 let text_run = record.text_run.as_ref().map(|run| run.id);
                 record.node.children.retain(|child| {
@@ -461,6 +459,19 @@ impl A11yBridge {
                 }
                 focus_text_run = record.text_run;
                 record.node
+            } else {
+                diagnostics.push(A11yDiagnostic::MissingFocusTarget { node: focus_id });
+                node_a11y_records_with_cache(
+                    tree,
+                    tree.root(),
+                    scale,
+                    title,
+                    &mut self.ids,
+                    &mut self.tables,
+                    &build,
+                    diagnostics,
+                )?
+                .node
             };
         apply_caret(&mut focus_node, caret);
         for engine in relation_engines(&self.ids, &focus_node) {
@@ -468,21 +479,15 @@ impl A11yBridge {
                 self.refresh.push(engine);
             }
         }
-        self.delivered.insert(focus_id);
-        self.queued.remove(&focus_id);
+        self.delivered.insert(focus_node.engine);
+        self.queued.remove(&focus_node.engine);
         self.last_focus = Some(focus_id);
-        let root_id = self
-            .ids
-            .stable_of(tree.root())
-            .expect("根节点必然在 id 分配器里（首笔起）");
+        let root_id = self.ids.stable_of(tree.root())?;
         Some(A11yTreeSnapshot {
             full: emit_tree_info,
             root: root_id,
             nodes,
-            focus: self
-                .ids
-                .stable_of(focus_id)
-                .expect("焦点节点刚被 node_a11y 分配 id"),
+            focus: focus_node.id,
             focus_node,
             focus_text_run,
             focus_ancestors,
@@ -833,7 +838,11 @@ mod tests {
         },
         focus::behavior::FocusBehavior,
         math::{DevicePixelRatio, dp, px},
-        node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
+        node::{
+            builder::NodeBuilder,
+            id::NodeId,
+            tree::{HitFocusSkip, NodeTree},
+        },
         paint::style::StylePatch,
         text::TextStylePatch,
     };
@@ -2452,5 +2461,112 @@ mod tests {
             "虚拟 TextRun 不得被 caret hint 写 self-referencing 选区"
         );
         assert!(to_accesskit(record).text_selection().is_none());
+    }
+
+    #[test]
+    fn a_container_focus_is_delivered_as_its_nearest_projectable_ancestor() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = NodeBuilder::boxed().build(&mut tree, root).expect("panel");
+        let container = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .focus(FocusBehavior::Tab)
+            .build(&mut tree, panel)
+            .expect("container");
+        let mut bridge = A11yBridge::new();
+
+        let snapshot = take(&mut bridge, &mut tree, Some(container))
+            .expect("不可投影节点获得焦点时 a11y 交付必须继续");
+        assert!(snapshot.full, "首笔必须是全树");
+        assert_eq!(
+            snapshot.focus_node.engine, panel,
+            "不可投影的焦点节点必须上溯到最近的可投影祖先"
+        );
+        assert_eq!(
+            snapshot.focus,
+            snapshot.node_for(panel).expect("panel record").id,
+            "focus 字段必须指向可投影祖先的稳定 id"
+        );
+        assert!(
+            !bridge.focus_pending(&tree, Some(container)),
+            "解析结果不变时不得残留焦点待办"
+        );
+        assert!(!bridge.pending(&tree, Some(container)), "交付后必须无工作");
+    }
+
+    #[test]
+    fn a_container_chain_without_a_projectable_ancestor_falls_back_to_root_focus() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let outer = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .build(&mut tree, root)
+            .expect("outer");
+        let inner = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .focus(FocusBehavior::Tab)
+            .build(&mut tree, outer)
+            .expect("inner");
+        let mut bridge = A11yBridge::new();
+
+        let snapshot = take(&mut bridge, &mut tree, Some(inner))
+            .expect("全链不可投影时必须回退 root 继续交付");
+        assert_eq!(
+            snapshot.focus_node.engine, root,
+            "找不到可投影祖先时必须回退 root"
+        );
+        assert_eq!(
+            snapshot.focus.get(),
+            snapshot.root.get(),
+            "focus 字段必须指向 root 的稳定 id"
+        );
+        assert!(
+            !bridge.pending(&tree, Some(inner)),
+            "全链回退 root 的交付后必须无工作"
+        );
+    }
+
+    #[test]
+    fn a_container_focus_change_is_delivered_on_the_incremental_path() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = NodeBuilder::boxed().build(&mut tree, root).expect("panel");
+        let container = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .focus(FocusBehavior::Tab)
+            .build(&mut tree, panel)
+            .expect("container");
+        let mut bridge = A11yBridge::new();
+        let _ = take(&mut bridge, &mut tree, None).expect("首笔");
+
+        assert!(
+            bridge.focus_pending(&tree, Some(container)),
+            "焦点移到 Container 后解析目标变化，必须待交付"
+        );
+        let patch = take(&mut bridge, &mut tree, Some(container)).expect("增量焦点交付不得 panic");
+        assert!(!patch.full, "仅焦点变化必须走增量路径");
+        assert_eq!(
+            patch.focus_node.engine, panel,
+            "增量笔的焦点记录必须是可投影祖先"
+        );
+        assert_eq!(
+            patch.focus,
+            patch.node_for(panel).expect("panel record").id,
+            "增量笔的 focus 字段必须指向可投影祖先"
+        );
+        let update = to_tree_update(&patch);
+        assert_eq!(
+            update.focus,
+            AkNodeId(patch.focus_node.id.get()),
+            "TreeUpdate 焦点必须是解析后的稳定 id"
+        );
+        assert!(
+            update.nodes.iter().any(|(id, _)| *id == update.focus),
+            "焦点节点必须与 focus 同笔送达"
+        );
+        assert!(
+            !bridge.focus_pending(&tree, Some(container)),
+            "交付后解析结果必须稳定"
+        );
     }
 }
