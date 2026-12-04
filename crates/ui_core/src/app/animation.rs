@@ -1040,10 +1040,12 @@ pub(crate) fn needs_service(app: &App, window: WindowId) -> bool {
             .is_some_and(|target| !target.scroll_handoffs().is_empty())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn has_animations(app: &App) -> bool {
     !app.animations.is_empty()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn needs_continuous_frames(app: &App) -> bool {
     has_animations(app) && app.animations.iter().any(|slot| slot.handoff.is_none())
 }
@@ -2333,9 +2335,9 @@ mod compositor_motion_tests {
         let window = app.window_id();
         for _ in 0..12 {
             app.app_mut().advance_clock(Duration::from_millis(16));
-            let _ = app.app_mut().frame_forced(window).expect("window");
+            let _ = app.app_mut().frame(window).expect("window");
             if !app.app().needs_continuous_frames() {
-                let _ = app.app_mut().frame_forced(window).expect("window");
+                let _ = app.app_mut().frame(window).expect("window");
                 return true;
             }
         }
@@ -2445,7 +2447,7 @@ mod compositor_motion_tests {
         app.app_mut().on_animation_complete(move |_, _| {
             observed.set(observed.get() + 1);
         });
-        let report = app.app_mut().frame_tick(false).expect("pump tick");
+        let report = app.app_mut().frame_tick().expect("pump tick");
         assert_eq!(
             report.built, 1,
             "交棒收敛必须由 frame_tick 泵出提交帧（不能只按窗口脏位过滤候选）"
@@ -3615,7 +3617,7 @@ mod compositor_motion_tests {
         let window = app.window_id();
         for _ in 0..frames {
             app.app_mut().advance_clock(Duration::from_millis(8));
-            let _ = app.app_mut().frame_forced(window).expect("window");
+            let _ = app.app_mut().frame(window).expect("window");
         }
     }
 

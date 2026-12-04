@@ -24,6 +24,10 @@ use crate::{
     },
 };
 
+fn pumps_modal_tick(msg: u32) -> bool {
+    msg == WM_APP_FRAME_WAKE || msg == WM_APP_COMPOSITION_WAKE
+}
+
 pub(crate) extern "system" fn wndproc(
     hwnd: HWND,
     msg: u32,
@@ -246,19 +250,22 @@ pub(crate) extern "system" fn wndproc(
             }
         }
 
-        if msg == WM_APP_FRAME_WAKE {
-            if (*state).dispatcher().in_modal_loop()
-                && let Some(step) = (*state).modal_tick_step()
-                && let Some(error) = step.run()
-            {
-                let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndProcState;
-                if !state.is_null() {
-                    (*state).note_pending_error(error);
+        if pumps_modal_tick(msg) {
+            if (*state).dispatcher().in_modal_loop() {
+                let error = if msg == WM_APP_FRAME_WAKE {
+                    (*state).modal_tick_step().and_then(|step| step.run())
+                } else {
+                    (*state)
+                        .modal_tick_step()
+                        .and_then(|step| step.run_tokens())
+                };
+                if let Some(error) = error {
+                    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndProcState;
+                    if !state.is_null() {
+                        (*state).note_pending_error(error);
+                    }
                 }
             }
-            return LRESULT(0);
-        }
-        if msg == WM_APP_COMPOSITION_WAKE {
             return LRESULT(0);
         }
         if msg == WM_TIMER {
@@ -435,4 +442,22 @@ pub(super) fn appearance_dark(lparam: isize) -> Option<bool> {
 
 pub(super) fn encode_point(x: i32, y: i32) -> isize {
     ((((y as u32) << 16) | (x as u32 & 0xFFFF)) as i32) as isize
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
+
+    use super::pumps_modal_tick;
+    use crate::platform::dispatcher::{WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE};
+
+    #[test]
+    fn both_wake_messages_pump_the_modal_tick() {
+        assert!(pumps_modal_tick(WM_APP_FRAME_WAKE));
+        assert!(
+            pumps_modal_tick(WM_APP_COMPOSITION_WAKE),
+            "renderer token 唤醒必须与 FRAME_WAKE 走同一模态 tick 路径"
+        );
+        assert!(!pumps_modal_tick(WM_PAINT));
+    }
 }

@@ -39,8 +39,6 @@ pub(crate) struct Dispatcher {
     thread: AtomicU32,
     #[cfg(windows)]
     modal_loops: AtomicU32,
-    #[cfg(windows)]
-    wake_later_armed: AtomicBool,
 }
 
 impl Dispatcher {
@@ -58,8 +56,6 @@ impl Dispatcher {
             thread: AtomicU32::new(0),
             #[cfg(windows)]
             modal_loops: AtomicU32::new(0),
-            #[cfg(windows)]
-            wake_later_armed: AtomicBool::new(false),
         })
     }
 
@@ -92,24 +88,6 @@ impl Dispatcher {
     }
 
     #[cfg(windows)]
-    pub(crate) fn wake_later(self: &Arc<Self>, delay: std::time::Duration) {
-        if self.wake_later_armed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let dispatcher = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name("kytrix-wake-later".to_owned())
-            .spawn(move || {
-                std::thread::sleep(delay);
-                dispatcher.wake_later_armed.store(false, Ordering::Release);
-                dispatcher.wake();
-            });
-        if spawned.is_err() {
-            self.wake_later_armed.store(false, Ordering::Release);
-        }
-    }
-
-    #[cfg(windows)]
     pub(crate) fn enter_modal_loop(&self) {
         self.modal_loops.fetch_add(1, Ordering::AcqRel);
     }
@@ -135,7 +113,7 @@ impl Dispatcher {
         self.modal_loops.load(Ordering::Acquire) > 0
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn has_pending_wake(&self) -> bool {
         self.frame_pending.load(Ordering::Acquire)
     }
@@ -241,36 +219,17 @@ mod tests {
         assert_eq!(POSTS.load(Ordering::SeqCst), 2);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn wake_later_posts_once_after_the_delay_and_coalesces() {
+    fn has_pending_wake_tracks_the_frame_wake_flag() {
         let _guard = lock();
         POSTS.store(0, Ordering::SeqCst);
         let dispatcher = Dispatcher::with_post(counting_post);
-
-        dispatcher.wake_later(std::time::Duration::from_millis(5));
-        dispatcher.wake_later(std::time::Duration::from_millis(5));
-        assert_eq!(
-            POSTS.load(Ordering::SeqCst),
-            0,
-            "延迟唤醒不得在延迟到达前 post"
-        );
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !dispatcher.has_pending_wake() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(
-            dispatcher.has_pending_wake(),
-            "延迟唤醒必须在 2 s 内到达（否则被推迟的帧要等松手才上屏）"
-        );
-        assert_eq!(
-            POSTS.load(Ordering::SeqCst),
-            1,
-            "两次挂起必须合并成一次 post"
-        );
+        assert!(!dispatcher.has_pending_wake());
+        dispatcher.wake();
+        assert!(dispatcher.has_pending_wake());
+        assert!(dispatcher.take_frame_wake());
+        assert!(!dispatcher.has_pending_wake());
     }
-
     #[test]
     fn failed_post_keeps_the_pending_flag() {
         fn failing_post(_hwnd: isize, _thread: u32) -> bool {

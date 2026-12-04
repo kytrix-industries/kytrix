@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+use std::time::Instant;
+
 use super::{App, RemoveOutcome, input};
 use crate::{
     error::EngineError,
@@ -232,28 +235,25 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
     }
 }
 
-pub(crate) fn frame_tick(app: &mut App, force: bool) -> Result<FrameTickReport, EngineError> {
-    frame_tick_among(app, force, None)
+pub(crate) fn frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> {
+    frame_tick_among(app, None)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn frame_tick_visible(
     app: &mut App,
-    force: bool,
     visible: &[WindowId],
 ) -> Result<FrameTickReport, EngineError> {
-    frame_tick_among(app, force, Some(visible))
+    frame_tick_among(app, Some(visible))
 }
 
 fn frame_tick_among(
     app: &mut App,
-    force: bool,
     visible: Option<&[WindowId]>,
 ) -> Result<FrameTickReport, EngineError> {
     app.poll_window_resources();
     let ids: Vec<WindowId> = app.windows.keys().copied().collect();
-    let mut candidates: Vec<(bool, Option<std::time::Instant>, u32)> =
-        Vec::with_capacity(ids.len());
+    let mut candidates: Vec<(bool, u32)> = Vec::with_capacity(ids.len());
     for id in ids {
         if visible.is_some_and(|visible| !visible.contains(&id)) {
             continue;
@@ -264,27 +264,20 @@ fn frame_tick_among(
         if !window.wants_frame() && !app.window_needs_service(id) {
             continue;
         }
-        candidates.push((
-            !window.input_frame_pending(),
-            window.frame_budget_next(),
-            id.to_bits(),
-        ));
+        candidates.push((!window.input_frame_pending(), id.to_bits()));
     }
     candidates.sort_unstable();
     let pending = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
     let max = app.max_windows_per_tick();
     let mut built = 0u32;
     let mut deferred = 0u32;
-    for (_, _, bits) in candidates {
+    for (_, bits) in candidates {
         let id = WindowId::from_raw(bits);
         if built >= max {
-            if let Some(window) = app.windows.get_mut(&id) {
-                window.note_window_schedule_deferral();
-            }
             deferred += 1;
             continue;
         }
-        match super::frame::frame(app, id, force) {
+        match super::frame::frame(app, id) {
             Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
             Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
             Some(Err(error)) => return Err(error),
@@ -292,7 +285,7 @@ fn frame_tick_among(
     }
     app.note_window_schedule_tick(built, deferred, pending.saturating_sub(built));
     if deferred > 0 {
-        app.request_frame();
+        app.dispatcher.wake();
     }
     Ok(FrameTickReport {
         built,
@@ -302,42 +295,53 @@ fn frame_tick_among(
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn begin_frame_windows(
-    app: &App,
-) -> Vec<(WindowId, crate::window::frame_clock::BeginFrame)> {
-    let mut ready: Vec<(WindowId, crate::window::frame_clock::BeginFrame)> =
-        Vec::with_capacity(app.windows.len());
-    ready.extend(app.windows.iter().filter_map(|(&id, window)| {
-        window
-            .frame_clock()
-            .take_begin_frame()
-            .map(|frame| (id, frame))
-    }));
-    ready.sort_unstable_by_key(|(id, frame)| {
-        (frame.present_deadline(), frame.sequence(), id.to_bits())
-    });
-    ready
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn begin_frame_tick(
-    app: &mut App,
-    begin_frames: &[(WindowId, crate::window::frame_clock::BeginFrame)],
-) -> Result<FrameTickReport, EngineError> {
-    let pending = u32::try_from(begin_frames.len()).unwrap_or(u32::MAX);
+pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> {
+    app.poll_window_resources();
+    let mut candidates: Vec<(bool, Instant, u64, u32)> = Vec::with_capacity(app.windows.len());
+    for (id, window) in &app.windows {
+        let Some(frame) = window.frame_clock().peek_begin_frame() else {
+            continue;
+        };
+        candidates.push((
+            !window.input_frame_pending(),
+            frame.present_deadline(),
+            frame.sequence(),
+            id.to_bits(),
+        ));
+    }
+    candidates.sort_unstable();
+    let pending = u32::try_from(candidates.len()).unwrap_or(u32::MAX);
+    let max = app.max_windows_per_tick();
     let mut built = 0u32;
-    for (window, _) in begin_frames {
-        match super::frame::frame(app, *window, true) {
+    let mut taken = 0u32;
+    let mut deferred = 0u32;
+    for (_, _, _, bits) in candidates {
+        let id = WindowId::from_raw(bits);
+        if built >= max {
+            deferred += 1;
+            continue;
+        }
+        let Some(window) = app.windows.get(&id) else {
+            continue;
+        };
+        let Some(_frame) = window.frame_clock().take_begin_frame() else {
+            continue;
+        };
+        taken += 1;
+        match super::frame::frame(app, id) {
             Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
             Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
             Some(Err(error)) => return Err(error),
         }
     }
-    app.note_window_schedule_tick(built, 0, pending.saturating_sub(built));
+    app.note_window_schedule_tick(built, deferred, pending.saturating_sub(taken));
+    if deferred > 0 {
+        app.dispatcher.wake();
+    }
     Ok(FrameTickReport {
         built,
-        deferred: 0,
-        pending: pending.saturating_sub(built),
+        deferred,
+        pending: pending.saturating_sub(taken),
     })
 }
 
@@ -633,48 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn begin_frame_windows_drains_each_window_clock_in_present_deadline_order() {
-        let runtime = runtime();
-        let mut app = App::new(runtime.handle().clone());
-        let first = app.create_window(WindowOptions::default());
-        let second = app.create_window(WindowOptions::default());
-        let period = Duration::from_millis(8);
-        let t0 = Instant::now();
-        let first_clock = app.window(first).expect("window").frame_clock();
-        let second_clock = app.window(second).expect("window").frame_clock();
-        assert!(
-            first_clock.take_begin_frame().is_none(),
-            "新建窗口没有待取 token"
-        );
-        first_clock.request_frame();
-        first_clock.note_vsync(t0, period);
-        let ready = app.begin_frame_windows();
-        assert_eq!(ready.len(), 1, "只有持有 BeginFrame 的窗口进入调度");
-        assert_eq!(ready[0].0, first);
-        assert_eq!(ready[0].1.sequence(), 1);
-        assert!(
-            second_clock.take_begin_frame().is_none(),
-            "未请求的窗口 clock 不得被唤醒"
-        );
-
-        second_clock.request_frame();
-        second_clock.note_vsync(t0 + period, period);
-        first_clock.request_frame();
-        first_clock.note_vsync(t0 + period * 3, period);
-        let ready = app.begin_frame_windows();
-        assert_eq!(ready.len(), 2);
-        assert_eq!(ready[0].0, second, "present_deadline 更早的窗口先调度");
-        assert_eq!(ready[0].1.present_deadline(), t0 + period * 2);
-        assert_eq!(ready[1].0, first);
-        assert_eq!(ready[1].1.present_deadline(), t0 + period * 4);
-        assert_eq!(ready[1].1.sequence(), 2, "sequence 按窗口独立递增");
-        assert!(
-            app.begin_frame_windows().is_empty(),
-            "取走的 token 不得重复调度"
-        );
-    }
-
-    #[test]
     fn begin_frame_tick_builds_only_windows_holding_a_begin_frame() {
         let runtime = runtime();
         let mut app = App::new(runtime.handle().clone());
@@ -688,12 +650,9 @@ mod tests {
         let clock = app.window(first).expect("window").frame_clock();
         clock.request_frame();
         clock.note_vsync(Instant::now(), Duration::from_millis(8));
-        let begin_frames = app.begin_frame_windows();
-        assert_eq!(begin_frames.len(), 1);
-        let report = app
-            .begin_frame_tick(&begin_frames)
-            .expect("begin frame tick");
+        let report = app.begin_frame_tick().expect("begin frame tick");
         assert_eq!(report.built, 1);
+        assert_eq!(report.deferred, 0);
         assert_eq!(report.pending, 0);
         assert!(
             app.window(first).expect("window").frame_index().get() >= 1,
@@ -706,25 +665,77 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "test-support")]
     #[test]
-    fn begin_frame_tick_bypasses_the_frame_budget_for_token_windows() {
+    fn begin_frame_tick_defers_overflow_windows_and_keeps_their_tokens() {
         let runtime = runtime();
         let mut app = App::new(runtime.handle().clone());
-        let window = app.create_window(WindowOptions::default());
-        {
-            let target = app.window_mut(window).expect("window");
-            target.set_frame_budget_test_interval(Duration::from_millis(100));
-            target.request_repaint();
-            target.note_frame_start(Instant::now());
+        let earliest = app.create_window(WindowOptions::default());
+        let deferred_window = app.create_window(WindowOptions::default());
+        let input_window = app.create_window(WindowOptions::default());
+        for id in [earliest, deferred_window, input_window] {
+            if let Some(window) = app.window_mut(id) {
+                window.request_repaint();
+            }
         }
-        let clock = app.window(window).expect("window").frame_clock();
-        clock.request_frame();
-        clock.note_vsync(Instant::now(), Duration::from_millis(8));
-        let begin_frames = app.begin_frame_windows();
-        let report = app
-            .begin_frame_tick(&begin_frames)
-            .expect("begin frame tick");
-        assert_eq!(report.built, 1, "持 token 的窗口必须临时绕过 FrameBudget");
+        app.set_max_windows_per_tick(2);
+        let period = Duration::from_millis(8);
+        let t0 = Instant::now();
+        for (id, deadline) in [
+            (earliest, t0 + period),
+            (deferred_window, t0 + period * 2),
+            (input_window, t0 + period * 3),
+        ] {
+            let clock = app.window(id).expect("window").frame_clock();
+            clock.request_frame();
+            clock.note_vsync(deadline - period, period);
+        }
+        app.window_mut(input_window)
+            .expect("window")
+            .note_input_frame_pending();
+        let _ = app.take_pump_wake_for_test();
+        let report = app.begin_frame_tick().expect("begin frame tick");
+        assert_eq!(
+            report.built, 2,
+            "每 tick 最多构建 max_windows_per_tick 个窗口"
+        );
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.pending, 1);
+        assert!(
+            app.take_pump_wake_for_test(),
+            "顺延窗口必须唤醒泵，否则 token 会等到下一次无关唤醒才被消费"
+        );
+        assert!(
+            app.window(input_window)
+                .expect("window")
+                .frame_index()
+                .get()
+                >= 1,
+            "输入帧必须优先于 deadline 排序"
+        );
+        assert!(
+            app.window(earliest).expect("window").frame_index().get() >= 1,
+            "token 更早的窗口先构建"
+        );
+        assert_eq!(
+            app.window(deferred_window)
+                .expect("window")
+                .frame_index()
+                .get(),
+            0,
+            "超出预算的窗口本 tick 不得构建"
+        );
+
+        let report = app.begin_frame_tick().expect("second begin frame tick");
+        assert_eq!(report.built, 1, "被顺延窗口的 token 必须保留到下一 tick");
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.pending, 0);
+        assert!(
+            app.window(deferred_window)
+                .expect("window")
+                .frame_index()
+                .get()
+                >= 1,
+            "顺延窗口必须在下一 tick 构建"
+        );
     }
 }

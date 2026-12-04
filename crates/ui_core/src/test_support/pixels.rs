@@ -1888,7 +1888,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         let reemitted = app.frame_record().clone();
         let reference = replay_record(&app, &mut pixels, &reemitted);
         let reference_pixels = pixels_of(&reference).clone();
@@ -2517,7 +2517,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         let reemitted = app.frame_record().clone();
         let reference = replay_record(&app, &mut pixels, &reemitted);
         assert_eq!(
@@ -3082,7 +3082,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = baked.app_mut().frame_forced(window).expect("窗口");
+        let _ = baked.app_mut().frame(window).expect("窗口");
         let _ = baked_id;
         let baked_scale = baked
             .app()
@@ -3233,7 +3233,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         let reemitted = app.frame_record().clone();
         let reference = replay_record(&app, &mut pixels, &reemitted);
         let reference_pixels = pixels_of(&reference).clone();
@@ -3513,7 +3513,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         assert_eq!(
             published_layers(&app).len(),
             0,

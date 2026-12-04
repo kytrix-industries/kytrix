@@ -376,7 +376,6 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
             .next_wake_deadline()
             .is_some_and(|deadline| deadline <= Instant::now()),
         continuous: app.needs_continuous_frames(),
-        deferred: app.has_deferred_frames(),
         a11y_retry: app.a11y_retry_pending(),
         a11y_backlog: app.a11y_backlog_pending(),
         quit: state.quit.pending(),
@@ -391,10 +390,9 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
 
     app.run_frame_hook();
     let continuous = app.needs_continuous_frames();
-    let deferred = app.has_deferred_frames();
     let wake = state.dispatcher.take_frame_wake();
-    if wake || changed || (tick && (continuous || deferred)) {
-        frame_all(app, &state.windows, tick && (continuous || deferred))?;
+    if wake || changed || (tick && continuous) {
+        frame_all(app, &state.windows)?;
     }
 
     sync_display_pacing(app, &state.windows, continuous);
@@ -424,9 +422,7 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     }
 
     if let Some(native) = state.windows.first() {
-        native.set_animating(
-            app.needs_continuous_frames() || app.has_deferred_frames() || app.a11y_retry_pending(),
-        );
+        native.set_animating(app.needs_continuous_frames() || app.a11y_retry_pending());
         native.set_wake_deadline(app.next_wake_deadline());
     }
 
@@ -470,9 +466,6 @@ fn sync_display_pacing(app: &mut App, windows: &[NativeWindow], continuous: bool
         let visible = native.is_visible();
         if let Some(window) = app.window_mut(native.id()) {
             window.set_frame_refresh_hz(native.maximum_frames_per_second());
-            if !visible {
-                window.clear_frame_budget_deferred();
-            }
             window.sync_pacing(continuous && visible);
         }
     }
@@ -644,13 +637,13 @@ fn request_full_republish_after_recovery(window: &mut Window) {
     window.force_full_republish();
 }
 
-fn frame_all(app: &mut App, windows: &[NativeWindow], force: bool) -> Result<(), EngineError> {
+fn frame_all(app: &mut App, windows: &[NativeWindow]) -> Result<(), EngineError> {
     let visible: SmallVec<[WindowId; 8]> = windows
         .iter()
         .filter(|native| native.is_visible())
         .map(NativeWindow::id)
         .collect();
-    app.frame_tick_visible(force, &visible)?;
+    app.frame_tick_visible(&visible)?;
     Ok(())
 }
 

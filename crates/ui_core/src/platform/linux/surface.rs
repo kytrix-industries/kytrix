@@ -2388,7 +2388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wl_output_mode_refresh_becomes_a_frame_budget_hint() {
+    fn a_wl_output_mode_refresh_becomes_a_refresh_hint() {
         assert_eq!(refresh_hz_from_millihz(60_000), Some(60.0));
         assert_eq!(refresh_hz_from_millihz(120_000), Some(120.0));
         assert_eq!(refresh_hz_from_millihz(143_981), Some(143.981));

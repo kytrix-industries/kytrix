@@ -9,8 +9,6 @@ pub enum FrameClass {
     #[default]
     #[serde(rename = "idle")]
     Idle,
-    #[serde(rename = "deferred")]
-    Deferred,
     #[serde(rename = "a11y")]
     A11y,
     #[serde(rename = "input")]
@@ -31,14 +29,13 @@ impl FrameClass {
     pub(crate) fn rank(self) -> u8 {
         match self {
             Self::Idle => 0,
-            Self::Deferred => 1,
-            Self::A11y => 2,
-            Self::Input => 3,
-            Self::Incremental => 4,
-            Self::Text => 5,
-            Self::Structural => 6,
-            Self::Full => 7,
-            Self::Bulk => 8,
+            Self::A11y => 1,
+            Self::Input => 2,
+            Self::Incremental => 3,
+            Self::Text => 4,
+            Self::Structural => 5,
+            Self::Full => 6,
+            Self::Bulk => 7,
         }
     }
 }
@@ -228,7 +225,7 @@ pub const ENCODE_SEGMENT_SCOPE: &str =
 
 pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame predicate in App::frame; a11y_take runs in the platform adapter outside the frame path";
 
-pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, compositor supervise/take_error, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus the frame budget gate and begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps compose_ns/submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
+pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, compositor supervise/take_error, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps compose_ns/submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
 
 pub const INPUT_SUBMIT_SCOPE: &str = "input_submit_ns is the S3b input frame submit cost T for a frame that latches at least one input event: input_dispatch_ns (hit test + focus + hover/press/cursor of every latched event, application work excluded) plus styles_ns, text_ns, layout_ns, paint_ns, delta_ns, absorb_ns and encode_ns; input_action_ns is the application work of the latched events (action handler callbacks plus the focus repair that runs inside dispatch) and stays outside T; pre_ns, a11y_ns, focus_ns, paint_prologue_ns, settle_ns, commit_ns (compose/submit/present path), submit_ns and trailing_ns stay outside T, order_ns is nested inside paint_ns, and a frame with input_events == 0 keeps input_submit_ns, input_dispatch_ns, input_action_ns and input_events at zero; frame_class ranks the worst work of the frame, so an input frame that also reshapes text is reported under that higher class while input_submit_ns still measures its T";
 
@@ -482,7 +479,6 @@ mod tests {
     fn the_promoted_frame_classes_serialize_explicitly() {
         for (class, name) in [
             (FrameClass::Idle, "idle"),
-            (FrameClass::Deferred, "deferred"),
             (FrameClass::A11y, "a11y"),
             (FrameClass::Input, "input"),
             (FrameClass::Incremental, "incremental"),
@@ -553,8 +549,7 @@ mod tests {
 
     #[test]
     fn frame_class_ranks_by_promotion_order() {
-        assert!(FrameClass::Idle.rank() < FrameClass::Deferred.rank());
-        assert!(FrameClass::Deferred.rank() < FrameClass::A11y.rank());
+        assert!(FrameClass::Idle.rank() < FrameClass::A11y.rank());
         assert!(FrameClass::A11y.rank() < FrameClass::Input.rank());
         assert!(FrameClass::Input.rank() < FrameClass::Incremental.rank());
         assert!(FrameClass::Incremental.rank() < FrameClass::Text.rank());

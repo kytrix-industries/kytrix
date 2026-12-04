@@ -53,10 +53,10 @@ const SOURCE_FRAME_GPU: &str = "perf-probe FrameProfile.gpu_ns";
 const SOURCE_DRAW_CALLS: &str = "perf-probe FrameProfile.draw_calls";
 const SOURCE_STARTUP: &str = "main entry Instant to the earliest observed committed frame: FramePresentation.published_at, or the observation instant when a committed frame is seen before any presentation evidence; first_presented_frame_ms uses the earliest presented_at evidence and falls back to completed_at (presented_source says which); the startup phase arms a timer check at most every 500ms and finishes at most 500ms after the first committed observation; timeout=true means no committed frame was observed within the startup limit and waited_ms then records the timeout wait, otherwise waited_ms is main-entry to first-committed-observation; checks counts startup timer checks";
 const SOURCE_DRIVES_FRAMES: &str = "true only for animation/scroll, which arm the frame ticker during measurement; static/text/idle keep the ticker disarmed and arm no per-frame timer (ticker_armed=false)";
-const SOURCE_DROP_RATE: &str = "drop_rate = dropped_frames / (presented_frames - 1), where intervals count = presented_frames - 1 and an interval counts as dropped when it exceeds 1.5x requested_refresh_hz period; dropped_frames/drop_rate are null unless drives_frames (pre-M1 FrameBudget may defer frames even for continuous scenarios)";
+const SOURCE_DROP_RATE: &str = "drop_rate = dropped_frames / (presented_frames - 1), where intervals count = presented_frames - 1 and an interval counts as dropped when it exceeds 1.5x requested_refresh_hz period; dropped_frames/drop_rate are null unless drives_frames (continuous scenarios only)";
 const SOURCE_EXPECTED_FRAMES: &str = "round(duration_s x requested_refresh_hz) when drives_frames, null otherwise; presented_frames counts frames with presentation evidence in the measurement window";
 const SOURCE_REFRESH_HZ: &str = "requested_refresh_hz is the CLI value used for drop threshold and expected_frames; measured_refresh_hz is the window display refresh used by the frame ticker. They may differ slightly; warnings lists mismatches >= 0.5 Hz, and when measured_refresh_hz is unavailable the ticker falls back to requested_refresh_hz";
-const SOURCE_IDLE: &str = "idle waits at least duration_s with the frame ticker disarmed and no frame requests; frames_committed/drives_frames=false/ticker_armed=false/frame_hook_invocations/frame_budget_deferrals are deltas over the measurement window; wake_reason is not exposed by the public API";
+const SOURCE_IDLE: &str = "idle waits at least duration_s with the frame ticker disarmed and no frame requests; frames_committed/drives_frames=false/ticker_armed=false/frame_hook_invocations are deltas over the measurement window; wake_reason is not exposed by the public API";
 const PRESENTED_SOURCE: &str = "presented_at";
 const COMPLETED_SOURCE: &str = "completed_at_fallback";
 const UNAVAILABLE_SOURCE: &str = "unavailable_timeout";
@@ -329,7 +329,6 @@ struct IdleReport {
     drives_frames: bool,
     ticker_armed: bool,
     frame_hook_invocations: u64,
-    frame_budget_deferrals: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -687,9 +686,7 @@ struct RunState {
     measure_start_index: u32,
     measure_end_index: u32,
     measure_start_hook: u64,
-    measure_start_deferrals: u64,
     idle_hook_invocations: u64,
-    idle_budget_deferrals: u64,
     idle_start_pending: bool,
     startup_started: Instant,
     startup_next_check: Instant,
@@ -738,9 +735,7 @@ impl RunState {
             measure_start_index: 0,
             measure_end_index: 0,
             measure_start_hook: 0,
-            measure_start_deferrals: 0,
             idle_hook_invocations: 0,
-            idle_budget_deferrals: 0,
             idle_start_pending: false,
             startup_started: now,
             startup_next_check: now,
@@ -923,7 +918,6 @@ impl RunState {
         self.phase_end = now + Duration::from_secs_f64(self.options.duration_s);
         self.measure_start_index = frame_index(app, self.window);
         self.measure_start_hook = app.frame_hook_invocations();
-        self.measure_start_deferrals = app.frame_budget_deferrals(self.window);
         self.idle_start_pending = self.current_scenario() == Some(ScenarioKind::Idle);
         self.next_text_write = now + TEXT_LOAD_INTERVAL;
     }
@@ -935,9 +929,6 @@ impl RunState {
         self.idle_hook_invocations = app
             .frame_hook_invocations()
             .saturating_sub(self.measure_start_hook);
-        self.idle_budget_deferrals = app
-            .frame_budget_deferrals(self.window)
-            .saturating_sub(self.measure_start_deferrals);
     }
 
     fn finish_scenario(&mut self, app: &mut App) {
@@ -1065,7 +1056,6 @@ impl RunState {
             drives_frames: false,
             ticker_armed: false,
             frame_hook_invocations: self.idle_hook_invocations,
-            frame_budget_deferrals: self.idle_budget_deferrals,
         }
     }
 
@@ -1974,7 +1964,6 @@ mod tests {
                     drives_frames: false,
                     ticker_armed: false,
                     frame_hook_invocations: 0,
-                    frame_budget_deferrals: 0,
                 }),
                 ..ScenariosReport::default()
             },
@@ -2065,7 +2054,6 @@ mod tests {
             "drives_frames",
             "ticker_armed",
             "frame_hook_invocations",
-            "frame_budget_deferrals",
         ] {
             assert!(
                 value["scenarios"]["idle"].get(key).is_some(),

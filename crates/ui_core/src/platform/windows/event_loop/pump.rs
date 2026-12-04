@@ -1,13 +1,4 @@
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use windows::Win32::{
     Foundation::HWND,
@@ -49,27 +40,6 @@ fn deadline_timer_millis(deadline: Instant, now: Instant) -> u32 {
 }
 
 const A11Y_RETRY_MS: u32 = 100;
-
-const FALLBACK_PACE: Duration = Duration::from_millis(16);
-
-const MAX_PACE_WAIT_MS: u64 = 100;
-
-const PACE_STOP_SLICE_MS: u64 = 20;
-
-fn pace_interval(app: &App, windows: &[NativeWindow]) -> Duration {
-    pace_interval_from(
-        windows
-            .first()
-            .and_then(|native| app.window(native.id()))
-            .and_then(Window::frame_refresh_hz),
-    )
-}
-
-fn pace_interval_from(refresh_hz: Option<f32>) -> Duration {
-    refresh_hz.map_or(FALLBACK_PACE, |hz| {
-        Duration::from_secs_f32(1.0 / hz).min(Duration::from_millis(MAX_PACE_WAIT_MS))
-    })
-}
 
 pub(super) fn install_input_thresholds(app: &mut App) {
     let (double_click, double_x, double_y, drag_x, drag_y) = unsafe {
@@ -174,108 +144,6 @@ fn apply_interaction_actions(actions: Vec<InteractionAction>) {
                 let _ = unsafe { ReleaseCapture() };
             }
         }
-    }
-}
-
-pub(super) struct FramePacer {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    interval: Duration,
-    tick: Arc<AtomicBool>,
-}
-
-impl FramePacer {
-    pub(super) fn new() -> Self {
-        Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            thread: None,
-            interval: FALLBACK_PACE,
-            tick: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub(super) fn sync(&mut self, active: bool, interval: Duration, dispatcher: &Arc<Dispatcher>) {
-        if !active {
-            self.shutdown();
-            return;
-        }
-        if self.thread.is_some() && self.interval == interval {
-            return;
-        }
-        self.shutdown();
-        let stop = Arc::new(AtomicBool::new(false));
-        let tick = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread_tick = Arc::clone(&tick);
-        let thread_dispatcher = Arc::clone(dispatcher);
-        self.thread = Some(std::thread::spawn(move || {
-            pace(thread_stop, thread_tick, interval, thread_dispatcher);
-        }));
-        self.stop = stop;
-        self.tick = tick;
-        self.interval = interval;
-    }
-
-    pub(super) fn take_tick(&self) -> bool {
-        self.tick.swap(false, Ordering::AcqRel)
-    }
-
-    pub(super) fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        self.interval = FALLBACK_PACE;
-        self.tick.store(false, Ordering::Release);
-    }
-}
-
-impl Default for FramePacer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for FramePacer {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn pace(
-    stop: Arc<AtomicBool>,
-    tick: Arc<AtomicBool>,
-    interval: Duration,
-    dispatcher: Arc<Dispatcher>,
-) {
-    let interval = interval.clamp(
-        Duration::from_millis(1),
-        Duration::from_millis(MAX_PACE_WAIT_MS),
-    );
-    let slice = Duration::from_millis(PACE_STOP_SLICE_MS);
-    let mut next = Instant::now() + interval;
-    loop {
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            let now = Instant::now();
-            if now >= next {
-                break;
-            }
-            let remaining = next.saturating_duration_since(now);
-            std::thread::sleep(remaining.min(slice));
-        }
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let now = Instant::now();
-        next += interval;
-        if next <= now {
-            next = now + interval;
-        }
-        tick.store(true, Ordering::Release);
-        dispatcher.wake();
     }
 }
 
@@ -453,7 +321,6 @@ pub(super) fn pump_loop(
     dispatcher: &Arc<Dispatcher>,
 ) -> Result<(), EngineError> {
     let mut message = MSG::default();
-    let mut pacer = FramePacer::new();
     let mut geometry = GeometryCache::new();
     let mut a11y_timer: Option<WindowId> = None;
     let mut deadline_timer: Option<WindowId> = None;
@@ -600,20 +467,8 @@ pub(super) fn pump_loop(
         }
         apply_interaction_actions(actions);
 
-        let (continuous, deferred, a11y_pending) = {
-            let app = app_cell.borrow();
-            (
-                app.needs_continuous_frames(),
-                app.has_deferred_frames(),
-                app.a11y_retry_pending(),
-            )
-        };
+        let a11y_pending = app_cell.borrow().a11y_retry_pending();
         if !windows.is_empty() {
-            let interval = {
-                let app = app_cell.borrow();
-                pace_interval(&app, windows)
-            };
-            pacer.sync(continuous || deferred, interval, dispatcher);
             let native = windows.first_mut().expect("上面已检查非空");
             let hwnd = HWND(native.hwnd_raw() as *mut core::ffi::c_void);
             if a11y_timer.is_some_and(|owner| owner != native.id()) {
@@ -632,8 +487,6 @@ pub(super) fn pump_loop(
                 }
                 _ => {}
             }
-        } else {
-            pacer.sync(false, FALLBACK_PACE, dispatcher);
         }
 
         {
@@ -647,38 +500,10 @@ pub(super) fn pump_loop(
             let mut app = app_cell.borrow_mut();
             app.run_frame_hook();
         }
-        let tick = pacer.take_tick();
-        let begin_frames = {
-            let app = app_cell.borrow();
-            app.begin_frame_windows()
-        };
-        if dispatcher.take_frame_wake() || tick || !begin_frames.is_empty() {
-            let mut app = app_cell.borrow_mut();
-            frame_all(&mut app, &begin_frames)?;
-        }
-
+        dispatcher.take_frame_wake();
         {
             let mut app = app_cell.borrow_mut();
-            for native in windows.iter() {
-                if native.is_minimized()
-                    && let Some(window) = app.window_mut(native.id())
-                {
-                    window.clear_frame_budget_deferred();
-                }
-            }
-        }
-        let (continuous, deferred) = {
-            let app = app_cell.borrow();
-            (app.needs_continuous_frames(), app.has_deferred_frames())
-        };
-        if windows.is_empty() {
-            pacer.sync(false, FALLBACK_PACE, dispatcher);
-        } else {
-            let interval = {
-                let app = app_cell.borrow();
-                pace_interval(&app, windows)
-            };
-            pacer.sync(continuous || deferred, interval, dispatcher);
+            app.begin_frame_tick()?;
         }
 
         {
@@ -795,17 +620,6 @@ fn sync_begin_frame_clocks(app: &mut App, windows: &[NativeWindow]) {
         let refresh_hz = window.frame_refresh_hz();
         window.sync_begin_frame_clock(minimized, animating, wants_frame, refresh_hz);
     }
-}
-
-pub(super) fn frame_all(
-    app: &mut App,
-    begin_frames: &[(WindowId, crate::window::frame_clock::BeginFrame)],
-) -> Result<(), EngineError> {
-    if begin_frames.is_empty() {
-        return Ok(());
-    }
-    app.begin_frame_tick(begin_frames)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -940,33 +754,6 @@ mod geometry_cache_tests {
         cache.retain_live(|id| id == window(2));
         assert_eq!(cache.len(), 1, "关闭的窗口必须丢掉缓存项");
         assert_eq!(cache.queries(), 3);
-    }
-}
-
-#[cfg(test)]
-mod pacer_tests {
-    use std::time::Duration;
-
-    use super::{FALLBACK_PACE, MAX_PACE_WAIT_MS, pace_interval_from};
-
-    #[test]
-    fn the_pacer_interval_follows_the_output_refresh_hint() {
-        assert_eq!(pace_interval_from(None), FALLBACK_PACE);
-        let hz60 = pace_interval_from(Some(60.0));
-        assert!(
-            (hz60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6,
-            "60 Hz 提示 ⇒ 16.67 ms 周期：{hz60:?}"
-        );
-        let hz144 = pace_interval_from(Some(144.0));
-        assert!(
-            (hz144.as_secs_f64() - 1.0 / 144.0).abs() < 1e-6,
-            "144 Hz 提示 ⇒ 6.94 ms 周期：{hz144:?}"
-        );
-        assert_eq!(
-            pace_interval_from(Some(0.5)),
-            Duration::from_millis(MAX_PACE_WAIT_MS),
-            "异常低的刷新率必须被上限保护（不能睡死）"
-        );
     }
 }
 

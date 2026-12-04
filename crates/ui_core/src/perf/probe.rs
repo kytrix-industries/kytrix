@@ -13,14 +13,12 @@ const ATLAS_SAMPLE_FRAMES: u32 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IdleReason {
     A11y,
-    Deferred,
 }
 
 impl IdleReason {
     const fn class(self) -> FrameClass {
         match self {
             Self::A11y => FrameClass::A11y,
-            Self::Deferred => FrameClass::Deferred,
         }
     }
 }
@@ -987,18 +985,10 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_deferred_attempt_is_classified_as_deferred() {
-        begin_frame(window(1));
-        note_idle_reason(IdleReason::Deferred);
-        let profile = finish(false, None).expect("deferred frame");
-        assert_eq!(profile.frame_class, FrameClass::Deferred);
-    }
-
-    #[test]
     fn an_idle_reason_does_not_leak_into_the_next_committed_frame() {
         begin_frame(window(1));
-        note_idle_reason(IdleReason::Deferred);
-        let _ = finish(false, None).expect("deferred frame");
+        note_idle_reason(IdleReason::A11y);
+        let _ = finish(false, None).expect("idle frame");
 
         begin_frame(window(1));
         let committed = finish(true, None).expect("committed frame");
@@ -1093,27 +1083,6 @@ mod tests {
                 .expect("a11y 帧 profile")
                 .frame_class,
             FrameClass::A11y
-        );
-    }
-
-    #[test]
-    fn a_budget_deferred_window_frame_is_classified_in_its_profile() {
-        let (mut app, window, node) = app_with_painted_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_refresh_hz(60.0);
-        let _ = app.frame(window).expect("窗口存在").expect("首帧");
-
-        assert!(app.request_node_repaint(window, node).expect("节点存在"));
-        let outcome = app.frame(window).expect("窗口存在").expect("推迟帧");
-        assert!(matches!(outcome, FrameOutcome::Idle));
-        assert_eq!(
-            app.window(window)
-                .expect("窗口存在")
-                .frame_profile()
-                .expect("推迟帧 profile")
-                .frame_class,
-            FrameClass::Deferred
         );
     }
 

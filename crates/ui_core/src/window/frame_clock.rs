@@ -81,6 +81,10 @@ impl FrameClock {
         true
     }
 
+    pub(crate) fn peek_begin_frame(&self) -> Option<BeginFrame> {
+        self.lock().pending
+    }
+
     pub(crate) fn take_begin_frame(&self) -> Option<BeginFrame> {
         self.lock().pending.take()
     }

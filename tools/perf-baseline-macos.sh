@@ -322,7 +322,7 @@ probe.update({
     "duration_s": idle["duration_s"], "warmup_s": idle["warmup_s"],
     "frames_committed": idle["frames_committed"],
     "frame_hook_invocations": idle["frame_hook_invocations"],
-    "frame_budget_deferrals": idle["frame_budget_deferrals"],
+    "frame_budget_deferrals": idle.get("frame_budget_deferrals"),
     "ticker_armed": idle["ticker_armed"],
 })
 json.dump(probe, sys.stdout)

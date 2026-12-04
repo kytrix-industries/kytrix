@@ -37,21 +37,10 @@ pub(crate) fn record(window: &Window) -> Option<&FrameRecord> {
 
 #[cfg(feature = "test-support")]
 pub(crate) fn record_idle(window: &mut Window) {
-    let mut record = FrameRecord::idle(
+    let record = FrameRecord::idle(
         FrameIndex(window.scheduler.committed()),
         std::mem::take(&mut window.stats),
     );
-    record.skipped_by_budget = window.frame_budget_deferrals();
-    window.record = Some(record);
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn record_budget_deferred(window: &mut Window) {
-    let mut record = FrameRecord::idle(
-        FrameIndex(window.scheduler.committed()),
-        std::mem::take(&mut window.stats),
-    );
-    record.skipped_by_budget = window.frame_budget_deferrals();
     window.record = Some(record);
 }
 

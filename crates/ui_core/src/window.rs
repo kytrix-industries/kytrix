@@ -2,7 +2,6 @@ mod a11y;
 pub(crate) mod canvas_text;
 mod focus;
 mod frame;
-mod frame_budget;
 #[cfg(any(windows, test))]
 pub(crate) mod frame_clock;
 mod paint;
@@ -58,6 +57,8 @@ use crate::{
 };
 
 pub(crate) const MAX_WINDOW_ID: u32 = crate::node::id::MAX_WINDOW_TAG;
+const MIN_REFRESH_HZ: f32 = 24.0;
+const MAX_REFRESH_HZ: f32 = 480.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowId(u32);
@@ -279,7 +280,7 @@ pub struct Window {
     scroll_epoch: u64,
     canvas_text_pending_frames: u8,
     canvas_text_skip_frames: u8,
-    frame_budget: frame_budget::FrameBudget,
+    refresh_hz: Option<f32>,
     #[cfg(any(windows, test))]
     frame_clock: frame_clock::FrameClock,
     input_frame_pending: bool,
@@ -387,7 +388,7 @@ impl Window {
             buffer_scale: 1,
             dpi_epoch: 0,
             scroll_epoch: 0,
-            frame_budget: frame_budget::FrameBudget::default(),
+            refresh_hz: None,
             #[cfg(any(windows, test))]
             frame_clock: frame_clock::FrameClock::default(),
             input_frame_pending: false,
@@ -701,17 +702,12 @@ impl Window {
     }
 
     pub(crate) fn set_frame_refresh_hz(&mut self, hz: f32) {
-        self.frame_budget.set_refresh_hz(hz);
+        self.refresh_hz =
+            (hz.is_finite() && (MIN_REFRESH_HZ..=MAX_REFRESH_HZ).contains(&hz)).then_some(hz);
     }
     #[must_use]
     pub(crate) fn frame_refresh_hz(&self) -> Option<f32> {
-        self.frame_budget.refresh_hz()
-    }
-    pub(crate) fn frame_budget_admits(&self, now: std::time::Instant, forced: bool) -> bool {
-        self.frame_budget.admits(now, forced)
-    }
-    pub(crate) fn frame_budget_admits_input(&self, now: std::time::Instant) -> bool {
-        self.frame_budget.admits_input(now)
+        self.refresh_hz
     }
     pub(crate) fn note_input_frame_pending(&mut self) {
         self.input_frame_pending = true;
@@ -754,32 +750,6 @@ impl Window {
         if let Some(renderer) = self.renderer.as_ref() {
             renderer.wake();
         }
-    }
-    pub(crate) fn note_frame_start(&mut self, now: std::time::Instant) {
-        self.frame_budget.note_start(now);
-    }
-    pub(crate) fn note_frame_budget_deferred(&mut self) -> bool {
-        self.frame_budget.note_deferred()
-    }
-    #[must_use]
-    pub(crate) fn frame_budget_deferred(&self) -> bool {
-        self.frame_budget.is_deferred()
-    }
-    pub(crate) fn clear_frame_budget_deferred(&mut self) {
-        self.frame_budget.clear_deferred();
-    }
-    #[cfg(target_os = "linux")]
-    #[must_use]
-    pub(crate) fn frame_budget_deadline(&self) -> Option<std::time::Instant> {
-        self.frame_budget.deadline()
-    }
-    #[must_use]
-    pub(crate) fn frame_budget_deferrals(&self) -> u64 {
-        self.frame_budget.deferrals()
-    }
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn set_frame_budget_test_interval(&mut self, interval: std::time::Duration) {
-        self.frame_budget.set_test_interval(Some(interval));
     }
     pub(crate) fn begin_frame(&mut self) -> Option<FrameTicket> {
         frame::begin_frame(self)
@@ -1305,13 +1275,6 @@ impl Window {
     pub(crate) fn input_frame_pending(&self) -> bool {
         self.input_frame_pending
     }
-    #[must_use]
-    pub(crate) fn frame_budget_next(&self) -> Option<Instant> {
-        self.frame_budget.next_allowed()
-    }
-    pub(crate) fn note_window_schedule_deferral(&mut self) {
-        self.note_frame_budget_deferred();
-    }
     pub(crate) fn attach_renderer(&mut self, renderer: Renderer, worker_thread: bool) {
         surface::attach_renderer(self, renderer, worker_thread)
     }
@@ -1518,10 +1481,6 @@ impl Window {
     #[cfg(feature = "test-support")]
     pub(crate) fn record_idle(&mut self) {
         record::record_idle(self)
-    }
-    #[cfg(feature = "test-support")]
-    pub(crate) fn record_budget_deferred(&mut self) {
-        record::record_budget_deferred(self)
     }
     #[cfg(feature = "test-support")]
     pub(crate) fn attach_a11y(&mut self, snapshot: crate::a11y::A11yTreeSnapshot) {

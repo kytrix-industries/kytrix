@@ -188,7 +188,7 @@ function Sample-Idle([string]$JsonPath, [string]$StdoutPath, [string]$StderrPath
         wakeups_source = 'windows: no unprivileged per-process wakeup counter (ETW/logman requires admin); in-process idle frames/hooks/deferrals are the wake-activity evidence'
         frames_committed = [int64]$Idle.frames_committed
         frame_hook_invocations = [int64]$Idle.frame_hook_invocations
-        frame_budget_deferrals = [int64]$Idle.frame_budget_deferrals
+        frame_budget_deferrals = if ($Idle.PSObject.Properties.Name -contains 'frame_budget_deferrals') { [int64]$Idle.frame_budget_deferrals } else { $null }
         ticker_armed = [bool]$Idle.ticker_armed
         raw_json = Placeholder $JsonPath
         raw_samples = Placeholder $CsvPath

@@ -22,11 +22,7 @@ pub(crate) fn request_frame(app: &mut App) {
     app.dispatcher.wake();
 }
 
-pub(crate) fn frame(
-    app: &mut App,
-    window: WindowId,
-    forced: bool,
-) -> Option<Result<FrameOutcome, EngineError>> {
+pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
     if let Some(error) = app
         .windows
         .get_mut(&window)
@@ -40,7 +36,7 @@ pub(crate) fn frame(
     }
     perf_frame_begin!(window);
     app.atlas_fanout = 0;
-    let outcome = frame_impl(app, window, forced);
+    let outcome = frame_impl(app, window);
     #[cfg(feature = "perf-probe")]
     {
         let committed = matches!(outcome.as_ref(), Some(Ok(FrameOutcome::Committed(_))));
@@ -68,11 +64,7 @@ pub(crate) fn frame(
     outcome
 }
 
-fn frame_impl(
-    app: &mut App,
-    window: WindowId,
-    forced: bool,
-) -> Option<Result<FrameOutcome, EngineError>> {
+fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
     let frame_started = Instant::now();
     #[cfg(feature = "perf-probe")]
     let mut perf_cursor = frame_started;
@@ -165,28 +157,10 @@ fn frame_impl(
         app.record_idle(window);
         return Some(Ok(FrameOutcome::Idle));
     }
-    let now = Instant::now();
     let input_pending = app
         .windows
         .get_mut(&window)
         .is_some_and(Window::take_input_frame_pending);
-    let admits = app.windows.get(&window).is_none_or(|candidate| {
-        candidate.frame_budget_admits(now, forced)
-            || (input_pending && candidate.frame_budget_admits_input(now))
-    });
-    if !admits {
-        #[cfg(feature = "perf-probe")]
-        crate::perf::note_idle_reason(crate::perf::IdleReason::Deferred);
-        if let Some(target) = app.windows.get_mut(&window) {
-            target.note_frame_budget_deferred();
-        }
-        note_idle_cpu(app, window, frame_started.elapsed());
-        record_budget_deferred(app, window);
-        return Some(Ok(FrameOutcome::Idle));
-    }
-    if let Some(target) = app.windows.get_mut(&window) {
-        target.note_frame_start(now);
-    }
     let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
         if input_pending && let Some(target) = app.windows.get_mut(&window) {
             target.note_input_frame_pending();
@@ -630,15 +604,6 @@ pub(crate) fn record_idle(app: &mut App, window: WindowId) {
     let _ = (app, window);
 }
 
-pub(crate) fn record_budget_deferred(app: &mut App, window: WindowId) {
-    #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
-        target.record_budget_deferred();
-    }
-    #[cfg(not(feature = "test-support"))]
-    let _ = (app, window);
-}
-
 fn note_idle_cpu(app: &mut App, window: WindowId, cpu: std::time::Duration) {
     #[cfg(feature = "test-support")]
     if let Some(target) = app.windows.get_mut(&window) {
@@ -659,236 +624,6 @@ fn note_popup_frame_work(
     }
     #[cfg(not(feature = "test-support"))]
     let _ = (app, window, tick);
-}
-
-#[cfg(all(test, feature = "test-support"))]
-mod tests {
-    use std::time::Duration;
-
-    use crate::{
-        app::App,
-        event::{InputEvent, Modifiers},
-        math::{LogicalPoint, LogicalRect, LogicalSize, px},
-        node::builder::NodeBuilder,
-        paint::style::{PaintSpec, StylePatch},
-        window::{FrameOutcome, WindowOptions},
-    };
-
-    fn app_with_bound_node() -> (
-        App,
-        crate::window::WindowId,
-        crate::node::signal::Signal<u8>,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime");
-        let mut app = App::new(runtime.handle().clone());
-        let window = app.create_window(WindowOptions {
-            title: smol_str::SmolStr::new_static("frame budget"),
-            size: LogicalSize::new(px(400.0), px(300.0)),
-            ..WindowOptions::default()
-        });
-        let root = app.window(window).expect("窗口存在").tree().root();
-        let value = app.signal(0u8);
-        let source = value;
-        let _node = NodeBuilder::boxed()
-            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)))
-            .paint(PaintSpec {
-                background: crate::paint::color::Color::WHITE,
-                ..PaintSpec::default()
-            })
-            .bind_style(move |cx| StylePatch {
-                opacity: Some(f32::from(*cx.read(&source)) / 255.0),
-                ..StylePatch::default()
-            })
-            .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
-            .expect("绑定节点");
-        (app, window, value)
-    }
-
-    fn committed(outcome: Option<Result<FrameOutcome, crate::error::EngineError>>) -> bool {
-        matches!(outcome, Some(Ok(FrameOutcome::Committed(_))))
-    }
-
-    #[test]
-    fn a_second_request_inside_one_refresh_period_is_deferred_then_resumed() {
-        let (mut app, window, value) = app_with_bound_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_budget_test_interval(Duration::from_millis(200));
-
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)), "首帧必须提交");
-        let first_index = app.window(window).expect("窗口存在").frame_index();
-        assert_eq!(app.frame_budget_deferrals(window), 0);
-
-        assert!(app.write(&value, 128));
-        let deferred = app.frame(window);
-        assert!(
-            matches!(deferred, Some(Ok(FrameOutcome::Idle))),
-            "同一 refresh 周期内的第二次请求必须被推迟"
-        );
-        assert_eq!(
-            app.window(window).expect("窗口存在").frame_index(),
-            first_index,
-            "推迟不递增 FrameIndex（不是提交帧）"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 1, "推迟计数必须可观测");
-        let record = app
-            .window(window)
-            .expect("窗口存在")
-            .record()
-            .expect("推迟也必须有帧记录")
-            .clone();
-        assert_eq!(record.skipped_by_budget, 1);
-        assert!(!record.rendered, "推迟记录不是提交帧");
-
-        {
-            let forced = app.frame_forced(window);
-            assert!(committed(forced), "force 通道必须绕过帧预算门禁");
-            assert!(
-                app.window(window).expect("窗口存在").frame_index() > first_index,
-                "force 帧必须真正提交"
-            );
-        }
-        assert!(app.write(&value, 64));
-        assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
-
-        std::thread::sleep(Duration::from_millis(220));
-        assert!(
-            committed(app.frame(window)),
-            "下一拍必须把被推迟的状态补上（不是丢帧）"
-        );
-
-        let before = app.frame_budget_deferrals(window);
-        assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
-        assert_eq!(
-            app.frame_budget_deferrals(window),
-            before,
-            "空闲帧不是预算推迟，不得虚增计数"
-        );
-    }
-
-    #[test]
-    fn a_pending_input_frame_bypasses_the_frame_budget_only_after_half_a_refresh_period() {
-        let (mut app, window, value) = app_with_bound_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_budget_test_interval(Duration::from_millis(200));
-
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)), "首帧必须提交");
-        assert_eq!(app.frame_budget_deferrals(window), 0);
-
-        assert!(app.write(&value, 128));
-        app.dispatch_input_tracked_for_test(
-            window,
-            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-        );
-        app.request_frame_hook();
-        assert!(
-            matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-            "刷新周期前半段的输入帧也不得绕过 pacing"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 1);
-
-        std::thread::sleep(Duration::from_millis(110));
-        assert!(app.write(&value, 64));
-        app.dispatch_input_tracked_for_test(
-            window,
-            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-        );
-        app.request_frame_hook();
-        assert!(
-            committed(app.frame(window)),
-            "过了半个刷新周期的输入帧必须绕过 pacing，不必等满一个周期"
-        );
-        assert_eq!(
-            app.frame_budget_deferrals(window),
-            1,
-            "绕过帧不得计一次推迟"
-        );
-
-        assert!(app.write(&value, 32));
-        app.request_frame_hook();
-        assert!(
-            matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-            "没有输入的脏帧仍必须等满 budget"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 2);
-    }
-
-    #[test]
-    fn an_input_storm_cannot_bypass_pacing_more_than_once_per_half_period() {
-        let (mut app, window, value) = app_with_bound_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_budget_test_interval(Duration::from_millis(200));
-
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)), "首帧必须提交");
-        let settled = app.window(window).expect("窗口存在").frame_index();
-        let storm_started = std::time::Instant::now();
-        for round in 0..16u8 {
-            assert!(app.write(&value, 128 + round));
-            app.dispatch_input_tracked_for_test(
-                window,
-                InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-            );
-            app.request_frame_hook();
-            assert!(
-                matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-                "输入风暴期间每个事件都出帧 ⇒ 绕过无上限饱和"
-            );
-        }
-        assert_eq!(
-            app.frame_budget_deferrals(window),
-            16,
-            "风暴里的每一帧都必须计入 pacing 推迟"
-        );
-        assert_eq!(
-            app.window(window).expect("窗口存在").frame_index(),
-            settled,
-            "风暴期间不得提交任何帧"
-        );
-        assert!(
-            storm_started.elapsed() < Duration::from_millis(200),
-            "输入风暴必须被限速，而不是逐事件构建整帧"
-        );
-
-        std::thread::sleep(Duration::from_millis(110));
-        assert!(app.write(&value, 1));
-        app.dispatch_input_tracked_for_test(
-            window,
-            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-        );
-        app.request_frame_hook();
-        assert!(committed(app.frame(window)), "半个刷新周期后允许一次输入帧");
-        for round in 0..16u8 {
-            assert!(app.write(&value, 64 + round));
-            app.dispatch_input_tracked_for_test(
-                window,
-                InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-            );
-            app.request_frame_hook();
-            assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
-        }
-        assert_eq!(app.frame_budget_deferrals(window), 32);
-    }
-
-    #[test]
-    fn an_unknown_refresh_rate_leaves_the_frame_path_ungated() {
-        let (mut app, window, value) = app_with_bound_node();
-        assert_eq!(app.frame_refresh_hz(window), None);
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)));
-        assert!(app.write(&value, 128));
-        assert!(
-            committed(app.frame(window)),
-            "刷新率未知时不得卡帧（退回唤醒即出帧）"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 0);
-    }
 }
 
 #[cfg(all(test, feature = "perf-probe"))]

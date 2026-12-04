@@ -1871,23 +1871,7 @@ impl App {
 
     #[must_use]
     pub fn next_wake_deadline(&self) -> Option<Instant> {
-        #[cfg(target_os = "linux")]
-        {
-            let frames = self
-                .windows()
-                .filter_map(|(_, window)| window.frame_budget_deadline())
-                .min();
-            match (timer::next_deadline(self), frames) {
-                (Some(timer), Some(frame)) => Some(timer.min(frame)),
-                (Some(timer), None) => Some(timer),
-                (None, Some(frame)) => Some(frame),
-                (None, None) => None,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            timer::next_deadline(self)
-        }
+        timer::next_deadline(self)
     }
 
     #[cfg(all(test, feature = "test-support"))]
@@ -1926,13 +1910,9 @@ impl App {
         animation::has_animations(self)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn needs_continuous_frames(&self) -> bool {
         animation::needs_continuous_frames(self)
-    }
-
-    pub(crate) fn has_deferred_frames(&self) -> bool {
-        self.windows()
-            .any(|(_, window)| window.frame_budget_deferred())
     }
 
     fn tick_animations(&mut self, window: WindowId) {
@@ -2032,35 +2012,23 @@ impl App {
         }
     }
 
-    pub fn frame_tick(
-        &mut self,
-        force: bool,
-    ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
-        window_set::frame_tick(self, force)
+    pub fn frame_tick(&mut self) -> Result<crate::window::resources::FrameTickReport, EngineError> {
+        window_set::frame_tick(self)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn frame_tick_visible(
         &mut self,
-        force: bool,
         visible: &[crate::window::WindowId],
     ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
-        window_set::frame_tick_visible(self, force, visible)
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn begin_frame_windows(
-        &self,
-    ) -> Vec<(WindowId, crate::window::frame_clock::BeginFrame)> {
-        window_set::begin_frame_windows(self)
+        window_set::frame_tick_visible(self, visible)
     }
 
     #[cfg(any(windows, test))]
     pub(crate) fn begin_frame_tick(
         &mut self,
-        begin_frames: &[(WindowId, crate::window::frame_clock::BeginFrame)],
     ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
-        window_set::begin_frame_tick(self, begin_frames)
+        window_set::begin_frame_tick(self)
     }
 
     pub fn poll_window_resources(&mut self) {
@@ -2291,26 +2259,12 @@ impl App {
     }
 
     pub fn frame(&mut self, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
-        frame::frame(self, window, false)
+        frame::frame(self, window)
     }
 
     #[must_use]
     pub fn frame_refresh_hz(&self, window: WindowId) -> Option<f32> {
         self.window(window).and_then(Window::frame_refresh_hz)
-    }
-
-    #[must_use]
-    pub fn frame_budget_deferrals(&self, window: WindowId) -> u64 {
-        self.window(window)
-            .map_or(0, Window::frame_budget_deferrals)
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn frame_forced(
-        &mut self,
-        window: WindowId,
-    ) -> Option<Result<FrameOutcome, EngineError>> {
-        frame::frame(self, window, true)
     }
 
     fn abort_frame(&mut self, window: WindowId, ticket: FrameTicket) {

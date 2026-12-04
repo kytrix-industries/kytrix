@@ -261,7 +261,7 @@ pub(crate) fn commit_frame(
             window.stats.scroll_offset_frames = report.scroll_slots;
         }
         let stats = std::mem::take(&mut window.stats);
-        let mut record = crate::test_support::record::capture(
+        let record = crate::test_support::record::capture(
             &window.tree,
             &window.resolver,
             report,
@@ -271,7 +271,6 @@ pub(crate) fn commit_frame(
             stats,
             window.tree.scanned_nodes(),
         );
-        record.skipped_by_budget = window.frame_budget_deferrals();
         window.record = Some(record);
     }
     FrameOutcome::Committed(index)

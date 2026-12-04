@@ -7,7 +7,6 @@ pub(crate) struct RoundInputs {
     pub pending_wake: bool,
     pub timer_due: bool,
     pub continuous: bool,
-    pub deferred: bool,
     pub a11y_retry: bool,
     pub a11y_backlog: bool,
     pub quit: bool,
@@ -20,19 +19,11 @@ pub(crate) fn app_round(inputs: RoundInputs) -> bool {
         pending_wake,
         timer_due,
         continuous,
-        deferred,
         a11y_retry,
         a11y_backlog,
         quit,
     } = inputs;
-    tick || changed
-        || pending_wake
-        || timer_due
-        || continuous
-        || deferred
-        || a11y_retry
-        || a11y_backlog
-        || quit
+    tick || changed || pending_wake || timer_due || continuous || a11y_retry || a11y_backlog || quit
 }
 
 pub(crate) fn keep_armed_deadline(
@@ -60,7 +51,7 @@ mod tests {
 
     #[test]
     fn every_round_input_alone_requires_an_app_round() {
-        let cases: [(&str, RoundInputs); 9] = [
+        let cases: [(&str, RoundInputs); 8] = [
             (
                 "tick",
                 RoundInputs {
@@ -93,13 +84,6 @@ mod tests {
                 "continuous",
                 RoundInputs {
                     continuous: true,
-                    ..RoundInputs::default()
-                },
-            ),
-            (
-                "deferred",
-                RoundInputs {
-                    deferred: true,
                     ..RoundInputs::default()
                 },
             ),
@@ -210,7 +194,6 @@ mod tests {
             "pending_wake",
             "timer_due",
             "continuous",
-            "deferred",
             "a11y_retry",
             "a11y_backlog",
             "quit",

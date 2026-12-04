@@ -128,9 +128,6 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                 if let Some(hz) = state.refresh_hz(index) {
                     window.set_frame_refresh_hz(hz);
                 }
-                if !state.is_visible(index) {
-                    window.clear_frame_budget_deferred();
-                }
                 if window.set_state(state.window_state(index)) {
                     dispatcher.wake();
                 }
@@ -198,7 +195,7 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                 .any(|(index, _)| state.frame_ready(*index))
             {
                 let wake = dispatcher.take_frame_wake();
-                if wake || app.has_deferred_frames() {
+                if wake {
                     let ready: Vec<(usize, WindowId)> = frame_windows
                         .into_iter()
                         .filter(|(index, _)| state.frame_ready(*index))
@@ -215,19 +212,13 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                         state.request_frame(*index);
                     }
                     let ids: Vec<WindowId> = ready.iter().map(|(_, id)| *id).collect();
-                    app.frame_tick_visible(false, &ids)?;
+                    app.frame_tick_visible(&ids)?;
                     for ((index, id), before) in ready.into_iter().zip(before) {
                         let committed = app
                             .window(id)
                             .is_some_and(|window| window.frame_index() > before);
                         if committed {
                             state.ack_pending_configure(index);
-                            continue;
-                        }
-                        let budget_deferred = app
-                            .window(id)
-                            .is_some_and(crate::window::Window::frame_budget_deferred);
-                        if budget_deferred {
                             continue;
                         }
                         state.note_frame_not_committed(index);
