@@ -5,7 +5,6 @@ pub(crate) mod color;
 pub(crate) mod colorspace;
 pub(crate) mod compose;
 pub(crate) mod compositor;
-pub(crate) mod compositor_thread;
 pub(crate) mod damage;
 pub(crate) mod delta;
 pub(crate) mod frame;
@@ -13,6 +12,7 @@ pub(crate) mod geometry_upload;
 pub(crate) mod layer;
 pub(crate) mod motion;
 pub(crate) mod motion_gpu;
+pub(crate) mod motion_state;
 pub(crate) mod present_evidence;
 pub(crate) mod retire;
 #[cfg(test)]

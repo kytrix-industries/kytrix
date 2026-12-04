@@ -152,10 +152,55 @@ impl FrameSink for ScrollSink {
         }
         true
     }
+}
 
-    fn is_alive(&self) -> bool {
+#[derive(Default)]
+struct GpuScrollSink {
+    frames: AtomicUsize,
+    plans: Mutex<Vec<Plan>>,
+}
+
+impl GpuScrollSink {
+    fn frames(&self) -> usize {
+        self.frames.load(Ordering::Acquire)
+    }
+
+    fn plans(&self) -> Vec<Plan> {
+        self.plans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl FrameSink for GpuScrollSink {
+    fn submit(&self, request: FrameRequest) -> bool {
+        self.plans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.plan);
+        self.frames.fetch_add(1, Ordering::AcqRel);
         true
     }
+
+    fn gpu_motion(&self) -> bool {
+        true
+    }
+}
+
+fn attach_gpu_sink(app: &mut TestApp) -> Arc<GpuScrollSink> {
+    let window = app.window_id();
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    let sink = Arc::new(GpuScrollSink::default());
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .attach_frame_sink(sink.clone());
+    sink
 }
 
 fn scroller_app() -> TestApp {
@@ -177,7 +222,7 @@ fn attach_sink(app: &mut TestApp) -> Arc<ScrollSink> {
     app.app_mut()
         .window_mut(window)
         .expect("window")
-        .attach_compositor_sink(sink.clone());
+        .attach_frame_sink(sink.clone());
     sink
 }
 
@@ -246,6 +291,36 @@ fn mount_scroller(app: &mut TestApp) -> (NodeId, ScrollHandle, Vec<NodeId>) {
     (container, handle, rows)
 }
 
+fn pump_frame(app: &mut TestApp) {
+    let window = app.window_id();
+    app.app_mut().advance_clock(Duration::from_millis(16));
+    let _ = app.app_mut().frame(window).expect("window");
+}
+
+fn wait_frames(app: &mut TestApp, mut predicate: impl FnMut() -> bool) -> bool {
+    let window = app.window_id();
+    let virtual_ms = app
+        .app()
+        .window(window)
+        .map(|target| {
+            target
+                .scroll_handoffs()
+                .iter()
+                .map(|handoff| handoff.slide.duration.as_millis())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let steps = usize::try_from(virtual_ms / 2 + 400).unwrap_or(usize::MAX);
+    for _ in 0..steps {
+        if predicate() {
+            return true;
+        }
+        pump_frame(app);
+    }
+    predicate()
+}
+
 fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -309,9 +384,7 @@ fn offset_of(app: &TestApp, window: WindowId, container: NodeId) -> f32 {
 }
 
 fn reported(window: WindowId, slot: u32) -> Option<[f32; 2]> {
-    crate::render::compositor_thread::compositor()
-        .motion_report(window)
-        .and_then(|report| report.scroll_for(slot))
+    crate::render::motion_state::motion_report(window).and_then(|report| report.scroll_for(slot))
 }
 
 fn handoffs(app: &TestApp, window: WindowId) -> usize {
@@ -359,7 +432,7 @@ fn a_wheel_hands_the_scroll_offset_to_the_compositor_and_the_ui_goes_idle() {
     app.app_mut().run_frame_hook();
     let hook_before = hook_calls.get();
     assert!(
-        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 4),
         "合成线程必须按 120 Hz 固定间隔轮询出滚动帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
         frames_at_handoff,
         sink.frames()
@@ -394,14 +467,13 @@ fn a_wheel_hands_the_scroll_offset_to_the_compositor_and_the_ui_goes_idle() {
     assert!(monotonic, "合成器求值的滚动偏移必须单调推进：{progress:?}");
 
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "滚动滑轨必须收敛到完成"
     );
-    let report = crate::render::compositor_thread::compositor()
-        .motion_report(window)
-        .expect("report");
+    let report = crate::render::motion_state::motion_report(window).expect("report");
     assert_eq!(
         report.scroll_for(slot),
         Some([0.0, TARGET]),
@@ -431,7 +503,7 @@ fn compositor_scroll_pixels_match_the_ui_authoritative_offset() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| sink
+        wait_frames(&mut app, || sink
             .scrolls()
             .iter()
             .any(|(_, offsets)| offsets[slot as usize][1] < -12.0)),
@@ -497,13 +569,15 @@ fn a_click_after_a_compositor_scroll_hits_the_visual_row() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 24.0)),
+        wait_frames(&mut app, || reported(window, slot)
+            .is_some_and(|value| value[1] > 24.0)),
         "必须先出现中段滚动偏移"
     );
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "滚动滑轨必须收敛到完成（收敛后偏移是确定值，命中行号不随报告采样时刻抖动）"
     );
     let converge = converge_scroll(&mut app, window);
@@ -564,7 +638,8 @@ fn a_second_wheel_starts_from_the_reported_offset() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 20.0)),
+        wait_frames(&mut app, || reported(window, slot)
+            .is_some_and(|value| value[1] > 20.0)),
         "必须先出现中段滚动偏移"
     );
     let mid = reported(window, slot).expect("mid report")[1];
@@ -756,7 +831,7 @@ fn a_virtual_list_hands_off_and_keeps_every_visible_row_mounted() {
         inspected >= 4,
         "必须在中段滚动帧上验证至少 4 行可见窗口（实际 {inspected}）"
     );
-    pump_until_done(window, slot);
+    pump_until_done(&mut app, window, slot);
     let mut converged = false;
     for _ in 0..12 {
         if matches!(
@@ -815,7 +890,8 @@ fn a_full_repaint_re_arms_the_slide_from_the_visual_offset_without_jumping() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 12.0)),
+        wait_frames(&mut app, || reported(window, slot)
+            .is_some_and(|value| value[1] > 12.0)),
         "必须先出现中段滚动偏移"
     );
     let visual_before = offset_of(&app, window, container);
@@ -838,18 +914,13 @@ fn a_full_repaint_re_arms_the_slide_from_the_visual_offset_without_jumping() {
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
         let _ = app.app_mut().frame(window).expect("window").expect("frame");
-        if crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)
-        {
+        if crate::render::motion_state::motion_report(window).is_some_and(|report| report.done) {
             break;
         }
     }
     assert!(
-        wait_until(|| {
-            crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)
+        wait_frames(&mut app, || {
+            crate::render::motion_state::motion_report(window).is_some_and(|report| report.done)
         }),
         "续接的滑轨必须自行整定（合成器必须报告 done）"
     );
@@ -962,11 +1033,10 @@ fn mount_nested(app: &mut TestApp) -> NestedScene {
     NestedScene { outer, inner, rows }
 }
 
-fn pump_until_done(window: WindowId, slot: u32) {
+fn pump_until_done(app: &mut TestApp, window: WindowId, slot: u32) {
     assert!(
-        wait_until(|| {
-            crate::render::compositor_thread::compositor()
-                .motion_report(window)
+        wait_frames(app, || {
+            crate::render::motion_state::motion_report(window)
                 .is_some_and(|report| report.done && report.scroll_for(slot).is_some())
         }),
         "滑轨必须自行整定（合成器必须报告 done）"
@@ -1020,7 +1090,7 @@ fn a_nested_inner_scroll_hands_off_and_keeps_the_outer_offset() {
     );
     let frames_at_handoff = sink.frames();
     assert!(
-        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 4),
         "合成线程必须自出滚动帧（{} -> {}）",
         frames_at_handoff,
         sink.frames()
@@ -1054,7 +1124,7 @@ fn a_nested_inner_scroll_hands_off_and_keeps_the_outer_offset() {
         .filter_map(|(_, offsets)| offsets.get(outer_slot as usize).copied())
         .fold(0.0f32, |total, offset| total.abs().max(offset[1].abs()));
     assert_eq!(outer_seen, 0.0, "外层槽位不得随内层滚动移动（各自偏移）");
-    pump_until_done(window, inner_slot);
+    pump_until_done(&mut app, window, inner_slot);
     let mut converged = false;
     for _ in 0..8 {
         if matches!(
@@ -1284,7 +1354,7 @@ fn a_nested_outer_scroll_hands_off_while_the_inner_viewport_follows_without_drif
     let frames_at_handoff = sink.frames();
     let mut baseline_full = None;
     assert!(
-        wait_until(|| {
+        wait_frames(&mut app, || {
             baseline_full = sink.take_full();
             baseline_full.is_some()
         }),
@@ -1292,7 +1362,7 @@ fn a_nested_outer_scroll_hands_off_while_the_inner_viewport_follows_without_drif
     );
     let baseline_full = baseline_full.expect("首帧带 chunk 的载荷");
     assert!(
-        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 4),
         "合成线程必须自出外层滚动帧（{} -> {}）",
         frames_at_handoff,
         sink.frames()
@@ -1378,14 +1448,14 @@ fn a_nested_outer_scroll_hands_off_while_the_inner_viewport_follows_without_drif
     let reported_now = reported(window, outer_slot).expect("合成器报告")[1];
     let authoritative = offset_of(&app, window, scene.outer);
     assert!(
-        (authoritative - reported_now).abs() <= 2.0,
-        "hit/a11y 读取的权威偏移必须跟随合成器报告值（报告 {reported_now}，权威 {authoritative}）"
+        (authoritative - reported_now).abs() <= 4.0,
+        "hit/a11y 读取的权威偏移必须跟随合成器报告值（允许一个泵步的报告滞后；报告 {reported_now}，权威 {authoritative}）"
     );
 
     let (surface, _scale) = sink.surface();
     drop(mid);
 
-    pump_until_done(window, outer_slot);
+    pump_until_done(&mut app, window, outer_slot);
     let final_payload = sink
         .take_latest()
         .expect("交棒结束前必须发布最后一帧滚动载荷")
@@ -1543,7 +1613,8 @@ fn repainting_nested_content_mid_handoff_rebakes_at_the_visual_offset_instead_of
     assert_eq!(handoffs(&app, window), 1, "前置条件：外层已交棒");
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, outer_slot).is_some_and(|value| value[1] > 12.0)),
+        wait_frames(&mut app, || reported(window, outer_slot)
+            .is_some_and(|value| value[1] > 12.0)),
         "前置条件：合成器已推进到中段"
     );
     let visual = -reported(window, outer_slot).expect("report")[1];
@@ -1598,7 +1669,7 @@ fn repainting_nested_content_mid_handoff_rebakes_at_the_visual_offset_instead_of
         closest <= 1.0,
         "重烘焙后内层载荷偏移必须从新的烘焙基准起算（视觉 {visual}，最小 |偏移| {closest}）"
     );
-    pump_until_done(window, outer_slot);
+    pump_until_done(&mut app, window, outer_slot);
     for _ in 0..8 {
         app.app_mut().request_frame_hook();
         app.app_mut().run_frame_hook();
@@ -1698,7 +1769,7 @@ fn a_scroll_inside_a_layer_group_hands_off_and_renders_the_scrolled_content() {
         "层内滚动的交棒帧必须提交：{handoff:?}"
     );
     assert!(
-        wait_until(|| sink
+        wait_frames(&mut app, || sink
             .scrolls()
             .iter()
             .any(|(_, offsets)| offsets[slot as usize][1] < -12.0)),
@@ -1799,7 +1870,7 @@ fn a_compositor_scrolled_frame_costs_the_ui_no_more_than_two_microseconds() {
     let handoff = handoff_started.elapsed();
     assert!(matches!(handoff_frame, FrameOutcome::Committed(_)));
     assert!(
-        wait_until(|| sink_progress(window, slot)),
+        wait_frames(&mut app, || sink_progress(window, slot)),
         "合成器必须已经在推进滚动"
     );
     let mut samples: Vec<Duration> = Vec::with_capacity(32);
@@ -1913,7 +1984,8 @@ fn the_thumb_overlay_tracks_the_compositor_offset_without_any_ui_frame() {
         "交棒帧必须提交：{handoff:?}"
     );
     assert!(
-        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 8.0)),
+        wait_frames(&mut app, || reported(window, slot)
+            .is_some_and(|value| value[1] > 8.0)),
         "合成器必须先发布中段滚动载荷"
     );
     let paints_before = app
@@ -1924,9 +1996,10 @@ fn the_thumb_overlay_tracks_the_compositor_offset_without_any_ui_frame() {
         .paint_counters();
 
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "合成器滑轨必须自己跑完"
     );
     assert_eq!(
@@ -2000,7 +2073,7 @@ fn the_overlay_thumb_palette_matches_the_ui_authority_exactly() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| sink
+        wait_frames(&mut app, || sink
             .scrolls()
             .iter()
             .any(|(_, offsets)| offsets[slot as usize][1] < -12.0)),
@@ -2205,8 +2278,10 @@ fn contains(outer: crate::math::DeviceRect, inner: crate::math::DeviceRect) -> b
     outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
 }
 
-fn scroll_until_reported(window: WindowId, slot: u32, threshold: f32) -> bool {
-    wait_until(|| reported(window, slot).is_some_and(|value| value[1] > threshold))
+fn scroll_until_reported(app: &mut TestApp, window: WindowId, slot: u32, threshold: f32) -> bool {
+    wait_frames(app, || {
+        reported(window, slot).is_some_and(|value| value[1] > threshold)
+    })
 }
 
 #[test]
@@ -2223,7 +2298,7 @@ fn the_composited_scroll_sequence_lands_on_the_ui_authority_pixels() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        scroll_until_reported(window, slot, 12.0),
+        scroll_until_reported(&mut app, window, slot, 12.0),
         "合成器必须先推进到中段"
     );
     let (surface, scale) = sink.surface();
@@ -2269,7 +2344,7 @@ fn the_scroll_thumb_op_bounds_cover_the_whole_track_travel_for_culling() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        scroll_until_reported(window, slot, 12.0),
+        scroll_until_reported(&mut app, window, slot, 12.0),
         "合成器必须先推进到中段"
     );
     let factor = app.app().window(window).expect("window").scale().factor();
@@ -2354,9 +2429,10 @@ fn a_box_painted_above_the_thumb_stays_above_it_while_the_overlay_moves() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "滚动滑轨必须收敛到完成"
     );
     let mut converged = false;
@@ -2451,7 +2527,7 @@ fn a_popup_over_the_track_stays_above_the_moving_thumb() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        scroll_until_reported(window, slot, 12.0),
+        scroll_until_reported(&mut app, window, slot, 12.0),
         "合成器必须先推进到中段"
     );
     let factor = app.app().window(window).expect("window").scale().factor();
@@ -2610,9 +2686,10 @@ fn the_handoff_moves_the_thumb_without_any_ui_frame_and_the_next_real_frame_reba
         .tree()
         .paint_counters();
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done && report.scroll_for(slot).is_some())),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done && report.scroll_for(slot).is_some())),
         "合成器滑轨必须自己跑完"
     );
     assert_eq!(
@@ -2689,7 +2766,8 @@ fn an_interrupted_handoff_settles_the_thumb_on_the_authoritative_offset_without_
     assert_eq!(handoffs(&app, window), 1, "前置条件：滚轮已交棒");
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 4.0)),
+        wait_frames(&mut app, || reported(window, slot)
+            .is_some_and(|value| value[1] > 4.0)),
         "前置条件：合成器已推进"
     );
     let mid = sink
@@ -2784,7 +2862,8 @@ fn nested_scroll_containers_track_their_own_thumb_through_the_palette_while_the_
     assert_eq!(handoffs(&app, window), 1, "外层滚动必须交棒（含嵌套内层）");
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, outer_slot).is_some_and(|value| value[1] > 6.0)),
+        wait_frames(&mut app, || reported(window, outer_slot)
+            .is_some_and(|value| value[1] > 6.0)),
         "合成器必须推进外层滚动"
     );
     let paints_before = app
@@ -2794,9 +2873,10 @@ fn nested_scroll_containers_track_their_own_thumb_through_the_palette_while_the_
         .tree()
         .paint_counters();
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "外层滚动滑轨必须收敛到完成"
     );
     assert_eq!(
@@ -2841,11 +2921,9 @@ fn nested_scroll_containers_track_their_own_thumb_through_the_palette_while_the_
         "内层偏移必须保持 0"
     );
     assert!(
-        crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report
-                .scroll_for(inner_slot)
-                .is_none_or(|value| value[1] == 0.0)),
+        crate::render::motion_state::motion_report(window).is_some_and(|report| report
+            .scroll_for(inner_slot)
+            .is_none_or(|value| value[1] == 0.0)),
         "内层槽位的报告偏移必须保持 0"
     );
 
@@ -2903,7 +2981,8 @@ fn nested_scroll_containers_track_their_own_thumb_through_the_palette_while_the_
         "内层交棒帧必须提交：{inner_frame:?}"
     );
     assert!(
-        wait_until(|| reported(window, inner_slot).is_some_and(|value| value[1] > 6.0)),
+        wait_frames(&mut app, || reported(window, inner_slot)
+            .is_some_and(|value| value[1] > 6.0)),
         "合成器必须推进内层滚动"
     );
     let paints_before_inner = app
@@ -2913,9 +2992,10 @@ fn nested_scroll_containers_track_their_own_thumb_through_the_palette_while_the_
         .tree()
         .paint_counters();
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "内层滚动滑轨必须收敛到完成"
     );
     assert_eq!(
@@ -3259,7 +3339,7 @@ fn a_three_layer_nested_outer_scroll_keeps_inner_viewports_and_matches_the_autho
     let frames_at_handoff = sink.frames();
     let mut baseline_full = None;
     assert!(
-        wait_until(|| {
+        wait_frames(&mut app, || {
             baseline_full = sink.take_full();
             baseline_full.is_some()
         }),
@@ -3267,7 +3347,7 @@ fn a_three_layer_nested_outer_scroll_keeps_inner_viewports_and_matches_the_autho
     );
     let baseline_full = baseline_full.expect("首帧带 chunk 的载荷");
     assert!(
-        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 4),
         "合成线程必须自出外层滚动帧（{} -> {}）",
         frames_at_handoff,
         sink.frames()
@@ -3338,7 +3418,7 @@ fn a_three_layer_nested_outer_scroll_keeps_inner_viewports_and_matches_the_autho
         "外层交棒期间不得触发 UI 帧 hook"
     );
 
-    pump_until_done(window, outer_slot);
+    pump_until_done(&mut app, window, outer_slot);
     let final_payload = take_scroll_frame_matching(&mut app, &sink, window, outer_slot, |value| {
         value == [0.0, -OUTER_TARGET]
     });
@@ -3650,7 +3730,7 @@ fn a_three_layer_nested_middle_scroll_keeps_the_outer_still_and_matches_the_auth
     let frames_at_handoff = sink.frames();
     let mut baseline_full = None;
     assert!(
-        wait_until(|| {
+        wait_frames(&mut app, || {
             baseline_full = sink.take_full();
             baseline_full.is_some()
         }),
@@ -3658,7 +3738,7 @@ fn a_three_layer_nested_middle_scroll_keeps_the_outer_still_and_matches_the_auth
     );
     let baseline_full = baseline_full.expect("首帧带 chunk 的载荷");
     assert!(
-        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 4),
         "合成线程必须自出中层滚动帧（{} -> {}）",
         frames_at_handoff,
         sink.frames()
@@ -3741,7 +3821,7 @@ fn a_three_layer_nested_middle_scroll_keeps_the_outer_still_and_matches_the_auth
         "内层槽位的报告偏移必须保持 0（内层没有自己的滚动）"
     );
 
-    pump_until_done(window, middle_slot);
+    pump_until_done(&mut app, window, middle_slot);
     let final_payload = take_scroll_frame_matching(&mut app, &sink, window, middle_slot, |value| {
         value == [0.0, -TRIPLE_MIDDLE_TARGET]
     });
@@ -3980,7 +4060,7 @@ fn a_three_layer_nested_inner_scroll_keeps_the_outer_and_middle_still_and_matche
     let frames_at_handoff = sink.frames();
     let mut baseline_full = None;
     assert!(
-        wait_until(|| {
+        wait_frames(&mut app, || {
             baseline_full = sink.take_full();
             baseline_full.is_some()
         }),
@@ -3988,7 +4068,7 @@ fn a_three_layer_nested_inner_scroll_keeps_the_outer_and_middle_still_and_matche
     );
     let baseline_full = baseline_full.expect("首帧带 chunk 的载荷");
     assert!(
-        wait_until(|| sink.frames() >= frames_at_handoff + 4),
+        wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 4),
         "合成线程必须自出内层滚动帧（{} -> {}）",
         frames_at_handoff,
         sink.frames()
@@ -4068,7 +4148,7 @@ fn a_three_layer_nested_inner_scroll_keeps_the_outer_and_middle_still_and_matche
         "中层槽位的报告偏移必须保持 0"
     );
 
-    pump_until_done(window, inner_slot);
+    pump_until_done(&mut app, window, inner_slot);
     let final_payload = take_scroll_frame_matching(&mut app, &sink, window, inner_slot, |value| {
         value == [0.0, -TRIPLE_INNER_TARGET]
     });
@@ -4376,7 +4456,8 @@ fn three_layer_nested_scroll_containers_track_their_own_thumb_while_the_ui_stays
     assert_eq!(handoffs(&app, window), 1, "中层滚动必须交棒（含三层嵌套）");
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| reported(window, middle_slot).is_some_and(|value| value[1] > 4.0)),
+        wait_frames(&mut app, || reported(window, middle_slot)
+            .is_some_and(|value| value[1] > 4.0)),
         "合成器必须推进中层滚动"
     );
     let paints_before = app
@@ -4386,9 +4467,10 @@ fn three_layer_nested_scroll_containers_track_their_own_thumb_while_the_ui_stays
         .tree()
         .paint_counters();
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "中层滚动滑轨必须收敛到完成"
     );
     assert_eq!(
@@ -4483,7 +4565,8 @@ fn three_layer_nested_scroll_containers_track_their_own_thumb_while_the_ui_stays
         "内层交棒帧必须提交：{inner_frame:?}"
     );
     assert!(
-        wait_until(|| reported(window, inner_slot).is_some_and(|value| value[1] > 4.0)),
+        wait_frames(&mut app, || reported(window, inner_slot)
+            .is_some_and(|value| value[1] > 4.0)),
         "合成器必须推进内层滚动"
     );
     let paints_before_inner = app
@@ -4493,9 +4576,10 @@ fn three_layer_nested_scroll_containers_track_their_own_thumb_while_the_ui_stays
         .tree()
         .paint_counters();
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "内层滚动滑轨必须收敛到完成"
     );
     assert_eq!(
@@ -4942,12 +5026,12 @@ fn scroll_and_collect_composited(
     );
     let target = scroll_target(kind);
     assert!(
-        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > target - 0.5)),
+        wait_frames(app, || reported(window, slot)
+            .is_some_and(|value| value[1] > target - 0.5)),
         "合成器必须推进到目标滚动偏移"
     );
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
+        wait_frames(app, || crate::render::motion_state::motion_report(window)
             .is_some_and(|report| report.done)),
         "滚动滑轨必须收敛到完成"
     );
@@ -5283,9 +5367,10 @@ fn screen_baked_scroll_layer_a11y_bounds_follow_the_reported_offset() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "滚动滑轨必须收敛到完成"
     );
     let _ = converge_scroll(&mut app, window);
@@ -5410,9 +5495,10 @@ fn a_screen_baked_scroll_layer_hits_the_reported_visual_position() {
     let _ = wheel(&mut app, WHEEL_LINES);
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
     assert!(
-        wait_until(|| crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .is_some_and(|report| report.done)),
+        wait_frames(&mut app, || crate::render::motion_state::motion_report(
+            window
+        )
+        .is_some_and(|report| report.done)),
         "滚动滑轨必须收敛到完成"
     );
     let _ = converge_scroll(&mut app, window);
@@ -5438,4 +5524,80 @@ fn a_screen_baked_scroll_layer_hits_the_reported_visual_position() {
     let row_point = LogicalPoint::new(px(50.0), px(196.0));
     let row_hit = app.probe().hit(row_point).expect("行位置必须命中").node;
     assert_eq!(row_hit, scene.row, "视口内滚动后的行必须按报告偏移命中");
+}
+
+#[test]
+fn a_gpu_motion_sink_stores_the_scroll_report_and_the_visual_authority_reads_it() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_gpu_sink(&mut app);
+    let (container, _handle, _rows) = mount_scroller(&mut app);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, container);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    assert_eq!(handoffs(&app, window), 1, "滚轮必须交棒");
+    let handoff = app.app().window(window).expect("window").scroll_handoffs()[0];
+    let _ = app.drain().expect("handoff frame");
+    assert!(sink.frames() >= 1, "GPU 运动帧必须提交到 sink");
+    assert!(
+        sink.plans().iter().all(|plan| !matches!(plan, Plan::Idle)),
+        "GPU 运动帧不得以 Idle plan 提交：{:?}",
+        sink.plans()
+    );
+    let report =
+        crate::render::motion_state::motion_report(window).expect("GPU 路径必须落表 scroll report");
+    assert_eq!(
+        report.scroll_revision, handoff.slide.revision,
+        "scroll report 必须记录交棒滑轨的 revision"
+    );
+    let reported = report.scroll_for(slot).expect("report 必须携带滚动槽位");
+    let visual = crate::app::scroll_motion::current_visual(app.app(), window, container)
+        .expect("视觉权威偏移");
+    assert_eq!(
+        [visual.x.value(), visual.y.value()],
+        reported,
+        "visual_at 必须读取 GPU 路径落表的 scroll report，而不是解析采样"
+    );
+}
+
+#[test]
+fn a_gpu_scroll_handoff_finishes_from_the_elapsed_slide_without_a_gpu_report() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let _sink = attach_gpu_sink(&mut app);
+    let (container, _handle, _rows) = mount_scroller(&mut app);
+    let window = app.window_id();
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let handoff = app.app().window(window).expect("window").scroll_handoffs()[0];
+    let finished = crate::render::motion::ScrollSlide::new(
+        handoff.slide.revision,
+        handoff.slide.slot,
+        handoff.slide.from,
+        handoff.slide.to,
+        handoff.slide.velocity,
+        Instant::now() - handoff.slide.duration,
+    );
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .replace_scroll_handoff(crate::render::motion::ScrollHandoff {
+            node: handoff.node,
+            slide: finished,
+        });
+    crate::render::motion_state::clear_motion_report(window);
+    let _ = app
+        .app_mut()
+        .frame(window)
+        .expect("window")
+        .expect("fallback frame");
+    assert_eq!(
+        handoffs(&app, window),
+        0,
+        "没有 GPU 完成报告时滑轨必须按墙钟 elapsed 兜底完成"
+    );
+    assert_eq!(
+        offset_of(&app, window, container),
+        handoff.slide.to[1],
+        "兜底完成必须把 UI 权威偏移精确落到滑轨目标"
+    );
 }

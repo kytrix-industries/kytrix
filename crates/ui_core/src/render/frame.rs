@@ -515,8 +515,6 @@ impl FrameRequest {
 pub(crate) trait FrameSink: Send + Sync {
     fn submit(&self, request: FrameRequest) -> bool;
 
-    fn is_alive(&self) -> bool;
-
     fn reset_epoch(&self) -> u64 {
         0
     }

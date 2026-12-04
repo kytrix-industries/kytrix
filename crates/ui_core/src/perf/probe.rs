@@ -228,7 +228,6 @@ pub(crate) fn note_elapsed(segment: Segment, elapsed: std::time::Duration) {
             Segment::Delta => &mut profile.delta_ns,
             Segment::Absorb => &mut profile.absorb_ns,
             Segment::Encode => &mut profile.encode_ns,
-            Segment::Compose => &mut profile.compose_ns,
             Segment::Submit => &mut profile.submit_ns,
             Segment::A11y => &mut profile.a11y_ns,
             Segment::Focus => &mut profile.focus_ns,
@@ -824,7 +823,6 @@ mod tests {
     fn nested_stages_are_recorded_but_never_inflate_the_residual() {
         begin_frame(window(1));
         note_elapsed(Segment::Commit, Duration::from_micros(300));
-        note_elapsed(Segment::Compose, Duration::from_micros(100));
         note_elapsed(Segment::Submit, Duration::from_micros(150));
         note_elapsed(Segment::Paint, Duration::from_micros(200));
         note_elapsed(Segment::Order, Duration::from_micros(50));
@@ -834,8 +832,8 @@ mod tests {
         assert_eq!(profile.order_ns, 50_000);
         assert_eq!(
             profile.summed_segment_ns(),
-            450_000,
-            "commit 包 compose/submit、order 在 paint 内，两者只作为嵌套诊断字段"
+            350_000,
+            "commit 包 submit、order 在 paint 内，两者只作为嵌套诊断字段"
         );
         assert!(profile.summed_segment_ns() <= profile.total_ns);
         assert_eq!(

@@ -122,8 +122,6 @@ pub struct FrameStats {
     pub uploaded_bytes: usize,
     pub geometry_encoded_chunks: usize,
     pub geometry_uploaded_bytes: usize,
-    pub compositor_inbox_latency: Option<std::time::Duration>,
-    pub encode_on_compositor: bool,
     pub scroll_offset_frames: usize,
     pub popup_settle_rounds: usize,
     pub popup_unsettled: bool,

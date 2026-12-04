@@ -494,10 +494,6 @@ impl FrameSink for WindowFrameSink {
         true
     }
 
-    fn is_alive(&self) -> bool {
-        self.shared.alive()
-    }
-
     fn gpu_motion(&self) -> bool {
         true
     }
@@ -1523,9 +1519,9 @@ fn drain_completions(
         let (sample, advanced) =
             renderer.on_frame_completed(index, completion.sequence, &completion.buffer.0)?;
         if let Some((window, report)) = renderer.read_motion_report(completion.slot) {
-            crate::render::compositor_thread::compositor().publish_gpu_report(
+            crate::render::motion_state::publish_gpu_report(
                 window,
-                crate::render::compositor_thread::MotionReport::from_gpu(&report),
+                crate::render::motion_state::MotionReport::from_gpu(&report),
             );
         }
         feedback.complete(index, sample);

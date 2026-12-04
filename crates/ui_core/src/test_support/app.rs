@@ -32,6 +32,29 @@ impl Default for TestApp {
     }
 }
 
+fn live_windows() -> &'static std::sync::Mutex<ahash::HashMap<WindowId, usize>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<ahash::HashMap<WindowId, usize>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(ahash::HashMap::default()))
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        let mut live = live_windows()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(count) = live.get_mut(&self.window) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            live.remove(&self.window);
+            drop(live);
+            crate::render::motion_state::forget_window(self.window);
+        }
+    }
+}
+
 impl TestApp {
     #[must_use]
     pub fn new() -> Self {
@@ -47,6 +70,16 @@ impl TestApp {
         let mut app = App::new(runtime.handle().clone());
         app.use_engine_clock();
         let window = app.create_window(options);
+        {
+            let mut live = live_windows()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let count = live.entry(window).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                crate::render::motion_state::forget_window(window);
+            }
+        }
         Self {
             _runtime: runtime,
             app,

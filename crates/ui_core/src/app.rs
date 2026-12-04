@@ -154,7 +154,6 @@ pub struct App {
     reduce_motion_source: Option<Signal<bool>>,
     next_motion_generation: u64,
     next_scroll_revision: u64,
-    compositor_waker_installed: bool,
     animation_completions: std::collections::VecDeque<AnimationCompletion>,
     animation_complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
     dispatching_animation_completions: bool,
@@ -469,7 +468,6 @@ impl App {
             reduce_motion_source: None,
             next_motion_generation: 1,
             next_scroll_revision: 1,
-            compositor_waker_installed: false,
             animation_completions: std::collections::VecDeque::new(),
             animation_complete_handler: None,
             dispatching_animation_completions: false,
@@ -494,11 +492,6 @@ impl App {
             #[cfg(feature = "test-support")]
             signal_write_calls: 0,
         }
-    }
-
-    pub(crate) fn install_compositor_waker(&self) {
-        crate::render::compositor_thread::compositor()
-            .set_waker(std::sync::Arc::clone(&self.dispatcher));
     }
 
     pub fn on_frame(&mut self, hook: impl FnMut(&mut App) + 'static) {
@@ -1997,10 +1990,9 @@ impl App {
     #[cfg(all(target_os = "windows", feature = "perf-probe"))]
     #[must_use]
     pub fn motion_probe(&self, window: WindowId) -> MotionProbeReport {
-        let (motion_frames, cpu_evaluations) =
-            crate::render::compositor_thread::compositor().motion_counters();
+        let (motion_frames, cpu_evaluations) = crate::render::motion_state::motion_counters();
         let (dispatches, readbacks) = crate::render::windows::motion::pipeline_counters();
-        let report = crate::render::compositor_thread::compositor().motion_report(window);
+        let report = crate::render::motion_state::motion_report(window);
         MotionProbeReport {
             motion_frames,
             cpu_evaluations,

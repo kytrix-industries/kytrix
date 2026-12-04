@@ -18,9 +18,13 @@ pub(crate) struct ComposedFrame {
 pub(crate) struct MotionFrame {
     pub header: crate::render::delta::FrameHeader,
     pub payload: FramePayload,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub done: bool,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub values: smallvec::SmallVec<[(u32, f32); 4]>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub scales: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
     pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
     pub scroll_revision: u64,
@@ -179,22 +183,17 @@ impl WindowComposer {
         !self.motion.is_empty() || !self.scroll_slides.is_empty()
     }
 
+    pub(crate) fn motion_tracks_active(&self) -> bool {
+        !self.motion.is_empty()
+    }
+
     pub(crate) fn gpu_motion(&self) -> bool {
         self.gpu_motion
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn take_cpu_evaluations(&mut self) -> u64 {
         std::mem::take(&mut self.cpu_evaluations)
-    }
-
-    pub(crate) fn motion_table_empty(&self) -> bool {
-        self.motion.is_empty()
-    }
-
-    pub(crate) fn scroll_finished(&self, now: std::time::Instant) -> bool {
-        self.scroll_slides
-            .iter()
-            .all(|slide| slide.finished_at(now))
     }
 
     fn next_motion_seq(&mut self) -> u64 {
@@ -202,6 +201,7 @@ impl WindowComposer {
         self.motion_seq
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn motion_generation(&self) -> u64 {
         self.motion.generation()
     }
@@ -473,9 +473,13 @@ impl WindowComposer {
             return Some(MotionFrame {
                 header: frame_header,
                 payload,
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
                 done: false,
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
                 values: smallvec::SmallVec::new(),
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
                 translates: smallvec::SmallVec::new(),
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
                 scales: smallvec::SmallVec::new(),
                 scrolls,
                 scroll_revision: self.scroll_slide_revision(),
@@ -483,14 +487,14 @@ impl WindowComposer {
         }
         self.cpu_evaluations = self.cpu_evaluations.saturating_add(1);
         let evaluation = self.motion.evaluate(now);
-        let motion_done = self.motion.finished_at(now);
         let (scrolls, mut damage) = self.apply_scroll_slides(now);
         let scale = header.scale;
         if self.refresh_thumb_pads(scale) {
             self.encoder.rebuild_ops(&self.chunks);
         }
         self.push_thumb_damage(&mut damage, scale);
-        let done = motion_done
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        let done = self.motion.finished_at(now)
             && self
                 .scroll_slides
                 .iter()
@@ -523,15 +527,20 @@ impl WindowComposer {
         Some(MotionFrame {
             header: frame_header,
             payload,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             done,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             values: evaluation.values,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             translates: evaluation.translates,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             scales: evaluation.scales,
             scrolls,
             scroll_revision: self.scroll_slide_revision(),
         })
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_motion(
         &mut self,
         motion: std::sync::Arc<crate::render::motion::MotionTable>,
@@ -539,6 +548,7 @@ impl WindowComposer {
         self.motion = motion;
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_scroll_slides(
         &mut self,
         slides: std::sync::Arc<[crate::render::motion::ScrollSlide]>,

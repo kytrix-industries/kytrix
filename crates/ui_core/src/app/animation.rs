@@ -68,17 +68,17 @@ fn slot_scale_at(slot: &AnimationSlot, now: Instant) -> Option<crate::math::Vec2
 }
 
 fn motion_value(window: WindowId, effect: u32) -> Option<f32> {
-    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    let report = crate::render::motion_state::motion_report(window)?;
     report.value_for(effect)
 }
 
 fn motion_layer_value(window: WindowId, layer_slot: u32) -> Option<f32> {
-    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    let report = crate::render::motion_state::motion_report(window)?;
     report.layer_value_for(layer_slot)
 }
 
 fn motion_scale(window: WindowId, palette_slot: u32) -> Option<[f32; 2]> {
-    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    let report = crate::render::motion_state::motion_report(window)?;
     report.scale_for(palette_slot)
 }
 
@@ -125,7 +125,7 @@ fn reported_translate(
     palette_slot: u32,
     base: LogicalPoint,
 ) -> Option<LogicalPoint> {
-    let report = crate::render::compositor_thread::compositor().motion_report(window)?;
+    let report = crate::render::motion_state::motion_report(window)?;
     let device = report.translate_for(palette_slot)?;
     let factor = app.windows.get(&window)?.scale().factor();
     if factor <= 0.0 {
@@ -258,10 +258,6 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
     if let Some(state) = app.windows.get_mut(&window) {
         state.set_motion(std::sync::Arc::new(MotionTable::new(tracks, generation)));
     }
-    if !app.compositor_waker_installed {
-        app.install_compositor_waker();
-        app.compositor_waker_installed = true;
-    }
 }
 pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
     let mut translates: smallvec::SmallVec<[(NodeId, LogicalPoint); 4]> = smallvec::SmallVec::new();
@@ -308,7 +304,7 @@ pub(crate) fn catch_up_handoffs_on_scale_change(app: &mut App, window: WindowId)
     if !stale {
         return;
     }
-    crate::render::compositor_thread::compositor().clear_motion_report(window);
+    crate::render::motion_state::clear_motion_report(window);
     let mut dirty = false;
     let slots = std::mem::take(&mut app.animations);
     let mut keep = Vec::with_capacity(slots.len());
@@ -372,8 +368,7 @@ pub(crate) fn sync_compositor_motion(app: &mut App, completed: bool) -> bool {
     }
     let mut converged = false;
     for window in windows {
-        let Some(report) = crate::render::compositor_thread::compositor().motion_report(window)
-        else {
+        let Some(report) = crate::render::motion_state::motion_report(window) else {
             continue;
         };
         if !report.done {
@@ -416,7 +411,7 @@ pub(crate) fn sync_compositor_motion(app: &mut App, completed: bool) -> bool {
             finished.push(AnimationId::new(slot.window, slot.id));
         }
         app.animations = keep;
-        crate::render::compositor_thread::compositor().clear_motion_report(window);
+        crate::render::motion_state::clear_motion_report(window);
         sync_motion_table(app, window);
         for id in finished {
             queue_completion(app, id, AnimationEndKind::Finished);
@@ -1047,7 +1042,11 @@ pub(crate) fn has_animations(app: &App) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn needs_continuous_frames(app: &App) -> bool {
-    has_animations(app) && app.animations.iter().any(|slot| slot.handoff.is_none())
+    has_animations(app)
+        || app
+            .windows
+            .values()
+            .any(|window| !window.scroll_handoffs().is_empty())
 }
 
 pub(crate) fn mark_nodes_paint(app: &mut App, window: WindowId, nodes: &[NodeId]) {
@@ -1066,7 +1065,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
     let compositor = app
         .windows
         .get(&window)
-        .is_some_and(crate::window::Window::compositor_owns_frames);
+        .is_some_and(crate::window::Window::frames_via_sink);
     let now = app.clock;
     let slots = std::mem::take(&mut app.animations);
     let mut keep = Vec::with_capacity(slots.len());
@@ -2149,7 +2148,7 @@ mod compositor_motion_tests {
             Arc, Mutex, PoisonError,
             atomic::{AtomicUsize, Ordering},
         },
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::{AnimatedFrom, AnimationTrack};
@@ -2266,21 +2265,41 @@ mod compositor_motion_tests {
             self.frames.fetch_add(1, Ordering::AcqRel);
             true
         }
-
-        fn is_alive(&self) -> bool {
-            true
-        }
     }
 
-    fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
+    fn pump_frame(app: &mut TestApp) {
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .pump_motion_frame();
+    }
+
+    fn wait_frames(app: &mut TestApp, mut predicate: impl FnMut() -> bool) -> bool {
+        let window = app.window_id();
+        let virtual_ms = app
+            .app()
+            .animations
+            .iter()
+            .filter(|slot| slot.window == window)
+            .map(|slot| slot.curve.duration().as_millis())
+            .max()
+            .unwrap_or(0);
+        let steps = usize::try_from(virtual_ms / 2 + 400).unwrap_or(usize::MAX);
+        for _ in 0..steps {
             if predicate() {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            pump_frame(app);
         }
         predicate()
+    }
+
+    fn has_handoff(app: &TestApp) -> bool {
+        app.app()
+            .animations
+            .iter()
+            .any(|slot| slot.handoff.is_some())
     }
 
     fn setup() -> (TestApp, NodeId, Arc<MotionSink>) {
@@ -2299,7 +2318,7 @@ mod compositor_motion_tests {
         app.app_mut()
             .window_mut(window)
             .expect("window")
-            .attach_compositor_sink(sink.clone());
+            .attach_frame_sink(sink.clone());
         let root = app.app().window(window).expect("window").tree().root();
         let node = NodeBuilder::boxed()
             .layout_override(bounds)
@@ -2336,8 +2355,7 @@ mod compositor_motion_tests {
         for _ in 0..12 {
             app.app_mut().advance_clock(Duration::from_millis(16));
             let _ = app.app_mut().frame(window).expect("window");
-            if !app.app().needs_continuous_frames() {
-                let _ = app.app_mut().frame(window).expect("window");
+            if has_handoff(app) {
                 return true;
             }
         }
@@ -2379,7 +2397,7 @@ mod compositor_motion_tests {
         app.app_mut().run_frame_hook();
         assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
         assert!(
-            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 3),
             "合成线程必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
             frames_at_handoff,
             sink.frames()
@@ -2392,14 +2410,13 @@ mod compositor_motion_tests {
             "调色板 α 单调下降：{motion:?}"
         );
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "动画必须收敛到完成"
         );
-        let report = crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .expect("report");
+        let report = crate::render::motion_state::motion_report(window).expect("report");
         assert_eq!(
             report.value_for(effect),
             Some(0.25),
@@ -2436,9 +2453,10 @@ mod compositor_motion_tests {
         animate_opacity(&mut app, node, 0.25, 80);
         assert!(drive_until_handoff(&mut app), "必须交棒");
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "合成器必须收敛到完成"
         );
         let effect = effect_of(&app, node);
@@ -2474,14 +2492,14 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let effect = effect_of(&app, node);
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .and_then(|report| report.value_for(effect))
-                .is_some_and(|value| value < 0.95)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .and_then(|report| report.value_for(effect))
+            .is_some_and(|value| value < 0.95)),
             "合成器必须先报告一个中间视觉值"
         );
-        let reported = crate::render::compositor_thread::compositor()
-            .motion_report(window)
+        let reported = crate::render::motion_state::motion_report(window)
             .and_then(|report| report.value_for(effect))
             .expect("report");
         let stale = app
@@ -2549,20 +2567,19 @@ mod compositor_motion_tests {
             "spring 动画期间 hook 调用必须为 0"
         );
         assert!(
-            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 3),
             "合成线程必须继续出帧（{} -> {}）",
             frames_at_handoff,
             sink.frames()
         );
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "spring 必须收敛（settle clamp）"
         );
-        let report = crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .expect("report");
+        let report = crate::render::motion_state::motion_report(window).expect("report");
         assert_eq!(
             report.value_for(effect),
             Some(0.25),
@@ -2600,14 +2617,14 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "spring 必须交棒");
         let effect = effect_of(&app, node);
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .and_then(|report| report.value_for(effect))
-                .is_some_and(|value| value < 0.95)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .and_then(|report| report.value_for(effect))
+            .is_some_and(|value| value < 0.95)),
             "合成器必须先报告一个中间视觉值"
         );
-        let reported = crate::render::compositor_thread::compositor()
-            .motion_report(window)
+        let reported = crate::render::motion_state::motion_report(window)
             .and_then(|report| report.value_for(effect))
             .expect("report");
         animate_opacity_spec(&mut app, node, 1.0, spring_spec(220.0, 26.0, 1.0));
@@ -2677,9 +2694,10 @@ mod compositor_motion_tests {
         animate_opacity(&mut app, node, 0.5, 80);
         assert!(drive_until_handoff(&mut app), "必须交棒");
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "动画必须收敛"
         );
         let (base, _palette) = sink.snapshot().expect("必须有一帧携带节点 chunk");
@@ -2756,7 +2774,7 @@ mod compositor_motion_tests {
         app.app_mut()
             .window_mut(window)
             .expect("window")
-            .attach_compositor_sink(sink.clone());
+            .attach_frame_sink(sink.clone());
         let root = app.app().window(window).expect("window").tree().root();
         let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
         let node = styled_box(tree, root);
@@ -2847,8 +2865,7 @@ mod compositor_motion_tests {
         let window = app.window_id();
         assert!(drive_until_handoff(app), "必须交棒");
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
+            wait_frames(app, || crate::render::motion_state::motion_report(window)
                 .is_some_and(|report| report.done)),
             "动画必须收敛"
         );
@@ -2950,7 +2967,7 @@ mod compositor_motion_tests {
         app.app_mut()
             .window_mut(window)
             .expect("window")
-            .attach_compositor_sink(sink.clone());
+            .attach_frame_sink(sink.clone());
         let (parent, child) = nested_tree(&mut app);
         let _ = app.drain().expect("warm frame");
         (app, parent, child, sink)
@@ -2968,7 +2985,7 @@ mod compositor_motion_tests {
         assert_ne!(parent_effect, CHUNK_EFFECT_NONE, "外层组必须有调色板槽位");
         assert_ne!(child_effect, CHUNK_EFFECT_NONE, "内层组必须有调色板槽位");
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .alphas()
                 .iter()
                 .any(|alpha| *alpha < 0.75 && *alpha > 0.45)),
@@ -3161,7 +3178,7 @@ mod compositor_motion_tests {
         app.app_mut().run_frame_hook();
         assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
         assert!(
-            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 3),
             "合成线程必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
             frames_at_handoff,
             sink.frames()
@@ -3184,14 +3201,13 @@ mod compositor_motion_tests {
             "交棒期间 UI 权威调色板必须冻结（视觉推进全部由合成器完成）"
         );
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "动画必须收敛到完成"
         );
-        let report = crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .expect("report");
+        let report = crate::render::motion_state::motion_report(window).expect("report");
         assert_eq!(
             report.translate_for(slot),
             Some([120.0, 0.0]),
@@ -3232,7 +3248,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_translate(slot)[0] > 24.0)),
             "必须先出现中段调色板平移"
@@ -3289,6 +3305,7 @@ mod compositor_motion_tests {
             "动画期间点击视觉中心必须命中该节点（点击=视觉）"
         );
         let layout_center = crate::math::LogicalPoint::new(px(20.0), px(20.0));
+
         let outcome = app.inject(crate::event::InputEvent::pointer_down(
             layout_center,
             crate::event::PointerButton::Primary,
@@ -3330,7 +3347,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_translate(slot)[0] > 32.0)),
             "合成器必须先报告一个中间视觉值"
@@ -3386,9 +3403,10 @@ mod compositor_motion_tests {
         );
         assert!(drive_until_handoff(&mut app), "第一次 translate 必须交棒");
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "第一次 translate 必须收敛"
         );
         let outcome = app.app_mut().frame(window).expect("window");
@@ -3411,14 +3429,14 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "第二次 translate 必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .and_then(|report| report.translate_for(slot))
-                .is_some()),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .and_then(|report| report.translate_for(slot))
+            .is_some()),
             "合成器必须报告第二次平移的设备值"
         );
-        let device = crate::render::compositor_thread::compositor()
-            .motion_report(window)
+        let device = crate::render::motion_state::motion_report(window)
             .and_then(|report| report.translate_for(slot))
             .expect("report");
         app.move_pointer(LogicalPoint::new(px(760.0), px(560.0)));
@@ -3473,9 +3491,10 @@ mod compositor_motion_tests {
         );
         assert!(drive_until_handoff(&mut app), "第一次 translate 必须交棒");
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "第一次 translate 必须收敛"
         );
         let outcome = app.app_mut().frame(window).expect("window");
@@ -3497,7 +3516,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "第二次 translate 必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_translate(slot)[0] > 168.0)),
             "必须先出现第二次动画的中间视觉值"
@@ -3505,15 +3524,15 @@ mod compositor_motion_tests {
         app.set_dpr(crate::math::DevicePixelRatio::new(2.0).expect("2x"));
         let _ = app.drain().expect("dpi frame");
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .and_then(|report| report.translate_for(slot))
-                .is_some()),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .and_then(|report| report.translate_for(slot))
+            .is_some()),
             "DPI 变化后必须重新交棒并报告设备平移"
         );
         app.move_pointer(LogicalPoint::new(px(760.0), px(560.0)));
-        let device = crate::render::compositor_thread::compositor()
-            .motion_report(window)
+        let device = crate::render::motion_state::motion_report(window)
             .and_then(|report| report.translate_for(slot))
             .expect("report");
         let factor = app
@@ -3554,7 +3573,7 @@ mod compositor_motion_tests {
             setup_at(LogicalRect::new(px(-120.0), px(60.0), px(40.0), px(40.0)));
         let warm = {
             assert!(
-                wait_until(|| sink.has_chunked()),
+                wait_frames(&mut app, || sink.has_chunked()),
                 "预热帧必须被合成器消费并携带节点 chunk"
             );
             sink.chunked().expect("预热帧必须携带节点 chunk")
@@ -3569,7 +3588,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_translate(slot)[0] > 10.0)),
             "节点必须已经滑入视口"
@@ -3635,7 +3654,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_translate(slot)[0] > 8.0)),
             "必须先出现中间视觉值"
@@ -4224,7 +4243,7 @@ mod compositor_motion_tests {
         );
         let handoff_frame = app.app().window(window).expect("window").frame_index();
         assert!(
-            wait_until(|| sink.consumed(handoff_frame.get())),
+            wait_frames(&mut app, || sink.consumed(handoff_frame.get())),
             "交棒帧必须先被合成器消费（否则清空 sink 后它会被误算成动画面）"
         );
         let _ = sink.chunked();
@@ -4237,7 +4256,7 @@ mod compositor_motion_tests {
         app.app_mut().run_frame_hook();
         assert_eq!(hook_calls.get(), hook_before, "动画期间 hook 调用必须为 0");
         assert!(
-            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 3),
             "合成线程必须按 120 Hz 固定间隔轮询出帧（8.33 ms，与 vsync 解耦）（{} -> {}）",
             frames_at_handoff,
             sink.frames()
@@ -4264,14 +4283,14 @@ mod compositor_motion_tests {
             "交棒期间 UI 权威调色板必须冻结（视觉推进全部由合成器完成）"
         );
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "动画必须收敛到完成"
         );
         assert_eq!(
-            crate::render::compositor_thread::compositor()
-                .motion_report(window)
+            crate::render::motion_state::motion_report(window)
                 .expect("report")
                 .scale_for(slot),
             Some([2.0, 2.0]),
@@ -4308,7 +4327,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_scale(slot).x > 1.3)),
             "必须先出现中段缩放"
@@ -4393,7 +4412,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_scale(slot).x < 0.8)),
             "必须先出现中段缩小"
@@ -4427,14 +4446,14 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .and_then(|report| report.scale_for(slot))
-                .is_some_and(|value| value[0] > 1.2)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .and_then(|report| report.scale_for(slot))
+            .is_some_and(|value| value[0] > 1.2)),
             "合成器必须先报告一个中间视觉值"
         );
-        let reported = crate::render::compositor_thread::compositor()
-            .motion_report(window)
+        let reported = crate::render::motion_state::motion_report(window)
             .and_then(|report| report.scale_for(slot))
             .expect("report");
         let reported = Vec2::new(reported[0], reported[1]);
@@ -4473,7 +4492,7 @@ mod compositor_motion_tests {
         assert!(drive_until_handoff(&mut app), "必须交棒");
         let slot = translate_slot_of(&app, node);
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_scale(slot).x > 1.1)),
             "必须先出现中间视觉值"
@@ -4668,7 +4687,7 @@ mod compositor_motion_tests {
         );
         let handoff_frame = app.app().window(window).expect("window").frame_index();
         assert!(
-            wait_until(|| sink.consumed(handoff_frame.get())),
+            wait_frames(&mut app, || sink.consumed(handoff_frame.get())),
             "交棒帧必须先被合成器消费"
         );
         let _ = sink.chunked();
@@ -4679,7 +4698,7 @@ mod compositor_motion_tests {
             "交棒之后 UI 帧必须是空闲：{outcome:?}"
         );
         assert!(
-            wait_until(|| sink.frames() >= frames + 3),
+            wait_frames(&mut app, || sink.frames() >= frames + 3),
             "合成线程必须继续出帧"
         );
         assert!(
@@ -4692,7 +4711,7 @@ mod compositor_motion_tests {
             "调色板缩放必须沿曲线推进（实际 {advanced:?}）"
         );
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_scale(slot).x > advanced.x)),
             "交棒后合成器必须继续推进组缩放（UI 不得再出帧）"
@@ -4773,7 +4792,7 @@ mod compositor_motion_tests {
         );
         let handoff_frame = app.app().window(window).expect("window").frame_index();
         assert!(
-            wait_until(|| sink.consumed(handoff_frame.get())),
+            wait_frames(&mut app, || sink.consumed(handoff_frame.get())),
             "交棒帧必须先被合成器消费"
         );
         let _ = sink.chunked();
@@ -4784,7 +4803,7 @@ mod compositor_motion_tests {
             "交棒之后 UI 帧必须是空闲：{outcome:?}"
         );
         assert!(
-            wait_until(|| sink.frames() >= frames + 3),
+            wait_frames(&mut app, || sink.frames() >= frames + 3),
             "合成线程必须继续出帧"
         );
         assert!(
@@ -4801,14 +4820,14 @@ mod compositor_motion_tests {
             "sy 必须沿曲线向 0.5 推进（实际 {advanced:?}）"
         );
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "非均匀缩放必须收敛到完成"
         );
         assert_eq!(
-            crate::render::compositor_thread::compositor()
-                .motion_report(window)
+            crate::render::motion_state::motion_report(window)
                 .expect("report")
                 .scale_for(slot),
             Some([1.5, 0.5]),
@@ -4844,7 +4863,7 @@ mod compositor_motion_tests {
         app.app_mut()
             .window_mut(window)
             .expect("window")
-            .attach_compositor_sink(sink.clone());
+            .attach_frame_sink(sink.clone());
         let root = app.app().window(window).expect("window").tree().root();
         let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
         let group = NodeBuilder::boxed()
@@ -4953,7 +4972,7 @@ mod compositor_motion_tests {
             .bounds
             .origin;
         assert!(
-            wait_until(|| sink
+            wait_frames(&mut app, || sink
                 .palette()
                 .is_some_and(|palette| palette.slot_translate(slot)[0] > 20.0)),
             "调色板平移必须沿曲线推进"
@@ -4990,7 +5009,7 @@ mod compositor_motion_tests {
             "旧布局位置必须是背景（子节点真的随平移+缩放移开了）"
         );
         assert!(
-            wait_until(|| sink.frames() >= frames_at_handoff + 3),
+            wait_frames(&mut app, || sink.frames() >= frames_at_handoff + 3),
             "合成线程必须按固定间隔继续出帧"
         );
         assert!(
@@ -5037,21 +5056,21 @@ mod compositor_motion_tests {
             crate::event::Modifiers::empty(),
         ));
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .and_then(|report| report.translate_for(slot))
-                .is_some_and(|value| value[0] > 0.0)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .and_then(|report| report.translate_for(slot))
+            .is_some_and(|value| value[0] > 0.0)),
             "MotionReport 必须报告 translate 中间值"
         );
         assert!(
-            wait_until(|| crate::render::compositor_thread::compositor()
-                .motion_report(window)
-                .is_some_and(|report| report.done)),
+            wait_frames(&mut app, || crate::render::motion_state::motion_report(
+                window
+            )
+            .is_some_and(|report| report.done)),
             "translate 轨道必须收敛到完成"
         );
-        let report = crate::render::compositor_thread::compositor()
-            .motion_report(window)
-            .expect("report");
+        let report = crate::render::motion_state::motion_report(window).expect("report");
         assert_eq!(
             report.translate_for(slot),
             Some([160.0 * factor, 0.0]),

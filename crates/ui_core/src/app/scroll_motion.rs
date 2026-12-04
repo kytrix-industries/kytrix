@@ -11,8 +11,8 @@ use crate::{
     window::{Window, WindowId},
 };
 
-fn report(window: WindowId) -> Option<crate::render::compositor_thread::MotionReport> {
-    crate::render::compositor_thread::compositor().motion_report(window)
+fn report(window: WindowId) -> Option<crate::render::motion_state::MotionReport> {
+    crate::render::motion_state::motion_report(window)
 }
 
 fn slot_of(window: &Window, node: NodeId) -> Option<u32> {
@@ -24,7 +24,7 @@ fn slot_of(window: &Window, node: NodeId) -> Option<u32> {
 }
 
 pub(crate) fn eligible(window: &Window, node: NodeId) -> bool {
-    if !window.compositor_owns_frames() {
+    if !window.frames_via_sink() {
         return false;
     }
     let tree = window.tree();
@@ -166,10 +166,6 @@ pub(crate) fn begin(
     };
     target.replace_scroll_handoff(ScrollHandoff { node, slide });
     target.note_scroll_slides();
-    if !app.compositor_waker_installed {
-        app.install_compositor_waker();
-        app.compositor_waker_installed = true;
-    }
     true
 }
 
@@ -243,31 +239,35 @@ pub(crate) fn catch_up_all(app: &mut App, window: WindowId, finish: bool) {
 }
 
 pub(crate) fn sync_completion(app: &mut App, window: WindowId, completed: bool) {
-    if !completed {
-        return;
-    }
     let Some(target) = app.windows.get(&window) else {
         return;
     };
     if target.scroll_handoffs().is_empty() {
         return;
     }
-    let Some(report) = report(window) else {
-        return;
-    };
-    if !report.done {
-        return;
+    let current = report(window);
+    let by_report = completed
+        && current.as_ref().is_some_and(|report| {
+            if !report.done {
+                return false;
+            }
+            let latest = target
+                .scroll_handoffs()
+                .iter()
+                .map(|handoff| handoff.slide.revision)
+                .max()
+                .unwrap_or(0);
+            report.scroll_revision >= latest
+        });
+    let by_time = target.gpu_motion_frames()
+        && !target.motion_tracks_active()
+        && target
+            .scroll_handoffs()
+            .iter()
+            .all(|handoff| handoff.slide.finished_at(Instant::now()));
+    if by_report || by_time {
+        catch_up_all(app, window, true);
     }
-    let latest = target
-        .scroll_handoffs()
-        .iter()
-        .map(|handoff| handoff.slide.revision)
-        .max()
-        .unwrap_or(0);
-    if report.scroll_revision < latest {
-        return;
-    }
-    catch_up_all(app, window, true);
 }
 
 pub(crate) fn take_slides(window: &mut Window, full: bool) -> Option<Arc<[ScrollSlide]>> {

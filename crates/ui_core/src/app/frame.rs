@@ -37,6 +37,9 @@ pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutco
     perf_frame_begin!(window);
     app.atlas_fanout = 0;
     let outcome = frame_impl(app, window);
+    if let Some(target) = app.windows.get_mut(&window) {
+        target.pump_motion_frame();
+    }
     #[cfg(feature = "perf-probe")]
     {
         let committed = matches!(outcome.as_ref(), Some(Ok(FrameOutcome::Committed(_))));
@@ -74,12 +77,10 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         .windows
         .get(&window)
         .is_some_and(|target| !target.scroll_handoffs().is_empty());
-    let compositor = crate::render::compositor_thread::compositor();
-    let queued = compositor.take_motion_completion(window);
+    let queued = crate::render::motion_state::take_motion_completion(window);
     let motion_completed = queued
         || ((ui_handoff || scroll_handoff)
-            && compositor
-                .motion_report(window)
+            && crate::render::motion_state::motion_report(window)
                 .is_some_and(|report| report.done));
     if ui_handoff {
         super::animation::sync_compositor_motion(app, motion_completed);
@@ -89,38 +90,8 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     super::scroll_motion::sync_completion(app, window, motion_completed);
     super::scroll_motion::sync_visual(app, window);
     super::animation::dispatch_completions(app);
-    if !app.compositor_waker_installed
-        && app
-            .windows
-            .get(&window)
-            .is_some_and(Window::compositor_owns_frames)
-    {
-        app.install_compositor_waker();
-        app.compositor_waker_installed = true;
-    }
     if !app.windows.contains_key(&window) {
         return None;
-    }
-    match crate::render::compositor_thread::compositor().supervise() {
-        Ok(false) => {}
-        Ok(true) => {
-            let windows: Vec<WindowId> = app.windows.keys().copied().collect();
-            for target in windows {
-                if let Some(target) = app.windows.get_mut(&target) {
-                    target.force_full_republish();
-                }
-            }
-        }
-        Err(error) => {
-            note_idle_cpu(app, window, frame_started.elapsed());
-            app.record_idle(window);
-            return Some(Err(error));
-        }
-    }
-    if let Some(error) = crate::render::compositor_thread::compositor().take_error() {
-        note_idle_cpu(app, window, frame_started.elapsed());
-        app.record_idle(window);
-        return Some(Err(error));
     }
     app.poll_resources();
     app.events.trim();
@@ -412,8 +383,6 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             uploaded_bytes: paint.uploaded_bytes,
             geometry_encoded_chunks: paint.geometry_encoded_chunks,
             geometry_uploaded_bytes: paint.geometry_uploaded_bytes,
-            compositor_inbox_latency: None,
-            encode_on_compositor: false,
             scroll_offset_frames: 0,
             popup_settle_rounds: settlement.rounds,
             popup_unsettled: settlement.unsettled,

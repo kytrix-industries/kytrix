@@ -425,10 +425,6 @@ impl FrameSink for WindowFrameSink {
         true
     }
 
-    fn is_alive(&self) -> bool {
-        self.shared.alive()
-    }
-
     fn reset_epoch(&self) -> u64 {
         self.shared.reset_epoch.load(Ordering::Acquire)
     }
@@ -1697,9 +1693,9 @@ fn drain_completed(
         if let Some(motion) = frame.motion
             && let Some(report) = renderer.read_motion_report(frame.slot)
         {
-            crate::render::compositor_thread::compositor().publish_gpu_report(
+            crate::render::motion_state::publish_gpu_report(
                 motion.window,
-                crate::render::compositor_thread::MotionReport::from_gpu(&report),
+                crate::render::motion_state::MotionReport::from_gpu(&report),
             );
         }
         observed = true;

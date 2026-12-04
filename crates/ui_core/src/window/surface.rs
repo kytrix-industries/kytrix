@@ -323,11 +323,6 @@ pub(crate) fn take_renderer(window: &mut Window) -> Option<Renderer> {
     window.renderer.take()
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn has_compositor_ticket(window: &Window) -> bool {
-    window.compositor_ticket.is_some()
-}
-
 pub(crate) fn poll_renderer(window: &mut Window) -> Result<(), EngineError> {
     #[cfg(target_os = "windows")]
     let (feedback, flips) = {

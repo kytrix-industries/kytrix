@@ -51,8 +51,8 @@ use crate::{
     },
     popup::PopupStack,
     render::{
-        backend::Renderer, compose::WindowComposer, compositor::Plan, damage::DamageAccumulator,
-        delta::SceneDelta, timer::FrameTimings,
+        backend::Renderer, compose::WindowComposer, damage::DamageAccumulator, delta::SceneDelta,
+        timer::FrameTimings,
     },
 };
 
@@ -300,7 +300,10 @@ pub struct Window {
     scroll_slides_dirty: bool,
     scroll_handoffs_stale: bool,
     resync: crate::render::frame::ResyncGate,
-    compositor_ticket: Option<crate::render::compositor_thread::CompositorTicket>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_frame_sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    motion_pump_at: Option<Instant>,
     damage: DamageAccumulator,
     resolver: ColorResolver,
     renderer: Option<Renderer>,
@@ -408,7 +411,10 @@ impl Window {
             scroll_slides_dirty: false,
             scroll_handoffs_stale: false,
             resync: crate::render::frame::ResyncGate::default(),
-            compositor_ticket: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_frame_sink: None,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            motion_pump_at: None,
             damage: DamageAccumulator::new(scale),
             resolver: ColorResolver,
             renderer: None,
@@ -771,9 +777,8 @@ impl Window {
         &mut self,
         renderer: &mut Renderer,
         index: FrameIndex,
-        plan: Plan,
     ) -> Option<crate::render::RenderStats> {
-        frame::submit_gpu(self, renderer, index, plan)
+        frame::submit_gpu(self, renderer, index)
     }
     pub(crate) fn abort_frame(&mut self, ticket: FrameTicket) {
         frame::abort_frame(self, ticket)
@@ -866,10 +871,79 @@ impl Window {
     fn needs_node_repaint(&self) -> bool {
         paint::needs_node_repaint(self)
     }
-    #[cfg(feature = "test-support")]
-    pub fn detach_composer(&mut self) {
-        self.composer = None;
-        self.pending_payload = None;
+    pub(crate) fn pump_motion_frame(&mut self) {
+        frame::pump_motion_frame(self)
+    }
+
+    #[must_use]
+    pub(crate) fn frame_sink(&self) -> Option<std::sync::Arc<dyn crate::render::frame::FrameSink>> {
+        if let Some(sink) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.frame_sink())
+        {
+            return Some(sink);
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.test_frame_sink.clone()
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn frames_via_sink(&self) -> bool {
+        self.frame_sink().is_some()
+    }
+
+    #[must_use]
+    pub(crate) fn gpu_motion_frames(&self) -> bool {
+        if let Some(sink) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.frame_sink())
+        {
+            return sink.gpu_motion();
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.test_frame_sink
+                .as_ref()
+                .is_some_and(|sink| sink.gpu_motion())
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn motion_tracks_active(&self) -> bool {
+        self.composer
+            .as_ref()
+            .is_some_and(WindowComposer::motion_tracks_active)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn test_frame_sink(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::render::frame::FrameSink>> {
+        self.test_frame_sink.clone()
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn attach_frame_sink(
+        &mut self,
+        sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,
+    ) {
+        crate::render::motion_state::reset_for_test();
+        self.test_frame_sink = Some(sink);
     }
 
     pub(crate) fn set_motion(&mut self, table: std::sync::Arc<crate::render::motion::MotionTable>) {
@@ -894,27 +968,6 @@ impl Window {
         self.motion.take()
     }
 
-    #[must_use]
-    pub(crate) fn compositor_owns_frames(&self) -> bool {
-        self.compositor_ticket.is_some()
-    }
-
-    #[cfg(all(test, windows))]
-    pub(crate) fn attach_compositor_sink(
-        &mut self,
-        sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,
-    ) {
-        if self.compositor_ticket.is_some() {
-            return;
-        }
-        self.compositor_ticket = Some(crate::render::compositor_thread::CompositorTicket::new(
-            self.id,
-        ));
-        crate::render::compositor_thread::compositor().register(self.id, sink);
-        self.composer = None;
-        self.pending_payload = None;
-    }
-
     #[cfg(feature = "test-support")]
     #[must_use]
     pub(crate) fn instance_buffer(&self) -> Option<&InstanceBuffer> {
@@ -929,11 +982,7 @@ impl Window {
     pub(crate) fn pending_delta(&self) -> Option<&crate::render::delta::SceneDelta> {
         self.pending_delta.as_ref()
     }
-    #[cfg(all(windows, test, feature = "test-support"))]
-    #[must_use]
-    pub(crate) fn has_pending_payload(&self) -> bool {
-        self.pending_payload.is_some()
-    }
+
     #[cfg(test)]
     pub(crate) fn encoded_geometry(&self) -> &[crate::paint::instance::GeometryDrawGpu] {
         paint::encoded_geometry(self)
@@ -1206,10 +1255,6 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub(crate) fn take_renderer(&mut self) -> Option<Renderer> {
         surface::take_renderer(self)
-    }
-    #[cfg(target_os = "macos")]
-    pub(crate) fn has_compositor_ticket(&self) -> bool {
-        surface::has_compositor_ticket(self)
     }
     pub(crate) fn poll_renderer(&mut self) -> Result<(), EngineError> {
         surface::poll_renderer(self)

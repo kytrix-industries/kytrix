@@ -257,10 +257,16 @@ pub(crate) fn paint_frame(
             slides_pending,
         )
     );
+    if let super::frame::PublishDecision::Publish(plan) = publish {
+        delta.header.plan = plan;
+    }
     window.pending_publish = Some(publish);
     if let super::frame::PublishDecision::Publish(_) = publish
-        && let Some(composed) = perf_stage!(Encode, compose_inline(window, &delta))?
+        && let Some(mut composed) = perf_stage!(Encode, compose_inline(window, &delta))?
     {
+        if composed.plan == crate::render::compositor::Plan::Idle {
+            composed.plan = crate::render::compositor::Plan::Full;
+        }
         #[cfg(feature = "perf-probe")]
         crate::perf::note_instance_reencoded(composed.stats.written_bytes);
         #[cfg(feature = "perf-probe")]

@@ -610,15 +610,9 @@ fn recover_window_renderer(
         background,
         Arc::clone(dispatcher),
     )?;
-    let sink = renderer.frame_sink();
     let window = app.window_mut(id).ok_or_else(|| {
         recovery_invariant("device recovery: the window disappeared while it was rebuilt")
     })?;
-    if window.has_compositor_ticket()
-        && let Some(sink) = sink
-    {
-        crate::render::compositor_thread::compositor().register(id, sink);
-    }
     window.set_renderer(renderer);
     window.set_surface(size);
     request_full_republish_after_recovery(window);

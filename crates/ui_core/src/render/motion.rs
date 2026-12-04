@@ -272,6 +272,7 @@ impl MotionTable {
         })
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
         self.tracks.iter().all(|track| track.finished_at(now))
     }
