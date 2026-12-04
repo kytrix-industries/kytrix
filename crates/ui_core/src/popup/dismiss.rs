@@ -125,6 +125,7 @@ pub(crate) fn begin_close_chain(app: &mut App, window: WindowId, id: PopupId) {
 }
 
 fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) {
+    let reduce_motion = app.reduce_motion();
     let Some(target) = app.window(window) else {
         return;
     };
@@ -202,7 +203,7 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
             let node = entry.node;
             crate::focus::scope::exit(app, window, node, FocusOrigin::Popup);
         }
-        if animation == crate::popup::PopupAnimation::None {
+        if animation == crate::popup::PopupAnimation::None || reduce_motion {
             app_popup::close_popup_now(app, current);
             continue;
         }

@@ -31,6 +31,7 @@ fn slide_origin(side: Side) -> LogicalPoint {
 
 pub(crate) fn start_open(app: &mut App, window: WindowId, id: PopupId) {
     let now = app.now();
+    let reduce_motion = app.reduce_motion();
     let Some(target) = app.window_mut(window) else {
         return;
     };
@@ -59,7 +60,7 @@ pub(crate) fn start_open(app: &mut App, window: WindowId, id: PopupId) {
     } else {
         1.0
     };
-    if animation == PopupAnimation::None {
+    if animation == PopupAnimation::None || reduce_motion {
         let _ = target.popups_mut().set_state(id, PopupState::Open);
         target.tree_mut().set_popup_transform(node, None);
         return;
@@ -111,6 +112,7 @@ pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
         return report;
     }
     let now = app.now();
+    let reduce_motion = app.reduce_motion();
     let records: SmallVec<[PopupAnimationState; 8]> =
         target.popups().animations().iter().copied().collect();
     let mut finished_closing: SmallVec<[PopupId; 8]> = SmallVec::new();
@@ -144,7 +146,11 @@ pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
             PopupAnimationKind::Opening => report.opening = true,
             PopupAnimationKind::Closing => report.closing = true,
         }
-        let t = progress(&record, now);
+        let t = if reduce_motion {
+            1.0
+        } else {
+            progress(&record, now)
+        };
         let eased = Easing::EaseOutCubic.sample(t);
         let scale = interpolate(record.scale_from, record.scale_to, eased);
         let (offset, opacity, done) = match record.kind {

@@ -196,7 +196,7 @@ impl ProfileHost {
 
     #[must_use]
     pub fn reduce_motion(&self, app: &App) -> bool {
-        *app.read(&self.services.reduce_motion)
+        app.reduce_motion()
     }
 
     pub fn open_url(&self, url: &str) {

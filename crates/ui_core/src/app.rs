@@ -151,6 +151,7 @@ pub struct App {
     animations: Vec<AnimationSlot>,
     next_animation: u32,
     reduce_motion: bool,
+    reduce_motion_source: Option<Signal<bool>>,
     next_motion_generation: u64,
     next_scroll_revision: u64,
     compositor_waker_installed: bool,
@@ -465,6 +466,7 @@ impl App {
             animations: Vec::new(),
             next_animation: 1,
             reduce_motion: false,
+            reduce_motion_source: None,
             next_motion_generation: 1,
             next_scroll_revision: 1,
             compositor_waker_installed: false,
@@ -1776,11 +1778,23 @@ impl App {
 
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.reduce_motion = reduce_motion;
+        let Some(signal) = self.reduce_motion_source else {
+            return;
+        };
+        let _ = self.write(&signal, reduce_motion);
+    }
+
+    pub fn bind_reduce_motion(&mut self, signal: Signal<bool>) {
+        self.reduce_motion = *self.read(&signal);
+        self.reduce_motion_source = Some(signal);
     }
 
     #[must_use]
     pub fn reduce_motion(&self) -> bool {
-        self.reduce_motion
+        match self.reduce_motion_source {
+            Some(signal) => *self.read(&signal),
+            None => self.reduce_motion,
+        }
     }
 
     pub fn animate(

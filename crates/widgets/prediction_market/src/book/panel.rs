@@ -637,7 +637,7 @@ impl PredictionBookPanel {
     }
 
     pub(crate) fn sync(&mut self, cx: &mut WidgetCx<'_>) -> Result<bool, EngineError> {
-        let reduce_motion = *cx.read(&cx.services().reduce_motion);
+        let reduce_motion = cx.app().reduce_motion();
         let ticked = self
             .built
             .as_ref()

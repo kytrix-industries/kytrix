@@ -2002,6 +2002,27 @@ mod target_tests {
     }
 
     #[test]
+    fn a_bound_reduce_motion_signal_is_the_single_source_of_the_engine_flag() {
+        let (mut app, _node) = app_with_styled_box();
+        let signal = app.app_mut().signal(false);
+        app.app_mut().bind_reduce_motion(signal);
+        assert!(!app.app().reduce_motion(), "绑定初值来自信号");
+
+        assert!(app.app_mut().write(&signal, true));
+        assert!(
+            app.app().reduce_motion(),
+            "应用层写信号必须立即驱动引擎 reduce_motion"
+        );
+
+        app.app_mut().set_reduce_motion(false);
+        assert!(!app.app().reduce_motion());
+        assert!(
+            !*app.app().read(&signal),
+            "set_reduce_motion 必须写回绑定的信号"
+        );
+    }
+
+    #[test]
     fn reduce_motion_settles_spring_and_tween_animations_immediately() {
         use std::{cell::Cell, rc::Rc};
 

@@ -1343,7 +1343,7 @@ impl DetailTables {
         cx.write(&self.overlay_visible, visible);
         let built = self.spinner.borrow().is_some();
         if visible && !built {
-            let spinning = !*cx.read(&cx.services().reduce_motion);
+            let spinning = !cx.app().reduce_motion();
             let key = cx.unique_key("hyperliquid_wallet.detail.loading");
             let theme = self.theme.clone();
             let spinner = Spinner::new(cx.app_mut(), theme, key)

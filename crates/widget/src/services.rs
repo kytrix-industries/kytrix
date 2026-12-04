@@ -148,6 +148,8 @@ impl WidgetServicesBuilder<'_> {
             sound,
         } = self;
         let scope = app.signal_scope();
+        let reduce_motion = app.signal_scoped(scope, reduce_motion);
+        app.bind_reduce_motion(reduce_motion);
 
         WidgetServices {
             translate,
@@ -159,7 +161,7 @@ impl WidgetServicesBuilder<'_> {
             kytrix_service,
             open_url,
             sound,
-            reduce_motion: app.signal_scoped(scope, reduce_motion),
+            reduce_motion,
             frame_router,
             runtime,
         }
@@ -499,6 +501,25 @@ mod tests {
                 crate::time_zone::data_time_zone(config).whole_hours()
             }),
             8
+        );
+    }
+
+    #[test]
+    fn the_services_reduce_motion_signal_drives_the_engine_flag() {
+        let (mut app, services, _opened, _frame_router) = compose();
+        assert!(!app.reduce_motion(), "默认关闭");
+
+        assert!(app.write(&services.reduce_motion, true));
+        assert!(
+            app.reduce_motion(),
+            "应用层写服务信号必须立即驱动 App::reduce_motion"
+        );
+
+        app.set_reduce_motion(false);
+        assert!(!app.reduce_motion());
+        assert!(
+            !*app.read(&services.reduce_motion),
+            "App::set_reduce_motion 必须写回服务信号"
         );
     }
 

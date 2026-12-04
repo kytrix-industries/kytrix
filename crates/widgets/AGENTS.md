@@ -335,7 +335,7 @@ cx.handle() / cx.spawn(future) / cx.runtime()
 | `kytrix_service: Option<KytrixServiceConnector>` | Kytrix 服务连接（news / x / wallets…） | 同上，`None` → 自己的业务失败 |
 | `open_url: Rc<dyn Fn(&str)>` | 打开外部链接 | 调用即可，不碰浏览器 / shell |
 | `sound: Rc<dyn Fn(&'static str) -> Option<Bytes>>` | 应用层音效字节 | `None` = 本宿主无音频（测试通常如此），不是错误 |
-| `reduce_motion: Signal<bool>` | 无障碍减弱动效 | 动画前 `cx.read(&services.reduce_motion)`，为真直接落终值 |
+| `reduce_motion: Signal<bool>` | 无障碍减弱动效（引擎 flag 的唯一来源：builder 绑定后与 `App::reduce_motion()` 同源） | 动画前读 `cx.app().reduce_motion()`，为真直接落终值 |
 | `frame_router: Rc<FrameRouter>` | 应用级唯一的每帧扇出 | 经 `cx.frame_router()` 取；框架的 widget 路由已在上面。widget 自建 router 装不上单槽、路由永不跑 |
 | `runtime: tokio::runtime::Handle` | stream / RPC 的运行时 | 不自己建 runtime |
 

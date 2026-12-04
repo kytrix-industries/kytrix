@@ -87,7 +87,7 @@ impl SelectorHost {
 
     #[must_use]
     pub fn reduce_motion(&self, app: &App) -> bool {
-        *app.read(&self.services.reduce_motion)
+        app.reduce_motion()
     }
 
     #[must_use]

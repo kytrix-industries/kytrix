@@ -948,6 +948,59 @@ mod tests {
     }
 
     #[test]
+    fn reduce_motion_lands_the_toggle_mark_without_an_animation_slot() {
+        let mut harness = harness(ToggleKind::Switch, false);
+        let window = harness.app.window_id();
+        harness.app.app_mut().set_reduce_motion(true);
+        click(&mut harness);
+
+        assert!(harness.toggle.is_checked(harness.app.app()));
+        assert_eq!(
+            harness.toggle.mix(harness.app.app()),
+            1.0,
+            "reduce_motion 必须直接落终值"
+        );
+        assert!(
+            !harness.app.app().animations_running(window),
+            "reduce_motion 不得注册活动动画槽"
+        );
+        let _ = harness.app.drain().expect("settled frame");
+        harness.app.advance(std::time::Duration::from_millis(60));
+        let _ = harness.app.drain().expect("settled interaction frame");
+        let _ = harness.toggle.sync(harness.app.app_mut());
+        let requests = harness.app.app().frame_requests();
+        for _ in 0..3 {
+            harness.app.advance(std::time::Duration::from_millis(60));
+            let _ = harness.app.drain().expect("idle frame");
+            let _ = harness.toggle.sync(harness.app.app_mut());
+        }
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "reduce_motion 下不得为动画请求帧"
+        );
+
+        harness.app.app_mut().set_reduce_motion(false);
+        click(&mut harness);
+        assert!(
+            harness.app.app().animations_running(window),
+            "关闭 reduce_motion 后必须重新注册动画"
+        );
+        assert_eq!(
+            harness.toggle.mix(harness.app.app()),
+            1.0,
+            "动画起点仍是当前终值"
+        );
+        harness.app.advance(std::time::Duration::from_millis(60));
+        let _ = harness.app.drain().expect("animation frame");
+        let mid = harness.toggle.mix(harness.app.app());
+        assert!(
+            mid > 0.0 && mid < 1.0,
+            "关闭 reduce_motion 后必须逐帧推进：{mid}"
+        );
+    }
+
+    #[test]
     fn space_on_the_focused_toggle_flips_it() {
         let mut harness = harness(ToggleKind::Switch, false);
         let window = harness.app.window_id();

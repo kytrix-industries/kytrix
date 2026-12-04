@@ -1502,7 +1502,7 @@ impl OrderBookWidget {
     }
 
     fn restart_depth_animation(&mut self, cx: &mut WidgetCx<'_>) {
-        let reduce_motion = *cx.read(&cx.services().reduce_motion);
+        let reduce_motion = cx.app().reduce_motion();
         let span = self
             .grouped
             .as_ref()
@@ -1527,7 +1527,7 @@ impl OrderBookWidget {
         if !depth_is_active(progress, span) {
             return;
         }
-        if *cx.read(&cx.services().reduce_motion) {
+        if cx.app().reduce_motion() {
             return;
         }
         if self

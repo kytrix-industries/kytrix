@@ -1292,7 +1292,7 @@ impl PredictionMarketWidget {
         self.sync_book_target(cx);
         self.status.report(cx.app_mut(), WidgetState::Ready);
         let breathing = self.pulse.and_then(|pulse| pulse.phase()).is_some();
-        let reduce_motion = *cx.read(&cx.services().reduce_motion.clone());
+        let reduce_motion = cx.app().reduce_motion();
         if !reduce_motion
             && !breathing
             && newest_before
@@ -2228,7 +2228,7 @@ impl PredictionMarketWidget {
     }
 
     fn pulse_phase(&mut self, cx: &WidgetCx<'_>) -> Option<f32> {
-        if *cx.read(&cx.services().reduce_motion) {
+        if cx.app().reduce_motion() {
             self.pulse = None;
             return None;
         }

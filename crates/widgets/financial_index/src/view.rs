@@ -818,8 +818,8 @@ impl FinancialIndexWidget {
         let Some(previous) = self.quotes.as_deref() else {
             return;
         };
-        let reduce_motion = cx.services().reduce_motion;
-        if *cx.read(&reduce_motion) || self.config.mode != FinancialIndexDisplayMode::Grid {
+        let reduce_motion = cx.app().reduce_motion();
+        if reduce_motion || self.config.mode != FinancialIndexDisplayMode::Grid {
             return;
         }
         let now = Instant::now();
@@ -3033,13 +3033,12 @@ mod tests {
     }
 
     #[test]
-    fn reduce_motion_should_leave_no_flash() {
+    fn reduce_motion_should_leave_no_flash_and_no_animation_frames() {
         let source = FakeSource::with_session(4);
         let mut harness = test_support::harness();
         let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
         follow(&mut harness, &mut pane, &source);
-        let reduce_motion = harness.services().reduce_motion;
-        harness.app_mut().write(&reduce_motion, true);
+        harness.app_mut().set_reduce_motion(true);
 
         report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
         report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
@@ -3047,6 +3046,27 @@ mod tests {
         assert!(
             pane.widget.flashes.is_empty(),
             "a reader who asked for less movement is not shown a market's worth of it"
+        );
+        assert!(
+            pane.widget.flash_timer.is_none(),
+            "reduce_motion 直接落终值：没有闪烁就没有动画定时器"
+        );
+        let requests = harness.app().frame_requests();
+        settle_frames(&mut harness, &mut pane);
+        assert!(
+            pane.widget.flashes.is_empty(),
+            "reduce_motion 下偏移了一轮的行情不得再留下闪烁状态"
+        );
+        assert!(
+            harness.with_cx(|cx| cx.read(&pane.widget.flash_signal).is_empty()),
+            "reduce_motion 直接落终值：没有闪烁帧可画（首轮 {requests}）"
+        );
+
+        harness.app_mut().set_reduce_motion(false);
+        report_quotes(&mut harness, &mut pane, &[("HSI", 103)]);
+        assert!(
+            !pane.widget.flashes.is_empty(),
+            "关闭 reduce_motion 后行情移动必须重新闪烁"
         );
     }
 
