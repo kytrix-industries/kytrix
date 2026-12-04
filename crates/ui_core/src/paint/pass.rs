@@ -914,6 +914,215 @@ fn paint_node(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct NodeVisual {
+    cache: bool,
+    animated_scale: Vec2,
+    animated_translate: LogicalPoint,
+    animated: bool,
+    layer_scale: Option<crate::node::tree::LayerScale>,
+}
+
+fn node_visual(
+    context: &PaintContext<'_>,
+    node: NodeId,
+    transform: Option<PopupTransform>,
+) -> Option<NodeVisual> {
+    let cache = context.tree.cache_mode(node).is_bitmap();
+    let animated_scale = context.tree.animated_scale_at(node.index() as usize);
+    let animated_translate = context.tree.animated_translate_at(node.index() as usize);
+    let animated = animated_scale != Vec2::ONE || animated_translate != LogicalPoint::ZERO;
+    let layer_scale = context.tree.layer_scale(node);
+    if !cache
+        && !animated
+        && layer_scale.is_none()
+        && transform
+            .is_none_or(|transform| transform.paint_scale() == 1.0 && transform.opacity >= 1.0)
+    {
+        return None;
+    }
+    Some(NodeVisual {
+        cache,
+        animated_scale,
+        animated_translate,
+        animated,
+        layer_scale,
+    })
+}
+
+struct VisualInput<'a> {
+    node: NodeId,
+    state: &'a crate::node::tree::PaintNodeState,
+    transform: Option<PopupTransform>,
+    popup_scale: Option<PopupScale>,
+    previous_chain: ChainId,
+    parent_chain: ChainId,
+    parent_in_layer: bool,
+    visual: NodeVisual,
+}
+
+struct VisualResolved {
+    chain: ChainId,
+    effect: EffectId,
+    palette: bool,
+    in_layer: bool,
+    alpha: f32,
+    popup_bake: Option<PopupScale>,
+    group: bool,
+    composite: Option<GroupComposite>,
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_visual(context: &mut PaintContext<'_>, input: VisualInput<'_>) -> VisualResolved {
+    let VisualInput {
+        node,
+        state,
+        transform,
+        popup_scale,
+        previous_chain,
+        parent_chain,
+        parent_in_layer,
+        visual,
+    } = input;
+    let NodeVisual {
+        cache,
+        animated_scale,
+        animated_translate,
+        animated,
+        layer_scale,
+    } = visual;
+    let own_popup_scale = transform
+        .map(PopupTransform::paint_scale)
+        .filter(|scale| *scale != 1.0);
+    let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
+    let non_uniform_scale = !animated_scale.is_uniform();
+    let composable_content = !state.needs_screen_bake && state.geometry.is_none();
+    let composite_layer =
+        composable_content && (state.children_range.len() > 0 || non_uniform_scale);
+    #[cfg(feature = "test-support")]
+    let popup_composite_allowed = !context.tree.popup_scale_baking();
+    #[cfg(not(feature = "test-support"))]
+    let popup_composite_allowed = true;
+    let popup_composite = own_popup_scale
+        .filter(|_| popup_composite_allowed && popup_opacity > 0.0)
+        .map(|factor| PopupScale {
+            factor,
+            pivot: transform.map_or(LogicalPoint::ZERO, |transform| transform.pivot),
+        });
+    let composite_transform = if composite_layer
+        && (context.completes_groups() || layer_scale.is_some())
+        && (animated || popup_composite.is_some())
+    {
+        let (scale, pivot) = compose_composite_scale(popup_composite, animated_scale, state.origin);
+        Some(CompositeTransform {
+            pivot,
+            scale,
+            translate: animated_translate,
+            popup: popup_composite.is_some(),
+        })
+    } else if own_popup_scale.is_none()
+        && !animated
+        && !context.mode.is_full()
+        && let Some(stale) = layer_scale
+    {
+        Some(CompositeTransform {
+            pivot: stale.pivot,
+            scale: Vec2::ONE,
+            translate: LogicalPoint::ZERO,
+            popup: true,
+        })
+    } else {
+        None
+    };
+    if composite_transform.is_none()
+        && context.mode.is_full()
+        && let Some(stale) = layer_scale
+    {
+        context.tree.set_layer_scale(node, None);
+        context
+            .tree
+            .chains_mut()
+            .release_translate_at(stale.transform.index());
+    }
+    let popup_bake =
+        popup_scale.filter(|_| composite_transform.is_none_or(|composite| !composite.popup));
+    let plain = state.opacity == 1.0
+        && previous_chain == ChainId::NONE
+        && parent_chain == ChainId::NONE
+        && !cache
+        && composite_transform.is_none();
+    let mut group = false;
+    let mut composite = None;
+    let (chain, effect, palette, in_layer, alpha) = if plain {
+        (ChainId::NONE, EffectId::NONE, false, false, 1.0)
+    } else {
+        let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
+        let palette_candidate = !parent_in_layer && !state.needs_screen_bake;
+        let chain = resolve_chain(
+            context,
+            node,
+            parent_chain,
+            alpha_local,
+            palette_candidate,
+            cache,
+            composite_transform.is_some(),
+        );
+        let effect = context.tree.chains().chain_effect(chain);
+        let (effect_alpha, palette) = context.effect_alpha(effect);
+        let palette = palette && !state.needs_screen_bake;
+        let in_layer = parent_in_layer || effect_alpha.channel.is_layer();
+        let alpha = if palette || state.needs_screen_bake {
+            1.0
+        } else if in_layer {
+            state.opacity
+        } else {
+            effect_alpha.content()
+        };
+        group = (alpha_local != 1.0 || cache || composite_transform.is_some())
+            && context.completes_groups();
+        if let Some(composite_transform) = composite_transform {
+            let pivot = composite_transform.pivot;
+            let translate = composite_transform.translate;
+            let transform = {
+                let chains = context.tree.chains_mut();
+                match layer_scale {
+                    Some(existing) => {
+                        chains.set_translate_at(existing.transform.index(), translate);
+                        chains.set_scale_at(existing.transform.index(), composite_transform.scale);
+                        existing.transform
+                    }
+                    None => {
+                        let id = chains.alloc_translate(translate);
+                        chains.set_scale_at(id.index(), composite_transform.scale);
+                        id
+                    }
+                }
+            };
+            composite = Some(GroupComposite { pivot, transform });
+            context.tree.set_layer_scale(
+                node,
+                Some(crate::node::tree::LayerScale {
+                    transform,
+                    pivot,
+                    bounds: layer_scale.map_or(LogicalRect::default(), |existing| existing.bounds),
+                }),
+            );
+        }
+        (chain, effect, palette, in_layer, alpha)
+    };
+    VisualResolved {
+        chain,
+        effect,
+        palette,
+        in_layer,
+        alpha,
+        popup_bake,
+        group,
+        composite,
+    }
+}
+
 fn paint_node_emit(
     context: &mut PaintContext<'_>,
     slot: NodeSlot,
@@ -1082,130 +1291,53 @@ fn paint_node_emit(
         .render_slots
         .get(slot.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
-    let cache = context.tree.cache_mode(node).is_bitmap();
-    let animated_scale = context.tree.animated_scale_at(node.index() as usize);
-    let animated_translate = context.tree.animated_translate_at(node.index() as usize);
-    let layer_scale = context.tree.layer_scale(node);
-    let own_popup_scale = transform
-        .map(PopupTransform::paint_scale)
-        .filter(|scale| *scale != 1.0);
-    let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
-    let non_uniform_scale = !animated_scale.is_uniform();
-    let composable_content = !state.needs_screen_bake && state.geometry.is_none();
-    let composite_layer =
-        composable_content && (state.children_range.len() > 0 || non_uniform_scale);
-    #[cfg(feature = "test-support")]
-    let popup_composite_allowed = !context.tree.popup_scale_baking();
-    #[cfg(not(feature = "test-support"))]
-    let popup_composite_allowed = true;
-    let popup_composite = own_popup_scale
-        .filter(|_| popup_composite_allowed && popup_opacity > 0.0)
-        .map(|factor| PopupScale {
-            factor,
-            pivot: transform.map_or(LogicalPoint::ZERO, |transform| transform.pivot),
-        });
-    let animated = animated_scale != Vec2::ONE || animated_translate != LogicalPoint::ZERO;
-    let composite_transform = if composite_layer
-        && (context.completes_groups() || layer_scale.is_some())
-        && (animated || popup_composite.is_some())
-    {
-        let (scale, pivot) = compose_composite_scale(popup_composite, animated_scale, state.origin);
-        Some(CompositeTransform {
-            pivot,
-            scale,
-            translate: animated_translate,
-            popup: popup_composite.is_some(),
-        })
-    } else if own_popup_scale.is_none()
-        && !animated
-        && !context.mode.is_full()
-        && let Some(stale) = layer_scale
-    {
-        Some(CompositeTransform {
-            pivot: stale.pivot,
-            scale: Vec2::ONE,
-            translate: LogicalPoint::ZERO,
-            popup: true,
-        })
-    } else {
-        None
-    };
-    if composite_transform.is_none()
-        && context.mode.is_full()
-        && let Some(stale) = layer_scale
-    {
-        context.tree.set_layer_scale(node, None);
-        context
-            .tree
-            .chains_mut()
-            .release_translate_at(stale.transform.index());
-    }
-    let plain = state.opacity == 1.0
-        && previous_chain == ChainId::NONE
-        && input.chain == ChainId::NONE
-        && !cache
-        && composite_transform.is_none();
-    let mut group = false;
-    let mut composite = None;
-    let (chain, effect, palette, in_layer, alpha) = if plain {
-        (ChainId::NONE, EffectId::NONE, false, false, 1.0)
-    } else {
-        let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        let palette_candidate = !input.in_layer && !state.needs_screen_bake;
-        let chain = resolve_chain(
-            context,
-            node,
-            input.chain,
-            alpha_local,
-            palette_candidate,
-            cache,
-            composite_transform.is_some(),
-        );
-        let effect = context.tree.chains().chain_effect(chain);
-        let (effect_alpha, palette) = context.effect_alpha(effect);
-        let palette = palette && !state.needs_screen_bake;
-        let in_layer = input.in_layer || effect_alpha.channel.is_layer();
-        let alpha = if palette || state.needs_screen_bake {
-            1.0
-        } else if in_layer {
-            state.opacity
+    let plain_eligible =
+        state.opacity == 1.0 && previous_chain == ChainId::NONE && input.chain == ChainId::NONE;
+    let visual = node_visual(context, node, transform);
+    let (chain, effect, palette, in_layer, alpha, popup_bake, group, composite) =
+        if plain_eligible && visual.is_none() {
+            (
+                ChainId::NONE,
+                EffectId::NONE,
+                false,
+                false,
+                1.0,
+                popup_scale,
+                false,
+                None,
+            )
         } else {
-            effect_alpha.content()
-        };
-        group = (alpha_local != 1.0 || cache || composite_transform.is_some())
-            && context.completes_groups();
-        if let Some(composite_transform) = composite_transform {
-            let pivot = composite_transform.pivot;
-            let translate = composite_transform.translate;
-            let transform = {
-                let chains = context.tree.chains_mut();
-                match layer_scale {
-                    Some(existing) => {
-                        chains.set_translate_at(existing.transform.index(), translate);
-                        chains.set_scale_at(existing.transform.index(), composite_transform.scale);
-                        existing.transform
-                    }
-                    None => {
-                        let id = chains.alloc_translate(translate);
-                        chains.set_scale_at(id.index(), composite_transform.scale);
-                        id
-                    }
-                }
-            };
-            composite = Some(GroupComposite { pivot, transform });
-            context.tree.set_layer_scale(
-                node,
-                Some(crate::node::tree::LayerScale {
+            let visual = visual.unwrap_or(NodeVisual {
+                cache: false,
+                animated_scale: Vec2::ONE,
+                animated_translate: LogicalPoint::ZERO,
+                animated: false,
+                layer_scale: None,
+            });
+            let resolved = resolve_visual(
+                context,
+                VisualInput {
+                    node,
+                    state: &state,
                     transform,
-                    pivot,
-                    bounds: layer_scale.map_or(LogicalRect::default(), |existing| existing.bounds),
-                }),
+                    popup_scale,
+                    previous_chain,
+                    parent_chain: input.chain,
+                    parent_in_layer: input.in_layer,
+                    visual,
+                },
             );
-        }
-        (chain, effect, palette, in_layer, alpha)
-    };
-    let popup_bake =
-        popup_scale.filter(|_| composite_transform.is_none_or(|composite| !composite.popup));
+            (
+                resolved.chain,
+                resolved.effect,
+                resolved.palette,
+                resolved.in_layer,
+                resolved.alpha,
+                resolved.popup_bake,
+                resolved.group,
+                resolved.composite,
+            )
+        };
     let effect_index = if palette || state.needs_screen_bake {
         context.tree.chains().chain_effect_index(chain)
     } else {
@@ -1230,7 +1362,16 @@ fn paint_node_emit(
             render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
         }
         if group {
-            start_group(context, node, effect, chain, total, cache, composite, 0);
+            start_group(
+                context,
+                node,
+                effect,
+                chain,
+                total,
+                visual.is_some_and(|v| v.cache),
+                composite,
+                0,
+            );
         }
         if state.needs_screen_bake {
             clear_palette_ancestors(context, effect);
@@ -1283,7 +1424,7 @@ fn paint_node_emit(
                     }
                 }
             }
-            if layer_scale.is_some() {
+            if visual.is_some_and(|v| v.layer_scale.is_some()) {
                 let node = context.tree.id_of_slot(slot);
                 let damage = context
                     .tree
@@ -1359,14 +1500,18 @@ fn paint_node_emit(
         child_slot = index;
         child_slot_offset = own;
     }
-    let child_chain = clip_chain_for(
-        context,
-        chain,
-        state
-            .clip
-            .map(|(rect, radii)| (rect.translate(total), radii)),
-        state.scroll.is_some(),
-    );
+    let child_chain = if state.clip.is_none() && state.scroll.is_none() {
+        chain
+    } else {
+        clip_chain_for(
+            context,
+            chain,
+            state
+                .clip
+                .map(|(rect, radii)| (rect.translate(total), radii)),
+            state.scroll.is_some(),
+        )
+    };
     let child_in_layer = in_layer && !palette;
     Ok(Some(NodePaintOutput {
         children_range,
