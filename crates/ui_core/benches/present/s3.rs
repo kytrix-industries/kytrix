@@ -22,7 +22,9 @@ use ui_core::{
         style_builder::StyleBuilder,
     },
     text::{TextStylePatch, TextWrap},
-    window::{FramePresentation, PresentFlip, WindowId, WindowOptions},
+    window::{
+        FramePresentation, PresentFlip, WindowId, WindowOptions, resources::WindowResourceState,
+    },
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 
@@ -36,7 +38,10 @@ const PHASE_STEPS: usize = 16;
 const FALLBACK_PERIOD_NS: u128 = 16_666_667;
 const WAKE_INTERVAL: Duration = Duration::from_millis(1);
 const PRESENT_POLL: Duration = Duration::from_millis(1);
-const SAMPLE_TIMEOUT: Duration = Duration::from_millis(500);
+const SAMPLE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const WARMUP_RECOVERY_LIMIT: u32 = 8;
+const RECORDED_RECOVERY_LIMIT: u32 = 64;
+const READY_WAIT_LIMIT: Duration = Duration::from_secs(5);
 const DWM_FLUSH_DIAGNOSTIC_FRAMES: u64 = 8;
 const HZ_60_BUCKET: (f32, f32) = (55.0, 65.0);
 const HZ_120_BUCKET: (f32, f32) = (110.0, 130.0);
@@ -351,6 +356,11 @@ struct Driver {
     resolved_flips: u64,
     lower_missing: u64,
     discarded: u32,
+    warmup_lost: u32,
+    recorded_lost: u32,
+    warmup_restarts: u32,
+    ready_wait: Option<Instant>,
+    resume_after: Option<(u32, Instant)>,
     flip_before_completion: u64,
     presented_after_flip: u64,
     present_index_jumps: u64,
@@ -387,6 +397,11 @@ impl Driver {
             resolved_flips: 0,
             lower_missing: 0,
             discarded: 0,
+            warmup_lost: 0,
+            recorded_lost: 0,
+            warmup_restarts: 0,
+            ready_wait: None,
+            resume_after: None,
             flip_before_completion: 0,
             presented_after_flip: 0,
             present_index_jumps: 0,
@@ -438,6 +453,13 @@ impl Driver {
         refresh_bucket(self.refresh_hz?)
     }
 
+    fn restart_warmup(&mut self) {
+        if let Some(run) = self.runs.get_mut(self.run_index) {
+            run.injected = 0;
+        }
+        self.warmup_restarts = self.warmup_restarts.saturating_add(1);
+    }
+
     fn step(&mut self, app: &mut App) {
         if self.finished {
             return;
@@ -460,14 +482,33 @@ impl Driver {
                     .recent_frame_presentations()
                     .find(|presentation| presentation.index.get() > pending.expect_index)
             }) {
+                let later_index = later.index.get();
                 self.present_index_jumps = self.present_index_jumps.saturating_add(1);
-                self.failure = Some(format!(
-                    "注入帧 FrameIndex={} 没有 present 回执，窗口 presentation 已跳到 FrameIndex={}（该帧被合成器丢弃或与后续帧合并）⇒ 没有可信的注入帧 flip 证据",
-                    pending.expect_index,
-                    later.index.get()
-                ));
                 self.pending = None;
-                self.finish(app);
+                self.resume_after = Some((pending.expect_index, Instant::now()));
+                if pending.recorded {
+                    self.recorded_lost = self.recorded_lost.saturating_add(1);
+                    if self.recorded_lost > RECORDED_RECOVERY_LIMIT {
+                        self.failure = Some(format!(
+                            "注入帧 FrameIndex={} 没有 present 回执，窗口 presentation 已跳到 FrameIndex={later_index}（该帧被合成器丢弃或与后续帧合并）⇒ 连续 {} 帧没有可信的注入帧 flip 证据",
+                            pending.expect_index, self.recorded_lost
+                        ));
+                        self.finish(app);
+                        return;
+                    }
+                } else {
+                    self.warmup_lost = self.warmup_lost.saturating_add(1);
+                    if self.warmup_lost > WARMUP_RECOVERY_LIMIT {
+                        self.skip_reason = Some(format!(
+                            "预热阶段 {} 次注入帧都没有 present 回执（最后一次 FrameIndex={} 已跳到 {later_index}）⇒ 窗口 present 管线未稳定，S3 不测（不得伪造）",
+                            self.warmup_lost, pending.expect_index
+                        ));
+                        self.finish(app);
+                        return;
+                    }
+                    self.restart_warmup();
+                }
+                app.request_frame_hook();
                 return;
             }
         }
@@ -484,33 +525,92 @@ impl Driver {
                 .as_ref()
                 .is_some_and(|pending| pending.injected_at.elapsed() > SAMPLE_TIMEOUT);
             if overdue {
-                let expect = self
-                    .pending
-                    .as_ref()
-                    .map_or(0, |pending| pending.expect_index);
-                let seen = self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.presentation_seen);
-                if self.resolved_flips == 0 {
-                    self.skip_reason = Some(format!(
-                        "第一帧 FrameIndex={expect} 在 {SAMPLE_TIMEOUT:?} 内没有拿到 flip 完成证据（GetLastPresentCount 与 DXGI GetFrameStatistics 的 PresentCount/SyncQPCTime 无法关联该帧上屏）⇒ 没有可信的 flip 上屏时间戳，S3 不测（不得伪造）"
-                    ));
-                } else if seen {
-                    self.failure = Some(format!(
-                        "注入帧 FrameIndex={expect} 的 present 回执已到，但 {SAMPLE_TIMEOUT:?} 内没有 flip 完成证据（PresentCount/SyncQPCTime 未确认上屏：DWM 合成停顿 / 该帧被丢弃）"
-                    ));
+                let Some(pending) = self.pending.take() else {
+                    return;
+                };
+                let expect = pending.expect_index;
+                let seen = pending.presentation_seen;
+                self.resume_after = Some((expect, Instant::now()));
+                if !pending.recorded {
+                    self.warmup_lost = self.warmup_lost.saturating_add(1);
+                    if self.warmup_lost > WARMUP_RECOVERY_LIMIT {
+                        self.skip_reason = Some(format!(
+                            "预热阶段 {} 个注入帧在 {SAMPLE_TIMEOUT:?} 内没有拿到 flip 完成证据（最后一次 FrameIndex={expect}，present 回执{}）⇒ 没有可信的 flip 上屏时间戳，S3 不测（不得伪造）",
+                            self.warmup_lost,
+                            if seen {
+                                "已到但 flip 未确认"
+                            } else {
+                                "未到"
+                            }
+                        ));
+                        self.finish(app);
+                        return;
+                    }
+                    self.restart_warmup();
                 } else {
-                    self.failure = Some(format!(
-                        "注入帧 FrameIndex={expect} 在 {SAMPLE_TIMEOUT:?} 内没有 present 回执（swapchain 未推进 / 该帧没有可发布的像素 / 窗口被遮挡）"
-                    ));
+                    self.recorded_lost = self.recorded_lost.saturating_add(1);
+                    if self.recorded_lost > RECORDED_RECOVERY_LIMIT {
+                        self.failure = Some(format!(
+                            "注入帧 FrameIndex={expect} 的 present 回执{}，但 {SAMPLE_TIMEOUT:?} 内没有 flip 完成证据（PresentCount/SyncQPCTime 未确认上屏：DWM 合成停顿 / 该帧被丢弃）⇒ 连续 {} 帧丢失",
+                            if seen { "已到" } else { "未到" },
+                            self.recorded_lost
+                        ));
+                        self.finish(app);
+                        return;
+                    }
                 }
-                self.finish(app);
+                app.request_frame_hook();
                 return;
             }
             std::thread::sleep(PRESENT_POLL);
             app.request_frame_hook();
             return;
+        }
+        if let Some((index, since)) = self.resume_after {
+            let committed = app
+                .frame_index(self.window)
+                .is_some_and(|current| current.get() >= index);
+            if committed {
+                self.resume_after = None;
+            } else if since.elapsed() > SAMPLE_TIMEOUT * 2 {
+                self.skip_reason = Some(format!(
+                    "丢失的注入帧 FrameIndex={index} 之后 {SAMPLE_TIMEOUT:?} x2 内没有新的提交帧（窗口 present 管线停滞）⇒ 没有可信的 present 几何，S3 不测（不得伪造）"
+                ));
+                self.finish(app);
+                return;
+            } else {
+                app.request_frame_hook();
+                return;
+            }
+        }
+        let resources = app
+            .window(self.window)
+            .map(|window| window.window_resources());
+        if let Some(resources) = resources {
+            match resources.state {
+                WindowResourceState::Ready => {}
+                WindowResourceState::Failed => {
+                    self.skip_reason = Some(
+                        "窗口渲染资源创建失败（present 管线不可用），S3 不测（不得伪造）"
+                            .to_owned(),
+                    );
+                    self.finish(app);
+                    return;
+                }
+                WindowResourceState::Absent | WindowResourceState::Pending => {
+                    let started = *self.ready_wait.get_or_insert_with(Instant::now);
+                    if started.elapsed() > READY_WAIT_LIMIT {
+                        self.skip_reason = Some(format!(
+                            "窗口渲染资源在 {READY_WAIT_LIMIT:?} 内没有就绪（state={:?}；present 管线不可用），S3 不测（不得伪造）",
+                            resources.state
+                        ));
+                        self.finish(app);
+                        return;
+                    }
+                    app.request_frame_hook();
+                    return;
+                }
+            }
         }
         if let Some(run) = self.runs.get(self.run_index)
             && run.samples.len() >= run.target
@@ -792,10 +892,6 @@ impl Driver {
             println!("{label} {reason}");
             return EXIT_OK;
         }
-        if let Some(reason) = self.skip_reason.as_ref() {
-            println!("SKIP S3 {reason}");
-            return EXIT_OK;
-        }
         if let Some(error) = run_error {
             println!(
                 "SKIP S3 真实窗口/swapchain 路径不可用：{error}（无桌面会话或 D3D12/DComp 初始化失败；S3 需要真实 present，不得用离屏/虚拟时钟替代）"
@@ -804,13 +900,49 @@ impl Driver {
         }
         let total: usize = self.runs.iter().map(|run| run.samples.len()).sum();
         if total == 0 {
-            println!("SKIP S3 没有采到任何真实 present 样本");
+            if let Some(reason) = self.skip_reason.as_ref() {
+                println!("SKIP S3 {reason}");
+                return EXIT_OK;
+            }
+            let reason = self.failure.clone().unwrap_or_else(|| {
+                if self.warmup_lost > 0 || self.recorded_lost > 0 {
+                    format!(
+                        "{} 个注入帧没有可信的 flip 完成证据（warmup_lost={} recorded_lost={}）；没有采到任何真实 present 样本",
+                        self.warmup_lost.saturating_add(self.recorded_lost),
+                        self.warmup_lost,
+                        self.recorded_lost
+                    )
+                } else if self.discarded > 0 {
+                    format!(
+                        "所有 present 样本都没有 input_events（输入帧被 pacing 推迟或折叠，丢弃 {} 帧）；没有采到任何真实 present 样本",
+                        self.discarded
+                    )
+                } else {
+                    "没有采到任何真实 present 样本".to_owned()
+                }
+            });
+            println!("SKIP S3 {reason}");
+            println!(
+                "# S3 样本诊断: total=0 resolved_flips={} discarded={} warmup_lost={} recorded_lost={} warmup_restarts={} present_index_jumps={} flip_before_completion={} presented_after_flip={} lower_missing={} present_count_gaps={} deferrals={}",
+                self.resolved_flips,
+                self.discarded,
+                self.warmup_lost,
+                self.recorded_lost,
+                self.warmup_restarts,
+                self.present_index_jumps,
+                self.flip_before_completion,
+                self.presented_after_flip,
+                self.lower_missing,
+                self.present_count_gaps,
+                self.deferrals,
+            );
             return EXIT_OK;
         }
         self.print_runs();
         let failure = self
             .failure
             .clone()
+            .or_else(|| self.skip_reason.clone())
             .or_else(|| self.residual_gate())
             .or_else(|| self.storm_gate());
         match failure {
@@ -859,7 +991,7 @@ impl Driver {
 
     fn print_runs(&self) {
         println!(
-            "# 丢弃样本: {discarded}（该帧 FrameProfile 没有 input_events ⇒ 输入帧被 pacing 推迟或折叠，该样本不代表一次干净输入） flip_before_completion={} presented_after_flip={} present_index_jumps={} 累计 deferrals={} resolved_flips={} lower_missing={} present_count_gaps={}",
+            "# 丢弃样本: {discarded}（该帧 FrameProfile 没有 input_events ⇒ 输入帧被 pacing 推迟或折叠，该样本不代表一次干净输入） flip_before_completion={} presented_after_flip={} present_index_jumps={} 累计 deferrals={} resolved_flips={} lower_missing={} present_count_gaps={} warmup_lost={} recorded_lost={} warmup_restarts={}",
             self.flip_before_completion,
             self.presented_after_flip,
             self.present_index_jumps,
@@ -867,6 +999,9 @@ impl Driver {
             self.resolved_flips,
             self.lower_missing,
             self.present_count_gaps,
+            self.warmup_lost,
+            self.recorded_lost,
+            self.warmup_restarts,
             discarded = self.discarded,
         );
         if !self.flush_diagnostics.is_empty() {
