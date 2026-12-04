@@ -15,12 +15,11 @@ pub(crate) use cache::{
     CACHE_GROUP_BUDGET_BYTES, CacheFrameStats, CacheKey, CachedGroup, PoolMemoryReport, mix_hash,
     scale_bucket, seed_hash,
 };
-#[cfg(test)]
-pub(crate) use plan::LAYER_POOL_BUDGET_BYTES;
 pub(crate) use plan::{
-    DrawScope, DrawView, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerContentKey,
-    LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
-    layer_composite_bounds, layer_composite_words, layer_slot, layer_transform_slots,
+    DrawScope, DrawView, LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS,
+    LayerContentKey, LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
+    SCROLL_TILE_MAX_TARGETS, layer_composite_bounds, layer_composite_words, layer_scroll_scissor,
+    layer_slot, layer_transform_slots,
 };
 
 pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;
@@ -143,6 +142,7 @@ pub(crate) struct LayerOp {
     pub pivot: [f32; 2],
     pub clip: ClipId,
     pub target: LayerTarget,
+    pub scroll: u32,
     pub composite: f32,
     pub alpha_animated: bool,
     pub transform_animated: bool,
@@ -150,7 +150,6 @@ pub(crate) struct LayerOp {
     pub nested: u16,
     pub parent: u32,
     pub bounds: LogicalRect,
-    pub origin: [f32; 2],
     pub content_epoch: u32,
     pub structure_epoch: u32,
     pub cache: bool,
@@ -175,10 +174,7 @@ impl LayerOp {
 
     #[cfg(test)]
     pub(crate) fn absolute_bounds(&self) -> LogicalRect {
-        self.bounds.translate(crate::math::LogicalPoint::new(
-            px(self.origin[0]),
-            px(self.origin[1]),
-        ))
+        self.target.logical_rect()
     }
 
     pub(crate) fn composite_bounds(&self, palette: Option<&Palettes>) -> LogicalRect {
@@ -422,7 +418,11 @@ mod tests {
 
     #[test]
     fn the_animated_alpha_flag_fits_the_padding_the_slot_field_used() {
-        assert!(core::mem::size_of::<LayerOp>() <= 352);
+        assert!(
+            core::mem::size_of::<LayerOp>() <= 352,
+            "LayerOp={}",
+            core::mem::size_of::<LayerOp>()
+        );
     }
 
     fn transform(x: f32, y: f32) -> TransformNode {
@@ -464,6 +464,7 @@ mod tests {
         let chunk = store.alloc_payload(Arc::from([quad()]), 0, bounds(), bounds());
         let chain = LayerTarget::bucket(bounds(), DevicePixelRatio::ONE);
         LayerOp {
+            scroll: 0,
             effect,
             base,
             transform: TransformId::NONE,
@@ -477,7 +478,6 @@ mod tests {
             nested: 0,
             parent: 0,
             bounds: bounds(),
-            origin: [0.0, 0.0],
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,

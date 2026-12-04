@@ -20,7 +20,7 @@ use std::{fmt, sync::Arc};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-pub(crate) use self::children::ChildRange;
+pub(crate) use self::{children::ChildRange, content::ScrollLayerMode};
 use self::{children::ChildrenArena, content::TextSlot, layout::LayoutStats};
 pub(crate) use crate::node::id::NodeSlot;
 #[cfg(test)]
@@ -855,6 +855,7 @@ pub struct NodeTree {
     paint_incremental_frames: u64,
     effect_repaints: u32,
     layers: crate::render::layer::LayerTable,
+    scroll_tile_chains: ahash::HashMap<NodeId, SmallVec<[crate::paint::scene::ChainId; 8]>>,
     dirty_scratch: Vec<NodeId>,
     paint_tail: SmallVec<[NodeId; 2]>,
     order_dirty: bool,
@@ -914,6 +915,52 @@ impl NodeTree {
         &crate::paint::scene::ChunkStore,
     ) {
         (&mut self.layers, &mut self.chains, &self.chunks)
+    }
+    #[must_use]
+    pub(crate) fn scroll_tile_chain(
+        &self,
+        node: NodeId,
+        index: usize,
+    ) -> Option<crate::paint::scene::ChainId> {
+        self.scroll_tile_chains
+            .get(&node)
+            .and_then(|chains| chains.get(index))
+            .copied()
+    }
+    pub(crate) fn set_scroll_tile_chain(
+        &mut self,
+        node: NodeId,
+        index: usize,
+        chain: crate::paint::scene::ChainId,
+    ) {
+        let chains = self.scroll_tile_chains.entry(node).or_default();
+        if chains.len() <= index {
+            chains.resize(index + 1, crate::paint::scene::ChainId::NONE);
+        }
+        chains[index] = chain;
+    }
+    pub(crate) fn truncate_scroll_tile_chains(
+        &mut self,
+        node: NodeId,
+        len: usize,
+    ) -> SmallVec<[crate::paint::scene::ChainId; 8]> {
+        let Some(chains) = self.scroll_tile_chains.get_mut(&node) else {
+            return SmallVec::new();
+        };
+        if chains.len() <= len {
+            return SmallVec::new();
+        }
+        chains.drain(len..).collect()
+    }
+    pub(crate) fn take_scroll_tile_chains(
+        &mut self,
+        node: NodeId,
+    ) -> SmallVec<[crate::paint::scene::ChainId; 8]> {
+        self.scroll_tile_chains.remove(&node).unwrap_or_default()
+    }
+    #[must_use]
+    pub(crate) fn scroll_tile_nodes(&self) -> Vec<NodeId> {
+        self.scroll_tile_chains.keys().copied().collect()
     }
     #[must_use]
     pub(crate) fn cache_mode(&self, node: NodeId) -> crate::node::cache::CacheMode {
@@ -1681,6 +1728,33 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn has_screen_baked_nodes(&self) -> bool {
         !self.canvas_nodes.is_empty() || !self.geometry_bindings.is_empty()
+    }
+    #[must_use]
+    pub(crate) fn subtree_has_screen_baked(&self, node: NodeId) -> bool {
+        self.canvas_nodes
+            .iter()
+            .any(|candidate| *candidate == node || self.is_ancestor(node, *candidate))
+            || self.geometry_bindings.values().any(|nodes| {
+                nodes
+                    .iter()
+                    .any(|candidate| *candidate == node || self.is_ancestor(node, *candidate))
+            })
+    }
+    #[must_use]
+    pub(crate) fn scroll_layer_eligible(
+        &self,
+        node: NodeId,
+        scale: crate::math::DevicePixelRatio,
+    ) -> bool {
+        content::scroll_layer_eligible(self, node, scale)
+    }
+    #[must_use]
+    pub(crate) fn scroll_layer_mode(
+        &self,
+        node: NodeId,
+        scale: crate::math::DevicePixelRatio,
+    ) -> content::ScrollLayerMode {
+        content::scroll_layer_mode(self, node, scale)
     }
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)

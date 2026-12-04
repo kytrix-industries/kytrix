@@ -522,6 +522,7 @@ mod tests {
             DevicePixelRatio::ONE,
         );
         LayerOp {
+            scroll: 0,
             effect: EffectId::new(0, 1),
             base: ChainId::NONE,
             transform: TransformId::NONE,
@@ -535,7 +536,6 @@ mod tests {
             nested: 0,
             parent: 0,
             bounds: target.logical_rect(),
-            origin: [0.0, 0.0],
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,

@@ -1445,11 +1445,34 @@ pub(super) fn draw_layer_contents(
             }
             let child_entry = plan.entry(child)?;
             let child_layer = layers.get(child_entry.layer)?;
+            let child_scissor = crate::render::layer::layer_scroll_scissor(
+                payload.scroll_clip(),
+                child_layer.scroll,
+                [scissor.left, scissor.top, scissor.right, scissor.bottom],
+                view.shift(),
+            )?;
             let srv = pass
                 .layer_targets
                 .use_sample(pass.list, pass.shared, child_entry.target)?;
-            let words = layer_composite_words(child_layer, pass.palette, origin, pass.scale);
-            submit_layer_composite(pass.list, pass.pipeline, srv, words, scissor);
+            let words = layer_composite_words(
+                child_layer,
+                pass.palette,
+                payload.scroll(),
+                origin,
+                pass.scale,
+            );
+            submit_layer_composite(
+                pass.list,
+                pass.pipeline,
+                srv,
+                words,
+                RECT {
+                    left: child_scissor[0],
+                    top: child_scissor[1],
+                    right: child_scissor[2],
+                    bottom: child_scissor[3],
+                },
+            );
             draws = draws.saturating_add(1);
             cursor = boundary;
         }
@@ -1567,6 +1590,8 @@ pub(super) fn draw_scene_pass(
                 layer,
                 scissor,
                 palette,
+                payload.scroll(),
+                payload.scroll_clip(),
                 scale,
             ));
         }
@@ -1602,12 +1627,14 @@ pub(super) fn draw_root_composite(
     layer: &LayerOp,
     scissor: RECT,
     palette: Option<&Palettes>,
+    scroll: &[[f32; 2]],
+    scroll_clip: &[[i32; 4]],
     scale: f32,
 ) -> u32 {
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds_px = layer_composite_bounds(layer, palette, scale);
+    let bounds_px = layer_composite_bounds(layer, palette, scroll, scale);
     if bounds_px[0] >= scissor.right
         || bounds_px[1] >= scissor.bottom
         || bounds_px[2] <= scissor.left
@@ -1615,10 +1642,29 @@ pub(super) fn draw_root_composite(
     {
         return 0;
     }
+    let Some(narrowed) = crate::render::layer::layer_scroll_scissor(
+        scroll_clip,
+        layer.scroll,
+        [scissor.left, scissor.top, scissor.right, scissor.bottom],
+        [0, 0],
+    ) else {
+        return 0;
+    };
     let Some(srv) = layer_targets.use_sample(list, shared, key) else {
         return 0;
     };
-    let words = layer_composite_words(layer, palette, [0, 0], scale);
-    submit_layer_composite(list, pipeline, srv, words, scissor);
+    let words = layer_composite_words(layer, palette, scroll, [0, 0], scale);
+    submit_layer_composite(
+        list,
+        pipeline,
+        srv,
+        words,
+        RECT {
+            left: narrowed[0],
+            top: narrowed[1],
+            right: narrowed[2],
+            bottom: narrowed[3],
+        },
+    );
     1
 }

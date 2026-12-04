@@ -456,6 +456,7 @@ mod tests {
 
     fn op(target: LayerTarget, composite: f32, depth: u8, nested: u16) -> LayerOp {
         LayerOp {
+            scroll: 0,
             effect: EffectId::NONE,
             base: ChainId::NONE,
             transform: TransformId::NONE,
@@ -469,7 +470,6 @@ mod tests {
             nested,
             parent: 0,
             bounds: target.logical_rect(),
-            origin: [0.0, 0.0],
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,

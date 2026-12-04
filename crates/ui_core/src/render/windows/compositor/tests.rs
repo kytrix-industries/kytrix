@@ -1671,6 +1671,7 @@ fn incremental_instance_upload_matches_a_full_upload() {
 fn layer_composite_op(alpha: f32) -> LayerOp {
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
     LayerOp {
+        scroll: 0,
         effect: EffectId::new(0, 1),
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -1684,7 +1685,6 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         nested: 0,
         parent: 0,
         bounds,
-        origin: [0.0, 0.0],
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,
@@ -1876,6 +1876,8 @@ fn render_layer_composite(
             op,
             scissor,
             None,
+            &[],
+            &[],
             1.0,
         );
         assert_eq!(draws, 1, "单层必须发一个合成 quad");
@@ -2056,6 +2058,7 @@ fn layered_overlap_scene() -> (ChunkStore, Vec<crate::paint::scene::ChunkId>) {
 fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
     LayerOp {
+        scroll: 0,
         effect: EffectId::new(0, 1),
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -2069,7 +2072,6 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         nested: 0,
         parent: 0,
         bounds,
-        origin: [0.0, 0.0],
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,
@@ -2185,6 +2187,8 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             &op,
             scissor,
             None,
+            &[],
+            &[],
             1.0,
         );
         assert_eq!(draws, 0, "门禁未启用时不得发合成 quad（回退烘焙）");
@@ -2240,12 +2244,13 @@ fn production_layer(
     clip: ClipId,
     target: LayerTarget,
     bounds: LogicalRect,
-    origin: [f32; 2],
+    _origin: [f32; 2],
     alpha: f32,
     epoch: u32,
     chunks: &[crate::paint::scene::ChunkId],
 ) -> LayerOp {
     LayerOp {
+        scroll: 0,
         effect,
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -2259,7 +2264,6 @@ fn production_layer(
         nested: 0,
         parent: 0,
         bounds,
-        origin,
         content_epoch: epoch,
         structure_epoch: 0,
         cache: false,
@@ -2745,10 +2749,11 @@ fn nested_layer(
     depth: u8,
     parent: u32,
     bounds: LogicalRect,
-    origin: [f32; 2],
+    _origin: [f32; 2],
     chunks: &[crate::paint::scene::ChunkId],
 ) -> LayerOp {
     LayerOp {
+        scroll: 0,
         effect,
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -2762,7 +2767,6 @@ fn nested_layer(
         nested: 0,
         parent,
         bounds,
-        origin,
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,

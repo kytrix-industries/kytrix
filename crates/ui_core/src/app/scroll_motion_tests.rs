@@ -14,7 +14,9 @@ use crate::{
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
+        canvas::Canvas,
         color::Color,
+        primitive::{Quad, QuadPaint},
         style::{Clip, PaintSpec},
         style_builder::StyleBuilder,
     },
@@ -2781,4 +2783,875 @@ fn a_three_layer_nested_outer_scroll_keeps_inner_viewports_and_matches_the_autho
         Some(scene.outer_rows[outside_row]),
         "中层/内层视口之外必须落到外层视觉行 {outside_row}"
     );
+}
+
+#[derive(Clone, Copy)]
+enum ScreenBakedKind {
+    Canvas,
+    Geometry,
+    Tiled,
+}
+
+struct ScreenBakedScene {
+    container: NodeId,
+    baked: NodeId,
+    row: NodeId,
+    handle: ScrollHandle,
+}
+
+const SCREEN_BAKED_VIEWPORT: f32 = 160.0;
+const SCREEN_BAKED_CONTENT: f32 = 1200.0;
+const SCREEN_BAKED_TOP: f32 = 120.0;
+const SCREEN_BAKED_ROW_TOP: f32 = 250.0;
+
+const TILED_VIEWPORT: f32 = 300.0;
+const TILED_CONTENT: f32 = 20480.0;
+const TILED_ROW_HEIGHT: f32 = 256.0;
+const TILED_ROWS: usize = (TILED_CONTENT / TILED_ROW_HEIGHT) as usize;
+const TILED_LINE_HEIGHT: f32 = 700.0;
+const TILED_TARGET: f32 = WHEEL_LINES * TILED_LINE_HEIGHT;
+
+fn scroll_target(kind: ScreenBakedKind) -> f32 {
+    match kind {
+        ScreenBakedKind::Tiled => TILED_TARGET,
+        ScreenBakedKind::Canvas | ScreenBakedKind::Geometry => TARGET,
+    }
+}
+
+fn tiled_app() -> TestApp {
+    TestApp::with_options(WindowOptions {
+        title: smol_str::SmolStr::new_static("d1-tiled-scroll"),
+        size: LogicalSize::new(px(640.0), px(400.0)),
+        ..WindowOptions::default()
+    })
+}
+
+fn scene_app(kind: ScreenBakedKind) -> TestApp {
+    match kind {
+        ScreenBakedKind::Tiled => tiled_app(),
+        ScreenBakedKind::Canvas | ScreenBakedKind::Geometry => scroller_app(),
+    }
+}
+
+fn mount_tiled_scroller(app: &mut TestApp) -> ScreenBakedScene {
+    let window = app.window_id();
+    let root = app.app().window(window).expect("window").tree().root();
+    let container = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let mut style = StyleBuilder::new()
+            .absolute()
+            .left(px(40.0))
+            .top(px(40.0))
+            .size(px(512.0), px(TILED_VIEWPORT))
+            .build();
+        style.clip = Clip::Bounds;
+        NodeBuilder::boxed()
+            .style(style)
+            .build(tree, root)
+            .expect("tiled scroll container")
+    };
+    let handle = app
+        .app_mut()
+        .make_scroll(
+            window,
+            container,
+            ScrollConfig {
+                line_height: px(TILED_LINE_HEIGHT),
+                ..ScrollConfig::default()
+            },
+        )
+        .expect("scroll container");
+    app.app_mut()
+        .set_scroll_content(&handle, LogicalSize::new(px(512.0), px(TILED_CONTENT)))
+        .expect("content size");
+    let mut rows = Vec::with_capacity(TILED_ROWS);
+    for row in 0..TILED_ROWS {
+        let mut canvas = Canvas::new(LogicalRect::new(
+            px(0.0),
+            px(0.0),
+            px(512.0),
+            px(TILED_ROW_HEIGHT),
+        ));
+        canvas.push_quad(Quad {
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(512.0), px(TILED_ROW_HEIGHT)),
+            corner_radius: [px(0.0); 4],
+            paint: QuadPaint::Solid {
+                fill: if row % 2 == 0 {
+                    Color::srgb(1.0, 0.0, 0.0, 1.0)
+                } else {
+                    Color::srgb(0.0, 0.0, 1.0, 1.0)
+                },
+                border: None,
+            },
+        });
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        rows.push(
+            NodeBuilder::canvas(canvas)
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(row as f32 * TILED_ROW_HEIGHT))
+                        .size(px(512.0), px(TILED_ROW_HEIGHT))
+                        .build(),
+                )
+                .build(tree, container)
+                .expect("canvas row"),
+        );
+    }
+    for _ in 0..3 {
+        let _ = app.drain().expect("warm frame");
+    }
+    ScreenBakedScene {
+        container,
+        baked: rows[0],
+        row: rows[1],
+        handle,
+    }
+}
+
+fn mount_screen_baked_scroller(app: &mut TestApp, kind: ScreenBakedKind) -> ScreenBakedScene {
+    mount_screen_baked_scroller_in(app, kind, None)
+}
+
+fn mount_screen_baked_scroller_in(
+    app: &mut TestApp,
+    kind: ScreenBakedKind,
+    parent: Option<NodeId>,
+) -> ScreenBakedScene {
+    if matches!(kind, ScreenBakedKind::Tiled) {
+        return mount_tiled_scroller(app);
+    }
+    let window = app.window_id();
+    let root = parent.unwrap_or_else(|| app.app().window(window).expect("window").tree().root());
+    let inset = if parent.is_some() { 0.0 } else { 40.0 };
+    let container = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let mut style = StyleBuilder::new()
+            .absolute()
+            .left(px(inset))
+            .top(px(inset))
+            .size(px(240.0), px(SCREEN_BAKED_VIEWPORT))
+            .build();
+        style.clip = Clip::Bounds;
+        NodeBuilder::boxed()
+            .style(style)
+            .build(tree, root)
+            .expect("screen-baked scroll container")
+    };
+    let handle = app
+        .app_mut()
+        .make_scroll(window, container, ScrollConfig::default())
+        .expect("scroll container");
+    app.app_mut()
+        .set_scroll_content(
+            &handle,
+            LogicalSize::new(px(240.0), px(SCREEN_BAKED_CONTENT)),
+        )
+        .expect("content size");
+    let row = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(SCREEN_BAKED_ROW_TOP))
+                    .size(px(240.0), px(40.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::srgb(0.0, 0.2, 1.0, 1.0),
+                ..PaintSpec::default()
+            })
+            .build(tree, container)
+            .expect("row")
+    };
+    let baked = match kind {
+        ScreenBakedKind::Tiled => unreachable!("tiled scenes are mounted by mount_tiled_scroller"),
+        ScreenBakedKind::Canvas => {
+            let mut canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(60.0)));
+            canvas.push_quad(Quad {
+                bounds: LogicalRect::new(px(8.0), px(8.0), px(100.0), px(40.0)),
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid {
+                    fill: Color::srgb(1.0, 0.0, 0.0, 1.0),
+                    border: None,
+                },
+            });
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            NodeBuilder::canvas(canvas)
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(SCREEN_BAKED_TOP))
+                        .size(px(120.0), px(60.0))
+                        .build(),
+                )
+                .build(tree, container)
+                .expect("canvas")
+        }
+        ScreenBakedKind::Geometry => {
+            let geometry = register_scroll_triangle(app);
+            let node = {
+                let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+                NodeBuilder::geometry(geometry)
+                    .style(
+                        StyleBuilder::new()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .size(px(120.0), px(60.0))
+                            .build(),
+                    )
+                    .build(tree, container)
+                    .expect("geometry")
+            };
+            app.app_mut()
+                .set_geometry_transform(
+                    window,
+                    node,
+                    crate::math::Transform::translate(px(0.0), px(SCREEN_BAKED_TOP)),
+                )
+                .expect("geometry transform");
+            node
+        }
+    };
+    for _ in 0..3 {
+        let _ = app.drain().expect("warm frame");
+    }
+    ScreenBakedScene {
+        container,
+        baked,
+        row,
+        handle,
+    }
+}
+
+fn register_scroll_triangle(app: &mut TestApp) -> crate::paint::geometry::GeometryId {
+    let size = 120.0f32;
+    let points = [[0.0f32, 0.0, -1.0], [size, 0.0, -1.0], [0.0, size, -1.0]];
+    let vertex_bytes: Vec<u8> = points
+        .iter()
+        .flat_map(|point| point.iter().flat_map(|value| value.to_ne_bytes()))
+        .collect();
+    app.app_mut()
+        .geometry_mut()
+        .insert(crate::paint::geometry::GeometryDesc {
+            vertex_bytes: bytes::Bytes::from(vertex_bytes),
+            index_bytes: bytes::Bytes::from_static(&[0u8, 0, 1, 0, 2, 0]),
+            vertex_stride: 12,
+            index_type: crate::paint::geometry::IndexType::U16,
+            topology: crate::paint::geometry::Topology::TriangleList,
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(size), px(size)),
+            pipeline: crate::paint::geometry::GeometryPipeline::Ui,
+        })
+        .expect("register scroll triangle")
+}
+
+fn published_screen_baked_layer(app: &TestApp, window: WindowId) -> crate::render::layer::LayerOp {
+    let layers = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .layers()
+        .published();
+    assert_eq!(
+        layers.len(),
+        1,
+        "screen-baked 滚动内容必须产出唯一一条滚动层（实际 {} 层）",
+        layers.len()
+    );
+    layers[0].clone()
+}
+
+fn published_tiles(app: &TestApp, window: WindowId) -> Vec<crate::render::layer::LayerOp> {
+    let layers = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .layers()
+        .published();
+    assert!(
+        layers.len() > 1,
+        "超预算内容必须切成多条 tile 层（实际 {} 层）",
+        layers.len()
+    );
+    assert!(
+        layers.iter().all(|layer| layer.scroll != 0),
+        "每条 tile 层都必须绑定滚动槽位"
+    );
+    layers.to_vec()
+}
+
+fn authoritative_screen_baked_pixels(
+    kind: ScreenBakedKind,
+) -> crate::test_support::snapshot::SnapshotImage {
+    let mut reference = scene_app(kind);
+    let window = reference.window_id();
+    let scene = mount_screen_baked_scroller(&mut reference, kind);
+    reference
+        .app_mut()
+        .scroll_to(
+            &scene.handle,
+            LogicalPoint::new(px(0.0), px(scroll_target(kind))),
+        )
+        .expect("authoritative scroll");
+    let _ = reference.drain().expect("authoritative scroll frame");
+    let slots = reference
+        .app()
+        .window(window)
+        .expect("window")
+        .scroll_slots()
+        .to_vec();
+    reference
+        .read_pixels_with_painted_scroll(&slots)
+        .expect("authoritative readback")
+}
+
+fn screen_baked_scroll_fixture(
+    kind: ScreenBakedKind,
+) -> (TestApp, Arc<ScrollSink>, ScreenBakedScene, WindowId, u32) {
+    let mut app = scene_app(kind);
+    let sink = attach_sink(&mut app);
+    let scene = mount_screen_baked_scroller(&mut app, kind);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, scene.container);
+    (app, sink, scene, window, slot)
+}
+
+fn scroll_and_collect_composited(
+    app: &mut TestApp,
+    sink: &Arc<ScrollSink>,
+    window: WindowId,
+    slot: u32,
+    kind: ScreenBakedKind,
+) -> (crate::test_support::snapshot::SnapshotImage, Vec<[f32; 2]>) {
+    let hook_calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let counted = std::rc::Rc::clone(&hook_calls);
+    app.app_mut().on_frame(move |_| {
+        counted.set(counted.get() + 1);
+    });
+    let _ = wheel(app, WHEEL_LINES);
+    let handoff = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(handoff, FrameOutcome::Committed(_)),
+        "screen-baked 滚动交棒帧必须提交：{handoff:?}"
+    );
+    app.app_mut().run_frame_hook();
+    let hook_before = hook_calls.get();
+    for _ in 0..8 {
+        let idle = app.app_mut().frame(window).expect("window").expect("frame");
+        assert!(
+            matches!(idle, FrameOutcome::Idle),
+            "合成器滚动期间 UI 泵必须空闲（不得为 screen-baked 内容出帧）：{idle:?}"
+        );
+    }
+    app.app_mut().run_frame_hook();
+    assert_eq!(
+        hook_calls.get(),
+        hook_before,
+        "screen-baked 滚动交棒期间不得触发 UI 帧 hook"
+    );
+    let target = scroll_target(kind);
+    assert!(
+        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > target - 0.5)),
+        "合成器必须推进到目标滚动偏移"
+    );
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "滚动滑轨必须收敛到完成"
+    );
+    let _ = converge_scroll(app, window);
+    let latest = sink.take_latest().expect("必须有滚动帧载荷");
+    let (surface, _) = sink.surface();
+    let offsets = latest.payload.scroll().to_vec();
+    let clips = latest.payload.scroll_clip().to_vec();
+    let mut baseline = scene_app(kind);
+    let baseline_window = baseline.window_id();
+    let _ = mount_screen_baked_scroller(&mut baseline, kind);
+    let view = baseline.app().window(baseline_window).expect("window");
+    let buffer = view.instance_buffer().expect("inline instance buffer");
+    let palette = Some(view.tree().chains().palette_payload());
+    let mut payload = crate::render::frame::FramePayload::full(buffer, offsets.clone(), clips);
+    payload.set_palette(palette);
+    crate::test_support::pixels::attach_layers(view, &mut payload);
+    let pixels = crate::test_support::pixels::render_payload(baseline.app(), surface, &payload)
+        .expect("render composited screen-baked scroll frame");
+    (pixels, offsets)
+}
+
+#[test]
+fn a_canvas_scroll_uses_one_scroll_layer_and_matches_the_full_repaint() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (mut app, sink, scene, window, slot) = screen_baked_scroll_fixture(ScreenBakedKind::Canvas);
+    let layer = published_screen_baked_layer(&app, window);
+    assert_eq!(layer.scroll, slot, "滚动层必须绑定滚动槽位");
+    let canvas_chunk = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunk_of(scene.baked)
+        .expect("canvas chunk");
+    assert!(
+        layer
+            .content
+            .iter()
+            .any(|content| content.chunk == canvas_chunk),
+        "层内容必须包含 screen-baked Canvas chunk"
+    );
+    let published_before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .layers()
+        .published();
+    let version_before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunks
+        .get(canvas_chunk)
+        .map(|chunk| chunk.version);
+
+    let (composited, offsets) =
+        scroll_and_collect_composited(&mut app, &sink, window, slot, ScreenBakedKind::Canvas);
+    assert!(
+        offsets[slot as usize][1] < -TARGET + 1.0,
+        "最终载荷必须携带目标滚动偏移：{:?}",
+        offsets[slot as usize]
+    );
+    let published_after = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .layers()
+        .published();
+    assert!(
+        Arc::ptr_eq(&published_before, &published_after),
+        "滚动不得重发层图（target 与层内容必须原样复用）"
+    );
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .chunks
+            .get(canvas_chunk)
+            .map(|chunk| chunk.version),
+        version_before,
+        "滚动不得重画层 target 内容（screen-baked chunk 版本不变）"
+    );
+
+    let reference = authoritative_screen_baked_pixels(ScreenBakedKind::Canvas);
+    let diff = crate::test_support::pixels::compare_pixels(&reference, &composited, &[]);
+    assert_eq!(
+        diff.span, 0,
+        "Canvas 滚动合成帧必须与权威整帧逐像素一致（Δ={} @ {:?}）",
+        diff.span, diff.at
+    );
+}
+
+#[test]
+fn a_geometry_scroll_uses_one_scroll_layer_and_matches_the_full_repaint() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (mut app, sink, scene, window, slot) =
+        screen_baked_scroll_fixture(ScreenBakedKind::Geometry);
+    let layer = published_screen_baked_layer(&app, window);
+    assert_eq!(layer.scroll, slot, "滚动层必须绑定滚动槽位");
+    let geometry_chunk = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunk_of(scene.baked)
+        .expect("geometry chunk");
+    assert!(
+        layer
+            .content
+            .iter()
+            .any(|content| content.chunk == geometry_chunk),
+        "层内容必须包含 screen-baked Geometry chunk"
+    );
+    let version_before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunks
+        .get(geometry_chunk)
+        .map(|chunk| chunk.version);
+    let (composited, offsets) =
+        scroll_and_collect_composited(&mut app, &sink, window, slot, ScreenBakedKind::Geometry);
+    assert!(offsets[slot as usize][1] < -TARGET + 1.0);
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .chunks
+            .get(geometry_chunk)
+            .map(|chunk| chunk.version),
+        version_before,
+        "滚动不得重画 Geometry 层 target 内容"
+    );
+    let reference = authoritative_screen_baked_pixels(ScreenBakedKind::Geometry);
+    let diff = crate::test_support::pixels::compare_pixels(&reference, &composited, &[]);
+    assert_eq!(
+        diff.span, 0,
+        "Geometry 滚动合成帧必须与权威整帧逐像素一致（Δ={} @ {:?}）",
+        diff.span, diff.at
+    );
+}
+
+#[test]
+fn an_over_budget_canvas_scroll_splits_into_tiles_and_matches_the_full_repaint() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (mut app, sink, scene, window, slot) = screen_baked_scroll_fixture(ScreenBakedKind::Tiled);
+    let tiles = published_tiles(&app, window);
+    assert!(
+        tiles.len() >= 40,
+        "20480 逻辑 px 内容按 512 px tile 切分必须 ≥40 条 tile（实际 {}）",
+        tiles.len()
+    );
+    let first_row_chunk = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunk_of(scene.baked)
+        .expect("canvas chunk");
+    assert!(
+        tiles.iter().any(|layer| layer
+            .content
+            .iter()
+            .any(|content| content.chunk == first_row_chunk)),
+        "首行 canvas 必须落在某条 tile 的层内容里"
+    );
+    let versions: Vec<Option<u32>> = tiles
+        .iter()
+        .flat_map(|layer| layer.content.iter().map(|content| content.chunk))
+        .map(|chunk| {
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .chunks
+                .get(chunk)
+                .map(|stored| stored.version)
+        })
+        .collect();
+    let (composited, offsets) =
+        scroll_and_collect_composited(&mut app, &sink, window, slot, ScreenBakedKind::Tiled);
+    assert!(
+        offsets[slot as usize][1] < -scroll_target(ScreenBakedKind::Tiled) + 1.0,
+        "tile 滚动载荷必须携带目标偏移"
+    );
+    let after: Vec<Option<u32>> = tiles
+        .iter()
+        .flat_map(|layer| layer.content.iter().map(|content| content.chunk))
+        .map(|chunk| {
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .chunks
+                .get(chunk)
+                .map(|stored| stored.version)
+        })
+        .collect();
+    assert_eq!(versions, after, "滚动不得重画任何 tile 的层 target 内容");
+    let reference = authoritative_screen_baked_pixels(ScreenBakedKind::Tiled);
+    let diff = crate::test_support::pixels::compare_pixels(&reference, &composited, &[]);
+    assert_eq!(
+        diff.span, 0,
+        "tile 滚动合成帧必须与权威整帧逐像素一致（Δ={} @ {:?}）",
+        diff.span, diff.at
+    );
+    let blank = composited
+        .rgba8
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(index, pixel)| {
+            let x = (*index as u32) % composited.width;
+            let y = (*index as u32) / composited.width;
+            (40..552).contains(&x) && (40..340).contains(&y) && pixel[3] == 0
+        })
+        .count();
+    assert_eq!(blank, 0, "视口内不得出现 tile 空白（{blank} px）");
+}
+
+#[test]
+fn a_nested_clipped_screen_baked_scroll_keeps_the_ancestor_clip_and_hits_the_visual_position() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    let window = app.window_id();
+    let root = app.app().window(window).expect("window").tree().root();
+    let outer = {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let mut style = StyleBuilder::new()
+            .absolute()
+            .left(px(40.0))
+            .top(px(40.0))
+            .size(px(200.0), px(120.0))
+            .build();
+        style.clip = Clip::Bounds;
+        NodeBuilder::boxed()
+            .style(style)
+            .build(tree, root)
+            .expect("outer clip")
+    };
+    let scene = mount_screen_baked_scroller_in(&mut app, ScreenBakedKind::Canvas, Some(outer));
+    let slot = slot_of(&app, window, scene.container);
+    let (composited, offsets) =
+        scroll_and_collect_composited(&mut app, &sink, window, slot, ScreenBakedKind::Canvas);
+    assert!(
+        offsets[slot as usize][1] < -TARGET + 1.0,
+        "嵌套滚动载荷必须携带目标偏移"
+    );
+    let mut outside = 0u32;
+    let mut inside = 0u32;
+    for y in 0..composited.height {
+        for x in 0..composited.width {
+            if crate::test_support::pixels::pixel(&composited, x, y)[3] == 0 {
+                continue;
+            }
+            if (40..240).contains(&x) && (40..160).contains(&y) {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+    }
+    assert_eq!(
+        outside, 0,
+        "祖先裁剪之外的像素必须为零（实际 {outside} px）"
+    );
+    assert!(inside > 0, "裁剪之内必须有滚动后的内容");
+    let layers = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .layers()
+        .published();
+    assert_eq!(layers.len(), 1, "嵌套裁剪下仍必须只有一条滚动层");
+    let palette = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chains()
+        .palette_payload();
+    let clip = palette.clip(layers[0].clip);
+    assert_eq!(
+        clip.rect,
+        [40.0, 40.0, 200.0, 120.0],
+        "滚动层的链式裁剪必须等于祖先裁剪与视口的交集"
+    );
+    let outside = LogicalPoint::new(px(30.0), px(100.0));
+    let outside_hit = app.probe().hit(outside).map(|hit| hit.node);
+    assert_ne!(
+        outside_hit,
+        Some(scene.baked),
+        "外层裁剪之外的点击不得命中滚动层内容"
+    );
+    assert_ne!(
+        outside_hit,
+        Some(scene.container),
+        "外层裁剪之外的点击不得命中滚动容器"
+    );
+    let inside = LogicalPoint::new(px(60.0), px(70.0));
+    assert_eq!(
+        app.probe().hit(inside).map(|hit| hit.node),
+        Some(scene.baked),
+        "裁剪之内的点击必须命中滚动后的内容"
+    );
+}
+
+#[test]
+fn screen_baked_scroll_layer_a11y_bounds_follow_the_reported_offset() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let _sink = attach_sink(&mut app);
+    let scene = mount_screen_baked_scroller(&mut app, ScreenBakedKind::Canvas);
+    app.enable_a11y_capture();
+    let window = app.window_id();
+    let _ = app.drain().expect("a11y capture frame");
+    let before = app
+        .a11y()
+        .expect("首帧 a11y")
+        .node_for(scene.baked)
+        .expect("canvas")
+        .bounds;
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "滚动滑轨必须收敛到完成"
+    );
+    let _ = converge_scroll(&mut app, window);
+    let _ = app.drain().expect("a11y frame after convergence");
+    let offset = offset_of(&app, window, scene.container);
+    assert_eq!(offset, TARGET, "滚动必须收敛到目标偏移");
+    let layout = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .get(scene.baked)
+        .expect("canvas node")
+        .layout()
+        .bounds;
+    let expected = crate::math::LogicalRect::new(
+        layout.origin.x,
+        px(layout.origin.y.value() - offset),
+        layout.size.width,
+        layout.size.height,
+    );
+    let after = app
+        .a11y()
+        .expect("滚动后 a11y")
+        .node_for(scene.baked)
+        .expect("canvas")
+        .bounds;
+    assert_ne!(before, after, "滚动必须改变 a11y 位置");
+    assert_eq!(
+        after,
+        crate::math::DevicePixelRatio::ONE.to_covering_device_rect(expected),
+        "a11y 必须读取报告偏移后的视觉位置（不得停留在旧布局）"
+    );
+    assert_eq!(
+        app.probe()
+            .hit(LogicalPoint::new(px(50.0), px(70.0)))
+            .map(|hit| hit.node),
+        Some(scene.baked),
+        "报告偏移后的视觉位置必须命中该内容"
+    );
+}
+
+#[test]
+fn a_painted_scroll_container_falls_back_to_rebaking_the_screen_baked_content() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let window = app.window_id();
+    let scene = mount_screen_baked_scroller(&mut app, ScreenBakedKind::Canvas);
+    let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+    assert!(
+        tree.set_style_patch_for_test(
+            scene.container,
+            crate::paint::style::StylePatch {
+                background: Some(Color::srgb(0.1, 0.1, 0.1, 1.0)),
+                ..crate::paint::style::StylePatch::default()
+            },
+        ),
+        "容器必须接受自绘背景补丁"
+    );
+    app.app_mut()
+        .window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .force_repaint_all();
+    let _ = app.drain().expect("painted container frame");
+    assert!(
+        !app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .scroll_layer_eligible(scene.container, crate::math::DevicePixelRatio::ONE),
+        "带自绘背景的滚动容器不得进入滚动层路径"
+    );
+    assert!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .layers()
+            .published()
+            .iter()
+            .all(|layer| layer.scroll == 0),
+        "回退路径不得再产出滚动层"
+    );
+    let chunk = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunk_of(scene.baked)
+        .expect("canvas chunk");
+    let before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunks
+        .get(chunk)
+        .map(|stored| (stored.bake, stored.version));
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let outcome = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Committed(_)),
+        "回退路径必须由 UI 重烘焙并提交：{outcome:?}"
+    );
+    let after = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .chunks
+        .get(chunk)
+        .map(|stored| (stored.bake, stored.version));
+    assert_ne!(before, after, "回退路径必须重烘焙 screen-baked 内容");
+}
+
+#[test]
+fn a_screen_baked_scroll_layer_hits_the_reported_visual_position() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (mut app, _sink, scene, window, _slot) =
+        screen_baked_scroll_fixture(ScreenBakedKind::Canvas);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "滚动滑轨必须收敛到完成"
+    );
+    let _ = converge_scroll(&mut app, window);
+    assert_eq!(offset_of(&app, window, scene.container), TARGET);
+    let visual = LogicalPoint::new(px(50.0), px(70.0));
+    let hit = app.probe().hit(visual).expect("视觉位置必须命中").node;
+    assert_eq!(
+        hit, scene.baked,
+        "点击必须命中滚动后的视觉位置（Canvas 内容随报告偏移移动）"
+    );
+    let stale_layout = LogicalPoint::new(px(50.0), px(40.0 + SCREEN_BAKED_TOP + 10.0));
+    let stale_hit = app.probe().hit(stale_layout).map(|hit| hit.node);
+    assert_ne!(
+        stale_hit,
+        Some(scene.baked),
+        "旧布局位置不得命中已滚动的 screen-baked 内容"
+    );
+    assert_eq!(
+        stale_hit,
+        Some(scene.container),
+        "旧布局位置必须落到滚动后的实际内容（容器空白区）"
+    );
+    let row_point = LogicalPoint::new(px(50.0), px(196.0));
+    let row_hit = app.probe().hit(row_point).expect("行位置必须命中").node;
+    assert_eq!(row_hit, scene.row, "视口内滚动后的行必须按报告偏移命中");
 }

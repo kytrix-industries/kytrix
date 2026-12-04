@@ -135,6 +135,7 @@ pub(crate) fn layer_alpha_scene() -> LayerAlphaScene {
         );
     }
     let layer = LayerOp {
+        scroll: 0,
         effect,
         base,
         transform: TransformId::NONE,
@@ -148,7 +149,6 @@ pub(crate) fn layer_alpha_scene() -> LayerAlphaScene {
         nested: 0,
         parent: 0,
         bounds,
-        origin: [0.0; 2],
         content_epoch: 0,
         structure_epoch: 0,
         cache: false,

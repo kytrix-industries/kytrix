@@ -1630,6 +1630,7 @@ mod tests {
             clips: smallvec::SmallVec::new(),
         });
         LayerOp {
+            scroll: 0,
             effect: EffectId::new(3, 1),
             base: crate::paint::scene::ChainId::NONE,
             transform: TransformId::NONE,
@@ -1643,7 +1644,6 @@ mod tests {
             nested: 0,
             parent: 0,
             bounds,
-            origin: [0.0, 0.0],
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,

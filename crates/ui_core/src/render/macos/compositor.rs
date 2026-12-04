@@ -1786,13 +1786,23 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
             let Some(child_layer) = layers.get(child_entry.layer) else {
                 continue;
             };
+            let Some(child_scissor) = crate::render::layer::layer_scroll_scissor(
+                payload.scroll_clip(),
+                child_layer.scroll,
+                scissor,
+                view.shift(),
+            ) else {
+                cursor = boundary;
+                continue;
+            };
             draws = draws.saturating_add(composite_layer(
                 &encoder,
                 bindings,
                 layer_targets,
                 child_layer,
+                payload.scroll(),
                 origin,
-                scissor,
+                child_scissor,
                 palette,
                 scale,
                 root,
@@ -1884,7 +1894,8 @@ fn draw_scene(
             let Some(layer) = pass.layers.get(entry.layer) else {
                 continue;
             };
-            let bounds = layer_composite_bounds(layer, pass.palette, pass.scale);
+            let bounds =
+                layer_composite_bounds(layer, pass.palette, pass.payload.scroll(), pass.scale);
             if bounds[0] >= scissor[2]
                 || bounds[1] >= scissor[3]
                 || bounds[2] <= scissor[0]
@@ -1892,13 +1903,22 @@ fn draw_scene(
             {
                 continue;
             }
+            let Some(narrowed) = crate::render::layer::layer_scroll_scissor(
+                pass.payload.scroll_clip(),
+                layer.scroll,
+                scissor,
+                [0, 0],
+            ) else {
+                continue;
+            };
             draws = draws.saturating_add(composite_layer(
                 pass.encoder,
                 pass.bindings,
                 pass.layer_targets,
                 layer,
+                pass.payload.scroll(),
                 [0, 0],
-                scissor,
+                narrowed,
                 pass.palette,
                 pass.scale,
                 root,
@@ -1931,6 +1951,7 @@ fn composite_layer(
     bindings: &PassBindings<'_>,
     layer_targets: &LayerTargets,
     layer: &LayerOp,
+    scroll: &[[f32; 2]],
     shift: [i32; 2],
     scissor: [i32; 4],
     palette: Option<&Palettes>,
@@ -1943,7 +1964,7 @@ fn composite_layer(
     let Some(texture) = layer_targets.texture(key) else {
         return 0;
     };
-    let words = layer_composite_words(layer, palette, shift, scale);
+    let words = layer_composite_words(layer, palette, scroll, shift, scale);
     encoder.setRenderPipelineState(bindings.pipeline.layer());
     unsafe {
         encoder.setVertexBytes_length_atIndex(

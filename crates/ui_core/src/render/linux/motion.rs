@@ -1404,6 +1404,7 @@ mod tests {
         let buffer = encoder.buffer();
         let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
         let layer = crate::render::layer::LayerOp {
+            scroll: 0,
             effect: EffectId::new(0, 1),
             base: crate::paint::scene::ChainId::NONE,
             transform: crate::render::chain::TransformId::new(slot.saturating_sub(1), 1),
@@ -1417,7 +1418,6 @@ mod tests {
             nested: 0,
             parent: 0,
             bounds,
-            origin: [0.0, 0.0],
             content_epoch: 0,
             structure_epoch: 0,
             cache: false,

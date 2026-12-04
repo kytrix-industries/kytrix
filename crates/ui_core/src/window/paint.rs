@@ -336,7 +336,9 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
     }
     if !changed.is_empty() && window.tree.has_screen_baked_nodes() {
         for container in changed.iter().copied() {
-            window.tree.mark_screen_baked_subtree(container);
+            if !window.tree.scroll_layer_eligible(container, window.scale()) {
+                window.tree.mark_screen_baked_subtree(container);
+            }
         }
     }
     for (index, node) in window.scroll_slot_nodes.iter().copied().enumerate() {

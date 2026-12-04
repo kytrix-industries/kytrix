@@ -31,7 +31,10 @@ pub(crate) fn eligible(window: &Window, node: NodeId) -> bool {
     if tree.scroll_slot(node).is_none() || slot_of(window, node).is_none() {
         return false;
     }
-    !tree.has_screen_baked_nodes()
+    if !tree.subtree_has_screen_baked(node) {
+        return true;
+    }
+    tree.scroll_layer_eligible(node, window.scale())
 }
 
 pub(crate) fn hold_virtual(

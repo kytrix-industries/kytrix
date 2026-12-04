@@ -2774,6 +2774,12 @@ fn draw_layer_contents(
             }
             let child_entry = plan.entry(child)?;
             let child_layer = layers.get(child_entry.layer)?;
+            let child_scissor = crate::render::layer::layer_scroll_scissor(
+                payload.scroll_clip(),
+                child_layer.scroll,
+                scissor,
+                view.shift(),
+            )?;
             let sample = layer_targets.sample_set(child_entry.target)?;
             submit_layer_composite(
                 shared,
@@ -2782,8 +2788,8 @@ fn draw_layer_contents(
                 sample,
                 set,
                 root,
-                layer_composite_words(child_layer, palette, origin, scale),
-                scissor,
+                layer_composite_words(child_layer, palette, payload.scroll(), origin, scale),
+                child_scissor,
             );
             bind_main_set(shared, command, pipeline, set);
             draws = draws.saturating_add(1);
@@ -2833,12 +2839,14 @@ fn draw_root_composite(
     root: RootUniform,
     scissor: [i32; 4],
     palette: Option<&Palettes>,
+    scroll: &[[f32; 2]],
+    scroll_clip: &[[i32; 4]],
     scale: f32,
 ) -> u32 {
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds = layer_composite_bounds(layer, palette, scale);
+    let bounds = layer_composite_bounds(layer, palette, scroll, scale);
     if bounds[0] >= scissor[2]
         || bounds[1] >= scissor[3]
         || bounds[2] <= scissor[0]
@@ -2846,6 +2854,11 @@ fn draw_root_composite(
     {
         return 0;
     }
+    let Some(narrowed) =
+        crate::render::layer::layer_scroll_scissor(scroll_clip, layer.scroll, scissor, [0, 0])
+    else {
+        return 0;
+    };
     let Some(sample) = layer_targets.sample_set(key) else {
         return 0;
     };
@@ -2856,8 +2869,8 @@ fn draw_root_composite(
         sample,
         set,
         root,
-        layer_composite_words(layer, palette, [0, 0], scale),
-        scissor,
+        layer_composite_words(layer, palette, scroll, [0, 0], scale),
+        narrowed,
     );
     bind_main_set(shared, command, pipeline, set);
     1
@@ -2923,6 +2936,8 @@ fn draw_scene_pass(
                 root,
                 scissor,
                 palette,
+                payload.scroll(),
+                payload.scroll_clip(),
                 scale,
             ));
         }
