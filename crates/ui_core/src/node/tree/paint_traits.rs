@@ -1,0 +1,330 @@
+use super::{LayerScale, NodeTree, PopupTransform};
+use crate::{
+    math::{LogicalPoint, Vec2},
+    node::{cache::CacheMode, id::NodeId},
+    paint::color::Color,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaintExtra {
+    animated_scale: Vec2,
+    animated_translate: LogicalPoint,
+    animated_fill: Option<Color>,
+    layer_scale: Option<LayerScale>,
+    popup: Option<PopupTransform>,
+}
+
+impl Default for PaintExtra {
+    fn default() -> Self {
+        Self {
+            animated_scale: Vec2::ONE,
+            animated_translate: LogicalPoint::ZERO,
+            animated_fill: None,
+            layer_scale: None,
+            popup: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PaintTraits {
+    flags: u16,
+    animated_opacity: f32,
+    extra: Option<Box<PaintExtra>>,
+}
+
+impl Default for PaintTraits {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            animated_opacity: 1.0,
+            extra: None,
+        }
+    }
+}
+
+impl PaintTraits {
+    pub(crate) const CACHE: u16 = 1 << 0;
+    pub(crate) const ANIM_SCALE: u16 = 1 << 1;
+    pub(crate) const ANIM_TRANSLATE: u16 = 1 << 2;
+    pub(crate) const ANIM_FILL: u16 = 1 << 3;
+    pub(crate) const LAYER_SCALE: u16 = 1 << 4;
+    pub(crate) const POPUP: u16 = 1 << 5;
+    pub(crate) const VISUAL: u16 =
+        Self::CACHE | Self::ANIM_SCALE | Self::ANIM_TRANSLATE | Self::LAYER_SCALE;
+
+    #[must_use]
+    pub(crate) fn flags(&self) -> u16 {
+        self.flags
+    }
+
+    #[must_use]
+    pub(crate) fn animated_opacity(&self) -> f32 {
+        self.animated_opacity
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_default(&self) -> bool {
+        self.flags == 0 && self.animated_opacity == 1.0
+    }
+
+    #[must_use]
+    pub(crate) fn cache_bitmap(&self) -> bool {
+        self.flags & Self::CACHE != 0
+    }
+
+    #[must_use]
+    pub(crate) fn animated_scale(&self) -> Vec2 {
+        if self.flags & Self::ANIM_SCALE == 0 {
+            return Vec2::ONE;
+        }
+        self.extra
+            .as_deref()
+            .map_or(Vec2::ONE, |extra| extra.animated_scale)
+    }
+
+    #[must_use]
+    pub(crate) fn animated_translate(&self) -> LogicalPoint {
+        if self.flags & Self::ANIM_TRANSLATE == 0 {
+            return LogicalPoint::ZERO;
+        }
+        self.extra
+            .as_deref()
+            .map_or(LogicalPoint::ZERO, |extra| extra.animated_translate)
+    }
+
+    #[must_use]
+    pub(crate) fn animated_fill(&self) -> Option<Color> {
+        if self.flags & Self::ANIM_FILL == 0 {
+            return None;
+        }
+        self.extra.as_deref().and_then(|extra| extra.animated_fill)
+    }
+
+    #[must_use]
+    pub(crate) fn layer_scale(&self) -> Option<LayerScale> {
+        if self.flags & Self::LAYER_SCALE == 0 {
+            return None;
+        }
+        self.extra.as_deref().and_then(|extra| extra.layer_scale)
+    }
+
+    #[must_use]
+    pub(crate) fn popup(&self) -> Option<PopupTransform> {
+        if self.flags & Self::POPUP == 0 {
+            return None;
+        }
+        self.extra.as_deref().and_then(|extra| extra.popup)
+    }
+
+    fn set_cache_bitmap(&mut self, bitmap: bool) {
+        if bitmap {
+            self.flags |= Self::CACHE;
+        } else {
+            self.flags &= !Self::CACHE;
+            self.prune();
+        }
+    }
+
+    fn set_animated_scale(&mut self, scale: Vec2) {
+        if scale == Vec2::ONE {
+            self.flags &= !Self::ANIM_SCALE;
+            if let Some(extra) = self.extra.as_mut() {
+                extra.animated_scale = Vec2::ONE;
+            }
+            self.prune();
+            return;
+        }
+        self.flags |= Self::ANIM_SCALE;
+        self.extra_mut().animated_scale = scale;
+    }
+
+    fn set_animated_translate(&mut self, translate: LogicalPoint) {
+        if translate == LogicalPoint::ZERO {
+            self.flags &= !Self::ANIM_TRANSLATE;
+            if let Some(extra) = self.extra.as_mut() {
+                extra.animated_translate = LogicalPoint::ZERO;
+            }
+            self.prune();
+            return;
+        }
+        self.flags |= Self::ANIM_TRANSLATE;
+        self.extra_mut().animated_translate = translate;
+    }
+
+    fn set_animated_fill(&mut self, fill: Option<Color>) {
+        match fill {
+            Some(color) => {
+                self.flags |= Self::ANIM_FILL;
+                self.extra_mut().animated_fill = Some(color);
+            }
+            None => {
+                self.flags &= !Self::ANIM_FILL;
+                if let Some(extra) = self.extra.as_mut() {
+                    extra.animated_fill = None;
+                }
+                self.prune();
+            }
+        }
+    }
+
+    fn set_layer_scale(&mut self, value: Option<LayerScale>) {
+        match value {
+            Some(layer) => {
+                self.flags |= Self::LAYER_SCALE;
+                self.extra_mut().layer_scale = Some(layer);
+            }
+            None => {
+                self.flags &= !Self::LAYER_SCALE;
+                if let Some(extra) = self.extra.as_mut() {
+                    extra.layer_scale = None;
+                }
+                self.prune();
+            }
+        }
+    }
+
+    fn take_layer_scale(&mut self) -> Option<LayerScale> {
+        let layer = self.layer_scale();
+        self.flags &= !Self::LAYER_SCALE;
+        if let Some(extra) = self.extra.as_mut() {
+            extra.layer_scale = None;
+        }
+        self.prune();
+        layer
+    }
+
+    pub(crate) fn set_popup(&mut self, value: Option<PopupTransform>) {
+        match value {
+            Some(popup) => {
+                self.flags |= Self::POPUP;
+                self.extra_mut().popup = Some(popup);
+            }
+            None => {
+                self.flags &= !Self::POPUP;
+                if let Some(extra) = self.extra.as_mut() {
+                    extra.popup = None;
+                }
+                self.prune();
+            }
+        }
+    }
+
+    fn extra_mut(&mut self) -> &mut PaintExtra {
+        self.extra
+            .get_or_insert_with(|| Box::new(PaintExtra::default()))
+    }
+
+    fn prune(&mut self) {
+        if self.flags == 0 && self.animated_opacity == 1.0 {
+            self.extra = None;
+        }
+    }
+}
+
+#[must_use]
+pub(crate) fn at(tree: &NodeTree, index: usize) -> &PaintTraits {
+    static DEFAULT: PaintTraits = PaintTraits {
+        flags: 0,
+        animated_opacity: 1.0,
+        extra: None,
+    };
+    tree.paint_traits.get(index).unwrap_or(&DEFAULT)
+}
+
+pub(crate) fn at_mut(tree: &mut NodeTree, index: usize) -> &mut PaintTraits {
+    if tree.paint_traits.len() <= index {
+        tree.paint_traits
+            .resize_with(index + 1, PaintTraits::default);
+    }
+    &mut tree.paint_traits[index]
+}
+
+#[must_use]
+pub(crate) fn cache_mode(tree: &NodeTree, node: NodeId) -> CacheMode {
+    if at(tree, node.index() as usize).cache_bitmap() {
+        CacheMode::Bitmap
+    } else {
+        CacheMode::None
+    }
+}
+
+pub(crate) fn set_cache_mode(tree: &mut NodeTree, node: NodeId, mode: CacheMode) -> bool {
+    let bitmap = mode.is_bitmap();
+    let traits = at_mut(tree, node.index() as usize);
+    if traits.cache_bitmap() == bitmap {
+        return false;
+    }
+    traits.set_cache_bitmap(bitmap);
+    tree.force_full_paint = true;
+    true
+}
+
+#[must_use]
+pub(crate) fn opacity_at(tree: &NodeTree, index: usize) -> f32 {
+    at(tree, index).animated_opacity()
+}
+
+#[must_use]
+pub(crate) fn fill_at(tree: &NodeTree, index: usize) -> Option<Color> {
+    at(tree, index).animated_fill()
+}
+
+#[must_use]
+pub(crate) fn translate_at(tree: &NodeTree, index: usize) -> LogicalPoint {
+    at(tree, index).animated_translate()
+}
+
+#[must_use]
+pub(crate) fn scale_at(tree: &NodeTree, index: usize) -> Vec2 {
+    at(tree, index).animated_scale()
+}
+
+pub(crate) fn set_opacity(tree: &mut NodeTree, node: NodeId, opacity: f32) {
+    at_mut(tree, node.index() as usize).animated_opacity = opacity;
+}
+
+pub(crate) fn set_fill(tree: &mut NodeTree, node: NodeId, fill: Option<Color>) {
+    at_mut(tree, node.index() as usize).set_animated_fill(fill);
+}
+
+pub(crate) fn set_translate(tree: &mut NodeTree, node: NodeId, translate: LogicalPoint) -> bool {
+    let index = node.index() as usize;
+    if translate_at(tree, index) == translate {
+        return false;
+    }
+    at_mut(tree, index).set_animated_translate(translate);
+    true
+}
+
+pub(crate) fn set_scale(tree: &mut NodeTree, node: NodeId, scale: Vec2) -> bool {
+    let index = node.index() as usize;
+    if scale_at(tree, index) == scale {
+        return false;
+    }
+    at_mut(tree, index).set_animated_scale(scale);
+    true
+}
+
+#[must_use]
+pub(crate) fn layer_scale(tree: &NodeTree, node: NodeId) -> Option<LayerScale> {
+    at(tree, node.index() as usize).layer_scale()
+}
+
+pub(crate) fn set_layer_scale(tree: &mut NodeTree, node: NodeId, value: Option<LayerScale>) {
+    at_mut(tree, node.index() as usize).set_layer_scale(value);
+}
+
+pub(crate) fn reset_at(tree: &mut NodeTree, index: usize) {
+    if let Some(slot) = tree.paint_traits.get_mut(index) {
+        *slot = PaintTraits::default();
+    }
+}
+
+#[must_use]
+pub(crate) fn take_layer_scale(tree: &mut NodeTree, index: usize) -> Option<LayerScale> {
+    tree.paint_traits
+        .get_mut(index)
+        .and_then(PaintTraits::take_layer_scale)
+}

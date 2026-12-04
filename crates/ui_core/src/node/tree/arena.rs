@@ -67,8 +67,7 @@ pub(crate) fn new() -> NodeTree {
         debug_ids: vec![None],
         baked_screen_bounds: vec![None],
         painted_extents: vec![None],
-        popup_transforms: vec![None],
-        layer_scales: vec![None],
+        paint_traits: vec![super::PaintTraits::default()],
         layer_upgrades: SmallVec::new(),
         #[cfg(feature = "test-support")]
         popup_scale_baking: false,
@@ -90,7 +89,6 @@ pub(crate) fn new() -> NodeTree {
         moved_nodes: DirtySet::new(),
         interaction_subscribers: ahash::HashMap::default(),
         interaction_subscription: vec![crate::interaction::InteractionSubscription::EMPTY],
-        animated_paint: vec![super::animation::AnimatedPaint::default()],
         scroll_containers: Vec::new(),
         virtual_containers: Vec::new(),
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
@@ -111,7 +109,6 @@ pub(crate) fn new() -> NodeTree {
         permutation_marks: Vec::new(),
         permutation_epoch: 0,
         scroll_slot_of: vec![0],
-        cache_modes: vec![crate::node::cache::CacheMode::None],
         cache_invalidations: 0,
         structure_epoch: 0,
         painted_structure_epoch: 0,
@@ -363,11 +360,9 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.chunk_origins.len() < len {
         tree.chunk_origins.resize_with(len, || None);
     }
-    if tree.popup_transforms.len() < len {
-        tree.popup_transforms.resize_with(len, || None);
-    }
-    if tree.layer_scales.len() < len {
-        tree.layer_scales.resize_with(len, || None);
+    if tree.paint_traits.len() < len {
+        tree.paint_traits
+            .resize_with(len, super::PaintTraits::default);
     }
     if tree.subtree_bounds.len() < len {
         tree.subtree_bounds.resize_with(len, LogicalRect::default);
@@ -379,14 +374,8 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
         tree.interaction_subscription
             .resize(len, crate::interaction::InteractionSubscription::EMPTY);
     }
-    if tree.animated_paint.len() < len {
-        tree.animated_paint
-            .resize_with(len, super::animation::AnimatedPaint::default);
-    }
     if tree.scroll_slot_of.len() < len {
         tree.scroll_slot_of.resize(len, 0);
-        tree.cache_modes
-            .resize(len, crate::node::cache::CacheMode::None);
     }
     if tree.render_slots.len() < len {
         tree.render_slots
@@ -409,7 +398,11 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
 
 fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     super::subscribers::clear_at(tree, index);
-    super::animation::reset_at(tree, index);
+    let released_scale = super::paint_traits::take_layer_scale(tree, index);
+    if let Some(scale) = released_scale {
+        tree.chains.release_translate_at(scale.transform.index());
+    }
+    super::paint_traits::reset_at(tree, index);
     if let Some(slot) = tree.text_slots.get_mut(index) {
         *slot = None;
     }
@@ -424,16 +417,6 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.painted_extents.get_mut(index) {
         *slot = None;
-    }
-    if let Some(slot) = tree.popup_transforms.get_mut(index) {
-        *slot = None;
-    }
-    let released_scale = tree
-        .layer_scales
-        .get_mut(index)
-        .and_then(|slot| slot.take());
-    if let Some(scale) = released_scale {
-        tree.chains.release_translate_at(scale.transform.index());
     }
     if let Some(slot) = tree.paint_scales.get_mut(index) {
         *slot = (1.0, LogicalPoint::ZERO);
@@ -452,9 +435,6 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
         *slot = 0;
-    }
-    if let Some(slot) = tree.cache_modes.get_mut(index) {
-        *slot = crate::node::cache::CacheMode::None;
     }
     if let Some(slot) = tree.render_slots.get_mut(index) {
         let chain = slot.chain;

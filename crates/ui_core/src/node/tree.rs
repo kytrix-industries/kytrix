@@ -1,10 +1,10 @@
-mod animation;
 mod arena;
 mod children;
 mod content;
 mod dirty;
 mod image;
 mod layout;
+mod paint_traits;
 pub mod style;
 mod subscribers;
 #[cfg(test)]
@@ -20,7 +20,7 @@ use std::{fmt, sync::Arc};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-pub(crate) use self::{children::ChildRange, content::ScrollLayerMode};
+pub(crate) use self::{children::ChildRange, content::ScrollLayerMode, paint_traits::PaintTraits};
 use self::{children::ChildrenArena, content::TextSlot, layout::LayoutStats};
 pub(crate) use crate::node::id::NodeSlot;
 #[cfg(test)]
@@ -797,8 +797,7 @@ pub struct NodeTree {
     debug_ids: Vec<Option<SmolStr>>,
     baked_screen_bounds: Vec<Option<LogicalRect>>,
     painted_extents: Vec<Option<PaintedExtent>>,
-    popup_transforms: Vec<Option<PopupTransform>>,
-    layer_scales: Vec<Option<LayerScale>>,
+    paint_traits: Vec<PaintTraits>,
     layer_upgrades: SmallVec<[NodeId; 2]>,
     #[cfg(feature = "test-support")]
     popup_scale_baking: bool,
@@ -820,7 +819,6 @@ pub struct NodeTree {
     moved_nodes: DirtySet,
     interaction_subscribers: ahash::HashMap<InteractionState, SmallVec<[NodeSlot; 4]>>,
     interaction_subscription: Vec<InteractionSubscription>,
-    animated_paint: Vec<animation::AnimatedPaint>,
     scroll_containers: Vec<NodeId>,
     virtual_containers: Vec<NodeId>,
     text_dirty: content::TextDirtyQueue,
@@ -841,7 +839,6 @@ pub struct NodeTree {
     permutation_marks: Vec<u32>,
     permutation_epoch: u32,
     scroll_slot_of: Vec<u32>,
-    cache_modes: Vec<crate::node::cache::CacheMode>,
     cache_invalidations: u32,
     structure_epoch: u32,
     painted_structure_epoch: u32,
@@ -963,28 +960,61 @@ impl NodeTree {
         self.scroll_tile_chains.keys().copied().collect()
     }
     #[must_use]
+    pub(crate) fn paint_traits_at(&self, index: usize) -> &PaintTraits {
+        paint_traits::at(self, index)
+    }
+    pub(crate) fn paint_traits_at_mut(&mut self, index: usize) -> &mut PaintTraits {
+        paint_traits::at_mut(self, index)
+    }
+    #[must_use]
     pub(crate) fn cache_mode(&self, node: NodeId) -> crate::node::cache::CacheMode {
-        self.cache_modes
-            .get(node.index() as usize)
-            .copied()
-            .unwrap_or_default()
+        paint_traits::cache_mode(self, node)
     }
     pub(crate) fn set_cache_mode(
         &mut self,
         node: NodeId,
         mode: crate::node::cache::CacheMode,
     ) -> bool {
-        let index = node.index() as usize;
-        if index >= self.cache_modes.len() {
-            self.cache_modes
-                .resize(index + 1, crate::node::cache::CacheMode::None);
-        }
-        if self.cache_modes[index] == mode {
-            return false;
-        }
-        self.cache_modes[index] = mode;
-        self.force_full_paint = true;
-        true
+        paint_traits::set_cache_mode(self, node, mode)
+    }
+    #[must_use]
+    pub(crate) fn animated_opacity_at(&self, index: usize) -> f32 {
+        paint_traits::opacity_at(self, index)
+    }
+    #[must_use]
+    pub(crate) fn animated_fill_at(&self, index: usize) -> Option<crate::paint::color::Color> {
+        paint_traits::fill_at(self, index)
+    }
+    pub(crate) fn set_animated_opacity(&mut self, node: NodeId, opacity: f32) {
+        paint_traits::set_opacity(self, node, opacity);
+    }
+    pub(crate) fn set_animated_fill(
+        &mut self,
+        node: NodeId,
+        fill: Option<crate::paint::color::Color>,
+    ) {
+        paint_traits::set_fill(self, node, fill);
+    }
+    #[must_use]
+    pub(crate) fn animated_translate_at(&self, index: usize) -> LogicalPoint {
+        paint_traits::translate_at(self, index)
+    }
+    pub(crate) fn set_animated_translate(&mut self, node: NodeId, translate: LogicalPoint) -> bool {
+        paint_traits::set_translate(self, node, translate)
+    }
+    #[must_use]
+    pub(crate) fn animated_scale_at(&self, index: usize) -> Vec2 {
+        paint_traits::scale_at(self, index)
+    }
+    pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: Vec2) -> bool {
+        paint_traits::set_scale(self, node, scale)
+    }
+    #[must_use]
+    pub(crate) fn layer_scale(&self, node: NodeId) -> Option<LayerScale> {
+        paint_traits::layer_scale(self, node)
+    }
+    pub(crate) fn set_layer_scale(&mut self, node: NodeId, value: Option<LayerScale>) {
+        paint_traits::set_layer_scale(self, node, value);
     }
     pub(crate) fn subtree_has_scrolling_chunk(&self, node: NodeId) -> bool {
         let mut found = false;
@@ -1124,57 +1154,11 @@ impl NodeTree {
         subscribers::total_subscribers(self)
     }
     #[must_use]
-    pub(crate) fn animated_opacity_at(&self, index: usize) -> f32 {
-        animation::opacity_at(self, index)
-    }
-    #[must_use]
-    pub(crate) fn animated_fill_at(&self, index: usize) -> Option<crate::paint::color::Color> {
-        animation::fill_at(self, index)
-    }
-    pub(crate) fn set_animated_opacity(&mut self, node: NodeId, opacity: f32) {
-        animation::set_opacity(self, node, opacity);
-    }
-    pub(crate) fn set_animated_fill(
-        &mut self,
-        node: NodeId,
-        fill: Option<crate::paint::color::Color>,
-    ) {
-        animation::set_fill(self, node, fill);
-    }
-    #[must_use]
-    pub(crate) fn animated_translate_at(&self, index: usize) -> LogicalPoint {
-        animation::translate_at(self, index)
-    }
-    pub(crate) fn set_animated_translate(&mut self, node: NodeId, translate: LogicalPoint) -> bool {
-        animation::set_translate(self, node, translate)
-    }
-    #[must_use]
-    pub(crate) fn animated_scale_at(&self, index: usize) -> Vec2 {
-        animation::scale_at(self, index)
-    }
-    pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: Vec2) -> bool {
-        animation::set_scale(self, node, scale)
-    }
-    #[must_use]
-    pub(crate) fn layer_scale(&self, node: NodeId) -> Option<LayerScale> {
-        self.layer_scales
-            .get(node.index() as usize)
-            .copied()
-            .flatten()
-    }
-    #[must_use]
     pub(crate) fn composite_eligible(&self, node: NodeId) -> bool {
         !self.children(node).is_empty()
             && self.get(node).is_ok_and(|target| {
                 !matches!(target.kind(), NodeKind::Canvas(_) | NodeKind::Geometry(_))
             })
-    }
-    pub(crate) fn set_layer_scale(&mut self, node: NodeId, value: Option<LayerScale>) {
-        let index = node.index() as usize;
-        if self.layer_scales.len() <= index {
-            self.layer_scales.resize_with(index + 1, || None);
-        }
-        self.layer_scales[index] = value;
     }
     pub(crate) fn request_layer_upgrade(&mut self, node: NodeId) {
         if !self.layer_upgrades.contains(&node) {
@@ -2376,10 +2360,6 @@ impl NodeTree {
     pub(crate) fn popup_transform(&self, node: NodeId) -> Option<PopupTransform> {
         content::popup_transform(self, node)
     }
-    #[must_use]
-    pub(crate) fn popup_transform_slot(&self, slot: NodeSlot) -> Option<PopupTransform> {
-        content::popup_transform_slot(self, slot)
-    }
     pub(crate) fn set_popup_transform(&mut self, node: NodeId, transform: Option<PopupTransform>) {
         content::set_popup_transform(self, node, transform)
     }
@@ -2411,6 +2391,7 @@ impl NodeTree {
     pub(crate) fn paint_state(
         &self,
         slot: NodeSlot,
+        animated_opacity: f32,
         screen_offset: LogicalPoint,
         bake_offset: LogicalPoint,
         inherited_opacity: f32,
@@ -2419,6 +2400,7 @@ impl NodeTree {
         content::paint_state(
             self,
             slot,
+            animated_opacity,
             screen_offset,
             bake_offset,
             inherited_opacity,

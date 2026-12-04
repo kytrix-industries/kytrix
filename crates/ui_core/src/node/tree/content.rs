@@ -1642,10 +1642,7 @@ pub(crate) fn popup_transform_slot(
     tree: &NodeTree,
     slot: NodeSlot,
 ) -> Option<super::PopupTransform> {
-    tree.popup_transforms
-        .get(slot.index() as usize)
-        .copied()
-        .flatten()
+    tree.paint_traits_at(slot.index() as usize).popup()
 }
 
 pub(crate) fn set_popup_transform(
@@ -1658,10 +1655,7 @@ pub(crate) fn set_popup_transform(
         return;
     }
     let index = node.index() as usize;
-    if tree.popup_transforms.len() <= index {
-        tree.popup_transforms.resize_with(index + 1, || None);
-    }
-    tree.popup_transforms[index] = transform;
+    tree.paint_traits_at_mut(index).set_popup(transform);
     let repaint = match (previous, transform) {
         (Some(previous), Some(next)) => {
             previous.offset != next.offset
@@ -1778,6 +1772,7 @@ pub(crate) fn set_popup_pointer_transparent(tree: &mut NodeTree, node: NodeId, t
 pub(crate) fn paint_state(
     tree: &NodeTree,
     slot: NodeSlot,
+    animated_opacity: f32,
     screen_offset: LogicalPoint,
     bake_offset: LogicalPoint,
     inherited_opacity: f32,
@@ -1812,7 +1807,7 @@ pub(crate) fn paint_state(
         Some(value) => value.clamp(0.0, 1.0),
         None => 1.0,
     };
-    let animated_alpha = super::animation::opacity_at(tree, index);
+    let animated_alpha = animated_opacity;
     let opacity = inherited_opacity * style_alpha * animated_alpha;
     let alpha_local = (style_alpha * animated_alpha).clamp(0.0, 1.0);
     let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
@@ -1869,12 +1864,9 @@ pub(crate) fn local_alpha(tree: &NodeTree, node: NodeId) -> Option<f32> {
         Some(value) => value.clamp(0.0, 1.0),
         None => 1.0,
     };
-    let animated = super::animation::opacity_at(tree, node.index() as usize);
+    let animated = tree.animated_opacity_at(node.index() as usize);
     let popup = tree
-        .popup_transforms
-        .get(node.index() as usize)
-        .copied()
-        .flatten()
+        .popup_transform(node)
         .map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
     Some(((style_alpha * animated).clamp(0.0, 1.0) * popup).clamp(0.0, 1.0))
 }

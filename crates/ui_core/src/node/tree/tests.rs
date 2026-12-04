@@ -370,7 +370,7 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         "槽位反查表必须全部回到空订阅"
     );
     assert!(
-        (0..tree.animated_paint.len()).all(|index| super::animation::is_default_at(&tree, index)),
+        (0..tree.paint_traits.len()).all(|index| tree.paint_traits_at(index).is_default()),
         "动画覆盖侧表必须全部回到默认值"
     );
     let sparse_entries = tree.text_slots.iter().flatten().count()
@@ -378,7 +378,11 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         + tree.debug_ids.iter().flatten().count()
         + tree.baked_screen_bounds.iter().flatten().count()
         + tree.painted_extents.iter().flatten().count()
-        + tree.popup_transforms.iter().flatten().count()
+        + tree
+            .paint_traits
+            .iter()
+            .filter(|traits| traits.popup().is_some())
+            .count()
         + tree.a11y_slots.iter().flatten().count();
     assert_eq!(sparse_entries, 0, "所有稀疏侧表在全部释放后必须归零");
     assert_eq!(
@@ -429,7 +433,7 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         ("debug_ids", tree.debug_ids.capacity()),
         ("baked_screen_bounds", tree.baked_screen_bounds.capacity()),
         ("painted_extents", tree.painted_extents.capacity()),
-        ("popup_transforms", tree.popup_transforms.capacity()),
+        ("paint_traits", tree.paint_traits.capacity()),
         ("a11y_slots", tree.a11y_slots.capacity()),
         ("subtree_bounds", tree.subtree_bounds.capacity()),
         ("paint_scales", tree.paint_scales.capacity()),
@@ -1554,6 +1558,7 @@ fn paint_state_reports_the_node_clip_in_screen_space() {
     let state = |node: NodeId| {
         tree.paint_state(
             node.into(),
+            1.0,
             screen_offset,
             LogicalPoint::ZERO,
             1.0,
@@ -2015,6 +2020,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
     let state = tree
         .paint_state(
             node.into(),
+            1.0,
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
             1.0,
@@ -2025,6 +2031,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
     let state = tree
         .paint_state(
             node.into(),
+            1.0,
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
             1.0,
@@ -2038,6 +2045,7 @@ fn the_paint_reuse_key_includes_the_scale_pivot() {
     let state = tree
         .paint_state(
             node.into(),
+            1.0,
             LogicalPoint::ZERO,
             LogicalPoint::ZERO,
             1.0,
@@ -2053,6 +2061,15 @@ fn child_range_costs_eight_bytes_per_node() {
         size_of::<super::children::ChildRange>(),
         8,
         "ChildRange = start/len 两个 u32；capacity 在 children arena 段头"
+    );
+}
+
+#[test]
+fn paint_traits_costs_sixteen_bytes_per_node() {
+    assert_eq!(
+        size_of::<super::PaintTraits>(),
+        16,
+        "PaintTraits = flags/opacity/稀疏负载指针；每节点 16 B"
     );
 }
 

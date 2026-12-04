@@ -14,7 +14,9 @@ use crate::{
     node::{
         id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
-        tree::{BakedGeometryChunk, NodeKind, NodeTree, PopupTransform, ScrollLayerMode},
+        tree::{
+            BakedGeometryChunk, NodeKind, NodeTree, PaintTraits, PopupTransform, ScrollLayerMode,
+        },
     },
     paint::{
         color::Color,
@@ -923,30 +925,19 @@ struct NodeVisual {
     layer_scale: Option<crate::node::tree::LayerScale>,
 }
 
-fn node_visual(
-    context: &PaintContext<'_>,
-    node: NodeId,
-    transform: Option<PopupTransform>,
-) -> Option<NodeVisual> {
-    let cache = context.tree.cache_mode(node).is_bitmap();
-    let animated_scale = context.tree.animated_scale_at(node.index() as usize);
-    let animated_translate = context.tree.animated_translate_at(node.index() as usize);
-    let animated = animated_scale != Vec2::ONE || animated_translate != LogicalPoint::ZERO;
-    let layer_scale = context.tree.layer_scale(node);
-    if !cache
-        && !animated
-        && layer_scale.is_none()
+fn node_visual(traits: &PaintTraits, transform: Option<PopupTransform>) -> Option<NodeVisual> {
+    if traits.flags() & PaintTraits::VISUAL == 0
         && transform
             .is_none_or(|transform| transform.paint_scale() == 1.0 && transform.opacity >= 1.0)
     {
         return None;
     }
     Some(NodeVisual {
-        cache,
-        animated_scale,
-        animated_translate,
-        animated,
-        layer_scale,
+        cache: traits.cache_bitmap(),
+        animated_scale: traits.animated_scale(),
+        animated_translate: traits.animated_translate(),
+        animated: traits.flags() & (PaintTraits::ANIM_SCALE | PaintTraits::ANIM_TRANSLATE) != 0,
+        layer_scale: traits.layer_scale(),
     })
 }
 
@@ -1131,7 +1122,14 @@ fn paint_node_emit(
     input: NodePaintInput,
 ) -> Result<Option<NodePaintOutput>, EngineError> {
     context.visited += 1;
-    let transform = context.tree.popup_transform_slot(slot);
+    let traits = context.tree.paint_traits_at(slot.index() as usize);
+    let transform = traits.popup();
+    let animated_opacity = traits.animated_opacity();
+    let visual = if traits.flags() == 0 {
+        None
+    } else {
+        node_visual(traits, transform)
+    };
     let (total, inherited_opacity) =
         transform.map_or((input.total, input.inherited_opacity), |transform| {
             (
@@ -1151,6 +1149,7 @@ fn paint_node_emit(
         .or(input.inherited_scale);
     let Some(state) = context.tree.paint_state(
         slot,
+        animated_opacity,
         total,
         offset_between(total, input.slot_offset),
         inherited_opacity,
@@ -1160,21 +1159,19 @@ fn paint_node_emit(
     ) else {
         return Ok(None);
     };
+    let node = context.tree.id_of_slot(slot);
     if state.display_none {
-        let node = context.tree.id_of_slot(slot);
         hide_subtree(context, node, clip, total);
         return Ok(None);
     }
     let hidden = state.visible.map_or(parent_hidden, |visible| !visible);
     if hidden {
-        let node = context.tree.id_of_slot(slot);
         if !context.tree.subtree_visible_override(node) {
             hide_subtree(context, node, clip, total);
             return Ok(None);
         }
         hide_node_content(context, node, clip, total);
     }
-    let node = context.tree.id_of_slot(slot);
     let scroll_layer = state
         .scroll
         .filter(|_| context.mode.is_full() && !hidden && popup_scale.is_none())
@@ -1293,7 +1290,6 @@ fn paint_node_emit(
         .map_or(ChainId::NONE, |slot| slot.chain);
     let plain_eligible =
         state.opacity == 1.0 && previous_chain == ChainId::NONE && input.chain == ChainId::NONE;
-    let visual = node_visual(context, node, transform);
     let (chain, effect, palette, in_layer, alpha, popup_bake, group, composite) =
         if plain_eligible && visual.is_none() {
             (
@@ -1377,7 +1373,6 @@ fn paint_node_emit(
             clear_palette_ancestors(context, effect);
         }
         if let Some(geometry) = state.geometry {
-            let node = context.tree.id_of_slot(slot);
             if reusable && !context.group_stack.is_empty() {
                 note_reusable_chunk_ops(context, node, total);
             }
@@ -1387,7 +1382,6 @@ fn paint_node_emit(
             )?;
         } else if reusable {
             if !context.group_stack.is_empty() {
-                let node = context.tree.id_of_slot(slot);
                 note_reusable_chunk_ops(context, node, total);
             }
             if let Some(head) = state.chunk_head {
@@ -1410,7 +1404,6 @@ fn paint_node_emit(
                         .chunk_origin_at(slot.index() as usize)
                         .is_some()
                     {
-                        let node = context.tree.id_of_slot(slot);
                         sync_chunk_translate(
                             context,
                             node,
@@ -1425,7 +1418,6 @@ fn paint_node_emit(
                 }
             }
             if visual.is_some_and(|v| v.layer_scale.is_some()) {
-                let node = context.tree.id_of_slot(slot);
                 let damage = context
                     .tree
                     .get(node)
@@ -1439,7 +1431,6 @@ fn paint_node_emit(
             }
             #[cfg(feature = "test-support")]
             if let Some(chunk) = state.chunk_head {
-                let node = context.tree.id_of_slot(slot);
                 let primitives = context
                     .tree
                     .chunks
@@ -1453,7 +1444,6 @@ fn paint_node_emit(
                 });
             }
         } else {
-            let node = context.tree.id_of_slot(slot);
             context.emitted += 1;
             rebuild_chunk(
                 context,
@@ -1488,7 +1478,6 @@ fn paint_node_emit(
         input.slot_offset
     };
     if let Some(own) = state.scroll {
-        let node = context.tree.id_of_slot(slot);
         let viewport = clip.covering.unwrap_or_else(|| {
             state.clip.map_or_else(
                 || DeviceRect::new(dp(0), dp(0), dp(0), dp(0)),
@@ -1658,7 +1647,10 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
     let mut display_none = false;
     let mut owned_chain: Option<ChainId> = None;
     for current in chain.iter().rev().copied() {
-        let transform = context.tree.popup_transform(current);
+        let traits = context.tree.paint_traits_at(current.index() as usize);
+        let transform = traits.popup();
+        let animated_opacity = traits.animated_opacity();
+        let cache = traits.cache_bitmap();
         let (total, opacity) = transform.map_or((input.total, input.inherited_opacity), |t| {
             (
                 LogicalPoint::new(input.total.x - t.offset.x, input.total.y - t.offset.y),
@@ -1674,6 +1666,7 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
             .or(input.inherited_scale);
         let Some(state) = context.tree.paint_state(
             current.into(),
+            animated_opacity,
             total,
             offset_between(total, input.slot_offset),
             opacity,
@@ -1693,7 +1686,6 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
         let palette_candidate = !input.in_layer && !state.needs_screen_bake;
-        let cache = context.tree.cache_mode(current).is_bitmap();
         let chunk_chain = resolve_chain(
             context,
             current,
