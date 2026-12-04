@@ -32,6 +32,7 @@ use crate::{
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
+        damage::MAX_DAMAGE_RECTS,
         frame::{FramePayload, FrameSlot},
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
@@ -692,6 +693,30 @@ pub(super) fn record(
                     recorder.layer_alpha_table,
                     recorder.layer_transform_table,
                 );
+                let mut rects = [RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                }; MAX_DAMAGE_RECTS];
+                for (slot, rect) in rects.iter_mut().zip(damage.as_slice()) {
+                    *slot = RECT {
+                        left: rect.x0.value(),
+                        top: rect.y0.value(),
+                        right: rect.x1.value(),
+                        bottom: rect.y1.value(),
+                    };
+                }
+                let rects = &rects[..damage.as_slice().len()];
+                if !rects.is_empty() {
+                    unsafe {
+                        list.ClearRenderTargetView(
+                            recorder.persist.rtv,
+                            &recorder.clear_color,
+                            Some(rects),
+                        )
+                    };
+                }
                 let bounds_reliable = payload.bounds_reliable();
                 if bounds_reliable {
                     recorder
@@ -699,14 +724,8 @@ pub(super) fn record(
                         .build(payload.ops(), &damage, payload.scroll());
                 }
                 let buckets = bounds_reliable.then_some(&*recorder.buckets);
-                for rect in damage.as_slice() {
-                    let scissor = RECT {
-                        left: rect.x0.value(),
-                        top: rect.y0.value(),
-                        right: rect.x1.value(),
-                        bottom: rect.y1.value(),
-                    };
-                    unsafe { list.RSSetScissorRects(&[scissor]) };
+                for scissor in rects {
+                    unsafe { list.RSSetScissorRects(&[*scissor]) };
                     draw_calls = draw_calls.saturating_add(draw_scene_pass(
                         list,
                         recorder.pipeline,
@@ -715,7 +734,7 @@ pub(super) fn record(
                         layers,
                         layer_plan.as_ref(),
                         layer_pass,
-                        scissor,
+                        *scissor,
                         buckets,
                         recorder.geometry,
                         payload,

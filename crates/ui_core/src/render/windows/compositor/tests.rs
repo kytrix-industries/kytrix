@@ -6255,3 +6255,286 @@ fn gpu_spring_layer_transform_matches_the_cpu_authority() {
         }
     }
 }
+
+fn submit_plan(
+    renderer: &mut GpuRenderer,
+    buffer: &crate::paint::instance::InstanceBuffer,
+    frame: u32,
+    plan: &mut FramePlan,
+) {
+    let mut timings = FrameTimings::new();
+    renderer
+        .submit_buffer(FrameIndex::from_raw(frame), buffer, plan, &mut timings)
+        .expect("submit");
+}
+
+#[test]
+fn incremental_frames_clear_the_damage_to_the_background() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let size = (64, 64);
+    renderer.set_background_color([0.0, 0.0, 1.0, 1.0]);
+    let mut scene = ChunkStore::empty();
+    let chunk = scene.new_chunk();
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(8.0), px(8.0), px(32.0), px(32.0)),
+            Color::srgb(1.0, 0.0, 0.0, 1.0),
+        )
+    ));
+    assert!(scene.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(44.0), px(44.0), px(8.0), px(8.0)),
+            Color::srgb(0.0, 1.0, 0.0, 1.0),
+        )
+    ));
+    scene.set_order(&[chunk]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut first = full_plan(size);
+    submit_plan(&mut renderer, buffer, 1, &mut first);
+
+    let empty = ChunkStore::empty();
+    let mut empty_encoder = InstanceEncoder::new();
+    let empty_buffer = empty_encoder
+        .encode(
+            &empty,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let damage = [DeviceRect::new(dp(8), dp(8), dp(40), dp(40))];
+    let mut second = partial_plan(&damage, size);
+    submit_plan(&mut renderer, empty_buffer, 2, &mut second);
+
+    let image = renderer.readback().expect("readback");
+    assert_eq!(
+        pixel(&image, 64, 24, 24),
+        [0, 0, 255, 255],
+        "damage 内本帧不再绘制的内容必须回到背景色，不能残留上一帧"
+    );
+    assert_eq!(
+        pixel(&image, 64, 48, 48),
+        [0, 255, 0, 255],
+        "damage 外的旧内容必须原样保留"
+    );
+}
+
+#[test]
+fn incremental_frames_clear_transparent_damage_to_zero_alpha() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let size = (64, 64);
+    renderer.set_background_color([0.0, 0.0, 0.0, 0.0]);
+    let scene = one_chunk_scene(quad(
+        LogicalRect::new(px(8.0), px(8.0), px(32.0), px(32.0)),
+        Color::srgb(1.0, 0.0, 0.0, 1.0),
+    ));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut first = full_plan(size);
+    submit_plan(&mut renderer, buffer, 1, &mut first);
+
+    let empty = ChunkStore::empty();
+    let mut empty_encoder = InstanceEncoder::new();
+    let empty_buffer = empty_encoder
+        .encode(
+            &empty,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let damage = [DeviceRect::new(dp(8), dp(8), dp(40), dp(40))];
+    let mut second = partial_plan(&damage, size);
+    submit_plan(&mut renderer, empty_buffer, 2, &mut second);
+
+    let image = renderer.readback().expect("readback");
+    assert_eq!(
+        pixel(&image, 64, 24, 24),
+        [0, 0, 0, 0],
+        "透明背景下 damage 内必须清回 alpha=0，不能残留上一帧的不透明像素"
+    );
+}
+
+fn moving_rounded_quad_scene(offset: i32) -> ChunkStore {
+    one_chunk_scene(Primitive::Quad(Quad {
+        bounds: LogicalRect::new(px(8.0 + offset as f32), px(24.0), px(20.0), px(20.0)),
+        corner_radius: [px(8.0); 4],
+        paint: QuadPaint::Solid {
+            fill: Color::srgb(1.0, 0.0, 0.0, 1.0),
+            border: None,
+        },
+    }))
+}
+
+#[test]
+fn thirty_incremental_frames_of_a_moving_aa_quad_match_a_full_reference() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let Some(mut reference) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let background = [0.0, 0.0, 1.0, 1.0];
+    renderer.set_background_color(background);
+    reference.set_background_color(background);
+    let size = (64, 64);
+    for step in 0..=30i32 {
+        let scene = moving_rounded_quad_scene(step);
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &scene,
+                DevicePixelRatio::ONE,
+                resolver(),
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode");
+        if step == 0 {
+            let mut plan = full_plan(size);
+            submit_plan(&mut renderer, buffer, 1, &mut plan);
+        } else {
+            let old = DeviceRect::new(dp(8 + step - 1), dp(24), dp(28 + step - 1), dp(44));
+            let new = DeviceRect::new(dp(8 + step), dp(24), dp(28 + step), dp(44));
+            let union = old.union(new);
+            let damage = [DeviceRect::new(
+                union.x0 - dp(2),
+                union.y0 - dp(2),
+                union.x1 + dp(2),
+                union.y1 + dp(2),
+            )];
+            let mut plan = partial_plan(&damage, size);
+            submit_plan(&mut renderer, buffer, step as u32 + 1, &mut plan);
+        }
+    }
+    let final_scene = moving_rounded_quad_scene(30);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &final_scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut plan = full_plan(size);
+    submit_plan(&mut reference, buffer, 1, &mut plan);
+    let incremental = renderer.readback().expect("incremental readback");
+    let full = reference.readback().expect("reference readback");
+    assert_eq!(
+        incremental.rgba8, full.rgba8,
+        "连续 30 帧增量绘制后的像素必须与同场景一次全量绘制逐字节一致（AA 边缘不得累积、旧位置不得拖影）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_transparent_window_heals_removed_pixels_with_an_incremental_clear() {
+    use crate::{
+        node::builder::NodeBuilder,
+        paint::style::PaintSpec,
+        test_support::{
+            app::TestApp,
+            pixels::{PersistentPixels, PixelFrame, compare_pixels, pixel as harness_pixel},
+            snapshot::gpu_guard,
+        },
+    };
+
+    let _guard = gpu_guard();
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let root = app.app().window(window).expect("窗口").tree().root();
+    let bounds = LogicalRect::new(px(40.0), px(40.0), px(40.0), px(40.0));
+    let node = {
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        NodeBuilder::boxed()
+            .layout_override(bounds)
+            .paint(PaintSpec {
+                background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+                ..PaintSpec::default()
+            })
+            .build(tree, root)
+            .expect("节点")
+    };
+    let first = app.drain().expect("帧").clone();
+    let mut pixels = PersistentPixels::new(app.app(), window).expect("持久目标");
+    let full = pixels
+        .present_record(app.app(), window, &first)
+        .expect("首帧");
+    let PixelFrame::Full(image) = full else {
+        panic!("首次持久帧必须整帧")
+    };
+    let device = app
+        .app()
+        .window(window)
+        .expect("窗口")
+        .device_pixel_ratio()
+        .to_covering_device_rect(bounds);
+    let center = (
+        ((device.x0.value() + device.x1.value()) / 2) as u32,
+        ((device.y0.value() + device.y1.value()) / 2) as u32,
+    );
+    assert_eq!(
+        harness_pixel(&image, center.0, center.1),
+        [0, 0, 255, 255],
+        "蓝块必须画进持久目标"
+    );
+
+    app.app_mut()
+        .window_mut(window)
+        .expect("窗口")
+        .tree_mut()
+        .remove(node)
+        .expect("移除节点");
+    let removed = app.drain().expect("帧").clone();
+    assert!(!removed.damage_full, "移除单节点不得整帧");
+    let healed = pixels
+        .present_record(app.app(), window, &removed)
+        .expect("增量帧");
+    assert!(
+        matches!(healed, PixelFrame::Incremental { .. }),
+        "移除后的重放必须走增量通路"
+    );
+    let PixelFrame::Incremental {
+        pixels: healed_pixels,
+        ..
+    } = healed
+    else {
+        unreachable!("已断言增量帧")
+    };
+    let diff = compare_pixels(&app.read_pixels().expect("整帧基线"), &healed_pixels, &[]);
+    assert!(
+        diff.span <= 1,
+        "增量结果必须与整帧基线一致：span={} at {:?}",
+        diff.span,
+        diff.at
+    );
+    assert_eq!(
+        harness_pixel(&healed_pixels, center.0, center.1),
+        [0, 0, 0, 0],
+        "旧位置必须清成透明背景，不能残留蓝块"
+    );
+}

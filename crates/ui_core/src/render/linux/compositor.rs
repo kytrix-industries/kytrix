@@ -42,6 +42,7 @@ use crate::{
         batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan, clamped_copy_metrics},
+        damage::MAX_DAMAGE_RECTS,
         frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
@@ -1535,6 +1536,10 @@ impl GpuRenderer {
             },
         };
         let clears = [clear];
+        let incremental = match frame.plan() {
+            Plan::Partial(damage) if !full => Some(damage.clamped(extent.width, extent.height)),
+            _ => None,
+        };
         let framebuffer = self.persist.framebuffer(full);
         let root = root_uniform(extent, self.scale);
         unsafe {
@@ -1585,6 +1590,44 @@ impl GpuRenderer {
             );
         }
 
+        if let Some(damage) = incremental.as_ref().filter(|damage| !damage.is_empty()) {
+            let mut rects = [vk::ClearRect::default(); MAX_DAMAGE_RECTS];
+            for (slot, rect) in rects.iter_mut().zip(damage.as_slice()) {
+                *slot = vk::ClearRect {
+                    rect: scissor_rect([
+                        rect.x0.value(),
+                        rect.y0.value(),
+                        rect.x1.value(),
+                        rect.y1.value(),
+                    ]),
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+            }
+            let attachment = [vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: clear,
+            }];
+            unsafe {
+                shared.raw().cmd_set_scissor(
+                    command,
+                    0,
+                    &[scissor_rect([
+                        0,
+                        0,
+                        extent.width as i32,
+                        extent.height as i32,
+                    ])],
+                );
+                shared.raw().cmd_clear_attachments(
+                    command,
+                    &attachment,
+                    &rects[..damage.as_slice().len()],
+                );
+            }
+        }
+
         let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
         match full {
             true => {
@@ -1615,9 +1658,8 @@ impl GpuRenderer {
                 )?;
             }
             false => {
-                if let Plan::Partial(damage) = frame.plan() {
-                    let clamped = damage.clamped(extent.width, extent.height);
-                    for rect in clamped.as_slice() {
+                if let Some(damage) = incremental {
+                    for rect in damage.as_slice() {
                         let scissor = [
                             rect.x0.value(),
                             rect.y0.value(),
@@ -3880,5 +3922,134 @@ mod tests {
         for thread in threads {
             thread.join().expect("concurrent gpu thread must not panic");
         }
+    }
+
+    fn readback_pixel(image: &super::ReadbackImage, x: u32, y: u32) -> [u8; 4] {
+        let index = ((y * image.width + x) * 4) as usize;
+        [
+            image.rgba8[index],
+            image.rgba8[index + 1],
+            image.rgba8[index + 2],
+            image.rgba8[index + 3],
+        ]
+    }
+
+    fn red_quad_and_sentinel_payload() -> FramePayload {
+        use crate::paint::{
+            color::{Color, ColorResolver},
+            instance::InstanceEncoder,
+            primitive::{Primitive, Quad, QuadPaint},
+            scene::ChunkStore,
+        };
+
+        fn quad(bounds: crate::math::LogicalRect, fill: Color) -> Primitive {
+            Primitive::Quad(Quad {
+                bounds,
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid { fill, border: None },
+            })
+        }
+
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(
+            chunk,
+            quad(
+                crate::math::LogicalRect::new(px(8.0), px(8.0), px(32.0), px(32.0)),
+                Color::srgb(1.0, 0.0, 0.0, 1.0),
+            ),
+        ));
+        assert!(scene.push(
+            chunk,
+            quad(
+                crate::math::LogicalRect::new(px(44.0), px(44.0), px(8.0), px(8.0)),
+                Color::srgb(0.0, 1.0, 0.0, 1.0),
+            ),
+        ));
+        scene.set_order(&[chunk]);
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &scene,
+                crate::math::DevicePixelRatio::ONE,
+                ColorResolver,
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode");
+        FramePayload::full(buffer, Vec::new(), Vec::new())
+    }
+
+    fn remove_quad_frame(
+        renderer: &mut GpuRenderer,
+        index: u32,
+        clear: [f32; 4],
+        damage: DeviceRect,
+    ) {
+        renderer.set_clear_color(clear);
+        let mut timings = FrameTimings::new();
+        let mut full = FramePlan::new(Plan::Full, true);
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(index),
+                &red_quad_and_sentinel_payload(),
+                &mut full,
+                &mut timings,
+            )
+            .expect("full frame");
+        let mut partial = FramePlan::new(Plan::Partial(rects(&[damage])), false);
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(index + 1),
+                &FramePayload::empty(),
+                &mut partial,
+                &mut timings,
+            )
+            .expect("incremental frame");
+    }
+
+    #[test]
+    fn incremental_frames_clear_the_damage_to_the_clear_color() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((64, 64)).expect("offscreen renderer");
+        remove_quad_frame(
+            &mut renderer,
+            1,
+            [0.0, 0.0, 1.0, 1.0],
+            DeviceRect::new(dp(8), dp(8), dp(40), dp(40)),
+        );
+        let image = renderer.readback().expect("readback");
+        assert_eq!(
+            readback_pixel(&image, 24, 24),
+            [0, 0, 255, 255],
+            "damage 内本帧不再绘制的内容必须回到 clear color，不能残留上一帧"
+        );
+        assert_eq!(
+            readback_pixel(&image, 48, 48),
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
+    }
+
+    #[test]
+    fn incremental_frames_clear_transparent_damage_to_zero_alpha() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((64, 64)).expect("offscreen renderer");
+        remove_quad_frame(
+            &mut renderer,
+            1,
+            [0.0, 0.0, 0.0, 0.0],
+            DeviceRect::new(dp(8), dp(8), dp(40), dp(40)),
+        );
+        let image = renderer.readback().expect("readback");
+        assert_eq!(
+            readback_pixel(&image, 24, 24),
+            [0, 0, 0, 0],
+            "透明背景下 damage 内必须清回 alpha=0，不能残留上一帧的不透明像素"
+        );
+        assert_eq!(
+            readback_pixel(&image, 48, 48),
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
     }
 }
