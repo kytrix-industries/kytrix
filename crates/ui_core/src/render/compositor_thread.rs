@@ -342,20 +342,6 @@ impl CompositorShared {
         }
     }
 
-    fn wake_ui_thumb_frame(&self) {
-        let waker = self
-            .waker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(Arc::clone);
-        if let Some(waker) = waker {
-            waker.push(crate::platform::dispatcher::UserTask::new(|app| {
-                app.request_frame_hook();
-            }));
-        }
-    }
-
     fn take_resets(&self) -> Vec<WindowId> {
         let mut resets = self.resets.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut *resets).into_iter().collect()
@@ -701,9 +687,6 @@ fn tick_motion(
             let request = FrameRequest::from_header(frame.header, frame.payload);
             shared.publish_frame(window, request);
             shared.note_motion_frame();
-            if composer.wants_thumb_frame() {
-                shared.wake_ui_thumb_frame();
-            }
             let deadline = now + MOTION_FRAME_INTERVAL;
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
             continue;
@@ -731,9 +714,6 @@ fn tick_motion(
         let request = FrameRequest::from_header(frame.header, frame.payload);
         shared.publish_frame(window, request);
         shared.note_motion_frame();
-        if composer.wants_thumb_frame() {
-            shared.wake_ui_thumb_frame();
-        }
         if frame.done {
             composer.set_motion(std::sync::Arc::new(
                 crate::render::motion::MotionTable::default(),

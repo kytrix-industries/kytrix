@@ -48,6 +48,42 @@ pub(crate) struct ComposeStats {
     pub layer_empty_targets: usize,
 }
 
+fn merge_overlapping_damage(damage: &mut crate::render::compositor::DamageRects) {
+    loop {
+        let mut merged = None;
+        {
+            let rects = damage.as_slice();
+            'search: for first in 0..rects.len() {
+                for second in first + 1..rects.len() {
+                    let a = rects[first];
+                    let b = rects[second];
+                    let union = a.union(b);
+                    if union.area() <= a.area().saturating_add(b.area()) {
+                        merged = Some((first, second, union));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let Some((first, second, union)) = merged else {
+            return;
+        };
+        let mut next = crate::render::compositor::DamageRects::new();
+        for (index, rect) in damage.as_slice().iter().enumerate() {
+            if index == first {
+                continue;
+            }
+            let pushed = if index == second {
+                next.push(union)
+            } else {
+                next.push(*rect)
+            };
+            debug_assert!(pushed, "合并不增加矩形数量");
+        }
+        *damage = next;
+    }
+}
+
 fn scroll_frame_plan(damage: &crate::render::compositor::DamageRects, surface: (u32, u32)) -> Plan {
     let width = i32::try_from(surface.0).unwrap_or(i32::MAX);
     let height = i32::try_from(surface.1).unwrap_or(i32::MAX);
@@ -96,7 +132,8 @@ pub(crate) struct WindowComposer {
     layers_snapshot: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     last_header: Option<crate::render::delta::FrameHeader>,
     motion_index: u32,
-    thumb_watch: bool,
+    scroll_thumbs: std::sync::Arc<[crate::render::delta::ScrollThumbOverlay]>,
+    thumb_pads: smallvec::SmallVec<[(u32, [i32; 2]); 4]>,
 }
 
 impl WindowComposer {
@@ -133,12 +170,9 @@ impl WindowComposer {
             layers_snapshot: None,
             last_header: None,
             motion_index: 0,
-            thumb_watch: false,
+            scroll_thumbs: std::sync::Arc::from([]),
+            thumb_pads: smallvec::SmallVec::new(),
         }
-    }
-
-    pub(crate) fn wants_thumb_frame(&self) -> bool {
-        self.thumb_watch && !self.scroll_slides.is_empty()
     }
 
     pub(crate) fn motion_active(&self) -> bool {
@@ -206,6 +240,94 @@ impl WindowComposer {
             .map(|slide| slide.revision)
             .max()
             .unwrap_or(0)
+    }
+
+    fn thumb_palette(
+        &mut self,
+        base: Option<std::sync::Arc<crate::render::chain::Palettes>>,
+        scale: crate::math::DevicePixelRatio,
+    ) -> Option<std::sync::Arc<crate::render::chain::Palettes>> {
+        if self.scroll_thumbs.is_empty() {
+            return base;
+        }
+        let factor = scale.factor();
+        let mut patches: smallvec::SmallVec<[(u32, [f32; 2]); 4]> = smallvec::SmallVec::new();
+        for overlay in self.scroll_thumbs.iter() {
+            let offset = self.scroll.offset(overlay.scroll_slot);
+            let mut translate = overlay.base;
+            let values = [offset.x.value(), offset.y.value()];
+            for (((translate, value), travel), (limit, base_position)) in translate
+                .iter_mut()
+                .zip(values)
+                .zip(overlay.travel)
+                .zip(overlay.limit.into_iter().zip(overlay.position))
+            {
+                if travel <= 0.0 || limit <= 0.0 {
+                    continue;
+                }
+                let position = travel * (value.clamp(0.0, limit) / limit);
+                *translate += position - base_position;
+            }
+            patches.push((
+                overlay.translate_slot,
+                [
+                    (translate[0] * factor).round(),
+                    (translate[1] * factor).round(),
+                ],
+            ));
+        }
+        if patches.is_empty() {
+            return base;
+        }
+        self.motion_epoch = self.motion_epoch.wrapping_add(1).max(1);
+        let epoch = crate::render::motion::MOTION_EPOCH_BASE.wrapping_add(self.motion_epoch);
+        let source = base.or_else(|| self.palette.clone())?;
+        Some(source.with_translate_slots(&patches, epoch))
+    }
+
+    fn refresh_thumb_pads(&mut self, scale: crate::math::DevicePixelRatio) -> bool {
+        let factor = scale.factor();
+        let mut pads: smallvec::SmallVec<[(u32, [i32; 2]); 4]> = smallvec::SmallVec::new();
+        for overlay in self.scroll_thumbs.iter() {
+            let pad = [
+                if overlay.limit[0] > 0.0 {
+                    (overlay.travel[0] * factor).ceil() as i32
+                } else {
+                    0
+                },
+                if overlay.limit[1] > 0.0 {
+                    (overlay.travel[1] * factor).ceil() as i32
+                } else {
+                    0
+                },
+            ];
+            if pad[0] <= 0 && pad[1] <= 0 {
+                continue;
+            }
+            pads.push((overlay.translate_slot.saturating_sub(1), pad));
+        }
+        if pads == self.thumb_pads {
+            return false;
+        }
+        self.thumb_pads = pads;
+        self.encoder.set_translate_pads(&self.thumb_pads);
+        true
+    }
+
+    fn push_thumb_damage(
+        &self,
+        damage: &mut crate::render::compositor::DamageRects,
+        scale: crate::math::DevicePixelRatio,
+    ) {
+        for overlay in self.scroll_thumbs.iter() {
+            let shift = self.scroll.physical_offset(overlay.thumb_scroll, scale);
+            let rect = overlay.damage.translate(crate::math::DevicePoint::new(
+                crate::math::dp(shift[0].round() as i32),
+                crate::math::dp(shift[1].round() as i32),
+            ));
+            let _ = damage.push(rect);
+        }
+        merge_overlapping_damage(damage);
     }
 
     fn motion_palette(
@@ -304,12 +426,16 @@ impl WindowComposer {
         }
         let header = self.last_header?;
         if gpu {
-            let (scrolls, damage) = self.apply_scroll_slides(now);
+            let (scrolls, mut damage) = self.apply_scroll_slides(now);
             let table = std::sync::Arc::clone(&self.motion);
             let generation = table.generation();
             let seq = self.next_motion_seq();
             let time_base = crate::render::motion_gpu::time_base(now, &table);
             let scale = header.scale;
+            if self.refresh_thumb_pads(scale) {
+                self.encoder.rebuild_ops(&self.chunks);
+            }
+            self.push_thumb_damage(&mut damage, scale);
             let layers = self
                 .gpu_motion_layers()
                 .or_else(|| self.layers_snapshot.clone());
@@ -319,7 +445,8 @@ impl WindowComposer {
             self.scroll.viewports_to_payload(scale, &mut scroll_clip);
             let mut payload =
                 FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll, scroll_clip);
-            payload.set_palette(self.palette.clone());
+            let palette = self.thumb_palette(self.palette.clone(), scale);
+            payload.set_palette(palette);
             payload.set_layers(layers);
             payload.set_bounds_reliable(false);
             if !table.is_empty() {
@@ -357,16 +484,21 @@ impl WindowComposer {
         self.cpu_evaluations = self.cpu_evaluations.saturating_add(1);
         let evaluation = self.motion.evaluate(now);
         let motion_done = self.motion.finished_at(now);
-        let (scrolls, damage) = self.apply_scroll_slides(now);
+        let (scrolls, mut damage) = self.apply_scroll_slides(now);
+        let scale = header.scale;
+        if self.refresh_thumb_pads(scale) {
+            self.encoder.rebuild_ops(&self.chunks);
+        }
+        self.push_thumb_damage(&mut damage, scale);
         let done = motion_done
             && self
                 .scroll_slides
                 .iter()
                 .all(|slide| slide.finished_at(now));
         let palette = self.motion_palette(&evaluation);
+        let palette = self.thumb_palette(palette, header.scale);
         let layers = self.motion_layers(&evaluation);
         let bounds_reliable = evaluation.translates.is_empty() && evaluation.scales.is_empty();
-        let scale = header.scale;
         let mut scroll = Vec::new();
         self.scroll.to_payload(scale, &mut scroll);
         let mut scroll_clip = Vec::new();
@@ -442,7 +574,6 @@ impl WindowComposer {
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
-        self.thumb_watch = delta.scroll_thumbs;
         let palette_changed = delta.palette.is_some();
         if let Some(slides) = &delta.scroll_slides {
             self.scroll_slides = std::sync::Arc::clone(slides);
@@ -460,6 +591,10 @@ impl WindowComposer {
         if let Some(motion) = &delta.motion {
             self.motion = std::sync::Arc::clone(motion);
         }
+        if let Some(thumbs) = &delta.scroll_thumbs {
+            self.scroll_thumbs = std::sync::Arc::clone(thumbs);
+        }
+        let thumb_pads_changed = self.refresh_thumb_pads(scale);
         self.motion_index = self.motion_index.max(delta.header.index.get());
         let frame_now = std::time::Instant::now();
         let (motion_evaluation, slide_damage) = if self.motion_active() && !self.gpu_motion {
@@ -532,6 +667,9 @@ impl WindowComposer {
             self.stats.drawn_instances = buffer.len() as u32;
             self.stats.drawn_runs = buffer.run_len() as u32;
             self.stats.drawn_quads = buffer.quad_len() as u32;
+        }
+        if thumb_pads_changed {
+            self.encoder.rebuild_ops(&self.chunks);
         }
         let layers = crate::render::layer::audit(&self.layers, &self.chunks);
         self.stats.layers = layers.layers;

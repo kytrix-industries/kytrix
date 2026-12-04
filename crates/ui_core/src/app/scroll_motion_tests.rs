@@ -40,8 +40,10 @@ const TARGET: f32 = WHEEL_LINES * LINE_HEIGHT;
 #[derive(Default)]
 struct ScrollSink {
     frames: AtomicUsize,
-    palette_frames: AtomicUsize,
     scrolls: Mutex<Vec<(Plan, Vec<[f32; 2]>)>>,
+    thumb_slot: AtomicUsize,
+    thumb_translates: Mutex<Vec<Option<[f32; 2]>>>,
+    archive: Mutex<Option<Vec<FrameRequest>>>,
     full: Mutex<Option<FrameRequest>>,
     latest: Mutex<Option<FrameRequest>>,
     surface: Mutex<Option<((u32, u32), f32)>>,
@@ -52,15 +54,42 @@ impl ScrollSink {
         self.frames.load(Ordering::Acquire)
     }
 
-    fn palette_frames(&self) -> usize {
-        self.palette_frames.load(Ordering::Acquire)
-    }
-
     fn scrolls(&self) -> Vec<(Plan, Vec<[f32; 2]>)> {
         self.scrolls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn watch_thumb(&self, slot: u32) {
+        self.thumb_slot.store(slot as usize, Ordering::Release);
+        self.thumb_translates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.scrolls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn thumb_translates(&self) -> Vec<Option<[f32; 2]>> {
+        self.thumb_translates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn start_archive(&self) {
+        *self.archive.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+    }
+
+    fn take_archive(&self) -> Vec<FrameRequest> {
+        self.archive
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
     }
 
     fn take_full(&self) -> Option<FrameRequest> {
@@ -91,17 +120,36 @@ impl FrameSink for ScrollSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((request.plan, request.payload.scroll().to_vec()));
+        let watched = self.thumb_slot.load(Ordering::Acquire) as u32;
+        let translate = (watched != 0)
+            .then(|| {
+                request
+                    .payload
+                    .palette()
+                    .map(|palette| palette.slot_translate(watched))
+            })
+            .flatten();
+        if watched != 0 {
+            self.thumb_translates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(translate);
+        }
+
         *self.surface.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((request.surface, request.scale));
-        if request.payload.palette().is_some() {
-            self.palette_frames.fetch_add(1, Ordering::AcqRel);
+        self.frames.fetch_add(1, Ordering::AcqRel);
+        let mut archive = self.archive.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(list) = archive.as_mut() {
+            list.push(request);
+            return true;
         }
+        drop(archive);
         if request.payload.chunks().is_empty() {
             *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
         } else {
             *self.full.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
         }
-        self.frames.fetch_add(1, Ordering::AcqRel);
         true
     }
 
@@ -1794,10 +1842,6 @@ fn sink_progress(window: WindowId, slot: u32) -> bool {
 const THUMB_WIDTH: f32 = 8.0;
 const THUMB_HEIGHT: f32 = 20.0;
 
-fn thumb_rect_for(offset: f32) -> LogicalRect {
-    LogicalRect::new(px(0.0), px(offset * 0.5), px(THUMB_WIDTH), px(THUMB_HEIGHT))
-}
-
 fn mount_scroller_with_thumb(app: &mut TestApp) -> (NodeId, ScrollHandle, NodeId) {
     let (container, handle, _rows) = mount_scroller(app);
     let thumb = mount_thumb(app, container);
@@ -1810,7 +1854,7 @@ fn mount_scroller_with_thumb(app: &mut TestApp) -> (NodeId, ScrollHandle, NodeId
 fn mount_thumb(app: &mut TestApp, container: NodeId) -> NodeId {
     let window = app.window_id();
     let thumb = NodeBuilder::boxed()
-        .layout_override(thumb_rect_for(0.0))
+        .layout_override(authority_thumb_rect(0.0))
         .paint(PaintSpec {
             background: Color::WHITE,
             ..PaintSpec::default()
@@ -1838,13 +1882,680 @@ fn thumb_layout(app: &TestApp, thumb: NodeId) -> LogicalRect {
         .rect
 }
 
-fn install_thumb_sync(app: &mut TestApp, thumbs: Vec<(ScrollHandle, NodeId)>) {
+#[test]
+fn the_thumb_overlay_tracks_the_compositor_offset_without_any_ui_frame() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    let (container, _handle, thumb) = mount_scroller_with_thumb(&mut app);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, container);
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    let (base, position) = thumb_overlay_anchor(&app, thumb);
+    let factor = app.app().window(window).expect("window").scale().factor();
+    sink.watch_thumb(thumb_slot);
+
+    let _ = wheel(&mut app, WHEEL_LINES);
+    assert_eq!(handoffs(&app, window), 1, "滚轮必须交棒");
+    let handoff = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(handoff, FrameOutcome::Committed(_)),
+        "交棒帧必须提交：{handoff:?}"
+    );
+    assert!(
+        wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 8.0)),
+        "合成器必须先发布中段滚动载荷"
+    );
+    let paints_before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .paint_counters();
+
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "合成器滑轨必须自己跑完"
+    );
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .paint_counters(),
+        paints_before,
+        "交棒期间 UI 不得再跑任何一帧绘制"
+    );
+
+    let scrolls = sink.scrolls();
+    let translates = sink.thumb_translates();
+    assert_eq!(scrolls.len(), translates.len(), "每帧都要记录滑块调色板");
+    let mut samples: Vec<(f32, [f32; 2])> = Vec::new();
+    for ((_, offsets), translate) in scrolls.iter().zip(translates.iter()) {
+        let offset = -offsets[slot as usize][1] / factor;
+        if offset <= 0.0 {
+            continue;
+        }
+        let Some(translate) = translate else {
+            continue;
+        };
+        samples.push((offset, *translate));
+    }
+    assert!(
+        samples.len() >= 3,
+        "合成器必须自己推进出多个滑块帧：{}",
+        samples.len()
+    );
+    let mut previous = f32::NEG_INFINITY;
+    for (index, (offset, translate)) in samples.iter().enumerate() {
+        let expected = overlay_thumb_translate(base, position, factor, *offset);
+        assert_eq!(
+            translate[1], expected,
+            "第 {index} 个合成器帧的滑块 translate 必须等于 UI 权威值（offset={offset}）"
+        );
+        assert!(
+            translate[1] >= previous,
+            "滑块必须随滚动单调推进：{translate:?} < {previous}"
+        );
+        previous = translate[1];
+    }
+    let last = samples.last().expect("sample").0;
+    assert!(
+        (last - TARGET).abs() < 0.5,
+        "最后一个合成器帧必须落在目标偏移附近：{last}"
+    );
+    assert!(
+        converge_scroll(&mut app, window).is_some(),
+        "完成通知之后必须跑一帧收敛"
+    );
+    assert_eq!(
+        offset_of(&app, window, container),
+        TARGET,
+        "收敛后 UI 权威偏移必须精确落在目标值"
+    );
+}
+
+#[test]
+fn the_overlay_thumb_palette_matches_the_ui_authority_exactly() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    let (container, _handle, thumb) = mount_scroller_with_thumb(&mut app);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, container);
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    sink.watch_thumb(thumb_slot);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        wait_until(|| sink
+            .scrolls()
+            .iter()
+            .any(|(_, offsets)| offsets[slot as usize][1] < -12.0)),
+        "必须先出现中段滚动偏移"
+    );
+    let latest = sink.take_latest().expect("必须有一帧滚动载荷");
+    let (_surface, scale) = sink.surface();
+    let offset = -latest.payload.scroll()[slot as usize][1] / scale;
+    let compositor = latest
+        .payload
+        .palette()
+        .map(|palette| palette.slot_translate(thumb_slot))
+        .expect("合成器帧必须携带被 patch 的调色板");
+
+    let (reference, reference_window) = authority_app(offset);
+    let view = reference.app().window(reference_window).expect("window");
+    let authority = view
+        .tree()
+        .chains()
+        .palette_payload()
+        .slot_translate(thumb_translate_slot(&reference, thumb));
+    assert_eq!(
+        compositor, authority,
+        "合成器的滑块调色板必须与 UI 权威绘制出的调色板完全一致（offset={offset}）"
+    );
+    assert!(
+        compositor[1] > 0.0,
+        "前置条件：权威滑块必须已经离开起点：{compositor:?}"
+    );
+}
+
+const ROOT_TRACK_TRAVEL: [f32; 2] = [480.0 - THUMB_WIDTH, 320.0 - THUMB_HEIGHT];
+
+fn root_thumb_rect(offset: f32) -> LogicalRect {
+    let position = ROOT_TRACK_TRAVEL[1] * (offset.clamp(0.0, THUMB_LIMIT) / THUMB_LIMIT);
+    LogicalRect::new(
+        px(VIEWPORT_WIDTH),
+        px(position),
+        px(THUMB_WIDTH),
+        px(THUMB_HEIGHT),
+    )
+}
+
+fn mount_background(app: &mut TestApp) {
+    let window = app.window_id();
+    let root = app.app().window(window).expect("window").tree().root();
+    NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(480.0), px(320.0)))
+        .paint(PaintSpec {
+            background: Color::srgb(1.0, 0.0, 0.0, 1.0),
+            ..PaintSpec::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("background");
+    for _ in 0..2 {
+        let _ = app.drain().expect("background warm frame");
+    }
+}
+
+fn scroller_scene(app: &mut TestApp) -> (NodeId, ScrollHandle) {
+    mount_background(app);
+    let (container, handle, _rows) = mount_scroller(app);
+    (container, handle)
+}
+
+fn mount_root_thumb(app: &mut TestApp, container: NodeId) -> NodeId {
+    let window = app.window_id();
+    let root = app.app().window(window).expect("window").tree().root();
+    let thumb = NodeBuilder::boxed()
+        .layout_override(root_thumb_rect(0.0))
+        .paint(PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        })
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("root thumb");
+    app.app_mut()
+        .set_scroll_thumb(window, container, Some(thumb))
+        .expect("thumb registry");
+    for _ in 0..2 {
+        let _ = app.drain().expect("root thumb warm frame");
+    }
+    thumb
+}
+
+fn composite_archive(sink: &ScrollSink) -> Vec<(Plan, crate::render::frame::FramePayload)> {
+    let mut frames: Vec<(Plan, crate::render::frame::FramePayload)> = Vec::new();
+    for request in sink.take_archive() {
+        let plan = request.plan;
+        let mut payload = request.payload;
+        if let Some((_, previous)) = frames.last() {
+            payload.absorb_ref(previous);
+        }
+        frames.push((plan, payload));
+    }
+    frames
+}
+
+fn authority_pixels_at(
+    offset: f32,
+    payload: &crate::render::frame::FramePayload,
+    surface: (u32, u32),
+) -> (
+    crate::test_support::snapshot::SnapshotImage,
+    crate::render::frame::FramePayload,
+) {
+    let mut reference = scroller_app();
+    let (container, _handle) = scroller_scene(&mut reference);
+    let thumb = mount_root_thumb(&mut reference, container);
+    let window = reference.window_id();
+    {
+        let target = reference.app_mut().window_mut(window).expect("window");
+        target
+            .tree_mut()
+            .set_layout_override(
+                thumb,
+                Some(crate::layout::LayoutOverride::new(root_thumb_rect(offset))),
+            )
+            .expect("authority override");
+        target.request_repaint();
+    }
+    let _ = reference
+        .app_mut()
+        .frame(window)
+        .expect("window")
+        .expect("frame");
+    let view = reference.app().window(window).expect("window");
+    let buffer = view.instance_buffer().expect("inline instance buffer");
+    let mut reference_payload = crate::render::frame::FramePayload::full(
+        buffer,
+        payload.scroll().to_vec(),
+        payload.scroll_clip().to_vec(),
+    );
+    reference_payload.set_palette(Some(view.tree().chains().palette_payload()));
+    let pixels =
+        crate::test_support::pixels::render_payload(reference.app(), surface, &reference_payload)
+            .expect("render authority frame");
+    (pixels, reference_payload)
+}
+
+fn thumb_overlay_base(app: &TestApp, thumb: NodeId) -> [f32; 2] {
+    let window = app.window_id();
+    let target = app.app().window(window).expect("window");
+    let chunk = target.tree().chunk_of(thumb).expect("thumb chunk");
+    let index = target.tree().chunks.chunk_translate(chunk);
+    let base = target
+        .tree()
+        .chains()
+        .translate_base_at(index)
+        .expect("translate base");
+    [base.x.value(), base.y.value()]
+}
+
+fn thumb_instance_bounds(
+    payload: &crate::render::frame::FramePayload,
+    slot: u32,
+) -> (u32, [f32; 4]) {
+    for chunk in payload.chunks() {
+        let primitives: &[crate::paint::instance::GpuPrimitive] =
+            bytemuck::cast_slice(chunk.bytes());
+        for (index, primitive) in primitives.iter().enumerate() {
+            if primitive.params1[1] as u32 == slot {
+                return (chunk.range().start + index as u32, primitive.bounds);
+            }
+        }
+    }
+    panic!("载荷里必须能找到走 translate 槽 {slot} 的滑块实例");
+}
+
+fn op_bounds_at(
+    payload: &crate::render::frame::FramePayload,
+    index: u32,
+) -> (usize, crate::math::DeviceRect) {
+    for (position, op) in payload.ops().iter().enumerate() {
+        if let crate::paint::instance::FrameOp::Instances {
+            start, len, bounds, ..
+        } = *op
+            && (start..start + len).contains(&index)
+        {
+            return (position, bounds);
+        }
+    }
+    panic!("实例 {index} 必须落在一个 Instances op 里");
+}
+
+fn instance_rect(baked: [f32; 4], shift: [f32; 2]) -> crate::math::DeviceRect {
+    crate::math::DeviceRect::from_edges(
+        crate::math::dp(baked[0] as i32 + shift[0] as i32),
+        crate::math::dp(baked[1] as i32 + shift[1] as i32),
+        crate::math::dp(baked[2] as i32 + shift[0] as i32),
+        crate::math::dp(baked[3] as i32 + shift[1] as i32),
+    )
+}
+
+fn contains(outer: crate::math::DeviceRect, inner: crate::math::DeviceRect) -> bool {
+    outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
+}
+
+fn scroll_until_reported(window: WindowId, slot: u32, threshold: f32) -> bool {
+    wait_until(|| reported(window, slot).is_some_and(|value| value[1] > threshold))
+}
+
+#[test]
+fn the_composited_scroll_sequence_lands_on_the_ui_authority_pixels() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    sink.start_archive();
+    let (container, _handle) = scroller_scene(&mut app);
+    let thumb = mount_root_thumb(&mut app, container);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, container);
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        scroll_until_reported(window, slot, 12.0),
+        "合成器必须先推进到中段"
+    );
+    let (surface, scale) = sink.surface();
+    let frames = composite_archive(&sink);
+    let (plan, payload) = frames.last().expect("必须有归档帧");
+    assert!(
+        matches!(plan, Plan::Partial(_)),
+        "滚动帧必须是局部帧：{plan:?}"
+    );
+    let offset = -payload.scroll()[slot as usize][1] / scale;
+    let compositor = payload
+        .palette()
+        .expect("合成器帧必须携带调色板")
+        .slot_translate(thumb_slot);
+    assert!(
+        compositor[1] > 0.0,
+        "前置条件：合成器滑块必须已经移动：{compositor:?}"
+    );
+    let compositor_pixels =
+        crate::test_support::pixels::render_payload_frames(app.app(), surface, &frames)
+            .expect("render compositor sequence");
+    let (authority_pixels, _authority_payload) = authority_pixels_at(offset, payload, surface);
+    let diff =
+        crate::test_support::pixels::compare_pixels(&authority_pixels, &compositor_pixels, &[]);
+    assert_eq!(
+        diff.span, 0,
+        "合成器增量帧序列的末帧必须与同偏移的 UI 权威整帧逐像素一致（Δ={} @ {:?}，offset={offset}）",
+        diff.span, diff.at
+    );
+}
+
+#[test]
+fn the_scroll_thumb_op_bounds_cover_the_whole_track_travel_for_culling() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    sink.start_archive();
+    let (container, _handle) = scroller_scene(&mut app);
+    let thumb = mount_root_thumb(&mut app, container);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, container);
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        scroll_until_reported(window, slot, 12.0),
+        "合成器必须先推进到中段"
+    );
+    let factor = app.app().window(window).expect("window").scale().factor();
+    let frames = composite_archive(&sink);
+    let (plan, payload) = frames.last().expect("必须有归档帧");
+    assert!(
+        payload.bounds_reliable(),
+        "CPU 滚动帧必须保留可靠 bounds，否则 culling 被整体关闭"
+    );
+    let crate::render::compositor::Plan::Partial(damage) = *plan else {
+        panic!("滚动帧必须是局部帧：{plan:?}");
+    };
+    assert!(
+        damage.as_slice().len() >= 2,
+        "滚动帧必须同时携带视口与滑块行程的 damage：{damage:?}"
+    );
+    let (index, baked) = thumb_instance_bounds(payload, thumb_slot);
+    let (_position, op_bounds) = op_bounds_at(payload, index);
+    let base = thumb_overlay_base(&app, thumb);
+    let shift = [(base[0] * factor).round(), (base[1] * factor).round()];
+    let painted = instance_rect(baked, shift);
+    let pad = [0, (ROOT_TRACK_TRAVEL[1] * factor).ceil() as i32];
+    let expected = crate::math::DeviceRect::from_edges(
+        painted.x0 - crate::math::dp(pad[0]),
+        painted.y0 - crate::math::dp(pad[1]),
+        painted.x1 + crate::math::dp(pad[0]),
+        painted.y1 + crate::math::dp(pad[1]),
+    );
+    assert!(
+        contains(op_bounds, expected),
+        "滑块 chunk 的 op bounds 必须按整段 track travel 补齐（op={op_bounds:?} 必须包含 {expected:?}）"
+    );
+    let current = payload
+        .palette()
+        .expect("合成器帧必须携带调色板")
+        .slot_translate(thumb_slot);
+    let current_rect = instance_rect(baked, current);
+    assert!(
+        damage
+            .as_slice()
+            .iter()
+            .any(|rect| contains(*rect, current_rect)),
+        "滚动帧的 damage 必须覆盖滑块当前位置，否则滑块不会被重绘（damage={damage:?} rect={current_rect:?}）"
+    );
+}
+
+#[test]
+fn a_box_painted_above_the_thumb_stays_above_it_while_the_overlay_moves() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    sink.start_archive();
+    let (container, handle) = scroller_scene(&mut app);
+    let thumb = mount_root_thumb(&mut app, container);
+    let window = app.window_id();
+    let _slot = slot_of(&app, window, container);
+    let target = root_thumb_rect(TARGET);
+    let _overlay = {
+        let root = app.app().window(window).expect("window").tree().root();
+        NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(
+                px(VIEWPORT_WIDTH),
+                target.origin.y,
+                px(THUMB_WIDTH),
+                px(THUMB_HEIGHT),
+            ))
+            .paint(PaintSpec {
+                background: Color::BLACK,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("top box")
+    };
+    install_thumb_sync(&mut app, vec![(handle, thumb)], root_thumb_rect);
+    for _ in 0..2 {
+        let _ = app.drain().expect("top box warm frame");
+    }
+    let _thumb_slot = thumb_translate_slot(&app, thumb);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "滚动滑轨必须收敛到完成"
+    );
+    let mut converged = false;
+    for _ in 0..16 {
+        app.app_mut().request_frame_hook();
+        app.app_mut().run_frame_hook();
+        let outcome = app.app_mut().frame(window).expect("window").expect("frame");
+        if handoffs(&app, window) == 0 && matches!(outcome, FrameOutcome::Committed(_)) {
+            converged = true;
+            break;
+        }
+    }
+    assert!(
+        converged,
+        "收敛帧必须重绘滑块所在区域（否则上层盒子不会被重新画到滑块之上）"
+    );
+    assert_eq!(
+        thumb_layout(&app, thumb),
+        target,
+        "收敛帧必须把 UI 权威滑块位置重新定为盒子所在位置"
+    );
+    let frames = composite_archive(&sink);
+    let (surface, _scale) = sink.surface();
+    let pixels = crate::test_support::pixels::render_payload_frames(app.app(), surface, &frames)
+        .expect("render composited sequence");
+    let probe = LogicalPoint::new(
+        px(VIEWPORT_WIDTH + THUMB_WIDTH * 0.5),
+        px(target.origin.y.value() + THUMB_HEIGHT * 0.5),
+    );
+    let x = (probe.x.value() * app.app().window(window).expect("window").scale().factor()) as u32;
+    let y = (probe.y.value() * app.app().window(window).expect("window").scale().factor()) as u32;
+    let pixel = crate::test_support::pixels::pixel(&pixels, x, y);
+    assert_eq!(
+        pixel,
+        [0, 0, 0, 255],
+        "滑块之上的盒子必须保持在上层（像素必须是盒子的黑色，不是滑块的白色）：{pixel:?}"
+    );
+}
+
+#[test]
+fn a_popup_over_the_track_stays_above_the_moving_thumb() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let mut app = scroller_app();
+    let sink = attach_sink(&mut app);
+    sink.start_archive();
+    let (container, _handle) = scroller_scene(&mut app);
+    let thumb = mount_root_thumb(&mut app, container);
+    let window = app.window_id();
+    let slot = slot_of(&app, window, container);
+    let _ = wheel(&mut app, WHEEL_LINES);
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    assert!(
+        scroll_until_reported(window, slot, 12.0),
+        "合成器必须先推进到中段"
+    );
+    let mut spec = crate::popup::PopupSpec::new(
+        crate::popup::Anchor::WindowRect(LogicalRect::new(
+            px(VIEWPORT_WIDTH),
+            px(0.0),
+            px(0.0),
+            px(0.0),
+        )),
+        crate::popup::PlacementSpec::default(),
+    );
+    spec.tier = crate::popup::PopupTier::Auto;
+    spec.focus = crate::popup::FocusPolicy::Take {
+        restore: crate::popup::RestoreFocus::Previous,
+    };
+    spec.animation = crate::popup::PopupAnimation::None;
+    let popup = app
+        .app_mut()
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                NodeBuilder::boxed()
+                    .style(StyleBuilder::new().size(px(48.0), px(120.0)).build())
+                    .paint(PaintSpec {
+                        background: Color::srgb(0.0, 1.0, 0.0, 1.0),
+                        ..PaintSpec::default()
+                    })
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("open popup");
+    for _ in 0..6 {
+        app.app_mut().request_frame_hook();
+        app.app_mut().run_frame_hook();
+        let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    }
+    let rect = app.app().popup_rect(popup).expect("popup rect").paint;
+    assert!(
+        rect.size.width > px(0.0) && rect.size.height > px(0.0),
+        "前置条件：popup 必须有真实绘制区域：{rect:?}"
+    );
+    let factor = app.app().window(window).expect("window").scale().factor();
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    let frames = composite_archive(&sink);
+    let (surface, _scale) = sink.surface();
+    let mut chosen = None;
+    for (index, (_, payload)) in frames.iter().enumerate() {
+        let Some(translate) = payload
+            .palette()
+            .map(|palette| palette.slot_translate(thumb_slot))
+        else {
+            continue;
+        };
+        if translate[1] >= 16.0 && translate[1] <= 96.0 {
+            chosen = Some((index, translate));
+        }
+    }
+    let (index, translate) = chosen.expect("归档帧里必须出现滑块穿过 popup 的时刻");
+    let x = ((VIEWPORT_WIDTH + THUMB_WIDTH * 0.5) * factor) as u32;
+    let y = ((translate[1] + THUMB_HEIGHT * 0.5) / factor) as u32;
+    let pixels =
+        crate::test_support::pixels::render_payload_frames(app.app(), surface, &frames[..=index])
+            .expect("render composited sequence");
+    let pixel = crate::test_support::pixels::pixel(&pixels, x, y);
+    assert_eq!(
+        pixel,
+        [0, 255, 0, 255],
+        "滑块之上的 popup 必须保持在上层（像素必须是 popup 的绿色，不是滑块的白色）：{pixel:?} rect={rect:?} translate={translate:?}"
+    );
+}
+const THUMB_USABLE: f32 = VIEWPORT_HEIGHT - THUMB_HEIGHT;
+const THUMB_LIMIT: f32 = CONTENT_HEIGHT - VIEWPORT_HEIGHT;
+
+fn authority_thumb_rect(offset: f32) -> LogicalRect {
+    let position = THUMB_USABLE * (offset.clamp(0.0, THUMB_LIMIT) / THUMB_LIMIT);
+    LogicalRect::new(px(0.0), px(position), px(THUMB_WIDTH), px(THUMB_HEIGHT))
+}
+
+fn thumb_translate_slot(app: &TestApp, thumb: NodeId) -> u32 {
+    let window = app.window_id();
+    let target = app.app().window(window).expect("window");
+    let chunk = target.tree().chunk_of(thumb).expect("thumb chunk");
+    let translate = target.tree().chunks.chunk_translate(chunk);
+    assert_ne!(
+        translate,
+        crate::paint::scene::CHUNK_TRANSLATE_NONE,
+        "滑块 chunk 必须走 external translate"
+    );
+    translate + 1
+}
+
+fn thumb_overlay_anchor(app: &TestApp, thumb: NodeId) -> (f32, f32) {
+    let window = app.window_id();
+    let target = app.app().window(window).expect("window");
+    let chunk = target.tree().chunk_of(thumb).expect("thumb chunk");
+    let index = target.tree().chunks.chunk_translate(chunk);
+    let base = target
+        .tree()
+        .chains()
+        .translate_base_at(index)
+        .expect("translate base");
+    let position = target
+        .tree()
+        .get(thumb)
+        .expect("thumb")
+        .layout_override()
+        .expect("thumb override")
+        .rect
+        .origin
+        .y
+        .value();
+    (base.y.value(), position)
+}
+
+fn overlay_thumb_translate(base: f32, position: f32, factor: f32, offset: f32) -> f32 {
+    let travel = THUMB_USABLE;
+    let limit = THUMB_LIMIT;
+    let current = travel * (offset.clamp(0.0, limit) / limit);
+    ((base + (current - position)) * factor).round()
+}
+
+fn authority_app(offset: f32) -> (TestApp, WindowId) {
+    let mut app = scroller_app();
+    let (container, _handle, _rows) = mount_scroller(&mut app);
+    let thumb = mount_thumb(&mut app, container);
+    let window = app.window_id();
+    {
+        let target = app.app_mut().window_mut(window).expect("window");
+        let tree = target.tree_mut();
+        tree.set_layout_override(
+            thumb,
+            Some(crate::layout::LayoutOverride::new(authority_thumb_rect(
+                offset,
+            ))),
+        )
+        .expect("authority override");
+        target.request_repaint();
+    }
+    let _ = app.app_mut().frame(window).expect("window").expect("frame");
+    (app, window)
+}
+
+fn install_thumb_sync(
+    app: &mut TestApp,
+    thumbs: Vec<(ScrollHandle, NodeId)>,
+    rect_for: fn(f32) -> LogicalRect,
+) {
     app.app_mut().on_frame(move |app| {
         for (handle, thumb) in thumbs.iter().copied() {
             let Some(visual) = app.scroll_visual_offset(&handle) else {
                 continue;
             };
-            let rect = thumb_rect_for(visual.y.value());
+            let rect = rect_for(visual.y.value());
             let Some(target) = app.window_mut(handle.window()) else {
                 continue;
             };
@@ -1863,15 +2574,17 @@ fn install_thumb_sync(app: &mut TestApp, thumbs: Vec<(ScrollHandle, NodeId)>) {
 }
 
 #[test]
-fn the_thumb_tracks_the_compositor_offset_every_frame_while_the_rest_of_the_ui_stays_clean() {
+fn the_handoff_moves_the_thumb_without_any_ui_frame_and_the_next_real_frame_rebases_it() {
     let _guard = crate::render::windows::device::gpu_test_lock();
     let mut app = scroller_app();
     let sink = attach_sink(&mut app);
     let (container, handle, thumb) = mount_scroller_with_thumb(&mut app);
     let window = app.window_id();
     let slot = slot_of(&app, window, container);
-    install_thumb_sync(&mut app, vec![(handle, thumb)]);
-    assert_eq!(thumb_layout(&app, thumb), thumb_rect_for(0.0));
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    install_thumb_sync(&mut app, vec![(handle, thumb)], authority_thumb_rect);
+    assert_eq!(thumb_layout(&app, thumb), authority_thumb_rect(0.0));
+    sink.watch_thumb(thumb_slot);
 
     let _ = wheel(&mut app, WHEEL_LINES);
     assert_eq!(handoffs(&app, window), 1, "滚轮必须交棒");
@@ -1880,114 +2593,61 @@ fn the_thumb_tracks_the_compositor_offset_every_frame_while_the_rest_of_the_ui_s
         matches!(handoff, FrameOutcome::Committed(_)),
         "交棒帧必须提交：{handoff:?}"
     );
-    let palette_before = sink.palette_frames();
-
+    let paints_before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .paint_counters();
     assert!(
-        wait_until(|| reported(window, slot).is_some()),
-        "合成器必须先发布第一帧滚动载荷"
-    );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut samples: Vec<(f32, LogicalRect)> = Vec::new();
-    let mut thumb_frames = 0usize;
-    while Instant::now() < deadline {
-        if crate::render::compositor_thread::compositor()
+        wait_until(|| crate::render::compositor_thread::compositor()
             .motion_report(window)
-            .is_some_and(|report| report.done && report.scroll_for(slot).is_some())
-        {
-            break;
-        }
-        let visual = app
-            .app()
-            .scroll_visual_offset(&handle)
-            .map_or(0.0, |offset| offset.y.value());
-        app.app_mut().request_frame_hook();
-        app.app_mut().run_frame_hook();
-        let outcome = app.app_mut().frame(window).expect("window").expect("frame");
-        let visual_after = app
-            .app()
-            .scroll_visual_offset(&handle)
-            .map_or(visual, |offset| offset.y.value());
-        if matches!(outcome, FrameOutcome::Committed(_)) {
-            thumb_frames += 1;
-            let record = app.frame_record();
-            if handoffs(&app, window) == 0 {
-                break;
-            }
-            assert!(
-                !record.delta.full,
-                "thumb 帧不得整帧重绘（其余 UI 必须零帧）：{:?}",
-                record.delta
-            );
-            assert_eq!(
-                record.delta.chunks, 0,
-                "thumb 位置走 chunk translate/palette 通道，不得重编码任何 chunk：{:?}",
-                record.delta
-            );
-            assert_eq!(record.delta.scroll, 0, "thumb 帧不得重发滚动偏移");
-            assert!(!record.damage_full, "thumb 帧的 damage 必须是局部矩形");
-            let rect = thumb_layout(&app, thumb);
-            let low = thumb_rect_for(visual.min(visual_after)).origin.y;
-            let high = thumb_rect_for(visual.max(visual_after)).origin.y;
-            assert!(
-                rect.origin.y >= low - px(0.001) && rect.origin.y <= high + px(0.001),
-                "thumb 位置/尺寸必须按合成器报告的视觉偏移更新：rect={rect:?} visual=[{visual}, {visual_after}]"
-            );
-            let window_view = app.app().window(window).expect("window");
-            let tree = window_view.tree();
-            let chunk = tree.chunk_of(thumb).expect("thumb chunk");
-            let index = tree.chunks.chunk_translate(chunk);
-            assert!(
-                index != crate::paint::scene::CHUNK_TRANSLATE_NONE,
-                "thumb 必须是外提 translate 的 chunk（否则每帧都要重编码字节）"
-            );
-            assert_eq!(
-                tree.chains().translate_at(index),
-                Some(rect.origin),
-                "thumb chunk 的合成位移必须已推进到新位置（无需重编码）"
-            );
-            samples.push((visual_after, rect));
-        }
-    }
+            .is_some_and(|report| report.done && report.scroll_for(slot).is_some())),
+        "合成器滑轨必须自己跑完"
+    );
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .paint_counters(),
+        paints_before,
+        "交棒期间 UI 不得跑任何一帧绘制"
+    );
+    assert_eq!(
+        thumb_layout(&app, thumb),
+        authority_thumb_rect(0.0),
+        "交棒期间 UI 权威滑块布局不得被推动（位移只发生在 palette translate 通道）"
+    );
+    let samples: Vec<[f32; 2]> = sink.thumb_translates().into_iter().flatten().collect();
     assert!(
         samples.len() >= 3,
-        "交棒期间必须至少按帧更新 3 次 thumb（实际 {}，提交帧 {thumb_frames}）",
+        "合成器必须自己推进出多个滑块帧：{}",
         samples.len()
     );
-    assert!(
-        sink.palette_frames() >= palette_before + 2,
-        "thumb 的合成位移必须经 palette/translate 通道逐帧发布（{} -> {}）",
-        palette_before,
-        sink.palette_frames()
-    );
-    for pair in samples.windows(2) {
-        assert!(
-            pair[1].1.origin.y >= pair[0].1.origin.y,
-            "thumb 必须随滚动单调推进、不得跳回：{:?}",
-            samples
-        );
-        assert!(
-            pair[1].0 >= pair[0].0 - 0.001,
-            "合成器报告的视觉偏移必须单调推进：{:?}",
-            samples
-        );
+    let mut previous = f32::NEG_INFINITY;
+    for sample in &samples {
+        assert!(sample[1] >= previous, "滑块不得跳回：{samples:?}");
+        previous = sample[1];
     }
-    let last = samples.last().expect("samples").1;
-    assert!(last.origin.y > px(0.0), "thumb 必须真的移动：{last:?}");
+    assert!(previous > 0.0, "合成器滑块必须真的移动：{samples:?}");
 
-    pump_until_done(window, slot);
-    for _ in 0..16 {
+    assert!(
+        converge_scroll(&mut app, window).is_some(),
+        "完成通知之后必须跑一帧收敛"
+    );
+    for _ in 0..8 {
         app.app_mut().request_frame_hook();
         app.app_mut().run_frame_hook();
         let _ = app.app_mut().frame(window).expect("window").expect("frame");
-        if handoffs(&app, window) == 0 && thumb_layout(&app, thumb) == thumb_rect_for(TARGET) {
+        if thumb_layout(&app, thumb) == authority_thumb_rect(TARGET) {
             break;
         }
     }
-    assert_eq!(handoffs(&app, window), 0, "收敛之后不得再留交棒");
     assert_eq!(
         thumb_layout(&app, thumb),
-        thumb_rect_for(TARGET),
-        "停止后 thumb 必须精确落在目标偏移对应的位置（不得跳变）"
+        authority_thumb_rect(TARGET),
+        "交棒之后的第一个真实 UI 帧必须把滑块重定到权威位置"
     );
     assert_eq!(
         offset_of(&app, window, container),
@@ -2012,7 +2672,9 @@ fn an_interrupted_handoff_settles_the_thumb_on_the_authoritative_offset_without_
     let (container, handle, thumb) = mount_scroller_with_thumb(&mut app);
     let window = app.window_id();
     let slot = slot_of(&app, window, container);
-    install_thumb_sync(&mut app, vec![(handle, thumb)]);
+    let thumb_slot = thumb_translate_slot(&app, thumb);
+    install_thumb_sync(&mut app, vec![(handle, thumb)], authority_thumb_rect);
+    sink.watch_thumb(thumb_slot);
     let _ = wheel(&mut app, WHEEL_LINES);
     assert_eq!(handoffs(&app, window), 1, "前置条件：滚轮已交棒");
     let _ = app.app_mut().frame(window).expect("window").expect("frame");
@@ -2020,11 +2682,13 @@ fn an_interrupted_handoff_settles_the_thumb_on_the_authoritative_offset_without_
         wait_until(|| reported(window, slot).is_some_and(|value| value[1] > 4.0)),
         "前置条件：合成器已推进"
     );
-    app.app_mut().request_frame_hook();
-    app.app_mut().run_frame_hook();
-    let _ = app.app_mut().frame(window).expect("window").expect("frame");
-    let mid = thumb_layout(&app, thumb).origin.y;
-    assert!(mid > px(0.0), "前置条件：thumb 已移动（{mid:?}）");
+    let mid = sink
+        .thumb_translates()
+        .into_iter()
+        .flatten()
+        .last()
+        .expect("合成器必须已经发布滑块帧")[1];
+    assert!(mid > 0.0, "前置条件：合成器滑块已移动（{mid}）");
 
     let visual = app
         .app()
@@ -2035,22 +2699,32 @@ fn an_interrupted_handoff_settles_the_thumb_on_the_authoritative_offset_without_
         .scroll_to(&handle, target)
         .expect("程序化滚动必须中断交棒");
     assert_eq!(handoffs(&app, window), 0, "程序化滚动必须立刻结束交棒");
+    let samples: Vec<f32> = sink
+        .thumb_translates()
+        .into_iter()
+        .flatten()
+        .map(|value| value[1])
+        .collect();
+    let mut previous = f32::NEG_INFINITY;
+    for value in &samples {
+        assert!(
+            *value >= previous,
+            "中断前后的合成器滑块不得跳回：{samples:?}"
+        );
+        previous = *value;
+    }
     for _ in 0..8 {
         app.app_mut().request_frame_hook();
         app.app_mut().run_frame_hook();
         let _ = app.app_mut().frame(window).expect("window").expect("frame");
-        if thumb_layout(&app, thumb) == thumb_rect_for(target.y.value()) {
+        if thumb_layout(&app, thumb) == authority_thumb_rect(target.y.value()) {
             break;
         }
     }
     assert_eq!(
         thumb_layout(&app, thumb),
-        thumb_rect_for(target.y.value()),
+        authority_thumb_rect(target.y.value()),
         "中断后 thumb 必须停在权威偏移对应的位置"
-    );
-    assert!(
-        thumb_layout(&app, thumb).origin.y >= mid,
-        "向前中断后 thumb 不得跳回（mid {mid:?}）"
     );
     assert_eq!(offset_of(&app, window, container), target.y.value());
     for _ in 0..4 {
@@ -2064,7 +2738,7 @@ fn an_interrupted_handoff_settles_the_thumb_on_the_authoritative_offset_without_
 }
 
 #[test]
-fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
+fn nested_scroll_containers_track_their_own_thumb_through_the_palette_while_the_ui_stays_idle() {
     let _guard = crate::render::windows::device::gpu_test_lock();
     let mut app = scroller_app();
     let sink = attach_sink(&mut app);
@@ -2074,16 +2748,23 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
     let inner_slot = slot_of(&app, window, scene.inner);
     let outer_thumb = mount_thumb(&mut app, scene.outer);
     let inner_thumb = mount_thumb(&mut app, scene.inner);
+    for _ in 0..2 {
+        let _ = app.drain().expect("thumb warm frame");
+    }
+    let outer_thumb_slot = thumb_translate_slot(&app, outer_thumb);
+    let inner_thumb_slot = thumb_translate_slot(&app, inner_thumb);
     install_thumb_sync(
         &mut app,
         vec![
             (scene.outer_handle, outer_thumb),
             (scene.inner_handle, inner_thumb),
         ],
+        authority_thumb_rect,
     );
     let _ = app.drain().expect("thumb warm frame");
-    assert_eq!(thumb_layout(&app, outer_thumb), thumb_rect_for(0.0));
-    assert_eq!(thumb_layout(&app, inner_thumb), thumb_rect_for(0.0));
+    assert_eq!(thumb_layout(&app, outer_thumb), authority_thumb_rect(0.0));
+    assert_eq!(thumb_layout(&app, inner_thumb), authority_thumb_rect(0.0));
+    sink.start_archive();
 
     let _ = wheel_at(
         &mut app,
@@ -2096,23 +2777,59 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
         wait_until(|| reported(window, outer_slot).is_some_and(|value| value[1] > 6.0)),
         "合成器必须推进外层滚动"
     );
-    let mut outer_moved = false;
-    for _ in 0..24 {
-        app.app_mut().request_frame_hook();
-        app.app_mut().run_frame_hook();
-        let _ = app.app_mut().frame(window).expect("window").expect("frame");
-        let outer_rect = thumb_layout(&app, outer_thumb);
-        assert_eq!(
-            thumb_layout(&app, inner_thumb),
-            thumb_rect_for(0.0),
-            "外层交棒期间内层 thumb 不得被任何滚动推动（各自容器）"
-        );
-        if outer_rect.origin.y > px(1.0) {
-            outer_moved = true;
-            break;
-        }
+    let paints_before = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .paint_counters();
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "外层滚动滑轨必须收敛到完成"
+    );
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .paint_counters(),
+        paints_before,
+        "外层交棒期间 UI 不得跑任何一帧绘制"
+    );
+    let frames = composite_archive(&sink);
+    let mut outer_values = Vec::new();
+    let mut inner_values = Vec::new();
+    for (_, payload) in &frames {
+        let Some(palette) = payload.palette() else {
+            continue;
+        };
+        outer_values.push(palette.slot_translate(outer_thumb_slot)[1]);
+        inner_values.push(palette.slot_translate(inner_thumb_slot)[1]);
     }
-    assert!(outer_moved, "外层 thumb 必须随外层交棒推进");
+    assert!(
+        outer_values.len() >= 3,
+        "合成器必须推出多个外层滑块帧：{outer_values:?}"
+    );
+    let mut previous = f32::NEG_INFINITY;
+    for value in &outer_values {
+        assert!(*value >= previous, "外层滑块不得跳回：{outer_values:?}");
+        previous = *value;
+    }
+    assert!(
+        outer_values.last() > outer_values.first(),
+        "外层滑块必须随外层交棒推进：{outer_values:?}"
+    );
+    assert!(
+        inner_values.iter().all(|value| *value == inner_values[0]),
+        "外层交棒期间内层滑块不得被推动：{inner_values:?}"
+    );
+    assert_eq!(
+        offset_of(&app, window, scene.inner),
+        0.0,
+        "内层偏移必须保持 0"
+    );
     assert!(
         crate::render::compositor_thread::compositor()
             .motion_report(window)
@@ -2121,14 +2838,17 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
                 .is_none_or(|value| value[1] == 0.0)),
         "内层槽位的报告偏移必须保持 0"
     );
-    assert_eq!(offset_of(&app, window, scene.inner), 0.0);
-    pump_until_done(window, outer_slot);
+
+    assert!(
+        converge_scroll(&mut app, window).is_some(),
+        "外层交棒必须收敛"
+    );
     for _ in 0..8 {
         app.app_mut().request_frame_hook();
         app.app_mut().run_frame_hook();
         let _ = app.app_mut().frame(window).expect("window").expect("frame");
         if handoffs(&app, window) == 0
-            && thumb_layout(&app, outer_thumb) == thumb_rect_for(OUTER_TARGET)
+            && thumb_layout(&app, outer_thumb) == authority_thumb_rect(OUTER_TARGET)
         {
             break;
         }
@@ -2136,12 +2856,12 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
     assert_eq!(handoffs(&app, window), 0, "外层交棒必须收敛");
     assert_eq!(
         thumb_layout(&app, outer_thumb),
-        thumb_rect_for(OUTER_TARGET),
+        authority_thumb_rect(OUTER_TARGET),
         "外层 thumb 必须停在外层目标偏移"
     );
     assert_eq!(
         thumb_layout(&app, inner_thumb),
-        thumb_rect_for(0.0),
+        authority_thumb_rect(0.0),
         "内层 thumb 必须仍归零"
     );
 
@@ -2151,6 +2871,7 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
         .map_or(0.0, |offset| offset.y.value());
     std::thread::sleep(Duration::from_millis(260));
     app.advance(Duration::from_millis(260));
+    sink.start_archive();
     let outcome = wheel_at(
         &mut app,
         LogicalPoint::new(px(150.0), px(20.0)),
@@ -2175,30 +2896,65 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
         wait_until(|| reported(window, inner_slot).is_some_and(|value| value[1] > 6.0)),
         "合成器必须推进内层滚动"
     );
-    let mut inner_moved = false;
-    for _ in 0..24 {
-        app.app_mut().request_frame_hook();
-        app.app_mut().run_frame_hook();
-        let _ = app.app_mut().frame(window).expect("window").expect("frame");
-        assert_eq!(
-            thumb_layout(&app, outer_thumb),
-            thumb_rect_for(OUTER_TARGET),
-            "内层交棒期间外层 thumb 不得移动"
-        );
-        let inner_rect = thumb_layout(&app, inner_thumb);
-        if inner_rect.origin.y > px(1.0) {
-            inner_moved = true;
-            break;
-        }
+    let paints_before_inner = app
+        .app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .paint_counters();
+    assert!(
+        wait_until(|| crate::render::compositor_thread::compositor()
+            .motion_report(window)
+            .is_some_and(|report| report.done)),
+        "内层滚动滑轨必须收敛到完成"
+    );
+    assert_eq!(
+        app.app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .paint_counters(),
+        paints_before_inner,
+        "内层交棒期间 UI 不得跑任何一帧绘制"
+    );
+    let frames = composite_archive(&sink);
+    let mut outer_values = Vec::new();
+    let mut inner_values = Vec::new();
+    for (_, payload) in &frames {
+        let Some(palette) = payload.palette() else {
+            continue;
+        };
+        outer_values.push(palette.slot_translate(outer_thumb_slot)[1]);
+        inner_values.push(palette.slot_translate(inner_thumb_slot)[1]);
     }
-    assert!(inner_moved, "内层 thumb 必须随内层交棒推进");
-    pump_until_done(window, inner_slot);
+    assert!(
+        inner_values.len() >= 3,
+        "合成器必须推出多个内层滑块帧：{inner_values:?}"
+    );
+    let mut previous = f32::NEG_INFINITY;
+    for value in &inner_values {
+        assert!(*value >= previous, "内层滑块不得跳回：{inner_values:?}");
+        previous = *value;
+    }
+    assert!(
+        inner_values.last() > inner_values.first(),
+        "内层滑块必须随内层交棒推进：{inner_values:?}"
+    );
+    assert!(
+        outer_values.iter().all(|value| *value == outer_values[0]),
+        "内层交棒期间外层滑块不得移动：{outer_values:?}"
+    );
+
+    assert!(
+        converge_scroll(&mut app, window).is_some(),
+        "内层交棒必须收敛"
+    );
     for _ in 0..8 {
         app.app_mut().request_frame_hook();
         app.app_mut().run_frame_hook();
         let _ = app.app_mut().frame(window).expect("window").expect("frame");
         if handoffs(&app, window) == 0
-            && thumb_layout(&app, inner_thumb) == thumb_rect_for(OUTER_TARGET)
+            && thumb_layout(&app, inner_thumb) == authority_thumb_rect(OUTER_TARGET)
         {
             break;
         }
@@ -2206,7 +2962,7 @@ fn nested_scroll_containers_keep_separate_thumbs_during_each_handoff() {
     assert_eq!(handoffs(&app, window), 0, "内层交棒必须收敛");
     assert_eq!(
         thumb_layout(&app, inner_thumb),
-        thumb_rect_for(OUTER_TARGET),
+        authority_thumb_rect(OUTER_TARGET),
         "内层 thumb 必须停在内层目标偏移（与外层各自独立）"
     );
     assert_eq!(offset_of(&app, window, scene.outer), OUTER_TARGET);

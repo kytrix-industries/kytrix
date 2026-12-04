@@ -86,6 +86,27 @@ pub(crate) fn render_payload(
     readback(&mut renderer)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn render_payload_frames(
+    app: &App,
+    size: (u32, u32),
+    frames: &[(Plan, FramePayload)],
+) -> Result<SnapshotImage, EngineError> {
+    let mut renderer = offscreen_gpu(size)?;
+    upload_atlases(app, &mut renderer);
+    let mut timings = FrameTimings::new();
+    for (index, (plan, payload)) in frames.iter().enumerate() {
+        let mut frame = FramePlan::new(*plan, index == 0);
+        renderer.submit_snapshot(
+            FrameIndex::from_raw(index as u32 + 1),
+            payload,
+            &mut frame,
+            &mut timings,
+        )?;
+    }
+    readback(&mut renderer)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PixelFrame {
     Idle,

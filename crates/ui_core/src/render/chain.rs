@@ -511,6 +511,24 @@ impl Palettes {
         &self.alpha
     }
 
+    pub(crate) fn with_translate_slots(
+        &self,
+        entries: &[(u32, [f32; 2])],
+        epoch: u32,
+    ) -> Arc<Self> {
+        let mut next = self.clone();
+        let mut transforms: Vec<[f32; 4]> = self.device_transforms.to_vec();
+        for (slot, value) in entries {
+            if let Some(entry) = transforms.get_mut(*slot as usize) {
+                entry[0] = value[0];
+                entry[1] = value[1];
+            }
+        }
+        next.device_transforms = Arc::from(transforms);
+        next.epoch = epoch;
+        Arc::new(next)
+    }
+
     pub(crate) fn with_motion(
         &self,
         evaluation: &crate::render::motion::MotionEvaluation,

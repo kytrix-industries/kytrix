@@ -39,6 +39,18 @@ pub(crate) struct ScrollDelta {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScrollThumbOverlay {
+    pub scroll_slot: u32,
+    pub translate_slot: u32,
+    pub base: [f32; 2],
+    pub position: [f32; 2],
+    pub travel: [f32; 2],
+    pub limit: [f32; 2],
+    pub damage: crate::math::DeviceRect,
+    pub thumb_scroll: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ScrollSlotPaint {
     pub offset: LogicalPoint,
     pub viewport: DeviceRect,
@@ -78,7 +90,7 @@ pub(crate) struct SceneDelta {
     pub palette: Option<PaletteUpdate>,
     pub motion: Option<Arc<crate::render::motion::MotionTable>>,
     pub scroll_slides: Option<Arc<[crate::render::motion::ScrollSlide]>>,
-    pub scroll_thumbs: bool,
+    pub scroll_thumbs: Option<Arc<[ScrollThumbOverlay]>>,
     pub geometries: Vec<(GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>)>,
     pub layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     pub full: bool,
@@ -96,7 +108,7 @@ impl SceneDelta {
             palette: None,
             motion: None,
             scroll_slides: None,
-            scroll_thumbs: false,
+            scroll_thumbs: None,
             geometries: Vec::with_capacity(0),
             layers: None,
             full: false,
@@ -122,7 +134,9 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
         ..
     } = old;
     new.header.plan = header.plan.merge(new.header.plan);
-    new.scroll_thumbs |= scroll_thumbs;
+    if new.scroll_thumbs.is_none() {
+        new.scroll_thumbs = scroll_thumbs;
+    }
     let new_was_full = new.full;
     new.full |= full;
     if new.order.is_none() {
@@ -613,6 +627,13 @@ impl ScrollTable {
         }
         self.current[index] = offset;
         true
+    }
+
+    pub(crate) fn offset(&self, slot: u32) -> LogicalPoint {
+        self.current
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(LogicalPoint::ZERO)
     }
 
     pub(crate) fn viewport(&self, slot: u32) -> Option<DeviceRect> {

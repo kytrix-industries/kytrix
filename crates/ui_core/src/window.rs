@@ -959,10 +959,6 @@ impl Window {
             .copied()
             .any(|other| other != container && self.tree.is_ancestor(container, other))
     }
-    #[must_use]
-    pub(crate) fn has_scroll_thumbs(&self) -> bool {
-        !self.scroll_thumbs.is_empty()
-    }
     pub(crate) fn replace_scroll_handoff(&mut self, handoff: crate::render::motion::ScrollHandoff) {
         match self
             .scroll_handoffs

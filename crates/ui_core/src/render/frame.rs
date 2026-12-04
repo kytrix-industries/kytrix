@@ -18,6 +18,7 @@ use crate::{
 
 const INSTANCE_BYTES: usize = size_of::<GpuPrimitive>();
 
+#[derive(Clone)]
 pub(crate) struct InstanceChunk {
     start: u32,
     bytes: Arc<[u8]>,
@@ -236,6 +237,23 @@ impl FramePayload {
         self.palette = palette;
     }
 
+    #[cfg(test)]
+    pub(crate) fn absorb_ref(&mut self, dropped: &Self) {
+        absorb_chunks_ref(&mut self.chunks, &dropped.chunks, self.instance_count);
+        absorb_chunks_ref(&mut self.run_chunks, &dropped.run_chunks, self.run_count);
+        absorb_chunks_ref(&mut self.quad_chunks, &dropped.quad_chunks, self.quad_count);
+        if self.palette.is_none() {
+            self.palette = dropped.palette.clone();
+        }
+        if self.layers.is_none() {
+            self.layers = dropped.layers.clone();
+        }
+        if self.motion.is_none() {
+            self.motion = dropped.motion.clone();
+        }
+        self.bounds_reliable &= dropped.bounds_reliable;
+    }
+
     pub(crate) fn set_bounds_reliable(&mut self, reliable: bool) {
         self.bounds_reliable = reliable;
     }
@@ -376,6 +394,30 @@ fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>
                 .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
         if !covered {
             result.push(older);
+        }
+    }
+    result.append(kept);
+    *kept = result;
+}
+
+#[cfg(test)]
+fn absorb_chunks_ref(kept: &mut Vec<InstanceChunk>, dropped: &[InstanceChunk], count: u32) {
+    if dropped.is_empty() {
+        return;
+    }
+    let mut result: Vec<InstanceChunk> = Vec::with_capacity(dropped.len());
+    let exhaustive = dropped.len().saturating_mul(kept.len()) <= 4096;
+    for older in dropped {
+        let range = older.range();
+        if range.end > count {
+            continue;
+        }
+        let covered = exhaustive
+            && kept
+                .iter()
+                .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
+        if !covered {
+            result.push(older.clone());
         }
     }
     result.append(kept);

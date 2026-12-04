@@ -1355,6 +1355,7 @@ pub(crate) struct InstanceEncoder {
     scratch_runs: Vec<GpuGlyphRun>,
     scratch_quads: Vec<GpuGlyphQuad>,
     scratch_parts: SmallVec<[SegmentPart; 2]>,
+    translate_pads: SmallVec<[(u32, [i32; 2]); 4]>,
     encoded_chunks: usize,
     encoded_geometry_chunks: usize,
     written_bytes: usize,
@@ -1379,6 +1380,7 @@ impl InstanceEncoder {
             scratch_runs: Vec::new(),
             scratch_quads: Vec::new(),
             scratch_parts: SmallVec::new(),
+            translate_pads: SmallVec::new(),
             encoded_chunks: 0,
             encoded_geometry_chunks: 0,
             reused_segments: 0,
@@ -1404,8 +1406,18 @@ impl InstanceEncoder {
     }
 
     pub(crate) fn rebuild_ops<S: ChunkSource>(&mut self, source: &S) {
-        build_ops(&mut self.buffer, source.order(), self.palette.as_deref());
+        build_ops(
+            &mut self.buffer,
+            source.order(),
+            self.palette.as_deref(),
+            &self.translate_pads,
+        );
         self.buffer.refresh_ops_shared();
+    }
+
+    pub(crate) fn set_translate_pads(&mut self, pads: &[(u32, [i32; 2])]) {
+        self.translate_pads.clear();
+        self.translate_pads.extend_from_slice(pads);
     }
 
     pub(crate) fn set_image_layers(&mut self, layers: u32) {
@@ -1498,11 +1510,21 @@ impl InstanceEncoder {
             geometry,
         )?;
         if ops_stale {
-            build_ops(&mut self.buffer, order, palette.as_deref());
+            build_ops(
+                &mut self.buffer,
+                order,
+                palette.as_deref(),
+                &self.translate_pads,
+            );
         }
         if self.encoded_chunks == 0 && !order.is_empty() && self.buffer.needs_compaction() {
             compact(&mut self.buffer, order);
-            build_ops(&mut self.buffer, order, palette.as_deref());
+            build_ops(
+                &mut self.buffer,
+                order,
+                palette.as_deref(),
+                &self.translate_pads,
+            );
         }
         self.reused_segments = order.len().saturating_sub(self.encoded_chunks);
         Ok(())
@@ -1539,6 +1561,7 @@ impl InstanceEncoder {
                 written_bytes,
                 scanned_chunks,
                 palette,
+                translate_pads,
                 ..
             } = self;
             *scanned_chunks = chunks.len();
@@ -1614,6 +1637,7 @@ impl InstanceEncoder {
                             segment,
                             &buffer.runs,
                             palette.as_deref(),
+                            translate_pads,
                         );
                     }
                     continue;
@@ -1785,6 +1809,7 @@ impl InstanceEncoder {
                         segment,
                         &buffer.runs,
                         palette.as_deref(),
+                        translate_pads,
                     );
                 }
             }
@@ -1798,7 +1823,7 @@ impl InstanceEncoder {
                 buffer.geometry = geometry_ops;
                 if *encoded_chunks == 0 && *reused_segments > 0 && buffer.needs_compaction() {
                     compact(buffer, order);
-                    build_ops(buffer, order, palette.as_deref());
+                    build_ops(buffer, order, palette.as_deref(), translate_pads);
                 }
             }
         }
@@ -2235,11 +2260,16 @@ fn append_segment_ops(
     segment: &ChunkSegment,
     runs: &[GpuGlyphRun],
     palette: Option<&crate::render::chain::Palettes>,
+    pads: &[(u32, [i32; 2])],
 ) {
     let mut cursor = segment.start;
     let mut chunk_counted = false;
     let shift = segment_translate(palette, segment.translate);
     let scale = crate::render::chain::chunk_scale(palette, segment.translate);
+    let pad = pads
+        .iter()
+        .find(|(index, _)| *index == segment.translate)
+        .map(|(_, pad)| *pad);
     for part in &segment.parts {
         match part {
             SegmentPart::Instances {
@@ -2275,7 +2305,18 @@ fn append_segment_ops(
                     chunk_counted = true;
                 }
                 group.len += *len;
-                group.bounds = group.bounds.union(map_bounds(*bounds, scale, shift));
+                let mut mapped = map_bounds(*bounds, scale, shift);
+                if let Some(pad) = pad
+                    && (pad[0] > 0 || pad[1] > 0)
+                {
+                    mapped = DeviceRect::from_edges(
+                        mapped.x0 - dp(pad[0]),
+                        mapped.y0 - dp(pad[1]),
+                        mapped.x1 + dp(pad[0]),
+                        mapped.y1 + dp(pad[1]),
+                    );
+                }
+                group.bounds = group.bounds.union(mapped);
                 cursor += *len;
             }
             SegmentPart::Glyphs {
@@ -2325,6 +2366,7 @@ fn build_ops(
     buffer: &mut InstanceBuffer,
     order: &[crate::paint::scene::ChunkId],
     palette: Option<&crate::render::chain::Palettes>,
+    pads: &[(u32, [i32; 2])],
 ) {
     let mut ops = std::mem::take(&mut buffer.ops);
     ops.clear();
@@ -2346,6 +2388,7 @@ fn build_ops(
             segment,
             &buffer.runs,
             palette,
+            pads,
         );
     }
     flush_group(&mut ops, &mut group);

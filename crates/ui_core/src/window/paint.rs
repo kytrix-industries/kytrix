@@ -8,7 +8,7 @@ use crate::test_support::record::{DeltaRecord, PaintLog};
 use crate::{
     error::EngineError,
     focus::visible::FocusPaint,
-    math::{LogicalRect, physical_px},
+    math::{LogicalPx, LogicalRect, physical_px},
     node::id::NodeId,
     paint::{
         pass::{PaintPass, PaintReport},
@@ -223,7 +223,7 @@ pub(crate) fn paint_frame(
     delta.palette = window.tree.chains_mut().take_palette();
     delta.motion = window.take_motion();
     delta.scroll_slides = crate::app::scroll_motion::take_slides(window, full_paint);
-    delta.scroll_thumbs = window.has_scroll_thumbs();
+    delta.scroll_thumbs = scroll_thumb_overlays(window);
     {
         perf_guard!(Absorb);
         if let Some(previous) = window.pending_delta.take() {
@@ -305,6 +305,107 @@ fn refresh_scroll_offsets(window: &mut Window) -> Option<crate::render::damage::
     }
     let frame = window.frame_rect();
     Some(window.damage.finish(frame))
+}
+
+fn scroll_thumb_overlays(
+    window: &Window,
+) -> Option<std::sync::Arc<[crate::render::delta::ScrollThumbOverlay]>> {
+    if window.scroll_thumbs.is_empty() {
+        return None;
+    }
+    let mut overlays: Vec<crate::render::delta::ScrollThumbOverlay> =
+        Vec::with_capacity(window.scroll_thumbs.len());
+    for (container, thumb) in window.scroll_thumbs.iter().copied() {
+        let slot = window.tree.scroll_slot_cached(container);
+        if slot == 0 {
+            continue;
+        }
+        let Some(state) = window.tree.scroll_slot(container) else {
+            continue;
+        };
+        let Some(track) = window.tree.parent(thumb) else {
+            continue;
+        };
+        let (Ok(track_node), Ok(thumb_node)) = (window.tree.get(track), window.tree.get(thumb))
+        else {
+            continue;
+        };
+        let Some(override_layout) = thumb_node.layout_override() else {
+            continue;
+        };
+        let Some(chunk) = window.tree.chunk_of(thumb) else {
+            continue;
+        };
+        let translate = window.tree.chunks.chunk_translate(chunk);
+        if translate == crate::paint::scene::CHUNK_TRANSLATE_NONE {
+            continue;
+        }
+        let Some(translate_slot) = crate::render::chain::translate_slot(translate) else {
+            continue;
+        };
+        let Some(base) = window.tree.chains().translate_base_at(translate) else {
+            continue;
+        };
+        let viewport = crate::interaction::scroll::viewport(window.tree(), container).size;
+        let track_size = track_node.layout().bounds.size;
+        let rect = override_layout.rect;
+        let travel = [
+            (track_size.width - rect.size.width)
+                .max(LogicalPx::ZERO)
+                .value(),
+            (track_size.height - rect.size.height)
+                .max(LogicalPx::ZERO)
+                .value(),
+        ];
+        let limit = [
+            (state.content.width - viewport.width)
+                .max(LogicalPx::ZERO)
+                .value(),
+            (state.content.height - viewport.height)
+                .max(LogicalPx::ZERO)
+                .value(),
+        ];
+        let Some(chunk_entry) = window.tree.chunks.get(chunk) else {
+            continue;
+        };
+        let factor = window.scale.factor();
+        let local = window
+            .scale
+            .to_covering_device_rect(chunk_entry.bounds_local);
+        let pad = [
+            if limit[0] > 0.0 {
+                (travel[0] * factor).ceil() as i32 + 1
+            } else {
+                1
+            },
+            if limit[1] > 0.0 {
+                (travel[1] * factor).ceil() as i32 + 1
+            } else {
+                1
+            },
+        ];
+        let shift = [
+            (base.x.value() * factor).round() as i32,
+            (base.y.value() * factor).round() as i32,
+        ];
+        let damage = crate::math::DeviceRect::new(
+            crate::math::dp(local.x0.value() + shift[0] - pad[0]),
+            crate::math::dp(local.y0.value() + shift[1] - pad[1]),
+            crate::math::dp(local.x1.value() + shift[0] + pad[0]),
+            crate::math::dp(local.y1.value() + shift[1] + pad[1]),
+        );
+        overlays.push(crate::render::delta::ScrollThumbOverlay {
+            scroll_slot: slot,
+            translate_slot,
+            base: [base.x.value(), base.y.value()],
+            position: [rect.origin.x.value(), rect.origin.y.value()],
+            travel,
+            limit,
+            damage,
+            thumb_scroll: window.tree.chunks.chunk_scroll(chunk),
+        });
+    }
+    (!overlays.is_empty()).then(|| std::sync::Arc::from(overlays))
 }
 
 fn sync_scroll_offsets(window: &mut Window) -> bool {
