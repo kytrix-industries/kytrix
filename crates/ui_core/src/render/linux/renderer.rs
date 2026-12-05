@@ -31,7 +31,10 @@ use crate::{
         atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
         color::Color,
     },
-    platform::{dispatcher::Dispatcher, linux::presentation::PresentationHandle},
+    platform::{
+        dispatcher::Dispatcher, linux::presentation::PresentationHandle,
+        wayland::configure::ConfigureAck,
+    },
     render::{
         DirtyRects, RenderStats,
         color::background_linear,
@@ -75,6 +78,7 @@ impl Renderer {
         surface: wl_surface::WlSurface,
         presentation: Option<PresentationHandle>,
         dispatcher: Arc<Dispatcher>,
+        configure_ack: Arc<ConfigureAck>,
     ) -> Result<Self, EngineError> {
         let gpu = GpuRenderer::new_for_surface(
             display,
@@ -85,7 +89,13 @@ impl Renderer {
             surface,
         )?;
         Ok(Self {
-            target: RenderTarget::Window(WindowRenderer::new(gpu, size, presentation, dispatcher)?),
+            target: RenderTarget::Window(WindowRenderer::new(
+                gpu,
+                size,
+                presentation,
+                dispatcher,
+                configure_ack,
+            )?),
             error: None,
         })
     }
@@ -128,6 +138,7 @@ impl Renderer {
             RenderTarget::Offscreen(_) => None,
             RenderTarget::Window(window) => Some(Arc::new(WindowFrameSink {
                 shared: Arc::clone(&window.shared),
+                configure_ack: Arc::clone(&window.configure_ack),
             })),
         }
     }
@@ -303,11 +314,16 @@ impl StickyError {
 
 struct WindowFrameSink {
     shared: Arc<Shared>,
+    configure_ack: Arc<ConfigureAck>,
 }
 
 impl FrameSink for WindowFrameSink {
     fn submit(&self, request: FrameRequest) -> bool {
         if !self.shared.alive() {
+            return false;
+        }
+        if let Err(error) = self.configure_ack.ack_pending() {
+            self.shared.publish_error(error);
             return false;
         }
         self.shared.publish_frame(request);
@@ -319,6 +335,7 @@ struct WindowRenderer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     surface: (u32, u32),
+    configure_ack: Arc<ConfigureAck>,
     stats: RenderStats,
     #[cfg(feature = "hud")]
     samples: Vec<GpuTimerSample>,
@@ -334,6 +351,7 @@ impl WindowRenderer {
         size: (u32, u32),
         presentation: Option<PresentationHandle>,
         dispatcher: Arc<Dispatcher>,
+        configure_ack: Arc<ConfigureAck>,
     ) -> Result<Self, EngineError> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new()),
@@ -352,6 +370,7 @@ impl WindowRenderer {
             shared,
             thread: Some(thread),
             surface: (size.0.max(1), size.1.max(1)),
+            configure_ack,
             stats: RenderStats::default(),
             #[cfg(feature = "hud")]
             samples: Vec::with_capacity(3),
@@ -959,7 +978,11 @@ mod tests {
         error::EngineError,
         math::{dp, px},
         paint::atlas::AtlasKind,
-        render::{DirtyRects, RenderStats, compositor::Plan, frame::LatestFrame},
+        render::{
+            DirtyRects, RenderStats,
+            compositor::Plan,
+            frame::{FrameSink, LatestFrame},
+        },
         window::FrameIndex,
     };
 
@@ -985,6 +1008,82 @@ mod tests {
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             dispatcher: None,
         })
+    }
+
+    fn frame_request(index: u32) -> crate::render::frame::FrameRequest {
+        crate::render::frame::FrameRequest {
+            index: crate::window::FrameIndex::from_raw(index),
+            payload: crate::render::frame::FramePayload::empty(),
+            plan: Plan::Full,
+            surface: (1, 1),
+            scale: 1.0,
+            surface_local: crate::math::LogicalSize::new(px(1.0), px(1.0)),
+            buffer_scale: 1,
+            published_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn the_frame_sink_acks_a_pending_configure_before_publishing() {
+        let shared = test_shared();
+        let weak = Arc::downgrade(&shared);
+        let ack = Arc::new(super::ConfigureAck::new(move |serial| {
+            assert_eq!(serial, 3);
+            let shared = weak.upgrade().expect("shared is alive");
+            assert!(
+                !shared.lock().frame.has_pending(),
+                "ack_configure 必须在帧交给 GPU 线程（queue_present commit）之前完成"
+            );
+            Ok(())
+        }));
+        ack.note_pending(3);
+        let sink = super::WindowFrameSink {
+            shared: Arc::clone(&shared),
+            configure_ack: ack,
+        };
+        assert!(sink.submit(frame_request(1)));
+        assert!(
+            shared.lock().frame.has_pending(),
+            "ack 之后帧必须照常发布给 GPU 线程"
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_pending_configure_publishes_directly() {
+        let shared = test_shared();
+        let ack = Arc::new(super::ConfigureAck::new(|_| {
+            panic!("没有 pending configure 时不得 ack_configure")
+        }));
+        let sink = super::WindowFrameSink {
+            shared: Arc::clone(&shared),
+            configure_ack: ack,
+        };
+        assert!(sink.submit(frame_request(2)));
+        assert!(shared.lock().frame.has_pending());
+    }
+
+    #[test]
+    fn a_failed_configure_ack_drops_the_frame_and_reports_the_error() {
+        let shared = test_shared();
+        let ack = Arc::new(super::ConfigureAck::new(|_| {
+            Err(EngineError::AppInit {
+                detail: SmolStr::new_static("ack_configure failed"),
+            })
+        }));
+        ack.note_pending(4);
+        let sink = super::WindowFrameSink {
+            shared: Arc::clone(&shared),
+            configure_ack: ack,
+        };
+        assert!(!sink.submit(frame_request(3)));
+        assert!(
+            !shared.lock().frame.has_pending(),
+            "ack 失败时不得把帧交给 GPU 线程去 commit"
+        );
+        match shared.take_error().expect("ack 错误必须上报") {
+            EngineError::AppInit { detail } => assert_eq!(detail, "ack_configure failed"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

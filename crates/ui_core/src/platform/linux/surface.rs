@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use smol_str::SmolStr;
 use wayland_client::{
@@ -55,7 +58,7 @@ use crate::{
             window,
         },
         wayland::{
-            configure::{AckAction, ConfigureLatch},
+            configure::{AckAction, ConfigureAck, ConfigureLatch},
             frame_gate::{CallbackToken, FrameGate},
             ime::ImeState,
             input, owner,
@@ -165,6 +168,8 @@ struct WindowSurface {
     close_requested: bool,
     frame_gate: FrameGate,
     frame_callback: Option<(ObjectId, CallbackToken)>,
+    frame_callback_at: Option<Instant>,
+    ack: Arc<ConfigureAck>,
     presented_order: PresentedOrder,
     presentation_inbox: PresentationInbox,
 }
@@ -374,6 +379,14 @@ impl WaylandState {
         };
         let uses_viewport = viewport.is_some();
         let minimum = options.min_size.unwrap_or(window::MIN_SIZE_LOGICAL);
+        let ack = Arc::new(ConfigureAck::new({
+            let xdg_surface = xdg_surface.clone();
+            let connection = self.connection.clone();
+            move |serial| {
+                xdg_surface.ack_configure(serial);
+                flush_connection(&connection)
+            }
+        }));
         self.windows.push(WindowSurface {
             id,
             surface,
@@ -408,6 +421,8 @@ impl WaylandState {
             close_requested: false,
             frame_gate: FrameGate::new(),
             frame_callback: None,
+            frame_callback_at: None,
+            ack,
             presented_order: PresentedOrder::new(),
             presentation_inbox: PresentationInbox::new(),
         });
@@ -839,8 +854,34 @@ impl WaylandState {
         self.windows[index].frame_gate.is_ready()
     }
 
+    pub(crate) fn take_frame_callback_at(&mut self, index: usize) -> Option<Instant> {
+        self.windows[index].frame_callback_at.take()
+    }
+
     pub(crate) fn note_frame_not_committed(&mut self, index: usize) {
         self.windows[index].frame_gate.note_not_committed();
+    }
+
+    pub(crate) fn configure_ack(&self, index: usize) -> Arc<ConfigureAck> {
+        Arc::clone(&self.windows[index].ack)
+    }
+
+    pub(crate) fn transfer_pending_configure(&mut self, index: usize) {
+        let Some(serial) = self.windows[index].configure.take_pending() else {
+            return;
+        };
+        self.windows[index].ack.note_pending(serial);
+    }
+
+    pub(crate) fn ack_pending_configure(&mut self, index: usize) -> Result<(), EngineError> {
+        if let Some(serial) = self.windows[index].configure.take_pending() {
+            self.windows[index].ack.note_pending(serial);
+        }
+        self.windows[index].ack.ack_pending()
+    }
+
+    pub(crate) fn flush(&self) -> Result<(), EngineError> {
+        flush_connection(&self.connection)
     }
 
     pub(crate) fn presentation_handle(&mut self, index: usize) -> Option<PresentationHandle> {
@@ -905,17 +946,10 @@ impl WaylandState {
             .note(data.frame(), outcome);
     }
 
-    pub(crate) fn ack_pending_configure(&mut self, index: usize) -> bool {
-        let Some(serial) = self.windows[index].configure.on_frame_published() else {
-            return false;
-        };
-        self.windows[index].xdg_surface.ack_configure(serial);
-        true
-    }
-
     fn sync_frame_gate_visibility(&mut self, index: usize) {
         if !self.is_visible(index) {
             self.windows[index].frame_gate.force_idle();
+            self.windows[index].frame_callback_at = None;
         }
     }
 
@@ -1282,6 +1316,21 @@ fn classify_dispatch_error(error: &wayland_client::DispatchError) -> WaylandErro
     }
 }
 
+fn flush_connection(connection: &Connection) -> Result<(), EngineError> {
+    match connection.flush() {
+        Ok(()) => Ok(()),
+        Err(wayland_client::backend::WaylandError::Io(error))
+            if error.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(EngineError::Wayland {
+            kind: classify_backend_error(&error),
+            detail: smol_str::format_smolstr!("flush: {error}"),
+        }),
+    }
+}
+
 fn bind<P>(
     globals: &GlobalList,
     queue: &QueueHandle<WaylandState>,
@@ -1511,6 +1560,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
             }
             let token = *token;
             state.windows[index].frame_callback = None;
+            state.windows[index].frame_callback_at = Some(Instant::now());
             state.windows[index].frame_gate.on_callback(token);
             if !state.windows[index].mapped {
                 state.windows[index].mapped = true;
@@ -1550,7 +1600,10 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandState {
                 return;
             };
             match state.windows[index].configure.on_surface_configure(serial) {
-                AckAction::AckNow => xdg_surface.ack_configure(serial),
+                AckAction::AckNow => {
+                    state.windows[index].ack.clear_pending();
+                    xdg_surface.ack_configure(serial);
+                }
                 AckAction::Defer => {}
             }
         }
