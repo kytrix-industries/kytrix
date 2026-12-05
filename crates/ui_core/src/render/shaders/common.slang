@@ -79,6 +79,7 @@ struct GlyphQuadData {
     float2 uv_hi;
     uint page;
     uint color;
+    uint run_ordinal;
 };
 
 struct LayerUniform {
@@ -121,6 +122,7 @@ GlyphQuadData glyph_quad(uint index, StructuredBuffer<GpuGlyphQuad> glyph_quads)
     data.uv_hi = float2(glyph_uv_unit(quad.uv23 & 0xFFFFu), glyph_uv_unit(quad.uv23 >> 16));
     data.page = (quad.wh_page_flags >> 16) & 0xFFu;
     data.color = (quad.wh_page_flags >> 24) & 0x1u;
+    data.run_ordinal = (quad.wh_page_flags >> 25) & 0x7Fu;
     return data;
 }
 

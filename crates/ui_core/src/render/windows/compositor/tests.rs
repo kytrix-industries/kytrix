@@ -1730,7 +1730,6 @@ fn render_layer_composite(
                 draw_ops(
                     list,
                     shared.pipeline(),
-                    payload.ops(),
                     None,
                     &mut renderer.geometry,
                     payload,

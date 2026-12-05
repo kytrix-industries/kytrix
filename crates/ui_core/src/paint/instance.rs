@@ -392,13 +392,6 @@ impl FrameOp {
     }
 }
 
-pub(crate) fn scroll_offset(scroll: &[[f32; 2]], op: FrameOp) -> [f32; 2] {
-    scroll
-        .get(op.scroll() as usize)
-        .copied()
-        .unwrap_or([0.0, 0.0])
-}
-
 pub(crate) fn scrolled_scissor(
     scroll_clip: &[[i32; 4]],
     slot: u32,

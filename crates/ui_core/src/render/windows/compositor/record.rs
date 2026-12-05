@@ -25,14 +25,14 @@ use crate::{
     paint::{
         atlas::AtlasKind,
         geometry::GeometryPipeline,
-        instance::{FrameOp, GeometryDrawGpu, scroll_offset},
+        instance::{FrameOp, GeometryDrawGpu},
     },
     render::{
         RenderStats,
         chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         damage::MAX_DAMAGE_RECTS,
-        frame::{FramePayload, FrameSlot},
+        frame::{BatchKind, DrawBatch, FramePayload, FrameSlot},
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
             layer_composite_bounds, layer_composite_words, layer_slot,
@@ -657,7 +657,7 @@ pub(super) fn record(
                 if bounds_reliable {
                     recorder
                         .buckets
-                        .build(payload.ops(), &damage, payload.scroll());
+                        .build(payload.batches(), &damage, payload.scroll());
                 }
                 let buckets = bounds_reliable.then_some(&*recorder.buckets);
                 for scissor in rects {
@@ -824,14 +824,14 @@ fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32
     let mut clip_baked_draws = 0u32;
     let mut clipped_px = 0u64;
     let mut approximate_heads: Vec<u32> = Vec::new();
-    for op in payload.ops() {
-        let FrameOp::Instances { start, len, .. } = *op else {
+    for batch in payload.batches() {
+        if batch.kind != BatchKind::Instances {
             continue;
-        };
+        }
         let stride = core::mem::size_of::<crate::paint::instance::GpuPrimitive>();
         let (Some(begin), Some(span)) = (
-            (start as usize).checked_mul(stride),
-            (len as usize).checked_mul(stride),
+            (batch.start as usize).checked_mul(stride),
+            (batch.count as usize).checked_mul(stride),
         ) else {
             continue;
         };
@@ -860,7 +860,7 @@ fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32
         if !clipped {
             continue;
         }
-        let bounds = scrolled_bounds(*op, payload.scroll());
+        let bounds = scrolled_batch_bounds(batch, payload.scroll());
         let area = u64::from(bounds.width().value().max(0) as u32)
             .saturating_mul(u64::from(bounds.height().value().max(0) as u32));
         clipped_px = clipped_px.saturating_add(area);
@@ -896,7 +896,7 @@ impl OpBuckets {
         }
     }
 
-    fn build(&mut self, ops: &[FrameOp], damage: &DamageRects, scroll: &[[f32; 2]]) {
+    fn build(&mut self, batches: &[DrawBatch], damage: &DamageRects, scroll: &[[f32; 2]]) {
         let rects = damage.as_slice();
         self.buckets.truncate(rects.len());
         self.buckets
@@ -905,14 +905,14 @@ impl OpBuckets {
         for (slot, rect) in self.buckets.iter_mut().zip(rects) {
             slot.0 = *rect;
             slot.1.clear();
-            for (index, op) in ops.iter().enumerate() {
-                if scrolled_bounds(*op, scroll).overlaps_inclusive(*rect) {
+            for (index, batch) in batches.iter().enumerate() {
+                if scrolled_batch_bounds(batch, scroll).overlaps_inclusive(*rect) {
                     slot.1.push(index as u32);
                 }
             }
             self.visits = self.visits.saturating_add(slot.1.len() as u32);
         }
-        self.budget = (ops.len().saturating_mul(rects.len())) as u32;
+        self.budget = (batches.len().saturating_mul(rects.len())) as u32;
     }
 
     fn hits(&self, scissor: RECT) -> Option<&[u32]> {
@@ -928,9 +928,12 @@ impl OpBuckets {
     }
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
-    let offset = scroll_offset(scroll, op);
-    op.bounds().translate(DevicePoint::new(
+fn scrolled_batch_bounds(batch: &DrawBatch, scroll: &[[f32; 2]]) -> DeviceRect {
+    let offset = scroll
+        .get(batch.scroll as usize)
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    batch.bounds.translate(DevicePoint::new(
         dp(offset[0].round() as i32),
         dp(offset[1].round() as i32),
     ))
@@ -939,7 +942,6 @@ fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
 pub(super) fn draw_ops(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
-    ops: &[FrameOp],
     buckets: Option<&OpBuckets>,
     geometry: &mut GeometryRegistry,
     payload: &FramePayload,
@@ -952,8 +954,9 @@ pub(super) fn draw_ops(
     let mut visited = 0u32;
     let mut last_pipeline: Option<PsoTag> = None;
     let mut last_topology: Option<i32> = None;
+    let batches = payload.batches();
     let hits = buckets.and_then(|buckets| buckets.hits(scissor));
-    let count = hits.map_or(ops.len(), <[u32]>::len);
+    let count = hits.map_or(batches.len(), <[u32]>::len);
     let shift = view.shift();
     let device_scissor = [
         scissor.left - shift[0],
@@ -972,13 +975,20 @@ pub(super) fn draw_ops(
             Some(hits) => hits[position],
             None => position as u32,
         };
-        let Some(op) = ops.get(index as usize) else {
+        let Some(batch) = batches.get(index as usize) else {
             continue;
         };
-        if (index as usize) < view.start || (index as usize) >= view.end {
+        if batch.first_op as usize >= view.end
+            || (batch.first_op + batch.op_len) as usize <= view.start
+        {
             continue;
         }
-        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        debug_assert!(
+            batch.first_op as usize >= view.start
+                && (batch.first_op + batch.op_len) as usize <= view.end,
+            "批次不得跨 DrawView 边界"
+        );
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(batch.effect));
         match view.scope {
             DrawScope::All => {}
             DrawScope::Unlayered => {
@@ -993,20 +1003,19 @@ pub(super) fn draw_ops(
             }
         }
         if payload.bounds_reliable()
-            && !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds)
+            && !scrolled_batch_bounds(batch, payload.scroll()).overlaps_inclusive(scissor_bounds)
         {
             continue;
         }
         visited = visited.saturating_add(1);
-        let alpha_index = match op.effect() {
+        let alpha_index = match batch.effect {
             crate::paint::scene::CHUNK_EFFECT_NONE => 0,
             effect => effect.saturating_add(1),
         };
         let alpha_content = matches!(view.scope, DrawScope::Layer(_));
-        match *op {
-            FrameOp::Instances {
-                start, len, scroll, ..
-            } => {
+        match batch.kind {
+            BatchKind::Instances => {
+                let (start, len, scroll) = (batch.start, batch.count, batch.scroll);
                 if len == 0 {
                     continue;
                 }
@@ -1070,16 +1079,9 @@ pub(super) fn draw_ops(
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::GlyphRun {
-                run,
-                quad_base,
-                quads,
-                scroll,
-                ..
-            } => {
-                if quads == 0 {
-                    continue;
-                }
+            BatchKind::GlyphRun => {
+                let (run, quad_base, quads, scroll) =
+                    (batch.start, batch.quad_base, batch.count, batch.scroll);
                 let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
@@ -1141,12 +1143,17 @@ pub(super) fn draw_ops(
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::Geometry {
-                index: draw_index,
-                clip_index,
-                clip_rect,
-                ..
-            } => {
+            BatchKind::Geometry => {
+                let Some(FrameOp::Geometry {
+                    index: draw_index,
+                    clip_index,
+                    clip_rect,
+                    ..
+                }) = payload.ops().get(batch.start as usize).copied()
+                else {
+                    debug_assert!(false, "geometry 批次必须指向 Geometry op");
+                    continue;
+                };
                 let draw = payload.geometry().get(draw_index as usize).ok_or_else(|| {
                     EngineError::GeometryRegister {
                         detail: smol_str::format_smolstr!(
@@ -1317,7 +1324,6 @@ pub(super) fn draw_layer_contents(
                     draw_ops(
                         pass.list,
                         pass.pipeline,
-                        ops,
                         None,
                         pass.geometry,
                         payload,
@@ -1369,7 +1375,6 @@ pub(super) fn draw_layer_contents(
                 draw_ops(
                     pass.list,
                     pass.pipeline,
-                    ops,
                     None,
                     pass.geometry,
                     payload,
@@ -1449,7 +1454,6 @@ pub(super) fn draw_scene_pass(
                     draw_ops(
                         list,
                         pipeline,
-                        ops,
                         buckets,
                         geometry,
                         payload,
@@ -1485,7 +1489,6 @@ pub(super) fn draw_scene_pass(
             draw_ops(
                 list,
                 pipeline,
-                ops,
                 buckets,
                 geometry,
                 payload,

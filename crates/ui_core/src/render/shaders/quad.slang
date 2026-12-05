@@ -218,14 +218,14 @@ float4 ps_main(QuadVsOut input) : SV_Target {
 
 [shader("vertex")]
 RunVsOut vs_run(uint vertex_id : SV_VertexID) {
-    uint run_index = uint(root.draw.clip.y);
-    GpuGlyphRun run = glyph_runs[run_index];
-    uint run_clip_index = run.meta.x & 0xFFFFu;
-    uint run_clip_depth = (run.meta.x >> 16) & 0xFFu;
     uint gid = vertex_id / 6u;
     uint corner_bits = (0xB64u >> ((vertex_id % 6u) * 2u)) & 3u;
     uint quad_index = uint(root.draw.clip.z) + gid;
     GlyphQuadData quad = glyph_quad(quad_index, glyph_quads);
+    uint run_index = uint(root.draw.clip.y) + quad.run_ordinal;
+    GpuGlyphRun run = glyph_runs[run_index];
+    uint run_clip_index = run.meta.x & 0xFFFFu;
+    uint run_clip_depth = (run.meta.x >> 16) & 0xFFu;
 
     float2 corner = float2(float(corner_bits & 1u), float(corner_bits >> 1u));
     float2 origin = quad.origin;

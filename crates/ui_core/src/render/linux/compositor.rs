@@ -41,7 +41,9 @@ use crate::{
         chain::Palettes,
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan, clamped_copy_metrics},
         damage::MAX_DAMAGE_RECTS,
-        frame::{FramePayload, FrameRequest, FrameSlot, MAX_FRAMES_IN_FLIGHT},
+        frame::{
+            BatchKind, DrawBatch, FramePayload, FrameRequest, FrameSlot, MAX_FRAMES_IN_FLIGHT,
+        },
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
             layer_composite_bounds, layer_composite_words, layer_slot,
@@ -2272,9 +2274,12 @@ fn scissor_rect(rect: [i32; 4]) -> vk::Rect2D {
     }
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
-    let offset = crate::paint::instance::scroll_offset(scroll, op);
-    op.bounds().translate(DevicePoint::new(
+fn scrolled_batch_bounds(batch: &DrawBatch, scroll: &[[f32; 2]]) -> DeviceRect {
+    let offset = scroll
+        .get(batch.scroll as usize)
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    batch.bounds.translate(DevicePoint::new(
         dp(offset[0].round() as i32),
         dp(offset[1].round() as i32),
     ))
@@ -2305,11 +2310,19 @@ fn draw_ops(
         dp(device_scissor[2]),
         dp(device_scissor[3]),
     );
-    for (position, op) in payload.ops().iter().enumerate() {
-        if position < view.start || position >= view.end {
+    let batches = payload.batches();
+    for batch in batches {
+        if batch.first_op as usize >= view.end
+            || (batch.first_op + batch.op_len) as usize <= view.start
+        {
             continue;
         }
-        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        debug_assert!(
+            batch.first_op as usize >= view.start
+                && (batch.first_op + batch.op_len) as usize <= view.end,
+            "批次不得跨 DrawView 边界"
+        );
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(batch.effect));
         match view.scope {
             DrawScope::All => {}
             DrawScope::Unlayered => {
@@ -2324,19 +2337,18 @@ fn draw_ops(
             }
         }
         if payload.bounds_reliable()
-            && !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds)
+            && !scrolled_batch_bounds(batch, payload.scroll()).overlaps_inclusive(scissor_bounds)
         {
             continue;
         }
-        let alpha_index = match op.effect() {
+        let alpha_index = match batch.effect {
             crate::paint::scene::CHUNK_EFFECT_NONE => 0,
             effect => effect.saturating_add(1),
         };
         let alpha_content = matches!(view.scope, DrawScope::Layer(_));
-        match *op {
-            FrameOp::Instances {
-                start, len, scroll, ..
-            } => {
+        match batch.kind {
+            BatchKind::Instances => {
+                let (start, len, scroll) = (batch.start, batch.count, batch.scroll);
                 if len == 0 {
                     continue;
                 }
@@ -2390,13 +2402,9 @@ fn draw_ops(
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::GlyphRun {
-                run,
-                quad_base,
-                quads,
-                scroll,
-                ..
-            } => {
+            BatchKind::GlyphRun => {
+                let (run, quad_base, quads, scroll) =
+                    (batch.start, batch.quad_base, batch.count, batch.scroll);
                 if quads == 0 {
                     continue;
                 }
@@ -2451,12 +2459,17 @@ fn draw_ops(
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::Geometry {
-                index,
-                clip_index,
-                clip_rect,
-                ..
-            } => {
+            BatchKind::Geometry => {
+                let Some(FrameOp::Geometry {
+                    index,
+                    clip_index,
+                    clip_rect,
+                    ..
+                }) = payload.ops().get(batch.start as usize).copied()
+                else {
+                    debug_assert!(false, "geometry 批次必须指向 Geometry op");
+                    continue;
+                };
                 let draw = payload.geometry().get(index as usize).ok_or_else(|| {
                     EngineError::GeometryRegister {
                         detail: smol_str::format_smolstr!("geometry op index {index} out of range"),

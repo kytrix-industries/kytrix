@@ -8,8 +8,10 @@ use bytes::Bytes;
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
 use crate::{
+    math::DeviceRect,
     paint::instance::{
-        FrameOp, GeometryDrawGpu, GpuClipEntry, GpuGlyphRun, GpuPrimitive, InstanceBuffer,
+        FrameOp, GeometryDrawGpu, GpuClipEntry, GpuGlyphQuad, GpuGlyphRun, GpuPrimitive,
+        InstanceBuffer,
     },
     render::{chain::Palettes, compositor::Plan, stats::RenderStats, timer::GpuTimerSample},
     window::FrameIndex,
@@ -20,6 +22,32 @@ pub(crate) const MAX_CLIP_ENTRIES: usize = 2048;
 const CLIP_KIND_RECT: u32 = 1;
 
 const CONSERVATIVE_CLIP_RECT: [f32; 4] = [-1.0e7, -1.0e7, 2.0e7, 2.0e7];
+
+const GLYPH_QUAD_RUN_SHIFT: u32 = 25;
+
+const GLYPH_QUAD_RUN_MASK: u32 = 0x7F;
+
+const MAX_RUNS_PER_GLYPH_BATCH: u32 = 0x7F;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchKind {
+    Instances,
+    GlyphRun,
+    Geometry,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawBatch {
+    pub first_op: u32,
+    pub op_len: u32,
+    pub kind: BatchKind,
+    pub start: u32,
+    pub count: u32,
+    pub quad_base: u32,
+    pub scroll: u32,
+    pub effect: u32,
+    pub bounds: DeviceRect,
+}
 
 pub(crate) struct FramePayload {
     instances: Bytes,
@@ -42,6 +70,7 @@ pub(crate) struct FramePayload {
     content_epoch: u32,
     clip_limit_hits: u32,
     clip_limit_dropped: u32,
+    batches: Vec<DrawBatch>,
 }
 
 impl FramePayload {
@@ -67,7 +96,7 @@ impl FramePayload {
             scroll_clip,
         } = buffers;
 
-        Self {
+        let mut payload = Self {
             instances: Bytes::copy_from_slice(buffer.as_bytes()),
             runs: Bytes::copy_from_slice(buffer.runs_as_bytes()),
             quads: Bytes::copy_from_slice(buffer.quads_as_bytes()),
@@ -88,7 +117,10 @@ impl FramePayload {
             content_epoch: 0,
             clip_limit_hits: 0,
             clip_limit_dropped: 0,
-        }
+            batches: Vec::new(),
+        };
+        payload.build_batches();
+        payload
     }
 
     pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
@@ -211,7 +243,98 @@ impl FramePayload {
             content_epoch: 0,
             clip_limit_hits: 0,
             clip_limit_dropped: 0,
+            batches: Vec::new(),
         }
+    }
+
+    fn build_batches(&mut self) {
+        self.build_batches_impl(true);
+    }
+
+    fn build_batches_impl(&mut self, merge_glyph_runs: bool) {
+        self.batches.clear();
+        self.batches.reserve(self.ops.len());
+        for (position, op) in self.ops.iter().enumerate() {
+            if let Some(last) = self.batches.last_mut()
+                && last.merge(*op, merge_glyph_runs)
+            {
+                continue;
+            }
+            let batch = DrawBatch::of(position as u32, *op);
+            self.batches.push(batch);
+        }
+        debug_assert_eq!(
+            self.batches.iter().map(|batch| batch.op_len).sum::<u32>(),
+            self.ops.len() as u32,
+            "批次必须连续覆盖全部 op"
+        );
+        self.pack_glyph_run_ordinals();
+    }
+
+    fn pack_glyph_run_ordinals(&mut self) {
+        if self.quads.is_empty()
+            || !self
+                .batches
+                .iter()
+                .any(|batch| batch.kind == BatchKind::GlyphRun && batch.op_len > 1)
+        {
+            return;
+        }
+        let stride = std::mem::size_of::<GpuGlyphQuad>();
+        debug_assert_eq!(
+            self.quads.len(),
+            self.quad_count as usize * stride,
+            "glyph quad 字节必须与 quad 数一致"
+        );
+        let mut quads: Vec<GpuGlyphQuad> = self
+            .quads
+            .chunks_exact(stride)
+            .map(bytemuck::pod_read_unaligned::<GpuGlyphQuad>)
+            .collect();
+        for batch in &self.batches {
+            if batch.kind != BatchKind::GlyphRun || batch.op_len < 2 {
+                continue;
+            }
+            let range = batch.first_op as usize..(batch.first_op + batch.op_len) as usize;
+            for (ordinal, op) in self.ops[range].iter().enumerate() {
+                let FrameOp::GlyphRun {
+                    quad_base,
+                    quads: quad_count,
+                    ..
+                } = *op
+                else {
+                    continue;
+                };
+                let start = quad_base as usize;
+                let end = start + quad_count as usize;
+                debug_assert!(end <= quads.len());
+                for quad in &mut quads[start..end] {
+                    quad.wh_page_flags = (quad.wh_page_flags
+                        & !(GLYPH_QUAD_RUN_MASK << GLYPH_QUAD_RUN_SHIFT))
+                        | ((ordinal as u32 & GLYPH_QUAD_RUN_MASK) << GLYPH_QUAD_RUN_SHIFT);
+                }
+            }
+        }
+        self.quads = Bytes::copy_from_slice(bytemuck::cast_slice(&quads));
+    }
+
+    pub(crate) fn batches(&self) -> &[DrawBatch] {
+        &self.batches
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_batches_without_glyph_merge(&mut self) {
+        self.build_batches_impl(false);
+        let stride = std::mem::size_of::<GpuGlyphQuad>();
+        let mut quads: Vec<GpuGlyphQuad> = self
+            .quads
+            .chunks_exact(stride)
+            .map(bytemuck::pod_read_unaligned::<GpuGlyphQuad>)
+            .collect();
+        for quad in &mut quads {
+            quad.wh_page_flags &= !(GLYPH_QUAD_RUN_MASK << GLYPH_QUAD_RUN_SHIFT);
+        }
+        self.quads = Bytes::copy_from_slice(bytemuck::cast_slice(&quads));
     }
 
     pub(crate) fn clip_limit_hits(&self) -> u32 {
@@ -570,6 +693,106 @@ impl InFlightRing {
     }
 }
 
+impl DrawBatch {
+    fn of(position: u32, op: FrameOp) -> Self {
+        let bounds = op.bounds();
+        match op {
+            FrameOp::Instances {
+                start,
+                len,
+                scroll,
+                effect,
+                ..
+            } => Self {
+                first_op: position,
+                op_len: 1,
+                kind: BatchKind::Instances,
+                start,
+                count: len,
+                quad_base: 0,
+                scroll,
+                effect,
+                bounds,
+            },
+            FrameOp::GlyphRun {
+                run,
+                quad_base,
+                quads,
+                scroll,
+                effect,
+                ..
+            } => Self {
+                first_op: position,
+                op_len: 1,
+                kind: BatchKind::GlyphRun,
+                start: run,
+                count: quads,
+                quad_base,
+                scroll,
+                effect,
+                bounds,
+            },
+            FrameOp::Geometry { effect, .. } => Self {
+                first_op: position,
+                op_len: 1,
+                kind: BatchKind::Geometry,
+                start: position,
+                count: 1,
+                quad_base: 0,
+                scroll: 0,
+                effect,
+                bounds,
+            },
+        }
+    }
+
+    fn merge(&mut self, op: FrameOp, merge_glyph_runs: bool) -> bool {
+        match (self.kind, op) {
+            (
+                BatchKind::Instances,
+                FrameOp::Instances {
+                    start,
+                    len,
+                    bounds,
+                    scroll,
+                    effect,
+                },
+            ) if self.scroll == scroll
+                && self.effect == effect
+                && self.start.saturating_add(self.count) == start =>
+            {
+                self.count = self.count.saturating_add(len);
+                self.op_len += 1;
+                self.bounds = self.bounds.union(bounds);
+                true
+            }
+            (
+                BatchKind::GlyphRun,
+                FrameOp::GlyphRun {
+                    run,
+                    quad_base,
+                    quads,
+                    bounds,
+                    scroll,
+                    effect,
+                },
+            ) if merge_glyph_runs
+                && self.scroll == scroll
+                && self.effect == effect
+                && self.op_len < MAX_RUNS_PER_GLYPH_BATCH
+                && self.start.saturating_add(self.op_len) == run
+                && self.quad_base.saturating_add(self.count) == quad_base =>
+            {
+                self.count = self.count.saturating_add(quads);
+                self.op_len += 1;
+                self.bounds = self.bounds.union(bounds);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -583,7 +806,9 @@ mod tests {
     };
     use crate::{
         math::{DeviceRect, dp, px},
-        paint::instance::{FrameOp, GpuClipEntry, GpuGlyphRun, GpuPrimitive, InstanceEncoder},
+        paint::instance::{
+            FrameOp, GpuClipEntry, GpuGlyphQuad, GpuGlyphRun, GpuPrimitive, InstanceEncoder,
+        },
         render::{
             compositor::{DamageRects, Plan},
             stats::RenderStats,
@@ -1388,5 +1613,192 @@ mod tests {
         assert_eq!(payload.clip_bytes(), before.as_slice());
         let instances = bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes());
         assert_eq!(instances[0].params1[0], 2.0);
+    }
+
+    fn batch_instance_op(start: u32, len: u32, effect: u32) -> FrameOp {
+        FrameOp::Instances {
+            start,
+            len,
+            bounds: damage_rect(start as f32, 0.0, (start + len) as f32, 1.0),
+            scroll: 0,
+            effect,
+        }
+    }
+
+    fn batch_glyph_op(run: u32, quad_base: u32, quads: u32, effect: u32) -> FrameOp {
+        FrameOp::GlyphRun {
+            run,
+            quad_base,
+            quads,
+            bounds: damage_rect(0.0, 0.0, 1.0, 1.0),
+            scroll: 0,
+            effect,
+        }
+    }
+
+    fn payload_with_ops(ops: Vec<FrameOp>) -> FramePayload {
+        let mut payload = FramePayload::empty();
+        payload.ops = ops;
+        payload
+    }
+
+    #[test]
+    fn continuous_instance_ops_merge_into_one_batch_across_the_old_cap() {
+        let mut payload = payload_with_ops(vec![
+            batch_instance_op(0, 64, 0),
+            batch_instance_op(64, 64, 0),
+            batch_instance_op(128, 2, 0),
+        ]);
+        payload.instance_count = 130;
+        payload.drawn_instances = 130;
+        payload.build_batches();
+        assert_eq!(
+            payload.batches().len(),
+            1,
+            "连续同 scroll/effect 的实例必须合并"
+        );
+        let batch = payload.batches()[0];
+        assert_eq!(batch.kind, super::BatchKind::Instances);
+        assert_eq!((batch.first_op, batch.op_len), (0, 3));
+        assert_eq!((batch.start, batch.count), (0, 130));
+    }
+
+    #[test]
+    fn effect_changes_and_geometry_ops_split_instance_batches() {
+        let mut payload = payload_with_ops(vec![
+            batch_instance_op(0, 2, 0),
+            batch_instance_op(2, 2, 0),
+            batch_instance_op(4, 2, 7),
+            FrameOp::Geometry {
+                index: 0,
+                clip_index: 0,
+                clip_rect: [0; 4],
+                bounds: damage_rect(0.0, 0.0, 1.0, 1.0),
+                effect: 0,
+            },
+            batch_instance_op(6, 2, 7),
+        ]);
+        payload.instance_count = 8;
+        payload.drawn_instances = 8;
+        payload.build_batches();
+        let kinds: Vec<_> = payload
+            .batches()
+            .iter()
+            .map(|batch| (batch.kind, batch.first_op, batch.op_len))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (super::BatchKind::Instances, 0, 2),
+                (super::BatchKind::Instances, 2, 1),
+                (super::BatchKind::Geometry, 3, 1),
+                (super::BatchKind::Instances, 4, 1),
+            ],
+            "跨 effect/几何 op 必须切批"
+        );
+    }
+
+    fn zero_glyph_quads(count: u32) -> bytes::Bytes {
+        let quads = vec![
+            GpuGlyphQuad {
+                x: 0.0,
+                y: 0.0,
+                uv: [0; 4],
+                wh_page_flags: 0,
+            };
+            count as usize
+        ];
+        bytes::Bytes::copy_from_slice(bytemuck::cast_slice(&quads))
+    }
+
+    fn quad_run_ordinals(payload: &FramePayload) -> Vec<u32> {
+        bytemuck::cast_slice::<u8, GpuGlyphQuad>(payload.quad_bytes())
+            .iter()
+            .map(|quad| (quad.wh_page_flags >> 25) & 0x7F)
+            .collect()
+    }
+
+    #[test]
+    fn contiguous_glyph_runs_merge_and_pack_batch_ordinals() {
+        let mut payload = payload_with_ops(vec![
+            batch_glyph_op(0, 0, 2, 0),
+            batch_glyph_op(1, 2, 3, 0),
+            batch_glyph_op(2, 5, 1, 0),
+        ]);
+        payload.quads = zero_glyph_quads(6);
+        payload.quad_count = 6;
+        payload.run_count = 3;
+        payload.drawn_runs = 3;
+        payload.build_batches();
+        assert_eq!(
+            payload.batches().len(),
+            1,
+            "连续同 scroll/effect 的 run 必须合并"
+        );
+        let batch = payload.batches()[0];
+        assert_eq!(batch.kind, super::BatchKind::GlyphRun);
+        assert_eq!((batch.first_op, batch.op_len), (0, 3));
+        assert_eq!((batch.start, batch.quad_base, batch.count), (0, 0, 6));
+        assert_eq!(
+            quad_run_ordinals(&payload),
+            vec![0, 0, 1, 1, 1, 2],
+            "每个 quad 必须携带批内 run 序号"
+        );
+    }
+
+    #[test]
+    fn glyph_run_gaps_and_effect_changes_split_glyph_batches() {
+        let mut payload = payload_with_ops(vec![
+            batch_glyph_op(0, 0, 1, 0),
+            batch_glyph_op(1, 2, 1, 0),
+            batch_glyph_op(2, 3, 1, 9),
+            batch_glyph_op(3, 4, 1, 9),
+        ]);
+        payload.quads = zero_glyph_quads(5);
+        payload.quad_count = 5;
+        payload.run_count = 4;
+        payload.drawn_runs = 4;
+        payload.build_batches();
+        let layout: Vec<_> = payload
+            .batches()
+            .iter()
+            .map(|batch| (batch.first_op, batch.op_len))
+            .collect();
+        assert_eq!(
+            layout,
+            vec![(0, 1), (1, 1), (2, 2)],
+            "quad 不连续或 effect 变化时不得合并"
+        );
+        assert_eq!(quad_run_ordinals(&payload), vec![0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn glyph_batches_never_exceed_the_seven_bit_run_budget() {
+        let ops = (0..130u32)
+            .map(|run| batch_glyph_op(run, run, 1, 0))
+            .collect();
+        let mut payload = payload_with_ops(ops);
+        payload.quads = zero_glyph_quads(130);
+        payload.quad_count = 130;
+        payload.run_count = 130;
+        payload.drawn_runs = 130;
+        payload.build_batches();
+        let lengths: Vec<_> = payload.batches().iter().map(|batch| batch.op_len).collect();
+        assert_eq!(lengths, vec![127, 3], "每批最多 127 个 run");
+        for (batch_index, batch) in payload.batches().iter().enumerate() {
+            assert!(batch.op_len <= 127);
+            let range = batch.first_op as usize..(batch.first_op + batch.op_len) as usize;
+            let expected: Vec<u32> = (0..batch.op_len).collect();
+            let start = payload.ops()[range].first().map_or(0, |op| match op {
+                FrameOp::GlyphRun { quad_base, .. } => *quad_base as usize,
+                _ => 0,
+            });
+            let end = start + batch.count as usize;
+            let ordinals: Vec<u32> = quad_run_ordinals(&payload)[start..end].to_vec();
+            assert_eq!(
+                ordinals, expected,
+                "批 {batch_index} 内序号必须连续从 0 开始"
+            );
+        }
     }
 }

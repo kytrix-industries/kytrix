@@ -2079,3 +2079,169 @@ mod clip_table_limits {
         assert_eq!(again.payload.clip_limit_hits(), 0);
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod draw_batching {
+    use std::time::Instant;
+
+    use crate::{
+        math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
+        paint::{
+            atlas::{AtlasKind, AtlasTile},
+            color::{Color, ColorResolver},
+            geometry_store::GeometryStore,
+            instance::InstanceEncoder,
+            primitive::{GlyphRun, PositionedGlyph, Primitive, Quad, QuadPaint},
+            scene::ChunkStore,
+        },
+        render::frame::{BatchKind, FramePayload},
+    };
+
+    const ROWS: usize = 40;
+    const COLUMNS: usize = 8;
+
+    fn glyph_tile(generation: u32) -> AtlasTile {
+        AtlasTile {
+            atlas: AtlasKind::Glyph,
+            page: 0,
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.125,
+            v1: 0.125,
+            generation,
+            slot: 0,
+            slot_epoch: 0,
+        }
+    }
+
+    fn glyph_run(x: f32, y: f32, generation: u32) -> Primitive {
+        let glyphs = (0..4u32)
+            .map(|index| PositionedGlyph {
+                tile: glyph_tile(generation),
+                position: LogicalPoint::new(px(x + index as f32 * 2.0), px(y)),
+                size: LogicalSize::new(px(2.0), px(2.0)),
+            })
+            .collect();
+        Primitive::GlyphRun(GlyphRun {
+            color: Color::srgb(0.9, 0.9, 0.9, 1.0),
+            glyphs,
+        })
+    }
+
+    fn dense_market_chunks() -> ChunkStore {
+        let mut chunks = ChunkStore::empty();
+        let mut order = Vec::with_capacity(ROWS * (COLUMNS + 1));
+        for row in 0..ROWS {
+            let y = row as f32 * 12.0;
+            let background = chunks.new_chunk();
+            assert!(chunks.push(
+                background,
+                Primitive::Quad(Quad {
+                    bounds: LogicalRect::new(px(0.0), px(y), px(COLUMNS as f32 * 40.0), px(10.0),),
+                    corner_radius: [px(0.0); 4],
+                    paint: QuadPaint::Solid {
+                        fill: if row % 2 == 0 {
+                            Color::srgb(0.12, 0.13, 0.15, 1.0)
+                        } else {
+                            Color::srgb(0.16, 0.17, 0.19, 1.0)
+                        },
+                        border: None,
+                    },
+                })
+            ));
+            order.push(background);
+            for column in 0..COLUMNS {
+                let cell = chunks.new_chunk();
+                let x = column as f32 * 40.0 + 4.0;
+                assert!(chunks.push(cell, glyph_run(x, y + 2.0, 1)));
+                order.push(cell);
+            }
+        }
+        chunks.set_order(&order);
+        chunks
+    }
+
+    fn encode_payload(chunks: &ChunkStore) -> FramePayload {
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                chunks,
+                DevicePixelRatio::ONE,
+                ColorResolver,
+                &GeometryStore::new(),
+            )
+            .expect("encode dense market scene");
+        FramePayload::full(buffer, Vec::new(), Vec::new())
+    }
+
+    fn percentile(sorted: &[u32], percent: usize) -> u32 {
+        let index = (sorted.len() - 1) * percent / 100;
+        sorted[index]
+    }
+
+    #[test]
+    fn dense_market_scene_merges_to_the_draw_budget() {
+        let chunks = dense_market_chunks();
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &chunks,
+                DevicePixelRatio::ONE,
+                ColorResolver,
+                &GeometryStore::new(),
+            )
+            .expect("encode dense market scene");
+        let source_ops = buffer.ops().len();
+        let payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        let draw_calls = payload.batches().len();
+        let instance_batches = payload
+            .batches()
+            .iter()
+            .filter(|batch| batch.kind == BatchKind::Instances)
+            .count();
+        let glyph_batches = payload
+            .batches()
+            .iter()
+            .filter(|batch| batch.kind == BatchKind::GlyphRun)
+            .count();
+        let geometry_batches = payload
+            .batches()
+            .iter()
+            .filter(|batch| batch.kind == BatchKind::Geometry)
+            .count();
+        assert!(
+            source_ops >= 300,
+            "market 场景在合批前必须有足够 op：{source_ops}"
+        );
+        assert!(
+            draw_calls < 100,
+            "market 场景 full 帧 draw 必须 <100：draw={draw_calls} ops={source_ops}"
+        );
+        assert_eq!(
+            draw_calls,
+            instance_batches + glyph_batches + geometry_batches,
+            "批次类别必须覆盖全部 draw"
+        );
+        assert!(glyph_batches <= ROWS, "每行文本应合并成一个 glyph 批次");
+
+        let mut counts = Vec::with_capacity(30);
+        let mut timings = Vec::with_capacity(30);
+        for _ in 0..30 {
+            let started = Instant::now();
+            let payload = encode_payload(&chunks);
+            timings.push(started.elapsed().as_micros() as u32);
+            counts.push(payload.batches().len() as u32);
+        }
+        counts.sort_unstable();
+        timings.sort_unstable();
+        let p50 = percentile(&counts, 50);
+        let p99 = percentile(&counts, 99);
+        assert_eq!(p50, draw_calls as u32);
+        assert_eq!(p99, draw_calls as u32, "结构稳定帧不得出现 draw 尖峰");
+        eprintln!(
+            "M2-03 dense-market draws p50={p50} p99={p99} before_ops={source_ops} encode_payload_p50_us={} encode_payload_p99_us={}",
+            percentile(&timings, 50),
+            percentile(&timings, 99)
+        );
+    }
+}

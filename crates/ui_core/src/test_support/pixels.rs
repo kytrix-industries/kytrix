@@ -432,8 +432,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        PersistentPixels, PixelFrame, changed_pixels, compare_pixels, covering_size, pixel,
-        render_offscreen_scene,
+        PersistentPixels, PixelFrame, changed_pixels, compare_pixels, covering_size, offscreen_gpu,
+        pixel, readback, render_offscreen_scene, upload_atlases,
     };
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing},
@@ -447,11 +447,18 @@ mod tests {
             style::{PaintSpec, ShadowSpec, Shadows, StylePatch},
             style_builder::StyleBuilder,
         },
+        render::{
+            compositor::{FramePlan, Plan},
+            frame::FramePayload,
+            timer::FrameTimings,
+        },
         test_support::{
             app::TestApp,
             record::FrameRecord,
             snapshot::{SnapshotImage, gpu_guard},
         },
+        text::TextStylePatch,
+        window::FrameIndex,
     };
 
     const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -3440,5 +3447,116 @@ mod tests {
                 "稳定帧内部必须与直接重绘逐字节一致：{point:?}"
             );
         }
+    }
+
+    fn render_payload(
+        app: &crate::app::App,
+        window: crate::window::WindowId,
+        payload: &FramePayload,
+    ) -> SnapshotImage {
+        let target = app.window(window).expect("窗口");
+        let size = covering_size(target).expect("覆盖尺寸");
+        let mut renderer = offscreen_gpu(size).expect("离屏渲染器");
+        upload_atlases(app, &mut renderer);
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        renderer
+            .submit_snapshot(FrameIndex::from_raw(1), payload, &mut frame, &mut timings)
+            .expect("提交合批 payload");
+        readback(&mut renderer).expect("读回合批 payload")
+    }
+
+    #[test]
+    fn merged_glyph_runs_keep_pixels_identical_to_single_run_batches() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "m2-03 glyph batch".into(),
+            size: LogicalSize::new(px(260.0), px(96.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let backplate = NodeBuilder::text(
+            "WWWW",
+            TextStylePatch {
+                size: Some(px(24.0)),
+                color: Some(Color::WHITE),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(120.0), px(40.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text 1");
+        let _ = backplate;
+        let _second = NodeBuilder::text(
+            "MMMM",
+            TextStylePatch {
+                size: Some(px(24.0)),
+                color: Some(Color::srgb(1.0, 0.2, 0.2, 1.0)),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(140.0), px(8.0), px(110.0), px(40.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text 2");
+        let _ = app.drain().expect("文本帧");
+        let scene = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .pending_scene()
+            .cloned()
+            .expect("提交 Scene");
+        let merged = crate::render::compose::expand_at(
+            &scene,
+            std::time::Instant::now(),
+            std::time::Instant::now(),
+        )
+        .expect("expand merged");
+        let glyph_batches = merged
+            .payload
+            .batches()
+            .iter()
+            .filter(|batch| batch.kind == crate::render::frame::BatchKind::GlyphRun)
+            .count();
+        assert!(
+            glyph_batches >= 1,
+            "测试场景必须包含 glyph 批次：{:?}",
+            merged.payload.batches()
+        );
+        let multi_run = merged.payload.batches().iter().any(|batch| {
+            batch.kind == crate::render::frame::BatchKind::GlyphRun && batch.op_len > 1
+        });
+        assert!(multi_run, "两个相邻文本节点必须合并为多 run glyph 批次");
+        let mut split = crate::render::compose::expand_at(
+            &scene,
+            std::time::Instant::now(),
+            std::time::Instant::now(),
+        )
+        .expect("expand split");
+        split.payload.rebuild_batches_without_glyph_merge();
+        assert!(
+            split
+                .payload
+                .batches()
+                .iter()
+                .filter(|batch| batch.kind == crate::render::frame::BatchKind::GlyphRun)
+                .all(|batch| batch.op_len == 1),
+            "对照 payload 必须逐 run 发 draw"
+        );
+        let merged_pixels = render_payload(app.app(), window, &merged.payload);
+        let split_pixels = render_payload(app.app(), window, &split.payload);
+        assert_eq!(
+            merged_pixels.rgba8, split_pixels.rgba8,
+            "glyph 合批前后像素必须逐字节一致（quad 位段 run 序号不得错位）"
+        );
+        let diff = compare_pixels(&merged_pixels, &split_pixels, &[]);
+        assert_eq!(diff.span, 0, "glyph 合批像素差必须为 0：{diff:?}");
     }
 }
