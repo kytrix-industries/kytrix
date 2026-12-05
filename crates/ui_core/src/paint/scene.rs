@@ -996,9 +996,15 @@ impl Scene {
                 zeroed
             })
             .collect();
+        let mut scene = self.duplicate_for_test();
+        scene.chunks = Arc::from(chunks);
+        scene
+    }
+
+    fn duplicate_for_test(&self) -> Scene {
         Scene {
             meta: self.meta,
-            chunks: Arc::from(chunks),
+            chunks: Arc::clone(&self.chunks),
             order: Arc::clone(&self.order),
             palette: Arc::clone(&self.palette),
             scroll: Arc::clone(&self.scroll),
@@ -1011,6 +1017,30 @@ impl Scene {
             image_layers: self.image_layers,
             content_epoch: self.content_epoch,
         }
+    }
+
+    pub(crate) fn with_motion_for_test(&self, motion: Option<Arc<MotionTable>>) -> Scene {
+        let mut scene = self.duplicate_for_test();
+        scene.motion = motion;
+        scene
+    }
+
+    pub(crate) fn with_scroll_slides_for_test(&self, slides: Arc<[ScrollSlide]>) -> Scene {
+        let mut scene = self.duplicate_for_test();
+        scene.scroll_slides = slides;
+        scene
+    }
+
+    pub(crate) fn with_thumbs_for_test(&self, thumbs: Arc<[ScrollThumbOverlay]>) -> Scene {
+        let mut scene = self.duplicate_for_test();
+        scene.thumbs = thumbs;
+        scene
+    }
+
+    pub(crate) fn with_layers_for_test(&self, layers: Arc<[LayerOp]>) -> Scene {
+        let mut scene = self.duplicate_for_test();
+        scene.layers = layers;
+        scene
     }
 }
 

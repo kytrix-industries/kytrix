@@ -444,6 +444,25 @@ impl WindowComposer {
         delta: &SceneDelta,
         resolver: ColorResolver,
     ) -> Result<ComposedFrame, EngineError> {
+        self.compose_with_now(delta, resolver, std::time::Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compose_at(
+        &mut self,
+        delta: &SceneDelta,
+        resolver: ColorResolver,
+        now: std::time::Instant,
+    ) -> Result<ComposedFrame, EngineError> {
+        self.compose_with_now(delta, resolver, now)
+    }
+
+    fn compose_with_now(
+        &mut self,
+        delta: &SceneDelta,
+        resolver: ColorResolver,
+        frame_now: std::time::Instant,
+    ) -> Result<ComposedFrame, EngineError> {
         let scale = delta.header.scale;
         for chunk in &delta.removed {
             self.encoder.release_chunk(*chunk);
@@ -478,7 +497,6 @@ impl WindowComposer {
         }
         let thumb_pads_changed = self.refresh_thumb_pads(scale);
         self.motion_index = self.motion_index.max(delta.header.index.get());
-        let frame_now = std::time::Instant::now();
         let (motion_evaluation, slide_damage) = if self.motion_active() {
             self.cpu_evaluations = self.cpu_evaluations.saturating_add(1);
             (
@@ -710,9 +728,304 @@ fn scene_base_plan(scene: &crate::paint::scene::Scene) -> Plan {
 }
 
 #[cfg(test)]
+fn scroll_slides_damage(
+    scroll_table: &mut ScrollTable,
+    slides: &[crate::render::motion::ScrollSlide],
+    at: std::time::Instant,
+) -> crate::render::compositor::DamageRects {
+    let mut damage = crate::render::compositor::DamageRects::new();
+    for slide in slides {
+        let offset = slide.sample_at(at);
+        let logical =
+            crate::math::LogicalPoint::new(crate::math::px(offset[0]), crate::math::px(offset[1]));
+        if !scroll_table.set_offset(slide.slot, logical) {
+            continue;
+        }
+        if let Some(viewport) = scroll_table.viewport(slide.slot)
+            && let Some(rect) = scroll_damage(viewport)
+        {
+            let _ = damage.push(rect);
+        }
+    }
+    damage
+}
+
+#[cfg(test)]
+fn palette_content_epoch(
+    base: &crate::render::chain::Palettes,
+    patched: &crate::render::chain::Palettes,
+) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = ahash::AHasher::default();
+    base.epoch().hash(&mut hasher);
+    base.transform_epoch().hash(&mut hasher);
+    patched.transform_epoch().hash(&mut hasher);
+    for entry in patched.device_transforms() {
+        for value in entry {
+            value.to_bits().hash(&mut hasher);
+        }
+    }
+    for value in patched.alphas() {
+        value.to_bits().hash(&mut hasher);
+    }
+    for effect in patched.effects() {
+        effect.local.to_bits().hash(&mut hasher);
+        effect.linear_up.to_bits().hash(&mut hasher);
+        (effect.channel as u8).hash(&mut hasher);
+    }
+    crate::render::motion::MOTION_EPOCH_BASE
+        .wrapping_add(hasher.finish() as u32)
+        .max(1)
+}
+
+#[cfg(test)]
+fn patch_palette_once(
+    scene: &crate::paint::scene::Scene,
+    evaluation: &crate::render::motion::MotionEvaluation,
+    scroll_table: &ScrollTable,
+    epoch: u32,
+) -> std::sync::Arc<crate::render::chain::Palettes> {
+    let base = scene.palette();
+    let mut palette = if evaluation.is_empty() {
+        std::sync::Arc::clone(base)
+    } else {
+        base.with_motion(evaluation, epoch)
+            .unwrap_or_else(|| std::sync::Arc::clone(base))
+    };
+    if scene.thumbs().is_empty() {
+        return palette;
+    }
+    let factor = scene.meta().scale.factor();
+    let mut patches: smallvec::SmallVec<[(u32, [f32; 2]); 4]> = smallvec::SmallVec::new();
+    for overlay in scene.thumbs() {
+        let offset = scroll_table.offset(overlay.scroll_slot);
+        let mut translate = overlay.base;
+        let values = [offset.x.value(), offset.y.value()];
+        for (((translate, value), travel), (limit, base_position)) in translate
+            .iter_mut()
+            .zip(values)
+            .zip(overlay.travel)
+            .zip(overlay.limit.into_iter().zip(overlay.position))
+        {
+            if travel <= 0.0 || limit <= 0.0 {
+                continue;
+            }
+            let position = travel * (value.clamp(0.0, limit) / limit);
+            *translate += position - base_position;
+        }
+        patches.push((
+            overlay.translate_slot,
+            [
+                (translate[0] * factor).round(),
+                (translate[1] * factor).round(),
+            ],
+        ));
+    }
+    if patches.is_empty() {
+        return palette;
+    }
+    palette = palette.with_translate_slots(&patches, epoch);
+    palette
+}
+
+#[cfg(test)]
+fn patched_palette(
+    scene: &crate::paint::scene::Scene,
+    evaluation: &crate::render::motion::MotionEvaluation,
+    scroll_table: &ScrollTable,
+    motion_active: bool,
+) -> std::sync::Arc<crate::render::chain::Palettes> {
+    if !motion_active {
+        return std::sync::Arc::clone(scene.palette());
+    }
+    let placeholder = crate::render::motion::MOTION_EPOCH_BASE | 1;
+    let probe = patch_palette_once(scene, evaluation, scroll_table, placeholder);
+    if std::sync::Arc::ptr_eq(&probe, scene.palette()) {
+        return probe;
+    }
+    let epoch = palette_content_epoch(scene.palette(), &probe);
+    patch_palette_once(scene, evaluation, scroll_table, epoch)
+}
+
+#[cfg(test)]
+fn patched_layers(
+    layers: &[crate::render::layer::LayerOp],
+    evaluation: &crate::render::motion::MotionEvaluation,
+) -> std::sync::Arc<[crate::render::layer::LayerOp]> {
+    if evaluation.layer_alpha.is_empty() {
+        return std::sync::Arc::from(layers);
+    }
+    let patched: Vec<crate::render::layer::LayerOp> = layers
+        .iter()
+        .map(|layer| {
+            let mut layer = layer.clone();
+            for (slot, factor) in evaluation.layer_alpha.iter() {
+                if layer.alpha_slot() == *slot {
+                    layer.composite *= factor;
+                }
+            }
+            layer
+        })
+        .collect();
+    std::sync::Arc::from(patched)
+}
+
+#[cfg(test)]
+fn transformed_device_rect(
+    local: crate::math::DeviceRect,
+    scale: [f32; 2],
+    translate: [f32; 2],
+) -> crate::math::DeviceRect {
+    let x0 = local.x0.value() as f32 * scale[0] + translate[0];
+    let y0 = local.y0.value() as f32 * scale[1] + translate[1];
+    let x1 = local.x1.value() as f32 * scale[0] + translate[0];
+    let y1 = local.y1.value() as f32 * scale[1] + translate[1];
+    crate::math::DeviceRect::new(
+        crate::math::dp(x0.min(x1).floor() as i32),
+        crate::math::dp(y0.min(y1).floor() as i32),
+        crate::math::dp(x0.max(x1).ceil() as i32),
+        crate::math::dp(y0.max(y1).ceil() as i32),
+    )
+}
+
+#[cfg(test)]
+fn layer_world_rect(words: &[f32]) -> crate::math::DeviceRect {
+    let target = crate::math::DeviceRect::new(
+        crate::math::dp(words[0].floor() as i32),
+        crate::math::dp(words[1].floor() as i32),
+        crate::math::dp(words[2].ceil() as i32),
+        crate::math::dp(words[3].ceil() as i32),
+    );
+    transformed_device_rect(target, [words[18], words[19]], [words[16], words[17]])
+}
+
+#[cfg(test)]
+fn animated_bounds(
+    scene: &crate::paint::scene::Scene,
+    evaluation: &crate::render::motion::MotionEvaluation,
+    patched: &crate::render::chain::Palettes,
+    base_scroll: &[[f32; 2]],
+    eval_scroll: &[[f32; 2]],
+    scale_factor: f32,
+) -> Option<crate::math::DeviceRect> {
+    if evaluation.translates.is_empty() && evaluation.scales.is_empty() {
+        return None;
+    }
+    let scale = scene.meta().scale;
+    let palette = scene.palette();
+    let mut bounds: Option<crate::math::DeviceRect> = None;
+    let mut include = |rect: crate::math::DeviceRect| {
+        bounds = Some(bounds.map_or(rect, |current| current.union(rect)));
+    };
+    for id in scene.order() {
+        let Some(chunk) = scene.chunk(*id) else {
+            continue;
+        };
+        let Some(slot) = crate::render::chain::translate_slot(chunk.translate) else {
+            continue;
+        };
+        let translate = evaluation
+            .translates
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value);
+        let animated_scale = evaluation
+            .scales
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value);
+        if translate.is_none() && animated_scale.is_none() {
+            continue;
+        }
+        let local_logical = chunk
+            .painted_bounds_local
+            .translate(crate::math::LogicalPoint::new(
+                crate::math::px(-chunk.bake.x.value()),
+                crate::math::px(-chunk.bake.y.value()),
+            ));
+        let local = scale.to_covering_device_rect(local_logical);
+        let base = palette.slot_transform(slot);
+        include(transformed_device_rect(
+            local,
+            [base[2], base[3]],
+            [base[0], base[1]],
+        ));
+        include(transformed_device_rect(
+            local,
+            animated_scale.unwrap_or([base[2], base[3]]),
+            translate.unwrap_or([base[0], base[1]]),
+        ));
+    }
+    for layer in scene.layers() {
+        if layer.transform.is_none() {
+            continue;
+        }
+        let Some(slot) = crate::render::chain::translate_slot(layer.transform.index()) else {
+            continue;
+        };
+        let translate = evaluation
+            .translates
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value);
+        let animated_scale = evaluation
+            .scales
+            .iter()
+            .find(|(index, _)| *index == slot)
+            .map(|(_, value)| *value);
+        if translate.is_none() && animated_scale.is_none() {
+            continue;
+        }
+        let base_words = crate::render::layer::layer_composite_words(
+            layer,
+            Some(palette),
+            base_scroll,
+            [0, 0],
+            scale_factor,
+        );
+        include(layer_world_rect(&base_words));
+        let eval_words = crate::render::layer::layer_composite_words(
+            layer,
+            Some(patched),
+            eval_scroll,
+            [0, 0],
+            scale_factor,
+        );
+        include(layer_world_rect(&eval_words));
+    }
+    bounds
+}
+
+#[cfg(test)]
+fn thumb_damage_rects(
+    scene: &crate::paint::scene::Scene,
+    scroll_table: &ScrollTable,
+    scale: crate::math::DevicePixelRatio,
+) -> Vec<crate::math::DeviceRect> {
+    let mut rects = Vec::with_capacity(scene.thumbs().len());
+    for overlay in scene.thumbs() {
+        let shift = scroll_table.physical_offset(overlay.thumb_scroll, scale);
+        rects.push(overlay.damage.translate(crate::math::DevicePoint::new(
+            crate::math::dp(shift[0].round() as i32),
+            crate::math::dp(shift[1].round() as i32),
+        )));
+    }
+    rects
+}
+
+#[cfg(test)]
 pub(crate) fn expand(
     scene: &crate::paint::scene::Scene,
     now: std::time::Instant,
+) -> Result<crate::render::frame::ExpandedFrame, EngineError> {
+    expand_at(scene, now, now)
+}
+
+#[cfg(test)]
+pub(crate) fn expand_at(
+    scene: &crate::paint::scene::Scene,
+    now: std::time::Instant,
+    present_deadline: std::time::Instant,
 ) -> Result<crate::render::frame::ExpandedFrame, EngineError> {
     let scale = scene.meta().scale;
     let mut encoder = crate::paint::instance::InstanceEncoder::new();
@@ -737,22 +1050,52 @@ pub(crate) fn expand(
         ops: encoder.buffer().ops().len(),
     };
     let scroll_deltas = scene_scroll_deltas(scene);
+    let mut base_scroll_table = ScrollTable::new();
+    base_scroll_table.apply(&scroll_deltas, scale);
+    let mut base_scroll = Vec::new();
+    base_scroll_table.to_payload(scale, &mut base_scroll);
     let mut scroll_table = ScrollTable::new();
     scroll_table.apply(&scroll_deltas, scale);
+    let slide_damage =
+        scroll_slides_damage(&mut scroll_table, scene.scroll_slides(), present_deadline);
+    let evaluation = scene
+        .motion()
+        .map_or_else(crate::render::motion::MotionEvaluation::default, |motion| {
+            motion.evaluate(present_deadline)
+        });
+    let motion_active = !evaluation.is_empty() || !scene.scroll_slides().is_empty();
+    let palette = patched_palette(scene, &evaluation, &scroll_table, motion_active);
+    let layers = patched_layers(scene.layers(), &evaluation);
     let mut scroll_payload = Vec::new();
     scroll_table.to_payload(scale, &mut scroll_payload);
     let mut scroll_clip = Vec::new();
     scroll_table.viewports_to_payload(scale, &mut scroll_clip);
     let mut payload = FramePayload::full(encoder.buffer(), scroll_payload, scroll_clip);
-    payload.set_palette(Some(std::sync::Arc::clone(scene.palette())));
-    payload.set_layers(Some(std::sync::Arc::from(scene.layers())));
-    payload.set_bounds_reliable(true);
-    let viewports: Vec<_> = scene
+    payload.set_palette(Some(std::sync::Arc::clone(&palette)));
+    payload.set_layers(Some(layers));
+    payload.set_bounds_reliable(evaluation.translates.is_empty() && evaluation.scales.is_empty());
+    let mut extras: Vec<crate::math::DeviceRect> = scene
         .scroll()
         .iter()
         .filter_map(|entry| scroll_damage(entry.viewport))
         .collect();
-    let plan = push_scroll_damage(scene_base_plan(scene), &viewports);
+    extras.extend(slide_damage.as_slice().iter().copied());
+    if motion_active {
+        extras.extend(thumb_damage_rects(scene, &scroll_table, scale));
+    }
+    if let Some(bounds) = animated_bounds(
+        scene,
+        &evaluation,
+        &palette,
+        &base_scroll,
+        payload.scroll(),
+        scale.factor(),
+    ) {
+        extras.push(bounds);
+    }
+    let plan = extras.iter().fold(scene_base_plan(scene), |plan, rect| {
+        push_scroll_damage(plan, &[*rect])
+    });
     Ok(crate::render::frame::ExpandedFrame {
         payload,
         plan,
@@ -2017,7 +2360,7 @@ mod expand_equivalence {
         style
     }
 
-    fn reference_header(scene: &Scene, plan: Plan) -> FrameHeader {
+    pub(super) fn reference_header(scene: &Scene, plan: Plan) -> FrameHeader {
         let meta = scene.meta();
         FrameHeader {
             index: meta.index,
@@ -2035,7 +2378,7 @@ mod expand_equivalence {
         }
     }
 
-    fn reference_delta(scene: &Scene) -> SceneDelta {
+    pub(super) fn reference_delta(scene: &Scene) -> SceneDelta {
         let mut delta = SceneDelta::empty(reference_header(scene, super::scene_base_plan(scene)));
         delta.full = true;
         delta.order = Some(Arc::from(scene.order()));
@@ -2082,11 +2425,14 @@ mod expand_equivalence {
             .expect("参考 composer 必须成功")
     }
 
-    fn clip_bytes(entries: &[crate::paint::instance::GpuClipEntry]) -> &[u8] {
+    pub(super) fn clip_bytes(entries: &[crate::paint::instance::GpuClipEntry]) -> &[u8] {
         bytemuck::cast_slice(entries)
     }
 
-    fn geometry_draws_equal(reference: &[GeometryDrawGpu], expanded: &[GeometryDrawGpu]) {
+    pub(super) fn geometry_draws_equal(
+        reference: &[GeometryDrawGpu],
+        expanded: &[GeometryDrawGpu],
+    ) {
         assert_eq!(reference.len(), expanded.len(), "geometry draw 数量");
         for (reference, expanded) in reference.iter().zip(expanded) {
             assert_eq!(reference.id, expanded.id);
@@ -2735,13 +3081,16 @@ mod expand_equivalence {
 
 #[cfg(all(test, feature = "perf-probe", feature = "test-support"))]
 mod expand_perf {
-    use std::{sync::Arc, time::Instant};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
 
     use serde_json::json;
 
-    use super::expand;
+    use super::{expand, expand_at};
     use crate::{
-        interaction::ScrollConfig,
+        interaction::{AnimationSpec, AnimationTarget, Easing, ScrollConfig},
         math::{
             DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Transform, dp, px,
         },
@@ -2756,8 +3105,8 @@ mod expand_perf {
             style::{Clip, PaintSpec, Style},
             style_builder::StyleBuilder,
         },
-        render::{chain::Palettes, delta::ScrollSlotPaint, frame::ExpandStats},
-        test_support::app::TestApp,
+        render::{chain::Palettes, compositor::Plan, delta::ScrollSlotPaint, frame::ExpandStats},
+        test_support::{app::TestApp, recording_sink::recording_sink},
         window::{FrameIndex, WindowId},
     };
 
@@ -3009,6 +3358,29 @@ mod expand_perf {
         }
     }
 
+    fn measure_animated(scene: &Scene, deadline: Instant) -> Measured {
+        for _ in 0..WARMUP {
+            let _ = expand_at(scene, deadline, deadline).expect("warmup expand_at");
+        }
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let mut stats = ExpandStats::default();
+        let mut geometry_draws = 0;
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let expanded = expand_at(scene, deadline, deadline).expect("expand_at");
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            stats = expanded.stats;
+            geometry_draws = expanded.payload.geometry().len();
+        }
+        Measured {
+            samples,
+            stats,
+            geometry_draws,
+            chunks: scene.order().len(),
+            thumbs: scene.thumbs().len(),
+        }
+    }
+
     fn quantiles(samples: &mut [f64]) -> (f64, f64, f64, f64) {
         samples.sort_by(f64::total_cmp);
         let at = |quantile: f64| samples[((samples.len() - 1) as f64 * quantile) as usize];
@@ -3084,5 +3456,1170 @@ mod expand_perf {
                 })
             );
         }
+    }
+    fn animated_mixed_scene(app: &mut TestApp) -> (Arc<Scene>, Instant) {
+        let _base = mixed_ui_scene(app);
+        let window = app.window_id();
+        let sink = recording_sink();
+        app.app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let node = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .child_at(root, 0)
+            .expect("动画节点");
+        let start = app.app().clock();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(LogicalPoint::new(px(80.0), px(40.0))),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(1000),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("动画");
+        app.app_mut().advance_clock(Duration::from_millis(10));
+        let _ = app.drain().expect("交棒帧");
+        let scene = Arc::clone(app.pending_scene().expect("动画 Scene"));
+        assert!(
+            scene.motion().is_some_and(|motion| !motion.is_empty()),
+            "交棒帧必须把 motion 快照进 Scene"
+        );
+        (scene, start)
+    }
+
+    #[test]
+    #[ignore = "S-02 动画路径实测：release + perf-probe/test-support 下手动运行 --ignored --nocapture"]
+    fn s02_expand_at_animated() {
+        let mut app = TestApp::new();
+        let (scene, start) = animated_mixed_scene(&mut app);
+        let deadline = start + Duration::from_millis(400);
+        let probe = expand_at(&scene, deadline, deadline).expect("expand_at");
+        assert_ne!(
+            probe
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            scene.palette().device_transforms(),
+            "动画帧必须 patch palette"
+        );
+        assert!(!probe.payload.bounds_reliable(), "动画帧 bounds 不可靠");
+        assert!(
+            matches!(probe.plan, Plan::Partial(_)),
+            "动画帧 plan 必须含 bbox 且为 Partial，实际 {:?}",
+            probe.plan
+        );
+        let mut p50 = Vec::with_capacity(RUNS);
+        let mut p95 = Vec::with_capacity(RUNS);
+        let mut p99 = Vec::with_capacity(RUNS);
+        let mut max = Vec::with_capacity(RUNS);
+        for run in 1..=RUNS {
+            let mut measured = measure_animated(&scene, deadline);
+            let entry = report("animated_mixed", run, &mut measured);
+            println!("S02 {}", entry);
+            p50.push(entry["p50_ms"].as_f64().expect("p50"));
+            p95.push(entry["p95_ms"].as_f64().expect("p95"));
+            p99.push(entry["p99_ms"].as_f64().expect("p99"));
+            max.push(entry["max_ms"].as_f64().expect("max"));
+        }
+        let avg = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        println!(
+            "S02_AGG {}",
+            json!({
+                "scenario": "animated_mixed",
+                "runs": RUNS,
+                "p50_ms_avg": round_ms(avg(&p50)),
+                "p95_ms_avg": round_ms(avg(&p95)),
+                "p99_ms_avg": round_ms(avg(&p99)),
+                "p99_ms_worst": round_ms(p99.iter().copied().fold(0.0, f64::max)),
+                "max_ms_worst": round_ms(max.iter().copied().fold(0.0, f64::max)),
+            })
+        );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod expand_animation {
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    use super::{
+        WindowComposer, expand, expand_at,
+        expand_equivalence::{clip_bytes, geometry_draws_equal, reference_delta},
+    };
+    use crate::{
+        interaction::{AnimationSpec, AnimationTarget, Easing, ScrollConfig},
+        math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
+        node::builder::NodeBuilder,
+        paint::{
+            color::{Color, ColorResolver},
+            scene::Scene,
+            style::{Clip, PaintSpec, Style},
+            style_builder::StyleBuilder,
+        },
+        render::{
+            chain::{ClipId, EffectId, TransformId},
+            compositor::Plan,
+            delta::ScrollThumbOverlay,
+            layer::{LayerOp, LayerTarget},
+            motion::{
+                MotionBinding, MotionEvaluation, MotionTable, MotionTrack, MotionValue, ScrollSlide,
+            },
+        },
+        test_support::{app::TestApp, recording_sink::recording_sink},
+        window::frame_clock::FrameClock,
+    };
+
+    fn white() -> PaintSpec {
+        PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        }
+    }
+
+    fn tile(bounds: LogicalRect) -> NodeBuilder {
+        NodeBuilder::boxed().layout_override(bounds).paint(white())
+    }
+
+    fn clipped_style(bounds: LogicalRect) -> Style {
+        let mut style = StyleBuilder::new()
+            .absolute()
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .size(bounds.size.width, bounds.size.height)
+            .build();
+        style.clip = Clip::Bounds;
+        style
+    }
+
+    fn rect_covers(outer: DeviceRect, inner: DeviceRect) -> bool {
+        outer.x0 <= inner.x0 && outer.y0 <= inner.y0 && outer.x1 >= inner.x1 && outer.y1 >= inner.y1
+    }
+
+    fn plan_rects(plan: Plan) -> Option<Vec<DeviceRect>> {
+        match plan {
+            Plan::Full => None,
+            Plan::Partial(rects) => Some(rects.as_slice().to_vec()),
+            Plan::Idle => Some(Vec::new()),
+        }
+    }
+
+    fn assert_plan_covers(outer: Plan, inner: Plan) {
+        let Some(inner_rects) = plan_rects(inner) else {
+            panic!("被覆盖的 plan 不能是 Full");
+        };
+        let Some(outer_rects) = plan_rects(outer) else {
+            return;
+        };
+        for rect in inner_rects {
+            assert!(
+                outer_rects.iter().any(|outer| rect_covers(*outer, rect)),
+                "plan 必须覆盖 {rect:?}，实际 {outer_rects:?}"
+            );
+        }
+    }
+
+    fn transformed_rect(local: DeviceRect, scale: [f32; 2], translate: [f32; 2]) -> DeviceRect {
+        let x0 = local.x0.value() as f32 * scale[0] + translate[0];
+        let y0 = local.y0.value() as f32 * scale[1] + translate[1];
+        let x1 = local.x1.value() as f32 * scale[0] + translate[0];
+        let y1 = local.y1.value() as f32 * scale[1] + translate[1];
+        DeviceRect::new(
+            dp(x0.min(x1).floor() as i32),
+            dp(y0.min(y1).floor() as i32),
+            dp(x0.max(x1).ceil() as i32),
+            dp(y0.max(y1).ceil() as i32),
+        )
+    }
+
+    fn animated_scene() -> (TestApp, Arc<Scene>, Instant, Duration) {
+        animated_scene_with_target(AnimationTarget::Translate(LogicalPoint::new(
+            px(60.0),
+            px(20.0),
+        )))
+    }
+
+    fn animated_scene_with_target(
+        target: AnimationTarget,
+    ) -> (TestApp, Arc<Scene>, Instant, Duration) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let sink = recording_sink();
+        app.app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(20.0), px(30.0), px(80.0), px(40.0)))
+            .paint(white())
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("节点");
+        app.drain().expect("暖帧");
+        let start = app.app().clock();
+        let duration = Duration::from_millis(1000);
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("动画");
+        app.app_mut().advance_clock(Duration::from_millis(10));
+        app.drain().expect("交棒帧");
+        let scene = Arc::clone(app.pending_scene().expect("Scene"));
+        assert!(
+            scene.motion().is_some_and(|motion| !motion.is_empty()),
+            "交棒帧必须把非空 motion 快照进 Scene"
+        );
+        (app, scene, start, duration)
+    }
+
+    fn scroll_scene() -> (TestApp, Arc<Scene>) {
+        scroll_scene_with_opacity(None)
+    }
+
+    fn scroll_scene_with_opacity(opacity: Option<f32>) -> (TestApp, Arc<Scene>) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let container = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tile(LogicalRect::new(px(120.0), px(20.0), px(80.0), px(40.0)))
+                .build(tree, root)
+                .expect("可平移节点");
+            let container = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(200.0),
+                    px(100.0),
+                )))
+                .paint(white())
+                .build(tree, root)
+                .expect("滚动容器");
+            for row in 0..6u32 {
+                tile(LogicalRect::new(
+                    px(0.0),
+                    px(row as f32 * 30.0),
+                    px(180.0),
+                    px(26.0),
+                ))
+                .build(tree, container)
+                .expect("滚动行");
+            }
+            container
+        };
+        let scroll = app
+            .app_mut()
+            .make_scroll(window, container, ScrollConfig::default())
+            .expect("滚动");
+        app.app_mut()
+            .set_scroll_content(&scroll, LogicalSize::new(px(180.0), px(240.0)))
+            .expect("滚动内容");
+        for _ in 0..2 {
+            let _ = app.drain().expect("滚动帧");
+        }
+        if let Some(opacity) = opacity {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let target = tree.child_at(root, 0).expect("可平移节点");
+            tree.set_style_patch_for_test(
+                target,
+                crate::paint::style::StylePatch {
+                    opacity: Some(opacity),
+                    ..crate::paint::style::StylePatch::default()
+                },
+            );
+            tree.mark_paint(target);
+            let _ = app.drain().expect("opacity 帧");
+        }
+        let scene = Arc::clone(app.pending_scene().expect("Scene"));
+        assert!(scene.scroll().len() > 1, "场景必须包含真实滚动槽位");
+        (app, scene)
+    }
+
+    fn nested_scroll_scene() -> (TestApp, Arc<Scene>) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let (outer, inner) = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let outer = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(240.0),
+                    px(140.0),
+                )))
+                .paint(white())
+                .build(tree, root)
+                .expect("外滚动容器");
+            for row in 0..6u32 {
+                tile(LogicalRect::new(
+                    px(0.0),
+                    px(row as f32 * 28.0),
+                    px(220.0),
+                    px(24.0),
+                ))
+                .build(tree, outer)
+                .expect("外滚动行");
+            }
+            let inner = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(8.0),
+                    px(8.0),
+                    px(200.0),
+                    px(100.0),
+                )))
+                .paint(white())
+                .build(tree, outer)
+                .expect("内滚动容器");
+            for row in 0..8u32 {
+                tile(LogicalRect::new(
+                    px(0.0),
+                    px(row as f32 * 20.0),
+                    px(180.0),
+                    px(16.0),
+                ))
+                .build(tree, inner)
+                .expect("内滚动行");
+            }
+            (outer, inner)
+        };
+        let outer_scroll = app
+            .app_mut()
+            .make_scroll(window, outer, ScrollConfig::default())
+            .expect("外滚动");
+        app.app_mut()
+            .set_scroll_content(&outer_scroll, LogicalSize::new(px(240.0), px(360.0)))
+            .expect("外滚动内容");
+        let inner_scroll = app
+            .app_mut()
+            .make_scroll(window, inner, ScrollConfig::default())
+            .expect("内滚动");
+        app.app_mut()
+            .set_scroll_content(&inner_scroll, LogicalSize::new(px(180.0), px(300.0)))
+            .expect("内滚动内容");
+        for _ in 0..2 {
+            let _ = app.drain().expect("嵌套滚动帧");
+        }
+        let scene = Arc::clone(app.pending_scene().expect("Scene"));
+        assert!(scene.scroll().len() > 2, "必须包含嵌套滚动槽位");
+        (app, scene)
+    }
+
+    fn translate_slot_of(scene: &Scene) -> (u32, [f32; 2]) {
+        scene
+            .order()
+            .iter()
+            .filter_map(|id| scene.chunk(*id))
+            .find_map(|chunk| {
+                let slot = crate::render::chain::translate_slot(chunk.translate)?;
+                Some((slot, scene.palette().slot_translate(slot)))
+            })
+            .expect("场景必须至少有一个 palette translate 槽位")
+    }
+
+    #[test]
+    fn expand_at_matches_the_cpu_composer_at_the_same_instant() {
+        let (_app, scene, start, duration) = animated_scene();
+        let t = start + duration / 2;
+        let reference = {
+            let mut composer = WindowComposer::new();
+            composer
+                .compose_at(&reference_delta(&scene), ColorResolver, t)
+                .expect("参考 composer")
+        };
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let reference_palette = reference.payload.palette().expect("参考 palette");
+        let expanded_palette = expanded.payload.palette().expect("展开 palette");
+        assert_eq!(
+            expanded_palette.device_transforms(),
+            reference_palette.device_transforms(),
+            "动画 palette 的 transform 表必须在同一时刻逐值一致"
+        );
+        assert_eq!(
+            expanded_palette.alphas(),
+            reference_palette.alphas(),
+            "动画 palette 的 alpha 表"
+        );
+        assert_eq!(
+            expanded_palette.effects(),
+            reference_palette.effects(),
+            "动画 palette 的 effect 表"
+        );
+        let repeated = expand_at(&scene, t, t).expect("repeated");
+        assert_eq!(
+            expanded_palette.epoch(),
+            repeated.payload.palette().expect("palette").epoch(),
+            "同一 deadline 采样下 patch epoch 必须确定"
+        );
+        assert_ne!(
+            expanded_palette.epoch(),
+            scene.palette().epoch(),
+            "patched palette 必须显式标记 epoch 变化（三端 upload 依赖 !=）"
+        );
+        assert_eq!(expanded.evaluated_at, t);
+        let offset_now = expand_at(&scene, start, t).expect("now!=deadline");
+        assert_eq!(
+            offset_now.evaluated_at, start,
+            "evaluated_at 必须取 now 而非 deadline"
+        );
+        assert_eq!(
+            offset_now
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            expanded_palette.device_transforms(),
+            "differing now 不得改变 deadline 采样结果"
+        );
+        assert_ne!(
+            expanded_palette.device_transforms(),
+            scene.palette().device_transforms(),
+            "动画中间帧必须真正 patch 了 palette"
+        );
+        assert_eq!(
+            expanded.payload.instance_bytes(),
+            reference.payload.instance_bytes(),
+            "instance 字节"
+        );
+        assert_eq!(expanded.payload.run_bytes(), reference.payload.run_bytes());
+        assert_eq!(
+            expanded.payload.quad_bytes(),
+            reference.payload.quad_bytes()
+        );
+        assert_eq!(expanded.payload.ops(), reference.payload.ops(), "ops");
+        assert_eq!(
+            clip_bytes(expanded.payload.clips()),
+            clip_bytes(reference.payload.clips()),
+            "clip 表"
+        );
+        geometry_draws_equal(reference.payload.geometry(), expanded.payload.geometry());
+        assert_eq!(expanded.payload.scroll(), reference.payload.scroll());
+        assert_eq!(
+            expanded.payload.scroll_clip(),
+            reference.payload.scroll_clip()
+        );
+        assert_eq!(
+            expanded.payload.layers().map(|layers| layers.as_ref()),
+            reference.payload.layers().map(|layers| layers.as_ref()),
+            "layer 表"
+        );
+        assert_eq!(
+            expanded.payload.bounds_reliable(),
+            reference.payload.bounds_reliable()
+        );
+        assert!(
+            !expanded.payload.bounds_reliable(),
+            "translate 动画帧的 bounds 必须不可靠"
+        );
+        assert_plan_covers(expanded.plan, reference.plan);
+
+        let evaluation = scene.motion().expect("motion").evaluate(t);
+        let (slot, sampled) = evaluation.translates.first().expect("translate 轨道");
+        assert_eq!(
+            expanded_palette.slot_translate(*slot),
+            *sampled,
+            "palette 槽位必须等于 present_deadline 的求值结果"
+        );
+    }
+
+    #[test]
+    fn animated_damage_covers_the_real_screen_rect_at_the_deadline() {
+        let (_app, scene, start, duration) = animated_scene();
+        let t = start + duration / 2;
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let Plan::Partial(rects) = expanded.plan else {
+            panic!(
+                "小场景的动画帧必须是 Partial plan，实际 {:?}",
+                expanded.plan
+            );
+        };
+        let rects = rects.as_slice().to_vec();
+        let expected_mid = DeviceRect::new(dp(50), dp(40), dp(130), dp(80));
+        let expected_start = DeviceRect::new(dp(20), dp(30), dp(100), dp(70));
+        assert!(
+            rects.iter().any(|rect| rect_covers(*rect, expected_mid)),
+            "damage 必须覆盖手工计算的动画中间屏幕矩形 {expected_mid:?}，实际 {rects:?}"
+        );
+        assert!(
+            rects.iter().any(|rect| rect_covers(*rect, expected_start)),
+            "damage 必须覆盖手工计算的动画起点屏幕矩形 {expected_start:?}，实际 {rects:?}"
+        );
+    }
+
+    #[test]
+    fn animated_scale_bounds_cover_the_scaled_world_rect() {
+        let (_app, scene, start, duration) =
+            animated_scene_with_target(AnimationTarget::Scale(crate::math::Vec2::new(2.0, 2.0)));
+        let t = start + duration / 2;
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let Plan::Partial(rects) = expanded.plan else {
+            panic!("scale 动画帧必须是 Partial plan");
+        };
+        let rects = rects.as_slice().to_vec();
+        let expected = DeviceRect::new(dp(20), dp(30), dp(140), dp(90));
+        assert!(
+            rects.iter().any(|rect| rect_covers(*rect, expected)),
+            "scale 动画 bbox 必须覆盖手工世界矩形 {expected:?}（原点偏移 + 1.5x），实际 {rects:?}"
+        );
+    }
+
+    #[test]
+    fn layer_animation_bounds_include_pivot_scroll_and_reflection() {
+        let (_app, scene) = scroll_scene();
+        let dpr = scene.meta().scale;
+        let (slot, _) = translate_slot_of(&scene);
+        let target =
+            LayerTarget::bucket(LogicalRect::new(px(0.0), px(0.0), px(100.0), px(50.0)), dpr);
+        let layer = LayerOp {
+            effect: EffectId::new(1, 1),
+            base: crate::paint::scene::ChainId::NONE,
+            transform: TransformId::new(slot - 1, 1),
+            pivot: [10.0, 20.0],
+            clip: ClipId::NONE,
+            target,
+            scroll: 1,
+            composite: 1.0,
+            alpha_animated: false,
+            transform_animated: true,
+            depth: 1,
+            nested: 0,
+            parent: 0,
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(100.0), px(50.0)),
+            content_epoch: 1,
+            structure_epoch: 1,
+            cache: false,
+            content: smallvec::SmallVec::new(),
+        };
+        let scene = scene.with_layers_for_test(Arc::from([layer]));
+        let base_scroll = vec![[0.0f32, 0.0], [0.0, 0.0]];
+        let eval_scroll = vec![[0.0f32, 0.0], [11.0, -5.0]];
+        let target_rect = DeviceRect::new(dp(0), dp(0), dp(128), dp(64));
+        let mut evaluation = MotionEvaluation::default();
+        evaluation.translates.push((slot, [7.0, -3.0]));
+        evaluation.scales.push((slot, [1.25, 2.0]));
+        let patched = scene
+            .palette()
+            .with_motion(&evaluation, 1)
+            .expect("patched palette");
+        let bounds = super::animated_bounds(
+            &scene,
+            &evaluation,
+            &patched,
+            &base_scroll,
+            &eval_scroll,
+            dpr.factor(),
+        )
+        .expect("layer bounds");
+        let tx = 10.0 * (1.0 - 1.25) + 7.0 + 11.0;
+        let ty = 20.0 * (1.0 - 2.0) - 3.0 - 5.0;
+        let expected = transformed_rect(target_rect, [1.25, 2.0], [tx, ty]);
+        assert!(
+            rect_covers(bounds, expected),
+            "layer bbox 必须覆盖 pivot*(1-s)+translate+scroll 的世界矩形 {expected:?}，实际 {bounds:?}"
+        );
+
+        let mut reflected = MotionEvaluation::default();
+        reflected.translates.push((slot, [7.0, -3.0]));
+        reflected.scales.push((slot, [-1.0, 0.5]));
+        let patched = scene
+            .palette()
+            .with_motion(&reflected, 1)
+            .expect("reflected palette");
+        let bounds = super::animated_bounds(
+            &scene,
+            &reflected,
+            &patched,
+            &base_scroll,
+            &eval_scroll,
+            dpr.factor(),
+        )
+        .expect("reflected bounds");
+        let tx = 10.0 * (1.0 - (-1.0)) + 7.0 + 11.0;
+        let ty = 20.0 * (1.0 - 0.5) - 3.0 - 5.0;
+        let expected = transformed_rect(target_rect, [-1.0, 0.5], [tx, ty]);
+        assert!(
+            rect_covers(bounds, expected),
+            "负 scale 反射后的 layer bbox 必须覆盖 {expected:?}，实际 {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn palette_patch_epoch_is_content_addressed() {
+        let (app, scene) = scroll_scene();
+        let start = app.app().clock();
+        let (translate_slot, base_translate) = translate_slot_of(&scene);
+        let slide = ScrollSlide::new(1, 1, [0.0, 0.0], [0.0, 120.0], [0.0, 0.0], start);
+        let thumb = |travel: f32| -> Arc<[ScrollThumbOverlay]> {
+            Arc::from([ScrollThumbOverlay {
+                scroll_slot: 1,
+                translate_slot,
+                base: base_translate,
+                position: [0.0, 0.0],
+                travel: [0.0, travel],
+                limit: [0.0, 200.0],
+                damage: DeviceRect::new(dp(0), dp(0), dp(20), dp(20)),
+                thumb_scroll: 1,
+            }])
+        };
+        let scene = Arc::new(
+            scene
+                .with_scroll_slides_for_test(Arc::from([slide]))
+                .with_thumbs_for_test(thumb(100.0)),
+        );
+        let t = start + Duration::from_millis(120);
+        let first = expand_at(&scene, t, t).expect("first");
+        let second = expand_at(&scene, t, t).expect("second");
+        assert_eq!(
+            first.payload.palette().expect("palette").epoch(),
+            second.payload.palette().expect("palette").epoch(),
+            "同一输入的 patch epoch 必须稳定"
+        );
+        let other_thumb = Arc::new(scene.with_thumbs_for_test(thumb(50.0)));
+        let third = expand_at(&other_thumb, t, t).expect("third");
+        assert_ne!(
+            first.payload.palette().expect("palette").epoch(),
+            third.payload.palette().expect("palette").epoch(),
+            "thumb overlay 内容变化必须改变 epoch"
+        );
+
+        let (app_b, scene_b) = scroll_scene_with_opacity(Some(0.5));
+        let start_b = app_b.app().clock();
+        let (slot_b, base_b) = translate_slot_of(&scene_b);
+        let slide_b = ScrollSlide::new(1, 1, [0.0, 0.0], [0.0, 120.0], [0.0, 0.0], start_b);
+        let thumbs_b: Arc<[ScrollThumbOverlay]> = Arc::from([ScrollThumbOverlay {
+            scroll_slot: 1,
+            translate_slot: slot_b,
+            base: base_b,
+            position: [0.0, 0.0],
+            travel: [0.0, 100.0],
+            limit: [0.0, 200.0],
+            damage: DeviceRect::new(dp(0), dp(0), dp(20), dp(20)),
+            thumb_scroll: 1,
+        }]);
+        let scene_b = Arc::new(
+            scene_b
+                .with_scroll_slides_for_test(Arc::from([slide_b]))
+                .with_thumbs_for_test(thumbs_b),
+        );
+        let t_b = start_b + Duration::from_millis(120);
+        let changed_base = expand_at(&scene_b, t_b, t_b).expect("changed base");
+        assert_ne!(
+            first.payload.palette().expect("palette").epoch(),
+            changed_base.payload.palette().expect("palette").epoch(),
+            "base palette 内容变化（opacity 影响 alpha/effect 表）必须改变 epoch"
+        );
+        assert_ne!(
+            first
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            changed_base
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            "两个场景的 patched palette 内容确实不同"
+        );
+
+        let static_scene = Arc::new(scene.with_scroll_slides_for_test(Arc::from([])));
+        let static_frame = expand_at(&static_scene, t, t).expect("static");
+        assert!(
+            Arc::ptr_eq(
+                static_frame.payload.palette().expect("palette"),
+                static_scene.palette()
+            ),
+            "无 motion/slide 的静态帧不得 patch palette（与旧 compose 一致）"
+        );
+        assert_eq!(
+            static_frame.payload.palette().expect("palette").epoch(),
+            static_scene.palette().epoch()
+        );
+    }
+
+    #[test]
+    fn expand_at_matches_cpu_composer_for_layer_and_effect_alpha_patch() {
+        let (app, scene) = scroll_scene();
+        let start = app.app().clock();
+        let (slot, _) = translate_slot_of(&scene);
+        let dpr = scene.meta().scale;
+        let layer = LayerOp {
+            effect: EffectId::new(slot - 1, 1),
+            base: crate::paint::scene::ChainId::NONE,
+            transform: TransformId::new(slot - 1, 1),
+            pivot: [0.0, 0.0],
+            clip: ClipId::NONE,
+            target: LayerTarget::bucket(
+                LogicalRect::new(px(0.0), px(0.0), px(100.0), px(50.0)),
+                dpr,
+            ),
+            scroll: 0,
+            composite: 1.0,
+            alpha_animated: true,
+            transform_animated: false,
+            depth: 1,
+            nested: 0,
+            parent: 0,
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(100.0), px(50.0)),
+            content_epoch: 1,
+            structure_epoch: 1,
+            cache: false,
+            content: smallvec::SmallVec::new(),
+        };
+        let scene = scene.with_layers_for_test(Arc::from([layer]));
+        let table = MotionTable::new(vec![
+            MotionTrack {
+                binding: MotionBinding::LayerAlpha {
+                    layer_slot: slot,
+                    alpha: Arc::from(Vec::<u32>::new()),
+                    local: 1.0,
+                },
+                value: MotionValue::Scalar { from: 0.4, to: 0.1 },
+                start,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(1000),
+                    easing: Easing::Linear,
+                },
+            },
+            MotionTrack {
+                binding: MotionBinding::Alpha {
+                    effect: 0,
+                    local: 1.0,
+                    divisor: 1.0,
+                    alpha: Arc::from(vec![slot]),
+                    linear_up: Arc::from(vec![slot]),
+                },
+                value: MotionValue::Scalar { from: 0.8, to: 0.4 },
+                start,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: Duration::from_millis(1000),
+                    easing: Easing::Linear,
+                },
+            },
+        ]);
+        let scene = Arc::new(scene.with_motion_for_test(Some(Arc::new(table))));
+        let t = start + Duration::from_millis(500);
+        let evaluation = scene.motion().expect("motion").evaluate(t);
+        assert!(
+            !evaluation.layer_alpha.is_empty()
+                && !evaluation.alpha_factor.is_empty()
+                && !evaluation.local.is_empty(),
+            "合成 motion 必须同时命中 layer α、effect α 与 local patch"
+        );
+        let reference = {
+            let mut composer = WindowComposer::new();
+            composer
+                .compose_at(&reference_delta(&scene), ColorResolver, t)
+                .expect("参考 composer")
+        };
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let reference_palette = reference.payload.palette().expect("参考 palette");
+        let expanded_palette = expanded.payload.palette().expect("展开 palette");
+        assert_eq!(
+            expanded_palette.alphas(),
+            reference_palette.alphas(),
+            "alpha 表必须与旧 CPU compose 同刻一致"
+        );
+        assert_eq!(
+            expanded_palette.effects(),
+            reference_palette.effects(),
+            "effect/local/linear-up 表必须与旧 CPU compose 同刻一致"
+        );
+        assert_eq!(
+            expanded.payload.layers().map(|layers| layers.as_ref()),
+            reference.payload.layers().map(|layers| layers.as_ref()),
+            "layer α patch 必须与旧 CPU compose 同刻一致"
+        );
+        assert_eq!(
+            expanded.payload.instance_bytes(),
+            reference.payload.instance_bytes()
+        );
+        assert_plan_covers(expanded.plan, reference.plan);
+    }
+
+    #[test]
+    fn scroll_slides_and_thumb_patches_follow_the_deadline() {
+        let (app, scene) = scroll_scene();
+        let start = app.app().clock();
+        let (translate_slot, base_translate) = translate_slot_of(&scene);
+        let slide = ScrollSlide::new(1, 1, [0.0, 0.0], [0.0, 120.0], [0.0, 0.0], start);
+        let thumbs: Arc<[ScrollThumbOverlay]> = Arc::from([ScrollThumbOverlay {
+            scroll_slot: 1,
+            translate_slot,
+            base: base_translate,
+            position: [0.0, 0.0],
+            travel: [0.0, 100.0],
+            limit: [0.0, 200.0],
+            damage: DeviceRect::new(dp(0), dp(0), dp(20), dp(20)),
+            thumb_scroll: 1,
+        }]);
+        let scene = Arc::new(
+            scene
+                .with_scroll_slides_for_test(Arc::from([slide]))
+                .with_thumbs_for_test(thumbs),
+        );
+        let t = start + Duration::from_millis(200);
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let sampled_offset = slide.sample_at(t);
+        let scroll_offset = sampled_offset[1];
+        let expected_thumb =
+            (base_translate[1] + 100.0 * (scroll_offset.clamp(0.0, 200.0) / 200.0)).round();
+        let expected_x = base_translate[0].round();
+        assert_eq!(
+            expanded
+                .payload
+                .palette()
+                .expect("palette")
+                .slot_translate(translate_slot),
+            [expected_x, expected_thumb],
+            "滑轨 thumb 的 palette 平移必须按 deadline 的滑动偏移计算"
+        );
+
+        let mut composer = WindowComposer::new();
+        composer
+            .compose_at(&reference_delta(&scene), ColorResolver, t)
+            .expect("参考 composer");
+        let motion = composer.motion_frame(t).expect("参考动画面");
+        let reference_palette = motion.payload.palette().expect("参考 palette");
+        assert_eq!(
+            expanded
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            reference_palette.device_transforms(),
+            "slide/thumb patch 后的 palette transforms 必须与旧 CPU 动画面一致"
+        );
+        assert_eq!(expanded.payload.scroll(), motion.payload.scroll());
+        assert_eq!(expanded.payload.scroll_clip(), motion.payload.scroll_clip());
+        assert!(
+            matches!(expanded.plan, Plan::Partial(_)),
+            "slide/thumb 动画帧必须给出 Partial plan，实际 {:?}",
+            expanded.plan
+        );
+        let compose_reference = {
+            let mut composer = WindowComposer::new();
+            composer
+                .compose_at(&reference_delta(&scene), ColorResolver, t)
+                .expect("参考 compose")
+        };
+        assert_eq!(
+            expanded.payload.instance_bytes(),
+            compose_reference.payload.instance_bytes()
+        );
+        assert_plan_covers(expanded.plan, compose_reference.plan);
+        assert_eq!(
+            expanded.payload.layers().map(|layers| layers.as_ref()),
+            Some(scene.layers()),
+            "slide 帧的 layer 表必须等于 Scene 快照"
+        );
+        let shift = [
+            -sampled_offset[0].round() as i32,
+            -sampled_offset[1].round() as i32,
+        ];
+        let expected_damage = DeviceRect::new(
+            dp(shift[0]),
+            dp(shift[1]),
+            dp(shift[0] + 20),
+            dp(shift[1] + 20),
+        );
+        let Plan::Partial(plan_rects) = expanded.plan else {
+            panic!("slide 动画帧必须是 Partial plan");
+        };
+        assert!(
+            plan_rects
+                .as_slice()
+                .iter()
+                .any(|rect| rect_covers(*rect, expected_damage)),
+            "plan 必须覆盖按 deadline 偏移的滑轨 damage {expected_damage:?}，实际 {:?}",
+            plan_rects.as_slice()
+        );
+    }
+
+    #[test]
+    fn nested_scroll_slides_follow_the_deadline() {
+        let (app, scene) = nested_scroll_scene();
+        let start = app.app().clock();
+        let outer_slide = ScrollSlide::new(1, 1, [0.0, 0.0], [0.0, 60.0], [0.0, 0.0], start);
+        let inner_slide = ScrollSlide::new(2, 2, [0.0, 0.0], [0.0, 40.0], [0.0, 0.0], start);
+        let scene =
+            Arc::new(scene.with_scroll_slides_for_test(Arc::from([outer_slide, inner_slide])));
+        let t = start + Duration::from_millis(150);
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let mut composer = WindowComposer::new();
+        composer
+            .compose_at(&reference_delta(&scene), ColorResolver, t)
+            .expect("参考 composer");
+        let motion = composer.motion_frame(t).expect("参考动画面");
+        assert_eq!(
+            expanded.payload.scroll(),
+            motion.payload.scroll(),
+            "嵌套滚动 slide 的 scroll payload 必须与旧 CPU 动画面一致"
+        );
+        assert_eq!(
+            expanded.payload.scroll_clip(),
+            motion.payload.scroll_clip(),
+            "嵌套滚动 slide 的 scroll clip 必须与旧 CPU 动画面一致"
+        );
+        assert_eq!(
+            expanded.payload.layers().map(|layers| layers.as_ref()),
+            Some(scene.layers()),
+            "嵌套滚动帧的 layer 表必须等于 Scene 快照"
+        );
+        let Plan::Partial(plan_rects) = expanded.plan else {
+            panic!("嵌套 slide 帧必须是 Partial plan");
+        };
+        let mut checked = 0;
+        for entry in scene.scroll() {
+            let viewport = entry.viewport;
+            if viewport.x1 <= viewport.x0 || viewport.y1 <= viewport.y0 {
+                continue;
+            }
+            assert!(
+                plan_rects
+                    .as_slice()
+                    .iter()
+                    .any(|rect| rect_covers(*rect, viewport)),
+                "plan 必须覆盖嵌套滚动 viewport {viewport:?}，实际 {:?}",
+                plan_rects.as_slice()
+            );
+            checked += 1;
+        }
+        assert!(checked >= 2, "必须覆盖至少外/内两个滚动 viewport");
+    }
+
+    #[test]
+    fn motion_none_never_retains_a_previous_patch() {
+        let (_app, scene, start, duration) = animated_scene();
+        let t = start + duration / 2;
+        let patched = expand_at(&scene, t, t).expect("动画帧");
+        let base_transforms = scene.palette().device_transforms().to_vec();
+        assert_ne!(
+            patched
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            base_transforms.as_slice(),
+            "动画帧必须有 palette patch"
+        );
+
+        let restored_scene = Arc::new(scene.with_motion_for_test(None));
+        let restored = expand_at(&restored_scene, t, t).expect("取消后帧");
+        assert_eq!(
+            restored
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            base_transforms.as_slice(),
+            "Scene.motion=None 不得保留旧 patch（S-04 1 帧归位）"
+        );
+        assert_eq!(
+            restored.payload.layers().map(|layers| layers.as_ref()),
+            Some(scene.layers()),
+            "layer 表必须回到 Scene 快照"
+        );
+        assert!(restored.payload.bounds_reliable());
+        let plain = expand(&restored_scene, t).expect("无动画 expand");
+        assert_eq!(restored.plan, plain.plan, "无动画帧 plan 口径不变（F-05）");
+        assert_eq!(
+            restored.payload.instance_bytes(),
+            plain.payload.instance_bytes()
+        );
+
+        let empty_table =
+            Arc::new(scene.with_motion_for_test(Some(Arc::new(MotionTable::default()))));
+        let empty = expand_at(&empty_table, t, t).expect("空表帧");
+        assert_eq!(
+            empty
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            base_transforms.as_slice(),
+            "空 motion 表不得产生 patch"
+        );
+
+        let repeated = expand_at(&scene, t, t).expect("再次动画帧");
+        assert_eq!(
+            repeated
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            patched
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            "expand 无跨帧缓存，重复调用必须确定"
+        );
+    }
+
+    fn mock_begin_frames(
+        hz: f32,
+        start: Instant,
+        samples: usize,
+        skip_every: usize,
+        jitter_ms: f32,
+    ) -> Vec<Instant> {
+        let period = Duration::from_secs_f64(1.0 / f64::from(hz));
+        let period_ms = 1000.0 / f64::from(hz);
+        let clock = FrameClock::default();
+        clock.set_animating(true);
+        let mut deadlines = Vec::with_capacity(samples);
+        let mut seed = 0x5EED_1234u32;
+        for index in 0..samples {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (seed >> 8) as f32 / (u32::MAX >> 8) as f32;
+            let jitter = (unit - 0.5) * 2.0 * jitter_ms;
+            let vsync = start
+                + Duration::from_micros(
+                    ((index as f64 * period_ms + f64::from(jitter)) * 1000.0).max(0.0) as u64,
+                );
+            if skip_every != 0 && index % skip_every == 0 {
+                continue;
+            }
+            assert!(
+                clock.note_vsync(vsync, period),
+                "mock vsync 必须产 BeginFrame"
+            );
+            let begin = clock.take_begin_frame().expect("BeginFrame");
+            deadlines.push(begin.present_deadline());
+        }
+        deadlines
+    }
+
+    #[test]
+    fn f03_deadline_sampling_tracks_the_analytic_curve_without_beat() {
+        let (_app, scene, _start, _duration) = animated_scene();
+        let (slot, base) = translate_slot_of(&scene);
+        let start = Instant::now();
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Translate { slot },
+            value: MotionValue::DevicePair {
+                from: [base[0], base[1]],
+                to: [base[0], base[1] + 1000.0],
+            },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(1000),
+                easing: Easing::Linear,
+            },
+        }]);
+        let scene = Arc::new(scene.with_motion_for_test(Some(Arc::new(table))));
+        for (hz, skip_every, jitter) in [
+            (144.0f32, 13usize, 0.2f32),
+            (120.0, 11, 0.3),
+            (60.0, 7, 0.5),
+        ] {
+            let deadlines = mock_begin_frames(hz, start, 200, skip_every, jitter);
+            let mut previous: Option<(f32, Instant)> = None;
+            let mut sampled = 0usize;
+            for deadline in deadlines {
+                let elapsed_ms = deadline.saturating_duration_since(start).as_secs_f64() * 1000.0;
+                if elapsed_ms > 940.0 {
+                    break;
+                }
+                let expanded = expand_at(&scene, deadline, deadline).expect("expand_at");
+                let value = expanded
+                    .payload
+                    .palette()
+                    .expect("palette")
+                    .slot_translate(slot)[1];
+                let error_ms = f64::from(value - base[1]) - elapsed_ms;
+                assert!(
+                    error_ms.abs() < 1.0,
+                    "{hz}Hz present_deadline 采样误差 {error_ms:.3}ms 必须 <1ms"
+                );
+                if let Some((previous_value, previous_deadline)) = previous {
+                    let step_ms = deadline
+                        .saturating_duration_since(previous_deadline)
+                        .as_secs_f64()
+                        * 1000.0;
+                    let delta = value - previous_value;
+                    assert!(
+                        delta > 0.0,
+                        "{hz}Hz 不得出现零增量/24Hz 阶梯（{previous_value} -> {value}）"
+                    );
+                    assert!(
+                        (f64::from(delta) - step_ms).abs() < 1.5,
+                        "{hz}Hz 增量 {delta}px 与 deadline 间隔 {step_ms:.3}ms 不符（拍频）"
+                    );
+                }
+                previous = Some((value, deadline));
+                sampled += 1;
+            }
+            assert!(sampled > 40, "{hz}Hz 样本数 {sampled} 过少");
+        }
+
+        let early = expand_at(&scene, start, start).expect("起点帧");
+        let late =
+            expand_at(&scene, start, start + Duration::from_millis(500)).expect("deadline 帧");
+        assert!(
+            (early
+                .payload
+                .palette()
+                .expect("palette")
+                .slot_translate(slot)[1]
+                - base[1])
+                .abs()
+                < 1.0
+        );
+        assert!(
+            (late
+                .payload
+                .palette()
+                .expect("palette")
+                .slot_translate(slot)[1]
+                - (base[1] + 500.0))
+                .abs()
+                < 1.0,
+            "采样时刻必须是 present_deadline 而不是 now"
+        );
+    }
+
+    #[test]
+    fn no_animation_frame_plan_does_not_depend_on_deadline() {
+        let (app, scene) = scroll_scene();
+        let now = app.app().clock();
+        let immediate = expand_at(&scene, now, now).expect("immediate");
+        let future = expand_at(&scene, now, now + Duration::from_millis(500)).expect("future");
+        assert_eq!(
+            immediate.plan, future.plan,
+            "无动画帧的 plan 不得依赖 deadline（F-05 单源）"
+        );
+        assert_eq!(
+            immediate.payload.instance_bytes(),
+            future.payload.instance_bytes()
+        );
+        assert_eq!(immediate.payload.scroll(), future.payload.scroll());
+        let wrapped = expand(&scene, now).expect("expand 包装");
+        assert_eq!(wrapped.plan, immediate.plan);
+        assert_eq!(
+            immediate.payload.bounds_reliable(),
+            wrapped.payload.bounds_reliable()
+        );
     }
 }

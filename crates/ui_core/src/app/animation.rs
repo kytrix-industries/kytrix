@@ -3029,4 +3029,194 @@ mod cpu_motion_tests {
             "清表之后不得再提交任何 motion 帧（无冗余 Full 帧）"
         );
     }
+
+    fn animate_translate(
+        app: &mut TestApp,
+        node: NodeId,
+        to: LogicalPoint,
+        millis: u64,
+    ) -> AnimationId {
+        let window = app.window_id();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(to),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(millis),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("animate translate")
+    }
+
+    fn sample_expander(
+        app: &TestApp,
+        deadlines: impl IntoIterator<Item = Instant>,
+    ) -> (Arc<crate::paint::scene::Scene>, usize) {
+        let scene = Arc::clone(app.pending_scene().expect("Scene"));
+        assert!(
+            scene.motion().is_some_and(|motion| !motion.is_empty()),
+            "采样前提：交棒后的 Scene 必须携带非空 motion"
+        );
+        let base_epoch = scene.palette().epoch();
+        let mut observed_patch = false;
+        let mut count = 0;
+        for deadline in deadlines {
+            let expanded =
+                crate::render::compose::expand_at(&scene, deadline, deadline).expect("expand_at");
+            if expanded.payload.palette().expect("palette").epoch() != base_epoch {
+                observed_patch = true;
+            }
+            count += 1;
+        }
+        assert!(observed_patch, "采样必须至少命中一次 palette patch");
+        (scene, count)
+    }
+
+    fn deadline_series(start: Instant, step: Duration, count: usize) -> Vec<Instant> {
+        (0..count)
+            .map(|index| start + step * index as u32)
+            .collect()
+    }
+
+    #[test]
+    fn expander_sampling_is_decoupled_from_analytical_completions() {
+        let (mut app, node, _sink, log) = setup();
+        animate_opacity(&mut app, node, 0.25, 120);
+        assert!(drive_until(&mut app, has_handoff));
+        let window = app.window_id();
+        app.app()
+            .window(window)
+            .expect("window")
+            .frame_clock()
+            .pause();
+        let start = app.app().clock();
+        let (scene, sampled) =
+            sample_expander(&app, deadline_series(start, Duration::from_millis(7), 16));
+        assert_eq!(sampled, 16);
+        assert!(
+            kinds(&log).is_empty(),
+            "expand 采样不得派发完成事件（完成判定与渲染完成回执解耦）"
+        );
+        assert!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .frame_clock()
+                .peek_begin_frame()
+                .is_none(),
+            "clock paused 时不得有 BeginFrame"
+        );
+
+        app.app_mut().advance_clock(Duration::from_millis(400));
+        app.app_mut().tick_animation_deadlines();
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Finished],
+            "最小化/遮挡（无帧、无完成回执）也必须恰好一次完成"
+        );
+        for _ in 0..3 {
+            app.app_mut().tick_animation_deadlines();
+        }
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Finished],
+            "完成不得重复"
+        );
+        let _ = crate::render::compose::expand_at(&scene, start, start).expect("late expand");
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Finished],
+            "完成之后继续采样也不得再派发完成"
+        );
+    }
+
+    #[test]
+    fn cancelling_after_expander_sampling_still_delivers_cancelled_once() {
+        let (mut app, node, _sink, log) = setup();
+        let window = app.window_id();
+        let id = animate_translate(&mut app, node, LogicalPoint::new(px(40.0), px(0.0)), 1000);
+        assert!(drive_until(&mut app, has_handoff));
+        let start = app.app().clock();
+        let _ = sample_expander(&app, deadline_series(start, Duration::from_millis(9), 8));
+        assert!(kinds(&log).is_empty(), "采样期间不得完成");
+        assert!(app.app_mut().cancel_animation(&id));
+        let _ = app.drain().expect("取消帧");
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Cancelled],
+            "取消必须恰好一次"
+        );
+        app.app_mut()
+            .request_node_repaint(window, node)
+            .expect("取消后重绘");
+        let _ = app.drain().expect("取消重绘帧");
+        let restored_scene = Arc::clone(app.pending_scene().expect("取消后的 Scene"));
+        assert!(
+            restored_scene
+                .motion()
+                .is_none_or(|motion| motion.is_empty()),
+            "取消后的 Scene 必须携带空 motion（不保留旧表）"
+        );
+        let deadline = start + Duration::from_millis(900);
+        let expanded = crate::render::compose::expand_at(&restored_scene, deadline, deadline)
+            .expect("取消后采样");
+        assert_eq!(
+            expanded
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            restored_scene.palette().device_transforms(),
+            "取消后的 Scene 不得保留旧 motion patch（S-04）"
+        );
+        app.app_mut().advance_clock(Duration::from_millis(400));
+        app.app_mut().tick_animation_deadlines();
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Cancelled],
+            "取消后不得再出现 Finished"
+        );
+    }
+
+    #[test]
+    fn replacing_after_expander_sampling_delivers_replaced_then_finished_once() {
+        let (mut app, node, _sink, log) = setup();
+        let first = animate_opacity(&mut app, node, 0.25, 1000);
+        assert!(drive_until(&mut app, has_handoff));
+        let start = app.app().clock();
+        let _ = sample_expander(&app, deadline_series(start, Duration::from_millis(8), 6));
+        let second = animate_opacity(&mut app, node, 0.5, 100);
+        let _ = app.drain().expect("替换帧");
+        let replaced: Vec<AnimationId> = log
+            .borrow()
+            .iter()
+            .filter(|event| event.kind == AnimationEndKind::Replaced)
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(replaced, vec![first], "旧动画必须恰好一次 Replaced");
+        assert!(drive_until(&mut app, has_handoff));
+        let replacement_scene = Arc::clone(app.pending_scene().expect("替换后的 Scene"));
+        let deadline = start + Duration::from_millis(150);
+        let _ = crate::render::compose::expand_at(&replacement_scene, deadline, deadline)
+            .expect("替换后采样");
+        app.app_mut().advance_clock(Duration::from_millis(400));
+        app.app_mut().tick_animation_deadlines();
+        let finished: Vec<AnimationId> = log
+            .borrow()
+            .iter()
+            .filter(|event| event.kind == AnimationEndKind::Finished)
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(finished, vec![second], "新动画必须恰好一次 Finished");
+        assert_eq!(
+            log.borrow()
+                .iter()
+                .filter(|event| event.id == second)
+                .count(),
+            1,
+            "新动画完成事件不得重复"
+        );
+    }
 }
