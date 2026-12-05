@@ -188,7 +188,6 @@ pub(crate) fn paint_frame(
         perf_guard!(Delta);
         let surface = window.surface;
         let mut delta = SceneDelta::empty(FrameHeader {
-            window: window.id(),
             index: crate::window::FrameIndex::default(),
             plan: crate::render::compositor::Plan::Idle,
             surface,

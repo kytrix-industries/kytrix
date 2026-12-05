@@ -329,6 +329,7 @@ fn pump_and_stop(state: &mut LoopState, tick: bool) {
 fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     let app = unsafe { &mut *state.app };
     app.sync_clock_live();
+    app.tick_animation_deadlines();
     sync_native_windows(
         app,
         &mut state.windows,

@@ -313,10 +313,6 @@ impl FrameSink for WindowFrameSink {
         self.shared.publish_frame(request);
         true
     }
-
-    fn gpu_motion(&self) -> bool {
-        true
-    }
 }
 
 struct WindowRenderer {
@@ -927,12 +923,6 @@ fn drain_completed(
             latency: completed_at.saturating_duration_since(frame.published_at),
             presented_at: None,
         });
-        if let Some((window, report)) = renderer.read_motion_report(frame.slot) {
-            crate::render::motion_state::publish_gpu_report(
-                window,
-                crate::render::motion_state::MotionReport::from_gpu(&report),
-            );
-        }
     }
     Ok(())
 }
@@ -995,19 +985,6 @@ mod tests {
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             dispatcher: None,
         })
-    }
-
-    #[test]
-    fn the_window_frame_sink_requests_gpu_motion() {
-        use crate::render::frame::FrameSink;
-
-        let sink = super::WindowFrameSink {
-            shared: test_shared(),
-        };
-        assert!(
-            sink.gpu_motion(),
-            "Linux 窗口必须以 GPU 求值动画轨道上报（否则合成线程会退回 CPU evaluate）"
-        );
     }
 
     #[test]

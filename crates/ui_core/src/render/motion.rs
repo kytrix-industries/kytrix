@@ -240,19 +240,13 @@ pub(crate) struct ScrollHandoff {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MotionTable {
     tracks: Arc<[MotionTrack]>,
-    generation: u64,
 }
 
 impl MotionTable {
-    pub(crate) fn new(tracks: Vec<MotionTrack>, generation: u64) -> Self {
+    pub(crate) fn new(tracks: Vec<MotionTrack>) -> Self {
         Self {
             tracks: Arc::from(tracks),
-            generation,
         }
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -272,13 +266,8 @@ impl MotionTable {
         })
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
         self.tracks.iter().all(|track| track.finished_at(now))
-    }
-
-    pub(crate) fn tracks(&self) -> &[MotionTrack] {
-        &self.tracks
     }
 
     pub(crate) fn evaluate(&self, now: Instant) -> MotionEvaluation {
@@ -477,7 +466,7 @@ mod tests {
     #[test]
     fn evaluation_scales_every_bound_palette_slot_from_its_base() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![track(1.0, 0.0, start, 100)], 1);
+        let table = MotionTable::new(vec![track(1.0, 0.0, start, 100)]);
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(3), Some(0.5));
         assert_eq!(
@@ -493,24 +482,21 @@ mod tests {
     #[test]
     fn a_style_alpha_group_keeps_its_base_when_the_divisor_is_the_animation_channel() {
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding: MotionBinding::Alpha {
-                    effect: 2,
-                    local: 0.25,
-                    divisor: 0.5,
-                    alpha: vec![2].into(),
-                    linear_up: vec![].into(),
-                },
-                value: MotionValue::Scalar { from: 0.5, to: 1.0 },
-                start,
-                curve: crate::interaction::MotionCurve::Tween {
-                    duration: Duration::from_millis(100),
-                    easing: Easing::Linear,
-                },
-            }],
-            3,
-        );
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Alpha {
+                effect: 2,
+                local: 0.25,
+                divisor: 0.5,
+                alpha: vec![2].into(),
+                linear_up: vec![].into(),
+            },
+            value: MotionValue::Scalar { from: 0.5, to: 1.0 },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        }]);
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(2), Some(0.75), "报告值仍是动画通道值");
         assert_eq!(
@@ -558,7 +544,7 @@ mod tests {
                 easing: Easing::Linear,
             },
         };
-        let table = MotionTable::new(vec![outer, inner], 2);
+        let table = MotionTable::new(vec![outer, inner]);
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(5), Some(0.6));
         assert_eq!(half.value_for(6), Some(0.6));
@@ -573,7 +559,7 @@ mod tests {
     #[test]
     fn a_finished_table_is_inactive_and_pinned_to_the_end_value() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![track(1.0, 0.25, start, 40)], 2);
+        let table = MotionTable::new(vec![track(1.0, 0.25, start, 40)]);
         let done = table.evaluate(start + Duration::from_millis(40));
         assert_eq!(done.value_for(3), Some(0.25));
         assert!(!done.active, "到终点的轨道不再是活动轨道");
@@ -592,10 +578,7 @@ mod tests {
     #[test]
     fn a_translate_track_evaluates_to_whole_device_pixels() {
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![translate_track(4, [0.0, 10.0], [100.0, 30.0], start)],
-            3,
-        );
+        let table = MotionTable::new(vec![translate_track(4, [0.0, 10.0], [100.0, 30.0], start)]);
         let quarter = table.evaluate(start + Duration::from_millis(25));
         assert_eq!(
             quarter.translate_for(4),
@@ -617,7 +600,7 @@ mod tests {
     #[test]
     fn a_scale_track_evaluates_the_curve_without_touching_the_alpha_report() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![scale_track(5, [1.0, 1.0], [2.0, 4.0], start)], 4);
+        let table = MotionTable::new(vec![scale_track(5, [1.0, 1.0], [2.0, 4.0], start)]);
         let quarter = table.evaluate(start + Duration::from_millis(25));
         assert_eq!(
             quarter.scale_for(5),
@@ -635,18 +618,16 @@ mod tests {
     fn a_scale_track_clamps_spring_overshoot_to_zero_instead_of_going_negative() {
         let start = Instant::now();
         let spring = crate::interaction::Spring::new(220.0, 10.0, 1.0).expect("合法 spring");
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding: MotionBinding::Scale { slot: 5 },
-                value: MotionValue::ScalePair {
-                    from: [1.0, 1.0],
-                    to: [0.0, 0.0],
-                },
-                start,
-                curve: crate::interaction::AnimationSpec::spring(spring).curve(),
-            }],
-            1,
-        );
+        let curve = crate::interaction::AnimationSpec::spring(spring).curve();
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Scale { slot: 5 },
+            value: MotionValue::ScalePair {
+                from: [1.0, 1.0],
+                to: [0.0, 0.0],
+            },
+            start,
+            curve,
+        }]);
         let settle = spring.settle_duration();
         let mut peak_progress = 0.0f32;
         let mut elapsed = 0u64;
@@ -657,7 +638,7 @@ mod tests {
                 scale[0] >= 0.0 && scale[1] >= 0.0,
                 "过冲不得采样出负 scale：t={elapsed}µs {scale:?}"
             );
-            peak_progress = peak_progress.max(table.tracks()[0].curve.sample(now - start));
+            peak_progress = peak_progress.max(curve.sample(now - start));
             elapsed += 250;
         }
         assert!(

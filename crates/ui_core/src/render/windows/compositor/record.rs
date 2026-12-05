@@ -111,7 +111,6 @@ pub(super) fn prime_detached(
             buckets: &mut buckets,
             palette: &mut renderer.palette,
             layer_ops: &mut renderer.layer_ops,
-            motion: &mut renderer.motion,
             alpha_table: 0,
             layer_alpha_table: 0,
             layer_transform_table: 0,
@@ -271,7 +270,6 @@ fn record_and_submit(
             buckets: &mut renderer.op_buckets,
             palette: &mut renderer.palette,
             layer_ops: &mut renderer.layer_ops,
-            motion: &mut renderer.motion,
             alpha_table: 0,
             layer_alpha_table: 0,
             layer_transform_table: 0,
@@ -331,7 +329,6 @@ pub(super) fn record(
     recorder.alpha_table = recorder.upload.slot(slot.index).alpha_gpu_va();
     recorder.layer_alpha_table = recorder.alpha_table;
     recorder.layer_transform_table = recorder.alpha_table;
-    let mut motion_retired: Vec<GpuResourceHandle> = Vec::new();
     let srv_heap = recorder.shared.srv_heap();
     if let Some(palette) = payload.palette() {
         *recorder.palette = Some(Arc::clone(palette));
@@ -436,51 +433,6 @@ pub(super) fn record(
     let present;
     {
         let list = recorder.stream.list(slot);
-        if let (false, Some(motion)) = (recorder.prime, payload.motion()) {
-            let base_palette = recorder.upload.slot(slot.index).palette().clone();
-            let base_alpha = recorder.upload.slot(slot.index).alpha().clone();
-            let base_palette_count = payload
-                .palette()
-                .map_or(0, |palette| palette.device_transforms().len() as u32);
-            let base_alpha_count = payload
-                .palette()
-                .map_or(0, |palette| palette.alpha_table_len());
-            let layer_slots = layers
-                .iter()
-                .map(|layer| layer.alpha_slot())
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let inputs = crate::render::windows::motion::MotionInputs {
-                data: motion,
-                base_palette: &base_palette,
-                base_palette_count,
-                base_alpha: &base_alpha,
-                base_alpha_count,
-                layer_slots,
-                layers,
-                scale: recorder.scale,
-                base_epoch: payload.palette().map(|palette| palette.epoch()),
-            };
-            let binding = recorder.motion.prepare(
-                recorder.shared,
-                recorder.pipeline,
-                list,
-                slot,
-                inputs,
-                &mut motion_retired,
-            )?;
-            recorder.shared.srv_heap().write_palette(
-                recorder.shared.raw(),
-                recorder.descriptors.base(),
-                slot.index,
-                &binding.palette,
-                base_palette_count.max(1),
-            );
-            recorder.alpha_table = binding.alpha_va;
-            recorder.layer_alpha_table = binding.layer_alpha_va;
-            recorder.layer_transform_table = binding.layer_transform_va;
-        }
         if let Some(timer) = recorder.timer {
             timer.begin(list, slot.index);
         }
@@ -780,9 +732,6 @@ pub(super) fn record(
     for handle in recorder.layer_targets.take_retired() {
         recorder.stream.retire(slot.signal_value, handle);
     }
-    for handle in motion_retired {
-        recorder.stream.retire(slot.signal_value, handle);
-    }
     if !recorder.prime {
         recorder.geometry.retain_recent(&mut geometry_retired);
         for handle in atlas_retired {
@@ -857,13 +806,7 @@ pub(super) fn record(
         stats.text_run_draws <= stats.glyph_runs && stats.text_run_draws <= stats.draw_calls,
         "text run 插值器快路径的 draw 数不得超过字形 run 数与总 draw 数"
     );
-    Ok(RecordedFrame {
-        stats,
-        present,
-        motion: payload.motion().map(|motion| super::MotionPendingReport {
-            window: motion.window,
-        }),
-    })
+    Ok(RecordedFrame { stats, present })
 }
 
 pub(super) fn bind_frame(

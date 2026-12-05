@@ -19,7 +19,7 @@ pub(crate) use plan::{
     DrawScope, DrawView, LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS,
     LayerContentKey, LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
     SCROLL_TILE_MAX_TARGETS, layer_composite_bounds, layer_composite_words, layer_scroll_scissor,
-    layer_slot, layer_transform_slots,
+    layer_slot,
 };
 
 pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;

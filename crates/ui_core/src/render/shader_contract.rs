@@ -373,14 +373,6 @@ pub const MATH_FUNCTIONS: &[&str] = &[
     "apply_transform",
 ];
 
-pub const MOTION_MATH_FUNCTIONS: &[&str] = &[
-    "motion_lerp",
-    "motion_round",
-    "motion_spring_value",
-    "motion_curve_progress",
-    "motion_scale_value",
-];
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mismatch {
     pub function: String,
@@ -484,18 +476,6 @@ pub fn compare_math_functions(
     others: &[&ShaderSource],
 ) -> Result<(), Mismatch> {
     for name in MATH_FUNCTIONS {
-        for other in others {
-            compare_function(reference, other, name)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn compare_motion_functions(
-    reference: &ShaderSource,
-    others: &[&ShaderSource],
-) -> Result<(), Mismatch> {
-    for name in MOTION_MATH_FUNCTIONS {
         for other in others {
             compare_function(reference, other, name)?;
         }
@@ -1863,11 +1843,10 @@ mod tests {
     use super::{
         CLIP_CHANNEL_BYTES, Language, PIXEL_LOAD_BASELINE, PSO_VARIANT_BUDGET_BYTES,
         PSO_VARIANT_LEDGER, PixelLoadVariant, PsoVariant, PsoVariantBudget, ROUNDED_CHANNEL_BYTES,
-        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, Token, VULKAN_PUSH_CONSTANT_BYTES,
-        block_bytes, check_anchors, check_forbidden, compare_function, compare_math_functions,
-        compare_motion_functions, current_shader_sources, field_slices, glsl_storage_buffers,
-        normalized_body, pso_variant_budget, registered_baseline, shader_pixel_loads,
-        std430_push_block, strip_line_comments, strip_tokens, struct_bodies, validate_baseline,
+        SHADOW_CHANNEL_BYTES, ShaderPixelLoads, ShaderSource, VULKAN_PUSH_CONSTANT_BYTES,
+        check_anchors, check_forbidden, compare_function, compare_math_functions,
+        current_shader_sources, normalized_body, pso_variant_budget, registered_baseline,
+        shader_pixel_loads, std430_push_block, strip_line_comments, validate_baseline,
         validate_pso_ledger, variant_entry_loads,
     };
     use crate::render::layer::LAYER_UNIFORM_DWORDS;
@@ -2966,166 +2945,5 @@ mod tests {
         );
         let error = shader_pixel_loads(&source).expect_err("缺 clips 声明必须报错");
         assert!(error.contains("clips"), "{error}");
-    }
-
-    fn motion_kernel_source() -> ShaderSource {
-        ShaderSource::new(
-            Language::Glsl,
-            vec![(
-                "motion.comp.glsl".to_owned(),
-                include_str!("shaders/motion.comp.glsl").to_owned(),
-            )],
-        )
-    }
-
-    #[test]
-    fn the_vulkan_motion_kernel_binds_the_shared_motion_layout() {
-        let source = motion_kernel_source();
-        let tokens = strip_tokens(&source.files[0].1);
-        let mut names = Vec::new();
-        glsl_storage_buffers(&source, "motion.comp.glsl", &tokens, &mut names)
-            .expect("motion.comp.glsl 的 storage buffer 声明必须可解析");
-        assert_eq!(
-            names,
-            vec![
-                "motion_tracks",
-                "base_palette",
-                "base_alpha",
-                "alpha_pairs",
-                "transform_slots",
-                "motion_palette",
-                "motion_alpha",
-                "report_entries",
-                "report_header",
-                "motion_layer_alpha",
-                "motion_layer_transform",
-            ],
-            "Vulkan compute 的 11 个 storage buffer 必须按 motion_gpu.rs 的 binding 0..10 顺序"
-        );
-    }
-
-    #[test]
-    fn the_vulkan_motion_kernel_matches_the_shared_byte_layout() {
-        let source = motion_kernel_source();
-        let tokens = strip_tokens(&source.files[0].1);
-        let bodies = struct_bodies(&tokens);
-        let size_of = |name: &str| {
-            let body = bodies
-                .iter()
-                .find(|(struct_name, _)| *struct_name == name)
-                .map(|(_, body)| *body)
-                .unwrap_or_else(|| panic!("motion.comp.glsl 缺少结构体 {name}"));
-            block_bytes(body, &[])
-        };
-        assert_eq!(
-            size_of("gpumotiontrack"),
-            crate::render::motion_gpu::MOTION_TRACK_BYTES as u32,
-            "GpuMotionTrack 的 GLSL std430 尺寸必须等于共享布局（96 B）"
-        );
-        assert_eq!(
-            size_of("gpumotionalphapair"),
-            crate::render::motion_gpu::MOTION_ALPHA_PAIR_BYTES as u32,
-            "GpuMotionAlphaPair 的 GLSL std430 尺寸必须等于共享布局（16 B）"
-        );
-        assert_eq!(
-            size_of("gpumotionreportentry"),
-            crate::render::motion_gpu::MOTION_REPORT_ENTRY_BYTES as u32,
-            "GpuMotionReportEntry 的 GLSL std430 尺寸必须等于共享布局（32 B）"
-        );
-        assert_eq!(
-            super::block_after(&source, "push_constant", &[]).expect("MotionRoot push constant"),
-            64,
-            "MotionRoot push constants 必须是 16 × u32 = 64 B（与 D3D12 b0 / Metal buffer(9) 同语义）"
-        );
-    }
-
-    const MOTION_TRACK_FIELDS: [&str; 12] = [
-        "from",
-        "to",
-        "start_ns",
-        "duration_ns",
-        "generation",
-        "slot",
-        "kind",
-        "curve",
-        "effect",
-        "divisor",
-        "channel",
-        "spring",
-    ];
-
-    fn motion_track_fields(source: &ShaderSource) -> (Vec<String>, u32) {
-        for (_, contents) in &source.files {
-            let tokens = strip_tokens(contents);
-            for (name, body) in struct_bodies(&tokens) {
-                if name != "gpumotiontrack" {
-                    continue;
-                }
-                let names = field_slices(body)
-                    .iter()
-                    .filter_map(|field| match field.get(1).map(|located| &located.token) {
-                        Some(Token::Ident(field_name)) => Some(field_name.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                return (names, block_bytes(body, &[]));
-            }
-        }
-        panic!("{}: 找不到 GpuMotionTrack 结构体", source.language.name());
-    }
-
-    #[test]
-    fn the_three_motion_shaders_share_the_track_layout() {
-        let hlsl = ShaderSource::new(
-            Language::Hlsl,
-            vec![(
-                "motion.hlsl".to_owned(),
-                include_str!("shaders/motion.hlsl").to_owned(),
-            )],
-        );
-        let metal = ShaderSource::new(
-            Language::Metal,
-            vec![(
-                "motion.metal".to_owned(),
-                include_str!("shaders/motion.metal").to_owned(),
-            )],
-        );
-        let glsl = motion_kernel_source();
-        for source in [&hlsl, &metal, &glsl] {
-            let (fields, bytes) = motion_track_fields(source);
-            assert_eq!(
-                fields,
-                MOTION_TRACK_FIELDS.to_vec(),
-                "{} 的 GpuMotionTrack 字段顺序必须与 CPU 布局一致",
-                source.language.name()
-            );
-            assert_eq!(
-                bytes,
-                crate::render::motion_gpu::MOTION_TRACK_BYTES as u32,
-                "{} 的 GpuMotionTrack 字节步进必须等于 MOTION_TRACK_BYTES",
-                source.language.name()
-            );
-        }
-    }
-
-    #[test]
-    fn the_three_motion_shaders_share_the_curve_math() {
-        let hlsl = ShaderSource::new(
-            Language::Hlsl,
-            vec![(
-                "motion.hlsl".to_owned(),
-                include_str!("shaders/motion.hlsl").to_owned(),
-            )],
-        );
-        let metal = ShaderSource::new(
-            Language::Metal,
-            vec![(
-                "motion.metal".to_owned(),
-                include_str!("shaders/motion.metal").to_owned(),
-            )],
-        );
-        let glsl = motion_kernel_source();
-        compare_motion_functions(&hlsl, &[&metal, &glsl])
-            .unwrap_or_else(|mismatch| panic!("三端 motion 曲线函数体不一致{mismatch}"));
     }
 }

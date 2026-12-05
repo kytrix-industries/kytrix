@@ -290,7 +290,6 @@ pub struct Window {
     pending_payload: Option<crate::render::compose::ComposedFrame>,
     pending_publish: Option<crate::window::frame::PublishDecision>,
     motion: Option<std::sync::Arc<crate::render::motion::MotionTable>>,
-    motion_generation: u64,
     motion_scale: f32,
     delta_builder: crate::render::delta::DeltaBuilder,
     scroll_slots: Vec<crate::render::delta::ScrollSlotPaint>,
@@ -302,8 +301,6 @@ pub struct Window {
     resync: crate::render::frame::ResyncGate,
     #[cfg(any(test, feature = "test-support"))]
     test_frame_sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    motion_pump_at: Option<Instant>,
     damage: DamageAccumulator,
     resolver: ColorResolver,
     renderer: Option<Renderer>,
@@ -401,7 +398,6 @@ impl Window {
             pending_payload: None,
             pending_publish: None,
             motion: None,
-            motion_generation: 0,
             motion_scale: 1.0,
             delta_builder: crate::render::delta::DeltaBuilder::new(),
             scroll_slots: Vec::new(),
@@ -413,8 +409,6 @@ impl Window {
             resync: crate::render::frame::ResyncGate::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_frame_sink: None,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            motion_pump_at: None,
             damage: DamageAccumulator::new(scale),
             resolver: ColorResolver,
             renderer: None,
@@ -871,8 +865,8 @@ impl Window {
     fn needs_node_repaint(&self) -> bool {
         paint::needs_node_repaint(self)
     }
-    pub(crate) fn pump_motion_frame(&mut self) {
-        frame::pump_motion_frame(self)
+    pub(crate) fn pump_motion_frame(&mut self, now: Instant) {
+        frame::pump_motion_frame(self, now)
     }
 
     #[must_use]
@@ -900,35 +894,6 @@ impl Window {
         self.frame_sink().is_some()
     }
 
-    #[must_use]
-    pub(crate) fn gpu_motion_frames(&self) -> bool {
-        if let Some(sink) = self
-            .renderer
-            .as_ref()
-            .and_then(|renderer| renderer.frame_sink())
-        {
-            return sink.gpu_motion();
-        }
-
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.test_frame_sink
-                .as_ref()
-                .is_some_and(|sink| sink.gpu_motion())
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        {
-            false
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn motion_tracks_active(&self) -> bool {
-        self.composer
-            .as_ref()
-            .is_some_and(WindowComposer::motion_tracks_active)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn test_frame_sink(
@@ -937,17 +902,34 @@ impl Window {
         self.test_frame_sink.clone()
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn attach_frame_sink(
         &mut self,
         sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,
     ) {
-        crate::render::motion_state::reset_for_test();
         self.test_frame_sink = Some(sink);
     }
 
+    #[cfg(test)]
+    pub(crate) fn composer_motion(
+        &self,
+    ) -> Option<std::sync::Arc<crate::render::motion::MotionTable>> {
+        self.composer
+            .as_ref()
+            .map(|composer| composer.motion_table())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer_scroll_slides(
+        &self,
+    ) -> std::sync::Arc<[crate::render::motion::ScrollSlide]> {
+        self.composer.as_ref().map_or_else(
+            || std::sync::Arc::from([]),
+            |composer| composer.scroll_slides(),
+        )
+    }
+
     pub(crate) fn set_motion(&mut self, table: std::sync::Arc<crate::render::motion::MotionTable>) {
-        self.motion_generation = table.generation();
         self.motion_scale = self.scale().factor();
         self.motion = Some(table);
     }
@@ -955,11 +937,6 @@ impl Window {
     #[must_use]
     pub(crate) fn motion_scale_stale(&self) -> bool {
         self.motion_scale != self.scale().factor()
-    }
-
-    #[must_use]
-    pub(crate) fn motion_generation(&self) -> u64 {
-        self.motion_generation
     }
 
     pub(crate) fn take_motion(

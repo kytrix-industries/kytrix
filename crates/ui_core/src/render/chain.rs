@@ -2915,21 +2915,18 @@ mod motion_binding_tests {
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let binding = store.motion_binding(outer.index(), 0.5).expect("binding");
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding,
-                value: MotionValue::Scalar {
-                    from: 0.5,
-                    to: 0.25,
-                },
-                start,
-                curve: crate::interaction::MotionCurve::Tween {
-                    duration: Duration::from_millis(1),
-                    easing: Easing::Linear,
-                },
-            }],
-            7,
-        );
+        let table = MotionTable::new(vec![MotionTrack {
+            binding,
+            value: MotionValue::Scalar {
+                from: 0.5,
+                to: 0.25,
+            },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(1),
+                easing: Easing::Linear,
+            },
+        }]);
         let evaluation = table.evaluate(start + Duration::from_millis(1));
         let patched = store
             .palettes()
@@ -2980,18 +2977,15 @@ mod motion_binding_tests {
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let binding = store.motion_binding(outer.index(), 0.5).expect("binding");
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding,
-                value: MotionValue::Scalar { from: 0.5, to: 1.0 },
-                start,
-                curve: crate::interaction::MotionCurve::Tween {
-                    duration: Duration::from_millis(100),
-                    easing: Easing::Linear,
-                },
-            }],
-            9,
-        );
+        let table = MotionTable::new(vec![MotionTrack {
+            binding,
+            value: MotionValue::Scalar { from: 0.5, to: 1.0 },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        }]);
         let evaluation = table.evaluate(start + Duration::from_millis(50));
         let patched = store
             .palettes()
@@ -3054,13 +3048,10 @@ mod motion_binding_tests {
                 easing: Easing::Linear,
             },
         };
-        let table = MotionTable::new(
-            vec![
-                track(outer_binding, 0.8, 0.4),
-                track(inner_binding, 0.8, 0.4),
-            ],
-            11,
-        );
+        let table = MotionTable::new(vec![
+            track(outer_binding, 0.8, 0.4),
+            track(inner_binding, 0.8, 0.4),
+        ]);
         let evaluation = table.evaluate(start + Duration::from_millis(50));
         let patched = store
             .palettes()

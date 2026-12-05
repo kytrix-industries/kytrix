@@ -493,10 +493,6 @@ impl FrameSink for WindowFrameSink {
         }
         true
     }
-
-    fn gpu_motion(&self) -> bool {
-        true
-    }
 }
 
 struct WindowRenderer {
@@ -854,7 +850,6 @@ enum WaitOutcome {
 struct Completion {
     index: FrameIndex,
     sequence: u64,
-    slot: usize,
     buffer: SendCommandBuffer,
 }
 
@@ -1119,13 +1114,7 @@ impl Shared {
         self.lock().awaiting_tick = awaiting;
     }
 
-    fn push_completion(
-        &self,
-        index: FrameIndex,
-        sequence: u64,
-        slot: usize,
-        buffer: SendCommandBuffer,
-    ) {
+    fn push_completion(&self, index: FrameIndex, sequence: u64, buffer: SendCommandBuffer) {
         let mut state = self.lock();
         if state.terminated {
             return;
@@ -1133,7 +1122,6 @@ impl Shared {
         state.completions.push_back(Completion {
             index,
             sequence,
-            slot,
             buffer,
         });
         drop(state);
@@ -1479,9 +1467,8 @@ fn frame_tick(
     let completed = {
         let shared = Arc::clone(shared);
         let sequence = frame_slot.signal_value;
-        let slot_index = frame_slot.index;
         move |buffer| {
-            shared.push_completion(index, sequence, slot_index, SendCommandBuffer(buffer));
+            shared.push_completion(index, sequence, SendCommandBuffer(buffer));
         }
     };
     match renderer.submit_frame(&request, &update.drawable, &mut frame, completed) {
@@ -1518,12 +1505,6 @@ fn drain_completions(
         let index = completion.index;
         let (sample, advanced) =
             renderer.on_frame_completed(index, completion.sequence, &completion.buffer.0)?;
-        if let Some((window, report)) = renderer.read_motion_report(completion.slot) {
-            crate::render::motion_state::publish_gpu_report(
-                window,
-                crate::render::motion_state::MotionReport::from_gpu(&report),
-            );
-        }
         feedback.complete(index, sample);
         if advanced.is_some() {
             *frontier = advanced;
@@ -2120,7 +2101,7 @@ mod tests {
         let buffer = || SendCommandBuffer(queue.commandBuffer().expect("command buffer"));
         shared.request_shutdown();
         shared.in_flight.preset(2);
-        shared.push_completion(index(1), 1, 0, buffer());
+        shared.push_completion(index(1), 1, buffer());
         let completions = shared.take_completions();
         assert_eq!(
             completions.len(),
@@ -2130,7 +2111,7 @@ mod tests {
         assert_eq!(shared.in_flight(), 1, "drain 必须按完成数减少在飞帧");
 
         shared.mark_terminated();
-        shared.push_completion(index(2), 2, 0, buffer());
+        shared.push_completion(index(2), 2, buffer());
         assert!(
             shared.take_completions().is_empty(),
             "terminated 之后不再入队（消费者已退出，继续入队只会泄漏命令缓冲）"

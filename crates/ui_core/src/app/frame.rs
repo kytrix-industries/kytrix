@@ -37,8 +37,12 @@ pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutco
     perf_frame_begin!(window);
     app.atlas_fanout = 0;
     let outcome = frame_impl(app, window);
-    if let Some(target) = app.windows.get_mut(&window) {
-        target.pump_motion_frame();
+    let committed = matches!(
+        outcome.as_ref(),
+        Some(Ok(crate::window::FrameOutcome::Committed(_)))
+    );
+    if !committed && let Some(target) = app.windows.get_mut(&window) {
+        target.pump_motion_frame(app.clock);
     }
     #[cfg(feature = "perf-probe")]
     {
@@ -73,21 +77,13 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     let mut perf_cursor = frame_started;
     super::timer::run_due(app);
     let ui_handoff = app.animations.iter().any(|slot| slot.handoff.is_some());
-    let scroll_handoff = app
-        .windows
-        .get(&window)
-        .is_some_and(|target| !target.scroll_handoffs().is_empty());
-    let queued = crate::render::motion_state::take_motion_completion(window);
-    let motion_completed = queued
-        || ((ui_handoff || scroll_handoff)
-            && crate::render::motion_state::motion_report(window)
-                .is_some_and(|report| report.done));
+    let now = app.clock;
     if ui_handoff {
-        super::animation::sync_compositor_motion(app, motion_completed);
+        super::animation::sync_handoff_completions(app, window, now);
         super::animation::catch_up_handoffs_on_scale_change(app, window);
         super::animation::sync_motion_visual(app, window);
     }
-    super::scroll_motion::sync_completion(app, window, motion_completed);
+    super::scroll_motion::sync_completion(app, window);
     super::scroll_motion::sync_visual(app, window);
     super::animation::dispatch_completions(app);
     if !app.windows.contains_key(&window) {

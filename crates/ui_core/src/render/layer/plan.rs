@@ -672,40 +672,6 @@ pub(crate) fn layer_composite_words(
     ]
 }
 
-pub(crate) fn layer_transform_slots(
-    layers: &[LayerOp],
-    scale: f32,
-) -> Vec<crate::render::motion_gpu::LayerTransformSlot> {
-    let mut slots: Vec<crate::render::motion_gpu::LayerTransformSlot> = Vec::new();
-    for layer in layers {
-        let Some(slot) = crate::render::chain::translate_slot(layer.transform.index()) else {
-            continue;
-        };
-        if layer.transform_slot() == 0 || slots.iter().any(|entry| entry.slot == slot) {
-            continue;
-        }
-        let shift = if layer.parent == 0 {
-            [0, 0]
-        } else {
-            let Some(parent) = layers
-                .iter()
-                .find(|candidate| layer_slot(candidate) == layer.parent)
-            else {
-                continue;
-            };
-            parent.target.physical_origin()
-        };
-        slots.push(crate::render::motion_gpu::LayerTransformSlot {
-            slot,
-            offset: [
-                layer.pivot[0] * scale - shift[0] as f32,
-                layer.pivot[1] * scale - shift[1] as f32,
-            ],
-        });
-    }
-    slots
-}
-
 pub(crate) fn layer_scroll_scissor(
     scroll_clip: &[[i32; 4]],
     slot: u32,
@@ -1983,51 +1949,6 @@ mod tests {
             layer.transform_slot(),
             0,
             "没有层转换槽位时 transform_slot 必须是恒等槽 0"
-        );
-    }
-
-    #[test]
-    fn the_layer_transform_slots_carry_the_pivot_compensation_in_device_pixels() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (_palette, transform, clip, effect) =
-            cache_palette(1.0, Vec2::splat(1.0), LogicalPoint::ZERO, rect);
-        let mut root = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        root.pivot = [10.0, 20.0];
-        let slots = super::layer_transform_slots(std::slice::from_ref(&root), 2.0);
-        assert!(slots.is_empty(), "未交棒的层不得进 GPU 层变换表");
-        root.transform_animated = true;
-        let slots = super::layer_transform_slots(std::slice::from_ref(&root), 2.0);
-        assert_eq!(slots.len(), 1);
-        assert_eq!(
-            slots[0].slot,
-            crate::render::chain::translate_slot(transform.index()).expect("slot"),
-            "层变换表槽位是调色板 transform 槽位（与 MotionBinding 一致）"
-        );
-        assert_eq!(
-            slots[0].offset,
-            [20.0, 40.0],
-            "根层偏移 = 枢轴 × dpr（shift = 0）"
-        );
-        let mut child = root.clone();
-        child.effect = EffectId::new(1, 1);
-        child.transform = TransformId::new(1, 1);
-        child.parent = layer_slot(&root);
-        child.depth = 1;
-        child.target = bucket(128.0, 128.0);
-        root.target = bucket(128.0, 64.0);
-        let slots = super::layer_transform_slots(&[root.clone(), child], 1.0);
-        assert_eq!(slots.len(), 2, "父子层各自拥有层变换表槽位");
-        assert_eq!(slots[0].offset, [10.0, 20.0], "根层偏移按 dpr 换算");
-        assert_eq!(
-            slots[1].offset,
-            [-54.0, 20.0],
-            "嵌套层偏移必须减掉父 target 的设备原点"
-        );
-        let mut stale = root;
-        stale.transform = TransformId::NONE;
-        assert!(
-            super::layer_transform_slots(&[stale], 1.0).is_empty(),
-            "transform_animated 但没有转换槽位的层不得进表"
         );
     }
 

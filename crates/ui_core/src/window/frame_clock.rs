@@ -26,8 +26,6 @@ struct FrameClockState {
     paused: bool,
     pending: Option<BeginFrame>,
     sequence: u64,
-    #[cfg(test)]
-    completion_deadline: Option<Instant>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,16 +103,6 @@ impl FrameClock {
         changed
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_completion_deadline(&self, deadline: Option<Instant>) {
-        self.lock().completion_deadline = deadline;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_completion_deadline(&self) -> Option<Instant> {
-        self.lock().completion_deadline
-    }
-
     fn lock(&self) -> MutexGuard<'_, FrameClockState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -125,6 +113,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::FrameClock;
+    use crate::{
+        interaction::{AnimationSpec, Easing},
+        render::motion::{MotionBinding, MotionTable, MotionTrack, MotionValue},
+    };
 
     const PERIOD: Duration = Duration::from_millis(8);
 
@@ -317,27 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn the_completion_deadline_is_independent_of_vsync_and_pause() {
-        let clock = FrameClock::default();
-        let t0 = Instant::now();
-        let completion = t0 + Duration::from_millis(250);
-        assert_eq!(clock.next_completion_deadline(), None);
-        clock.set_completion_deadline(Some(completion));
-        clock.note_vsync(t0 + PERIOD, PERIOD);
-        assert_eq!(clock.next_completion_deadline(), Some(completion));
-        clock.set_animating(true);
-        clock.note_vsync(t0 + PERIOD * 2, PERIOD);
-        clock.pause();
-        assert_eq!(
-            clock.next_completion_deadline(),
-            Some(completion),
-            "pause 不得清掉完成期限"
-        );
-        clock.set_completion_deadline(None);
-        assert_eq!(clock.next_completion_deadline(), None);
-    }
-
-    #[test]
     fn sequences_increase_strictly_across_request_animation_and_resume() {
         let clock = FrameClock::default();
         let t0 = Instant::now();
@@ -378,5 +349,113 @@ mod tests {
             clock.take_begin_frame().is_none(),
             "clone 与原始句柄共享同一份状态"
         );
+    }
+
+    #[test]
+    fn jittered_high_refresh_vsync_sequences_sample_the_curve_at_actual_deadlines() {
+        let start = Instant::now();
+        let duration = Duration::from_secs(1);
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Alpha {
+                effect: 0,
+                local: 1.0,
+                divisor: 1.0,
+                alpha: std::sync::Arc::<[u32]>::from([0u32]),
+                linear_up: std::sync::Arc::<[u32]>::from([]),
+            },
+            value: MotionValue::Scalar { from: 1.0, to: 0.0 },
+            start,
+            curve: AnimationSpec::Tween {
+                duration,
+                easing: Easing::Linear,
+            }
+            .curve(),
+        }]);
+        let jitter_ms = [0.0f64, 0.5, 0.1, 0.7, 0.2, 0.6];
+        for refresh in [144u32, 120, 60] {
+            let clock = FrameClock::default();
+            let period = Duration::from_secs_f64(1.0 / f64::from(refresh));
+            clock.set_animating(true);
+            let mut vsyncs: Vec<Instant> = Vec::new();
+            let mut nominal = start;
+            let mut step = 0usize;
+            while nominal < start + Duration::from_millis(1100) {
+                let jitter = jitter_ms[step % jitter_ms.len()];
+                vsyncs.push(nominal + Duration::from_secs_f64(jitter / 1000.0));
+                step += 1;
+                nominal += period;
+                if step.is_multiple_of(43) {
+                    nominal += period;
+                }
+            }
+            let mut previous_value: Option<f32> = None;
+            let mut previous_deadline: Option<Instant> = None;
+            let mut deltas: Vec<f64> = Vec::new();
+            let mut deadline_gaps: Vec<f64> = Vec::new();
+            let mut sampled = 0usize;
+            for vsync in &vsyncs {
+                if !clock.note_vsync(*vsync, period) {
+                    continue;
+                }
+                let frame = clock
+                    .take_begin_frame()
+                    .expect("animating 必须逐 vsync 产帧");
+                let deadline = frame.present_deadline();
+                assert_eq!(
+                    deadline.saturating_duration_since(*vsync),
+                    period,
+                    "refresh={refresh} BeginFrame 必须先固定一个刷新周期的呈现延迟"
+                );
+                let elapsed = deadline.saturating_duration_since(start);
+                if elapsed > duration {
+                    break;
+                }
+                let value = table.evaluate(deadline).value_for(0).expect("轨道值");
+                let independent = 1.0 - elapsed.as_secs_f32() / duration.as_secs_f32();
+                assert!(
+                    (value - independent).abs() < 1e-4,
+                    "refresh={refresh} 第 {step} 帧必须精确采样实际 deadline：{value} vs {independent}"
+                );
+                if let (Some(previous), Some(last_deadline)) = (previous_value, previous_deadline) {
+                    let gap = deadline
+                        .saturating_duration_since(last_deadline)
+                        .as_secs_f64();
+                    deltas.push(f64::from(previous - value));
+                    deadline_gaps.push(gap);
+                }
+                previous_value = Some(value);
+                previous_deadline = Some(deadline);
+                sampled += 1;
+            }
+            assert!(
+                sampled + 8 >= refresh as usize,
+                "refresh={refresh} 1s 内必须采样接近 refresh 次（实际 {sampled}，跳过 vsync 与截止帧占余量）"
+            );
+            let min_gap = deadline_gaps.iter().copied().fold(f64::MAX, f64::min);
+            let max_gap = deadline_gaps.iter().copied().fold(0.0f64, f64::max);
+            assert!(
+                max_gap - min_gap > 1e-4,
+                "refresh={refresh} 抖动后的 deadline 间隔必须保留真实抖动（{min_gap}..{max_gap}），不得被量化"
+            );
+            let span: f64 = deadline_gaps.iter().sum();
+            let total: f64 = deltas.iter().sum::<f64>();
+            let expected_total = span / duration.as_secs_f64();
+            assert!(
+                (total - expected_total).abs() < 1e-4,
+                "refresh={refresh} 累积采样进度必须等于实际经过时间（{total} vs {expected_total}）"
+            );
+            for (delta, gap) in deltas.iter().zip(deadline_gaps.iter()) {
+                let velocity = delta / gap;
+                let expected_velocity = 1.0 / duration.as_secs_f64();
+                assert!(
+                    (velocity - expected_velocity).abs() < 1e-3,
+                    "refresh={refresh} 每帧采样速度必须与连续时间一致（{velocity} vs {expected_velocity}），无 24Hz 阶梯"
+                );
+                assert!(
+                    *delta > 0.0,
+                    "refresh={refresh} 每帧必须真实推进，不得出现零增量阶梯"
+                );
+            }
+        }
     }
 }

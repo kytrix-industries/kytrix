@@ -53,7 +53,6 @@ pub(crate) struct FramePayload {
     scroll_clip: Vec<[i32; 4]>,
     palette: Option<Arc<Palettes>>,
     layers: Option<Arc<[crate::render::layer::LayerOp]>>,
-    motion: Option<Arc<crate::render::motion_gpu::MotionFrameData>>,
     bounds_reliable: bool,
 }
 
@@ -136,7 +135,6 @@ impl FramePayload {
             scroll_clip: buffers.scroll_clip,
             palette: None,
             layers: None,
-            motion: None,
             bounds_reliable: true,
         }
     }
@@ -202,7 +200,6 @@ impl FramePayload {
             scroll_clip: buffers.scroll_clip,
             palette: None,
             layers: None,
-            motion: None,
             bounds_reliable: true,
         }
     }
@@ -226,32 +223,12 @@ impl FramePayload {
             if self.layers.is_none() {
                 self.layers = dropped.layers.take();
             }
-            if self.motion.is_none() {
-                self.motion = dropped.motion.take();
-            }
         }
         self.bounds_reliable &= dropped.bounds_reliable;
     }
 
     pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
         self.palette = palette;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn absorb_ref(&mut self, dropped: &Self) {
-        absorb_chunks_ref(&mut self.chunks, &dropped.chunks, self.instance_count);
-        absorb_chunks_ref(&mut self.run_chunks, &dropped.run_chunks, self.run_count);
-        absorb_chunks_ref(&mut self.quad_chunks, &dropped.quad_chunks, self.quad_count);
-        if self.palette.is_none() {
-            self.palette = dropped.palette.clone();
-        }
-        if self.layers.is_none() {
-            self.layers = dropped.layers.clone();
-        }
-        if self.motion.is_none() {
-            self.motion = dropped.motion.clone();
-        }
-        self.bounds_reliable &= dropped.bounds_reliable;
     }
 
     pub(crate) fn set_bounds_reliable(&mut self, reliable: bool) {
@@ -272,17 +249,6 @@ impl FramePayload {
 
     pub(crate) fn layers(&self) -> Option<&Arc<[crate::render::layer::LayerOp]>> {
         self.layers.as_ref()
-    }
-
-    pub(crate) fn set_motion(
-        &mut self,
-        motion: Option<Arc<crate::render::motion_gpu::MotionFrameData>>,
-    ) {
-        self.motion = motion;
-    }
-
-    pub(crate) fn motion(&self) -> Option<&Arc<crate::render::motion_gpu::MotionFrameData>> {
-        self.motion.as_ref()
     }
 
     pub(crate) fn chunks(&self) -> &[InstanceChunk] {
@@ -370,7 +336,6 @@ impl FramePayload {
             scroll_clip: Vec::new(),
             palette: None,
             layers: None,
-            motion: None,
             bounds_reliable: true,
         }
     }
@@ -394,30 +359,6 @@ fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>
                 .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
         if !covered {
             result.push(older);
-        }
-    }
-    result.append(kept);
-    *kept = result;
-}
-
-#[cfg(test)]
-fn absorb_chunks_ref(kept: &mut Vec<InstanceChunk>, dropped: &[InstanceChunk], count: u32) {
-    if dropped.is_empty() {
-        return;
-    }
-    let mut result: Vec<InstanceChunk> = Vec::with_capacity(dropped.len());
-    let exhaustive = dropped.len().saturating_mul(kept.len()) <= 4096;
-    for older in dropped {
-        let range = older.range();
-        if range.end > count {
-            continue;
-        }
-        let covered = exhaustive
-            && kept
-                .iter()
-                .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
-        if !covered {
-            result.push(older.clone());
         }
     }
     result.append(kept);
@@ -517,10 +458,6 @@ pub(crate) trait FrameSink: Send + Sync {
 
     fn reset_epoch(&self) -> u64 {
         0
-    }
-
-    fn gpu_motion(&self) -> bool {
-        false
     }
 }
 
@@ -1301,7 +1238,6 @@ mod tests {
             scroll_clip: Vec::new(),
             palette: None,
             layers: None,
-            motion: None,
             bounds_reliable: true,
         }
     }

@@ -85,7 +85,6 @@ const GEOMETRY_PS_GLYPH: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/geometry.ps_textured_glyph.dxil"
 ));
-const MOTION_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/motion.cs.dxil"));
 
 fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], EngineError> {
     if bytes.starts_with(b"DXBC") {
@@ -100,8 +99,6 @@ fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], Eng
 
 pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
-    motion_root_signature: ID3D12RootSignature,
-    motion_compute: ID3D12PipelineState,
     quad: ID3D12PipelineState,
     quad_solid: ID3D12PipelineState,
     quad_rounded: ID3D12PipelineState,
@@ -140,12 +137,7 @@ impl Pipeline {
         let geometry_ps_ui = shader(GEOMETRY_PS_UI, "geometry.ps_ui.dxil")?;
         let geometry_ps_image = shader(GEOMETRY_PS_IMAGE, "geometry.ps_textured_image.dxil")?;
         let geometry_ps_glyph = shader(GEOMETRY_PS_GLYPH, "geometry.ps_textured_glyph.dxil")?;
-        let motion_cs = shader(MOTION_CS, "motion.cs.dxil")?;
-
         let root_signature = unsafe { build_root_signature(device) }?;
-        let motion_root_signature = unsafe { build_motion_root_signature(device) }?;
-        let motion_compute =
-            unsafe { create_compute_pipeline_state(device, &motion_root_signature, motion_cs) }?;
 
         let quad = unsafe {
             create_pipeline_state(
@@ -278,8 +270,6 @@ impl Pipeline {
 
         Ok(Self {
             root_signature,
-            motion_root_signature,
-            motion_compute,
             quad,
             quad_solid,
             quad_rounded,
@@ -297,14 +287,6 @@ impl Pipeline {
 
     pub(crate) fn root_signature(&self) -> &ID3D12RootSignature {
         &self.root_signature
-    }
-
-    pub(crate) fn motion_root_signature(&self) -> &ID3D12RootSignature {
-        &self.motion_root_signature
-    }
-
-    pub(crate) fn motion_compute(&self) -> &ID3D12PipelineState {
-        &self.motion_compute
     }
 
     pub(crate) fn quad(&self) -> &ID3D12PipelineState {
@@ -451,25 +433,6 @@ impl SrvHeap {
             device.CreateShaderResourceView(clips, Some(&clips_srv), self.cpu_handle(first + 1));
             device.CreateShaderResourceView(runs, Some(&runs_srv), self.cpu_handle(first + 2));
             device.CreateShaderResourceView(quads, Some(&quads_srv), self.cpu_handle(first + 3));
-            device.CreateShaderResourceView(
-                palette,
-                Some(&palette_srv),
-                self.cpu_handle(first + 4),
-            );
-        }
-    }
-
-    pub(crate) fn write_palette(
-        &self,
-        device: &ID3D12Device,
-        window_base: u32,
-        slot: usize,
-        palette: &ID3D12Resource,
-        count: u32,
-    ) {
-        let palette_srv = buffer_srv(count.max(1), 16);
-        let first = window_base + slot as u32 * SLOT_SRVS;
-        unsafe {
             device.CreateShaderResourceView(
                 palette,
                 Some(&palette_srv),
@@ -832,99 +795,6 @@ unsafe fn create_pipeline_state(
     };
     let state = unsafe { device.CreateGraphicsPipelineState(&desc) }
         .map_err(|error| init_error_from("CreateGraphicsPipelineState", error));
-    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    state
-}
-
-fn root_descriptor_parameter(
-    parameter: &mut D3D12_ROOT_PARAMETER,
-    kind: D3D12_ROOT_PARAMETER_TYPE,
-    register: u32,
-) {
-    parameter.ParameterType = kind;
-    parameter.Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Descriptor: D3D12_ROOT_DESCRIPTOR {
-            ShaderRegister: register,
-            RegisterSpace: 0,
-        },
-    };
-    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-}
-
-unsafe fn build_motion_root_signature(
-    device: &ID3D12Device,
-) -> Result<ID3D12RootSignature, EngineError> {
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 12];
-    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Constants: D3D12_ROOT_CONSTANTS {
-            ShaderRegister: 0,
-            RegisterSpace: 0,
-            Num32BitValues: 16,
-        },
-    };
-    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    for (index, register) in [0u32, 1, 2, 3, 4].into_iter().enumerate() {
-        root_descriptor_parameter(
-            &mut parameters[index + 1],
-            D3D12_ROOT_PARAMETER_TYPE_SRV,
-            register,
-        );
-    }
-    for (index, register) in [0u32, 1, 2, 3, 4].into_iter().enumerate() {
-        root_descriptor_parameter(
-            &mut parameters[index + 6],
-            D3D12_ROOT_PARAMETER_TYPE_UAV,
-            register,
-        );
-    }
-    root_descriptor_parameter(&mut parameters[11], D3D12_ROOT_PARAMETER_TYPE_UAV, 5);
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    let mut blob: Option<ID3DBlob> = None;
-    let mut error_blob: Option<ID3DBlob> = None;
-    unsafe {
-        D3D12SerializeRootSignature(
-            &desc,
-            D3D_ROOT_SIGNATURE_VERSION_1_0,
-            &mut blob,
-            Some(&mut error_blob),
-        )
-    }
-    .map_err(|error| init_error_from("D3D12SerializeRootSignature(motion)", error))?;
-    let blob = blob.ok_or_else(|| EngineError::AppInit {
-        detail: smol_str::SmolStr::new_static(
-            "d3d12 motion SerializeRootSignature returned no blob",
-        ),
-    })?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
-    let _ = error_blob;
-    unsafe { device.CreateRootSignature(0, bytes) }
-        .map_err(|error| init_error_from("CreateRootSignature(motion)", error))
-}
-
-unsafe fn create_compute_pipeline_state(
-    device: &ID3D12Device,
-    root_signature: &ID3D12RootSignature,
-    compute: &'static [u8],
-) -> Result<ID3D12PipelineState, EngineError> {
-    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: compute.as_ptr().cast(),
-            BytecodeLength: compute.len(),
-        },
-        ..D3D12_COMPUTE_PIPELINE_STATE_DESC::default()
-    };
-    let state = unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|error| init_error_from("CreateComputePipelineState(motion)", error));
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
     state
 }

@@ -6,7 +6,6 @@ pub(crate) mod diagnostics;
 pub(crate) mod display;
 pub(crate) mod hresult;
 pub(crate) mod layer;
-pub(crate) mod motion;
 pub(crate) mod pipeline;
 pub(crate) mod queue;
 #[cfg(any(test, feature = "test-support"))]

@@ -84,9 +84,6 @@ pub(crate) struct GpuRenderer {
     mirror: InstanceMirror,
     geometry: GeometryRegistry,
     layer_targets: LayerTargets,
-    motion: crate::render::windows::motion::MotionPipeline,
-    #[cfg(any(test, feature = "test-support"))]
-    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
     timer: Option<GpuTimer>,
     swapchain: Option<Swapchain>,
     background_swapchain: Option<Swapchain>,
@@ -243,9 +240,6 @@ impl GpuRenderer {
             mirror,
             geometry: GeometryRegistry::new(),
             layer_targets,
-            motion: crate::render::windows::motion::MotionPipeline::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            pending_motion_report: None,
             timer,
             swapchain: None,
             background_swapchain: None,
@@ -459,10 +453,6 @@ impl GpuRenderer {
         }
         let (recorded, slot) = self.submit_recorded(slot, index, payload, frame, timings)?;
         self.finish_sync(slot, timings)?;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.pending_motion_report = self.motion.read_report(slot.index);
-        }
         #[cfg(feature = "perf-probe")]
         {
             let mut stats = recorded.stats;
@@ -545,25 +535,6 @@ impl GpuRenderer {
         self.timer.as_ref()?.resolve(slot)
     }
 
-    pub(crate) fn read_motion_report(
-        &mut self,
-        slot: usize,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.motion.read_report(slot)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn motion_counters(&self) -> (u64, u64) {
-        self.motion.counters()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_motion_report(
-        &mut self,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.pending_motion_report.take()
-    }
-
     pub(crate) fn release_completed(&mut self) {
         debug_assert!(
             on_gpu_thread(),
@@ -634,24 +605,6 @@ impl GpuRenderer {
         self.readback()
     }
 
-    #[cfg(test)]
-    pub(crate) fn render_motion_snapshot(
-        &mut self,
-        buffer: &InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-        motion: std::sync::Arc<crate::render::motion_gpu::MotionFrameData>,
-    ) -> Result<ReadbackImage, EngineError> {
-        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
-        payload.set_palette(palette);
-        payload.set_layers(layers);
-        payload.set_motion(Some(motion));
-        let mut timings = FrameTimings::new();
-        let mut frame = FramePlan::new(Plan::Full, true);
-        self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
-        self.readback()
-    }
-
     fn classify(&mut self, error: EngineError) -> EngineError {
         self.shared.note_failure().unwrap_or(error)
     }
@@ -705,7 +658,6 @@ impl Drop for GpuRenderer {
         self.geometry.release(&self.shared);
         self.layer_targets.release_idle(&self.shared);
         self.atlas_uploads.release(&self.shared);
-        self.motion.release(&self.shared);
         let _ = self.shared.release(self.persist.handle);
     }
 }
@@ -713,11 +665,6 @@ impl Drop for GpuRenderer {
 struct RecordedFrame {
     stats: RenderStats,
     present: Option<DamageRects>,
-    motion: Option<MotionPendingReport>,
-}
-
-pub(crate) struct MotionPendingReport {
-    pub window: crate::window::WindowId,
 }
 
 struct FrameRecorder<'a> {
@@ -733,7 +680,6 @@ struct FrameRecorder<'a> {
     mirror: &'a mut InstanceMirror,
     geometry: &'a mut GeometryRegistry,
     layer_targets: &'a mut LayerTargets,
-    motion: &'a mut crate::render::windows::motion::MotionPipeline,
     timer: Option<&'a GpuTimer>,
     swapchain: Option<&'a Swapchain>,
     clear_color: [f32; 4],
@@ -864,10 +810,6 @@ impl UploadSlot {
 
     fn palette(&self) -> &ID3D12Resource {
         &self.palette
-    }
-
-    pub(crate) fn alpha(&self) -> &ID3D12Resource {
-        &self.alpha
     }
 
     pub(crate) fn alpha_gpu_va(&self) -> u64 {

@@ -552,7 +552,7 @@ pub(crate) fn route_wheel(
                     from,
                     landed,
                     velocity,
-                    Instant::now(),
+                    app.clock(),
                 );
             }
         }

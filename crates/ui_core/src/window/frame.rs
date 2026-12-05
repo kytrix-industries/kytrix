@@ -1,10 +1,6 @@
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-use std::time::Duration;
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 use super::{FrameIndex, FrameOutcome, FrameTicket, Window};
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-const MOTION_PUMP_STEP: Duration = Duration::from_micros(2_000);
 use crate::{
     error::EngineError,
     layout::LayoutReport,
@@ -104,16 +100,6 @@ pub(crate) fn begin_frame(window: &mut Window) -> Option<FrameTicket> {
         .map(|sink| sink.reset_epoch())
     {
         let _ = note_reset_epoch(window, epoch);
-    }
-    let gpu_motion = window.frame_sink().is_some_and(|sink| sink.gpu_motion());
-    if window
-        .composer
-        .as_ref()
-        .is_some_and(|composer| composer.gpu_motion() != gpu_motion)
-    {
-        window.composer = Some(WindowComposer::with_gpu_motion(gpu_motion));
-        window.delta_builder.force_full();
-        window.full_damage_pending = true;
     }
     #[cfg(feature = "test-support")]
     window.tree.reset_scanned_nodes();
@@ -369,7 +355,7 @@ pub(crate) fn submit_gpu(
     }
 }
 
-pub(crate) fn pump_motion_frame(window: &mut Window) {
+pub(crate) fn pump_motion_frame(window: &mut Window, now: Instant) {
     if !window
         .composer
         .as_ref()
@@ -377,113 +363,30 @@ pub(crate) fn pump_motion_frame(window: &mut Window) {
     {
         return;
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    let window_id = window.id();
-    let Some(renderer) = window.renderer.take() else {
+    let Some(sink) = window.frame_sink() else {
         return;
     };
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    let mut renderer = renderer;
-    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
-    let renderer = renderer;
-    #[cfg(any(test, feature = "test-support"))]
-    let sink = renderer.frame_sink().or_else(|| window.test_frame_sink());
-    #[cfg(not(any(test, feature = "test-support")))]
-    let sink = renderer.frame_sink();
-    let gpu_motion = sink.as_ref().is_some_and(|sink| sink.gpu_motion());
-    let now = if gpu_motion {
-        Instant::now()
-    } else {
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-        {
-            next_motion_pump_instant(window)
-        }
-        #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
-        {
-            Instant::now()
-        }
-    };
     let Some(composer) = window.composer.as_mut() else {
-        window.renderer = Some(renderer);
         return;
     };
     let Some(frame) = composer.motion_frame(now) else {
-        window.renderer = Some(renderer);
         return;
     };
-    let scrolls = frame.scrolls.clone();
-    let scroll_revision = frame.scroll_revision;
+    let done = frame.done;
     let request = FrameRequest::from_header(frame.header, frame.payload);
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    let (done, values, translates, scales) =
-        (frame.done, frame.values, frame.translates, frame.scales);
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    let reported_scrolls = scrolls.clone();
-    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
-    let reported_scrolls = scrolls;
-    if gpu_motion {
-        crate::render::motion_state::store_scroll_report(
-            window.id(),
-            reported_scrolls,
-            scroll_revision,
-        );
-    }
-    let submitted = match sink {
-        Some(sink) => sink.submit(request),
-        None => {
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            {
-                let _ = renderer.publish(request);
-                true
-            }
-            #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
-            {
-                let _ = request;
-                false
-            }
-        }
-    };
-    window.renderer = Some(renderer);
-    if !submitted {
+    if !sink.submit(request) {
         window.request_repaint();
+        return;
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    if submitted && !gpu_motion {
+    if done {
         let Some(composer) = window.composer.as_mut() else {
             return;
         };
-        crate::render::motion_state::note_cpu_evaluations(composer.take_cpu_evaluations());
-        crate::render::motion_state::store_cpu_report(
-            window_id,
-            crate::render::motion_state::MotionReport {
-                done,
-                generation: composer.motion_generation(),
-                values,
-                layers: smallvec::SmallVec::new(),
-                translates,
-                scales,
-                scrolls,
-                scroll_revision,
-            },
-        );
-        crate::render::motion_state::note_motion_frame();
-        if done {
-            composer.set_motion(std::sync::Arc::new(
-                crate::render::motion::MotionTable::default(),
-            ));
-            composer.set_scroll_slides(std::sync::Arc::from([]));
-            crate::render::motion_state::complete_motion(window_id);
-            window.motion_pump_at = None;
-        }
+        composer.set_motion(std::sync::Arc::new(
+            crate::render::motion::MotionTable::default(),
+        ));
+        composer.set_scroll_slides(std::sync::Arc::from([]));
     }
-}
-
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-fn next_motion_pump_instant(window: &mut Window) -> Instant {
-    let cursor = window.motion_pump_at.get_or_insert_with(Instant::now);
-    let now = *cursor;
-    *cursor += MOTION_PUMP_STEP;
-    now
 }
 
 #[cfg(feature = "hud")]

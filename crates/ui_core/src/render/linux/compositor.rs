@@ -19,7 +19,6 @@ use super::{
     geometry::GeometryRegistry,
     layer::LayerTargets,
     memory::MemoryNeed,
-    motion::{MotionInputs, MotionPipeline},
     pipeline::{
         FRAME_UNIFORM_DWORDS, LAYER_PUSH_DWORDS, Pipeline, RENDER_FORMAT, UploadRegions,
         create_framebuffer,
@@ -53,7 +52,7 @@ use crate::{
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
-    window::{FrameIndex, WindowId},
+    window::FrameIndex,
 };
 
 const UPLOAD_ALIGN: u64 = 256;
@@ -258,7 +257,6 @@ pub(crate) struct GpuRenderer {
     timer: Option<GpuTimer>,
     sync: FrameSync,
     layer_targets: LayerTargets,
-    motion: MotionPipeline,
     palette: Option<Arc<Palettes>>,
     layer_ops: Option<Arc<[LayerOp]>>,
     clear_color: [f32; 4],
@@ -289,8 +287,6 @@ pub(crate) struct GpuRenderer {
     snapshot_index: u32,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
-    #[cfg(test)]
-    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
     #[cfg(test)]
     palette_uploads: u64,
     shared: Arc<SharedGpu>,
@@ -363,7 +359,6 @@ impl GpuRenderer {
         let timer = GpuTimer::new(&shared)?;
         let sync = FrameSync::new(&shared)?;
         let layer_targets = LayerTargets::new(&shared)?;
-        let motion = MotionPipeline::new(&shared)?;
         let renderer = Self {
             vk_surface,
             swapchain,
@@ -380,7 +375,6 @@ impl GpuRenderer {
             timer,
             sync,
             layer_targets,
-            motion,
             palette: None,
             layer_ops: None,
             written_slots: [None; MAX_FRAMES_IN_FLIGHT],
@@ -412,8 +406,6 @@ impl GpuRenderer {
             snapshot_index: 0,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
-            #[cfg(test)]
-            pending_motion_report: None,
             #[cfg(test)]
             palette_uploads: 0,
             shared,
@@ -655,11 +647,6 @@ impl GpuRenderer {
         let (stats, sequence) =
             self.record_and_submit(index, slot, payload, frame, None, timings)?;
         self.finish_sync(slot, sequence, timings)?;
-        #[cfg(test)]
-        {
-            self.pending_motion_report = self.motion.read_report(slot.index);
-            self.motion.take_window(slot.index);
-        }
         #[cfg(feature = "perf-probe")]
         {
             let mut observed = stats;
@@ -813,52 +800,6 @@ impl GpuRenderer {
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(index, &payload, &mut frame, &mut timings)?;
         self.readback()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_motion_snapshot(
-        &mut self,
-        buffer: &crate::paint::instance::InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-        motion: Arc<crate::render::motion_gpu::MotionFrameData>,
-    ) -> Result<ReadbackImage, EngineError> {
-        self.snapshot_index += 1;
-        let index = FrameIndex::from_raw(self.snapshot_index);
-        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
-        payload.set_palette(palette);
-        payload.set_layers(layers);
-        payload.set_motion(Some(motion));
-        let mut timings = FrameTimings::new();
-        let mut frame = FramePlan::new(Plan::Full, true);
-        self.submit_snapshot(index, &payload, &mut frame, &mut timings)?;
-        self.readback()
-    }
-
-    pub(crate) fn read_motion_report(
-        &mut self,
-        slot: usize,
-    ) -> Option<(WindowId, crate::render::motion_gpu::GpuMotionReport)> {
-        let report = self.motion.read_report(slot)?;
-        let window = self.motion.take_window(slot);
-        window.map(|window| (window, report))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn motion_counters(&self) -> (u64, u64) {
-        self.motion.counters()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validation_enabled(&self) -> bool {
-        self.shared.caps().validation
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_motion_report(
-        &mut self,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.pending_motion_report.take()
     }
 
     fn record_and_submit(
@@ -1090,61 +1031,17 @@ impl GpuRenderer {
         let geometry_uploaded_bytes =
             self.geometry
                 .prepare(shared, command, payload.geometry(), retired)?;
-        let motion_binding = match payload.motion() {
-            Some(data) => {
-                let layer_slots = payload
-                    .layers()
-                    .map_or(0, |layers| {
-                        layers
-                            .iter()
-                            .map(|layer| layer.alpha_slot())
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .saturating_add(1);
-                Some(self.motion.prepare(
-                    shared,
-                    command,
-                    slot,
-                    MotionInputs {
-                        data,
-                        palette: payload.palette().map(|palette| palette.as_ref()),
-                        base_palette: (upload_buffer, regions.palette),
-                        base_alpha: (upload_buffer, regions.alpha),
-                        layer_slots,
-                        layers: payload.layers().map_or(&[], |layers| layers.as_ref()),
-                        scale: self.scale,
-                    },
-                    retired,
-                )?)
-            }
-            None => None,
-        };
-        let written = match &motion_binding {
-            Some(binding) => WrittenSlot {
-                upload: upload_buffer,
-                regions,
-                palette: binding.palette,
-                palette_offset: 0,
-                alpha: binding.alpha,
-                alpha_offset: 0,
-                layer_alpha: binding.layer_alpha,
-                layer_alpha_offset: 0,
-                layer_transform: binding.layer_transform,
-                layer_transform_offset: 0,
-            },
-            None => WrittenSlot {
-                upload: upload_buffer,
-                regions,
-                palette: upload_buffer,
-                palette_offset: regions.palette,
-                alpha: upload_buffer,
-                alpha_offset: regions.alpha,
-                layer_alpha: upload_buffer,
-                layer_alpha_offset: regions.alpha,
-                layer_transform: upload_buffer,
-                layer_transform_offset: regions.alpha,
-            },
+        let written = WrittenSlot {
+            upload: upload_buffer,
+            regions,
+            palette: upload_buffer,
+            palette_offset: regions.palette,
+            alpha: upload_buffer,
+            alpha_offset: regions.alpha,
+            layer_alpha: upload_buffer,
+            layer_alpha_offset: regions.alpha,
+            layer_transform: upload_buffer,
+            layer_transform_offset: regions.alpha,
         };
         if self.written_slots[slot.index] != Some(written) {
             shared.write_slot(
@@ -1920,7 +1817,6 @@ impl GpuRenderer {
             swapchain.leak();
         }
         self.layer_targets.leak();
-        self.motion.leak();
         self.sync.leak();
     }
 }
@@ -1958,7 +1854,6 @@ impl Drop for GpuRenderer {
         self.geometry.release(&self.shared);
         self.layer_targets.release_idle(&self.shared);
         self.upload.release(&self.shared);
-        self.motion.release(&self.shared);
         self.sync.drain_all_retired();
     }
 }

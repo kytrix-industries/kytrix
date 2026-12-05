@@ -499,6 +499,7 @@ pub(super) fn pump_loop(
         {
             let mut app = app_cell.borrow_mut();
             app.run_frame_hook();
+            app.tick_animation_deadlines();
         }
         dispatcher.take_frame_wake();
         {

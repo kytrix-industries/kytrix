@@ -367,71 +367,6 @@ sampler/描述符索引 —— 因此三端都**不需要** bindless / descripto
 
 采样器：`FILTER = LINEAR`、`ADDRESS = CLAMP_TO_EDGE`、无 mip（`LOD = 0`）、无比较、无各向异性。
 
-### GPU 动画求值（B4a/B4b/B4c：`motion.hlsl` / `motion.metal` / `motion.comp.glsl`）
-
-动画轨道在 GPU 上求值：CPU 合成线程只上传轨道表与 base palette / α 表，然后读回报告
-（`render/motion_gpu.rs` 是布局唯一真源）。单线程 compute：D3D12 `numthreads(1,1,1)`，Metal
-`threadsPerThreadgroup = (1,1,1)`，Vulkan `local_size = (1,1,1)`；dispatch 都是 `(1,1,1)`。
-
-| 逻辑资源 | D3D12 | Metal | Vulkan |
-|---|---|---|---|
-| `GpuMotionTrack`（96 B 步进） | SRV `t0` | `device const GpuMotionTrack* [[buffer(0)]]` | set 0 binding 0，std430 |
-| `base_palette`（16 B 步进） | SRV `t1` | `[[buffer(1)]]` | binding 1，std430 |
-| `base_alpha`（16 B 步进，即 §7 的 α 表） | SRV `t2` | `[[buffer(2)]]` | binding 2，std430 |
-| `alpha_pairs`（16 B 步进） | SRV `t3` | `[[buffer(3)]]` | binding 3，std430 |
-| `transform_slots`（4 B 步进） | SRV `t4` | `[[buffer(4)]]` | binding 4，std430 |
-| motion palette（UAV） | `u0` | `[[buffer(5)]]` | binding 5，std430 `writeonly buffer` |
-| motion α 表（UAV） | `u1` | `[[buffer(6)]]` | binding 6，std430 `writeonly buffer` |
-| report entries（32 B 步进，UAV） | `u2` | `[[buffer(7)]]` | binding 7，std430 `writeonly buffer` |
-| report header（UAV） | `u3` | `[[buffer(8)]]` | binding 8，std430 `writeonly buffer` |
-| layer α 表（16 B 步进，UAV；`(α, _, _, _)`，索引 0 = 恒等） | `u4` | `[[buffer(10)]]` | binding 9，std430 `writeonly buffer` |
-| layer 变换表（16 B 步进，UAV；`(tx, ty, sx, sy)`，索引 0 = 恒等；C1c） | `u5` | `[[buffer(11)]]` | binding 10，std430 `writeonly buffer` |
-| 帧常量（`now/generation/seq/count/layer_slot_count`，64 B） | root constants `b0`（16 DWORD） | `constant MotionRoot& [[buffer(9)]]` | push constants `[0, 64)` |
-
-* 时间以 `u64` 纳秒上传；D3D12 用 fp64 拆分秒/余数（`motion_seconds`），Metal 没有 fp64，用
-  「整数秒 + 余数 / 1e9」的 f32 拆分保持同一进度语义。Vulkan 不启用可选的 `shaderInt64` 特性：
-  同一 96 B 布局按 uvec2 高低 32 位承载 `u64` 纳秒（std430 下与 `u64` 同偏移/同对齐），
-  `motion_at_least` / `motion_minus` / `motion_plus` 做进位比较与加减，进度按
-  `float(lo) + float(hi) * 2^32` 的纳秒比求值（`1e-9` 在比值里消掉）。
-* 弹簧曲线（C2）：`track.curve` 是曲线码 —— `KYTRIX_MOTION_CURVE_LINEAR`（0）、
-  `KYTRIX_MOTION_CURVE_EASE_OUT_CUBIC`（1）、`KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED`（2）、
-  `KYTRIX_MOTION_CURVE_SPRING_CRITICALLY_DAMPED`（3）、`KYTRIX_MOTION_CURVE_SPRING_OVER_DAMPED`（4）。`curve >= 2` 时 `track.spring = (a, b, c, d)` 是 CPU
-  **解析解**在 f32 下算出的系数，GPU 只做无分支近似的代入（`motion_spring_value`）：
-  欠阻尼 `1 − e^{−a·t}·(cos(b·t) + c·sin(b·t))`、临界 `1 − e^{−u}·(1 + u)`（`u = a·t`）、
-  过阻尼 `1 − (a·e^{b·t} + c·e^{d·t})`。秒数按 `float(lo)/1e9 + float(hi)·2^32/1e9` 从纳秒拆出
-  （`motion_elapsed_seconds`），与 CPU 侧逐位同式；`motion_curve_progress` 在 `t = 0` 精确返回 0、
-  在 `elapsed >= duration`（settle clamp）精确返回 1，弹簧参数因此 **零初速、可 seek、帧率无关**。
-  过冲只出现在欠阻尼的中间段，`motion_lerp` 只在 `t == 1` 返回精确终值，不做 `t > 1` 截断。
-  缩放通道的输出经 `motion_scale_value`（`max(motion_lerp(from, to, progress), 0.0)`）收口：
-  目标低于起点时欠阻尼过冲会让插值越过 0，scale 不得为负，报告、调色板与 layer 变换表都写收口后的值。
-  三端 `motion_lerp` / `motion_round` / `motion_spring_value` / `motion_curve_progress` /
-  `motion_scale_value` 由 `build.rs` 逐语句比对（`compare_motion_functions`），任一处分叉即构建失败。
-* 语义：`motion_eased_progress`（tween：clamp 到 0..1、`ease_out_cubic = 1 - (1 - t)^3`）、
-  `motion_curve_progress`（tween 值直通，spring 走解析式）、`motion_lerp`、
-  `motion_round`（half away from zero）；平移轨道按整设备像素 `round`，缩放轨道写 `(sx, sy)`，
-  α 轨道按 `alpha_pairs` 的稳定排序分区写 `(α, α_content)`。
-* 报告：header `256 B`（`track_count/done/generation/seq`），之后是 `256 + 32 × track_count` 字节的
-  逐轨道 entry；GPU 完成后异步回读，只有全部轨道满足 `now >= start + duration` 时 `done` 才为 1。
-* layer α 表（B5）：`layer_slot_count` 个槽先被写成 `(1,1,1,1)`，然后每条形如
-  `kind = 3`（`KYTRIX_MOTION_KIND_LAYER_ALPHA`）的轨道把 `motion_layer_alpha[track.slot]` 写成
-  `(曲线值 / track.divisor)` 四分量；层合成 quad 用 `layer.alpha_slot`（1 基，0 = 无动画）索引该表，
-  因此组 opacity 动画只改 GPU 表、不重发射层内容。`track.divisor` 是交棒瞬间的动画通道 α
-  （`MotionBinding::LayerAlpha::local`），倍率与 CPU 权威的 `effect.local = 样式基础 α × 通道 α` 同口径。
-  `kind = 3` 的 α 轨道同时按 `alpha_pairs`（只带 `KYTRIX_MOTION_ALPHA_WEIGHT`）缩放层子树在 α 表的
-  累乘分量，供「层 pass 关闭 ⇒ 逐图元 α 回退」路径使用；层 pass 打开时内容读 `α_content`，不受影响。
-* layer 变换表（C1c）：`kind = 4`（`KYTRIX_MOTION_KIND_LAYER_TRANSFORM`）的轨道按 `channel`
-  （`track.channel`：0 = translate，1 = scale）更新层变换表；`track.from.w` / `track.to.w` 携带该层的
-  复合偏移 `(pivot_device − shift)`，写表公式为
-  `tx = offset.x × (1 − sx) + t.x`、`ty = offset.y × (1 − sy) + t.y`（`t` = 逐帧 `round` 的平移，`s` = 逐帧缩放；
-  translate 轨道的 `s` 与 scale 轨道的 `t` 取 `base_palette[slot]`）。同一槽位的 translate + scale 两条轨道在
-  单线程 compute 内合并后只写一次；表槽位先用 `track.slot` 的调色板基值兜底，索引 0 每帧写恒等。
-  层合成 VS 只在 `alpha_slot.y > 0` 时读表，因此无交棒帧不依赖该表内容；`kind = 4` 的报告 entry 把
-  `pad0` 写成 `channel`，CPU 端据此把值归入 `translates` / `scales`（catch-up/done 与既有交棒链路同口径）。
-* Metal 产物是 `motion.metallib`（`build.rs` 的 `METAL_LIBS`），入口 `cs_main`；compute PSO 从该
-  metallib 加载，`cs_main` 也写 α 表，因此同一帧的 `palette_alpha` 读到的是求值后的 α。
-* Vulkan 产物是 `motion.cs.spv`（`build.rs` 的 `VULKAN_ENTRIES`），入口 `main`；compute 与图形
-  共用一次提交：dispatch 之后 `COMPUTE_SHADER → VERTEX_SHADER` 屏障保证本帧 VS 读到求值后的
-  palette/α，`COMPUTE_SHADER → HOST` 屏障 + host-visible report 缓冲保证回读可见。
 * Metal 的 α 表以 `device const float4* effect_alpha [[buffer(9)]]` 进顶点着色器，与 D3D12 `t9`
   同语义：`draw.clip.w × lerp(effect_alpha[draw.translation.z].x, .y, draw.translation.w)`；
   Vulkan 走 `common.glsl` 的 `EffectAlpha` storage buffer（`binding = 8`）与 `float palette_alpha()`，
@@ -567,7 +502,7 @@ A/B 逐字节一致门禁），所以 `run.color_lo/color_hi`、`run.clip_lo/cli
 |---|---|---|
 | `layer`（96 B） | root constants `b1`（24 DWORD，root parameter 3） | `rect = (x0, y0, x1, y1)` 设备像素的绝对目的矩形；`params = (α_composite, 0, 0, clip_kind)`；`clip_rect = (x0, y0, w, h)` 设备像素；`clip_radius = (r0, r1, r2, r3)`；`transform = (tx, ty, sx, sy)` 设备像素的枢轴补偿平移 + 组动画平移 + 合成缩放（§3.3.4 契约③）；`alpha_slot`（第 21 word）（`float4`/`vec4`，`.x` = layer α 表槽位，`.y` = layer 变换表槽位（C1c 复用，0 = 无动画），`.zw` 保留恒 0） |
 | layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k） | SRV `t10`（B5） | 组 α 动画的唯一施加点：合成 PS 输出 `α = layer.params.x × layer_alpha[alpha_slot.x].x`（`alpha_slot.x == 0` 时不读表，恒 1） |
-| layer 变换表（16 B 步进，`(tx, ty, sx, sy)`，索引 0 = 恒等；C1c） | SRV `t11`（root parameter 7） | 组 translate/scale 交棒的唯一施加点：`alpha_slot.y > 0` 时 VS 用 `layer_transform_table[alpha_slot.y]` 替代根常量 `transform`（否则用 `transform`）；索引 = 调色板 transform 槽位，表由 GPU compute 每帧重写（见 GPU 动画求值 §`kind = 4`） |
+| layer 变换表（16 B 步进，`(tx, ty, sx, sy)`，索引 0 = 恒等；C1c） | SRV `t11`（root parameter 7） | 组 translate/scale 交棒的唯一施加点：`alpha_slot.y > 0` 时 VS 用 `layer_transform_table[alpha_slot.y]` 替代根常量 `transform`（否则用 `transform`）；索引 = 调色板 transform 槽位，表由 CPU 运动求值器逐帧写入 |
 | layer target（BGRA8 sRGB，1 层） | SRV `t8`（`Texture2D`，root parameter 4 的 1 条描述符表） | 层内容已 premultiplied；`layer_target : register(t8)` |
 | 投影 | root constants `b0`（既有 28 DWORD） | 只读 `frame.viewport`，`to_ndc` 与 uber-quad 同一份数学 |
 

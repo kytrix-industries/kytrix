@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const SOURCES: [&str; 35] = [
+const SOURCES: [&str; 32] = [
     "common.hlsl",
     "layer.metal",
     "layer.vert.glsl",
@@ -12,9 +12,6 @@ const SOURCES: [&str; 35] = [
     "quad.hlsl",
     "layer.hlsl",
     "geometry.hlsl",
-    "motion.hlsl",
-    "motion.metal",
-    "motion.comp.glsl",
     "common.metal",
     "quad.metal",
     "geometry.metal",
@@ -104,7 +101,7 @@ const FORBIDDEN: [&str; 6] = [
     "bitcast",
 ];
 
-const CONTRACT_ANCHORS: [&str; 52] = [
+const CONTRACT_ANCHORS: [&str; 41] = [
     "layer.metal",
     "layer.vs.spv",
     "constant LayerUniform& layer [[buffer(5)]]",
@@ -135,31 +132,20 @@ const CONTRACT_ANCHORS: [&str; 52] = [
     "bytes_px(clip 插值器) = 8 + 48 = 56",
     "text run 插值器 PSO",
     "bytes_px(text run 插值器) = 16 + 48 = 64",
-    "motion.metallib",
-    "motion.cs.spv",
     "device const float4* effect_alpha [[buffer(9)]]",
     "binding = 8",
     "EffectAlpha",
     "inline float palette_alpha",
     "float palette_alpha()",
-    "uvec2 高低 32 位",
-    "256 + 32 × track_count",
     "layer α 表（16 B 步进，索引 0 = 恒等，`k+1` = 层 effect k）",
     "layer_alpha[alpha_slot.x].x",
     "`alpha_slot`（第 21 word）",
     "`LayerPush` 的 128 B 是硬上限",
-    "layer_slot_count",
     "layer 变换表（16 B 步进",
     "layer_transform_table",
-    "KYTRIX_MOTION_KIND_LAYER_TRANSFORM",
-    "GpuMotionTrack`（96 B 步进）",
-    "motion_spring_value",
-    "KYTRIX_MOTION_CURVE_SPRING_UNDER_DAMPED",
-    "settle clamp",
-    "motion_scale_value",
 ];
 
-const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 35] = [
+const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 32] = [
     (
         "layer.metal",
         "return apply_gamma(texel * (layer.params.x * animated));",
@@ -179,18 +165,6 @@ const ALPHA_CHANNEL_ANCHORS: [(&str, &str); 35] = [
     (
         "layer.frag.glsl",
         "layout(set = 1, binding = 9) readonly buffer LayerAlphaTable { vec4 layer_alpha[]; };",
-    ),
-    (
-        "motion.hlsl",
-        "RWStructuredBuffer<float4> motion_layer_alpha : register(u4);",
-    ),
-    (
-        "motion.metal",
-        "device float4* motion_layer_alpha [[buffer(10)]]",
-    ),
-    (
-        "motion.comp.glsl",
-        "writeonly buffer MotionLayerAlpha { vec4 motion_layer_alpha[]; };",
     ),
     ("quad.hlsl", "o.alpha = draw.clip.w * palette_alpha();"),
     ("quad.hlsl", "return apply_gamma(color * input.alpha);"),
@@ -308,7 +282,7 @@ const LAYER_PUSH_ANCHORS: [(&str, &str, &str); 3] = [
     ),
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 23] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
     ("quad.hlsl", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_main", "quad.ps.dxil"),
     ("quad.hlsl", "ps_6_2", "ps_quad_clip", "quad_clip.ps.dxil"),
@@ -386,13 +360,11 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 23] = [
         "ps_textured_glyph",
         "geometry.ps_textured_glyph.dxil",
     ),
-    ("motion.hlsl", "cs_6_2", "cs_main", "motion.cs.dxil"),
 ];
 
-const VULKAN_ENTRIES: [(&str, &str); 23] = [
+const VULKAN_ENTRIES: [(&str, &str); 22] = [
     ("layer.vert.glsl", "layer.vs.spv"),
     ("layer.frag.glsl", "layer.ps.spv"),
-    ("motion.comp.glsl", "motion.cs.spv"),
     ("quad.vert.glsl", "quad.vs.spv"),
     ("quad.frag.glsl", "quad.ps.spv"),
     ("quad_clip.frag.glsl", "quad_clip.ps.spv"),
@@ -421,11 +393,10 @@ const VULKAN_ENTRIES: [(&str, &str); 23] = [
     ),
 ];
 
-const METAL_LIBS: [(&str, &str); 4] = [
+const METAL_LIBS: [(&str, &str); 3] = [
     ("quad.metal", "quad.metallib"),
     ("geometry.metal", "geometry.metallib"),
     ("layer.metal", "layer.metallib"),
-    ("motion.metal", "motion.metallib"),
 ];
 
 const MANIFEST_RC: &str = "src/platform/windows/ui_core_manifest.rc";
@@ -935,23 +906,6 @@ fn validate_math_equivalence(shader_dir: &Path) {
             "\nui_core: 三套 shader 的数学函数体不一致（R06-5）{mismatch}\n  \
              修复: 三份源码必须逐语句等价（只允许语言拼写差异：类型名 / lerp↔mix / root. 前缀）\n  \
              契约: src/render/shaders/contract.md §4\n"
-        );
-    }
-    let motion_load = |files: &[&str]| {
-        files
-            .iter()
-            .map(|file| ((*file).to_owned(), read(&shader_dir.join(file))))
-            .collect::<Vec<_>>()
-    };
-    let motion_hlsl = ShaderSource::new(Language::Hlsl, motion_load(&["motion.hlsl"]));
-    let motion_metal = ShaderSource::new(Language::Metal, motion_load(&["motion.metal"]));
-    let motion_glsl = ShaderSource::new(Language::Glsl, motion_load(&["motion.comp.glsl"]));
-    if let Err(mismatch) = compare_motion_functions(&motion_hlsl, &[&motion_metal, &motion_glsl]) {
-        panic!(
-            "\nui_core: 三套 motion shader 的曲线函数体不一致（spring/tween 同构）{mismatch}\n  \
-             修复: motion_lerp / motion_round / motion_spring_value / motion_curve_progress / \
-             motion_scale_value 必须逐语句等价（语言拼写差异之外不得分叉）\n  \
-             契约: src/render/shaders/contract.md §GPU 动画求值\n"
         );
     }
 }
@@ -1624,9 +1578,6 @@ fn build_windows(shader_dir: &Path, out_dir: &Path) {
                 "-T", profile, "-E", entry, "-HV", "2018", "-WX", "-nologo", "-Fo",
             ])
             .arg(&output);
-        if source == "motion.hlsl" {
-            command.args(["-Od", "-Gis"]);
-        }
         let status = command.arg(shader_dir.join(source)).output();
         report(status, &format!("dxc {entry} ({source})"));
         check_magic(&output, b"DXBC");

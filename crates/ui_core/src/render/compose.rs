@@ -18,16 +18,7 @@ pub(crate) struct ComposedFrame {
 pub(crate) struct MotionFrame {
     pub header: crate::render::delta::FrameHeader,
     pub payload: FramePayload,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub done: bool,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub values: smallvec::SmallVec<[(u32, f32); 4]>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub translates: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub scales: smallvec::SmallVec<[(u32, [f32; 2]); 8]>,
-    pub scrolls: smallvec::SmallVec<[(u32, [f32; 2]); 4]>,
-    pub scroll_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,13 +118,10 @@ pub(crate) struct WindowComposer {
     motion: std::sync::Arc<crate::render::motion::MotionTable>,
     scroll_slides: std::sync::Arc<[crate::render::motion::ScrollSlide]>,
     motion_epoch: u32,
-    gpu_motion: bool,
-    motion_seq: u64,
     cpu_evaluations: u64,
     patched_layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     layer_factors: smallvec::SmallVec<[(u32, f32); 4]>,
     layer_transform_slots: smallvec::SmallVec<[u32; 4]>,
-    layers_snapshot: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
     last_header: Option<crate::render::delta::FrameHeader>,
     motion_index: u32,
     scroll_thumbs: std::sync::Arc<[crate::render::delta::ScrollThumbOverlay]>,
@@ -142,16 +130,6 @@ pub(crate) struct WindowComposer {
 
 impl WindowComposer {
     pub(crate) fn new() -> Self {
-        Self::with_gpu_motion(false)
-    }
-
-    pub(crate) fn with_gpu_motion(gpu_motion: bool) -> Self {
-        let mut composer = Self::new_cpu_motion();
-        composer.gpu_motion = gpu_motion;
-        composer
-    }
-
-    fn new_cpu_motion() -> Self {
         Self {
             encoder: InstanceEncoder::new(),
             chunks: ChunkStore::new(),
@@ -165,13 +143,10 @@ impl WindowComposer {
             motion: std::sync::Arc::new(crate::render::motion::MotionTable::default()),
             scroll_slides: std::sync::Arc::from([]),
             motion_epoch: 0,
-            gpu_motion: false,
-            motion_seq: 0,
             cpu_evaluations: 0,
             patched_layers: None,
             layer_factors: smallvec::SmallVec::new(),
             layer_transform_slots: smallvec::SmallVec::new(),
-            layers_snapshot: None,
             last_header: None,
             motion_index: 0,
             scroll_thumbs: std::sync::Arc::from([]),
@@ -183,27 +158,9 @@ impl WindowComposer {
         !self.motion.is_empty() || !self.scroll_slides.is_empty()
     }
 
-    pub(crate) fn motion_tracks_active(&self) -> bool {
-        !self.motion.is_empty()
-    }
-
-    pub(crate) fn gpu_motion(&self) -> bool {
-        self.gpu_motion
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(test)]
     pub(crate) fn take_cpu_evaluations(&mut self) -> u64 {
         std::mem::take(&mut self.cpu_evaluations)
-    }
-
-    fn next_motion_seq(&mut self) -> u64 {
-        self.motion_seq = self.motion_seq.wrapping_add(1).max(1);
-        self.motion_seq
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn motion_generation(&self) -> u64 {
-        self.motion.generation()
     }
 
     fn apply_scroll_slides(
@@ -232,14 +189,6 @@ impl WindowComposer {
             }
         }
         (applied, damage)
-    }
-
-    fn scroll_slide_revision(&self) -> u64 {
-        self.scroll_slides
-            .iter()
-            .map(|slide| slide.revision)
-            .max()
-            .unwrap_or(0)
     }
 
     fn thumb_palette(
@@ -398,102 +347,19 @@ impl WindowComposer {
         self.layer_patch(evaluation.layer_alpha.as_slice(), &[])
     }
 
-    fn gpu_motion_transform_slots(&self) -> smallvec::SmallVec<[u32; 4]> {
-        self.motion
-            .tracks()
-            .iter()
-            .filter_map(|track| match &track.binding {
-                crate::render::motion::MotionBinding::LayerTranslate { slot }
-                | crate::render::motion::MotionBinding::LayerScale { slot } => Some(*slot),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn gpu_motion_layers(&mut self) -> Option<std::sync::Arc<[crate::render::layer::LayerOp]>> {
-        let transforms = self.gpu_motion_transform_slots();
-        self.layer_patch(&[], transforms.as_slice())
-    }
-
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
-        let gpu = self.gpu_motion;
-        self.motion_frame_for(now, gpu)
-    }
-
-    fn motion_frame_for(&mut self, now: std::time::Instant, gpu: bool) -> Option<MotionFrame> {
         if !self.motion_active() {
             return None;
         }
         let header = self.last_header?;
-        if gpu {
-            let (scrolls, mut damage) = self.apply_scroll_slides(now);
-            let table = std::sync::Arc::clone(&self.motion);
-            let generation = table.generation();
-            let seq = self.next_motion_seq();
-            let time_base = crate::render::motion_gpu::time_base(now, &table);
-            let scale = header.scale;
-            if self.refresh_thumb_pads(scale) {
-                self.encoder.rebuild_ops(&self.chunks);
-            }
-            self.push_thumb_damage(&mut damage, scale);
-            let layers = self
-                .gpu_motion_layers()
-                .or_else(|| self.layers_snapshot.clone());
-            let mut scroll = Vec::new();
-            self.scroll.to_payload(scale, &mut scroll);
-            let mut scroll_clip = Vec::new();
-            self.scroll.viewports_to_payload(scale, &mut scroll_clip);
-            let mut payload =
-                FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll, scroll_clip);
-            let palette = self.thumb_palette(self.palette.clone(), scale);
-            payload.set_palette(palette);
-            payload.set_layers(layers);
-            payload.set_bounds_reliable(false);
-            if !table.is_empty() {
-                payload.set_motion(Some(std::sync::Arc::new(
-                    crate::render::motion_gpu::MotionFrameData {
-                        window: header.window,
-                        table,
-                        generation,
-                        seq,
-                        now,
-                        time_base,
-                    },
-                )));
-            }
-            self.motion_index = self.motion_index.max(header.index.get()).saturating_add(1);
-            let mut frame_header = header;
-            frame_header.index = crate::window::FrameIndex::at_least_one(self.motion_index);
-            frame_header.plan = if self.motion.is_empty() {
-                scroll_frame_plan(&damage, header.surface)
-            } else {
-                Plan::Full
-            };
-            frame_header.published_at = now;
-            return Some(MotionFrame {
-                header: frame_header,
-                payload,
-                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-                done: false,
-                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-                values: smallvec::SmallVec::new(),
-                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-                translates: smallvec::SmallVec::new(),
-                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-                scales: smallvec::SmallVec::new(),
-                scrolls,
-                scroll_revision: self.scroll_slide_revision(),
-            });
-        }
         self.cpu_evaluations = self.cpu_evaluations.saturating_add(1);
         let evaluation = self.motion.evaluate(now);
-        let (scrolls, mut damage) = self.apply_scroll_slides(now);
+        let (_, mut damage) = self.apply_scroll_slides(now);
         let scale = header.scale;
         if self.refresh_thumb_pads(scale) {
             self.encoder.rebuild_ops(&self.chunks);
         }
         self.push_thumb_damage(&mut damage, scale);
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         let done = self.motion.finished_at(now)
             && self
                 .scroll_slides
@@ -527,20 +393,20 @@ impl WindowComposer {
         Some(MotionFrame {
             header: frame_header,
             payload,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             done,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            values: evaluation.values,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            translates: evaluation.translates,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            scales: evaluation.scales,
-            scrolls,
-            scroll_revision: self.scroll_slide_revision(),
         })
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(test)]
+    pub(crate) fn motion_table(&self) -> std::sync::Arc<crate::render::motion::MotionTable> {
+        std::sync::Arc::clone(&self.motion)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_slides(&self) -> std::sync::Arc<[crate::render::motion::ScrollSlide]> {
+        std::sync::Arc::clone(&self.scroll_slides)
+    }
+
     pub(crate) fn set_motion(
         &mut self,
         motion: std::sync::Arc<crate::render::motion::MotionTable>,
@@ -548,7 +414,6 @@ impl WindowComposer {
         self.motion = motion;
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_scroll_slides(
         &mut self,
         slides: std::sync::Arc<[crate::render::motion::ScrollSlide]>,
@@ -580,7 +445,6 @@ impl WindowComposer {
             self.layers.clear();
             self.layers.extend(layers.iter().cloned());
             self.patched_layers = None;
-            self.layers_snapshot = Some(std::sync::Arc::clone(layers));
         }
         self.geometry.apply(delta);
         let scroll_slots = self.scroll.apply(&delta.scroll, scale).len();
@@ -607,15 +471,10 @@ impl WindowComposer {
         let thumb_pads_changed = self.refresh_thumb_pads(scale);
         self.motion_index = self.motion_index.max(delta.header.index.get());
         let frame_now = std::time::Instant::now();
-        let (motion_evaluation, slide_damage) = if self.motion_active() && !self.gpu_motion {
+        let (motion_evaluation, slide_damage) = if self.motion_active() {
             self.cpu_evaluations = self.cpu_evaluations.saturating_add(1);
             (
                 self.motion.evaluate(frame_now),
-                self.apply_scroll_slides(frame_now).1,
-            )
-        } else if self.gpu_motion {
-            (
-                crate::render::motion::MotionEvaluation::default(),
                 self.apply_scroll_slides(frame_now).1,
             )
         } else {
@@ -629,13 +488,10 @@ impl WindowComposer {
             .iter()
             .filter_map(|scroll| scroll_damage(scroll.own_viewport))
             .collect();
-        let mut plan = push_scroll_damage(
+        let plan = push_scroll_damage(
             push_scroll_damage(delta.header.plan, &viewports),
             slide_damage.as_slice(),
         );
-        if self.gpu_motion && !self.motion.is_empty() {
-            plan = Plan::Full;
-        }
         let full = delta.full || limit_changed;
         if full {
             self.encoder.invalidate();
@@ -709,13 +565,7 @@ impl WindowComposer {
             FramePayload::from_buffer_delta(self.encoder.buffer_mut(), scroll_payload, scroll_clip)
         };
         {
-            let palette = if self.gpu_motion {
-                if palette_changed || full || !self.motion.is_empty() {
-                    self.palette.clone()
-                } else {
-                    None
-                }
-            } else if !motion_evaluation.is_empty() {
+            let palette = if !motion_evaluation.is_empty() {
                 self.motion_palette(&motion_evaluation)
             } else if palette_changed || full {
                 self.palette.clone()
@@ -724,16 +574,9 @@ impl WindowComposer {
             };
             payload.set_palette(palette);
             payload.set_bounds_reliable(
-                self.gpu_motion
-                    || (motion_evaluation.translates.is_empty()
-                        && motion_evaluation.scales.is_empty()),
+                motion_evaluation.translates.is_empty() && motion_evaluation.scales.is_empty(),
             );
-            let patched = if self.gpu_motion {
-                self.gpu_motion_layers()
-                    .or_else(|| self.layers_snapshot.clone())
-            } else {
-                self.motion_layers(&motion_evaluation)
-            };
+            let patched = self.motion_layers(&motion_evaluation);
             match patched {
                 Some(layers) => payload.set_layers(Some(layers)),
                 None => {
@@ -741,22 +584,6 @@ impl WindowComposer {
                         payload.set_layers(Some(std::sync::Arc::from(self.layers.as_slice())));
                     }
                 }
-            }
-            if self.gpu_motion && !self.motion.is_empty() {
-                let table = std::sync::Arc::clone(&self.motion);
-                let generation = table.generation();
-                let seq = self.next_motion_seq();
-                let time_base = crate::render::motion_gpu::time_base(frame_now, &table);
-                payload.set_motion(Some(std::sync::Arc::new(
-                    crate::render::motion_gpu::MotionFrameData {
-                        window: delta.header.window,
-                        table,
-                        generation,
-                        seq,
-                        now: frame_now,
-                        time_base,
-                    },
-                )));
             }
         }
         if delta.full {
@@ -795,12 +622,11 @@ mod tests {
             delta::{DeltaBuilder, FrameHeader, SceneDelta},
             frame::{FrameRequest, InstanceMirror, LatestFrame, MAX_FRAMES_IN_FLIGHT},
         },
-        window::{FrameIndex, WindowId},
+        window::FrameIndex,
     };
 
     fn header(index: u32, plan: Plan, scale: DevicePixelRatio) -> FrameHeader {
         FrameHeader {
-            window: WindowId::from_raw(1),
             index: FrameIndex::from_raw(index),
             plan,
             surface: (64, 64),
@@ -1162,12 +988,6 @@ mod tests {
             first_frame.payload.chunks().is_empty(),
             "滑轨帧不得带实例块"
         );
-        assert_eq!(
-            first_frame.scrolls.as_slice(),
-            &[(1, [-first_offset[0], -first_offset[1]])],
-            "报告值必须是逻辑偏移（= −物理平移，dpr=1）"
-        );
-        assert_eq!(first_frame.scroll_revision, 1);
         assert!(!first_frame.done);
         let Plan::Partial(rects) = first_frame.header.plan else {
             panic!(
@@ -1194,7 +1014,6 @@ mod tests {
             [0.0, -120.0],
             "终点必须精确落在 UI 目标偏移"
         );
-        assert_eq!(end.scrolls.as_slice(), &[(1, [0.0, 120.0])]);
         assert!(end.done, "终点帧必须报告完成");
 
         fixture.composer.set_scroll_slides(Arc::from(Vec::new()));
@@ -1923,14 +1742,13 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_transform_track_composes_gpu_motion_frames_with_patched_layers() {
+    fn a_layer_transform_track_composes_a_cpu_motion_frame() {
         use crate::render::{
             chain::TransformId,
             motion::{MotionBinding, MotionTrack, MotionValue},
         };
 
         let mut fixture = Fixture::new(1);
-        fixture.composer = WindowComposer::with_gpu_motion(true);
         let mut op = layer_op(&fixture);
         op.transform = TransformId::new(0, 1);
         let mut delta = fixture.frame(Plan::Full, true, &[]);
@@ -1940,8 +1758,8 @@ mod tests {
         let start = std::time::Instant::now();
         fixture
             .composer
-            .set_motion(Arc::new(crate::render::motion::MotionTable::new(
-                vec![MotionTrack {
+            .set_motion(Arc::new(crate::render::motion::MotionTable::new(vec![
+                MotionTrack {
                     binding: MotionBinding::LayerTranslate { slot },
                     value: MotionValue::DevicePair {
                         from: [0.0, 0.0],
@@ -1952,45 +1770,34 @@ mod tests {
                         duration: std::time::Duration::from_millis(100),
                         easing: crate::interaction::Easing::Linear,
                     },
-                }],
-                1,
-            )));
+                },
+            ])));
         let frame = fixture
             .composer
             .motion_frame(start + std::time::Duration::from_millis(50))
-            .expect("层变换轨道必须出 GPU 动画面");
-        assert!(
-            frame.payload.motion().is_some(),
-            "GPU 层变换通道必须携带 GPU 轨道计划"
-        );
-        let layers = frame.payload.layers().expect("GPU 动画面必须发布层图补丁");
-        assert!(
-            layers[0].transform_animated,
-            "层变换轨道命中槽位时必须标记 GPU 层变换通道"
-        );
-        assert_eq!(
-            layers[0].transform_slot(),
-            slot,
-            "transform_slot 指向调色板槽位"
-        );
+            .expect("层变换轨道必须出 CPU 动画面");
         assert_eq!(
             fixture.composer.take_cpu_evaluations(),
-            0,
-            "GPU 层变换通道禁止 CPU 求值"
+            1,
+            "CPU 动画面必须求值一次"
         );
-
+        assert!(
+            !frame.payload.bounds_reliable(),
+            "平移/缩放轨道必须标记 bounds 不可靠"
+        );
+        assert!(
+            matches!(frame.header.plan, Plan::Full),
+            "有可见轨道求值时动画面必须是整帧"
+        );
         fixture
             .composer
             .set_motion(Arc::new(crate::render::motion::MotionTable::default()));
-        let idle = fixture.frame(Plan::Idle, false, &[]);
-        let composed = fixture.compose(&idle);
         assert!(
-            !composed
-                .payload
-                .layers()
-                .expect("收敛帧必须发布未打补丁的层图一次")[0]
-                .transform_animated,
-            "动画收敛后层图必须回到 CPU 根常量通道（不得残留 GPU 表读取）"
+            fixture
+                .composer
+                .motion_frame(start + std::time::Duration::from_millis(200))
+                .is_none(),
+            "空表不再产动画面"
         );
     }
 }

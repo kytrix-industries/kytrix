@@ -478,7 +478,6 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     app.animations.retain(|slot| slot.window != id);
     super::timer::cancel_window(app, id);
     super::animation::drop_completions_for_window(app, id);
-    crate::render::motion_state::forget_window(id);
     app.held_keys.remove(&id);
     app.consumed_keys.remove(&id);
     if app.cursor_pending.is_some_and(|(window, _)| window == id) {

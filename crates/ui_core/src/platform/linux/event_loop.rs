@@ -169,6 +169,7 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
 
             app.sync_clock_live();
             app.run_frame_hook();
+            app.tick_animation_deadlines();
             if let Some((window, control)) = app.take_window_control()
                 && let Some(index) = state.window_index(window)
             {

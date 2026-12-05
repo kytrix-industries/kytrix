@@ -14,7 +14,7 @@ use crate::{
         chain::PaletteUpdate,
         compositor::{DamageRects, Plan},
     },
-    window::{FrameIndex, WindowId},
+    window::FrameIndex,
 };
 
 #[derive(Clone)]
@@ -69,7 +69,6 @@ impl ScrollSlotPaint {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameHeader {
-    pub window: WindowId,
     pub index: FrameIndex,
     pub plan: Plan,
     pub surface: (u32, u32),
@@ -812,12 +811,11 @@ mod tests {
             scene::ChunkStore,
         },
         render::compositor::{DamageRects, Plan},
-        window::{FrameIndex, WindowId},
+        window::FrameIndex,
     };
 
     fn header(index: u32, plan: Plan) -> FrameHeader {
         FrameHeader {
-            window: WindowId::from_raw(1),
             index: FrameIndex::from_raw(index),
             plan,
             surface: (64, 64),

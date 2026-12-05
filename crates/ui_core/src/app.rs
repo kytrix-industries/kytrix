@@ -152,7 +152,6 @@ pub struct App {
     next_animation: u32,
     reduce_motion: bool,
     reduce_motion_source: Option<Signal<bool>>,
-    next_motion_generation: u64,
     next_scroll_revision: u64,
     animation_completions: std::collections::VecDeque<AnimationCompletion>,
     animation_complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
@@ -393,18 +392,6 @@ impl Application {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "perf-probe"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MotionProbeReport {
-    pub motion_frames: u64,
-    pub cpu_evaluations: u64,
-    pub dispatches: u64,
-    pub readbacks: u64,
-    pub report_present: bool,
-    pub report_done: bool,
-    pub report_generation: u64,
-}
-
 impl App {
     #[must_use]
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
@@ -466,7 +453,6 @@ impl App {
             next_animation: 1,
             reduce_motion: false,
             reduce_motion_source: None,
-            next_motion_generation: 1,
             next_scroll_revision: 1,
             animation_completions: std::collections::VecDeque::new(),
             animation_complete_handler: None,
@@ -1864,7 +1850,17 @@ impl App {
 
     #[must_use]
     pub fn next_wake_deadline(&self) -> Option<Instant> {
-        timer::next_deadline(self)
+        let timer = timer::next_deadline(self);
+        let completion = animation::completion_deadline(self);
+        match (timer, completion) {
+            (Some(timer), Some(completion)) => Some(timer.min(completion)),
+            (timer, completion) => timer.or(completion),
+        }
+    }
+
+    pub(crate) fn tick_animation_deadlines(&mut self) {
+        let now = self.clock;
+        animation::deadline_tick(self, now);
     }
 
     #[cfg(all(test, feature = "test-support"))]
@@ -1938,7 +1934,6 @@ impl App {
         input::take_capture_requests(self)
     }
 
-    #[cfg(feature = "test-support")]
     pub(crate) fn clock(&self) -> Instant {
         self.clock
     }
@@ -1985,23 +1980,6 @@ impl App {
     #[must_use]
     pub fn window_gpu_budget_report(&self) -> crate::window::resources::WindowGpuBudgetReport {
         window_set::window_gpu_budget_report(self)
-    }
-
-    #[cfg(all(target_os = "windows", feature = "perf-probe"))]
-    #[must_use]
-    pub fn motion_probe(&self, window: WindowId) -> MotionProbeReport {
-        let (motion_frames, cpu_evaluations) = crate::render::motion_state::motion_counters();
-        let (dispatches, readbacks) = crate::render::windows::motion::pipeline_counters();
-        let report = crate::render::motion_state::motion_report(window);
-        MotionProbeReport {
-            motion_frames,
-            cpu_evaluations,
-            dispatches,
-            readbacks,
-            report_present: report.is_some(),
-            report_done: report.as_ref().is_some_and(|report| report.done),
-            report_generation: report.map_or(0, |report| report.generation),
-        }
     }
 
     pub fn frame_tick(&mut self) -> Result<crate::window::resources::FrameTickReport, EngineError> {
@@ -2610,8 +2588,6 @@ mod e17_tests;
 
 #[cfg(all(test, feature = "test-support"))]
 mod removal_tests;
-#[cfg(all(test, feature = "test-support", windows))]
-mod scroll_motion_tests;
 
 #[cfg(all(test, feature = "automation"))]
 mod automation_tests;

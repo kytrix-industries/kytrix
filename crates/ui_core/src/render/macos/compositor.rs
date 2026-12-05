@@ -41,7 +41,6 @@ use crate::{
             device::{Device, GpuObject, init_error, on_gpu_thread},
             geometry::GeometryRegistry,
             layer::LayerTargets,
-            motion::{MotionInputs, MotionPipeline},
             pipeline::{BlendMode, PipelineSet},
             present,
             queue::{InFlight, Queue},
@@ -52,7 +51,7 @@ use crate::{
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
-    window::{FrameIndex, WindowId},
+    window::FrameIndex,
 };
 
 const ROOT_UNIFORM_BYTES: usize = 112;
@@ -101,7 +100,6 @@ pub(crate) struct GpuRenderer {
     scale: f32,
     geometry: GeometryRegistry,
     layer_targets: LayerTargets,
-    motion: MotionPipeline,
     palette: Option<Arc<Palettes>>,
     layer_ops: Option<Arc<[LayerOp]>>,
     fresh: bool,
@@ -113,8 +111,6 @@ pub(crate) struct GpuRenderer {
     observed_timings: Option<GpuTimings>,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
-    #[cfg(test)]
-    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
 }
 
 unsafe impl Send for GpuRenderer {}
@@ -152,7 +148,6 @@ impl GpuRenderer {
     ) -> Result<Self, EngineError> {
         let size = (size.0.max(1), size.1.max(1));
         let queue = Queue::new(&device, in_flight)?;
-        let motion = MotionPipeline::new(core.motion_kernel()?);
         let mut device = device;
         let atlas = AtlasTextures::new(&mut device)?;
         let persist_lease = PersistLease::new(Arc::clone(&core), size)?;
@@ -175,7 +170,6 @@ impl GpuRenderer {
             scale: 1.0,
             geometry: GeometryRegistry::new(),
             layer_targets: LayerTargets::new(),
-            motion,
             palette: None,
             layer_ops: None,
             pending_slot: None,
@@ -188,8 +182,6 @@ impl GpuRenderer {
             observed_timings: None,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
-            #[cfg(test)]
-            pending_motion_report: None,
         })
     }
 
@@ -332,11 +324,6 @@ impl GpuRenderer {
         {
             timings.push(sample);
         }
-        #[cfg(test)]
-        {
-            self.pending_motion_report = self.motion.read_report(slot.index);
-            self.motion.take_window(slot.index);
-        }
         let present_started = Instant::now();
         self.fresh = false;
         frame.presented();
@@ -397,27 +384,6 @@ impl GpuRenderer {
             .on_completed(index, sequence, buffer, &mut self.device))
     }
 
-    pub(crate) fn read_motion_report(
-        &mut self,
-        slot: usize,
-    ) -> Option<(WindowId, crate::render::motion_gpu::GpuMotionReport)> {
-        let report = self.motion.read_report(slot)?;
-        let window = self.motion.take_window(slot);
-        window.map(|window| (window, report))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn motion_counters(&self) -> (u64, u64) {
-        self.motion.counters()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_motion_report(
-        &mut self,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.pending_motion_report.take()
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn readback(&mut self) -> Result<ReadbackImage, EngineError> {
         self.debug_assert_gpu_thread("readback");
@@ -440,24 +406,6 @@ impl GpuRenderer {
         let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
         payload.set_palette(palette);
         payload.set_layers(layers);
-        let mut timings = FrameTimings::new();
-        let mut frame = FramePlan::new(Plan::Full, true);
-        self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
-        self.readback()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_motion_snapshot(
-        &mut self,
-        buffer: &InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-        motion: std::sync::Arc<crate::render::motion_gpu::MotionFrameData>,
-    ) -> Result<ReadbackImage, EngineError> {
-        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
-        payload.set_palette(palette);
-        payload.set_layers(layers);
-        payload.set_motion(Some(motion));
         let mut timings = FrameTimings::new();
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
@@ -531,46 +479,6 @@ impl GpuRenderer {
             cpu_ns: elapsed_ns(frame_started),
             gpu_ns: 0,
         });
-        let mut motion_retired: Vec<GpuResourceHandle> = Vec::new();
-        let motion_binding = match payload.motion() {
-            Some(motion) => {
-                let base_palette = self.upload.slot(slot.index).palette();
-                let base_alpha = self.upload.slot(slot.index).alpha();
-                let base_palette_count = payload
-                    .palette()
-                    .map_or(0, |palette| palette.device_transforms().len() as u32);
-                let base_alpha_count = payload
-                    .palette()
-                    .map_or(0, |palette| palette.alpha_table_len());
-                let layers: &[LayerOp] = payload.layers().map_or(&[], |layers| layers.as_ref());
-                let layer_slots = layers
-                    .iter()
-                    .map(|layer| layer.alpha_slot())
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                let inputs = MotionInputs {
-                    data: motion,
-                    base_palette,
-                    base_palette_count,
-                    base_alpha,
-                    base_alpha_count,
-                    layer_slots,
-                    layers,
-                    scale: self.scale,
-                    palette_epoch: payload.palette().map(|palette| palette.epoch()),
-                };
-                Some(self.motion.prepare(
-                    &mut self.device,
-                    &command,
-                    slot,
-                    inputs,
-                    &mut motion_retired,
-                )?)
-            }
-            None => None,
-        };
-
         let mut full = frame.is_full();
         let mut draw_calls = 0u32;
         let mut layer_content_draws = 0u32;
@@ -639,21 +547,12 @@ impl GpuRenderer {
             let instances = self.upload.slot(slot.index).instances.clone();
             let solid_bytes = self.mirror.instances().bytes();
             let run_bytes = self.mirror.runs().bytes();
-            let (palette_buffer, alpha_buffer, layer_alpha_buffer, layer_transform_buffer) =
-                match &motion_binding {
-                    Some(binding) => (
-                        &*binding.palette,
-                        &*binding.alpha,
-                        &*binding.layer_alpha,
-                        &*binding.layer_transform,
-                    ),
-                    None => (
-                        self.upload.slot(slot.index).palette(),
-                        self.upload.slot(slot.index).alpha(),
-                        self.upload.slot(slot.index).alpha(),
-                        self.upload.slot(slot.index).alpha(),
-                    ),
-                };
+            let (palette_buffer, alpha_buffer, layer_alpha_buffer, layer_transform_buffer) = (
+                self.upload.slot(slot.index).palette(),
+                self.upload.slot(slot.index).alpha(),
+                self.upload.slot(slot.index).alpha(),
+                self.upload.slot(slot.index).alpha(),
+            );
             let bindings = PassBindings {
                 pipeline: self
                     .pipeline
@@ -755,9 +654,6 @@ impl GpuRenderer {
         draw_calls = draw_calls.saturating_add(layer_content_draws);
         self.geometry.retain_recent(&mut geometry_retired);
         for handle in geometry_retired {
-            self.queue.retire(slot.signal_value, handle);
-        }
-        for handle in motion_retired {
             self.queue.retire(slot.signal_value, handle);
         }
         let mut blit_metrics = None;
