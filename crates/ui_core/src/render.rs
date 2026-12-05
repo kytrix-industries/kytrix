@@ -14,7 +14,7 @@ pub(crate) mod motion;
 pub(crate) mod present_evidence;
 pub(crate) mod retire;
 #[cfg(test)]
-mod shader_contract;
+mod shader_ledger;
 pub(crate) mod stats;
 pub(crate) mod timer;
 pub(crate) mod uniform;

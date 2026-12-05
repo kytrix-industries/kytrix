@@ -54,6 +54,8 @@ use crate::{
     window::FrameIndex,
 };
 
+const LAYER_PUSH_DWORDS: u32 = 8 + LAYER_UNIFORM_DWORDS;
+
 const ATLAS_REBUILD_DEFER_RETRY: Duration = Duration::from_millis(1);
 
 const ATLAS_REBUILD_DEFER_LIMIT: Duration = Duration::from_secs(1);
@@ -832,9 +834,9 @@ pub(super) fn bind_frame(
         );
         list.SetGraphicsRootDescriptorTable(1, srv_heap.slot_table(descriptor_base, slot));
         list.SetGraphicsRootDescriptorTable(2, srv_heap.atlas_table(atlas_generation));
-        list.SetGraphicsRootShaderResourceView(5, alpha_table);
-        list.SetGraphicsRootShaderResourceView(6, layer_alpha_table);
-        list.SetGraphicsRootShaderResourceView(7, layer_transform_table);
+        list.SetGraphicsRootShaderResourceView(4, alpha_table);
+        list.SetGraphicsRootShaderResourceView(5, layer_alpha_table);
+        list.SetGraphicsRootShaderResourceView(6, layer_transform_table);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -1424,6 +1426,7 @@ pub(super) fn draw_layer_contents(
                 pass.list,
                 pass.pipeline,
                 srv,
+                root,
                 words,
                 RECT {
                     left: child_scissor[0],
@@ -1474,15 +1477,19 @@ fn submit_layer_composite(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
     srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    root: RootUniform,
     words: [f32; LAYER_UNIFORM_DWORDS as usize],
     scissor: RECT,
 ) {
+    let mut push = [0.0f32; LAYER_PUSH_DWORDS as usize];
+    push[..8].copy_from_slice(&root.words()[..8]);
+    push[8..].copy_from_slice(&words);
     unsafe {
         list.SetPipelineState(pipeline.layer());
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         list.RSSetScissorRects(&[scissor]);
-        list.SetGraphicsRoot32BitConstants(3, LAYER_UNIFORM_DWORDS, words.as_ptr().cast(), 0);
-        list.SetGraphicsRootDescriptorTable(4, srv);
+        list.SetGraphicsRoot32BitConstants(0, LAYER_PUSH_DWORDS, push.as_ptr().cast(), 0);
+        list.SetGraphicsRootDescriptorTable(3, srv);
         list.DrawInstanced(4, 1, 0, 0);
     }
 }
@@ -1546,6 +1553,7 @@ pub(super) fn draw_scene_pass(
                 pipeline,
                 layer_targets,
                 shared,
+                root,
                 layer,
                 scissor,
                 palette,
@@ -1583,6 +1591,7 @@ pub(super) fn draw_root_composite(
     pipeline: &Pipeline,
     layer_targets: &mut LayerTargets,
     shared: &SharedGpu,
+    root: RootUniform,
     layer: &LayerOp,
     scissor: RECT,
     palette: Option<&Palettes>,
@@ -1617,6 +1626,7 @@ pub(super) fn draw_root_composite(
         list,
         pipeline,
         srv,
+        root,
         words,
         RECT {
             left: narrowed[0],

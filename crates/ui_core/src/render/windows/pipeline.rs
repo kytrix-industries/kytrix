@@ -23,8 +23,7 @@ use crate::{
         geometry::{GeometryId, GeometryPipeline, IndexType, Topology},
     },
     render::{
-        frame::MAX_FRAMES_IN_FLIGHT, layer::LAYER_UNIFORM_DWORDS, retire::GpuResourceHandle,
-        windows::device::init_error_from,
+        frame::MAX_FRAMES_IN_FLIGHT, retire::GpuResourceHandle, windows::device::init_error_from,
     },
 };
 
@@ -35,6 +34,8 @@ const WINDOW_SRVS: u32 = SLOT_SRVS * SLOT_COUNT + LAYER_SRVS;
 const ATLAS_SRVS: u32 = 3;
 pub(crate) const ATLAS_GENERATIONS: u8 = 2;
 const ATLAS_DESCRIPTORS: u32 = ATLAS_SRVS * ATLAS_GENERATIONS as u32;
+
+const ROOT_PUSH_DWORDS: u32 = 32;
 const SRV_HEAP_CAPACITY: u32 = 2048;
 pub(crate) const MAX_WINDOWS: u32 = (SRV_HEAP_CAPACITY - ATLAS_DESCRIPTORS) / WINDOW_SRVS;
 
@@ -606,13 +607,13 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     ];
 
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 8];
+    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 7];
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Constants: D3D12_ROOT_CONSTANTS {
             ShaderRegister: 0,
             RegisterSpace: 0,
-            Num32BitValues: 28,
+            Num32BitValues: ROOT_PUSH_DWORDS,
         },
     };
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -632,27 +633,26 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     };
     parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[3].Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Constants: D3D12_ROOT_CONSTANTS {
-            ShaderRegister: 1,
-            RegisterSpace: 0,
-            Num32BitValues: LAYER_UNIFORM_DWORDS,
-        },
-    };
-    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[4].Anonymous = D3D12_ROOT_PARAMETER_0 {
         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
             NumDescriptorRanges: 1,
             pDescriptorRanges: &ranges[2],
+        },
+    };
+    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    parameters[4].Anonymous = D3D12_ROOT_PARAMETER_0 {
+        Descriptor: D3D12_ROOT_DESCRIPTOR {
+            ShaderRegister: 9,
+            RegisterSpace: 0,
         },
     };
     parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     parameters[5].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Descriptor: D3D12_ROOT_DESCRIPTOR {
-            ShaderRegister: 9,
+            ShaderRegister: 10,
             RegisterSpace: 0,
         },
     };
@@ -660,19 +660,11 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
     parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     parameters[6].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Descriptor: D3D12_ROOT_DESCRIPTOR {
-            ShaderRegister: 10,
-            RegisterSpace: 0,
-        },
-    };
-    parameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    parameters[7].Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Descriptor: D3D12_ROOT_DESCRIPTOR {
             ShaderRegister: 11,
             RegisterSpace: 0,
         },
     };
-    parameters[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,

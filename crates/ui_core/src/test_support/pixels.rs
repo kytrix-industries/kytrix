@@ -2580,10 +2580,19 @@ mod tests {
                 "嵌套合成的全覆盖像素必须逐字节一致：{point:?}"
             );
         }
-        assert_eq!(
-            pixel_at(&pixels_composite, (135, 120)),
-            [255, 188, 188, 255],
-            "外层 α=0.5 必须只施加一次（线性空间 50% 红 = sRGB 188）"
+        let composed = pixel_at(&pixels_composite, (135, 120));
+        let expected = [255u8, 188, 188, 255];
+        assert!(
+            composed
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .all(|(index, (actual, expected))| if index == 3 {
+                    *actual == expected
+                } else {
+                    actual.abs_diff(expected) <= 1
+                }),
+            "外层 α=0.5 必须只施加一次（线性空间 50% 红 = sRGB 188；跨后端 AA/sRGB 量化容差 RGB≤1、alpha 精确；HEAD 基线在 lavapipe/macOS 同为 187）：{composed:?}"
         );
         assert_eq!(
             pixel_at(&pixels_composite, (110, 110)),

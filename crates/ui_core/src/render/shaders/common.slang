@@ -1,6 +1,3 @@
-#include <metal_stdlib>
-using namespace metal;
-
 #define KYTRIX_KIND_QUAD 0u
 #define KYTRIX_KIND_GLYPH 1u
 #define KYTRIX_KIND_IMAGE 2u
@@ -29,18 +26,23 @@ struct FrameUniform {
     float4 params;
 };
 
-struct ClipEntry {
-    float4 rect;
-    float4 corner_radius;
-    uint4  meta;
-};
-
 struct GeometryDrawUniform {
     float4 basis;
     float4 translation;
     float4 color0;
     float4 clip_rect;
     float4 clip;
+};
+
+struct RootUniform {
+    FrameUniform frame;
+    GeometryDrawUniform draw;
+};
+
+struct ClipEntry {
+    float4 rect;
+    float4 corner_radius;
+    uint4 meta;
 };
 
 struct GpuPrimitive {
@@ -59,15 +61,15 @@ struct GpuGlyphRun {
     float2 color_hi;
     float2 clip_lo;
     float2 clip_hi;
-    uint2  meta;
+    uint2 meta;
 };
 
 struct GpuGlyphQuad {
     float x;
     float y;
-    uint  uv01;
-    uint  uv23;
-    uint  wh_page_flags;
+    uint uv01;
+    uint uv23;
+    uint wh_page_flags;
 };
 
 struct GlyphQuadData {
@@ -75,50 +77,50 @@ struct GlyphQuadData {
     float2 size;
     float2 uv_lo;
     float2 uv_hi;
-    uint   page;
-    uint   color;
+    uint page;
+    uint color;
 };
 
-struct RootUniform {
+struct LayerUniform {
+    float4 rect;
+    float4 params;
+    float4 clip_rect;
+    float4 clip_radius;
+    float4 transform;
+    float4 alpha_slot;
+};
+
+struct LayerPush {
     FrameUniform frame;
-    GeometryDrawUniform draw;
+    LayerUniform layer;
 };
 
-inline float lerp(float a, float b, float t) { return mix(a, b, t); }
-inline float2 lerp(float2 a, float2 b, float2 t) { return mix(a, b, t); }
-inline float4 lerp(float4 a, float4 b, float t) { return mix(a, b, t); }
+float2 mix2(float2 a, float2 b, float t) { return a + (b - a) * t; }
 
-inline uint primitive_kind(GpuPrimitive p) {
-    return uint(p.params1.z) & KYTRIX_KIND_MASK;
+float2 apply_transform(float2 local_px, float4 transform) {
+    return local_px * transform.zw + transform.xy;
 }
 
-inline uint primitive_page(GpuPrimitive p) {
-    return uint(p.params1.z) >> KYTRIX_KIND_PAGE_SHIFT;
-}
+uint primitive_kind(GpuPrimitive p) { return uint(p.params1.z) & KYTRIX_KIND_MASK; }
 
-inline float4 primitive_transform(GpuPrimitive p, device const float4* transform_palette) {
+uint primitive_page(GpuPrimitive p) { return uint(p.params1.z) >> KYTRIX_KIND_PAGE_SHIFT; }
+
+float4 primitive_transform(GpuPrimitive p, StructuredBuffer<float4> transform_palette) {
     return transform_palette[uint(p.params1.y)];
 }
 
-inline float palette_alpha(device const float4* effect_alpha, constant RootUniform& root) {
+float palette_alpha(RootUniform root, StructuredBuffer<float4> effect_alpha) {
     float4 entry = effect_alpha[uint(root.draw.translation.z)];
     return lerp(entry.x, entry.y, root.draw.translation.w);
 }
 
-inline float2 apply_transform(float2 local_px, float4 transform) {
-    return local_px * transform.zw + transform.xy;
-}
+float glyph_uv_unit(uint value) { return float(value) / KYTRIX_GLYPH_UV_UNITS; }
 
-inline float glyph_uv_unit(uint value) {
-    return float(value) / KYTRIX_GLYPH_UV_UNITS;
-}
-
-inline GlyphQuadData glyph_quad(uint index, device const GpuGlyphQuad* glyph_quads) {
+GlyphQuadData glyph_quad(uint index, StructuredBuffer<GpuGlyphQuad> glyph_quads) {
     GpuGlyphQuad quad = glyph_quads[index];
     GlyphQuadData data;
     data.origin = float2(quad.x, quad.y);
-    data.size = float2(float(quad.wh_page_flags & 0xFFu),
-                       float((quad.wh_page_flags >> 8) & 0xFFu));
+    data.size = float2(float(quad.wh_page_flags & 0xFFu), float((quad.wh_page_flags >> 8) & 0xFFu));
     data.uv_lo = float2(glyph_uv_unit(quad.uv01 & 0xFFFFu), glyph_uv_unit(quad.uv01 >> 16));
     data.uv_hi = float2(glyph_uv_unit(quad.uv23 & 0xFFFFu), glyph_uv_unit(quad.uv23 >> 16));
     data.page = (quad.wh_page_flags >> 16) & 0xFFu;
@@ -126,28 +128,42 @@ inline GlyphQuadData glyph_quad(uint index, device const GpuGlyphQuad* glyph_qua
     return data;
 }
 
-
-inline float2 to_ndc(float2 world_px, constant FrameUniform& frame) {
-    return float2(world_px.x * frame.viewport.z - 1.0,
-                  1.0 - world_px.y * frame.viewport.w);
+float2 to_ndc(float2 world_px, FrameUniform frame) {
+    return float2(world_px.x * frame.viewport.z - 1.0, 1.0 - world_px.y * frame.viewport.w);
 }
 
-
-inline float aa_coverage(float d) {
-    float w = max(length(float2(dfdx(d), dfdy(d))), 1e-5);
+float aa_coverage(float d) {
+    float w = max(length(float2(ddx(d), ddy(d))), 1e-5);
     return saturate(0.5 - d / w);
 }
 
-inline float sd_rounded_rect(float2 p, float2 half_size, float4 radii) {
+float aa_coverage_sd(float2 p, float2 half_size, float4 radii, float2 frag) {
+#if defined(KYTRIX_VULKAN)
+    float2 pixel = floor(frag);
+    float2 base = pixel - fmod(pixel, float2(2.0, 2.0));
+    float2 step = float2(ddx(p.x), ddy(p.y));
+    float2 offset = (base + 0.5 - frag) * step;
+    float d = sd_rounded_rect(p, half_size, radii);
+    float d0 = sd_rounded_rect(p + offset, half_size, radii);
+    float d1 = sd_rounded_rect(p + offset + float2(step.x, 0.0), half_size, radii);
+    float d2 = sd_rounded_rect(p + offset + float2(0.0, step.y), half_size, radii);
+    float w = max(length(float2(d1 - d0, d2 - d0)), 1e-5);
+    return saturate(0.5 - d / w);
+#else
+    float d = sd_rounded_rect(p, half_size, radii);
+    return aa_coverage(d);
+#endif
+}
+
+float sd_rounded_rect(float2 p, float2 half_size, float4 radii) {
     float r = (p.x > 0.0) ? ((p.y > 0.0) ? radii.z : radii.y)
                           : ((p.y > 0.0) ? radii.w : radii.x);
     r = clamp(r, 0.0, min(half_size.x, half_size.y));
     float2 q = abs(p) - half_size + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0, 0.0))) - r;
 }
 
-
-inline float erf_approx(float x) {
+float erf_approx(float x) {
     float ax = abs(x);
     float t = 1.0 / (1.0 + 0.3275911 * ax);
     float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 +
@@ -156,11 +172,9 @@ inline float erf_approx(float x) {
     return (x < 0.0) ? -e : e;
 }
 
-inline float shadow_cdf(float x) {
-    return 0.5 * (1.0 - erf_approx(x * 0.70710678));
-}
+float shadow_cdf(float x) { return 0.5 * (1.0 - erf_approx(x * 0.70710678)); }
 
-inline float analytic_shadow(float2 p, float2 half_size, float4 radii, float blur) {
+float analytic_shadow(float2 p, float2 half_size, float4 radii, float blur) {
     float sigma = max(blur * KYTRIX_SHADOW_SIGMA_SCALE, KYTRIX_SHADOW_SIGMA_MIN);
     float ax = abs(p.x);
     float ay = abs(p.y);
@@ -176,8 +190,7 @@ inline float analytic_shadow(float2 p, float2 half_size, float4 radii, float blu
     return lerp(rect_part, sdf_part, corner * (corner_r / (corner_r + sigma)));
 }
 
-
-inline float4 gradient_eval(uint kind, float2 p, float2 half_size, float4 c0, float4 c1) {
+float4 gradient_eval(uint kind, float2 p, float2 half_size, float4 c0, float4 c1) {
     float t;
     if (kind == KYTRIX_GRADIENT_HORIZONTAL) {
         t = (p.x + half_size.x) / max(2.0 * half_size.x, 1e-6);
@@ -191,8 +204,7 @@ inline float4 gradient_eval(uint kind, float2 p, float2 half_size, float4 c0, fl
     return lerp(c0, c1, saturate(t));
 }
 
-
-inline float2 geometry_world(float2 local, constant RootUniform& root) {
+float2 geometry_world(float2 local, RootUniform root) {
     float2 p = float2(root.draw.basis.x * local.x + root.draw.basis.z * local.y +
                           root.draw.translation.x,
                       root.draw.basis.y * local.x + root.draw.basis.w * local.y +
@@ -200,9 +212,8 @@ inline float2 geometry_world(float2 local, constant RootUniform& root) {
     return p * root.frame.params.x;
 }
 
-
-inline float clip_mask(float2 world_px, uint clip_index, uint clip_depth,
-                       device const ClipEntry* clips) {
+float clip_mask(float2 world_px, uint clip_index, uint clip_depth,
+                StructuredBuffer<ClipEntry> clips) {
     if (clip_index == 0u) {
         return 1.0;
     }
@@ -231,8 +242,7 @@ inline float clip_mask(float2 world_px, uint clip_index, uint clip_depth,
     return m;
 }
 
-
-inline float clip_rect_scissor(float2 world_px, float4 rect) {
+float clip_rect_scissor(float2 world_px, float4 rect) {
     float2 pixel = floor(world_px);
     float2 lo = rect.xy;
     float2 hi = rect.xy + rect.zw;
@@ -242,9 +252,7 @@ inline float clip_rect_scissor(float2 world_px, float4 rect) {
     return 1.0;
 }
 
-
-inline float clip_item_mask(float2 world_px, uint clip_index,
-                            device const ClipEntry* clips) {
+float clip_item_mask(float2 world_px, uint clip_index, StructuredBuffer<ClipEntry> clips) {
     if (clip_index == 0u) {
         return 1.0;
     }
@@ -265,7 +273,4 @@ inline float clip_item_mask(float2 world_px, uint clip_index,
     return aa_coverage(sd_rounded_rect(p, half_size, e.corner_radius));
 }
 
-
-inline float4 apply_gamma(float4 premultiplied_linear) {
-    return premultiplied_linear;
-}
+float4 apply_gamma(float4 premultiplied_linear) { return premultiplied_linear; }

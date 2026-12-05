@@ -75,7 +75,9 @@ pub(crate) fn target_bytes(surface: (u32, u32), window_target: bool, layer_resid
         .saturating_add(layer_resident)
 }
 
-const LAYER_UNIFORM_BYTES: usize = LAYER_UNIFORM_DWORDS as usize * 4;
+const FRAME_UNIFORM_DWORDS: usize = 8;
+
+const LAYER_PUSH_BYTES: usize = (FRAME_UNIFORM_DWORDS + LAYER_UNIFORM_DWORDS as usize) * 4;
 
 const PALETTE_BYTES: usize = 16;
 
@@ -1880,22 +1882,20 @@ fn composite_layer(
         return 0;
     };
     let words = layer_composite_words(layer, palette, scroll, shift, scale);
+    let mut push = [0.0f32; LAYER_PUSH_BYTES / 4];
+    push[..FRAME_UNIFORM_DWORDS].copy_from_slice(&root.words()[..FRAME_UNIFORM_DWORDS]);
+    push[FRAME_UNIFORM_DWORDS..].copy_from_slice(&words);
     encoder.setRenderPipelineState(bindings.pipeline.layer());
     unsafe {
         encoder.setVertexBytes_length_atIndex(
-            NonNull::from(root.words()).cast::<c_void>(),
-            ROOT_UNIFORM_BYTES,
+            NonNull::from(&push).cast::<c_void>(),
+            LAYER_PUSH_BYTES,
             2,
         );
-        encoder.setVertexBytes_length_atIndex(
-            NonNull::from(&words).cast::<c_void>(),
-            LAYER_UNIFORM_BYTES,
-            5,
-        );
         encoder.setFragmentBytes_length_atIndex(
-            NonNull::from(&words).cast::<c_void>(),
-            LAYER_UNIFORM_BYTES,
-            5,
+            NonNull::from(&push).cast::<c_void>(),
+            LAYER_PUSH_BYTES,
+            2,
         );
         encoder.setFragmentBuffer_offset_atIndex(Some(bindings.layer_alpha), 0, 6);
         encoder.setVertexBuffer_offset_atIndex(Some(bindings.layer_transform), 0, 11);
