@@ -27,14 +27,14 @@
 
 | 编号 | 类别 | 出现处 | 其中 src | 其中 examples | 涉及文件 | 高密度文件（单文件 ≥ 20 处） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | `cfg(feature = "test-support")` | 498 | 487 | 11 | 83 | 8 |
+| 1 | `cfg(feature = "test-support")` | 503 | 492 | 11 | 83 | 8 |
 | 2 | `cfg(feature = "perf-probe")` | 371 | 363 | 8 | 40 | 5 |
 | 3 | `cfg(feature = "automation")` | 10 | 10 | 0 | 3 | 0 |
 | 4 | `cfg(feature = "hud")` | 74 | 68 | 6 | 18 | 0 |
 | 5 | `include_str!` | 17 | 17 | 0 | 6 | 0 |
 | 6 | `#[ignore]` | 3 | 3 | 0 | 2 | 0 |
-| — | cfg 插桩合计（四个 feature） | 953 | 928 | 25 | 92 | 17 |
-| — | 全部类别合计 | 973 | 948 | 25 | 97 | 17 |
+| — | cfg 插桩合计（四个 feature） | 958 | 933 | 25 | 92 | 17 |
+| — | 全部类别合计 | 978 | 953 | 25 | 97 | 17 |
 
 ## 重点文件
 
@@ -55,7 +55,7 @@
 
 ## 1. `cfg(feature = "test-support")`
 
-- 出现处：498（其中 src 487、examples 11）
+- 出现处：503（其中 src 492、examples 11）
 - 涉及文件：83
 - 高密度文件（单文件 ≥ 20 处）：8
 
@@ -76,6 +76,7 @@
 | `crates/ui_core/src/node/tree.rs` | 13 |
 | `crates/ui_core/src/a11y/adapter.rs` | 12 |
 | `crates/ui_core/src/window/record.rs` | 12 |
+| `crates/ui_core/src/app/invalidate_tests.rs` | 11 |
 | `crates/ui_core/src/render/windows/compositor.rs` | 11 |
 | `crates/ui_core/src/app/frame.rs` | 10 |
 | `crates/ui_core/src/app/text_pass.rs` | 10 |
@@ -83,7 +84,6 @@
 | `crates/ui_core/src/app/virtual_list.rs` | 9 |
 | `crates/ui_core/src/window/resources.rs` | 8 |
 | `crates/ui_core/examples/demo/scene.rs` | 6 |
-| `crates/ui_core/src/app/invalidate_tests.rs` | 6 |
 | `crates/ui_core/src/app/multi_window_tests.rs` | 6 |
 | `crates/ui_core/src/window/paint.rs` | 6 |
 | `crates/ui_core/src/render/compose.rs` | 5 |
@@ -228,14 +228,19 @@
 - `crates/ui_core/src/app/geometry.rs:128`
 - `crates/ui_core/src/app/inherit.rs:37`
 - `crates/ui_core/src/app/input.rs:106`
-- `crates/ui_core/src/app/interaction_tests.rs:798`
-- `crates/ui_core/src/app/interaction_tests.rs:1069`
+- `crates/ui_core/src/app/interaction_tests.rs:801`
+- `crates/ui_core/src/app/interaction_tests.rs:1072`
 - `crates/ui_core/src/app/invalidate_tests.rs:174`
 - `crates/ui_core/src/app/invalidate_tests.rs:212`
 - `crates/ui_core/src/app/invalidate_tests.rs:372`
 - `crates/ui_core/src/app/invalidate_tests.rs:390`
 - `crates/ui_core/src/app/invalidate_tests.rs:560`
 - `crates/ui_core/src/app/invalidate_tests.rs:664`
+- `crates/ui_core/src/app/invalidate_tests.rs:701`
+- `crates/ui_core/src/app/invalidate_tests.rs:757`
+- `crates/ui_core/src/app/invalidate_tests.rs:830`
+- `crates/ui_core/src/app/invalidate_tests.rs:888`
+- `crates/ui_core/src/app/invalidate_tests.rs:951`
 - `crates/ui_core/src/app/multi_window_tests.rs:2`
 - `crates/ui_core/src/app/multi_window_tests.rs:248`
 - `crates/ui_core/src/app/multi_window_tests.rs:321`
@@ -249,7 +254,7 @@
 - `crates/ui_core/src/app/signal_api.rs:77`
 - `crates/ui_core/src/app/style_pass.rs:30`
 - `crates/ui_core/src/app/style_pass.rs:35`
-- `crates/ui_core/src/app/tests.rs:846`
+- `crates/ui_core/src/app/tests.rs:897`
 - `crates/ui_core/src/app/text_edit_tests.rs:1112`
 - `crates/ui_core/src/app/text_edit_tests.rs:1162`
 - `crates/ui_core/src/app/text_edit_tests.rs:2760`
@@ -323,24 +328,24 @@
 - `crates/ui_core/src/node/signal.rs:774`
 - `crates/ui_core/src/node/signal.rs:779`
 - `crates/ui_core/src/node/tree.rs:14`
-- `crates/ui_core/src/node/tree.rs:802`
-- `crates/ui_core/src/node/tree.rs:872`
-- `crates/ui_core/src/node/tree.rs:898`
-- `crates/ui_core/src/node/tree.rs:1175`
-- `crates/ui_core/src/node/tree.rs:1180`
-- `crates/ui_core/src/node/tree.rs:1840`
-- `crates/ui_core/src/node/tree.rs:1962`
-- `crates/ui_core/src/node/tree.rs:1966`
-- `crates/ui_core/src/node/tree.rs:1971`
-- `crates/ui_core/src/node/tree.rs:2413`
-- `crates/ui_core/src/node/tree.rs:2503`
-- `crates/ui_core/src/node/tree.rs:2508`
+- `crates/ui_core/src/node/tree.rs:801`
+- `crates/ui_core/src/node/tree.rs:871`
+- `crates/ui_core/src/node/tree.rs:897`
+- `crates/ui_core/src/node/tree.rs:1174`
+- `crates/ui_core/src/node/tree.rs:1179`
+- `crates/ui_core/src/node/tree.rs:1839`
+- `crates/ui_core/src/node/tree.rs:1961`
+- `crates/ui_core/src/node/tree.rs:1965`
+- `crates/ui_core/src/node/tree.rs:1970`
+- `crates/ui_core/src/node/tree.rs:2412`
+- `crates/ui_core/src/node/tree.rs:2502`
+- `crates/ui_core/src/node/tree.rs:2507`
 - `crates/ui_core/src/node/tree/arena.rs:72`
 - `crates/ui_core/src/node/tree/arena.rs:142`
 - `crates/ui_core/src/node/tree/arena.rs:721`
 - `crates/ui_core/src/node/tree/content.rs:1686`
 - `crates/ui_core/src/node/tree/content.rs:1689`
-- `crates/ui_core/src/node/tree/content.rs:1924`
+- `crates/ui_core/src/node/tree/content.rs:1928`
 - `crates/ui_core/src/node/tree/dirty.rs:356`
 - `crates/ui_core/src/node/tree/dirty.rs:371`
 - `crates/ui_core/src/node/tree/dirty.rs:386`
@@ -358,21 +363,21 @@
 - `crates/ui_core/src/paint/pass.rs:82`
 - `crates/ui_core/src/paint/pass.rs:108`
 - `crates/ui_core/src/paint/pass.rs:133`
-- `crates/ui_core/src/paint/pass.rs:313`
-- `crates/ui_core/src/paint/pass.rs:336`
-- `crates/ui_core/src/paint/pass.rs:962`
-- `crates/ui_core/src/paint/pass.rs:964`
-- `crates/ui_core/src/paint/pass.rs:1400`
-- `crates/ui_core/src/paint/pass.rs:2584`
-- `crates/ui_core/src/paint/pass.rs:2649`
-- `crates/ui_core/src/paint/pass.rs:3002`
-- `crates/ui_core/src/paint/pass.rs:3128`
-- `crates/ui_core/src/paint/pass.rs:3242`
-- `crates/ui_core/src/paint/pass.rs:3383`
-- `crates/ui_core/src/paint/pass.rs:4538`
-- `crates/ui_core/src/paint/pass.rs:4574`
-- `crates/ui_core/src/paint/pass.rs:7901`
-- `crates/ui_core/src/paint/pass.rs:9322`
+- `crates/ui_core/src/paint/pass.rs:306`
+- `crates/ui_core/src/paint/pass.rs:329`
+- `crates/ui_core/src/paint/pass.rs:955`
+- `crates/ui_core/src/paint/pass.rs:957`
+- `crates/ui_core/src/paint/pass.rs:1393`
+- `crates/ui_core/src/paint/pass.rs:2577`
+- `crates/ui_core/src/paint/pass.rs:2642`
+- `crates/ui_core/src/paint/pass.rs:2995`
+- `crates/ui_core/src/paint/pass.rs:3121`
+- `crates/ui_core/src/paint/pass.rs:3235`
+- `crates/ui_core/src/paint/pass.rs:3376`
+- `crates/ui_core/src/paint/pass.rs:4531`
+- `crates/ui_core/src/paint/pass.rs:4567`
+- `crates/ui_core/src/paint/pass.rs:7894`
+- `crates/ui_core/src/paint/pass.rs:9315`
 - `crates/ui_core/src/paint/scene.rs:522`
 - `crates/ui_core/src/paint/style.rs:28`
 - `crates/ui_core/src/paint/style.rs:34`
@@ -755,14 +760,14 @@
 - `crates/ui_core/src/lib.rs:21`
 - `crates/ui_core/src/paint/instance.rs:413`
 - `crates/ui_core/src/paint/instance.rs:417`
-- `crates/ui_core/src/paint/pass.rs:280`
-- `crates/ui_core/src/paint/pass.rs:285`
-- `crates/ui_core/src/paint/pass.rs:289`
-- `crates/ui_core/src/paint/pass.rs:291`
-- `crates/ui_core/src/paint/pass.rs:293`
+- `crates/ui_core/src/paint/pass.rs:273`
+- `crates/ui_core/src/paint/pass.rs:278`
+- `crates/ui_core/src/paint/pass.rs:282`
+- `crates/ui_core/src/paint/pass.rs:284`
+- `crates/ui_core/src/paint/pass.rs:286`
+- `crates/ui_core/src/paint/pass.rs:288`
 - `crates/ui_core/src/paint/pass.rs:295`
-- `crates/ui_core/src/paint/pass.rs:302`
-- `crates/ui_core/src/paint/pass.rs:304`
+- `crates/ui_core/src/paint/pass.rs:297`
 - `crates/ui_core/src/perf_macros.rs:1`
 - `crates/ui_core/src/perf_macros.rs:8`
 - `crates/ui_core/src/perf_macros.rs:13`
@@ -1097,8 +1102,8 @@
 - `crates/ui_core/src/app.rs:2529`
 - `crates/ui_core/src/app.rs:2579`
 - `crates/ui_core/src/app/input.rs:106`
-- `crates/ui_core/src/node/tree.rs:2503`
-- `crates/ui_core/src/node/tree.rs:2508`
+- `crates/ui_core/src/node/tree.rs:2502`
+- `crates/ui_core/src/node/tree.rs:2507`
 
 ## 4. `cfg(feature = "hud")`
 
@@ -1158,7 +1163,7 @@
 - `crates/ui_core/src/app/frame.rs:406`
 - `crates/ui_core/src/app/window_set.rs:482`
 - `crates/ui_core/src/lib.rs:27`
-- `crates/ui_core/src/node/tree.rs:1401`
+- `crates/ui_core/src/node/tree.rs:1400`
 - `crates/ui_core/src/render/linux/renderer.rs:22`
 - `crates/ui_core/src/render/linux/renderer.rs:236`
 - `crates/ui_core/src/render/linux/renderer.rs:329`

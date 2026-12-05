@@ -231,7 +231,6 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
         extras: None,
     },
     inherit: crate::style::computed::FieldMask::empty(),
-    affects_layout: false,
 };
 
 std::thread_local! {

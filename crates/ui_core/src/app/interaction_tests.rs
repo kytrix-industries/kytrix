@@ -590,7 +590,10 @@ fn focus_ring_only_change_repaints_without_relayout() {
         let tree = app.window(window).expect("window").tree();
         let dirty = tree.get(node).expect("node").dirty();
         assert!(dirty.contains(DirtyFlags::BIND), "环来自 bind ⇒ BIND");
-        assert!(dirty.contains(DirtyFlags::PAINT), "环变化必须重画");
+        assert!(
+            !dirty.contains(DirtyFlags::PAINT),
+            "写阶段只登记 BIND，比较结果前不得标 PAINT"
+        );
         assert!(
             !dirty.contains(DirtyFlags::LAYOUT),
             "环不参与布局 ⇒ 不得标 LAYOUT"

@@ -635,36 +635,50 @@ fn write_only_reaches_the_owning_window() {
 
     assert!(app.write(&signal, 1));
 
-    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::PAINT));
+    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::BIND));
     assert!(
-        !flags(&app, window_b, node_b).contains(DirtyFlags::PAINT),
+        !flags(&app, window_b, node_b).contains(DirtyFlags::BIND),
         "不得命中另一个窗口的同号节点"
     );
 }
 
 #[test]
-fn write_marks_layout_when_patch_affects_layout() {
+fn write_marks_only_bind_and_the_comparison_marks_paint() {
+    use crate::paint::color::Color;
+
     let (_rt, mut app) = new_app();
-    let signal: Signal<u32> = app.signal(0);
+    let channel: Signal<u32> = app.signal(0);
     let window = app.create_window(WindowOptions::default());
     let node = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        affects_layout: true,
-        opacity: Some(*cx.read(&signal) as f32),
+        background: Some(Color::from_rgba8([*cx.read(&channel) as u8, 0, 0, 255])),
         ..StylePatch::default()
     });
     app.refresh_styles(window).expect("窗口存在");
     clear_dirty(&mut app, window);
 
-    assert!(app.write(&signal, 1));
+    assert!(app.write(&channel, 1));
+    let written = flags(&app, window, node);
+    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(
+        !written.contains(DirtyFlags::PAINT),
+        "写阶段不得直接标 PAINT（比较结果前不知道是否真的变了）"
+    );
+    assert!(!written.contains(DirtyFlags::LAYOUT));
+    assert!(!written.contains(DirtyFlags::A11Y));
+    assert!(
+        !root_flags(&app, window).contains(DirtyFlags::BIND),
+        "BIND 不得冒泡到祖先"
+    );
 
+    app.refresh_styles(window).expect("窗口存在");
+    let compared = flags(&app, window, node);
+    assert!(!compared.contains(DirtyFlags::BIND), "求值后 BIND 必须清空");
     assert!(
-        flags(&app, window, node).contains(DirtyFlags::LAYOUT),
-        "affects_layout → 标 LAYOUT 而非只标 PAINT"
+        compared.contains(DirtyFlags::PAINT),
+        "比较出结果变化后才标 PAINT"
     );
-    assert!(
-        root_flags(&app, window).contains(DirtyFlags::LAYOUT),
-        "必须冒泡"
-    );
+    assert!(!compared.contains(DirtyFlags::LAYOUT));
+    assert!(!compared.contains(DirtyFlags::A11Y));
 }
 
 #[test]
@@ -767,34 +781,71 @@ fn refresh_styles_is_idempotent() {
 }
 
 #[test]
-fn refresh_styles_escalates_layout_when_patch_affects_layout() {
+fn inherited_text_metric_change_relayouts_and_same_value_stays_idle() {
     let (_rt, mut app) = new_app();
-    let resized: Signal<bool> = app.signal(false);
+    let size: Signal<u32> = app.signal(14);
     let window = app.create_window(WindowOptions::default());
-    let node = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        affects_layout: *cx.read(&resized),
-        ..StylePatch::default()
-    });
+    let container = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        NodeBuilder::boxed()
+            .style(text_style(Some(400.0)))
+            .bind_style(move |cx: &mut ReadCtx<'_>| StylePatch {
+                text: crate::text::TextStylePatch::new(px(*cx.read(&size) as f32)),
+                ..StylePatch::default()
+            })
+            .build(w.tree_mut(), root)
+            .expect("挂载成功")
+    };
+    let label = {
+        let w = app.window_mut(window).expect("窗口存在");
+        NodeBuilder::text("WWWWWWWW", crate::text::TextStylePatch::default())
+            .build(w.tree_mut(), container)
+            .expect("挂载成功")
+    };
+    let first = app.frame(window).expect("窗口存在").expect("首帧成功");
+    assert!(matches!(first, FrameOutcome::Committed(_)));
+    let width_before = app
+        .window(window)
+        .expect("窗口存在")
+        .tree()
+        .get(label)
+        .expect("文本节点存在")
+        .layout()
+        .bounds
+        .size
+        .width;
 
-    let quiet = app.refresh_styles(window).expect("窗口存在");
-    assert_eq!(quiet.evaluated, 1);
-    assert!(quiet.layout_dirty, "新建节点本身带 LAYOUT");
-
-    clear_dirty(&mut app, window);
-    assert!(app.write(&resized, true));
-    let escalate = app.refresh_styles(window).expect("窗口存在");
-    assert!(escalate.layout_dirty, "false → true 必须升级");
-    assert!(flags(&app, window, node).contains(DirtyFlags::LAYOUT));
-    assert!(root_flags(&app, window).contains(DirtyFlags::LAYOUT));
-
-    clear_dirty(&mut app, window);
-    assert!(app.write(&resized, false));
-    let settle = app.refresh_styles(window).expect("窗口存在");
+    assert!(app.write(&size, 24));
+    let second = app.frame(window).expect("窗口存在").expect("帧成功");
     assert!(
-        settle.layout_dirty,
-        "true → false 也必须升级（旧值声明过尺寸会变）"
+        matches!(second, FrameOutcome::Committed(_)),
+        "继承字号变化必须重新测量并重排（实际 {second:?}）"
     );
-    assert!(flags(&app, window, node).contains(DirtyFlags::LAYOUT));
+    let width_after = app
+        .window(window)
+        .expect("窗口存在")
+        .tree()
+        .get(label)
+        .expect("文本节点存在")
+        .layout()
+        .bounds
+        .size
+        .width;
+    assert!(
+        width_after > width_before * 1.3,
+        "继承字号 14→24 必须增大文本测量宽度：{width_before} → {width_after}"
+    );
+
+    assert!(
+        app.update(&size, |value| *value = 24),
+        "update 没有等值短路"
+    );
+    let idle = app.frame(window).expect("窗口存在").expect("帧成功");
+    assert!(
+        matches!(idle, FrameOutcome::Idle),
+        "同值重算结果不得产生像素帧（实际 {idle:?}）"
+    );
 }
 
 #[test]
@@ -997,14 +1048,15 @@ fn write_isolates_sibling_nodes() {
         ..StylePatch::default()
     });
     app.refresh_styles(window).expect("窗口存在");
+    clear_dirty(&mut app, window);
     let before = flags(&app, window, node_b);
     let _ = app.take_wake_request();
 
     assert!(app.write(&signal_a, 1));
 
     assert!(
-        flags(&app, window, node_a).contains(DirtyFlags::PAINT),
-        "读者必须被标脏"
+        flags(&app, window, node_a).contains(DirtyFlags::BIND),
+        "读者必须被登记 BIND"
     );
     assert_eq!(
         flags(&app, window, node_b),
@@ -1360,8 +1412,8 @@ fn write_marks_across_windows() {
 
     assert!(app.write(&signal, 9));
 
-    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::PAINT));
-    assert!(flags(&app, window_b, node_b).contains(DirtyFlags::PAINT));
+    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::BIND));
+    assert!(flags(&app, window_b, node_b).contains(DirtyFlags::BIND));
     assert!(app.take_wake_request());
 }
 

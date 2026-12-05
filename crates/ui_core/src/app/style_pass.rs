@@ -144,9 +144,6 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
             tree.clear_bind(node);
             continue;
         }
-        let old_patch = tree
-            .get(node)
-            .map_or_else(|_| StylePatch::default(), |n| n.style_patch().clone());
         let compute = tree.take_bind_style(node);
         let bind_text = tree.take_bind_text(node);
         let bind_a11y = tree.take_bind_a11y(node);
@@ -214,17 +211,8 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         tree.set_deps(node, tracker.into_inner());
 
         if let Some(compute) = compute {
-            let layout_changed = patch.affects_layout || old_patch.affects_layout;
-            let a11y_changed =
-                patch.enabled != old_patch.enabled || patch.visible != old_patch.visible;
             tree.set_style_patch(node, patch);
             tree.put_bind_style(node, compute);
-            if layout_changed {
-                tree.mark_layout(node);
-            }
-            if a11y_changed {
-                tree.mark_subtree_a11y(node);
-            }
         }
         let mut text_changed_here = false;
         if let Some(bind) = bind_text {
@@ -316,22 +304,10 @@ pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
                     };
                     let a11y_only =
                         target.tree().has_a11y_bind(node) && !target.tree().has_visual_bind(node);
-                    let affects_layout = target
-                        .tree()
-                        .get(node)
-                        .is_ok_and(|n| n.style_patch().affects_layout);
-                    let alive = if a11y_only {
-                        let queued = target.a11y_note_binding(node);
-                        let marked = target.tree_mut().mark_a11y(node);
-                        queued || marked
-                    } else if affects_layout {
-                        target.tree_mut().mark_bind(node);
-                        target.tree_mut().mark_layout(node)
-                    } else {
-                        target.tree_mut().mark_bind(node);
-                        target.tree_mut().mark_paint(node)
-                    };
-                    if alive {
+                    if a11y_only {
+                        let _ = target.a11y_note_binding(node);
+                    }
+                    if target.tree_mut().mark_bind(node) {
                         marked += 1;
                     }
                 }

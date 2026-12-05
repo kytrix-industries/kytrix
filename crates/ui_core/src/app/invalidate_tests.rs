@@ -8,7 +8,7 @@ use crate::{
         style::{PaintSpec, Style, StylePatch},
         style_builder::StyleBuilder,
     },
-    window::{WindowId, WindowOptions},
+    window::{FrameOutcome, WindowId, WindowOptions},
 };
 
 fn setup() -> (tokio::runtime::Runtime, App, WindowId) {
@@ -695,5 +695,311 @@ fn a_position_only_move_of_a_baked_chunk_still_re_emits() {
     assert_eq!(
         record.stats.painted_chunks, 64,
         "带 Shadow 的 chunk 不在外提范围，仍必须逐 chunk 重发射（= 外提前的行为）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_same_value_update_yields_an_idle_frame_without_damage() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let color = app.signal(Color::from_rgba8([10, 20, 30, 255]));
+    let node = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(80.0),
+            px(40.0),
+        )))
+        .paint(paint())
+        .bind_style(move |cx| StylePatch {
+            background: Some(*cx.read(&color)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    let _ = app.take_wake_request();
+
+    assert!(
+        app.update(&color, |value| *value =
+            Color::from_rgba8([10, 20, 30, 255])),
+        "update 没有等值短路（必须进一次结果比较）"
+    );
+    let written = dirty(&app, window, node);
+    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(
+        !written.contains(DirtyFlags::PAINT),
+        "写阶段不得直接标 PAINT"
+    );
+
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Idle),
+        "同值重算结果必须得到空闲帧（实际 {outcome:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(!record.rendered, "空闲帧不得提交像素");
+    assert!(record.damage.is_empty(), "同值 update 不得产生 damage");
+    assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
+    assert!(record.dirty_nodes.is_empty(), "不得有节点进入重绘列表");
+    assert!(
+        !dirty(&app, window, node).contains(DirtyFlags::BIND),
+        "求值后 BIND 必须清空"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_color_change_damages_only_the_bound_node() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let left_rect = LogicalRect::new(px(10.0), px(10.0), px(80.0), px(60.0));
+    let right_rect = LogicalRect::new(px(220.0), px(10.0), px(80.0), px(60.0));
+    let left_color = app.signal(Color::from_rgba8([10, 20, 30, 255]));
+    let right_color = app.signal(Color::from_rgba8([10, 20, 30, 255]));
+    let left = NodeBuilder::boxed()
+        .style(positioned(left_rect))
+        .paint(paint())
+        .bind_style(move |cx| StylePatch {
+            background: Some(*cx.read(&left_color)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("left");
+    let right = NodeBuilder::boxed()
+        .style(positioned(right_rect))
+        .paint(paint())
+        .bind_style(move |cx| StylePatch {
+            background: Some(*cx.read(&right_color)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("right");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    let _ = app.take_wake_request();
+
+    assert!(app.write(&left_color, Color::from_rgba8([200, 40, 40, 255])));
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Committed(_)),
+        "颜色变化必须提交像素（实际 {outcome:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(!record.damage_full, "单节点颜色变化不得退化为整窗 damage");
+    assert_eq!(
+        record.dirty_nodes,
+        vec![left],
+        "只有变化节点的 chunk 被重建"
+    );
+    assert_eq!(record.stats.painted_chunks, 1, "只重建一个 chunk");
+    assert!(!record.damage.is_empty(), "颜色变化必须产生 damage");
+    for damage in &record.damage {
+        let (x0, y0, x1, y1) = (
+            damage.x0.value() as f32,
+            damage.y0.value() as f32,
+            damage.x1.value() as f32,
+            damage.y1.value() as f32,
+        );
+        assert!(
+            x0 >= left_rect.origin.x.value() - 1.0
+                && y0 >= left_rect.origin.y.value() - 1.0
+                && x1 <= left_rect.origin.x.value() + left_rect.size.width.value() + 1.0
+                && y1 <= left_rect.origin.y.value() + left_rect.size.height.value() + 1.0,
+            "damage 必须只覆盖变化节点（含 1px AA 外扩）：{damage:?}"
+        );
+        assert!(
+            x1 <= right_rect.origin.x.value() - 1.0
+                || x0 >= right_rect.origin.x.value() + right_rect.size.width.value() + 1.0,
+            "未变化兄弟节点不得进入 damage：{damage:?}"
+        );
+    }
+    let _ = right;
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_bound_text_change_relayouts_and_a_same_value_text_stays_idle() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let label = app.signal(smol_str::SmolStr::new_static("i"));
+    let node = NodeBuilder::text("i", crate::text::TextStylePatch::new(px(16.0)))
+        .bind_text(move |cx| cx.read(&label).clone())
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("text");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    let _ = app.take_wake_request();
+
+    assert!(
+        app.update(&label, |value| *value = smol_str::SmolStr::new_static("i")),
+        "update 没有等值短路（必须进一次结果比较）"
+    );
+    let written = dirty(&app, window, node);
+    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(
+        !written.contains(DirtyFlags::PAINT),
+        "写阶段不得直接标 PAINT"
+    );
+    let idle = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(idle, FrameOutcome::Idle),
+        "同值文本重算结果必须得到空闲帧（实际 {idle:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(record.damage.is_empty(), "同值文本 update 不得产生 damage");
+    assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
+
+    assert!(app.write(&label, smol_str::SmolStr::new_static("WWWWWWWWWW")));
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Committed(_)),
+        "文本内容变化必须提交像素（实际 {outcome:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(!record.damage_full, "文本变化不得退化为整窗 damage");
+    let layout = record.stats.layout.expect("文本测量变宽必须重排");
+    assert!(layout.laid_out > 0, "重排节点数必须 > 0：{layout:?}");
+    assert!(
+        record.dirty_nodes.contains(&node),
+        "文本节点 chunk 必须重建：{:?}",
+        record.dirty_nodes
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_same_value_opacity_update_produces_no_palette_damage() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let opacity = app.signal(0.5f32);
+    let node = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(80.0),
+            px(60.0),
+        )))
+        .paint(paint())
+        .bind_style(move |cx| StylePatch {
+            opacity: Some(*cx.read(&opacity)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    let _ = app.take_wake_request();
+    assert!(
+        !app.window(window).expect("window").tree().has_effect_work(),
+        "前置：首帧的 α=0.5 组已稳定"
+    );
+
+    assert!(
+        app.update(&opacity, |value| *value = 0.5f32),
+        "update 没有等值短路（必须进一次结果比较）"
+    );
+    let written = dirty(&app, window, node);
+    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(
+        !written.contains(DirtyFlags::PAINT),
+        "写阶段不得直接标 PAINT"
+    );
+    assert!(
+        !written.contains(DirtyFlags::EFFECT_FX),
+        "写阶段不得直接登记效果工作"
+    );
+
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Idle),
+        "同值 opacity 必须得到空闲帧（实际 {outcome:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(
+        record.damage.is_empty(),
+        "同值 opacity 不得产生调色板 damage"
+    );
+    assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
+    let tree = app.window(window).expect("window").tree();
+    assert!(!tree.has_effect_work(), "同值结果不得登记 EFFECT 工作");
+    assert!(!tree.has_paint_work(), "同值结果不得残留 PAINT 工作");
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_same_value_a11y_update_stays_idle_without_a11y_dirty() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let label = app.signal(smol_str::SmolStr::new_static("旧"));
+    let node = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(80.0),
+            px(30.0),
+        )))
+        .paint(paint())
+        .bind_a11y(move |cx| crate::a11y::A11yPatch {
+            label: Some(cx.read(&label).clone()),
+            ..crate::a11y::A11yPatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    let _ = app.take_wake_request();
+    assert_eq!(
+        app.window(window).expect("window").tree().a11y_dirty(),
+        0,
+        "前置：首帧 a11y 已交付并清零脏位"
+    );
+
+    assert!(
+        app.update(&label, |value| *value = smol_str::SmolStr::new_static("旧")),
+        "update 没有等值短路（必须进一次结果比较）"
+    );
+    let written = dirty(&app, window, node);
+    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(!written.contains(DirtyFlags::A11Y), "写阶段不得直接标 A11Y");
+
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Idle),
+        "同值 a11y 结果必须得到空闲帧（实际 {outcome:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(record.damage.is_empty(), "同值 a11y 不得产生 damage");
+    assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
+    assert_eq!(
+        app.window(window).expect("window").tree().a11y_dirty(),
+        0,
+        "同值 a11y 结果不得标 A11Y 脏位"
     );
 }

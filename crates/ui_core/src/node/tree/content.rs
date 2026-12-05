@@ -1889,6 +1889,10 @@ pub(crate) fn try_mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
     if current.alpha_local <= 0.0 {
         return false;
     }
+    let layer_bounds = current.channel.is_layer() && !current.target.is_none();
+    if !layer_bounds && current.content_bounds_local.is_empty() {
+        return false;
+    }
     let Some(next) = local_alpha(tree, node) else {
         return false;
     };
@@ -2027,18 +2031,27 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     let Some(target) = tree.arena.get(node) else {
         return false;
     };
-    let previous_override = super::style::SubtreeOverrideCounts::of(target.style_patch());
-    let previous_opacity = target.style_patch().opacity.map(f32::to_bits);
-    let previous_visible = crate::style::computed::visible_declaration(target.style_patch());
+    if *target.style_patch() == patch {
+        return true;
+    }
+    let previous = target.style_patch().clone();
+    let previous_override = super::style::SubtreeOverrideCounts::of(&previous);
+    let previous_opacity = previous.opacity.map(f32::to_bits);
+    let previous_visible = crate::style::computed::visible_declaration(&previous);
+    let previous_enabled = crate::style::computed::enabled_declaration(&previous);
+    let repaint = previous.background != patch.background
+        || previous.border != patch.border
+        || previous.focus_ring != patch.focus_ring;
     let value_mask = patch.value_declarations();
     let declares = !value_mask.is_empty() || !patch.inherit.is_empty();
     let inherited_changed = if declares || !tree.style_value_mask(node).is_empty() {
-        !patch.inherited_changed(target.style_patch()).is_empty()
+        !patch.inherited_changed(&previous).is_empty()
     } else {
         false
     };
     let next_opacity = patch.opacity.map(f32::to_bits);
     let next_visible = crate::style::computed::visible_declaration(&patch);
+    let next_enabled = crate::style::computed::enabled_declaration(&patch);
     if inherited_changed {
         super::style::note_write(tree, node);
     }
@@ -2048,6 +2061,12 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     }
     super::style::set_value_mask(tree, node, value_mask);
     super::style::note_override_declaration_change(tree, node, previous_override);
+    if repaint {
+        tree.mark_paint(node);
+    }
+    if previous_visible != next_visible || previous_enabled != next_enabled {
+        tree.mark_subtree_a11y(node);
+    }
     let opacity_changed = previous_opacity != next_opacity;
     let visibility_needs_repaint = previous_visible != next_visible && next_visible != Some(false);
     if opacity_changed || visibility_needs_repaint {

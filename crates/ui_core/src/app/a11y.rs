@@ -331,8 +331,18 @@ mod tests {
             "写 a11y 绑定后必须登记待重算（不得走像素通道）"
         );
         assert!(
-            app.window(window).expect("window").a11y_pending(),
-            "写 a11y 绑定后必须有待投递的 a11y 工作（限流只管投递时机，不管 patch 重算）"
+            app.window(window)
+                .expect("window")
+                .tree()
+                .get(label)
+                .expect("label")
+                .dirty()
+                .contains(crate::node::dirty::DirtyFlags::BIND),
+            "写只登记 BIND，A11Y 由求值后的结果比较决定"
+        );
+        assert!(
+            !app.window(window).expect("window").a11y_pending(),
+            "比较前不得直接产生 A11Y 工作（否则同值写也会标脏）"
         );
 
         let outcome = app.frame(window).expect("window").expect("a11y-only frame");

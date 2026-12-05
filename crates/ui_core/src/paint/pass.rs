@@ -149,14 +149,7 @@ impl PaintPass<'_> {
             upgrading: false,
         };
         let effect_work = self.effect_work;
-        let effect_updates = if mode.is_full() {
-            for node in effect_work.iter().copied() {
-                context.tree.clear_effect(node);
-            }
-            0
-        } else {
-            apply_effect_updates(&mut context, effect_work)
-        };
+        let effect_updates = apply_effect_updates(&mut context, effect_work);
         let created_before_upgrades = context.chunks_created;
         if mode.is_full() {
             let _ = context.tree.take_layer_upgrades();
@@ -12041,6 +12034,48 @@ mod tests {
                 .content_epoch,
             before,
             "α 跨 0 是结构变化 ⇒ content_epoch 递增"
+        );
+    }
+
+    #[test]
+    fn an_effect_without_bounds_falls_back_to_repaint_instead_of_a_palette_only_update() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 30.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("node");
+        layout_all(&mut h.tree);
+        fade(&mut h, node, 0.5);
+        let _ = h.paint();
+        let chain = h.tree.render_slots[node.index() as usize].chain;
+        let effect = h.tree.chains().chain_effect(chain);
+        assert!(
+            h.tree
+                .chains_mut()
+                .set_effect_content(effect, LogicalRect::default(), 0, 0),
+            "前置：把调色板效果的包围盒清空（效果路径无法产生 damage）"
+        );
+        h.tree.clear_all_dirty_for_test();
+
+        fade(&mut h, node, 0.25);
+
+        assert!(
+            !h.tree.has_effect_work(),
+            "空 bounds 不得走调色板快路径（否则只更新 α 却无 damage，帧退化为 Idle）"
+        );
+        assert!(
+            h.tree.has_paint_work(),
+            "必须落回重绘路径，重建 chunk 以消除旧 α 残留"
+        );
+        let report = h.paint_incremental_work();
+        assert!(report.rebuilt > 0, "重绘路径必须重建 chunk");
+        assert!(!h.tree.has_effect_work());
+        assert_eq!(
+            h.tree.chains().effect_alpha(effect).local,
+            0.25,
+            "重绘后调色板的 α 必须是新值（无旧 α 残留）"
         );
     }
 }

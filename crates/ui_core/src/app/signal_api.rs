@@ -277,8 +277,8 @@ mod tests {
         assert_eq!(len, Some(4), "Some(r) = 闭包返回值，且修改已就地生效");
         assert_eq!(*app.read(&signal), vec![1, 2, 3, 4]);
         assert!(
-            dirty(&app, window, node).contains(DirtyFlags::PAINT),
-            "update_with 必须沿依赖图失效"
+            dirty(&app, window, node).contains(DirtyFlags::BIND),
+            "update_with 必须沿依赖图登记 BIND"
         );
         assert!(app.take_wake_request(), "有节点被标脏 ⇒ 必须请求唤醒");
         assert_eq!(
@@ -295,7 +295,7 @@ mod tests {
         });
         assert_eq!(same, Some(4), "update_with 没有等值短路");
         assert!(
-            dirty(&app, window, node).contains(DirtyFlags::PAINT),
+            dirty(&app, window, node).contains(DirtyFlags::BIND),
             "等值也必须失效（无等值短路是 update 的公开语义）"
         );
     }
@@ -451,7 +451,7 @@ mod tests {
 
         assert!(!app.write(&stale, 99), "旧句柄的写是 no-op");
         assert!(
-            !dirty(&app, second, node).contains(DirtyFlags::PAINT),
+            !dirty(&app, second, node).contains(DirtyFlags::BIND),
             "旧句柄不得沿复用槽位的新依赖边失效任何读者"
         );
         assert!(!app.take_wake_request(), "不得请求帧（无僵尸唤醒）");
@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(*app.read(&fresh), 10, "新占用者的值未被改动");
 
         assert!(app.write(&fresh, 11), "新句柄照常失效");
-        assert!(dirty(&app, second, node).contains(DirtyFlags::PAINT));
+        assert!(dirty(&app, second, node).contains(DirtyFlags::BIND));
     }
 
     #[test]
@@ -490,8 +490,8 @@ mod tests {
         assert_eq!(seen.get(), 10, "闭包必须拿到旧值");
         assert_eq!(*app.read(&signal), 15);
         assert!(
-            dirty(&app, window, node).contains(DirtyFlags::PAINT),
-            "值变化必须沿依赖图失效"
+            dirty(&app, window, node).contains(DirtyFlags::BIND),
+            "值变化必须沿依赖图登记 BIND"
         );
 
         clear_dirty(&mut app, window);
@@ -501,7 +501,7 @@ mod tests {
             "等值 ⇒ false（与 `write` 的等值短路同义）"
         );
         assert!(
-            !dirty(&app, window, node).contains(DirtyFlags::PAINT),
+            !dirty(&app, window, node).contains(DirtyFlags::BIND),
             "等值短路不得失效"
         );
         assert!(!app.take_wake_request(), "等值短路不得请求唤醒");

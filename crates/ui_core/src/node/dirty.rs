@@ -211,6 +211,7 @@ mod tests {
             color::Color,
             style::{Clip, Style, StylePatch},
         },
+        text::TextStylePatch,
     };
 
     fn style_with(width: Dimension, height: Dimension) -> Style {
@@ -1171,5 +1172,144 @@ mod tests {
 
         tree.remove(first).expect("卸载成功");
         assert!(tree.order_matches_tree(), "卸载后的绘制序必须一致");
+    }
+
+    fn background_patch(color: Color) -> StylePatch {
+        StylePatch {
+            background: Some(color),
+            ..StylePatch::default()
+        }
+    }
+
+    #[test]
+    fn a_color_only_patch_marks_paint_without_layout_or_a11y() {
+        let mut tree = NodeTree::new();
+        let (_root, _container, children) = branch_tree(&mut tree);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(children[1], background_patch(Color::WHITE)));
+
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![children[1]],
+            "颜色变化只重建该节点的 chunk"
+        );
+        assert!(!tree.has_layout_work(), "颜色不影响布局");
+        assert!(tree.take_a11y().is_empty(), "颜色不影响语义树");
+    }
+
+    #[test]
+    fn an_equal_patch_is_not_rewritten_or_marked() {
+        let mut tree = NodeTree::new();
+        let (_root, _container, children) = branch_tree(&mut tree);
+        let target = children[1];
+        assert!(tree.set_style_patch(target, background_patch(Color::WHITE)));
+        tree.clear_all_dirty_for_test();
+
+        assert!(
+            tree.set_style_patch(target, background_patch(Color::WHITE)),
+            "等值写入仍视为成功应用"
+        );
+
+        assert!(tree.take_paint_work().is_empty(), "等值补丁不得标 PAINT");
+        assert!(!tree.has_layout_work(), "等值补丁不得标 LAYOUT");
+        assert!(tree.take_a11y().is_empty(), "等值补丁不得标 A11Y");
+    }
+
+    #[test]
+    fn a_visibility_patch_marks_subtree_paint_and_a11y() {
+        let mut tree = NodeTree::new();
+        let (_root, container, _children) = branch_tree(&mut tree);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![container],
+            "隐藏只需容器自身重画（子树 chunk 由 paint 惰性清除）"
+        );
+        assert!(!tree.has_layout_work(), "可见性不影响布局");
+        assert_eq!(
+            tree.take_a11y(),
+            ids,
+            "可见性变化必须把整棵子树的语义节点标脏"
+        );
+    }
+
+    #[test]
+    fn an_enabled_patch_marks_a11y_without_paint() {
+        let mut tree = NodeTree::new();
+        let (_root, container, _children) = branch_tree(&mut tree);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                enabled: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+
+        assert!(tree.take_paint_work().is_empty(), "enabled 不影响像素");
+        assert!(!tree.has_layout_work(), "enabled 不影响布局");
+        assert_eq!(
+            tree.take_a11y(),
+            ids,
+            "enabled 变化必须把整棵子树的语义节点标脏"
+        );
+    }
+
+    #[test]
+    fn a_text_metric_patch_marks_text_consumers_after_computed_comparison() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let container = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(&mut tree, root)
+            .expect("容器挂载成功");
+        let text = NodeBuilder::text("abc", TextStylePatch::new(px(14.0)))
+            .build(&mut tree, container)
+            .expect("文本挂载成功");
+        let _ = tree.resolve_styles();
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                text: TextStylePatch::new(px(20.0)),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(
+            !dirty(&tree, container).contains(DirtyFlags::PAINT),
+            "声明继承字号不直接重绘声明节点（等 computed 比较）"
+        );
+
+        let stats = tree.resolve_styles();
+        assert!(stats.text_marked > 0, "computed 比较必须标文本消费者");
+        assert!(tree.text_dirty_len() > 0, "文本消费者必须重新整形");
+        assert!(tree.text_layout_dirty_len() > 0, "文本消费者必须重新排版");
+        assert!(
+            dirty(&tree, text).contains(DirtyFlags::PAINT),
+            "字形颜色/度量变化必须重画文本节点"
+        );
+        assert_eq!(
+            tree.take_a11y(),
+            vec![text],
+            "文本度量变化只标实际消费该样式的文本节点"
+        );
+        assert!(
+            !tree.has_layout_work(),
+            "布局等文本重新测量出宽度变化后再标（set_text_shaped 精确比较）"
+        );
     }
 }
