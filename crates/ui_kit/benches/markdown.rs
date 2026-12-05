@@ -430,12 +430,11 @@ fn bench_frame_after_mount(c: &mut Criterion) {
     let allocations = allocation_report(baseline);
     let metrics = Metrics::collect(&fixture.app, reporter.root(), RELEASE_EN, allocations);
     eprintln!(
-        "frame_after_mount: source_bytes={} shaped={} laid={} primitives={} instances={} {metrics}",
+        "frame_after_mount: source_bytes={} shaped={} laid={} primitives={} {metrics}",
         RELEASE_EN.len(),
         stats.text.map_or(0, |report| report.shaped),
         stats.text_layout.map_or(0, |report| report.laid),
-        stats.primitives,
-        stats.instances
+        stats.primitives
     );
     reporter.release(fixture.app.app_mut());
     c.bench_function("frame_after_mount", |b| {

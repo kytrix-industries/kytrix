@@ -2,7 +2,7 @@ use smallvec::SmallVec;
 
 use super::Window;
 #[cfg(feature = "test-support")]
-use crate::test_support::record::{DeltaRecord, PaintLog};
+use crate::test_support::record::PaintLog;
 use crate::{
     error::EngineError,
     focus::visible::FocusPaint,
@@ -58,21 +58,7 @@ pub(crate) fn paint_frame(
             unresolved_canvas_text: 0,
             skipped_inline_images: smallvec::SmallVec::new(),
             #[cfg(feature = "test-support")]
-            instances: 0,
-            #[cfg(feature = "test-support")]
-            encoded_chunks: 0,
-            #[cfg(feature = "test-support")]
-            reused_segments: 0,
-            #[cfg(feature = "test-support")]
-            uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
-            geometry_encoded_chunks: 0,
-            #[cfg(feature = "test-support")]
-            geometry_uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
             log: crate::test_support::record::PaintLog::default(),
-            #[cfg(feature = "test-support")]
-            delta: DeltaRecord::default(),
         });
     }
     let force_full = window.tree.take_force_full_paint();
@@ -107,21 +93,7 @@ pub(crate) fn paint_frame(
                 unresolved_canvas_text: 0,
                 skipped_inline_images: smallvec::SmallVec::new(),
                 #[cfg(feature = "test-support")]
-                instances: 0,
-                #[cfg(feature = "test-support")]
-                encoded_chunks: 0,
-                #[cfg(feature = "test-support")]
-                reused_segments: 0,
-                #[cfg(feature = "test-support")]
-                uploaded_bytes: 0,
-                #[cfg(feature = "test-support")]
-                geometry_encoded_chunks: 0,
-                #[cfg(feature = "test-support")]
-                geometry_uploaded_bytes: 0,
-                #[cfg(feature = "test-support")]
                 log: crate::test_support::record::PaintLog::default(),
-                #[cfg(feature = "test-support")]
-                delta: DeltaRecord::default(),
             }
         }
         None => {
@@ -742,7 +714,6 @@ mod tests {
                 style::{Clip, PaintSpec, Style, StylePatch},
                 style_builder::StyleBuilder,
             },
-            test_support::record::DeltaRecord,
             window::{FrameOutcome, WindowId},
         };
 
@@ -924,7 +895,6 @@ mod tests {
             scroll: Vec<crate::render::delta::ScrollSlotPaint>,
             damage: Vec<DeviceRect>,
             damage_full: bool,
-            delta: DeltaRecord,
         }
 
         fn dfs_indices(tree: &crate::node::tree::NodeTree) -> ahash::HashMap<NodeId, usize> {
@@ -983,7 +953,6 @@ mod tests {
                 scroll: window.scroll_slots().to_vec(),
                 damage: record.damage.clone(),
                 damage_full: record.damage_full,
-                delta: record.delta,
             }
         }
 

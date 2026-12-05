@@ -80,21 +80,7 @@ pub(crate) struct PaintReport {
     pub unresolved_canvas_text: usize,
     pub skipped_inline_images: SmallVec<[u64; 4]>,
     #[cfg(feature = "test-support")]
-    pub instances: usize,
-    #[cfg(feature = "test-support")]
-    pub encoded_chunks: usize,
-    #[cfg(feature = "test-support")]
-    pub reused_segments: usize,
-    #[cfg(feature = "test-support")]
-    pub uploaded_bytes: usize,
-    #[cfg(feature = "test-support")]
-    pub geometry_encoded_chunks: usize,
-    #[cfg(feature = "test-support")]
-    pub geometry_uploaded_bytes: usize,
-    #[cfg(feature = "test-support")]
     pub log: PaintLog,
-    #[cfg(feature = "test-support")]
-    pub delta: crate::test_support::record::DeltaRecord,
 }
 
 impl PaintPass<'_> {
@@ -325,21 +311,7 @@ impl PaintPass<'_> {
             unresolved_canvas_text: context.unresolved_canvas_text,
             skipped_inline_images: context.skipped_inline_images,
             #[cfg(feature = "test-support")]
-            instances: 0,
-            #[cfg(feature = "test-support")]
-            encoded_chunks: 0,
-            #[cfg(feature = "test-support")]
-            reused_segments: 0,
-            #[cfg(feature = "test-support")]
-            uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
-            geometry_encoded_chunks: 0,
-            #[cfg(feature = "test-support")]
-            geometry_uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
             log: context.log,
-            #[cfg(feature = "test-support")]
-            delta: crate::test_support::record::DeltaRecord::default(),
         })
     }
 }
@@ -6005,7 +5977,7 @@ mod tests {
             .expect("注册三角形几何")
     }
 
-    fn encoded_geometry_op_bounds(harness: &Harness) -> Vec<(GeometryId, DeviceRect)> {
+    fn geometry_op_bounds(harness: &Harness) -> Vec<(GeometryId, DeviceRect)> {
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(
@@ -6066,7 +6038,7 @@ mod tests {
 
         let _ = h.paint();
         let bounds: ahash::HashMap<GeometryId, DeviceRect> =
-            encoded_geometry_op_bounds(&h).into_iter().collect();
+            geometry_op_bounds(&h).into_iter().collect();
         let check = |id: GeometryId, expected: (i32, i32, i32, i32), label: &str| {
             let rect = bounds
                 .get(&id)

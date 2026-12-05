@@ -1035,8 +1035,6 @@ mod expand_perf {
 
     fn frame_stats(request: &crate::render::frame::FrameRequest) -> ExpandStats {
         ExpandStats {
-            encoded_chunks: 0,
-            encoded_geometry_chunks: 0,
             instance_count: request.payload.instance_count(),
             drawn_instances: request.payload.drawn_instances(),
             drawn_runs: request.payload.drawn_runs(),

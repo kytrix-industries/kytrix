@@ -13,15 +13,6 @@ use crate::{
     window::FrameIndex,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeltaRecord {
-    pub full: bool,
-    pub order_some: bool,
-    pub chunks: usize,
-    pub removed: usize,
-    pub scroll: usize,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameRecord {
     pub frame_index: FrameIndex,
@@ -30,7 +21,6 @@ pub struct FrameRecord {
     pub stats: FrameStats,
     pub damage: Vec<DeviceRect>,
     pub damage_full: bool,
-    pub delta: DeltaRecord,
     pub dirty_nodes: Vec<NodeId>,
     pub scanned_nodes: usize,
     pub repainted: bool,
@@ -46,7 +36,6 @@ pub struct RenderedFrame {
     pub quads: Vec<QuadRecord>,
     pub primitives: Vec<PrimitiveRecord>,
     pub canvases: Vec<CanvasRecord>,
-    pub reused_chunks: Vec<ChunkId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,15 +103,7 @@ pub struct FrameStats {
     pub text_layout: Option<crate::text::TextLayoutReport>,
     pub layout: Option<crate::layout::LayoutReport>,
     pub painted_chunks: usize,
-    pub reused_chunks: usize,
     pub primitives: usize,
-    pub instances: usize,
-    pub encoded_chunks: usize,
-    pub reused_segments: usize,
-    pub uploaded_bytes: usize,
-    pub geometry_encoded_chunks: usize,
-    pub geometry_uploaded_bytes: usize,
-    pub scroll_offset_frames: usize,
     pub popup_settle_rounds: usize,
     pub popup_unsettled: bool,
     pub popup_opening: bool,
@@ -142,7 +123,6 @@ impl FrameRecord {
             stats,
             damage: Vec::new(),
             damage_full: false,
-            delta: DeltaRecord::default(),
             dirty_nodes: Vec::new(),
             scanned_nodes: 0,
             repainted: false,
@@ -180,12 +160,9 @@ pub(crate) fn capture(
             stack.extend(tree.children_ids(node).rev());
         }
     }
-    let mut reused_chunks = Vec::new();
     let mut dirty_nodes = Vec::new();
     for entry in &report.log.chunks {
-        if entry.outcome == ChunkOutcome::Reused {
-            reused_chunks.push(entry.chunk);
-        } else {
+        if entry.outcome != ChunkOutcome::Reused {
             dirty_nodes.push(entry.node);
         }
     }
@@ -238,12 +215,10 @@ pub(crate) fn capture(
             quads,
             primitives,
             canvases,
-            reused_chunks,
         }),
         stats,
         damage,
         damage_full: report.damage.full,
-        delta: report.delta,
         dirty_nodes,
         scanned_nodes,
         repainted: true,

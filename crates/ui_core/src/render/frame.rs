@@ -251,8 +251,6 @@ impl FramePayload {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg(all(test, feature = "perf-probe"))]
 pub(crate) struct ExpandStats {
-    pub encoded_chunks: usize,
-    pub encoded_geometry_chunks: usize,
     pub instance_count: u32,
     pub drawn_instances: u32,
     pub drawn_runs: u32,
