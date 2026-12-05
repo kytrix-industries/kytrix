@@ -289,6 +289,8 @@ pub struct Window {
     pending_delta: Option<SceneDelta>,
     pending_payload: Option<crate::render::compose::ComposedFrame>,
     pending_publish: Option<crate::window::frame::PublishDecision>,
+    #[cfg(test)]
+    pending_scene: Option<std::sync::Arc<crate::paint::scene::Scene>>,
     motion: Option<std::sync::Arc<crate::render::motion::MotionTable>>,
     motion_scale: f32,
     delta_builder: crate::render::delta::DeltaBuilder,
@@ -397,6 +399,8 @@ impl Window {
             pending_delta: None,
             pending_payload: None,
             pending_publish: None,
+            #[cfg(test)]
+            pending_scene: None,
             motion: None,
             motion_scale: 1.0,
             delta_builder: crate::render::delta::DeltaBuilder::new(),
@@ -953,6 +957,11 @@ impl Window {
     #[must_use]
     pub fn scene(&self) -> &ChunkStore {
         paint::scene(self)
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn pending_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
+        self.pending_scene.as_ref()
     }
     #[cfg(all(windows, test, feature = "test-support"))]
     #[must_use]

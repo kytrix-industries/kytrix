@@ -276,6 +276,45 @@ pub(crate) fn paint_frame(
         report = annotate_report(report, composed.stats);
         window.pending_payload = Some(composed);
     }
+    #[cfg(test)]
+    {
+        let content_changed = full_paint
+            || !delta.chunks.is_empty()
+            || !delta.removed.is_empty()
+            || delta.order.is_some()
+            || delta.palette.is_some();
+        let scene = crate::paint::scene::SceneBuilder {
+            chunks: &window.tree.chunks,
+            geometry,
+            scroll: &window.scroll_slots,
+            previous: window.pending_scene.as_deref(),
+            palette: delta
+                .palette
+                .as_ref()
+                .map(|update| std::sync::Arc::clone(&update.values)),
+            layers: delta.layers.clone(),
+            motion: delta.motion.clone(),
+            scroll_slides: delta.scroll_slides.clone(),
+            thumbs: delta.scroll_thumbs.clone(),
+            damage: crate::paint::scene::DamagePlan::from_summary(
+                report.damage.full,
+                window.damage.rects(),
+            ),
+            image_layers: delta.image_layers,
+            content_changed,
+            meta: crate::paint::scene::SceneMeta {
+                window: window.id,
+                index: crate::window::FrameIndex::at_least_one(
+                    window.frame_index().get().saturating_add(1),
+                ),
+                surface: window.surface,
+                scale,
+                published_at: std::time::Instant::now(),
+            },
+        }
+        .build();
+        window.pending_scene = Some(std::sync::Arc::new(scene));
+    }
     window.pending_delta = Some(delta);
     #[cfg(feature = "hud")]
     {
@@ -1585,6 +1624,440 @@ mod tests {
                 "门禁 paint_scanned ≤ 2×dirty_chunks（dirty = 1）"
             );
             assert_eq!(profile.paint_emitted, Some(1), "只重发射容器 chunk");
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    mod scene_snapshot {
+        use std::sync::Arc;
+
+        use super::*;
+        use crate::{
+            interaction::ScrollConfig,
+            math::LogicalPoint,
+            paint::{
+                canvas::Canvas,
+                color::Color,
+                primitive::{Primitive, Quad, QuadPaint},
+                scene::CHUNK_FLAG_SCREEN_BAKED,
+                style::{Clip, Style},
+                style_builder::StyleBuilder,
+            },
+            popup::{Anchor, PlacementSpec, PopupAnimation, PopupSpec},
+            test_support::app::TestApp,
+        };
+
+        fn white() -> PaintSpec {
+            PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            }
+        }
+
+        fn scroll_style(bounds: LogicalRect) -> Style {
+            let mut style = StyleBuilder::new()
+                .absolute()
+                .left(bounds.origin.x)
+                .top(bounds.origin.y)
+                .size(bounds.size.width, bounds.size.height)
+                .build();
+            style.clip = Clip::Bounds;
+            style
+        }
+
+        fn tile(rect: LogicalRect) -> NodeBuilder {
+            NodeBuilder::boxed().layout_override(rect).paint(white())
+        }
+
+        fn scene_of(app: &TestApp) -> &Arc<crate::paint::scene::Scene> {
+            app.pending_scene().expect("paint 帧必须构建 Scene")
+        }
+
+        fn assert_scene_mirrors_store(app: &TestApp) {
+            let window = app
+                .app()
+                .window(app.window_id())
+                .expect("TestApp 的窗口必须存在");
+            let scene = scene_of(app);
+            let store = window.scene();
+            assert_eq!(scene.order(), store.order(), "order 必须与 ChunkStore 一致");
+            assert_eq!(scene.chunks().len(), store.slot_count());
+            for id in store.order() {
+                let chunk = store.get(*id).expect("order 中的 chunk 必须存活");
+                let snapshot = scene.chunk(*id).expect("快照必须包含该 chunk");
+                assert!(
+                    Arc::ptr_eq(&snapshot.payload, &chunk.payload),
+                    "payload 必须零拷贝复用 ChunkStore 的 Arc"
+                );
+                assert_eq!(snapshot.batch, chunk.batch);
+                assert_eq!(snapshot.chain, chunk.chain);
+                assert_eq!(snapshot.effect, store.chunk_effect(*id));
+                assert_eq!(snapshot.scroll, chunk.scroll);
+                assert_eq!(snapshot.translate, chunk.translate);
+                assert_eq!(snapshot.canvas_generation, chunk.canvas_generation);
+                assert_eq!(snapshot.bake, chunk.bake);
+                assert_eq!(snapshot.bounds_local, chunk.bounds_local);
+                assert_eq!(snapshot.painted_bounds_local, chunk.painted_bounds_local);
+                assert_eq!(snapshot.baked_alpha.to_bits(), chunk.baked_alpha.to_bits());
+                assert_eq!(snapshot.flags, chunk.flags);
+                assert_eq!(snapshot.next, chunk.next);
+                assert_eq!(snapshot.geometry_chunk, store.chunk_geometry(*id));
+            }
+        }
+
+        #[test]
+        fn the_pending_scene_mirrors_the_store_and_advances_only_with_content() {
+            let mut app = TestApp::new();
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                for index in 0..6u32 {
+                    tile(LogicalRect::new(
+                        px(index as f32 * 24.0),
+                        px(index as f32 * 18.0),
+                        px(20.0),
+                        px(16.0),
+                    ))
+                    .build(tree, root)
+                    .expect("tile");
+                }
+            }
+            app.drain().expect("首帧");
+            assert_scene_mirrors_store(&app);
+            let first = Arc::clone(scene_of(&app));
+            assert_eq!(first.content_epoch(), 1);
+            assert!(
+                first
+                    .chunks()
+                    .iter()
+                    .any(|chunk| chunk.bake != LogicalPoint::ZERO)
+            );
+
+            app.drain().expect("空闲帧");
+            let idle = Arc::clone(scene_of(&app));
+            assert!(Arc::ptr_eq(&first, &idle), "无重绘帧不得重建 Scene");
+            assert_eq!(idle.content_epoch(), 1);
+
+            {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                let target = tree.child_at(root, 0).expect("第一个 tile");
+                tree.set_style_patch_for_test(
+                    target,
+                    StylePatch {
+                        background: Some(Color::from_rgba8([200, 10, 10, 255])),
+                        ..StylePatch::default()
+                    },
+                );
+                tree.mark_paint(target);
+            }
+            app.drain().expect("内容帧");
+            assert_scene_mirrors_store(&app);
+            let changed = Arc::clone(scene_of(&app));
+            assert!(!Arc::ptr_eq(&first, &changed), "内容变化必须产出新 Scene");
+            assert_eq!(changed.content_epoch(), 2);
+            {
+                let record = app.frame_record();
+                assert!(record.rendered, "内容帧必须提交");
+                assert_eq!(
+                    changed.damage().is_full(),
+                    record.damage_full,
+                    "Scene.damage.full 必须与公开帧的 damage 摘要一致（publish plan 输入）"
+                );
+                assert_eq!(
+                    changed.damage().rects(),
+                    record.damage.as_slice(),
+                    "Scene.damage.rects 必须与公开帧的 damage 一致（publish plan 输入）"
+                );
+            }
+
+            {
+                let window_state = app.app_mut().window_mut(window).expect("窗口");
+                window_state.tree_mut().chains_mut().alloc_effect(
+                    crate::render::chain::EffectNode::new(
+                        crate::render::chain::EffectId::NONE,
+                        0.5,
+                        0,
+                    ),
+                );
+                window_state.request_damage(LogicalRect::new(px(0.0), px(0.0), px(1.0), px(1.0)));
+            }
+            app.drain().expect("palette 帧");
+            assert_scene_mirrors_store(&app);
+            let palette_frame = Arc::clone(scene_of(&app));
+            assert!(
+                !Arc::ptr_eq(&changed, &palette_frame),
+                "palette 帧必须产出新 Scene"
+            );
+            assert_eq!(
+                palette_frame.content_epoch(),
+                changed.content_epoch() + 1,
+                "palette 结构变化必须递增 content_epoch"
+            );
+            {
+                let record = app.frame_record();
+                assert!(
+                    record.delta.chunks == 0
+                        && !record.delta.order_some
+                        && record.delta.scroll == 0
+                        && !record.delta.full,
+                    "palette-only 帧不得携带 chunk/order/scroll/full 变化：{:?}",
+                    record.delta
+                );
+            }
+        }
+
+        #[test]
+        fn a_scroll_only_frame_keeps_the_content_epoch() {
+            let mut app = TestApp::new();
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            let container = {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                let container = NodeBuilder::boxed()
+                    .style(scroll_style(LogicalRect::new(
+                        px(0.0),
+                        px(0.0),
+                        px(240.0),
+                        px(120.0),
+                    )))
+                    .paint(white())
+                    .build(tree, root)
+                    .expect("滚动容器");
+                for row in 0..10u32 {
+                    tile(LogicalRect::new(
+                        px(0.0),
+                        px(row as f32 * 20.0),
+                        px(220.0),
+                        px(18.0),
+                    ))
+                    .build(tree, container)
+                    .expect("滚动行");
+                }
+                container
+            };
+            let scroll = app
+                .app_mut()
+                .make_scroll(window, container, ScrollConfig::default())
+                .expect("滚动");
+            app.app_mut()
+                .set_scroll_content(&scroll, LogicalSize::new(px(220.0), px(200.0)))
+                .expect("滚动内容");
+            app.drain().expect("首帧");
+            assert_scene_mirrors_store(&app);
+            let before = Arc::clone(scene_of(&app));
+
+            app.app_mut()
+                .scroll_to(&scroll, LogicalPoint::new(px(0.0), px(24.0)))
+                .expect("滚动");
+            app.drain().expect("滚动帧");
+            assert_scene_mirrors_store(&app);
+            let after = Arc::clone(scene_of(&app));
+            assert!(
+                !Arc::ptr_eq(&before, &after),
+                "滚动帧必须产出新 Scene（滚动快照变化）"
+            );
+            assert_ne!(before.scroll(), after.scroll(), "滚动快照必须变化");
+            assert_eq!(
+                after.content_epoch(),
+                before.content_epoch(),
+                "纯滚动帧不得递增 content_epoch"
+            );
+            let record = app.frame_record();
+            assert!(record.rendered, "滚动帧必须提交");
+            assert!(
+                record.delta.scroll > 0,
+                "滚动帧必须发布滚动快照：{:?}",
+                record.delta
+            );
+            assert!(
+                record.delta.chunks == 0 && !record.delta.order_some && !record.delta.full,
+                "纯滚动帧不得携带 chunk/order/full 内容变化：{:?}",
+                record.delta
+            );
+        }
+
+        #[test]
+        fn nested_scroll_canvas_and_popup_keep_bake_in_the_scene_snapshot() {
+            let mut app = TestApp::new();
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            let (outer, inner, canvas_node, anchor) = {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                let outer = NodeBuilder::boxed()
+                    .style(scroll_style(LogicalRect::new(
+                        px(0.0),
+                        px(0.0),
+                        px(280.0),
+                        px(140.0),
+                    )))
+                    .paint(white())
+                    .build(tree, root)
+                    .expect("外滚动容器");
+                let inner = NodeBuilder::boxed()
+                    .style(scroll_style(LogicalRect::new(
+                        px(8.0),
+                        px(8.0),
+                        px(200.0),
+                        px(100.0),
+                    )))
+                    .paint(white())
+                    .build(tree, outer)
+                    .expect("内滚动容器");
+                for row in 0..8u32 {
+                    tile(LogicalRect::new(
+                        px(2.0),
+                        px(row as f32 * 22.0),
+                        px(180.0),
+                        px(18.0),
+                    ))
+                    .build(tree, inner)
+                    .expect("滚动行");
+                }
+                let mut canvas =
+                    Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(90.0)));
+                canvas.push_quad(Quad {
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0)),
+                    corner_radius: [px(0.0); 4],
+                    paint: QuadPaint::Solid {
+                        fill: Color::WHITE,
+                        border: None,
+                    },
+                });
+                let canvas_node = NodeBuilder::canvas(canvas)
+                    .layout_override(LogicalRect::new(px(6.0), px(60.0), px(120.0), px(90.0)))
+                    .build(tree, inner)
+                    .expect("画布");
+                let anchor = tile(LogicalRect::new(px(320.0), px(24.0), px(80.0), px(24.0)))
+                    .build(tree, root)
+                    .expect("popup 锚点");
+                (outer, inner, canvas_node, anchor)
+            };
+            let outer_scroll = app
+                .app_mut()
+                .make_scroll(window, outer, ScrollConfig::default())
+                .expect("外滚动");
+            app.app_mut()
+                .set_scroll_content(&outer_scroll, LogicalSize::new(px(280.0), px(600.0)))
+                .expect("外滚动内容");
+            let inner_scroll = app
+                .app_mut()
+                .make_scroll(window, inner, ScrollConfig::default())
+                .expect("内滚动");
+            app.app_mut()
+                .set_scroll_content(&inner_scroll, LogicalSize::new(px(200.0), px(500.0)))
+                .expect("内滚动内容");
+
+            app.drain().expect("首帧");
+            assert_scene_mirrors_store(&app);
+            let baked = scene_of(&app)
+                .chunks()
+                .iter()
+                .filter(|chunk| chunk.bake != LogicalPoint::ZERO)
+                .count();
+            assert!(
+                baked > 0,
+                "嵌套滚动/偏移节点必须产生非零 bake，否则 B5 回归没有覆盖面"
+            );
+            let canvas_chunk = app
+                .app()
+                .window(window)
+                .expect("窗口")
+                .tree()
+                .chunk_of(canvas_node)
+                .expect("画布 chunk");
+            let canvas_snapshot = scene_of(&app).chunk(canvas_chunk).expect("画布快照");
+            assert_eq!(
+                canvas_snapshot.bake,
+                app.app()
+                    .window(window)
+                    .expect("窗口")
+                    .scene()
+                    .chunk_bake(canvas_chunk)
+            );
+            assert_ne!(
+                canvas_snapshot.flags & CHUNK_FLAG_SCREEN_BAKED,
+                0,
+                "裁剪 canvas 必须保留 screen-baked 标记"
+            );
+
+            app.app_mut()
+                .scroll_to(&inner_scroll, LogicalPoint::new(px(0.0), px(37.0)))
+                .expect("内滚动");
+            app.drain().expect("内滚动帧");
+            assert_scene_mirrors_store(&app);
+
+            app.app_mut()
+                .scroll_to(&outer_scroll, LogicalPoint::new(px(0.0), px(53.0)))
+                .expect("外滚动");
+            app.drain().expect("外滚动帧");
+            assert_scene_mirrors_store(&app);
+
+            let chunks_before_popup = scene_of(&app).chunks().len();
+            let mut spec = PopupSpec::new(Anchor::Node { node: anchor }, PlacementSpec::default());
+            spec.animation = PopupAnimation::None;
+            let mut popup_child = None;
+            app.app_mut()
+                .open_popup(
+                    window,
+                    spec,
+                    |app, window, content| {
+                        let child =
+                            tile(LogicalRect::new(px(4.0), px(6.0), px(160.0), px(80.0)))
+                                .build(app.window_mut(window).expect("窗口").tree_mut(), content)?;
+                        popup_child = Some(child);
+                        Ok(())
+                    },
+                    None,
+                )
+                .expect("打开 popup");
+            for _ in 0..4 {
+                app.drain().expect("popup 帧");
+            }
+            assert_scene_mirrors_store(&app);
+            let popup_child = popup_child.expect("popup 内容闭包必须创建节点");
+            assert!(
+                scene_of(&app).chunks().len() > chunks_before_popup,
+                "popup 内容必须进入 Scene 快照"
+            );
+            let popup_chunk = app
+                .app()
+                .window(window)
+                .expect("窗口")
+                .tree()
+                .chunk_of(popup_child)
+                .expect("popup 内容节点必须分配 chunk");
+            let scene = scene_of(&app);
+            assert!(
+                scene.order().contains(&popup_chunk),
+                "popup 节点的 chunk 必须进入 Scene 绘制序"
+            );
+            let popup_snapshot = scene
+                .chunk(popup_chunk)
+                .expect("popup 节点的 chunk 必须在 Scene 快照中");
+            assert!(
+                !popup_snapshot.payload.is_empty(),
+                "popup chunk 必须携带图元，而不是只有槽位增长"
+            );
+            assert_ne!(
+                popup_snapshot.bake,
+                LogicalPoint::ZERO,
+                "popup 偏移必须体现在 Scene 快照的 bake 中（B5 语义）"
+            );
+            assert!(
+                scene_of(&app)
+                    .chunks()
+                    .iter()
+                    .any(|chunk| chunk.bake != LogicalPoint::ZERO),
+                "popup 帧仍必须保留非零 bake"
+            );
+            assert!(
+                scene_of(&app).chunks().iter().any(|chunk| chunk
+                    .payload
+                    .iter()
+                    .any(|primitive| matches!(primitive, Primitive::Canvas(_)))),
+                "Scene 快照必须包含 canvas 图元"
+            );
         }
     }
 }

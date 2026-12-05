@@ -720,6 +720,383 @@ impl ChunkStore {
 }
 
 #[cfg(test)]
+use std::time::Instant;
+
+#[cfg(test)]
+use crate::{
+    math::{DevicePixelRatio, DeviceRect},
+    paint::{geometry::GeometrySnapshot, geometry_store::GeometryStore, instance::GeometryLookup},
+    render::{
+        chain::Palettes,
+        delta::ScrollSlotPaint,
+        delta::ScrollThumbOverlay,
+        layer::LayerOp,
+        motion::{MotionTable, ScrollSlide},
+    },
+    window::{FrameIndex, WindowId},
+};
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChunkSnapshot {
+    pub payload: Arc<[Primitive]>,
+    pub batch: BatchKey,
+    pub chain: ChainId,
+    pub effect: u32,
+    pub scroll: u32,
+    pub translate: u32,
+    pub canvas_generation: u32,
+    pub bake: LogicalPoint,
+    pub bounds_local: LogicalRect,
+    pub painted_bounds_local: LogicalRect,
+    pub baked_alpha: f32,
+    pub flags: u32,
+    pub next: ChunkId,
+    pub geometry_chunk: Option<(GeometryId, u32)>,
+}
+
+#[cfg(test)]
+impl Default for ChunkSnapshot {
+    fn default() -> Self {
+        Self {
+            payload: Arc::from([]),
+            batch: BatchKey::default(),
+            chain: ChainId::NONE,
+            effect: CHUNK_EFFECT_NONE,
+            scroll: 0,
+            translate: CHUNK_TRANSLATE_NONE,
+            canvas_generation: 0,
+            bake: LogicalPoint::ZERO,
+            bounds_local: LogicalRect::default(),
+            painted_bounds_local: LogicalRect::default(),
+            baked_alpha: 1.0,
+            flags: 0,
+            next: ChunkId::NONE,
+            geometry_chunk: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ChunkSnapshot {
+    fn from_store(chunk: &Chunk, effect: u32, geometry_chunk: Option<(GeometryId, u32)>) -> Self {
+        Self {
+            payload: Arc::clone(&chunk.payload),
+            batch: chunk.batch,
+            chain: chunk.chain,
+            effect,
+            scroll: chunk.scroll,
+            translate: chunk.translate,
+            canvas_generation: chunk.canvas_generation,
+            bake: chunk.bake,
+            bounds_local: chunk.bounds_local,
+            painted_bounds_local: chunk.painted_bounds_local,
+            baked_alpha: chunk.baked_alpha,
+            flags: chunk.flags,
+            next: chunk.next,
+            geometry_chunk,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SceneScrollSlot {
+    pub offset: LogicalPoint,
+    pub viewport: DeviceRect,
+    pub parent: u32,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DamagePlan {
+    full: bool,
+    rects: Vec<DeviceRect>,
+}
+
+#[cfg(test)]
+impl DamagePlan {
+    pub(crate) fn from_summary(full: bool, rects: &[DeviceRect]) -> Self {
+        Self {
+            full,
+            rects: if full { Vec::new() } else { rects.to_vec() },
+        }
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
+    }
+
+    pub(crate) fn rects(&self) -> &[DeviceRect] {
+        &self.rects
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GeometryTable {
+    entries: ahash::HashMap<GeometryId, Arc<GeometrySnapshot>>,
+}
+
+#[cfg(test)]
+impl GeometryTable {
+    fn collect(chunks: &[ChunkSnapshot], store: &GeometryStore) -> Self {
+        let mut entries: ahash::HashMap<GeometryId, Arc<GeometrySnapshot>> =
+            ahash::HashMap::with_capacity_and_hasher(chunks.len(), ahash::RandomState::default());
+        for chunk in chunks {
+            for primitive in chunk.payload.iter() {
+                match primitive {
+                    Primitive::Geometry(draw) => {
+                        note_geometry(draw.id, store, &mut entries);
+                    }
+                    Primitive::Path(path) => {
+                        note_geometry(path.geometry, store, &mut entries);
+                    }
+                    Primitive::Canvas(canvas) => {
+                        for inner in canvas.primitives() {
+                            match inner {
+                                Primitive::Geometry(draw) => {
+                                    note_geometry(draw.id, store, &mut entries);
+                                }
+                                Primitive::Path(path) => {
+                                    note_geometry(path.geometry, store, &mut entries);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { entries }
+    }
+}
+
+#[cfg(test)]
+fn note_geometry(
+    id: GeometryId,
+    store: &GeometryStore,
+    entries: &mut ahash::HashMap<GeometryId, Arc<GeometrySnapshot>>,
+) {
+    if entries.contains_key(&id) {
+        return;
+    }
+    if let Some(snapshot) = store.snapshot_arc(id) {
+        entries.insert(id, snapshot);
+    }
+}
+
+#[cfg(test)]
+impl GeometryLookup for GeometryTable {
+    fn snapshot_arc(&self, id: GeometryId) -> Option<Arc<GeometrySnapshot>> {
+        self.entries.get(&id).map(Arc::clone)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SceneMeta {
+    pub window: WindowId,
+    pub index: FrameIndex,
+    pub surface: (u32, u32),
+    pub scale: DevicePixelRatio,
+    pub published_at: Instant,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Scene {
+    meta: SceneMeta,
+    chunks: Arc<[ChunkSnapshot]>,
+    order: Arc<[ChunkId]>,
+    palette: Arc<Palettes>,
+    scroll: Arc<[SceneScrollSlot]>,
+    layers: Arc<[LayerOp]>,
+    geometries: Arc<GeometryTable>,
+    motion: Option<Arc<MotionTable>>,
+    scroll_slides: Arc<[ScrollSlide]>,
+    thumbs: Arc<[ScrollThumbOverlay]>,
+    damage: DamagePlan,
+    image_layers: u32,
+    content_epoch: u32,
+}
+
+#[cfg(test)]
+impl Scene {
+    pub(crate) fn meta(&self) -> SceneMeta {
+        self.meta
+    }
+
+    pub(crate) fn chunks(&self) -> &[ChunkSnapshot] {
+        &self.chunks
+    }
+
+    pub(crate) fn chunk(&self, id: ChunkId) -> Option<&ChunkSnapshot> {
+        self.chunks.get(id.slot() as usize)
+    }
+
+    pub(crate) fn order(&self) -> &[ChunkId] {
+        &self.order
+    }
+
+    pub(crate) fn palette(&self) -> &Arc<Palettes> {
+        &self.palette
+    }
+
+    pub(crate) fn scroll(&self) -> &[SceneScrollSlot] {
+        &self.scroll
+    }
+
+    pub(crate) fn layers(&self) -> &[LayerOp] {
+        &self.layers
+    }
+
+    pub(crate) fn geometries(&self) -> &GeometryTable {
+        &self.geometries
+    }
+
+    pub(crate) fn motion(&self) -> Option<&Arc<MotionTable>> {
+        self.motion.as_ref()
+    }
+
+    pub(crate) fn scroll_slides(&self) -> &[ScrollSlide] {
+        &self.scroll_slides
+    }
+
+    pub(crate) fn thumbs(&self) -> &[ScrollThumbOverlay] {
+        &self.thumbs
+    }
+
+    pub(crate) fn damage(&self) -> &DamagePlan {
+        &self.damage
+    }
+
+    pub(crate) fn image_layers(&self) -> u32 {
+        self.image_layers
+    }
+
+    pub(crate) fn content_epoch(&self) -> u32 {
+        self.content_epoch
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SceneBuilder<'a> {
+    pub chunks: &'a ChunkStore,
+    pub geometry: &'a GeometryStore,
+    pub scroll: &'a [ScrollSlotPaint],
+    pub previous: Option<&'a Scene>,
+    pub palette: Option<Arc<Palettes>>,
+    pub layers: Option<Arc<[LayerOp]>>,
+    pub motion: Option<Arc<MotionTable>>,
+    pub scroll_slides: Option<Arc<[ScrollSlide]>>,
+    pub thumbs: Option<Arc<[ScrollThumbOverlay]>>,
+    pub damage: DamagePlan,
+    pub image_layers: u32,
+    pub content_changed: bool,
+    pub meta: SceneMeta,
+}
+
+#[cfg(test)]
+impl<'a> SceneBuilder<'a> {
+    pub(crate) fn build(self) -> Scene {
+        let Self {
+            chunks: store,
+            geometry,
+            scroll,
+            previous,
+            palette,
+            layers,
+            motion,
+            scroll_slides,
+            thumbs,
+            damage,
+            image_layers,
+            content_changed,
+            meta,
+        } = self;
+        let mut snapshots: Vec<ChunkSnapshot> = Vec::with_capacity(store.slot_count());
+        for slot in 0..store.slot_count() {
+            let id = ChunkId::new(slot as u32, store.generations[slot]);
+            let snapshot = match store.get(id) {
+                Some(chunk) => ChunkSnapshot::from_store(
+                    chunk,
+                    store
+                        .effects
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(CHUNK_EFFECT_NONE),
+                    store.geometry_chunks.get(&id).copied(),
+                ),
+                None => ChunkSnapshot::default(),
+            };
+            snapshots.push(snapshot);
+        }
+        let palette = match (palette, previous) {
+            (Some(palette), _) => palette,
+            (None, Some(previous)) => Arc::clone(&previous.palette),
+            (None, None) => Arc::new(Palettes::default()),
+        };
+        let layers = match (layers, previous) {
+            (Some(layers), _) => layers,
+            (None, Some(previous)) => Arc::clone(&previous.layers),
+            (None, None) => Arc::from([]),
+        };
+        let motion = match (motion, previous) {
+            (Some(motion), _) => Some(motion),
+            (None, Some(previous)) => previous.motion.clone(),
+            (None, None) => None,
+        };
+        let scroll_slides = match (scroll_slides, previous) {
+            (Some(slides), _) => slides,
+            (None, Some(previous)) => Arc::clone(&previous.scroll_slides),
+            (None, None) => Arc::from([]),
+        };
+        let thumbs = match (thumbs, previous) {
+            (Some(thumbs), _) => thumbs,
+            (None, Some(previous)) => Arc::clone(&previous.thumbs),
+            (None, None) => Arc::from([]),
+        };
+        let scroll: Arc<[SceneScrollSlot]> = Arc::from(
+            scroll
+                .iter()
+                .map(|slot| SceneScrollSlot {
+                    offset: slot.offset,
+                    viewport: slot.viewport,
+                    parent: slot.parent,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let image_layers_changed =
+            previous.is_none_or(|previous| previous.image_layers != image_layers);
+        let content_epoch = previous.map_or(1, |previous| {
+            if content_changed || image_layers_changed {
+                previous.content_epoch.wrapping_add(1).max(1)
+            } else {
+                previous.content_epoch
+            }
+        });
+        let geometries = Arc::new(GeometryTable::collect(&snapshots, geometry));
+        Scene {
+            meta,
+            chunks: Arc::from(snapshots),
+            order: Arc::from(store.order.as_slice()),
+            palette,
+            scroll,
+            layers,
+            geometries,
+            motion,
+            scroll_slides,
+            thumbs,
+            damage,
+            image_layers,
+            content_epoch,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -972,5 +1349,478 @@ mod tests {
             &store.get(chunk).expect("chunk").payload
         ));
         let _ = ChunkId::for_test(0, 1);
+    }
+}
+
+#[cfg(test)]
+mod scene_snapshot_tests {
+    use std::sync::Arc;
+
+    use super::{DamagePlan, SceneBuilder, SceneMeta, SceneScrollSlot};
+    use crate::{
+        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Transform, dp, px},
+        paint::{
+            canvas::Canvas,
+            color::Color,
+            geometry::{GeometryDesc, GeometryPipeline, IndexType, Topology},
+            geometry_store::GeometryStore,
+            instance::GeometryLookup,
+            primitive::{CanvasDraw, GeometryDraw, Path, Primitive, Quad, QuadPaint},
+            scene::{CHUNK_FLAG_SCREEN_BAKED, ChunkId, ChunkStore},
+        },
+        render::{
+            chain::Palettes,
+            delta::{ScrollSlotPaint, ScrollThumbOverlay},
+            layer::LayerOp,
+            motion::MotionTable,
+        },
+        window::{FrameIndex, WindowId},
+    };
+
+    fn quad() -> Primitive {
+        Primitive::Quad(Quad {
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(4.0), px(4.0)),
+            corner_radius: [px(0.0); 4],
+            paint: QuadPaint::Solid {
+                fill: Color::WHITE,
+                border: None,
+            },
+        })
+    }
+
+    fn geometry_desc() -> GeometryDesc {
+        let vertices = [0.0f32, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        GeometryDesc {
+            vertex_bytes: bytes::Bytes::from(vertices),
+            index_bytes: bytes::Bytes::from(vec![0u8, 0, 1, 0, 2, 0]),
+            vertex_stride: 12,
+            index_type: IndexType::U16,
+            topology: Topology::TriangleList,
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
+            pipeline: GeometryPipeline::Ui,
+        }
+    }
+
+    fn scroll_slot(offset: LogicalPoint, parent: u32) -> ScrollSlotPaint {
+        ScrollSlotPaint {
+            offset,
+            viewport: DeviceRect::new(dp(0), dp(0), dp(100), dp(100)),
+            parent,
+        }
+    }
+
+    fn layer(effect_index: u32) -> LayerOp {
+        LayerOp {
+            effect: crate::render::chain::EffectId::new(effect_index, 1),
+            base: crate::paint::scene::ChainId::NONE,
+            transform: crate::render::chain::TransformId::NONE,
+            pivot: [0.0; 2],
+            clip: crate::render::chain::ClipId::NONE,
+            target: crate::render::layer::LayerTarget::NONE,
+            scroll: 0,
+            composite: 1.0,
+            alpha_animated: false,
+            transform_animated: false,
+            depth: 1,
+            nested: 0,
+            parent: 0,
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
+            content_epoch: 1,
+            structure_epoch: 1,
+            cache: false,
+            content: smallvec::SmallVec::new(),
+        }
+    }
+
+    fn meta() -> SceneMeta {
+        SceneMeta {
+            window: WindowId::from_raw(1),
+            index: FrameIndex::from_raw(1),
+            surface: (320, 240),
+            scale: DevicePixelRatio::ONE,
+            published_at: std::time::Instant::now(),
+        }
+    }
+
+    fn palette() -> Arc<Palettes> {
+        Arc::new(Palettes::default())
+    }
+
+    fn build<'a>(
+        store: &'a ChunkStore,
+        geometry: &'a GeometryStore,
+        scroll: &'a [ScrollSlotPaint],
+        previous: Option<&'a super::Scene>,
+        palette: Option<Arc<Palettes>>,
+        layers: Option<Arc<[LayerOp]>>,
+        content_changed: bool,
+    ) -> super::Scene {
+        SceneBuilder {
+            chunks: store,
+            geometry,
+            scroll,
+            previous,
+            palette,
+            layers,
+            motion: None,
+            scroll_slides: None,
+            thumbs: None,
+            damage: DamagePlan::from_summary(false, &[DeviceRect::new(dp(1), dp(2), dp(3), dp(4))]),
+            image_layers: 2,
+            content_changed,
+            meta: meta(),
+        }
+        .build()
+    }
+
+    #[test]
+    fn scene_chunks_mirror_every_store_slot() {
+        let mut store = ChunkStore::empty();
+        let payload: Arc<[Primitive]> = Arc::from([quad()]);
+        let first = store.alloc_payload(
+            Arc::clone(&payload),
+            3,
+            LogicalRect::new(px(1.0), px(2.0), px(3.0), px(4.0)),
+            LogicalRect::new(px(5.0), px(6.0), px(7.0), px(8.0)),
+        );
+        let second = store.alloc_payload(
+            Arc::from([quad()]),
+            0,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        let third = store.alloc_payload(
+            Arc::from([]),
+            9,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        store.release_chunk(second);
+        store.set_chain(first, crate::paint::scene::ChainId::new(2, 3));
+        store.set_bake(first, LogicalPoint::new(px(4.0), px(5.0)));
+        store.set_baked_alpha(first, 0.5);
+        store.set_canvas_generation(third, 7);
+        store.set_next(first, third);
+        store.set_flags(first, CHUNK_FLAG_SCREEN_BAKED);
+        store.set_chunk_translate(first, 5);
+        store.set_chunk_effect(first, 9);
+        let mut geometry = GeometryStore::new();
+        let geometry_id = geometry.insert(geometry_desc()).expect("geometry");
+        store.set_chunk_geometry(first, Some((geometry_id, 2)));
+        store.set_order(&[first, third]);
+
+        let scroll = [scroll_slot(LogicalPoint::new(px(0.0), px(12.0)), 0)];
+        let scene = build(
+            &store,
+            &geometry,
+            &scroll,
+            None,
+            Some(palette()),
+            None,
+            true,
+        );
+
+        assert_eq!(scene.chunks().len(), store.slot_count());
+        assert_eq!(scene.order(), store.order());
+        for slot in 0..store.slot_count() {
+            let id = ChunkId::new(slot as u32, store.generations[slot]);
+            let snapshot = &scene.chunks()[slot];
+            match store.get(id) {
+                Some(chunk) => {
+                    assert!(Arc::ptr_eq(&snapshot.payload, &chunk.payload));
+                    assert_eq!(snapshot.batch, chunk.batch);
+                    assert_eq!(snapshot.chain, chunk.chain);
+                    assert_eq!(snapshot.effect, store.chunk_effect(id));
+                    assert_eq!(snapshot.scroll, chunk.scroll);
+                    assert_eq!(snapshot.translate, chunk.translate);
+                    assert_eq!(snapshot.canvas_generation, chunk.canvas_generation);
+                    assert_eq!(snapshot.bake, chunk.bake);
+                    assert_eq!(snapshot.bounds_local, chunk.bounds_local);
+                    assert_eq!(snapshot.painted_bounds_local, chunk.painted_bounds_local);
+                    assert_eq!(snapshot.baked_alpha, chunk.baked_alpha);
+                    assert_eq!(snapshot.flags, chunk.flags);
+                    assert_eq!(snapshot.next, chunk.next);
+                    assert_eq!(snapshot.geometry_chunk, store.chunk_geometry(id));
+                }
+                None => {
+                    assert_eq!(snapshot.payload.len(), 0);
+                    assert_eq!(snapshot.effect, crate::paint::scene::CHUNK_EFFECT_NONE);
+                    assert_eq!(
+                        snapshot.translate,
+                        crate::paint::scene::CHUNK_TRANSLATE_NONE
+                    );
+                    assert_eq!(snapshot.baked_alpha, 1.0);
+                }
+            }
+        }
+        let first_snapshot = scene.chunk(first).expect("live chunk snapshot");
+        assert_eq!(first_snapshot.bake, LogicalPoint::new(px(4.0), px(5.0)));
+        let released = scene
+            .chunk(second)
+            .expect("released slot stays addressable");
+        assert_eq!(released, &super::ChunkSnapshot::default());
+        assert!(Arc::ptr_eq(&payload, &first_snapshot.payload));
+    }
+
+    #[test]
+    fn scene_keeps_palette_scroll_layers_and_geometries() {
+        let mut store = ChunkStore::empty();
+        let mut geometry = GeometryStore::new();
+        let geometry_id = geometry.insert(geometry_desc()).expect("geometry");
+        let mut canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)));
+        canvas.push_geometry(GeometryDraw::full(
+            geometry_id,
+            Transform::IDENTITY,
+            Color::WHITE,
+        ));
+        let payload: Arc<[Primitive]> = Arc::from([
+            Primitive::Geometry(GeometryDraw::full(
+                geometry_id,
+                Transform::IDENTITY,
+                Color::WHITE,
+            )),
+            Primitive::Canvas(CanvasDraw::new(Arc::new(canvas))),
+        ]);
+        let chunk = store.alloc_payload(
+            Arc::clone(&payload),
+            2,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        store.set_order(&[chunk]);
+
+        let palette = palette();
+        let layers: Arc<[LayerOp]> = Arc::from([layer(3)]);
+        let scroll = [
+            scroll_slot(LogicalPoint::ZERO, 0),
+            scroll_slot(LogicalPoint::new(px(0.0), px(9.0)), 1),
+        ];
+        let meta = meta();
+        let motion = Arc::new(MotionTable::default());
+        let scene = SceneBuilder {
+            chunks: &store,
+            geometry: &geometry,
+            scroll: &scroll,
+            previous: None,
+            palette: Some(Arc::clone(&palette)),
+            layers: Some(Arc::clone(&layers)),
+            motion: Some(Arc::clone(&motion)),
+            scroll_slides: None,
+            thumbs: None,
+            damage: DamagePlan::from_summary(false, &[]),
+            image_layers: 3,
+            content_changed: true,
+            meta,
+        }
+        .build();
+
+        assert!(Arc::ptr_eq(scene.palette(), &palette));
+        assert_eq!(
+            scene.scroll(),
+            &[
+                SceneScrollSlot {
+                    offset: LogicalPoint::ZERO,
+                    viewport: DeviceRect::new(dp(0), dp(0), dp(100), dp(100)),
+                    parent: 0,
+                },
+                SceneScrollSlot {
+                    offset: LogicalPoint::new(px(0.0), px(9.0)),
+                    viewport: DeviceRect::new(dp(0), dp(0), dp(100), dp(100)),
+                    parent: 1,
+                },
+            ]
+        );
+        assert_eq!(scene.layers().as_ptr(), layers.as_ptr());
+        assert!(
+            scene
+                .motion()
+                .is_some_and(|scene_motion| Arc::ptr_eq(scene_motion, &motion))
+        );
+        assert_eq!(scene.image_layers(), 3);
+        assert_eq!(scene.meta().window, meta.window);
+        assert_eq!(scene.meta().index, meta.index);
+        assert_eq!(scene.meta().surface, meta.surface);
+        assert_eq!(scene.meta().scale, meta.scale);
+        assert!(scene.meta().published_at <= std::time::Instant::now());
+        assert_eq!(scene.content_epoch(), 1);
+
+        let expected = geometry.snapshot_arc(geometry_id).expect("snapshot");
+        let actual = scene
+            .geometries()
+            .snapshot_arc(geometry_id)
+            .expect("scene geometry snapshot");
+        assert!(Arc::ptr_eq(&actual, &expected));
+
+        let stored = store.get(chunk).expect("chunk");
+        assert!(Arc::ptr_eq(
+            &scene.chunk(chunk).expect("snapshot").payload,
+            &stored.payload
+        ));
+    }
+
+    #[test]
+    fn path_primitives_contribute_geometry_snapshots() {
+        let mut store = ChunkStore::empty();
+        let mut geometry = GeometryStore::new();
+        let geometry_id = geometry.insert(geometry_desc()).expect("geometry");
+        let chunk = store.alloc_payload(
+            Arc::from([Primitive::Path(Path {
+                bounds: LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
+                geometry: geometry_id,
+                fill: Color::WHITE,
+            })]),
+            0,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        store.set_order(&[chunk]);
+        let scene = build(&store, &geometry, &[], None, None, None, true);
+        let expected = geometry.snapshot_arc(geometry_id).expect("snapshot");
+        let actual = scene
+            .geometries()
+            .snapshot_arc(geometry_id)
+            .expect("path 图元必须把 geometry snapshot 收入 Scene");
+        assert!(Arc::ptr_eq(&actual, &expected));
+    }
+
+    #[test]
+    fn content_epoch_changes_only_when_declared_content_changes() {
+        let mut store = ChunkStore::empty();
+        let chunk = store.alloc_payload(
+            Arc::from([quad()]),
+            0,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        store.set_order(&[chunk]);
+        let geometry = GeometryStore::new();
+        let scroll = [scroll_slot(LogicalPoint::ZERO, 0)];
+        let first = build(
+            &store,
+            &geometry,
+            &scroll,
+            None,
+            Some(palette()),
+            None,
+            true,
+        );
+        assert_eq!(first.content_epoch(), 1);
+
+        let scroll_only = build(&store, &geometry, &scroll, Some(&first), None, None, false);
+        assert_eq!(scroll_only.content_epoch(), 1);
+        let layer_only = build(
+            &store,
+            &geometry,
+            &scroll,
+            Some(&scroll_only),
+            None,
+            Some(Arc::from([layer(4)])),
+            false,
+        );
+        assert_eq!(layer_only.content_epoch(), 1);
+
+        let content = build(
+            &store,
+            &geometry,
+            &scroll,
+            Some(&layer_only),
+            None,
+            None,
+            true,
+        );
+        assert_eq!(content.content_epoch(), 2);
+    }
+
+    #[test]
+    fn a_scene_snapshot_is_not_invalidated_by_later_store_mutation() {
+        let mut store = ChunkStore::empty();
+        let chunk = store.alloc_payload(
+            Arc::from([quad()]),
+            1,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        store.set_bake(chunk, LogicalPoint::new(px(3.0), px(4.0)));
+        store.set_order(&[chunk]);
+        let geometry = GeometryStore::new();
+        let scroll = [scroll_slot(LogicalPoint::ZERO, 0)];
+        let scene = build(
+            &store,
+            &geometry,
+            &scroll,
+            None,
+            Some(palette()),
+            None,
+            true,
+        );
+        let payload = Arc::clone(&scene.chunk(chunk).expect("chunk").payload);
+
+        store.update_payload(
+            chunk,
+            Arc::from([quad(), quad()]),
+            0,
+            LogicalRect::default(),
+            LogicalRect::default(),
+        );
+        store.set_bake(chunk, LogicalPoint::ZERO);
+        assert_eq!(scene.chunk(chunk).expect("snapshot").payload.len(), 1);
+        assert_eq!(
+            scene.chunk(chunk).expect("snapshot").bake,
+            LogicalPoint::new(px(3.0), px(4.0))
+        );
+        assert_eq!(Arc::strong_count(&payload), 2);
+    }
+
+    #[test]
+    fn scene_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::Scene>();
+        assert_send_sync::<Arc<super::Scene>>();
+        assert_send_sync::<super::ChunkSnapshot>();
+        assert_send_sync::<super::GeometryTable>();
+    }
+
+    #[test]
+    fn scroll_thumb_overlays_are_snapshotted() {
+        let store = ChunkStore::empty();
+        let geometry = GeometryStore::new();
+        let thumbs: Arc<[ScrollThumbOverlay]> = Arc::from([ScrollThumbOverlay {
+            scroll_slot: 1,
+            translate_slot: 2,
+            base: [1.0, 2.0],
+            position: [3.0, 4.0],
+            travel: [5.0, 6.0],
+            limit: [7.0, 8.0],
+            damage: DeviceRect::new(dp(0), dp(0), dp(10), dp(10)),
+            thumb_scroll: 3,
+        }]);
+        let scene = SceneBuilder {
+            chunks: &store,
+            geometry: &geometry,
+            scroll: &[],
+            previous: None,
+            palette: None,
+            layers: None,
+            motion: None,
+            scroll_slides: None,
+            thumbs: Some(Arc::clone(&thumbs)),
+            damage: DamagePlan::from_summary(true, &[DeviceRect::new(dp(1), dp(1), dp(2), dp(2))]),
+            image_layers: u32::MAX,
+            content_changed: true,
+            meta: meta(),
+        }
+        .build();
+        assert_eq!(scene.thumbs(), &*thumbs);
+        assert!(scene.damage().is_full());
+        assert!(scene.damage().rects().is_empty());
+        assert!(scene.scroll().is_empty());
+        assert!(scene.layers().is_empty());
+        assert_eq!(Arc::strong_count(scene.palette()), 1);
+        assert!(scene.motion().is_none());
+        assert!(scene.scroll_slides().is_empty());
+        assert_eq!(scene.content_epoch(), 1);
     }
 }

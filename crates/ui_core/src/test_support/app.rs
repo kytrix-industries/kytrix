@@ -88,6 +88,12 @@ impl TestApp {
         &mut self.app
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn pending_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
+        self.app.window(self.window)?.pending_scene()
+    }
+
     pub fn drain(&mut self) -> Result<&FrameRecord, EngineError> {
         self.step(A11yGate::Immediate)
     }
