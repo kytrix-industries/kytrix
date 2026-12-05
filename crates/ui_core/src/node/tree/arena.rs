@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     error::EngineError,
-    event::Action,
+    event::{Action, ActionHandler},
     focus::{
         behavior::{FocusBehavior, FocusDelegate},
         scope::{FocusScopeSpec, ScopeSlot, ScopeState},
@@ -225,6 +225,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         debug_id,
         action,
         drag,
+        handlers,
         a11y,
         bind_a11y,
         focus,
@@ -234,12 +235,14 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     let bound = bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some();
     let interaction = (action.is_some()
         || drag.is_some()
+        || !handlers.is_empty()
         || focus_scope.is_some()
         || hit_focus_skip != HitFocusSkip::None)
         .then(|| {
             let mut slot = NodeInteraction::new();
             slot.action = action;
             slot.drag = drag;
+            slot.handlers = handlers;
             slot.scope = focus_scope.map(|spec| ScopeState {
                 spec,
                 slot: ScopeSlot::default(),
@@ -936,6 +939,7 @@ impl NodeSpec {
             debug_id: None,
             action: None,
             drag: None,
+            handlers: SmallVec::new(),
             a11y: None,
             bind_a11y: None,
             focus: FocusBehavior::Never,
@@ -974,6 +978,14 @@ impl NodeSpec {
 
     pub(crate) fn with_action(mut self, action: Action) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    pub(crate) fn with_handlers(
+        mut self,
+        handlers: SmallVec<[(Action, ActionHandler); 2]>,
+    ) -> Self {
+        self.handlers = handlers;
         self
     }
 

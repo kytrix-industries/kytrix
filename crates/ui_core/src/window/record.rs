@@ -83,11 +83,6 @@ pub(crate) fn set_popup_frame_work(
     window.stats.popup_animation_records = tick.records;
 }
 
-#[cfg(feature = "test-support")]
-pub(crate) fn set_popup_settle_rounds(window: &mut Window, rounds: usize) {
-    window.stats.popup_settle_rounds = window.stats.popup_settle_rounds.saturating_add(rounds);
-}
-
 #[cfg(feature = "hud")]
 pub(crate) fn reset_debug_hud_timing(window: &mut Window) {
     window.render_stats = crate::render::RenderStats::default();

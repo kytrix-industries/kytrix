@@ -272,9 +272,9 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     if resolution.evicted || resolution.pending {
         app.wake();
     }
-    let settle = match perf_stage!(
+    let placement = match perf_stage!(
         Settle,
-        crate::popup::settle::settle(app, window, layout.is_some())
+        crate::popup::place::place(app, window, layout.is_some())
     ) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -282,17 +282,15 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             return Some(Err(error));
         }
     };
-    let settlement = match settle {
-        Some(settlement) => settlement,
-        None => crate::popup::SettleOutcome {
-            rounds: 0,
+    let placement = match placement {
+        Some(placement) => placement,
+        None => crate::popup::PlacementOutcome {
             layout: None,
             text_layout: None,
-            unsettled: false,
         },
     };
-    merge_layout_report(&mut layout, settlement.layout);
-    merge_text_layout_report(&mut text_layout, settlement.text_layout);
+    merge_layout_report(&mut layout, placement.layout);
+    merge_text_layout_report(&mut text_layout, placement.text_layout);
     #[cfg(feature = "perf-probe")]
     crate::perf::note_text_work(
         text.shaped,
@@ -359,8 +357,6 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             layout,
             painted_chunks: paint.rebuilt,
             primitives: target.scene().primitive_count(),
-            popup_settle_rounds: settlement.rounds,
-            popup_unsettled: settlement.unsettled,
             popup_opening: popup_tick.opening,
             popup_closing: popup_tick.closing,
             popup_animation_records: popup_tick.records,

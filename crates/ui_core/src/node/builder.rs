@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
     error::EngineError,
-    event::Action,
+    event::{Action, ActionHandler},
     focus::behavior::FocusBehavior,
     layout::{LayoutOverride, MeasureFn, hit_test::HitShape},
     math::LogicalRect,
@@ -35,6 +36,7 @@ pub struct NodeBuilder {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
+    handlers: SmallVec<[(Action, ActionHandler); 2]>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     focus: FocusBehavior,
@@ -64,6 +66,7 @@ impl NodeBuilder {
             debug_id: None,
             action: None,
             drag: None,
+            handlers: SmallVec::new(),
             a11y: None,
             bind_a11y: None,
             focus: FocusBehavior::Never,
@@ -116,6 +119,28 @@ impl NodeBuilder {
     #[must_use]
     pub fn on_action(mut self, action: Action) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    #[must_use]
+    pub fn on_action_handler(
+        mut self,
+        action: Action,
+        handler: impl FnMut(&mut crate::interaction::ActionCtx<'_>) + 'static,
+    ) -> Self {
+        if self.action.is_none() {
+            self.action = Some(action.clone());
+        }
+        let handler: ActionHandler = Box::new(handler);
+        if let Some(slot) = self
+            .handlers
+            .iter_mut()
+            .find(|(existing, _)| *existing == action)
+        {
+            slot.1 = handler;
+        } else {
+            self.handlers.push((action, handler));
+        }
         self
     }
 
@@ -324,6 +349,9 @@ impl NodeBuilder {
         }
         if let Some(drag) = self.drag {
             spec = spec.with_drag(drag);
+        }
+        if !self.handlers.is_empty() {
+            spec = spec.with_handlers(self.handlers);
         }
         if let Some(a11y) = self.a11y {
             spec = spec.with_a11y(a11y);

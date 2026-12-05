@@ -1438,9 +1438,6 @@ impl Window {
         record::set_popup_frame_work(self, tick)
     }
     #[cfg(feature = "test-support")]
-    pub(crate) fn set_popup_settle_rounds(&mut self, rounds: usize) {
-        record::set_popup_settle_rounds(self, rounds)
-    }
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn frame_stats(&self) -> Option<&FrameStats> {

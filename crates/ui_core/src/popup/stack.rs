@@ -595,13 +595,6 @@ impl PopupStack {
         None
     }
 
-    pub(crate) fn hint_topmost(&self) -> Option<PopupId> {
-        self.order().iter().rev().copied().find(|id| {
-            self.entry(*id)
-                .is_ok_and(|entry| entry.tier == PopupTier::Hint && entry.state.is_dismissable())
-        })
-    }
-
     #[must_use]
     pub(crate) fn topmost_dismissable_non_scrim(&self) -> Option<PopupId> {
         self.order().iter().rev().copied().find(|id| {

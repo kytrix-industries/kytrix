@@ -199,6 +199,7 @@ pub(crate) struct NodeSpec {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
+    handlers: smallvec::SmallVec<[(Action, crate::event::ActionHandler); 2]>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     focus: FocusBehavior,
@@ -2608,6 +2609,26 @@ impl NodeTree {
     }
     pub(crate) fn ensure_interaction(&mut self, node: NodeId) -> Option<&mut NodeInteraction> {
         content::ensure_interaction(self, node)
+    }
+    pub(crate) fn take_action_handler(
+        &mut self,
+        node: NodeId,
+        action: &Action,
+    ) -> Option<crate::event::ActionHandler> {
+        self.arena
+            .get_mut(node)
+            .and_then(Node::interaction_mut)
+            .and_then(|interaction| interaction.take_handler(action))
+    }
+    pub(crate) fn restore_action_handler(
+        &mut self,
+        node: NodeId,
+        action: Action,
+        handler: crate::event::ActionHandler,
+    ) {
+        if let Some(interaction) = self.arena.get_mut(node).and_then(Node::interaction_mut) {
+            interaction.restore_handler(action, handler);
+        }
     }
     #[must_use]
     #[cfg(test)]

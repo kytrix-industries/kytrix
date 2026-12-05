@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod action_tests;
 pub mod animation;
 pub mod drag;
 pub mod focus;
@@ -8,9 +10,11 @@ pub mod virtual_list;
 
 use std::time::{Duration, Instant};
 
+use smallvec::SmallVec;
+
 use crate::{
     app::App,
-    event::{Action, ActionSource, Modifiers, PointerButton},
+    event::{Action, ActionHandler, ActionSource, Modifiers, PointerButton},
     layout::hit_test::HitResult,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Vec2, px},
     node::{builder::NodeBuilder, id::NodeId},
@@ -879,6 +883,7 @@ pub struct ActionCtx<'a> {
     hit: Option<HitResult>,
     modifiers: Modifiers,
     source: ActionSource,
+    propagation_stopped: bool,
 }
 
 impl<'a> ActionCtx<'a> {
@@ -897,7 +902,17 @@ impl<'a> ActionCtx<'a> {
             hit,
             modifiers,
             source,
+            propagation_stopped: false,
         }
+    }
+
+    pub fn stop_propagation(&mut self) {
+        self.propagation_stopped = true;
+    }
+
+    #[must_use]
+    pub(crate) fn propagation_stopped(&self) -> bool {
+        self.propagation_stopped
     }
 
     #[must_use]
@@ -956,6 +971,7 @@ impl<'a> ActionCtx<'a> {
 pub(crate) struct NodeInteraction {
     pub action: Option<Action>,
     pub drag: Option<Action>,
+    pub handlers: SmallVec<[(Action, ActionHandler); 2]>,
     pub focus_delegate: Option<crate::focus::behavior::FocusDelegate>,
     pub scope: Option<crate::focus::scope::ScopeState>,
     pub scroll: Option<ScrollSlot>,
@@ -969,12 +985,31 @@ impl NodeInteraction {
         Self {
             action: None,
             drag: None,
+            handlers: SmallVec::new(),
             focus_delegate: None,
             scope: None,
             scroll: None,
             scroll_proxy: None,
             virtual_list: None,
             hit_focus_skip: crate::node::tree::HitFocusSkip::None,
+        }
+    }
+
+    pub(crate) fn take_handler(&mut self, action: &Action) -> Option<ActionHandler> {
+        let index = self
+            .handlers
+            .iter()
+            .position(|(existing, _)| existing == action)?;
+        Some(self.handlers.remove(index).1)
+    }
+
+    pub(crate) fn restore_handler(&mut self, action: Action, handler: ActionHandler) {
+        if !self
+            .handlers
+            .iter()
+            .any(|(existing, _)| *existing == action)
+        {
+            self.handlers.push((action, handler));
         }
     }
 }
@@ -984,6 +1019,14 @@ impl std::fmt::Debug for NodeInteraction {
         f.debug_struct("NodeInteraction")
             .field("action", &self.action)
             .field("drag", &self.drag)
+            .field(
+                "handlers",
+                &self
+                    .handlers
+                    .iter()
+                    .map(|(action, _)| action)
+                    .collect::<Vec<_>>(),
+            )
             .field("focus_delegate", &self.focus_delegate)
             .field("scope", &self.scope)
             .field("scroll", &self.scroll)

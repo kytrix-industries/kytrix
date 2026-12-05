@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{cell::RefCell, time::Instant};
 
 use smallvec::SmallVec;
 
@@ -71,6 +71,149 @@ pub(crate) fn dispatch_action_with_hit(
     if target.tree().get(node).is_err() {
         return false;
     }
+    let _cascade = ActionCascadeGuard::enter();
+    if dispatch_node_action(app, window, node, &action, source, hit, modifiers) {
+        return true;
+    }
+    dispatch_global_action(app, window, node, action, source, hit, modifiers)
+}
+
+struct ActionCall {
+    window: WindowId,
+    node: NodeId,
+    action: Action,
+}
+
+struct ActionCascade {
+    calls: SmallVec<[ActionCall; 8]>,
+}
+
+thread_local! {
+    static ACTION_CASCADE: RefCell<Option<ActionCascade>> = const { RefCell::new(None) };
+}
+
+struct ActionCascadeGuard {
+    outermost: bool,
+}
+
+impl ActionCascadeGuard {
+    fn enter() -> Self {
+        let outermost = ACTION_CASCADE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            if cell.is_some() {
+                false
+            } else {
+                *cell = Some(ActionCascade {
+                    calls: SmallVec::new(),
+                });
+                true
+            }
+        });
+        Self { outermost }
+    }
+}
+
+impl Drop for ActionCascadeGuard {
+    fn drop(&mut self) {
+        if self.outermost {
+            ACTION_CASCADE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+fn note_dispatch_call(window: WindowId, node: NodeId, action: &Action) -> bool {
+    ACTION_CASCADE.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        let Some(cascade) = cell.as_mut() else {
+            return true;
+        };
+        if cascade
+            .calls
+            .iter()
+            .any(|call| call.window == window && call.node == node && call.action == *action)
+        {
+            return false;
+        }
+        cascade.calls.push(ActionCall {
+            window,
+            node,
+            action: action.clone(),
+        });
+        true
+    })
+}
+
+fn action_chain(app: &App, window: WindowId, node: NodeId) -> SmallVec<[NodeId; 16]> {
+    let Some(target) = app.windows.get(&window) else {
+        return SmallVec::new();
+    };
+    let tree = target.tree();
+    let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        chain.push(current);
+        cursor = tree.parent(current);
+    }
+    chain
+}
+
+fn dispatch_node_action(
+    app: &mut App,
+    window: WindowId,
+    node: NodeId,
+    action: &Action,
+    source: ActionSource,
+    hit: Option<HitResult>,
+    modifiers: Modifiers,
+) -> bool {
+    let chain = action_chain(app, window, node);
+    let mut handled = false;
+    for current in chain {
+        if !note_dispatch_call(window, current, action) {
+            continue;
+        }
+        let handler = app
+            .windows
+            .get_mut(&window)
+            .and_then(|target| target.tree_mut().take_action_handler(current, action));
+        let Some(handler) = handler else {
+            continue;
+        };
+        handled = true;
+        let mut guard = NodeHandlerGuard {
+            app,
+            window,
+            node: current,
+            action: action.clone(),
+            handler: Some(handler),
+        };
+        let stopped;
+        {
+            let mut ctx = ActionCtx::new(guard.app, window, current, hit, modifiers, source);
+            if let Some(handler) = guard.handler.as_mut() {
+                handler(&mut ctx);
+            }
+            stopped = ctx.propagation_stopped();
+        }
+        drop(guard);
+        if stopped {
+            return true;
+        }
+    }
+    handled
+}
+
+fn dispatch_global_action(
+    app: &mut App,
+    window: WindowId,
+    node: NodeId,
+    action: Action,
+    source: ActionSource,
+    hit: Option<HitResult>,
+    modifiers: Modifiers,
+) -> bool {
     if let Some(handler) = app.handlers.remove(&action) {
         #[cfg(feature = "perf-probe")]
         let handler_started = Instant::now();
@@ -1256,5 +1399,27 @@ impl Drop for HandlerGuard<'_> {
                 .entry(self.action.clone())
                 .or_insert(handler);
         }
+    }
+}
+
+struct NodeHandlerGuard<'a> {
+    app: &'a mut App,
+    window: WindowId,
+    node: NodeId,
+    action: Action,
+    handler: Option<crate::event::ActionHandler>,
+}
+
+impl Drop for NodeHandlerGuard<'_> {
+    fn drop(&mut self) {
+        let Some(handler) = self.handler.take() else {
+            return;
+        };
+        let Some(target) = self.app.windows.get_mut(&self.window) else {
+            return;
+        };
+        target
+            .tree_mut()
+            .restore_action_handler(self.node, self.action.clone(), handler);
     }
 }

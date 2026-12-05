@@ -12,10 +12,10 @@ use crate::{
         style_builder::StyleBuilder,
     },
     popup::{
-        Anchor, DismissPolicy, DismissReason, FocusPolicy, MAX_POPUP_DEPTH, MAX_POPUP_ENTRIES,
-        PlacementInput, PlacementSpec, PopupA11y, PopupDirty, PopupDismissHandler, PopupEntry,
+        Anchor, DismissReason, FocusPolicy, MAX_POPUP_DEPTH, MAX_POPUP_ENTRIES, PlacementInput,
+        PlacementSpec, PopupA11y, PopupClose, PopupDirty, PopupDismissHandler, PopupEntry,
         PopupError, PopupId, PopupRect, PopupSnapshotEntry, PopupSpec, PopupStackSnapshot,
-        PopupState, PopupTier, ScrimSpec, Side,
+        PopupState, PopupTier, ScrimSpec, Side, max_size_for,
     },
     window::{Window, WindowId},
 };
@@ -274,13 +274,8 @@ pub(crate) fn open_popup(
             None => (0, stack.reserve_z()),
         }
     };
-    if spec.tier == PopupTier::Modal {
-        close_auto_roots_outside(app, window, owner_modal)?;
-        close_hints(app, window, owner_modal)?;
-    }
-    if spec.parent.is_none() && spec.tier == PopupTier::Auto {
-        close_auto_roots(app, window)?;
-    }
+    let close = spec.dismiss.close(spec.tier);
+    close_replaced_popups(app, window, spec.tier, close, owner_modal, spec.parent)?;
     if let Some(parent) = spec.parent {
         let existing = {
             let target = app
@@ -303,7 +298,7 @@ pub(crate) fn open_popup(
         tier,
         anchor,
         placement: _spec_placement,
-        dismiss,
+        dismiss: _dismiss,
         focus,
         opener,
         pointer_transparent,
@@ -354,7 +349,7 @@ pub(crate) fn open_popup(
         state: PopupState::Open,
         anchor,
         placement,
-        dismiss,
+        close,
         focus,
         opener,
         pointer_transparent,
@@ -392,7 +387,7 @@ pub(crate) fn open_popup(
                 viewport.height,
             )),
             placement: PlacementSpec::default(),
-            dismiss: DismissPolicy::Hint { escape: false },
+            close: PopupClose::Manual,
             focus: FocusPolicy::None,
             opener: None,
             pointer_transparent: false,
@@ -424,6 +419,19 @@ pub(crate) fn open_popup(
             .ok_or(PopupError::UnknownWindow { window })?;
         let _ = target.popups_mut().set_child(parent, Some(modal_id));
     }
+    {
+        let target = app
+            .windows
+            .get_mut(&window)
+            .ok_or(PopupError::UnknownWindow { window })?;
+        let (popups, tree) = target.popups_and_tree();
+        if let Ok(entry) = popups.entry(modal_id) {
+            let max = max_size_for(entry, viewport);
+            if tree.set_max_size(entry.node, max).is_ok() {
+                popups.set_max_size(modal_id, max);
+            }
+        }
+    }
     if let Some(handler) = on_dismiss {
         let target = app
             .windows
@@ -451,90 +459,51 @@ fn force_full_paint(app: &mut App, window: WindowId) {
     }
 }
 
-fn close_auto_roots(app: &mut App, window: WindowId) -> Result<(), PopupError> {
-    let roots: Vec<PopupId> = {
-        let target = app
-            .windows
-            .get(&window)
-            .ok_or(PopupError::UnknownWindow { window })?;
-        target
-            .popups()
-            .order()
-            .iter()
-            .copied()
-            .filter(|id| {
-                target
-                    .popups()
-                    .entry(*id)
-                    .is_ok_and(|entry| entry.parent.is_none() && entry.tier == PopupTier::Auto)
-            })
-            .collect()
-    };
-    for root in roots {
-        crate::popup::dismiss::notify_dismiss(app, window, root, DismissReason::Programmatic);
-        close_popup(app, root)?;
-    }
-    Ok(())
-}
-
-fn close_auto_roots_outside(
+fn close_replaced_popups(
     app: &mut App,
     window: WindowId,
+    tier: PopupTier,
+    close: PopupClose,
     owner_modal: Option<PopupId>,
+    parent: Option<PopupId>,
 ) -> Result<(), PopupError> {
-    let roots: Vec<PopupId> = {
+    let replaced: Vec<PopupId> = {
         let target = app
             .windows
             .get(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
-        target
-            .popups()
+        let stack = target.popups();
+        stack
             .order()
             .iter()
             .copied()
             .filter(|id| {
-                target.popups().entry(*id).is_ok_and(|entry| {
-                    entry.parent.is_none()
+                stack.entry(*id).is_ok_and(|entry| {
+                    if !entry.state.is_dismissable() {
+                        return false;
+                    }
+                    if tier == PopupTier::Modal {
+                        let outside_scope =
+                            owner_modal.is_none() || entry.owner_modal != owner_modal;
+                        return outside_scope
+                            && (entry.tier == PopupTier::Hint
+                                || (entry.tier == PopupTier::Auto
+                                    && entry.close == PopupClose::Auto
+                                    && entry.parent.is_none()));
+                    }
+                    tier == PopupTier::Auto
+                        && close == PopupClose::Auto
+                        && parent.is_none()
                         && entry.tier == PopupTier::Auto
-                        && (owner_modal.is_none() || entry.owner_modal != owner_modal)
-                })
-            })
-            .collect()
-    };
-    for root in roots {
-        crate::popup::dismiss::notify_dismiss(app, window, root, DismissReason::Programmatic);
-        close_popup(app, root)?;
-    }
-    Ok(())
-}
-
-fn close_hints(
-    app: &mut App,
-    window: WindowId,
-    keep_scope: Option<PopupId>,
-) -> Result<(), PopupError> {
-    let hints: Vec<PopupId> = {
-        let target = app
-            .windows
-            .get(&window)
-            .ok_or(PopupError::UnknownWindow { window })?;
-        target
-            .popups()
-            .order()
-            .iter()
-            .copied()
-            .filter(|id| {
-                target.popups().entry(*id).is_ok_and(|entry| {
-                    entry.tier == PopupTier::Hint
+                        && entry.close == PopupClose::Auto
                         && entry.parent.is_none()
-                        && (keep_scope.is_none() || entry.owner_modal != keep_scope)
                 })
             })
             .collect()
     };
-    for hint in hints {
-        crate::popup::dismiss::notify_dismiss(app, window, hint, DismissReason::Programmatic);
-        close_popup(app, hint)?;
+    for id in replaced {
+        crate::popup::dismiss::notify_dismiss(app, window, id, DismissReason::Programmatic);
+        close_popup(app, id)?;
     }
     Ok(())
 }
@@ -928,9 +897,11 @@ pub(crate) fn dismiss_topmost(app: &mut App, window: WindowId, reason: DismissRe
     let Ok(entry) = target.popups().entry(id) else {
         return false;
     };
-    if reason == DismissReason::Escape
-        && entry.dismiss.escape() == crate::popup::EscapePolicy::Ignore
-    {
+    let allowed = match entry.close {
+        PopupClose::Auto | PopupClose::Manual => true,
+        PopupClose::Modal { dismissible } => dismissible,
+    };
+    if !allowed && reason == DismissReason::Escape {
         return false;
     }
     crate::popup::dismiss::request_close(app, window, id, reason).unwrap_or(false)

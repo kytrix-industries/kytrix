@@ -104,8 +104,6 @@ pub struct FrameStats {
     pub layout: Option<crate::layout::LayoutReport>,
     pub painted_chunks: usize,
     pub primitives: usize,
-    pub popup_settle_rounds: usize,
-    pub popup_unsettled: bool,
     pub popup_opening: bool,
     pub popup_closing: bool,
     pub popup_animation_records: usize,
