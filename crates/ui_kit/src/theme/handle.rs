@@ -288,26 +288,44 @@ mod tests {
         };
         let _ = app.drain().expect("首帧").clone();
 
+        let frame_before = app.app().window(window).expect("窗口").frame_index();
         assert!(handle.set_appearance(app.app_mut(), Appearance::Dark));
-        let record = app.drain().expect("切深色").clone();
-
+        let dirty = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .get(reader)
+            .expect("恒定输出读者")
+            .dirty();
         assert!(
-            record.dirty_nodes.contains(&reader),
-            "读过主题的节点在写信号时就被标脏，与输出是否变化无关：{:?}",
-            record.dirty_nodes
+            dirty.intersects(
+                ui_core::node::dirty::DirtyFlags::BIND_STYLE
+                    | ui_core::node::dirty::DirtyFlags::BIND_TEXT
+                    | ui_core::node::dirty::DirtyFlags::BIND_A11Y,
+            ),
+            "读过主题的节点必须被 invalidate（BIND 通道），与输出是否变化无关：{dirty:?}"
         );
-        let quad = record
-            .frame
-            .as_ref()
-            .expect("已提交")
-            .quads
-            .iter()
-            .find(|quad| quad.node == reader)
-            .expect("恒定输出读者的图元");
+
+        let outcome = app
+            .app_mut()
+            .frame(window)
+            .expect("窗口")
+            .expect("切深色帧");
+        assert!(
+            matches!(outcome, ui_core::window::FrameOutcome::Idle),
+            "输出不变 ⇒ 比较后不标脏，帧必须 Idle：{outcome:?}"
+        );
         assert_eq!(
-            quad.fill.components,
-            ColorResolver.resolve(constant).components,
-            "输出不变：画出的填充仍是同一个值"
+            app.app().window(window).expect("窗口").frame_index(),
+            frame_before,
+            "Idle 帧不得推进 FrameIndex"
+        );
+        let record = app.frame_record();
+        assert!(
+            !record.dirty_nodes.contains(&reader),
+            "恒定输出读者不得被重绘：{:?}",
+            record.dirty_nodes
         );
     }
 

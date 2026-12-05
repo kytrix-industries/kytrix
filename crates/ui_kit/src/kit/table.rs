@@ -901,7 +901,7 @@ impl Table {
         tree.set_style(header_content, style)?;
         self.inner.sticky_x.set(x);
         self.inner.header_width.set(width);
-        app.request_repaint_window(window)?;
+        let _ = app.request_node_repaint(window, header_content)?;
         Ok(true)
     }
 

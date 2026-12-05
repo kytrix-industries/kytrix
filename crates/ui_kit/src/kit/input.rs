@@ -502,7 +502,7 @@ impl InputNode {
             self.reset_horizontal_scroll(app);
         }
         if changed || mirrored {
-            let _ = app.request_repaint_window(window);
+            let _ = app.request_frame(window);
         }
         changed
     }
@@ -515,7 +515,7 @@ impl InputNode {
             return false;
         };
         if changed {
-            let _ = app.request_repaint_window(window);
+            let _ = app.request_frame(window);
         }
         changed
     }
@@ -528,7 +528,7 @@ impl InputNode {
             if let Some(window) = self.root.window() {
                 let value = self.last_placeholder.borrow().clone();
                 let _ = app.text_edit_set_placeholder(window, self.editable, value.as_str());
-                let _ = app.request_repaint_window(window);
+                let _ = app.request_frame(window);
             }
         }
         changed

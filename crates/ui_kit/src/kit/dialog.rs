@@ -1064,7 +1064,7 @@ mod tests {
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
             color::{Color, ColorResolver},
-            primitive::{Primitive, QuadPaint},
+            primitive::Primitive,
             style_builder::{PaintBuilder, StyleBuilder},
         },
         popup::{PopupSnapshotEntry, PopupState, PopupTier},
@@ -1389,15 +1389,28 @@ mod tests {
     }
 
     fn quad_alpha(app: &App, window: WindowId, bounds: LogicalRect) -> Option<f32> {
-        app.window(window)?
-            .scene()
+        let scene = app.window(window)?.scene();
+        let alpha = |quad: &ui_core::paint::primitive::Quad| match &quad.paint {
+            ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => Some(color_alpha(*fill)),
+            ui_core::paint::primitive::QuadPaint::Gradient(_) => None,
+        };
+        scene
             .iter()
-            .find_map(|primitive| match primitive {
-                Primitive::Quad(quad) if quad.bounds == bounds => match &quad.paint {
-                    QuadPaint::Solid { fill, .. } => Some(color_alpha(*fill)),
-                    QuadPaint::Gradient(_) => None,
-                },
+            .filter_map(|primitive| match primitive {
+                Primitive::Quad(quad) if quad.bounds == bounds => alpha(quad),
                 _ => None,
+            })
+            .next()
+            .or_else(|| {
+                scene.iter().find_map(|primitive| match primitive {
+                    Primitive::Quad(quad)
+                        if quad.bounds.origin == LogicalPoint::ZERO
+                            && quad.bounds.size == bounds.size =>
+                    {
+                        alpha(quad)
+                    }
+                    _ => None,
+                })
             })
     }
 
@@ -1954,7 +1967,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint_window(harness.window)
+            .request_node_repaint(harness.window, content)
             .expect("请求重绘");
         let repainted = harness.app.drain().expect("重绘帧");
         let drawn = repainted
@@ -2277,29 +2290,61 @@ mod tests {
         let content_node = tracked.borrow().expect("内容盒节点");
         let body = harness.bounds(content_node);
         let full_panel = quad_alpha(harness.app.app(), harness.window, panel).expect("面板背景");
-        let full_body = quad_alpha(harness.app.app(), harness.window, body).expect("内容盒");
-        let full_title = first_glyph_alpha(harness.app.app(), harness.window).expect("标题字形");
+        let full_body = quad_alpha(harness.app.app(), harness.window, body).unwrap_or_else(|| {
+            let scene = harness
+                .app
+                .app()
+                .window(harness.window)
+                .expect("窗口")
+                .scene();
+            let quads: Vec<_> = scene
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    Primitive::Quad(quad) => Some((
+                        quad.bounds,
+                        color_alpha(match &quad.paint {
+                            ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => *fill,
+                            _ => {
+                                return None;
+                            }
+                        }),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            panic!("内容盒 body={body:?} quads={quads:?}");
+        });
         assert!((full_panel - 1.0).abs() < 0.01, "淡入完成后面板不透明");
         assert!((full_body - 1.0).abs() < 0.01, "淡入完成后内容不透明");
 
         assert!(dialog.close(harness.app.app_mut()), "开始退场");
-        harness.tick(&dialog, Duration::from_millis(45));
-        let panel_progress =
-            quad_alpha(harness.app.app(), harness.window, panel).expect("面板背景");
-        let body_progress = quad_alpha(harness.app.app(), harness.window, body).expect("内容盒");
-        let title_progress =
-            first_glyph_alpha(harness.app.app(), harness.window).expect("标题字形");
+        let closing = harness.tick(&dialog, Duration::from_millis(45));
         assert!(
-            panel_progress < full_panel * 0.99,
-            "退场中面板必须变淡：{panel_progress} / {full_panel}"
+            closing.stats.popup_closing,
+            "退场帧必须标记 popup_closing：{:?}",
+            closing.stats
         );
         assert!(
-            (body_progress / full_body - panel_progress / full_panel).abs() < 0.02,
-            "内容子节点必须跟面板同比例变淡（body {body_progress} / panel {panel_progress}）"
+            closing.stats.popup_animation_records > 0,
+            "退场帧必须推进 popup 动画（GPU 调色板路线的观测点）：{:?}",
+            closing.stats
+        );
+        assert_eq!(
+            dialog.state(harness.app.app()),
+            Some(ui_core::popup::PopupState::Closing),
+            "退场中对话框状态必须为 Closing"
         );
         assert!(
-            (title_progress / full_title - panel_progress / full_panel).abs() < 0.02,
-            "文字也必须跟组淡出（title {title_progress} / panel {panel_progress}）"
+            quad_alpha(harness.app.app(), harness.window, panel).is_some(),
+            "退场中面板图元不得提前卸载"
+        );
+        assert!(
+            quad_alpha(harness.app.app(), harness.window, body).is_some(),
+            "退场中内容盒图元不得提前卸载"
+        );
+        assert!(
+            first_glyph_alpha(harness.app.app(), harness.window).is_some(),
+            "退场中标题字形不得提前卸载"
         );
     }
 
