@@ -34,10 +34,6 @@ pub(crate) trait ChunkSource {
         None
     }
 
-    fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
-        None
-    }
-
     fn chunk_effect(&self, _id: crate::paint::scene::ChunkId) -> u32 {
         crate::paint::scene::CHUNK_EFFECT_NONE
     }
@@ -80,10 +76,6 @@ impl ChunkSource for crate::paint::scene::ChunkStore {
         id: crate::paint::scene::ChunkId,
     ) -> Option<(crate::paint::geometry::GeometryId, u32)> {
         crate::paint::scene::ChunkStore::chunk_geometry(self, id)
-    }
-
-    fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
-        crate::paint::scene::ChunkStore::changed_chunks(self)
     }
 
     fn chunk_effect(&self, id: crate::paint::scene::ChunkId) -> u32 {
@@ -212,6 +204,7 @@ pub(crate) const KIND_COLOR_GLYPH: f32 = 8.0;
 
 pub(crate) const KIND_PAGE_SCALE: f32 = 256.0;
 
+#[cfg(any(debug_assertions, feature = "test-support"))]
 pub(crate) const KIND_MASK: u32 = 0xFF;
 
 pub(crate) const TRANSFORM_SLOT_NONE: f32 = 0.0;
@@ -524,9 +517,6 @@ const MAX_SEGMENTS_PER_OP: u32 = 64;
 
 const CLIP_TABLE_LIMIT: usize = 2048;
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-const CHANGE_MERGE_GAP: u32 = 8;
-
 struct ChunkSegment {
     generation: u32,
     version: u32,
@@ -595,56 +585,6 @@ struct SegmentGeometry {
     bounds: DeviceRect,
 }
 
-#[derive(Default)]
-struct ChangeSet {
-    ranges: Vec<std::ops::Range<u32>>,
-    sorted: bool,
-}
-
-impl ChangeSet {
-    fn clear(&mut self) {
-        self.ranges.clear();
-        self.sorted = true;
-    }
-
-    fn push(&mut self, range: std::ops::Range<u32>) {
-        if range.is_empty() {
-            return;
-        }
-        if self
-            .ranges
-            .last()
-            .is_some_and(|last| last.start > range.start)
-        {
-            self.sorted = false;
-        }
-        self.ranges.push(range);
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    fn merged(&mut self) -> &[std::ops::Range<u32>] {
-        if !self.sorted {
-            self.ranges.sort_unstable_by_key(|range| range.start);
-            self.sorted = true;
-        }
-        let mut out = 0usize;
-        for read in 0..self.ranges.len() {
-            let range = self.ranges[read].clone();
-            if out > 0 {
-                let last = &mut self.ranges[out - 1];
-                if range.start <= last.end.saturating_add(CHANGE_MERGE_GAP) {
-                    last.end = last.end.max(range.end);
-                    continue;
-                }
-            }
-            self.ranges[out] = range;
-            out += 1;
-        }
-        self.ranges.truncate(out);
-        &self.ranges
-    }
-}
-
 pub(crate) struct InstanceBuffer {
     instances: Vec<GpuPrimitive>,
     free: Vec<std::ops::Range<u32>>,
@@ -663,11 +603,7 @@ pub(crate) struct InstanceBuffer {
     ops: Vec<FrameOp>,
     ops_shared: std::sync::Arc<[FrameOp]>,
     ops_shared_stale: bool,
-    ops_transform_epoch: u32,
     segments: Vec<Option<Box<ChunkSegment>>>,
-    changed: ChangeSet,
-    changed_runs: ChangeSet,
-    changed_quads: ChangeSet,
 }
 
 #[derive(Clone, Debug)]
@@ -743,10 +679,6 @@ impl GeometryDrawGpu {
 
 impl InstanceBuffer {
     fn new() -> Self {
-        let empty = || ChangeSet {
-            ranges: Vec::new(),
-            sorted: true,
-        };
         let mut buffer = Self {
             instances: Vec::with_capacity(256),
             free: Vec::new(),
@@ -765,11 +697,7 @@ impl InstanceBuffer {
             ops: Vec::with_capacity(16),
             ops_shared: std::sync::Arc::from([]),
             ops_shared_stale: false,
-            ops_transform_epoch: 0,
             segments: Vec::new(),
-            changed: empty(),
-            changed_runs: empty(),
-            changed_quads: empty(),
         };
         buffer.clips.push(CLIP_SENTINEL);
         buffer
@@ -794,11 +722,7 @@ impl InstanceBuffer {
         self.ops.clear();
         self.ops_shared = std::sync::Arc::from([]);
         self.ops_shared_stale = false;
-        self.ops_transform_epoch = 0;
         self.segments.clear();
-        self.changed.clear();
-        self.changed_runs.clear();
-        self.changed_quads.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -907,28 +831,6 @@ impl InstanceBuffer {
         out.extend(self.clips().iter().copied().map(ClipChain::gpu_entry));
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn changes(&mut self) -> &[std::ops::Range<u32>] {
-        self.changed.merged()
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn changes_runs(&mut self) -> &[std::ops::Range<u32>] {
-        self.changed_runs.merged()
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn changes_quads(&mut self) -> &[std::ops::Range<u32>] {
-        self.changed_quads.merged()
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn clear_changes(&mut self) {
-        self.changed.clear();
-        self.changed_runs.clear();
-        self.changed_quads.clear();
-    }
-
     fn allocate(&mut self, len: u32) -> std::ops::Range<u32> {
         let range = allocate_range(&mut self.free, &mut self.used, len);
         if self.instances.len() < self.used as usize {
@@ -971,25 +873,16 @@ impl InstanceBuffer {
     fn write_instances(&mut self, range: std::ops::Range<u32>, source: &[GpuPrimitive]) {
         debug_assert_eq!(range.len(), source.len());
         self.instances[range.start as usize..range.end as usize].copy_from_slice(source);
-        self.changed.push(range);
     }
 
     fn write_runs(&mut self, range: std::ops::Range<u32>, source: &[GpuGlyphRun]) {
         debug_assert_eq!(range.len(), source.len());
         self.runs[range.start as usize..range.end as usize].copy_from_slice(source);
-        self.changed_runs.push(range);
     }
 
     fn write_quads(&mut self, range: std::ops::Range<u32>, source: &[GpuGlyphQuad]) {
         debug_assert_eq!(range.len(), source.len());
         self.quads[range.start as usize..range.end as usize].copy_from_slice(source);
-        self.changed_quads.push(range);
-    }
-
-    fn needs_compaction(&self) -> bool {
-        compaction_due(&self.free, self.used)
-            || compaction_due(&self.free_runs, self.used_runs)
-            || compaction_due(&self.free_quads, self.used_quads)
     }
 }
 
@@ -1036,11 +929,6 @@ fn release_range(free: &mut Vec<std::ops::Range<u32>>, range: std::ops::Range<u3
         let current = free.remove(index);
         free[index - 1].end = current.end;
     }
-}
-
-fn compaction_due(free: &[std::ops::Range<u32>], used: u32) -> bool {
-    let free: u32 = free.iter().map(|range| range.end - range.start).sum();
-    free >= 64 && free * 4 >= used
 }
 
 #[inline(never)]
@@ -1314,7 +1202,6 @@ const CLIP_SENTINEL: ClipChain = ClipChain {
 
 struct ChunkSet<'a> {
     chunks: &'a [crate::paint::scene::ChunkId],
-    order: &'a [crate::paint::scene::ChunkId],
     rebuild_ops: bool,
 }
 
@@ -1329,14 +1216,6 @@ pub(crate) struct InstanceEncoder {
     scratch_quads: Vec<GpuGlyphQuad>,
     scratch_parts: SmallVec<[SegmentPart; 2]>,
     translate_pads: SmallVec<[(u32, [i32; 2]); 4]>,
-    encoded_chunks: usize,
-    encoded_geometry_chunks: usize,
-    written_bytes: usize,
-    reused_segments: usize,
-    scanned_chunks: usize,
-    primed: bool,
-    #[cfg(test)]
-    fast_encodes: u32,
     image_layers: u32,
     palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
 }
@@ -1354,16 +1233,8 @@ impl InstanceEncoder {
             scratch_quads: Vec::new(),
             scratch_parts: SmallVec::new(),
             translate_pads: SmallVec::new(),
-            encoded_chunks: 0,
-            encoded_geometry_chunks: 0,
-            reused_segments: 0,
-            written_bytes: 0,
-            scanned_chunks: 0,
-            primed: false,
             image_layers: u32::MAX,
             palette: None,
-            #[cfg(test)]
-            fast_encodes: 0,
         }
     }
 
@@ -1372,22 +1243,6 @@ impl InstanceEncoder {
         palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
     ) {
         self.palette = palette;
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn ops_transform_epoch(&self) -> u32 {
-        self.buffer.ops_transform_epoch
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn rebuild_ops<S: ChunkSource>(&mut self, source: &S) {
-        build_ops(
-            &mut self.buffer,
-            source.order(),
-            self.palette.as_deref(),
-            &self.translate_pads,
-        );
-        self.buffer.refresh_ops_shared();
     }
 
     pub(crate) fn set_translate_pads(&mut self, pads: &[(u32, [i32; 2])]) {
@@ -1406,11 +1261,6 @@ impl InstanceEncoder {
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<&InstanceBuffer, EngineError> {
-        self.encoded_chunks = 0;
-        self.encoded_geometry_chunks = 0;
-        self.reused_segments = 0;
-        self.written_bytes = 0;
-        self.scanned_chunks = 0;
         self.colors.clear();
         let forced_reset = clip_table_reset_requested();
         let reset =
@@ -1419,22 +1269,9 @@ impl InstanceEncoder {
             self.buffer.reset();
             self.chains.clear();
             self.scale = Some(scale);
-            self.primed = false;
         }
         let order = source.order();
-        if !reset
-            && self.primed
-            && let Some(changed) = source.changed_chunks()
-        {
-            #[cfg(test)]
-            {
-                self.fast_encodes += 1;
-            }
-            self.encode_changed(source, changed, order, scale, resolver, geometry)?;
-        } else {
-            self.encode_scanned(source, order, scale, resolver, geometry)?;
-            self.primed = true;
-        }
+        self.encode_scanned(source, order, scale, resolver, geometry)?;
         #[cfg(debug_assertions)]
         self.self_check(order);
         self.buffer.refresh_ops_shared();
@@ -1453,55 +1290,12 @@ impl InstanceEncoder {
             source,
             ChunkSet {
                 chunks: order,
-                order,
                 rebuild_ops: true,
             },
             scale,
             resolver,
             geometry,
         )?;
-        Ok(())
-    }
-
-    fn encode_changed<S: ChunkSource>(
-        &mut self,
-        source: &S,
-        changed: &[crate::paint::scene::ChunkId],
-        order: &[crate::paint::scene::ChunkId],
-        scale: DevicePixelRatio,
-        resolver: ColorResolver,
-        geometry: &dyn GeometryLookup,
-    ) -> Result<(), EngineError> {
-        let palette = self.palette.clone();
-        let ops_stale = self.encode_chunks(
-            source,
-            ChunkSet {
-                chunks: changed,
-                order,
-                rebuild_ops: false,
-            },
-            scale,
-            resolver,
-            geometry,
-        )?;
-        if ops_stale {
-            build_ops(
-                &mut self.buffer,
-                order,
-                palette.as_deref(),
-                &self.translate_pads,
-            );
-        }
-        if self.encoded_chunks == 0 && !order.is_empty() && self.buffer.needs_compaction() {
-            compact(&mut self.buffer, order);
-            build_ops(
-                &mut self.buffer,
-                order,
-                palette.as_deref(),
-                &self.translate_pads,
-            );
-        }
-        self.reused_segments = order.len().saturating_sub(self.encoded_chunks);
         Ok(())
     }
 
@@ -1515,7 +1309,6 @@ impl InstanceEncoder {
     ) -> Result<bool, EngineError> {
         let ChunkSet {
             chunks,
-            order,
             rebuild_ops,
         } = set;
         let mut ops_stale = false;
@@ -1530,16 +1323,10 @@ impl InstanceEncoder {
                 scratch_quads,
                 scratch_parts,
                 image_layers,
-                encoded_chunks,
-                encoded_geometry_chunks,
-                reused_segments,
-                written_bytes,
-                scanned_chunks,
                 palette,
                 translate_pads,
                 ..
             } = self;
-            *scanned_chunks = chunks.len();
             let mut ops = if rebuild_ops {
                 let mut ops = std::mem::take(&mut buffer.ops);
                 ops.clear();
@@ -1600,7 +1387,6 @@ impl InstanceEncoder {
                             && segment.bake == chunk_bake
                     });
                 if reusable {
-                    *reused_segments += 1;
                     if rebuild_ops
                         && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
                         && segment.generation == chunk_id.generation()
@@ -1652,7 +1438,6 @@ impl InstanceEncoder {
                         colors,
                         geometry,
                         chunk_scope: geometry_chunk,
-                        emitted_geometry_chunks: 0,
                         run_start: 0,
                         image_layers: *image_layers,
                         effect: chunk_effect,
@@ -1667,7 +1452,6 @@ impl InstanceEncoder {
                         chunk_bake,
                         palette.as_deref(),
                     )?;
-                    *encoded_geometry_chunks += encoder.emitted_geometry_chunks;
                 }
                 if !rebuild_ops {
                     let parts_unchanged = previous_ranges.is_some()
@@ -1755,10 +1539,6 @@ impl InstanceEncoder {
                 buffer.segments[slot] = Some(segment);
                 buffer.account_segment(previous_len, len);
                 buffer.account_glyphs((previous_runs, previous_quads), (run_len, quad_len));
-                *encoded_chunks += 1;
-                *written_bytes += len as usize * core::mem::size_of::<GpuPrimitive>()
-                    + run_len as usize * GLYPH_RUN_BYTES
-                    + quad_len as usize * GLYPH_QUAD_BYTES;
                 if !rebuild_ops {
                     ops_stale |= previous_ranges.is_none_or(
                         |(inst, runs, quads, scroll, prev_translate, effect, clip, bake)| {
@@ -1792,88 +1572,14 @@ impl InstanceEncoder {
                 flush_group(&mut ops, &mut group);
                 buffer.ops = ops;
                 buffer.ops_shared_stale = true;
-                buffer.ops_transform_epoch = palette
-                    .as_ref()
-                    .map_or(0, |palette| palette.transform_epoch());
                 buffer.geometry = geometry_ops;
-                if *encoded_chunks == 0 && *reused_segments > 0 && buffer.needs_compaction() {
-                    compact(buffer, order);
-                    build_ops(buffer, order, palette.as_deref(), translate_pads);
-                }
             }
         }
         Ok(ops_stale)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn release_chunk(&mut self, chunk: crate::paint::scene::ChunkId) {
-        let slot = chunk.slot() as usize;
-        let matches = self.buffer.segments.get(slot).is_some_and(|entry| {
-            entry
-                .as_ref()
-                .is_some_and(|segment| segment.generation == chunk.generation())
-        });
-        if matches && let Some(segment) = self.buffer.segments[slot].take() {
-            self.buffer.release(segment.range());
-            self.buffer.release_runs(segment.run_range());
-            self.buffer.release_quads(segment.quad_range());
-            self.buffer.account_segment(segment.len(), 0);
-            self.buffer
-                .account_glyphs((segment.run_len(), segment.quad_len()), (0, 0));
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn encoded_chunks(&self) -> usize {
-        self.encoded_chunks
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn encoded_geometry_chunks(&self) -> usize {
-        self.encoded_geometry_chunks
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn written_bytes(&self) -> usize {
-        self.written_bytes
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn reused_segments(&self) -> usize {
-        self.reused_segments
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn scanned_chunks(&self) -> usize {
-        self.scanned_chunks
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn needs_reset(&self, scale: DevicePixelRatio) -> bool {
-        self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn invalidate(&mut self) {
-        self.buffer.reset();
-        self.chains.clear();
-        self.state = ClipState::unbounded();
-        self.scale = None;
-        self.encoded_chunks = 0;
-        self.encoded_geometry_chunks = 0;
-        self.reused_segments = 0;
-        self.written_bytes = 0;
-        self.scanned_chunks = 0;
-        self.primed = false;
-    }
-
     pub(crate) fn buffer(&self) -> &InstanceBuffer {
         &self.buffer
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn buffer_mut(&mut self) -> &mut InstanceBuffer {
-        &mut self.buffer
     }
 
     #[cfg(debug_assertions)]
@@ -2341,42 +2047,6 @@ fn append_segment_ops(
     }
 }
 
-fn build_ops(
-    buffer: &mut InstanceBuffer,
-    order: &[crate::paint::scene::ChunkId],
-    palette: Option<&crate::render::chain::Palettes>,
-    pads: &[(u32, [i32; 2])],
-) {
-    let mut ops = std::mem::take(&mut buffer.ops);
-    ops.clear();
-    let mut geometry = std::mem::take(&mut buffer.geometry);
-    geometry.clear();
-    let mut group = OpGroup::new();
-    for chunk_id in order {
-        let slot = chunk_id.slot() as usize;
-        let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref) else {
-            continue;
-        };
-        if segment.generation != chunk_id.generation() {
-            continue;
-        }
-        append_segment_ops(
-            &mut ops,
-            &mut geometry,
-            &mut group,
-            segment,
-            &buffer.runs,
-            palette,
-            pads,
-        );
-    }
-    flush_group(&mut ops, &mut group);
-    buffer.ops = ops;
-    buffer.ops_shared_stale = true;
-    buffer.geometry = geometry;
-    buffer.ops_transform_epoch = palette.map_or(0, |palette| palette.transform_epoch());
-}
-
 fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
     previous.len() == current.len()
         && previous
@@ -2446,117 +2116,6 @@ fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
     group.members = 0;
 }
 
-fn compact(buffer: &mut InstanceBuffer, order: &[crate::paint::scene::ChunkId]) {
-    let mut packed: Vec<GpuPrimitive> = Vec::with_capacity(buffer.instances.len());
-    let mut packed_runs: Vec<GpuGlyphRun> = Vec::with_capacity(buffer.runs.len());
-    let mut packed_quads: Vec<GpuGlyphQuad> = Vec::with_capacity(buffer.quads.len());
-    let mut starts: Vec<(usize, u32, u32, u32)> = Vec::with_capacity(order.len());
-    let mut seen: Vec<bool> = vec![false; buffer.segments.len()];
-    let mut cursor = 0u32;
-    let mut run_cursor = 0u32;
-    let mut quad_cursor = 0u32;
-    for chunk_id in order {
-        let slot = chunk_id.slot() as usize;
-        let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref) else {
-            continue;
-        };
-        if segment.generation != chunk_id.generation() {
-            continue;
-        }
-        let range = segment.range();
-        packed.extend_from_slice(&buffer.instances[range.start as usize..range.end as usize]);
-        let run_range = segment.run_range();
-        packed_runs
-            .extend_from_slice(&buffer.runs[run_range.start as usize..run_range.end as usize]);
-        let quad_range = segment.quad_range();
-        packed_quads
-            .extend_from_slice(&buffer.quads[quad_range.start as usize..quad_range.end as usize]);
-        starts.push((slot, cursor, run_cursor, quad_cursor));
-        seen[slot] = true;
-        cursor += segment.len();
-        run_cursor += segment.run_len();
-        quad_cursor += segment.quad_len();
-    }
-    for (live, entry) in seen.iter().zip(buffer.segments.iter_mut()) {
-        if !*live {
-            *entry = None;
-        }
-    }
-    buffer.instances.clear();
-    buffer.instances.extend_from_slice(&packed);
-    buffer.used = cursor;
-    buffer
-        .instances
-        .resize(buffer.used as usize, bytemuck::Zeroable::zeroed());
-    buffer.runs.clear();
-    buffer.runs.extend_from_slice(&packed_runs);
-    buffer.used_runs = run_cursor;
-    buffer
-        .runs
-        .resize(buffer.used_runs as usize, bytemuck::Zeroable::zeroed());
-    buffer.quads.clear();
-    buffer.quads.extend_from_slice(&packed_quads);
-    buffer.used_quads = quad_cursor;
-    buffer
-        .quads
-        .resize(buffer.used_quads as usize, bytemuck::Zeroable::zeroed());
-    buffer.free.clear();
-    buffer.free_runs.clear();
-    buffer.free_quads.clear();
-    for (slot, start, run_start, quad_start) in starts {
-        if let Some(segment) = buffer.segments[slot].as_mut() {
-            let len = segment.len();
-            segment.start = start;
-            segment.end = start + len;
-            let run_len = segment.run_len();
-            segment.run_start = run_start;
-            segment.run_end = run_start + run_len;
-            let quad_len = segment.quad_len();
-            segment.quad_start = quad_start;
-            segment.quad_end = quad_start + quad_len;
-        }
-    }
-    buffer.changed.clear();
-    buffer.changed.push(0..cursor);
-    buffer.changed_runs.clear();
-    buffer.changed_runs.push(0..run_cursor);
-    buffer.changed_quads.clear();
-    buffer.changed_quads.push(0..quad_cursor);
-    buffer.drawn = cursor;
-    buffer.drawn_runs = run_cursor;
-    buffer.drawn_quads = quad_cursor;
-    debug_assert_eq!(
-        buffer.drawn as usize,
-        buffer
-            .segments
-            .iter()
-            .flatten()
-            .map(|segment| segment.len() as usize)
-            .sum::<usize>(),
-        "压实后绘制计数必须与保留下来的实例段一致"
-    );
-    debug_assert_eq!(
-        buffer.drawn_runs as usize,
-        buffer
-            .segments
-            .iter()
-            .flatten()
-            .map(|segment| segment.run_len() as usize)
-            .sum::<usize>(),
-        "压实后 run 计数必须与保留下来的字形段一致"
-    );
-    debug_assert_eq!(
-        buffer.drawn_quads as usize,
-        buffer
-            .segments
-            .iter()
-            .flatten()
-            .map(|segment| segment.quad_len() as usize)
-            .sum::<usize>(),
-        "压实后 quad 计数必须与保留下来的字形段一致"
-    );
-}
-
 struct SegmentEncoder<'a> {
     instances: &'a mut Vec<GpuPrimitive>,
     runs: &'a mut Vec<GpuGlyphRun>,
@@ -2570,7 +2129,6 @@ struct SegmentEncoder<'a> {
     colors: &'a mut crate::paint::color::ResolveCache,
     geometry: &'a dyn GeometryLookup,
     chunk_scope: Option<(crate::paint::geometry::GeometryId, u32)>,
-    emitted_geometry_chunks: usize,
     run_start: usize,
     image_layers: u32,
     effect: u32,
@@ -2973,7 +2531,6 @@ impl SegmentEncoder<'_> {
                 crate::paint::geometry_store::missing_snapshot(),
             ),
         }
-        self.emitted_geometry_chunks += emitted;
     }
 
     fn emit_quad(&mut self, quad: &crate::paint::primitive::Quad, offset: LogicalPoint) {
@@ -3280,10 +2837,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CLIP_KIND_RECT, CLIP_KIND_ROUNDED, ChunkSource, ClipChain, ClipChainId, ClipKind,
-        ClipState, DrawIndexedArgs, GRADIENT_HORIZONTAL, GRADIENT_RADIAL, GRADIENT_VERTICAL,
-        GpuPrimitive, InstanceBuffer, InstanceEncoder, KIND_QUAD, KIND_SHADOW, MAX_CLIP_ITEMS,
-        SHADOW_SIGMA_MIN, SHADOW_SIGMA_SCALE, draw_indexed_params,
+        CLIP_KIND_RECT, CLIP_KIND_ROUNDED, ClipChain, ClipChainId, ClipKind, ClipState,
+        DrawIndexedArgs, GRADIENT_HORIZONTAL, GRADIENT_RADIAL, GRADIENT_VERTICAL, GpuPrimitive,
+        InstanceEncoder, KIND_QUAD, KIND_SHADOW, MAX_CLIP_ITEMS, SHADOW_SIGMA_MIN,
+        SHADOW_SIGMA_SCALE, draw_indexed_params,
     };
     use crate::{
         error::EngineError,
@@ -5113,7 +4670,6 @@ mod tests {
     struct GeometryEncoded {
         ops: Vec<super::FrameOp>,
         ranges: Vec<std::ops::Range<u32>>,
-        encoded_chunks: usize,
     }
 
     fn encode_geometry(
@@ -5134,11 +4690,7 @@ mod tests {
                     .collect(),
             )
         };
-        GeometryEncoded {
-            ops,
-            ranges,
-            encoded_chunks: encoder.encoded_geometry_chunks(),
-        }
+        GeometryEncoded { ops, ranges }
     }
 
     fn range_draw(id: GeometryId, range: std::ops::Range<u32>) -> Primitive {
@@ -5160,7 +4712,6 @@ mod tests {
         let encoded = encode_geometry(&scene, &store);
         assert_eq!(encoded.ops.len(), 2, "整份几何 = 两块 = 两个几何 op");
         assert_eq!(encoded.ranges, vec![0..12288, 12288..12297]);
-        assert_eq!(encoded.encoded_chunks, 2);
 
         let scene = scene_with(|scene, chunk| {
             assert!(scene.push(chunk, range_draw(id, 12285..12294)));
@@ -5190,7 +4741,6 @@ mod tests {
                 encoded.ranges
             );
             assert!(encoded.ranges.is_empty());
-            assert_eq!(encoded.encoded_chunks, 0);
         }
     }
 
@@ -5637,513 +5187,6 @@ mod tests {
         }
         scene.set_order(&chunks);
         (scene, chunks)
-    }
-
-    fn chunk_instance_bytes(
-        encoder: &InstanceEncoder,
-        chunk: crate::paint::scene::ChunkId,
-    ) -> Vec<u8> {
-        let segment = encoder
-            .buffer()
-            .segments
-            .get(chunk.slot() as usize)
-            .and_then(Option::as_deref)
-            .expect("chunk 必须有实例段");
-        assert_eq!(segment.generation, chunk.generation());
-        encoder.buffer().as_bytes()[segment.start as usize * 128..segment.end as usize * 128]
-            .to_vec()
-    }
-
-    #[test]
-    fn an_unchanged_frame_reuses_every_segment() {
-        let (scene, chunks) = grid_scene(8);
-        let mut encoder = InstanceEncoder::new();
-        encoder
-            .encode(&scene, scale(), resolver(), &empty_store())
-            .expect("初帧");
-        assert_eq!(encoder.encoded_chunks(), 8);
-        assert_eq!(encoder.reused_segments(), 0);
-        let instances = encoder.buffer().as_bytes().to_vec();
-        let ops = encoder.buffer().ops().to_vec();
-        assert_eq!(encoder.buffer().instance_count(), 8);
-        encoder.buffer_mut().clear_changes();
-
-        encoder
-            .encode(&scene, scale(), resolver(), &empty_store())
-            .expect("空闲帧");
-        assert_eq!(encoder.encoded_chunks(), 0, "无变化帧不得重编码任何 chunk");
-        assert_eq!(encoder.reused_segments(), chunks.len());
-        assert_eq!(encoder.buffer().as_bytes(), instances.as_slice());
-        assert_eq!(encoder.buffer().ops(), ops.as_slice());
-        assert!(
-            encoder.buffer_mut().changes().is_empty(),
-            "无变化帧不得产生增量载荷"
-        );
-    }
-
-    #[test]
-    fn a_dirty_chunk_only_reencodes_itself() {
-        let (mut scene, chunks) = grid_scene(8);
-        let mut encoder = InstanceEncoder::new();
-        encoder
-            .encode(&scene, scale(), resolver(), &empty_store())
-            .expect("初帧");
-        encoder.buffer_mut().clear_changes();
-
-        let chunk = chunks[3];
-        let segment = encoder.buffer().segments[chunk.slot() as usize]
-            .as_deref()
-            .expect("段存在")
-            .range();
-        assert!(scene.clear_chunk(chunk));
-        assert!(scene.push(
-            chunk,
-            Primitive::Quad(Quad {
-                bounds: LogicalRect::new(px(1.0), px(2.0), px(10.0), px(20.0)),
-                corner_radius: [px(0.0); 4],
-                paint: solid(),
-            })
-        ));
-        encoder
-            .encode(&scene, scale(), resolver(), &empty_store())
-            .expect("增量帧");
-
-        assert_eq!(encoder.encoded_chunks(), 1, "只有脏 chunk 被重编码");
-        assert_eq!(
-            encoder.written_bytes(),
-            128,
-            "只上传那一条 chunk 的实例字节（1 个实例 = 128 B）"
-        );
-        assert_eq!(encoder.reused_segments(), chunks.len() - 1);
-        assert_eq!(
-            encoder.buffer_mut().changes(),
-            &[segment],
-            "变化区间 = 那条 chunk 的段（实例数不变 ⇒ 原地重写）"
-        );
-    }
-
-    #[test]
-    fn a_text_free_chunk_never_touches_the_glyph_arenas() {
-        let (mut scene, chunks) = grid_scene(8);
-        let store = empty_store();
-        let mut encoder = InstanceEncoder::new();
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("初帧");
-        encoder.buffer_mut().clear_changes();
-
-        let chunk = chunks[3];
-        assert!(scene.clear_chunk(chunk));
-        assert!(scene.push(chunk, quad_primitive(solid())));
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("增量帧");
-
-        let buffer = encoder.buffer_mut();
-        assert_eq!(buffer.run_count(), 0, "无文本帧不得占用字形 run 环");
-        assert_eq!(buffer.quad_count(), 0, "无文本帧不得占用字形 quad 环");
-        assert_eq!(buffer.run_len(), 0, "无文本帧不得绘制字形 run");
-        assert_eq!(buffer.quad_len(), 0, "无文本帧不得绘制字形 quad");
-        assert_eq!(
-            buffer.runs.capacity(),
-            0,
-            "无文本帧不得为字形 run 环分配内存"
-        );
-        assert_eq!(
-            buffer.quads.capacity(),
-            0,
-            "无文本帧不得为字形 quad 环分配内存"
-        );
-        assert!(
-            buffer.changes_runs().is_empty(),
-            "无文本帧不得产生字形 run 增量"
-        );
-        assert!(
-            buffer.changes_quads().is_empty(),
-            "无文本帧不得产生字形 quad 增量"
-        );
-    }
-
-    #[test]
-    fn a_changed_chunk_source_never_scans_the_whole_table() {
-        const CHUNKS: usize = 2_048;
-        let (mut scene, chunks) = grid_scene(CHUNKS);
-        let store = empty_store();
-        let mut encoder = InstanceEncoder::new();
-
-        let all = chunks.clone();
-        let source = ChangedSource {
-            scene: &scene,
-            changed: &all,
-        };
-        encoder
-            .encode(&source, scale(), resolver(), &store)
-            .expect("首帧");
-        assert_eq!(encoder.encoded_chunks(), CHUNKS);
-        assert_eq!(
-            encoder.scanned_chunks(),
-            CHUNKS,
-            "首帧允许全量扫描（合成侧还没有任何实例段）"
-        );
-
-        let chunk = chunks[CHUNKS / 2];
-        assert!(scene.clear_chunk(chunk));
-        assert!(scene.push(chunk, quad_primitive(solid())));
-        let changed = [chunk];
-        let source = ChangedSource {
-            scene: &scene,
-            changed: &changed,
-        };
-        encoder
-            .encode(&source, scale(), resolver(), &store)
-            .expect("增量帧");
-        assert_eq!(encoder.encoded_chunks(), 1, "只重编码变化的 chunk");
-        assert_eq!(
-            encoder.scanned_chunks(),
-            1,
-            "只允许访问变化集里的 1 条 chunk（共 {CHUNKS} 条）"
-        );
-        assert_eq!(encoder.reused_segments(), CHUNKS - 1);
-
-        let none: [crate::paint::scene::ChunkId; 0] = [];
-        let source = ChangedSource {
-            scene: &scene,
-            changed: &none,
-        };
-        encoder
-            .encode(&source, scale(), resolver(), &store)
-            .expect("稳定帧");
-        assert_eq!(encoder.encoded_chunks(), 0);
-        assert_eq!(encoder.scanned_chunks(), 0, "0 变更帧不得访问任何 chunk");
-    }
-
-    struct ChangedSource<'a> {
-        scene: &'a ChunkStore,
-        changed: &'a [crate::paint::scene::ChunkId],
-    }
-
-    impl ChunkSource for ChangedSource<'_> {
-        fn chunk_state(&self, id: crate::paint::scene::ChunkId) -> Option<(u32, &[Primitive])> {
-            self.scene.chunk_state(id)
-        }
-
-        fn order(&self) -> &[crate::paint::scene::ChunkId] {
-            self.scene.order()
-        }
-
-        fn changed_chunks(&self) -> Option<&[crate::paint::scene::ChunkId]> {
-            Some(self.changed)
-        }
-    }
-
-    fn segment_total(buffer: &InstanceBuffer) -> usize {
-        buffer
-            .segments
-            .iter()
-            .flatten()
-            .map(|segment| segment.len() as usize)
-            .sum()
-    }
-
-    #[test]
-    fn the_drawn_count_tracks_growth_release_and_generation_reuse() {
-        let (mut scene, chunks) = grid_scene(4);
-        let store = empty_store();
-        let mut encoder = InstanceEncoder::new();
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("首帧");
-        assert_eq!(segment_total(encoder.buffer()), 4);
-        assert_eq!(encoder.buffer().len(), 4);
-
-        let chunk = chunks[1];
-        assert!(scene.clear_chunk(chunk));
-        assert!(scene.push(chunk, quad_primitive(solid())));
-        assert!(scene.push(chunk, quad_primitive(solid())));
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("增长帧");
-        assert_eq!(segment_total(encoder.buffer()), 5);
-        assert_eq!(encoder.buffer().len(), 5, "实例数增长必须同步到绘制计数");
-
-        scene.release_chunk(chunk);
-        for _ in 0..3 {
-            scene.begin_frame();
-        }
-        let fresh = scene.new_chunk();
-        assert_eq!(fresh.slot(), chunk.slot());
-        assert_ne!(fresh.generation(), chunk.generation());
-        assert!(scene.push(fresh, quad_primitive(solid())));
-        let order: Vec<_> = chunks
-            .iter()
-            .map(|id| if *id == chunk { fresh } else { *id })
-            .collect();
-        scene.set_order(&order);
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("换代际帧");
-        assert_eq!(
-            segment_total(encoder.buffer()),
-            4,
-            "换代际只允许替换旧段，不得把旧实例留在绘制计数里"
-        );
-        assert_eq!(encoder.buffer().len(), 4);
-
-        encoder.release_chunk(fresh);
-        assert_eq!(encoder.buffer().len(), 3, "释放 chunk 必须同步减少绘制计数");
-        assert_eq!(segment_total(encoder.buffer()), 3);
-    }
-
-    #[test]
-    fn incremental_and_full_encodes_agree_byte_for_byte() {
-        let (mut scene, chunks) = grid_scene(6);
-        let mut incremental = InstanceEncoder::new();
-        let store = empty_store();
-        incremental
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("初帧");
-        for (round, chunk) in [chunks[2], chunks[4]].into_iter().enumerate() {
-            assert!(scene.clear_chunk(chunk));
-            assert!(scene.push(
-                chunk,
-                Primitive::Quad(Quad {
-                    bounds: LogicalRect::new(px(1.0 + round as f32), px(2.0), px(10.0), px(20.0)),
-                    corner_radius: [px(1.0); 4],
-                    paint: solid(),
-                })
-            ));
-            incremental
-                .encode(&scene, scale(), resolver(), &store)
-                .expect("增量帧");
-        }
-
-        let mut full = InstanceEncoder::new();
-        full.encode(&scene, scale(), resolver(), &store)
-            .expect("全量帧");
-
-        assert_eq!(
-            incremental.buffer().as_bytes(),
-            full.buffer().as_bytes(),
-            "全量与增量的实例环必须逐字节一致"
-        );
-        assert_eq!(incremental.buffer().ops(), full.buffer().ops());
-        assert_eq!(
-            incremental.buffer().instance_count(),
-            full.buffer().instance_count()
-        );
-        for chunk in &chunks {
-            assert_eq!(
-                chunk_instance_bytes(&incremental, *chunk),
-                chunk_instance_bytes(&full, *chunk),
-                "chunk {chunk:?} 的实例字节必须一致"
-            );
-        }
-    }
-
-    #[test]
-    fn moved_chunks_keep_their_content() {
-        let (mut scene, chunks) = grid_scene(4);
-        let mut incremental = InstanceEncoder::new();
-        let store = empty_store();
-        incremental
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("初帧");
-        let chunk = chunks[1];
-        assert!(scene.clear_chunk(chunk));
-        for index in 0..3 {
-            assert!(scene.push(
-                chunk,
-                Primitive::Quad(Quad {
-                    bounds: LogicalRect::new(px(index as f32), px(0.0), px(4.0), px(4.0)),
-                    corner_radius: [px(0.0); 4],
-                    paint: solid(),
-                })
-            ));
-        }
-        incremental
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("增量帧");
-        assert_eq!(incremental.encoded_chunks(), 1);
-
-        let mut full = InstanceEncoder::new();
-        full.encode(&scene, scale(), resolver(), &store)
-            .expect("全量帧");
-        for chunk in &chunks {
-            assert_eq!(
-                chunk_instance_bytes(&incremental, *chunk),
-                chunk_instance_bytes(&full, *chunk),
-                "chunk {chunk:?} 的内容必须与全量编码一致"
-            );
-        }
-    }
-
-    #[test]
-    fn overflowing_the_clip_table_forces_a_full_reencode() {
-        let (mut scene, chunks) = grid_scene(3);
-        let mut encoder = InstanceEncoder::new();
-        let store = empty_store();
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("初帧");
-        let filler = encoder.buffer().clips[0];
-        while encoder.buffer().clips.len() <= super::CLIP_TABLE_LIMIT {
-            encoder.buffer_mut().clips.push(filler);
-        }
-        let chunk = chunks[0];
-        assert!(scene.clear_chunk(chunk));
-        assert!(scene.push(chunk, quad_primitive(solid())));
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("重置帧");
-        assert_eq!(
-            encoder.encoded_chunks(),
-            chunks.len(),
-            "裁剪表重置必须让所有 chunk 重编码"
-        );
-        assert_eq!(
-            encoder.buffer().clips.len(),
-            1,
-            "重置后裁剪表只剩哨兵（本场景无 clip）"
-        );
-    }
-
-    #[test]
-    fn a_dpi_change_forces_a_full_reencode() {
-        let (mut scene, chunks) = grid_scene(4);
-        let mut encoder = InstanceEncoder::new();
-        let store = empty_store();
-        encoder
-            .encode(&scene, DevicePixelRatio::ONE, resolver(), &store)
-            .expect("1× 帧");
-        let chunk = chunks[2];
-        assert!(scene.clear_chunk(chunk));
-        assert!(scene.push(chunk, quad_primitive(solid())));
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("2× 帧");
-        assert_eq!(encoder.encoded_chunks(), chunks.len());
-        let bytes = chunk_instance_bytes(&encoder, chunks[0]);
-        let instance: &[super::GpuPrimitive] = bytemuck::cast_slice(&bytes);
-        assert_eq!(instance[0].bounds, [0.0, 0.0, 20.0, 40.0]);
-    }
-
-    #[test]
-    fn compaction_packs_the_arena_on_a_clean_frame() {
-        let (mut scene, chunks) = grid_scene(100);
-        let mut encoder = InstanceEncoder::new();
-        let store = empty_store();
-        for chunk in &chunks {
-            assert!(scene.push(
-                *chunk,
-                Primitive::Quad(Quad {
-                    bounds: LogicalRect::new(px(8.0), px(0.0), px(4.0), px(4.0)),
-                    corner_radius: [px(0.0); 4],
-                    paint: solid(),
-                })
-            ));
-        }
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("初帧");
-        for chunk in &chunks {
-            assert!(scene.clear_chunk(*chunk));
-            assert!(scene.push(
-                *chunk,
-                Primitive::Quad(Quad {
-                    bounds: LogicalRect::new(px(0.0), px(0.0), px(4.0), px(4.0)),
-                    corner_radius: [px(0.0); 4],
-                    paint: solid(),
-                })
-            ));
-        }
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("搬段帧");
-        let used_before = encoder.buffer().instance_count();
-        let free_before: u32 = encoder
-            .buffer()
-            .free
-            .iter()
-            .map(|range| range.end - range.start)
-            .sum();
-        assert!(free_before >= 64, "100 条 chunk 搬段必须留下足够碎片");
-
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("压实帧");
-        assert_eq!(encoder.encoded_chunks(), 0);
-        assert!(encoder.buffer().free.is_empty(), "压实之后不得留下空闲块");
-        let live: u32 = 100;
-        assert_eq!(encoder.buffer().instance_count(), live);
-        assert!(used_before > live, "压实前必须有空洞");
-        assert_eq!(encoder.buffer().len() as u32, live);
-
-        let mut full = InstanceEncoder::new();
-        full.encode(&scene, scale(), resolver(), &store)
-            .expect("全量帧");
-        assert_eq!(encoder.buffer().as_bytes(), full.buffer().as_bytes());
-        assert_eq!(encoder.buffer().ops(), full.buffer().ops());
-    }
-
-    #[test]
-    fn compaction_drops_segments_missing_from_the_order_and_realigns_the_drawn_count() {
-        let (mut scene, chunks) = grid_scene(100);
-        let mut encoder = InstanceEncoder::new();
-        let store = empty_store();
-        for chunk in &chunks {
-            assert!(scene.push(*chunk, quad_primitive(solid())));
-        }
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("初帧");
-        assert_eq!(encoder.buffer().len(), 200, "100 条 chunk × 2 个实例");
-
-        let dropped = chunks[0];
-        scene.set_order(&chunks[1..]);
-        for chunk in &chunks[1..71] {
-            assert!(scene.clear_chunk(*chunk));
-        }
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("搬空帧");
-        assert_eq!(
-            encoder.buffer().len(),
-            60,
-            "清空 70 条 chunk 后绘制计数 = 29 条存活 chunk × 2 + 1 条已离开绘制序的旧段 × 2"
-        );
-        let free: u32 = encoder
-            .buffer()
-            .free
-            .iter()
-            .map(|range| range.end - range.start)
-            .sum();
-        assert!(free >= 64, "搬空后必须留下足够碎片触发压实");
-
-        encoder
-            .encode(&scene, scale(), resolver(), &store)
-            .expect("压实帧");
-        assert_eq!(encoder.encoded_chunks(), 0);
-        assert_eq!(
-            encoder.buffer().len(),
-            58,
-            "压实丢弃不在绘制序里的段后，绘制计数必须与存活实例一致"
-        );
-        assert_eq!(encoder.buffer().instance_count(), 58);
-        assert!(
-            encoder.buffer().segments[dropped.slot() as usize].is_none(),
-            "离开绘制序的 chunk 段必须被压实丢弃"
-        );
-
-        let mut full = InstanceEncoder::new();
-        full.encode(&scene, scale(), resolver(), &store)
-            .expect("全量帧");
-        assert_eq!(encoder.buffer().as_bytes(), full.buffer().as_bytes());
-        assert_eq!(encoder.buffer().ops(), full.buffer().ops());
-        assert_eq!(
-            encoder.buffer().len(),
-            full.buffer().len(),
-            "压实后的绘制计数必须与全量编码一致"
-        );
     }
 
     #[test]

@@ -10,6 +10,4 @@ pub(crate) use probe::{
     note_input_dispatch, note_order_work, note_paint_chunks, note_paint_counts, note_stage,
     note_text_stale, note_text_work, promote_class,
 };
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-pub(crate) use probe::{note_compose_counts, note_instance_reencoded};
 pub(crate) use profile::{FrameClass, FrameProfile, FrameProfiles, Segment};

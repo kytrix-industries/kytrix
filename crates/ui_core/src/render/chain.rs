@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-use std::ops::Range;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -587,42 +585,6 @@ impl Palettes {
 #[derive(Clone, Debug)]
 pub(crate) struct PaletteUpdate {
     pub values: Arc<Palettes>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub delta: PaletteDelta,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-pub(crate) struct PaletteDelta {
-    pub base_epoch: u32,
-    pub buffer: u8,
-    pub transforms: SmallVec<[Range<u32>; 4]>,
-    pub clips: SmallVec<[Range<u32>; 4]>,
-    pub effects: SmallVec<[Range<u32>; 4]>,
-    pub full: bool,
-}
-
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-impl PaletteDelta {
-    pub(crate) fn snapshot(epoch: u32, palettes: &Palettes) -> Self {
-        Self {
-            base_epoch: epoch,
-            buffer: 0,
-            transforms: full_range(palettes.transforms.len()),
-            clips: full_range(palettes.clips.len()),
-            effects: full_range(palettes.effects.len()),
-            full: true,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-fn full_range(len: usize) -> SmallVec<[Range<u32>; 4]> {
-    let mut ranges = SmallVec::new();
-    if len > 0 {
-        ranges.push(0..len as u32);
-    }
-    ranges
 }
 
 pub(crate) fn translate_slot(translate: u32) -> Option<u32> {
@@ -1613,8 +1575,6 @@ impl ChainStore {
             self.palettes.transform_epoch = self.transform_epoch;
             self.pending = Some(PaletteUpdate {
                 values: Arc::new(self.palettes.clone()),
-                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-                delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
             });
             return true;
         }
@@ -1681,8 +1641,6 @@ impl ChainStore {
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
             values: Arc::new(self.palettes.clone()),
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
         });
         true
     }
@@ -1813,8 +1771,8 @@ mod tests {
     use super::{
         CLIP_FLAG_ROUNDED, Chain, ChainId, ChainOwn, ChainStore, Channel, ClipId, ClipItem,
         ClipNode, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS,
-        EffectAlpha, EffectId, EffectNode, MAX_CLIP_DEPTH, PaletteDelta, ScrollId, ScrollSlot,
-        TransformId, TransformNode,
+        EffectAlpha, EffectId, EffectNode, MAX_CLIP_DEPTH, ScrollId, ScrollSlot, TransformId,
+        TransformNode,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Vec2, dp, px},
@@ -2452,33 +2410,6 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_delta_snapshot_covers_every_entry() {
-        let mut store = ChainStore::new();
-        let _ = store.extend_chain(
-            ChainId::NONE,
-            ChainOwn {
-                effect: None,
-                transform: Some(translate(TransformId::NONE, 0.0, 0.0)),
-                clip: Some(rect_clip(
-                    ClipId::NONE,
-                    LogicalRect::new(px(0.0), px(0.0), px(4.0), px(4.0)),
-                    [0.0; 4],
-                )),
-                scroll: None,
-                ..ChainOwn::default()
-            },
-        );
-        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
-        let delta = PaletteDelta::snapshot(store.epoch(), store.palettes());
-        assert!(delta.full);
-        assert_eq!(delta.transforms.len(), 1);
-        assert_eq!(delta.transforms[0], 0..1);
-        assert_eq!(delta.clips.len(), 1);
-        assert_eq!(delta.clips[0], 0..1);
-        assert_eq!(delta.base_epoch, 1);
-    }
-
-    #[test]
     fn rebuilding_palettes_is_skipped_without_changes() {
         let mut store = ChainStore::new();
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
@@ -2770,9 +2701,6 @@ mod tests {
         let (_group, _chain) = group_chain(&mut store, ChainId::NONE, 0.5);
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let update = store.take_palette().expect("palette");
-        assert!(update.delta.full);
-        assert_eq!(update.delta.effects.len(), 1);
-        assert_eq!(update.delta.effects[0], 0..1);
         assert_eq!(update.values.effects().len(), 1);
         assert_eq!(update.values.effect(EffectId::new(0, 1)).local, 0.5);
         assert_eq!(update.values.effect(EffectId::NONE).content(), 1.0);
@@ -2783,7 +2711,7 @@ mod tests {
         let mut store = ChainStore::new();
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let update = store.take_palette().expect("palette");
-        assert!(update.delta.effects.is_empty());
+        assert!(update.values.effects().is_empty());
         assert_eq!(store.effect_alpha_content(EffectId::NONE), 1.0);
         assert_eq!(store.effect_channel(EffectId::NONE), None);
     }

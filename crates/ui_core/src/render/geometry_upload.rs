@@ -24,26 +24,12 @@ pub(crate) struct GeometryBufferPlan {
     pub pages: SmallVec<[GeometryPageUpload; 8]>,
 }
 
-impl GeometryBufferPlan {
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn byte_len(&self) -> usize {
-        self.pages.iter().map(|page| page.bytes.len()).sum()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct GeometryUploadPlan {
     pub id: GeometryId,
     pub snapshot: Arc<GeometrySnapshot>,
     pub vertex: GeometryBufferPlan,
     pub index: GeometryBufferPlan,
-}
-
-impl GeometryUploadPlan {
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn uploaded_bytes(&self) -> usize {
-        self.vertex.byte_len() + self.index.byte_len()
-    }
 }
 
 struct UploadState {
@@ -62,11 +48,6 @@ pub(crate) struct GeometryUploadTracker {
 impl GeometryUploadTracker {
     pub(crate) fn new() -> Self {
         Self::default()
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn clear(&mut self) {
-        self.states.clear();
     }
 
     pub(crate) fn plan(&mut self, geometry_table: &[GeometryDrawGpu]) -> Vec<GeometryUploadPlan> {
@@ -325,10 +306,21 @@ mod tests {
         let plans = tracker.plan(&[draw(id, Arc::clone(&snapshot))]);
         assert_eq!(plans.len(), 1);
         assert!(plans[0].vertex.full && plans[0].vertex.realloc);
-        assert_eq!(plans[0].vertex.byte_len(), 36);
-        assert_eq!(plans[0].index.byte_len(), 6);
-        let first = plans[0].uploaded_bytes();
-        assert!(first > 0);
+        let vertex_bytes: usize = plans[0]
+            .vertex
+            .pages
+            .iter()
+            .map(|page| page.bytes.len())
+            .sum();
+        let index_bytes: usize = plans[0]
+            .index
+            .pages
+            .iter()
+            .map(|page| page.bytes.len())
+            .sum();
+        assert_eq!(vertex_bytes, 36);
+        assert_eq!(index_bytes, 6);
+        assert!(vertex_bytes + index_bytes > 0);
 
         let plans = tracker.plan(&[draw(id, snapshot)]);
         assert!(plans.is_empty(), "同一版本不产生上传");
@@ -358,7 +350,14 @@ mod tests {
         assert_eq!(plans[0].vertex.pages.len(), 1, "只上传被触碰的 1 页");
         assert_eq!(plans[0].vertex.pages[0].page, 1);
         assert_eq!(plans[0].index.pages.len(), 0, "索引没变 ⇒ 不上传");
-        assert!(plans[0].uploaded_bytes() <= GEOMETRY_PAGE_BYTES);
+        let uploaded: usize = plans[0]
+            .vertex
+            .pages
+            .iter()
+            .chain(plans[0].index.pages.iter())
+            .map(|page| page.bytes.len())
+            .sum();
+        assert!(uploaded <= GEOMETRY_PAGE_BYTES);
     }
 
     #[test]

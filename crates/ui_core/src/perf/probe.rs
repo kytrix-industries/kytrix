@@ -7,7 +7,6 @@ use crate::{
     window::{FrameIndex, WindowId},
 };
 
-const INSTANCE_BYTES: u64 = size_of::<crate::paint::instance::GpuPrimitive>() as u64;
 const ATLAS_SAMPLE_FRAMES: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,8 +224,6 @@ pub(crate) fn note_elapsed(segment: Segment, elapsed: std::time::Duration) {
             Segment::Layout => &mut profile.layout_ns,
             Segment::Paint => &mut profile.paint_ns,
             Segment::Order => &mut profile.order_ns,
-            Segment::Delta => &mut profile.delta_ns,
-            Segment::Absorb => &mut profile.absorb_ns,
             Segment::Encode => &mut profile.encode_ns,
             #[cfg(any(test, feature = "test-support"))]
             Segment::Submit => &mut profile.submit_ns,
@@ -245,32 +242,6 @@ pub(crate) fn mark(segment: Segment, cursor: &mut Instant) {
     let now = Instant::now();
     note_elapsed(segment, now.saturating_duration_since(*cursor));
     *cursor = now;
-}
-
-pub(crate) fn note_instance_reencoded(written_bytes: usize) {
-    let bytes = u64::try_from(written_bytes).unwrap_or(u64::MAX);
-    let count = bytes / INSTANCE_BYTES;
-    PROBE.with(|probe| {
-        let Ok(mut probe) = probe.try_borrow_mut() else {
-            return;
-        };
-        if !probe.open {
-            return;
-        }
-        let profile = &mut probe.profile;
-        profile.instance_reencoded = Some(
-            profile
-                .instance_reencoded
-                .unwrap_or(0)
-                .saturating_add(count),
-        );
-        profile.instance_bytes_patched = Some(
-            profile
-                .instance_bytes_patched
-                .unwrap_or(0)
-                .saturating_add(bytes),
-        );
-    });
 }
 
 pub(crate) fn note_effect_work(updates: usize, repaints: usize) {
@@ -347,22 +318,6 @@ pub(crate) fn note_order_work(splice_roots: usize, touched: usize, released: usi
         profile.paint_order_touched = Some(touched);
         profile.paint_order_released = Some(released);
         profile.paint_order_rebuild = Some(profile.paint_order_rebuild.unwrap_or(false) || rebuilt);
-    });
-}
-
-pub(crate) fn note_compose_counts(encoded_chunks: usize, reused_segments: usize) {
-    let encoded = u32::try_from(encoded_chunks).unwrap_or(u32::MAX);
-    let reused = u32::try_from(reused_segments).unwrap_or(u32::MAX);
-    PROBE.with(|probe| {
-        let Ok(mut probe) = probe.try_borrow_mut() else {
-            return;
-        };
-        if !probe.open {
-            return;
-        }
-        let profile = &mut probe.profile;
-        profile.encoded_chunks = Some(encoded);
-        profile.reused_segments = Some(reused);
     });
 }
 
@@ -469,8 +424,6 @@ pub(crate) fn finish(
                 + profile.text_ns
                 + profile.layout_ns
                 + profile.paint_ns
-                + profile.delta_ns
-                + profile.absorb_ns
                 + profile.encode_ns
         };
         profile.other_ns = profile.total_ns.saturating_sub(profile.summed_segment_ns());
@@ -639,8 +592,8 @@ mod tests {
         ATLAS_SAMPLE_FRAMES, IdleReason, StageGuard, apply_observation, apply_timings,
         atlas_sample_due, attach_atlas, begin_frame, begin_input_action_scope,
         end_input_action_scope, finish, forget_window, mark, note_effect_work, note_elapsed,
-        note_idle_reason, note_input_action, note_input_dispatch, note_instance_reencoded,
-        note_paint_counts, note_stage, promote_class, request_atlas_snapshot, tag_next_frame_class,
+        note_idle_reason, note_input_action, note_input_dispatch, note_paint_counts, note_stage,
+        promote_class, request_atlas_snapshot, tag_next_frame_class,
     };
     use crate::{
         app::App,
@@ -718,7 +671,6 @@ mod tests {
     #[test]
     fn a_frame_accumulates_stages_counters_and_its_window() {
         begin_frame(window(1));
-        note_instance_reencoded(384);
         let started = Instant::now()
             .checked_sub(Duration::from_millis(2))
             .expect("instant subtraction");
@@ -726,18 +678,8 @@ mod tests {
         let profile = finish(true, None).expect("open frame");
         assert_eq!(profile.window, 1);
         assert_eq!(profile.frame_class, FrameClass::Incremental);
-        assert_eq!(profile.instance_reencoded, Some(3));
-        assert_eq!(profile.instance_bytes_patched, Some(384));
         assert!(profile.text_ns >= 2_000_000);
         assert!(profile.total_ns > 0);
-    }
-
-    #[test]
-    fn an_unmeasured_reencoded_count_and_byte_count_stay_absent() {
-        begin_frame(window(1));
-        let profile = finish(true, None).expect("open frame");
-        assert_eq!(profile.instance_reencoded, None);
-        assert_eq!(profile.instance_bytes_patched, None);
     }
 
     #[test]
@@ -753,7 +695,6 @@ mod tests {
         let profile = finish(true, None).expect("open frame");
         assert_eq!(profile.effect_updates, Some(5));
         assert_eq!(profile.effect_repaints, Some(1));
-        assert_eq!(profile.instance_reencoded, None);
     }
 
     #[test]
@@ -774,7 +715,6 @@ mod tests {
     #[test]
     fn a_second_frame_resets_every_counter_and_segment() {
         begin_frame(window(1));
-        note_instance_reencoded(640);
         promote_class(FrameClass::Full);
         let first = finish(true, None).expect("first frame");
         assert_eq!(first.frame_class, FrameClass::Full);
@@ -782,8 +722,6 @@ mod tests {
         begin_frame(window(2));
         let second = finish(true, None).expect("second frame");
         assert_eq!(second.window, 2);
-        assert_eq!(second.instance_reencoded, None);
-        assert_eq!(second.instance_bytes_patched, None);
         assert_eq!(second.paint_scanned, None);
         assert_eq!(second.paint_emitted, None);
         assert_eq!(second.text_ns, 0);
@@ -909,7 +847,6 @@ mod tests {
         note_elapsed(Segment::Layout, Duration::from_micros(60));
         note_elapsed(Segment::Paint, Duration::from_micros(200));
         note_elapsed(Segment::Order, Duration::from_micros(70));
-        note_elapsed(Segment::Delta, Duration::from_micros(80));
         note_elapsed(Segment::Encode, Duration::from_micros(20));
         note_elapsed(Segment::Commit, Duration::from_micros(500));
         let profile = finish(true, None).expect("open frame");
@@ -922,7 +859,7 @@ mod tests {
         );
         assert_eq!(
             profile.input_submit_ns,
-            60_000 + 100_000 + 60_000 + 200_000 + 80_000 + 20_000,
+            60_000 + 100_000 + 60_000 + 200_000 + 20_000,
             "T 只含 dispatch 与帧构建段（action 应用逻辑不进 T，order 嵌套在 paint 内、pre/commit 不进 T）"
         );
 
@@ -1116,7 +1053,6 @@ mod tests {
     fn marks_outside_a_frame_are_ignored() {
         let profile = finish(true, None);
         assert!(profile.is_none());
-        note_instance_reencoded(9);
         begin_frame(window(3));
         note_stage(
             Segment::Layout,
@@ -1126,7 +1062,6 @@ mod tests {
         );
         let profile = finish(true, None).expect("open frame");
         assert_eq!(profile.window, 3);
-        assert_eq!(profile.instance_reencoded, None);
         assert!(profile.layout_ns >= 1_000_000);
     }
 

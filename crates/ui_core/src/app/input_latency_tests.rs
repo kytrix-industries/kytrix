@@ -97,8 +97,6 @@ fn a_pump_with_several_pointer_moves_builds_one_frame_from_the_last_position() {
             + latched.text_ns
             + latched.layout_ns
             + latched.paint_ns
-            + latched.delta_ns
-            + latched.absorb_ns
             + latched.encode_ns,
         "T = dispatch + 帧构建段，且不与 pre/commit/nested 段重复计时"
     );
@@ -136,8 +134,6 @@ fn the_s3b_cost_counts_frame_build_but_not_the_prologue_or_the_present_path() {
         (Segment::Layout, 60),
         (Segment::Paint, 200),
         (Segment::Order, 70),
-        (Segment::Delta, 80),
-        (Segment::Absorb, 10),
         (Segment::Encode, 20),
         (Segment::Commit, 500),
         (Segment::Trailing, 15),
@@ -150,7 +146,7 @@ fn the_s3b_cost_counts_frame_build_but_not_the_prologue_or_the_present_path() {
     assert_eq!(profile.input_action_ns, 7_000);
     assert_eq!(
         profile.input_submit_ns,
-        30_000 + 100_000 + 40_000 + 60_000 + 200_000 + 80_000 + 10_000 + 20_000,
+        30_000 + 100_000 + 40_000 + 60_000 + 200_000 + 20_000,
         "S3b 的 T 只包含 dispatch 与帧构建段；应用逻辑（action）、pre/commit/trailing 与嵌套的 order 段不进 T"
     );
     assert!(
@@ -207,8 +203,6 @@ fn an_action_handler_is_application_work_outside_t() {
             + input.text_ns
             + input.layout_ns
             + input.paint_ns
-            + input.delta_ns
-            + input.absorb_ns
             + input.encode_ns,
         "T 只由非应用的 dispatch 与帧构建段组成"
     );

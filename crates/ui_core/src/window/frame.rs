@@ -1,8 +1,6 @@
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 use super::{FrameIndex, FrameOutcome, FrameTicket, Window};
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-use crate::render::compose::WindowComposer;
 use crate::{
     error::EngineError,
     layout::LayoutReport,
@@ -127,8 +125,6 @@ pub(crate) fn force_full_republish(window: &mut Window) {
 fn mark_full_republish(window: &mut Window) {
     window.tree.force_full_paint();
     window.full_damage_pending = true;
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    window.delta_builder.force_full();
 }
 
 pub(crate) fn layout_if_dirty(window: &mut Window) -> Result<Option<LayoutReport>, EngineError> {
@@ -193,10 +189,6 @@ pub(crate) fn commit_frame(
     match decision {
         PublishDecision::NoPixels => {
             window.scheduler.abort(ticket);
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            {
-                window.pending_payload = None;
-            }
             #[cfg(feature = "hud")]
             {
                 window.frame_started_at = None;
@@ -209,10 +201,6 @@ pub(crate) fn commit_frame(
         PublishDecision::NoGpuWork => {
             window.tree.settle_frame();
             window.scheduler.abort(ticket);
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            {
-                window.pending_payload = None;
-            }
             #[cfg(feature = "hud")]
             {
                 window.frame_started_at = None;
@@ -238,20 +226,8 @@ pub(crate) fn commit_frame(
             let _ = stats;
         }
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    {
-        window.pending_delta = None;
-        window.pending_payload = None;
-    }
     #[cfg(feature = "test-support")]
     {
-        if window.renderer.is_none() {
-            window.stats.encoded_chunks = report.encoded_chunks;
-            window.stats.reused_segments = report.reused_segments;
-            window.stats.uploaded_bytes = report.uploaded_bytes;
-            window.stats.instances = report.instances;
-            window.stats.scroll_offset_frames = report.scroll_slots;
-        }
         let stats = std::mem::take(&mut window.stats);
         let record = crate::test_support::record::capture(
             &window.tree,
@@ -282,22 +258,6 @@ pub(crate) fn submit_gpu(
         return None;
     };
     window.published_scene = Some(std::sync::Arc::clone(&scene));
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    if let Some(composed) = window.pending_payload.take() {
-        #[cfg(feature = "test-support")]
-        {
-            window.stats.encoded_chunks = composed.stats.encoded_chunks;
-            window.stats.reused_segments = composed.stats.reused_segments;
-            window.stats.instances =
-                (composed.stats.drawn_instances + composed.stats.drawn_runs) as usize;
-            window.stats.scroll_offset_frames = composed.stats.scroll_slots;
-            window.stats.uploaded_bytes = composed.stats.written_bytes;
-        }
-        #[cfg(not(feature = "test-support"))]
-        {
-            let _ = composed;
-        }
-    }
     let present_deadline = window
         .take_frame_present_deadline()
         .unwrap_or_else(Instant::now);
@@ -334,8 +294,7 @@ pub(crate) fn submit_gpu(
     }
 }
 
-#[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
-pub(crate) fn pump_scene_frame(window: &mut Window) {
+pub(crate) fn pump_scene_frame(window: &mut Window, now: Instant) {
     const PUMP_INDEX_BASE: u32 = 0x8000_0000;
     let scene = window
         .published_scene
@@ -358,7 +317,7 @@ pub(crate) fn pump_scene_frame(window: &mut Window) {
     {
         return;
     }
-    let deadline = deadline.unwrap_or_else(Instant::now);
+    let deadline = deadline.unwrap_or(now);
     let index = if window.pump_index >= PUMP_INDEX_BASE {
         window.pump_index.wrapping_add(1)
     } else {
@@ -379,41 +338,6 @@ pub(crate) fn pump_scene_frame(window: &mut Window) {
     );
     if !sink.submit(request) {
         window.request_repaint();
-    }
-}
-
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-pub(crate) fn pump_motion_frame(window: &mut Window, now: Instant) {
-    if !window
-        .composer
-        .as_ref()
-        .is_some_and(WindowComposer::motion_active)
-    {
-        return;
-    }
-    let Some(sink) = window.frame_sink() else {
-        return;
-    };
-    let Some(composer) = window.composer.as_mut() else {
-        return;
-    };
-    let Some(frame) = composer.motion_frame(now) else {
-        return;
-    };
-    let done = frame.done;
-    let request = FrameRequest::from_header(frame.header, frame.payload);
-    if !sink.submit(request) {
-        window.request_repaint();
-        return;
-    }
-    if done {
-        let Some(composer) = window.composer.as_mut() else {
-            return;
-        };
-        composer.set_motion(std::sync::Arc::new(
-            crate::render::motion::MotionTable::default(),
-        ));
-        composer.set_scroll_slides(std::sync::Arc::from([]));
     }
 }
 
@@ -879,11 +803,11 @@ mod tests {
         let first = std::time::Instant::now();
         let second = first + std::time::Duration::from_millis(16);
         window.set_frame_present_deadline(first);
-        super::pump_scene_frame(&mut window);
-        super::pump_scene_frame(&mut window);
+        super::pump_scene_frame(&mut window, first);
+        super::pump_scene_frame(&mut window, first);
         assert_eq!(sink.calls().len(), 1, "同一 BeginFrame 只允许 pump 一帧");
         window.set_frame_present_deadline(second);
-        super::pump_scene_frame(&mut window);
+        super::pump_scene_frame(&mut window, second);
         let calls = sink.calls();
         assert_eq!(calls.len(), 2);
         assert!(
@@ -926,7 +850,7 @@ mod tests {
         .build();
         window.published_scene = Some(std::sync::Arc::new(scene));
         window.set_frame_present_deadline(std::time::Instant::now());
-        super::pump_scene_frame(&mut window);
+        super::pump_scene_frame(&mut window, std::time::Instant::now());
         assert_eq!(sink.calls().len(), 0);
     }
 }

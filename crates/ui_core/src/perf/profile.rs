@@ -91,8 +91,6 @@ pub struct FrameProfile {
     pub layout_ns: u64,
     pub paint_ns: u64,
     pub order_ns: u64,
-    pub delta_ns: u64,
-    pub absorb_ns: u64,
     pub encode_ns: u64,
     pub submit_ns: u64,
     pub a11y_ns: u64,
@@ -103,8 +101,6 @@ pub struct FrameProfile {
     pub trailing_ns: u64,
     pub other_ns: u64,
     pub color_patch_bytes: Option<u64>,
-    pub instance_bytes_patched: Option<u64>,
-    pub instance_reencoded: Option<u64>,
     pub instance_bytes_uploaded: Option<u64>,
     pub effect_updates: Option<u32>,
     pub effect_repaints: Option<u32>,
@@ -135,8 +131,6 @@ pub struct FrameProfile {
     pub paint_order_touched: Option<u32>,
     pub paint_order_released: Option<u32>,
     pub paint_order_rebuild: Option<bool>,
-    pub encoded_chunks: Option<u32>,
-    pub reused_segments: Option<u32>,
     pub text_shaped: Option<u32>,
     pub text_laid: Option<u32>,
     pub text_reused: Option<u32>,
@@ -179,8 +173,6 @@ pub(crate) enum Segment {
     Layout,
     Paint,
     Order,
-    Delta,
-    Absorb,
     Encode,
     #[cfg(any(test, feature = "test-support"))]
     Submit,
@@ -199,8 +191,6 @@ impl FrameProfile {
             + self.text_ns
             + self.layout_ns
             + self.paint_ns
-            + self.delta_ns
-            + self.absorb_ns
             + self.encode_ns
             + self.submit_ns
             + self.a11y_ns
@@ -218,14 +208,13 @@ pub const DEFERRED_FIELDS: &[&str] = &[
     "fast_path_candidates",
 ];
 
-pub const ENCODE_SEGMENT_SCOPE: &str =
-    "encode_ns sums App::refresh_styles publish_decision and Window::paint_frame compose_inline";
+pub const ENCODE_SEGMENT_SCOPE: &str = "encode_ns sums App::refresh_styles publish_decision";
 
 pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame predicate in App::frame; a11y_take runs in the platform adapter outside the frame path";
 
 pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
 
-pub const INPUT_SUBMIT_SCOPE: &str = "input_submit_ns is the S3b input frame submit cost T for a frame that latches at least one input event: input_dispatch_ns (hit test + focus + hover/press/cursor of every latched event, application work excluded) plus styles_ns, text_ns, layout_ns, paint_ns, delta_ns, absorb_ns and encode_ns; input_action_ns is the application work of the latched events (action handler callbacks plus the focus repair that runs inside dispatch) and stays outside T; pre_ns, a11y_ns, focus_ns, paint_prologue_ns, settle_ns, commit_ns (submit/present path), submit_ns and trailing_ns stay outside T, order_ns is nested inside paint_ns, and a frame with input_events == 0 keeps input_submit_ns, input_dispatch_ns, input_action_ns and input_events at zero; frame_class ranks the worst work of the frame, so an input frame that also reshapes text is reported under that higher class while input_submit_ns still measures its T";
+pub const INPUT_SUBMIT_SCOPE: &str = "input_submit_ns is the S3b input frame submit cost T for a frame that latches at least one input event: input_dispatch_ns (hit test + focus + hover/press/cursor of every latched event, application work excluded) plus styles_ns, text_ns, layout_ns, paint_ns and encode_ns; input_action_ns is the application work of the latched events (action handler callbacks plus the focus repair that runs inside dispatch) and stays outside T; pre_ns, a11y_ns, focus_ns, paint_prologue_ns, settle_ns, commit_ns (submit/present path), submit_ns and trailing_ns stay outside T, order_ns is nested inside paint_ns, and a frame with input_events == 0 keeps input_submit_ns, input_dispatch_ns, input_action_ns and input_events at zero; frame_class ranks the worst work of the frame, so an input frame that also reshapes text is reported under that higher class while input_submit_ns still measures its T";
 
 pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); the sample_* counters are deltas since the previous sample, while total_* and *_epoch are cumulative; perf::probe::request_atlas_snapshot forces the next frame to sample";
 
@@ -342,8 +331,6 @@ mod tests {
             input_events: 2,
             text_ns: 400,
             paint_ns: 200,
-            instance_reencoded: Some(3),
-            instance_bytes_patched: Some(384),
             fast_path_candidates: Some(7),
             draw_calls: Some(2),
             instances: Some(9),
@@ -366,8 +353,6 @@ mod tests {
         assert_eq!(json["input_events"], 2);
         assert_eq!(json["text_ns"], 400);
         assert_eq!(json["paint_ns"], 200);
-        assert_eq!(json["instance_reencoded"], 3);
-        assert_eq!(json["instance_bytes_patched"], 384);
         assert_eq!(json["fast_path_candidates"], 7);
         assert_eq!(json["fast_path_hits"], serde_json::Value::Null);
         assert_eq!(json["draw_calls"], 2);
@@ -426,8 +411,6 @@ mod tests {
             serde_json::to_value(FrameProfile::default()).expect("default profile serializes");
         for field in [
             "color_patch_bytes",
-            "instance_bytes_patched",
-            "instance_reencoded",
             "instance_bytes_uploaded",
             "effect_updates",
             "effect_repaints",

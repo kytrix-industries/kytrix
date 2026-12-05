@@ -92,8 +92,6 @@ pub(crate) struct PaintReport {
     #[cfg(feature = "test-support")]
     pub geometry_uploaded_bytes: usize,
     #[cfg(feature = "test-support")]
-    pub scroll_slots: usize,
-    #[cfg(feature = "test-support")]
     pub log: PaintLog,
     #[cfg(feature = "test-support")]
     pub delta: crate::test_support::record::DeltaRecord,
@@ -338,8 +336,6 @@ impl PaintPass<'_> {
             geometry_encoded_chunks: 0,
             #[cfg(feature = "test-support")]
             geometry_uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
-            scroll_slots: 0,
             #[cfg(feature = "test-support")]
             log: context.log,
             #[cfg(feature = "test-support")]
@@ -10784,10 +10780,6 @@ mod tests {
             let group = fade_group(&mut h, 0.5);
             h.paint();
             let update = h.tree.chains_mut().take_palette().expect("palette");
-            assert!(update.delta.full, "P4b-1 只发全量");
-            assert_eq!(update.delta.base_epoch, 1);
-            assert_eq!(update.delta.effects.len(), 1);
-            assert_eq!(update.delta.effects[0], 0..1);
             assert_eq!(update.values.effects().len(), 1);
             assert!(
                 h.tree.chains_mut().take_palette().is_none(),

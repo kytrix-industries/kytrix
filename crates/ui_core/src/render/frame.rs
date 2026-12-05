@@ -29,11 +29,6 @@ impl InstanceChunk {
     pub(crate) fn range(&self) -> Range<u32> {
         self.start..self.start + (self.bytes.len() / self.stride) as u32
     }
-
-    #[cfg(all(test, windows))]
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 pub(crate) struct FramePayload {
@@ -58,90 +53,6 @@ pub(crate) struct FramePayload {
 }
 
 impl FramePayload {
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn from_buffer_delta(
-        buffer: &mut InstanceBuffer,
-        scroll: Vec<[f32; 2]>,
-        scroll_clip: Vec<[i32; 4]>,
-    ) -> Self {
-        let mut buffers = pool_lock().pop().unwrap_or_default();
-        buffers.chunks.clear();
-        buffers.run_chunks.clear();
-        buffers.quad_chunks.clear();
-        let instance_count = buffer.instance_count();
-        let ranges = buffer.changes().len();
-        for index in 0..ranges {
-            let range = buffer.changes()[index].clone();
-            let bytes = &buffer.as_bytes()
-                [range.start as usize * INSTANCE_BYTES..range.end as usize * INSTANCE_BYTES];
-            buffers.chunks.push(InstanceChunk {
-                start: range.start,
-                bytes: Arc::from(bytes),
-                stride: INSTANCE_BYTES,
-            });
-        }
-        let run_count = buffer.run_count();
-        if run_count > 0 {
-            let run_ranges = buffer.changes_runs().len();
-            for index in 0..run_ranges {
-                let range = buffer.changes_runs()[index].clone();
-                let bytes = &buffer.runs_as_bytes()
-                    [range.start as usize * GLYPH_RUN_BYTES..range.end as usize * GLYPH_RUN_BYTES];
-                buffers.run_chunks.push(InstanceChunk {
-                    start: range.start,
-                    bytes: Arc::from(bytes),
-                    stride: GLYPH_RUN_BYTES,
-                });
-            }
-        }
-        let quad_count = buffer.quad_count();
-        if quad_count > 0 {
-            let quad_ranges = buffer.changes_quads().len();
-            for index in 0..quad_ranges {
-                let range = buffer.changes_quads()[index].clone();
-                let bytes = &buffer.quads_as_bytes()[range.start as usize * GLYPH_QUAD_BYTES
-                    ..range.end as usize * GLYPH_QUAD_BYTES];
-                buffers.quad_chunks.push(InstanceChunk {
-                    start: range.start,
-                    bytes: Arc::from(bytes),
-                    stride: GLYPH_QUAD_BYTES,
-                });
-            }
-        }
-        buffer.clear_changes();
-        buffers.ops = buffer.ops_shared();
-        buffers.clips.clear();
-        buffer.write_clips_gpu(&mut buffers.clips);
-        buffers.geometry.clear();
-        buffers.geometry.extend_from_slice(buffer.geometry());
-        buffers.scroll = scroll;
-        buffers.scroll_clip = scroll_clip;
-        let drawn_instances = buffer.len() as u32;
-        let drawn_runs = buffer.run_len() as u32;
-        let drawn_quads = buffer.quad_len() as u32;
-
-        Self {
-            chunks: buffers.chunks,
-            run_chunks: buffers.run_chunks,
-            quad_chunks: buffers.quad_chunks,
-            instance_count,
-            drawn_instances,
-            run_count,
-            drawn_runs,
-            quad_count,
-            drawn_quads,
-            ops: buffers.ops,
-            clips: buffers.clips,
-            geometry: buffers.geometry,
-            scroll: buffers.scroll,
-            scroll_clip: buffers.scroll_clip,
-            palette: None,
-            layers: None,
-            bounds_reliable: true,
-            content_epoch: 0,
-        }
-    }
-
     pub(crate) fn full(
         buffer: &InstanceBuffer,
         scroll: Vec<[f32; 2]>,
@@ -206,29 +117,6 @@ impl FramePayload {
             bounds_reliable: true,
             content_epoch: 0,
         }
-    }
-
-    pub(crate) fn absorb(&mut self, mut dropped: Self) {
-        absorb_chunks(&mut self.chunks, &mut dropped.chunks, self.instance_count);
-        absorb_chunks(
-            &mut self.run_chunks,
-            &mut dropped.run_chunks,
-            self.run_count,
-        );
-        absorb_chunks(
-            &mut self.quad_chunks,
-            &mut dropped.quad_chunks,
-            self.quad_count,
-        );
-        {
-            if self.palette.is_none() {
-                self.palette = dropped.palette.take();
-            }
-            if self.layers.is_none() {
-                self.layers = dropped.layers.take();
-            }
-        }
-        self.bounds_reliable &= dropped.bounds_reliable;
     }
 
     pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
@@ -380,30 +268,6 @@ pub(crate) struct ExpandedFrame {
     pub content_epoch: u32,
 }
 
-fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>, count: u32) {
-    let dropped_chunks = std::mem::take(dropped);
-    if dropped_chunks.is_empty() {
-        return;
-    }
-    let mut result: Vec<InstanceChunk> = Vec::with_capacity(dropped_chunks.len());
-    let exhaustive = dropped_chunks.len().saturating_mul(kept.len()) <= 4096;
-    for older in dropped_chunks {
-        let range = older.range();
-        if range.end > count {
-            continue;
-        }
-        let covered = exhaustive
-            && kept
-                .iter()
-                .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
-        if !covered {
-            result.push(older);
-        }
-    }
-    result.append(kept);
-    *kept = result;
-}
-
 #[derive(Default)]
 struct PayloadBuffers {
     chunks: Vec<InstanceChunk>,
@@ -477,29 +341,6 @@ pub(crate) struct FrameRequest {
 }
 
 impl FrameRequest {
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn from_header(
-        header: crate::render::delta::FrameHeader,
-        payload: FramePayload,
-    ) -> Self {
-        Self {
-            index: header.index,
-            scene: None,
-            present_deadline: None,
-            content_epoch: 0,
-            payload,
-            plan: header.plan,
-            extra_plan: Plan::Idle,
-            surface: header.surface,
-            scale: header.scale.factor(),
-            #[cfg(target_os = "linux")]
-            surface_local: header.surface_local,
-            #[cfg(target_os = "linux")]
-            buffer_scale: header.buffer_scale,
-            published_at: header.published_at,
-        }
-    }
-
     pub(crate) fn from_scene(
         index: FrameIndex,
         scene: Arc<crate::paint::scene::Scene>,
@@ -552,7 +393,6 @@ impl FrameRequest {
             self.extra_plan = self.extra_plan.merge(dropped_plan);
         } else {
             self.plan = dropped_plan.merge(self.plan);
-            self.payload.absorb(dropped.payload);
         }
         self
     }
@@ -1299,34 +1139,6 @@ mod tests {
         assert_eq!(frame.buffer_scale, 2, "buffer scale 与 buffer 必须同帧成对");
     }
 
-    #[test]
-    fn a_dropped_frame_keeps_the_palette_of_the_older_one() {
-        let older_palette = Arc::new(crate::render::chain::Palettes::default());
-        let newer_palette = Arc::new(crate::render::chain::Palettes::default());
-        let mut older = FramePayload::empty();
-        older.set_palette(Some(Arc::clone(&older_palette)));
-        let mut newer = FramePayload::empty();
-        newer.absorb(older);
-        assert!(
-            newer
-                .palette()
-                .is_some_and(|palette| Arc::ptr_eq(palette, &older_palette)),
-            "被吸收帧的 palette 不得丢失"
-        );
-
-        let mut fresh = FramePayload::empty();
-        fresh.set_palette(Some(Arc::clone(&newer_palette)));
-        let mut dropped = FramePayload::empty();
-        dropped.set_palette(Some(Arc::clone(&older_palette)));
-        fresh.absorb(dropped);
-        assert!(
-            fresh
-                .palette()
-                .is_some_and(|palette| Arc::ptr_eq(palette, &newer_palette)),
-            "新帧自己的 palette 优先"
-        );
-    }
-
     fn manual_payload(chunks: &[(u32, &[u8])], count: u32) -> FramePayload {
         FramePayload {
             chunks: chunks
@@ -1367,75 +1179,6 @@ mod tests {
             let end = range.end as usize * 128;
             target[start..end].copy_from_slice(&mirror.instances().bytes()[start..end]);
         }
-    }
-
-    #[test]
-    fn a_replaced_frame_absorbs_its_instance_chunks() {
-        let mut newer = manual_payload(&[(0, &[9u8; 128])], 8);
-        let older = manual_payload(&[(2, &[7u8; 256])], 8);
-        newer.absorb(older);
-        let starts: Vec<u32> = newer.chunks.iter().map(|chunk| chunk.start).collect();
-        assert_eq!(
-            starts,
-            vec![2, 0],
-            "应用顺序必须是「旧块在前、新块在后」（重叠时新块覆盖）"
-        );
-    }
-
-    #[test]
-    fn absorb_drops_chunks_fully_covered_by_newer_bytes() {
-        let mut newer = manual_payload(&[(0, &[2u8; 512])], 8);
-        let older = manual_payload(&[(1, &[1u8; 256])], 8);
-        newer.absorb(older);
-        assert_eq!(
-            newer.chunks.len(),
-            1,
-            "被覆盖的旧块必须丢掉：{:?}",
-            newer
-                .chunks
-                .iter()
-                .map(InstanceChunk::range)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(newer.chunks[0].start, 0);
-    }
-
-    #[test]
-    fn a_dropped_frame_never_contributes_bytes_outside_a_smaller_arena() {
-        let older = manual_payload(&[(0, &[7u8; 12 * 128])], 12);
-        let mut newer = manual_payload(&[(0, &[9u8; 5 * 128])], 5);
-        newer.absorb(older);
-        let ranges: Vec<std::ops::Range<u32>> =
-            newer.chunks().iter().map(InstanceChunk::range).collect();
-        assert!(
-            ranges
-                .iter()
-                .all(|range| range.end <= newer.instance_count()),
-            "合并后的块必须落在实例环内（块 {ranges:?}，环 0..{}）",
-            newer.instance_count()
-        );
-        let mut mirror = InstanceMirror::new(1);
-        assert!(mirror.prepare(0, &newer), "合并后的载荷必须整块写进镜像");
-        assert!(
-            mirror.instances().bytes().iter().all(|byte| *byte == 9),
-            "镜像里只允许出现新帧的字节"
-        );
-    }
-
-    #[test]
-    fn replacing_a_pending_frame_merges_its_instance_chunks() {
-        let mut slot = LatestFrame::new();
-        let mut first = request(1, Plan::Full);
-        first.payload = manual_payload(&[(4, &[1u8; 128])], 8);
-        slot.publish(first);
-        let mut second = request(2, partial(&[DeviceRect::new(dp(0), dp(0), dp(8), dp(8))]));
-        second.payload = manual_payload(&[(0, &[2u8; 128])], 8);
-        slot.publish(second);
-
-        let frame = slot.take().expect("latest frame");
-        assert_eq!(frame.index.get(), 2, "新序号胜出");
-        let starts: Vec<u32> = frame.payload.chunks().iter().map(|c| c.start).collect();
-        assert_eq!(starts, vec![4, 0], "旧帧的实例块必须并进新帧");
     }
 
     #[test]

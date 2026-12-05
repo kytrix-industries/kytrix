@@ -184,62 +184,6 @@ impl LayerOp {
         });
         self.target.logical_rect().scaled_about(pivot, scale)
     }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn op_count(&self, chunks: &ChunkStore) -> u32 {
-        let content = self.content.iter().fold(0u32, |total, content| {
-            let ops = chunks
-                .chunk_primitives(content.chunk)
-                .map_or(0, |primitives| primitives.len() as u32);
-            total.saturating_add(ops)
-        });
-        content.saturating_add(u32::from(self.nested))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-pub(crate) struct LayerAudit {
-    pub layers: usize,
-    pub content_chunks: usize,
-    pub ops: usize,
-    pub missing_chunks: usize,
-    pub alpha_out_of_range: usize,
-    pub empty_targets: usize,
-    pub target_bytes: u64,
-    pub cache_layers: usize,
-    pub cache_target_bytes: u64,
-}
-
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-pub(crate) fn audit(layers: &[LayerOp], chunks: &ChunkStore) -> LayerAudit {
-    let mut audit = LayerAudit::default();
-    for layer in layers {
-        audit.layers = audit.layers.saturating_add(1);
-        audit.ops = audit.ops.saturating_add(layer.op_count(chunks) as usize);
-        for content in &layer.content {
-            audit.content_chunks = audit.content_chunks.saturating_add(1);
-            if chunks.get(content.chunk).is_none() {
-                audit.missing_chunks = audit.missing_chunks.saturating_add(1);
-            }
-        }
-        if !(0.0..=1.0).contains(&layer.composite) || !layer.composite.is_finite() {
-            audit.alpha_out_of_range = audit.alpha_out_of_range.saturating_add(1);
-        }
-        if layer.target.is_none() && !layer.bounds.is_empty() && layer.composite > 0.0 {
-            audit.empty_targets = audit.empty_targets.saturating_add(1);
-        }
-        audit.target_bytes = audit
-            .target_bytes
-            .saturating_add(layer.target.physical_bytes());
-        if layer.cache {
-            audit.cache_layers = audit.cache_layers.saturating_add(1);
-            audit.cache_target_bytes = audit
-                .cache_target_bytes
-                .saturating_add(layer.target.physical_bytes());
-        }
-    }
-    audit
 }
 
 pub(crate) fn rebase_translate(base: [f32; 2], child: [f32; 2]) -> [f32; 2] {
@@ -399,8 +343,7 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        LayerAudit, LayerContent, LayerFormat, LayerOp, LayerTable, LayerTarget, audit,
-        layer_clips, rebase_translate,
+        LayerContent, LayerFormat, LayerOp, LayerTable, LayerTarget, layer_clips, rebase_translate,
     };
     use crate::{
         math::{DevicePixelRatio, LogicalPoint, LogicalRect, Vec2, px},
@@ -606,60 +549,6 @@ mod tests {
         let mut into: SmallVec<[ClipId; 3]> = SmallVec::new();
         assert!(layer_clips(&store, id, ClipId::NONE, &mut into));
         assert_eq!(into.as_slice(), &[id]);
-    }
-
-    #[test]
-    fn the_audit_counts_layer_content_targets_and_integrity_violations() {
-        let mut chunks = ChunkStore::new();
-        let mut table = ChainStore::new();
-        let (effect, base) = layer_group(&mut table, 0.5);
-        let mut op = layer_op(effect, base, &mut chunks);
-        op.nested = 1;
-        let stale = crate::paint::scene::ChunkId::for_test(9, 3);
-        op.content.push(LayerContent {
-            chunk: stale,
-            translate: [1.0, 2.0],
-            clips: SmallVec::new(),
-        });
-        let audit = audit(&[op.clone()], &chunks);
-        assert_eq!(
-            audit,
-            LayerAudit {
-                layers: 1,
-                content_chunks: 2,
-                ops: 2,
-                missing_chunks: 1,
-                alpha_out_of_range: 0,
-                empty_targets: 0,
-                target_bytes: op.target.physical_bytes(),
-                cache_layers: 0,
-                cache_target_bytes: 0,
-            }
-        );
-    }
-
-    #[test]
-    fn the_audit_flags_an_out_of_range_composite_and_a_missing_target() {
-        let mut chunks = ChunkStore::new();
-        let mut table = ChainStore::new();
-        let (effect, base) = layer_group(&mut table, 0.5);
-        let mut op = layer_op(effect, base, &mut chunks);
-        op.composite = 1.5;
-        op.target = LayerTarget::NONE;
-        let audit = audit(&[op], &chunks);
-        assert_eq!(audit.alpha_out_of_range, 1);
-        assert_eq!(audit.empty_targets, 1);
-        assert_eq!(audit.target_bytes, 0);
-    }
-
-    #[test]
-    fn a_layer_op_counts_its_content_ops_plus_one_per_nested_layer() {
-        let mut chunks = ChunkStore::new();
-        let mut table = ChainStore::new();
-        let (effect, base) = layer_group(&mut table, 0.5);
-        let mut op = layer_op(effect, base, &mut chunks);
-        op.nested = 2;
-        assert_eq!(op.op_count(&chunks), 3, "1 个内容 op + 2 个子层各 1 op");
     }
 
     #[test]

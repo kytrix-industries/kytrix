@@ -266,11 +266,6 @@ impl MotionTable {
         })
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn finished_at(&self, now: Instant) -> bool {
-        self.tracks.iter().all(|track| track.finished_at(now))
-    }
-
     pub(crate) fn evaluate(&self, now: Instant) -> MotionEvaluation {
         let mut evaluation = MotionEvaluation::default();
         for track in self.tracks.iter() {
@@ -477,7 +472,6 @@ mod tests {
         );
         assert_eq!(half.linear_up_factor.as_slice(), &[(3, 0.5)]);
         assert!(half.active);
-        assert!(!table.finished_at(start + Duration::from_millis(50)));
     }
 
     #[test]
@@ -564,7 +558,6 @@ mod tests {
         let done = table.evaluate(start + Duration::from_millis(40));
         assert_eq!(done.value_for(3), Some(0.25));
         assert!(!done.active, "到终点的轨道不再是活动轨道");
-        assert!(table.finished_at(start + Duration::from_millis(41)));
     }
 
     #[test]
@@ -573,7 +566,6 @@ mod tests {
         assert!(table.is_empty());
         assert!(table.value_for(0, Instant::now()).is_none());
         assert!(table.evaluate(Instant::now()).is_empty());
-        assert!(table.finished_at(Instant::now()));
     }
 
     #[test]
@@ -594,7 +586,6 @@ mod tests {
             Some([1.0, 10.0]),
             "子像素结果必须 round 到整设备像素（与 P6b-1 同口径）"
         );
-        assert!(table.finished_at(start + Duration::from_millis(100)));
         assert!(!table.evaluate(start + Duration::from_millis(100)).active);
     }
 
@@ -612,7 +603,6 @@ mod tests {
         assert_eq!(quarter.alpha_factor.len(), 0, "缩放轨道不得改动 α 槽位");
         assert_eq!(quarter.values.len(), 0, "缩放轨道不得写 α 报告值");
         assert!(quarter.active);
-        assert!(table.finished_at(start + Duration::from_millis(100)));
     }
 
     #[test]

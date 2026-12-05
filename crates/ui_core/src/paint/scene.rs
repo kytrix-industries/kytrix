@@ -207,17 +207,7 @@ pub struct ChunkStore {
     pending_free: Vec<(u32, u32)>,
     frame: u32,
     live_count: usize,
-    dirty: Vec<ChunkId>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    dirty_complete: bool,
-    changed: Vec<ChunkId>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    changed_marks: Vec<u32>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    changed_epoch: u32,
-    fast: bool,
     order: Vec<ChunkId>,
-    order_epoch: u32,
     geometry_chunks: ahash::HashMap<ChunkId, (GeometryId, u32)>,
 }
 
@@ -232,17 +222,7 @@ impl ChunkStore {
             pending_free: Vec::new(),
             frame: 0,
             live_count: 0,
-            dirty: Vec::new(),
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            dirty_complete: true,
-            changed: Vec::new(),
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            changed_marks: Vec::new(),
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-            changed_epoch: 0,
-            fast: false,
             order: Vec::new(),
-            order_epoch: 0,
             geometry_chunks: ahash::HashMap::default(),
         }
     }
@@ -313,7 +293,6 @@ impl ChunkStore {
         };
         self.live[index] = true;
         self.live_count += 1;
-        self.dirty.push(id);
         id
     }
 
@@ -333,7 +312,6 @@ impl ChunkStore {
         chunk.scroll = scroll;
         chunk.bounds_local = bounds;
         chunk.painted_bounds_local = painted;
-        self.dirty.push(id);
         true
     }
 
@@ -410,58 +388,6 @@ impl ChunkStore {
         self.geometry_chunks.remove(&id);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn remove_now(&mut self, id: ChunkId) {
-        if self.get(id).is_none() {
-            return;
-        }
-        let slot = id.slot() as usize;
-        let generation = self.generations[slot];
-        self.slots[slot] = Chunk::default();
-        self.live[slot] = false;
-        self.effects[slot] = CHUNK_EFFECT_NONE;
-        self.generations[slot] = generation.wrapping_add(1).max(1);
-        self.live_count = self.live_count.saturating_sub(1);
-        self.geometry_chunks.remove(&id);
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn install(&mut self, id: ChunkId, mut chunk: Chunk) {
-        let slot = id.slot() as usize;
-        if self.slots.len() <= slot {
-            self.slots.resize_with(slot + 1, Chunk::default);
-            self.generations.resize(slot + 1, 0);
-            self.live.resize(slot + 1, false);
-            self.effects.resize(slot + 1, CHUNK_EFFECT_NONE);
-        }
-        chunk.generation = id.generation;
-        let was_live = self.live[slot] && self.generations[slot] == id.generation;
-        self.slots[slot] = chunk;
-        self.generations[slot] = id.generation;
-        self.live[slot] = true;
-        if !was_live {
-            self.live_count += 1;
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn clear_live(&mut self) {
-        for index in 0..self.slots.len() {
-            if self.live[index] {
-                self.live[index] = false;
-                self.generations[index] = self.generations[index].wrapping_add(1).max(1);
-                self.slots[index] = Chunk::default();
-                self.effects[index] = CHUNK_EFFECT_NONE;
-            }
-        }
-        self.live_count = 0;
-        self.free.clear();
-        self.pending_free.clear();
-        self.dirty.clear();
-        self.dirty_complete = true;
-        self.geometry_chunks.clear();
-    }
-
     pub(crate) fn get(&self, id: ChunkId) -> Option<&Chunk> {
         if id.is_none() {
             return None;
@@ -520,7 +446,6 @@ impl ChunkStore {
             return false;
         }
         chunk.translate = translate;
-        self.dirty.push(id);
         true
     }
 
@@ -554,7 +479,6 @@ impl ChunkStore {
             return false;
         };
         chunk.version = chunk.version.wrapping_add(1);
-        self.dirty.push(id);
         true
     }
 
@@ -566,7 +490,6 @@ impl ChunkStore {
         if chunk.scroll != slot {
             chunk.scroll = slot;
             chunk.version = chunk.version.wrapping_add(1);
-            self.dirty.push(id);
         }
         true
     }
@@ -595,7 +518,6 @@ impl ChunkStore {
         primitives.push(primitive);
         chunk.payload = Arc::from(primitives);
         chunk.version = chunk.version.wrapping_add(1);
-        self.dirty.push(id);
         true
     }
 
@@ -606,17 +528,7 @@ impl ChunkStore {
         };
         chunk.payload = Arc::from([]);
         chunk.version = chunk.version.wrapping_add(1);
-        self.dirty.push(id);
         true
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn take_dirty_chunks(&mut self, into: &mut Vec<ChunkId>) -> bool {
-        std::mem::swap(into, &mut self.dirty);
-        self.dirty.clear();
-        let complete = self.dirty_complete;
-        self.dirty_complete = true;
-        complete
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -628,7 +540,6 @@ impl ChunkStore {
                 self.slots[index].version = self.slots[index].version.wrapping_add(1);
             }
         }
-        self.dirty_complete = false;
     }
 
     pub(crate) fn set_order(&mut self, order: &[ChunkId]) {
@@ -637,7 +548,6 @@ impl ChunkStore {
         }
         self.order.clear();
         self.order.extend_from_slice(order);
-        self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn splice_insert(&mut self, at: usize, chunks: &[ChunkId]) {
@@ -646,7 +556,6 @@ impl ChunkStore {
         }
         debug_assert!(at <= self.order.len(), "splice 锚点越界");
         self.order.splice(at..at, chunks.iter().copied());
-        self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn splice_remove(&mut self, at: usize, len: usize) {
@@ -655,69 +564,14 @@ impl ChunkStore {
         }
         debug_assert!(at + len <= self.order.len(), "splice 区间越界");
         self.order.drain(at..at + len);
-        self.order_epoch = self.order_epoch.wrapping_add(1);
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn clear_order(&mut self) {
-        self.order.clear();
-        self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn order(&self) -> &[ChunkId] {
         &self.order
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn order_epoch(&self) -> u32 {
-        self.order_epoch
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn len(&self) -> usize {
-        self.live_count
-    }
-
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
-    }
-
-    pub(crate) fn changed_chunks(&self) -> Option<&[ChunkId]> {
-        self.fast.then_some(self.changed.as_slice())
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn apply(&mut self, delta: &crate::render::delta::SceneDelta) -> bool {
-        crate::render::delta::apply_delta(self, delta)
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn begin_apply(&mut self, full: bool) {
-        self.changed.clear();
-        self.changed_epoch = self.changed_epoch.wrapping_add(1);
-        if self.changed_epoch == 0 {
-            self.changed_marks.fill(0);
-            self.changed_epoch = 1;
-        }
-        self.fast = !full;
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn mark_changed(&mut self, id: ChunkId) {
-        let slot = id.slot() as usize;
-        if self.changed_marks.len() <= slot {
-            self.changed_marks.resize(slot + 1, 0);
-        }
-        if self.changed_marks[slot] == self.changed_epoch {
-            return;
-        }
-        self.changed_marks[slot] = self.changed_epoch;
-        self.changed.push(id);
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn note_structural_change(&mut self) {
-        self.fast = false;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Primitive> + Clone + '_ {
@@ -1323,21 +1177,6 @@ mod tests {
     }
 
     #[test]
-    fn order_epoch_advances_only_when_the_order_changes() {
-        let mut store = ChunkStore::empty();
-        assert_eq!(store.order_epoch(), 0);
-        let a = store.new_chunk();
-        store.set_order(&[a]);
-        assert_eq!(store.order_epoch(), 1);
-        store.set_order(&[a]);
-        assert_eq!(store.order_epoch(), 1);
-        store.set_order(&[]);
-        assert_eq!(store.order_epoch(), 2);
-        store.clear_order();
-        assert_eq!(store.order_epoch(), 3);
-    }
-
-    #[test]
     fn order_splices_insert_and_remove_in_place() {
         let mut store = ChunkStore::empty();
         let a = store.new_chunk();
@@ -1345,19 +1184,15 @@ mod tests {
         let c = store.new_chunk();
         let d = store.new_chunk();
         store.set_order(&[a, b, c]);
-        let epoch = store.order_epoch();
 
         store.splice_insert(1, &[d]);
         assert_eq!(store.order(), &[a, d, b, c]);
-        assert_ne!(store.order_epoch(), epoch, "splice 必须递增 order_epoch");
 
         store.splice_insert(0, &[]);
         assert_eq!(store.order(), &[a, d, b, c], "空 splice 必须是 no-op");
 
-        let epoch = store.order_epoch();
         store.splice_remove(2, 1);
         assert_eq!(store.order(), &[a, d, c]);
-        assert_ne!(store.order_epoch(), epoch, "移除必须递增 order_epoch");
 
         store.splice_insert(3, &[b]);
         assert_eq!(store.order(), &[a, d, c, b], "尾部追加是最便宜的 splice");
@@ -1391,7 +1226,6 @@ mod tests {
         store.clear_frame();
         assert_eq!(store.chunk_primitives(a).map(<[Primitive]>::len), Some(0));
         assert_ne!(store.chunk_state(a).expect("chunk").0, version);
-        assert_eq!(store.len(), 1);
         assert!(store.push(a, quad()));
     }
 

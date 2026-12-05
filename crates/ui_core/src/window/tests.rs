@@ -24,7 +24,7 @@ fn new_window_has_root_and_empty_scene() {
 
     assert_eq!(window.id(), WindowId::for_test(1));
     assert_eq!(window.tree().len(), 2, "初始只有 root 与 popup root");
-    assert_eq!(window.scene().len(), 0);
+    assert_eq!(window.scene().slot_count(), 0);
     assert!(window.scene().is_empty());
     assert_eq!(window.device_pixel_ratio(), DevicePixelRatio::ONE);
 }
@@ -34,7 +34,7 @@ fn scene_starts_without_chunks() {
     let window = window();
     let scene = window.scene();
 
-    assert_eq!(scene.len(), 0);
+    assert_eq!(scene.slot_count(), 0);
     assert!(scene.order().is_empty());
     assert_eq!(scene.primitive_count(), 0);
     assert!(scene.is_empty());

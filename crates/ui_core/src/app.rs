@@ -2079,14 +2079,6 @@ impl App {
         window_set::windows(self)
     }
 
-    #[cfg(test)]
-    pub(crate) fn handoff_deadline(&self) -> Option<(std::time::Instant, std::time::Duration)> {
-        self.animations
-            .iter()
-            .find(|slot| slot.handoff.is_some())
-            .map(|slot| (slot.start, slot.curve.duration()))
-    }
-
     #[cfg(feature = "hud")]
     pub fn set_debug_hud(&mut self, window: WindowId, enabled: bool) -> Result<(), EngineError> {
         debug::set_debug_hud(self, window, enabled)

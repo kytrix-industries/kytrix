@@ -578,7 +578,6 @@ fn a_position_only_move_updates_the_transform_palette_instead_of_re_emitting() {
         .expect("record")
         .stats;
     assert_eq!(first.painted_chunks, 64, "首帧必须发射 64 条 chunk");
-    assert_eq!(first.encoded_chunks, 64, "首帧必须编码 64 条 chunk");
     let before: Vec<Option<(crate::paint::scene::ChunkId, u32)>> = nodes
         .iter()
         .map(|node| chunk_state(&app, window, *node))
