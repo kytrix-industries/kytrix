@@ -37,7 +37,7 @@ pub(crate) fn set_debug_hud(
         changed = true;
     }
     if changed {
-        app.request_frame();
+        app.wake();
     }
     Ok(())
 }

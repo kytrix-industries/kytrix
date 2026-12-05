@@ -1313,7 +1313,7 @@ fn a_modal_loop_wake_runs_tasks_and_frames_inside_the_wndproc() {
     let task_ran = Arc::new(AtomicBool::new(false));
     let task_flag = Arc::clone(&task_ran);
     dispatcher.push(UserTask::new(move |app| {
-        app.window_mut(id).expect("窗口存在").request_repaint();
+        app.window_mut(id).expect("窗口存在").request_full_repaint();
         task_flag.store(true, Ordering::Release);
     }));
     let before = app.borrow().window(id).expect("窗口存在").frame_index();
@@ -1376,7 +1376,7 @@ fn a_frame_wake_outside_the_modal_loop_stays_for_the_pump() {
     let task_ran = Arc::new(AtomicBool::new(false));
     let task_flag = Arc::clone(&task_ran);
     dispatcher.push(UserTask::new(move |app| {
-        app.window_mut(id).expect("窗口存在").request_repaint();
+        app.window_mut(id).expect("窗口存在").request_full_repaint();
         task_flag.store(true, Ordering::Release);
     }));
     let before = app.borrow().window(id).expect("窗口存在").frame_index();

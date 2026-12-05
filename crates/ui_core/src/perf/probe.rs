@@ -1010,7 +1010,7 @@ mod tests {
         let outcome = app.frame(window).expect("窗口存在").expect("首帧");
         assert!(matches!(outcome, FrameOutcome::Committed(_)));
         app.window_mut(window).expect("窗口存在").a11y_force_full();
-        app.request_frame();
+        app.wake();
         let outcome = app.frame(window).expect("窗口存在").expect("a11y 帧");
         assert!(matches!(outcome, FrameOutcome::Idle));
         assert_eq!(

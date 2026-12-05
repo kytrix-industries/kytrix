@@ -147,7 +147,7 @@ fn remove(
         outcome.released_values = app.release_scope(scope);
         outcome.animations += animations_before - app.animations.len();
     }
-    app.request_frame();
+    app.wake();
     Ok(outcome)
 }
 
@@ -488,7 +488,7 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     };
     app.resources.release_window(id);
     if super::resources::invalidate_dead_images(app) > 0 {
-        app.request_frame();
+        app.wake();
     }
     let nodes = window.tree().dfs_ids();
     for node in nodes {
@@ -644,7 +644,7 @@ mod tests {
         let second = app.create_window(WindowOptions::default());
         for id in [first, second] {
             if let Some(window) = app.window_mut(id) {
-                window.request_repaint();
+                window.request_full_repaint();
             }
         }
         let clock = app.window(first).expect("window").frame_clock();
@@ -674,7 +674,7 @@ mod tests {
         let input_window = app.create_window(WindowOptions::default());
         for id in [earliest, deferred_window, input_window] {
             if let Some(window) = app.window_mut(id) {
-                window.request_repaint();
+                window.request_full_repaint();
             }
         }
         app.set_max_windows_per_tick(2);

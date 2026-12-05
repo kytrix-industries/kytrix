@@ -269,7 +269,7 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
             slot.mounted.sort_unstable_by_key(|(index, _)| *index);
         }
         target.tree_mut().mark_structure(node);
-        app.request_frame();
+        app.wake();
     }
     if !removed.is_empty() {
         let _ = super::window_set::cleanup_removed_subtree(app, window, &removed);
@@ -380,7 +380,7 @@ fn reposition_mounted_rows(app: &mut App, window: WindowId, node: NodeId) {
         }
     }
     if moved {
-        app.request_frame();
+        app.wake();
     }
 }
 

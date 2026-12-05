@@ -498,7 +498,7 @@ impl App {
 
     pub fn request_frame_hook(&mut self) {
         self.note_frame_hook_trigger(FrameHookTrigger::Explicit);
-        self.request_frame();
+        self.wake();
     }
 
     pub(crate) fn note_frame_hook_trigger(&mut self, trigger: FrameHookTrigger) {
@@ -982,7 +982,7 @@ impl App {
         self.batch_depth = self.batch_depth.saturating_sub(1);
         if self.batch_depth == 0 && self.batch_wake {
             self.batch_wake = false;
-            self.request_frame();
+            self.wake();
         }
         match result {
             Ok(value) => value,
@@ -1010,8 +1010,20 @@ impl App {
         frame::take_wake_request(self)
     }
 
-    pub fn request_repaint(&mut self, window: WindowId) -> Result<(), EngineError> {
-        invalidate::request_repaint(self, window)
+    pub fn request_frame(&mut self, window: WindowId) -> Result<(), EngineError> {
+        invalidate::request_frame(self, window)
+    }
+
+    pub fn request_repaint(
+        &mut self,
+        window: WindowId,
+        damage: crate::math::LogicalRect,
+    ) -> Result<(), EngineError> {
+        invalidate::request_repaint(self, window, damage)
+    }
+
+    pub fn request_repaint_window(&mut self, window: WindowId) -> Result<(), EngineError> {
+        invalidate::request_repaint_window(self, window)
     }
 
     pub fn request_node_repaint(
@@ -1063,7 +1075,7 @@ impl App {
             .get_mut(&window)
             .is_some_and(|state| state.tree_mut().set_cache_mode(node, mode));
         if changed {
-            self.request_repaint(window)?;
+            invalidate::request_full_repaint(self, window)?;
         }
         Ok(())
     }
@@ -1092,7 +1104,7 @@ impl App {
         self.events.push(window, event);
     }
 
-    pub(crate) fn request_frame(&mut self) {
+    pub(crate) fn wake(&mut self) {
         if !self.frame_hook_active.is_empty() {
             self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
         }
@@ -1416,7 +1428,7 @@ impl App {
         if !enabled {
             crate::text_edit::clear_managed_ime_cursor_area(self, window);
         } else if changed {
-            self.request_frame();
+            self.wake();
         }
     }
 
@@ -1979,7 +1991,7 @@ impl App {
             }
         }
         for id in ready {
-            let _ = self.request_repaint(id);
+            let _ = invalidate::request_full_repaint(self, id);
         }
     }
 
@@ -2087,7 +2099,7 @@ impl App {
         let report = style_pass::refresh_styles(self, window);
         if report.is_some_and(|report| report.follow_up) {
             self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
-            self.request_frame();
+            self.wake();
         }
         report
     }

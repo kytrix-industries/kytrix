@@ -995,7 +995,7 @@ fn note_press_change(app: &mut App, window: WindowId, previous: Option<NodeId>) 
     let next_chain = crate::interaction::style::chain(tree, next);
     let marked = crate::interaction::style::invalidate_press(tree, &previous_chain, &next_chain);
     if marked > 0 {
-        app.request_frame();
+        app.wake();
     }
 }
 
@@ -1043,7 +1043,7 @@ fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
             entered,
         },
     );
-    app.request_frame();
+    app.wake();
 }
 
 pub(crate) fn refresh_hover_under_pointer(app: &mut App, window: WindowId) {
@@ -1124,7 +1124,7 @@ pub(crate) fn cleanup_removed_pointer_state(
         },
     );
     update_cursor(app, window, None);
-    app.request_frame();
+    app.wake();
 }
 
 fn update_cursor(app: &mut App, window: WindowId, hit: Option<HitResult>) {

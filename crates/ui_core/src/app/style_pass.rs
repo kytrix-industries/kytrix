@@ -354,7 +354,7 @@ pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
         }
     }
     if marked > 0 {
-        app.request_frame();
+        app.wake();
     }
 }
 

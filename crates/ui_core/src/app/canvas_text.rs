@@ -415,19 +415,19 @@ mod tests {
         let app_mut = app.app_mut();
         app_mut.force_glyph_atlas_extents_for_test(32, 512, 1);
         app_mut.block_glyph_atlas_growth_for_test();
-        app_mut.request_frame();
+        app_mut.wake();
     }
 
     fn free_glyph_atlas(app: &mut TestApp) {
         let app_mut = app.app_mut();
         app_mut.force_glyph_atlas_extents_for_test(512, 512, crate::paint::atlas::MAX_GLYPH_PAGES);
         app_mut.glyph_atlas.clear();
-        app_mut.request_frame();
+        app_mut.wake();
     }
 
     fn constrain_color_atlas(app: &mut TestApp) {
         app.app_mut().force_glyph_atlas_extents_for_test(512, 32, 1);
-        app.app_mut().request_frame();
+        app.app_mut().wake();
     }
 
     fn has_system_fonts(app: &mut TestApp) -> bool {
@@ -603,7 +603,7 @@ mod tests {
             .key;
 
         app.app_mut().text.clear_shape_cache();
-        app.app_mut().request_frame();
+        app.app_mut().wake();
         let _ = app.app_mut().a11y_take(window);
         app.drain().expect("second frame");
         assert_eq!(
@@ -760,7 +760,7 @@ mod tests {
             before.wrapping_add(1),
             "the test bumps the stack version without touching the atlas"
         );
-        app.app_mut().request_frame();
+        app.app_mut().wake();
         let _ = app.app_mut().a11y_take(window);
         app.drain().expect("second frame");
         let lines = resolved_lines(app.app(), window, node).expect("resolution");

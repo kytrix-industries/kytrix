@@ -461,7 +461,7 @@ impl FrameTicker {
                     let handle = handle.clone();
                     handle.send(move |app| {
                         app.request_frame_hook();
-                        let _ = app.request_repaint(window);
+                        let _ = app.request_frame(window);
                     });
                 }
             }
@@ -1815,7 +1815,7 @@ mod tests {
             test.advance(Duration::from_millis(2));
             if commit_frames {
                 let app = test.app_mut();
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
                 let _ = app.frame(window);
             } else {
                 test.app_mut().run_frame_hook_for_probe();

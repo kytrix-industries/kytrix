@@ -320,6 +320,7 @@ pub struct Window {
     canvas_text: ahash::HashMap<NodeId, ResolvedCanvasText>,
     timings: FrameTimings,
     full_damage_pending: bool,
+    frame_requested: bool,
     #[cfg(feature = "perf-probe")]
     pending_resubmit_chunks: u32,
     #[cfg(feature = "test-support")]
@@ -433,6 +434,7 @@ impl Window {
             canvas_text_skip_frames: 0,
             timings: FrameTimings::new(),
             full_damage_pending: false,
+            frame_requested: false,
             #[cfg(feature = "perf-probe")]
             pending_resubmit_chunks: 0,
             #[cfg(feature = "test-support")]
@@ -1002,8 +1004,19 @@ impl Window {
     pub(crate) fn request_damage(&mut self, rect: LogicalRect) {
         paint::request_damage(self, rect)
     }
-    pub(crate) fn request_repaint(&mut self) {
-        paint::request_repaint(self)
+    pub(crate) fn request_full_repaint(&mut self) {
+        paint::request_full_repaint(self)
+    }
+    pub(crate) fn note_frame_request(&mut self) {
+        self.frame_requested = true;
+    }
+    pub(crate) fn take_frame_request(&mut self) -> bool {
+        std::mem::take(&mut self.frame_requested)
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn frame_requested(&self) -> bool {
+        self.frame_requested
     }
 
     #[cfg(target_os = "windows")]

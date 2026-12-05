@@ -134,7 +134,7 @@ pub(crate) fn set_a11y_patch(
         tree.get(node)?;
         crate::a11y::tree::write_a11y_patch(tree, node, patch);
     }
-    app.request_frame();
+    app.wake();
     Ok(())
 }
 

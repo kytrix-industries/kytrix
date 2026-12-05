@@ -450,7 +450,7 @@ pub(crate) fn request_damage(window: &mut Window, rect: LogicalRect) {
     });
 }
 
-pub(crate) fn request_repaint(window: &mut Window) {
+pub(crate) fn request_full_repaint(window: &mut Window) {
     window.full_damage_pending = true;
 }
 
@@ -1082,7 +1082,7 @@ mod tests {
                 seed = seed
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
-                let op = ((seed >> 33) as u32) % 9;
+                let op = ((seed >> 33) as u32) % 11;
                 match op {
                     0 => {
                         let channel = (step % 3) as u8;
@@ -1156,6 +1156,27 @@ mod tests {
                             .build(tree, fixture.grow)
                             .expect("追加节点");
                             fixture.appended.push(node);
+                        }
+                    }
+                    9 => {
+                        app.write(
+                            &signals.color,
+                            Color::from_rgba8([0x40, 0x80, 0xC0 + (step % 32) as u8, 0xFF]),
+                        );
+                        for fixture in &fixtures {
+                            app.request_frame(fixture.window).expect("request_frame");
+                        }
+                    }
+                    10 => {
+                        let damage = LogicalRect::new(
+                            px(140.0 + (step as f32) * 2.0),
+                            px(60.0 + (step % 5) as f32 * 7.0),
+                            px(90.0),
+                            px(50.0),
+                        );
+                        for fixture in &fixtures {
+                            app.request_repaint(fixture.window, damage)
+                                .expect("request_repaint");
                         }
                     }
                     7 => {

@@ -1448,8 +1448,8 @@ fn assert_stale_byte_index_at(app: &App, window: WindowId, node: NodeId) {
     );
 }
 
-fn commit_frame_after_repaint(app: &mut App, window: WindowId) {
-    app.request_repaint(window).expect("窗口存在");
+fn commit_frame_after_repaint(app: &mut App, window: WindowId, node: NodeId) {
+    app.request_node_repaint(window, node).expect("窗口存在");
     commit_frame(app, window);
 }
 
@@ -1467,7 +1467,7 @@ fn text_byte_index_at_rejects_text_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     let index = app
         .window(window)
         .expect("窗口存在")
@@ -1492,7 +1492,7 @@ fn text_byte_index_at_rejects_style_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     assert!(
         app.window(window)
             .expect("窗口存在")
@@ -1526,7 +1526,7 @@ fn text_byte_index_at_rejects_inline_boxes_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     assert!(
         app.window(window)
             .expect("窗口存在")
@@ -1550,7 +1550,7 @@ fn text_byte_index_at_rejects_layout_width_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     assert!(
         app.window(window)
             .expect("窗口存在")

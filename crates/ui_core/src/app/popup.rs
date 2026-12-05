@@ -221,7 +221,7 @@ fn finalize_open(
     }
     crate::popup::animation::start_open(app, window, id);
     scope::enter(app, window, content, FocusOrigin::Popup);
-    app.request_frame();
+    app.wake();
     Ok(())
 }
 
@@ -440,7 +440,7 @@ pub(crate) fn open_popup(
     }
     if tier == PopupTier::Modal {
         force_full_paint(app, window);
-        app.request_frame();
+        app.wake();
     }
     Ok(modal_id)
 }
@@ -568,7 +568,7 @@ fn close_subtree(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     for current in subtree.iter().rev().copied() {
         close_entry(app, current)?;
     }
-    app.request_frame();
+    app.wake();
     Ok(())
 }
 
@@ -680,7 +680,7 @@ pub(crate) fn raise_popup(app: &mut App, id: PopupId) -> Result<(), PopupError> 
             .map_err(|source| PopupError::StackSync { source })?;
         popups.mark_dirty();
     }
-    app.request_frame();
+    app.wake();
     Ok(())
 }
 
@@ -710,7 +710,7 @@ pub(crate) fn set_popup_anchor(
             order: false,
         });
     }
-    app.request_frame();
+    app.wake();
     Ok(())
 }
 
@@ -727,7 +727,7 @@ pub(crate) fn request_popup_measure(app: &mut App, id: PopupId) -> Result<(), Po
             order: false,
         });
     }
-    app.request_frame();
+    app.wake();
     Ok(())
 }
 
@@ -905,7 +905,7 @@ pub(crate) fn set_popup_a11y(
     if let Some((node, target)) = diagnostic {
         app.a11y_note(crate::a11y::A11yDiagnostic::InvalidActiveDescendant { node, target });
     }
-    app.request_frame();
+    app.wake();
     Ok(true)
 }
 

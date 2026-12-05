@@ -28,7 +28,7 @@ pub(crate) fn apply(
     if change.node_changed {
         emit_focus_changed(app, window, &change, origin);
     }
-    app.request_frame();
+    app.wake();
     true
 }
 
@@ -37,7 +37,7 @@ pub(crate) fn refresh_visible(app: &mut App, window: WindowId) {
         return;
     };
     write_state(app, window, &change);
-    app.request_frame();
+    app.wake();
 }
 
 pub(crate) fn note_window_active(app: &mut App, window: WindowId) {
@@ -50,7 +50,7 @@ pub(crate) fn note_window_active(app: &mut App, window: WindowId) {
         return;
     }
     state.request_damage(damage);
-    app.request_frame();
+    app.wake();
 }
 
 struct StateChange {

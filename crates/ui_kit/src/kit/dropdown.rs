@@ -2009,7 +2009,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_repaint_window(harness.window)
             .expect("请求重绘");
         let pointer_frame = harness.drain(&dropdown);
         assert_eq!(
@@ -2024,7 +2024,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_repaint_window(harness.window)
             .expect("请求重绘");
         let keyboard_frame = harness.drain(&dropdown);
         assert_eq!(

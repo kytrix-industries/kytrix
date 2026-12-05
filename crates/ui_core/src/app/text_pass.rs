@@ -277,7 +277,7 @@ pub(crate) fn upload_image_page(app: &mut App) {
                 }
                 for id in blocked {
                     if let Some(window) = app.windows.get_mut(&id) {
-                        window.request_repaint();
+                        window.request_full_repaint();
                     }
                 }
                 app.dispatcher.wake();

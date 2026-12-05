@@ -146,7 +146,11 @@ impl<'a> WidgetCx<'a> {
     }
 
     pub fn request_frame(&mut self) -> Result<(), EngineError> {
-        self.app.request_repaint(self.window)
+        self.app.request_frame(self.window)
+    }
+
+    pub fn request_repaint(&mut self, node: NodeId) -> Result<bool, EngineError> {
+        self.app.request_node_repaint(self.window, node)
     }
 
     pub fn request_node_repaint(&mut self, node: NodeId) -> Result<bool, EngineError> {

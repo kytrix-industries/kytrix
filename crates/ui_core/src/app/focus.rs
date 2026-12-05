@@ -189,7 +189,7 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
             visible,
         },
     );
-    app.request_frame();
+    app.wake();
     true
 }
 

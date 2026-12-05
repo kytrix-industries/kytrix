@@ -70,7 +70,7 @@ fn relayout(
         }
         app.rewindow_virtuals(window);
         if app.clamp_scroll_offsets(window) {
-            app.request_frame();
+            app.wake();
         }
         let Some(Ok(resolution)) = app.resolve_canvas_text(window) else {
             return Err(EngineError::UnknownWindow { window });
@@ -408,7 +408,7 @@ pub(crate) fn settle(
         crate::popup::dismiss::anchor_lost(app, window, id);
     }
     if outcome.unsettled {
-        app.request_frame();
+        app.wake();
     }
     #[cfg(feature = "test-support")]
     if let Some(target) = app.window_mut(window) {

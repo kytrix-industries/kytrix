@@ -445,7 +445,7 @@ fn a_child_repaint_invalidates_the_cache_group_content_epoch() {
         }
     ));
     assert!(tree.mark_paint(first));
-    app.app_mut().request_repaint(window).expect("重绘");
+    app.app_mut().request_frame(window).expect("重绘");
     let _ = drain(&mut app);
     let after = app
         .app()
@@ -484,7 +484,7 @@ fn the_frame_profile_counts_cache_invalidations() {
         }
     ));
     assert!(tree.mark_paint(first));
-    app.app_mut().request_repaint(window).expect("重绘");
+    app.app_mut().request_frame(window).expect("重绘");
     let _ = drain(&mut app);
     let profile = app
         .app()
@@ -604,7 +604,7 @@ fn a_cached_group_only_composites_the_bitmap_until_its_content_changes() {
         }
     ));
     assert!(tree.mark_paint(first));
-    app.app_mut().request_repaint(window).expect("重绘");
+    app.app_mut().request_frame(window).expect("重绘");
     let _ = drain(&mut app);
     let changed = present(&app, &mut pixels);
     assert!(
@@ -1513,7 +1513,7 @@ fn replacing_a_canvas_in_a_cached_group_invalidates_the_content_once() {
             .tree_mut();
         assert!(tree.set_canvas(scene.canvas, replacement), "替换画布");
     }
-    scene.app.app_mut().request_repaint(window).expect("重绘");
+    scene.app.app_mut().request_frame(window).expect("重绘");
     let record = drain(&mut scene.app);
     assert!(record.rendered, "画布代际变化必须出帧");
     let after = content_epoch(&scene.app, scene.group);

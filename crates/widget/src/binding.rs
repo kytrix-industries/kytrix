@@ -331,7 +331,7 @@ impl<P: WidgetProtocol> fmt::Debug for WidgetBinding<P> {
 
 fn request_frame(handle: &AppHandle, window: WindowId) {
     handle.send(move |app| {
-        if let Err(error) = app.request_repaint(window) {
+        if let Err(error) = app.request_frame(window) {
             log::error!("a widget binding could not request a frame: {error}");
         }
     });

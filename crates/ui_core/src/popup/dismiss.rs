@@ -238,7 +238,7 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
             });
     }
     if animated {
-        app.request_frame();
+        app.wake();
     }
 }
 
@@ -509,7 +509,7 @@ pub(crate) fn cancel_close(app: &mut App, window: WindowId, id: PopupId) -> bool
     target.popups_mut().mark_dirty();
     crate::popup::animation::start_open(app, window, id);
     crate::focus::scope::enter(app, window, node, FocusOrigin::Popup);
-    app.request_frame();
+    app.wake();
     true
 }
 

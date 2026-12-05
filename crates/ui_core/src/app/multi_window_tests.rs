@@ -713,7 +713,7 @@ fn the_window_scheduler_builds_at_most_two_windows_per_tick_and_counts_deferrals
             ),
             Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
         );
-        app.request_repaint(window).expect("repaint");
+        app.request_frame(window).expect("repaint");
         windows.push(window);
     }
     let first = app.frame_tick().expect("frame tick");

@@ -159,7 +159,7 @@ pub(crate) fn begin(
     };
     target.replace_scroll_handoff(ScrollHandoff { node, slide });
     target.note_scroll_slides();
-    app.request_frame();
+    app.wake();
     true
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn catch_up_all(app: &mut App, window: WindowId, finish: bool) {
             apply_target(app, window, handoff.node, goal);
             continue;
         }
-        app.request_frame();
+        app.wake();
         let _ = begin(
             app,
             window,

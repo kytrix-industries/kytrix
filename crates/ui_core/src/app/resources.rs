@@ -32,7 +32,7 @@ pub(crate) fn poll_resources(app: &mut App) {
     app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::Resource);
     apply_resource_results(app, &results);
     app.pending_resource_results.extend(results);
-    app.request_frame();
+    app.wake();
 }
 
 pub(crate) fn apply_resource_results(
@@ -156,7 +156,7 @@ pub(crate) fn unload_resource(app: &mut App, id: crate::resources::ResourceId) -
         invalidated += window.tree_mut().invalidate_images_with_resource(id);
     }
     if invalidated > 0 {
-        app.request_frame();
+        app.wake();
     }
     true
 }
@@ -333,7 +333,7 @@ pub(crate) fn poll_renderers(app: &mut App) -> Result<(), EngineError> {
         window.poll_renderer()?;
     }
     for id in ready {
-        app.request_repaint(id)?;
+        super::invalidate::request_full_repaint(app, id)?;
     }
     Ok(())
 }

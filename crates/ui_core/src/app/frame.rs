@@ -169,7 +169,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             .get(&window)
             .is_some_and(|target| target.canvas_text_pending_frames() > 0)
         {
-            app.request_frame();
+            app.wake();
         }
         return Some(Ok(FrameOutcome::Idle));
     }
@@ -224,7 +224,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     perf_stage!(Layout, app.rewindow_virtuals(window));
     let clamped = perf_stage!(Layout, app.clamp_scroll_offsets(window));
     if clamped {
-        app.request_frame();
+        app.wake();
     }
     let mut resolution = if has_canvas {
         match perf_stage!(Text, app.resolve_canvas_text(window)) {
@@ -271,7 +271,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         resolve_rounds += 1;
     }
     if resolution.evicted || resolution.pending {
-        app.request_frame();
+        app.wake();
     }
     let settle = match perf_stage!(
         Settle,
@@ -420,7 +420,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             requested
         };
         if requested {
-            app.request_frame();
+            app.wake();
         }
     }
     if unresolved_canvas_text > 0 {
@@ -433,7 +433,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             .get_mut(&window)
             .is_some_and(Window::note_canvas_text_skip);
         if follow_up {
-            app.request_frame();
+            app.wake();
         }
     } else if let Some(target) = app.windows.get_mut(&window) {
         target.reset_canvas_text_skip();
@@ -479,7 +479,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             .is_some_and(Window::note_atlas_deferral);
         if retry {
             if let Some(target) = app.windows.get_mut(&window) {
-                target.request_repaint();
+                target.request_full_repaint();
             }
             app.dispatcher.wake();
         }

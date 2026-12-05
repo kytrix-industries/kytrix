@@ -12,7 +12,7 @@ pub(crate) fn resolve(app: &mut App, window: WindowId) -> Option<StyleResolveSta
     let tree = target.tree_mut();
     let stats = tree.resolve_styles();
     if stats.paint_marked > 0 || stats.text_marked > 0 || stats.a11y_marked > 0 {
-        app.request_frame();
+        app.wake();
     }
     Some(stats)
 }
@@ -62,7 +62,7 @@ mod tests {
             target.tree_mut().set_style_patch(root, patch);
             target.tree_mut().mark_paint(root);
         }
-        app.app_mut().request_frame();
+        app.app_mut().wake();
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
                 crate::text::TextContent::new("colored", TextStylePatch::new(px(14.0))),
             );
         app.app_mut()
-            .request_repaint(window)
+            .request_node_repaint(window, text)
             .expect("repaint request");
         app.drain().expect("recolor frame");
         let colors = text_colors(&app, window, text);

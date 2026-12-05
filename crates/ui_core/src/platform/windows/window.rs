@@ -458,7 +458,7 @@ impl NativeWindow {
             .window_mut(self.id)
             .is_some_and(|window| window.set_state(state));
         if changed {
-            app.request_frame();
+            app.wake();
         }
     }
 

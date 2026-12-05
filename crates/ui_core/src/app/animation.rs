@@ -500,7 +500,7 @@ pub(crate) fn animate_values(
         curve,
         handoff: None,
     });
-    app.request_frame();
+    app.wake();
     for id in replaced {
         queue_completion(app, id, AnimationEndKind::Replaced);
     }
@@ -592,7 +592,7 @@ pub(crate) fn animate_node(
         curve,
         handoff: None,
     });
-    app.request_frame();
+    app.wake();
     for id in replaced {
         queue_completion(app, id, AnimationEndKind::Replaced);
     }
@@ -909,7 +909,7 @@ fn settle_immediately(app: &mut App, track: &AnimationTrack, window: WindowId, i
             }
         }
     }
-    app.request_frame();
+    app.wake();
     for id in replaced {
         queue_completion(app, id, AnimationEndKind::Replaced);
     }
@@ -1014,7 +1014,7 @@ pub(crate) fn deadline_tick(app: &mut App, now: Instant) {
         touched = true;
     }
     if touched {
-        app.request_frame();
+        app.wake();
         dispatch_completions(app);
     }
 }
@@ -1104,7 +1104,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
         }
         if !done {
             if trackable.is_some() {
-                app.request_frame();
+                app.wake();
             }
             keep.push(slot);
         } else {
@@ -1114,7 +1114,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
     app.animations = keep;
     if motion_dirty {
         sync_motion_table(app, window);
-        app.request_frame();
+        app.wake();
     }
     for id in finished {
         queue_completion(app, id, AnimationEndKind::Finished);

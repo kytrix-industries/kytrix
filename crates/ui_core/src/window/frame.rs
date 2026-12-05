@@ -75,7 +75,8 @@ impl FrameScheduler {
 }
 
 pub(crate) fn needs_frame(window: &Window, wake: bool) -> bool {
-    wake || window.full_damage_pending
+    wake || window.frame_requested
+        || window.full_damage_pending
         || window.pending_damage.is_some()
         || window.scroll_slides_dirty()
         || window.tree.has_bind_work()
@@ -91,6 +92,7 @@ pub(crate) fn begin_frame(window: &mut Window) -> Option<FrameTicket> {
         return None;
     }
     let ticket = window.scheduler.begin()?;
+    let _ = window.take_frame_request();
     if let Some(epoch) = window
         .renderer
         .as_ref()
@@ -118,7 +120,7 @@ pub(crate) fn note_reset_epoch(window: &mut Window, epoch: u64) -> bool {
 
 pub(crate) fn force_full_republish(window: &mut Window) {
     mark_full_republish(window);
-    window.request_repaint();
+    window.request_full_repaint();
 }
 
 fn mark_full_republish(window: &mut Window) {
@@ -253,7 +255,7 @@ pub(crate) fn submit_gpu(
     renderer.set_layer_scale(surface, window.scale.factor());
     window.timings.reset(index);
     let Some(scene) = window.pending_scene.take() else {
-        window.request_repaint();
+        window.request_full_repaint();
         return None;
     };
     window.published_scene = Some(std::sync::Arc::clone(&scene));
@@ -277,7 +279,7 @@ pub(crate) fn submit_gpu(
     let sink = renderer.frame_sink();
     if let Some(sink) = sink {
         if !sink.submit(request) {
-            window.request_repaint();
+            window.request_full_repaint();
         }
         renderer.note_published_surface(surface);
         return None;
@@ -336,7 +338,7 @@ pub(crate) fn pump_scene_frame(window: &mut Window, now: Instant) {
         window.buffer_scale,
     );
     if !sink.submit(request) {
-        window.request_repaint();
+        window.request_full_repaint();
     }
 }
 

@@ -293,7 +293,9 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
         "offscreen 渲染器必须接受入队"
     );
     assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
 
     let _ = app.frame(window).expect("frame").expect("ok");
     assert!(
@@ -384,7 +386,9 @@ fn image_pages_upload_to_their_own_texture_array_layers() {
         );
         assert!(!target.atlas_rects_pending(), "首帧上传后不得留待传矩形");
     }
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
     assert!(
         app.window(window)
@@ -446,7 +450,9 @@ fn image_pages_upload_to_their_own_texture_array_layers() {
         );
     }
 
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
     app.upload_atlas_pages();
     let target = app.window(window).expect("window");
@@ -493,7 +499,9 @@ fn growing_the_image_array_reuploads_every_open_layer() {
         Some(vec![0]),
         "首帧只上传已打开的 layer 0"
     );
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
 
     let _ = app
@@ -565,7 +573,9 @@ fn images_on_layers_without_an_established_array_are_not_drawn() {
     app.window_mut(window)
         .expect("窗口存在")
         .set_image_drawable_layers(1);
-    app.window_mut(window).expect("窗口存在").request_repaint();
+    app.window_mut(window)
+        .expect("窗口存在")
+        .request_full_repaint();
     let _ = app.frame(window).expect("帧").expect("首帧不报错");
     assert_eq!(
         image_layers_in_expanded_payload(&app, window),
@@ -576,7 +586,9 @@ fn images_on_layers_without_an_established_array_are_not_drawn() {
     app.window_mut(window)
         .expect("窗口存在")
         .set_image_drawable_layers(2);
-    app.window_mut(window).expect("窗口存在").request_repaint();
+    app.window_mut(window)
+        .expect("窗口存在")
+        .request_full_repaint();
     let _ = app.frame(window).expect("帧").expect("次帧不报错");
     assert_eq!(
         image_layers_in_expanded_payload(&app, window),
@@ -643,7 +655,9 @@ fn a_busy_upload_slot_defers_the_image_array_growth() {
             layers: 1
         })
     );
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
 
     let _ = app
@@ -691,7 +705,9 @@ fn a_busy_upload_slot_defers_the_image_array_growth() {
         "新页的写入必须留在该窗口的待传队列里，不能丢"
     );
 
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
     app.upload_atlas_pages();
     let target = app.window(window).expect("window");
@@ -759,7 +775,9 @@ fn growing_the_image_array_waits_until_every_window_can_take_the_whole_array() {
         })
     );
     for window in [first, second] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
         assert!(
             app.window(window)
@@ -812,7 +830,9 @@ fn growing_the_image_array_waits_until_every_window_can_take_the_whole_array() {
     }
 
     for window in [second, first] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
     }
     app.upload_atlas_pages();
@@ -865,7 +885,7 @@ fn a_partial_layer_enqueue_does_not_advance_the_image_array() {
             layers: 1
         })
     );
-    app.window_mut(first).expect("first").request_repaint();
+    app.window_mut(first).expect("first").request_full_repaint();
     let _ = app.frame(first).expect("frame").expect("ok");
 
     let _ = app
@@ -945,7 +965,7 @@ fn a_new_window_without_an_array_gets_zero_drawable_layers_while_growth_is_block
             layers: 1
         })
     );
-    app.window_mut(first).expect("first").request_repaint();
+    app.window_mut(first).expect("first").request_full_repaint();
     let _ = app.frame(first).expect("frame").expect("ok");
 
     let second = app.create_window(WindowOptions {
@@ -995,7 +1015,7 @@ fn a_new_window_without_an_array_gets_zero_drawable_layers_while_growth_is_block
         "未同步窗口（数组还是占位）一层都不能画（RBT-09：上限按窗口收敛）"
     );
 
-    app.window_mut(first).expect("first").request_repaint();
+    app.window_mut(first).expect("first").request_full_repaint();
     let _ = app.frame(first).expect("frame").expect("ok");
     app.upload_atlas_pages();
     for window in [first, second] {
@@ -1083,7 +1103,9 @@ fn an_occluded_window_does_not_block_growth_and_resyncs_when_it_returns() {
         .expect("offscreen renderer");
     app.upload_atlas_pages();
     for window in [first, second] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
     }
 
@@ -1124,7 +1146,9 @@ fn an_occluded_window_does_not_block_growth_and_resyncs_when_it_returns() {
     app.window_mut(second)
         .expect("second")
         .set_atlas_participating_for_test(true);
-    app.window_mut(second).expect("second").request_repaint();
+    app.window_mut(second)
+        .expect("second")
+        .request_full_repaint();
     let _ = app.frame(second).expect("frame").expect("ok");
     app.upload_atlas_pages();
     let second_window = app.window(second).expect("second");
@@ -1177,7 +1201,9 @@ fn growth_degrades_after_a_window_stops_consuming_uploads() {
         .expect("offscreen renderer");
     app.upload_atlas_pages();
     for window in [first, second] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
     }
 

@@ -1136,7 +1136,7 @@ mod tests {
         let window = harness.window();
         harness.services().runtime.spawn(async move {
             handle.send(move |app| {
-                app.request_repaint(window)
+                app.request_frame(window)
                     .expect("the host's window is alive");
             });
         });

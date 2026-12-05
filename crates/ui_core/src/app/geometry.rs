@@ -15,7 +15,7 @@ pub(crate) fn update_vertices(
 ) -> Result<GeometryUpdate, EngineError> {
     let update = app.geometry.update_vertices(id, range, bytes)?;
     if mark_bound_nodes(app, id, update.damaged) {
-        app.request_frame();
+        app.wake();
     }
     Ok(update)
 }
@@ -28,7 +28,7 @@ pub(crate) fn update_indices(
 ) -> Result<GeometryUpdate, EngineError> {
     let update = app.geometry.update_indices(id, range, bytes)?;
     if mark_bound_nodes(app, id, update.damaged) {
-        app.request_frame();
+        app.wake();
     }
     Ok(update)
 }
@@ -41,7 +41,7 @@ pub(crate) fn truncate(
 ) -> Result<GeometryUpdate, EngineError> {
     let update = app.geometry.truncate(id, vertices, indices)?;
     if mark_bound_nodes(app, id, update.damaged) {
-        app.request_frame();
+        app.wake();
     }
     Ok(update)
 }

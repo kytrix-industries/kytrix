@@ -1954,7 +1954,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_repaint_window(harness.window)
             .expect("请求重绘");
         let repainted = harness.app.drain().expect("重绘帧");
         let drawn = repainted

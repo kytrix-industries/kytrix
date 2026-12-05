@@ -369,7 +369,11 @@ fn node_repaint_reports_stale_node_and_unknown_window() {
 
     assert!(app.close_window(window));
     assert!(matches!(
-        app.request_repaint(window),
+        app.request_frame(window),
+        Err(EngineError::UnknownWindow { window: closed }) if closed == window
+    ));
+    assert!(matches!(
+        app.request_repaint(window, LogicalRect::new(px(0.0), px(0.0), px(1.0), px(1.0))),
         Err(EngineError::UnknownWindow { window: closed }) if closed == window
     ));
     assert!(matches!(
@@ -380,20 +384,157 @@ fn node_repaint_reports_stale_node_and_unknown_window() {
 
 #[cfg(feature = "test-support")]
 #[test]
-fn window_repaint_requests_the_whole_window() {
+fn request_frame_without_dirty_work_is_an_idle_frame() {
     let (_rt, mut app, window) = setup();
     let _ = warm(&mut app, window);
+    let before = app.window(window).expect("window").frame_index().get();
 
-    app.request_repaint(window).expect("window repaint");
-    assert!(app.take_wake_request(), "窗口级入口同样请求一帧");
+    app.request_frame(window).expect("frame request");
+    assert!(app.take_wake_request(), "request_frame 必须唤醒调度");
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Idle),
+        "无脏位时 request_frame 必须收敛为空闲帧（实际 {outcome:?}）"
+    );
+    assert_eq!(
+        app.window(window).expect("window").frame_index().get(),
+        before,
+        "空闲帧不得推进 FrameIndex"
+    );
+    assert!(!app.take_wake_request(), "空闲帧后不得残留唤醒（否则空转）");
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn request_repaint_paints_only_the_requested_damage() {
+    let (_rt, mut app, window) = setup();
+    let _ = warm(&mut app, window);
+    let before = app.window(window).expect("window").frame_index().get();
+    let requested = LogicalRect::new(px(12.0), px(16.0), px(40.0), px(24.0));
+
+    app.request_repaint(window, requested).expect("repaint");
+    assert!(app.take_wake_request(), "显式脏区必须唤醒调度");
     frame(&mut app, window);
 
     let record = app
         .window(window)
         .expect("window")
         .record()
-        .expect("commit 帧必须有记录");
-    assert!(record.damage_full, "窗口级入口 = 整窗 damage");
+        .expect("记录帧");
+    assert!(!record.damage_full, "显式脏区不得退化成整窗");
+    assert!(
+        record.dirty_nodes.is_empty(),
+        "无节点脏位时只按显式区域发布 damage（实际 {:?}）",
+        record.dirty_nodes
+    );
+    let requested_device = window_device_rect(&app, window, requested);
+    assert_eq!(
+        record.damage,
+        vec![damage_with_aa_bleed(requested_device)],
+        "damage 必须精确等于 request_repaint 的请求区域 + 1px AA 外扩"
+    );
+    assert!(
+        app.window(window).expect("window").frame_index().get() > before,
+        "显式区域重绘必须提交（推进 FrameIndex）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn request_repaint_ignores_empty_and_non_finite_damage_and_clips_out_of_bounds() {
+    let (_rt, mut app, window) = setup();
+    let _ = warm(&mut app, window);
+    let requests = app.frame_requests();
+
+    app.request_repaint(
+        window,
+        LogicalRect::new(px(10.0), px(10.0), px(0.0), px(20.0)),
+    )
+    .expect("empty damage");
+    app.request_repaint(
+        window,
+        LogicalRect::new(px(f32::NAN), px(0.0), px(10.0), px(10.0)),
+    )
+    .expect("nan damage");
+    assert_eq!(
+        app.frame_requests(),
+        requests,
+        "空区域与 NaN 区域必须被忽略（不产生唤醒）"
+    );
+    assert!(!app.take_wake_request(), "被忽略的 damage 不得唤醒调度");
+
+    let clipped = LogicalRect::new(px(-20.0), px(-20.0), px(100.0), px(100.0));
+    app.request_repaint(window, clipped)
+        .expect("clipped damage");
+    assert!(app.take_wake_request(), "越界区域仍须唤醒一帧");
+    frame(&mut app, window);
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("记录帧");
+    assert!(!record.damage_full, "越界区域不得退化成整窗");
+    let expected = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(80.0));
+    assert_eq!(
+        record.damage,
+        vec![damage_with_aa_bleed(window_device_rect(
+            &app, window, expected
+        ))],
+        "越界区域必须裁剪到窗口边界（damage 仅多 1px AA 外扩）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn request_frame_is_per_window_and_consumed_by_its_own_window() {
+    let (_rt, mut app, window) = setup();
+    let _ = warm(&mut app, window);
+    let second = app.create_window(WindowOptions {
+        title: "second".into(),
+        size: LogicalSize::new(px(320.0), px(240.0)),
+        ..WindowOptions::default()
+    });
+    frame(&mut app, second);
+
+    app.request_frame(window).expect("frame request");
+    assert!(
+        app.window(window).expect("window").frame_requested(),
+        "请求窗口必须置 want-frame"
+    );
+    assert!(
+        !app.window(second).expect("second").frame_requested(),
+        "其他窗口不得被连带置帧请求（防空转）"
+    );
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(matches!(outcome, FrameOutcome::Idle));
+    assert!(
+        !app.window(window).expect("window").frame_requested(),
+        "帧处理后必须消费 want-frame 位"
+    );
+    assert!(
+        !app.window(second).expect("second").frame_requested(),
+        "第二窗口仍未请求帧"
+    );
+    let outcome = app.frame(second).expect("second").expect("frame");
+    assert!(matches!(outcome, FrameOutcome::Idle), "第二窗口空闲");
+}
+
+#[cfg(feature = "test-support")]
+fn damage_with_aa_bleed(rect: crate::math::DeviceRect) -> crate::math::DeviceRect {
+    crate::math::DeviceRect::from_edges(
+        crate::math::dp(rect.x0.value() - 1),
+        crate::math::dp(rect.y0.value() - 1),
+        crate::math::dp(rect.x1.value() + 1),
+        crate::math::dp(rect.y1.value() + 1),
+    )
+}
+
+#[cfg(feature = "test-support")]
+fn window_device_rect(app: &App, window: WindowId, rect: LogicalRect) -> crate::math::DeviceRect {
+    app.window(window)
+        .expect("window")
+        .scale()
+        .to_covering_device_rect(rect)
 }
 
 #[cfg(feature = "test-support")]

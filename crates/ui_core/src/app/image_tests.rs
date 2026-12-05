@@ -133,7 +133,7 @@ impl Fixture {
             tree.set_style_patch(root, patch);
             tree.mark_paint(root);
         }
-        self.app.request_frame();
+        self.app.wake();
     }
 }
 

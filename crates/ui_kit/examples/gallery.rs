@@ -3398,7 +3398,7 @@ impl Gallery {
                         }
                     };
                     if retry {
-                        let _ = app.request_repaint(self.window);
+                        let _ = app.request_repaint_window(self.window);
                         return Some(0);
                     }
                 }
@@ -6525,7 +6525,7 @@ impl RealPixelAcceptance {
             return false;
         }
         if self.stage_ready(app, &report, now, frame) {
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_repaint_window(self.window);
             report.wait = RealPixelWait::Capture;
             report.wait_since = Some(now);
             report.stage_frame = frame;
@@ -6560,7 +6560,7 @@ impl RealPixelAcceptance {
                         SmolStr::new_static("open_submenu(二级) -> Some"),
                     );
                     report.stage_issued = Some(now);
-                    let _ = app.request_repaint(self.window);
+                    let _ = app.request_repaint_window(self.window);
                     true
                 }
                 other => {
@@ -6591,7 +6591,7 @@ impl RealPixelAcceptance {
                             SmolStr::new_static("open_submenu(三级) -> Some"),
                         );
                         report.stage_issued = Some(now);
-                        let _ = app.request_repaint(self.window);
+                        let _ = app.request_repaint_window(self.window);
                         true
                     }
                     other => {
@@ -6917,7 +6917,7 @@ impl RealPixelAcceptance {
                 if let Some(window) = app.window_mut(self.window) {
                     window.set_size(target);
                 }
-                let _ = app.request_repaint(self.window);
+                let _ = app.request_repaint_window(self.window);
                 report.interact_step = 3;
                 report.interact_at = Some(now);
             }
@@ -6986,7 +6986,7 @@ impl RealPixelAcceptance {
                 {
                     window.set_size(original);
                 }
-                let _ = app.request_repaint(self.window);
+                let _ = app.request_repaint_window(self.window);
                 report.interact_step = 6;
                 report.interact_at = Some(now);
             }
@@ -7196,7 +7196,7 @@ impl RealPixelAcceptance {
             let _ =
                 tree.set_layout_override(node, Some(ui_core::layout::LayoutOverride::new(full)));
         }
-        let _ = app.request_repaint(self.window);
+        let _ = app.request_repaint_window(self.window);
     }
 
     fn screenshot(&self, stage: RealPixelStage) -> Result<RgbaImage, SmolStr> {
@@ -7228,7 +7228,7 @@ impl RealPixelAcceptance {
         report.interact_step = 0;
         report.interact_at = None;
         report.marker_retries = 0;
-        let _ = app.request_repaint(self.window);
+        let _ = app.request_repaint_window(self.window);
     }
 
     fn save_evidence(
@@ -7301,7 +7301,7 @@ impl RealPixelAcceptance {
                 "stage={stage:?} 截图未得到完整标记框（合成撕裂/窗口被遮挡），重试 #{attempts}/{REAL_PIXEL_CAPTURE_RETRIES}"
             ));
             std::thread::sleep(Duration::from_millis(REAL_PIXEL_CAPTURE_RETRY_MS));
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_repaint_window(self.window);
             match self.screenshot(stage) {
                 Ok(next) => shot = next,
                 Err(error) => {

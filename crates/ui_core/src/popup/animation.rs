@@ -224,7 +224,7 @@ pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
         .window(window)
         .is_some_and(|target| target.popups().animating())
     {
-        app.request_frame();
+        app.wake();
     }
     report
 }

@@ -6104,7 +6104,7 @@ fn placeholder_rebuilds_when_the_node_content_width_changes() {
             .expect("收窄可编辑");
         w.tree_mut().set_style(reference, narrow).expect("收窄参考");
     }
-    app.app_mut().request_frame();
+    app.app_mut().wake();
     app.drain().expect("收窄帧");
     let after = placeholder_alignment_metrics(&app, window, node, reference);
     assert!(
@@ -6162,7 +6162,7 @@ fn placeholder_follows_a_real_window_resize() {
         .window_mut(window)
         .expect("窗口存在")
         .set_size(LogicalSize::new(px(300.0), px(600.0)));
-    app.app_mut().request_frame();
+    app.app_mut().wake();
     app.drain().expect("300px 帧");
     let narrow = placeholder_alignment_metrics(&app, window, node, reference);
     assert_eq!(narrow.0, narrow.1, "300px 行数必须与参考一致：{narrow:?}");
@@ -6207,7 +6207,7 @@ fn stale_placeholder_line_is_repainted_after_a_redraw_request() {
             .set_placeholder_line(std::rc::Rc::new(stale), width);
         tree.mark_paint(node);
     }
-    app.app_mut().request_frame();
+    app.app_mut().wake();
     app.drain().expect("stale 帧");
     assert!(
         !chunk_has_glyphs(&app, node),
@@ -6426,7 +6426,7 @@ fn hiding_a_focused_editable_clears_the_ime_cursor_area() {
         .tree_mut()
         .set_style(parent, hidden)
         .expect("隐藏父容器");
-    app.app_mut().request_frame();
+    app.app_mut().wake();
     app.drain().expect("隐藏帧");
     assert_eq!(
         app.app().ime_cursor_area(window).expect("窗口存在"),
@@ -6452,7 +6452,7 @@ fn hiding_a_focused_editable_clears_the_ime_cursor_area() {
         .tree_mut()
         .set_style(parent, node_style(None))
         .expect("恢复显示");
-    app.app_mut().request_frame();
+    app.app_mut().wake();
     app.drain().expect("恢复帧");
     assert!(
         app.app()

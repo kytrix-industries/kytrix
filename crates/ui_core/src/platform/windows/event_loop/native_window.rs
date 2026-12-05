@@ -108,7 +108,7 @@ pub(super) fn apply_display_recovery(
                 recovery::RecoveryAction::RebuildTargets => rebuild_targets = true,
                 recovery::RecoveryAction::RequestFullRepaint => {
                     if let Some(window) = app.window_mut(native.id()) {
-                        window.request_repaint();
+                        window.request_full_repaint();
                     }
                 }
             }

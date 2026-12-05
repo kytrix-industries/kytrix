@@ -612,7 +612,7 @@ impl NativeWindow {
         let backing = self.backing_size();
         if let Some(window) = app.window_mut(self.id) {
             window.set_surface(backing);
-            window.request_repaint();
+            window.request_full_repaint();
         }
         true
     }

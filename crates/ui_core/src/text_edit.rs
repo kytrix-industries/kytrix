@@ -1974,7 +1974,7 @@ pub(crate) fn set_value(
         }
     }
     if touched {
-        app.request_frame();
+        app.wake();
         note_activity(app, window);
     }
     Ok(changed)
@@ -2004,7 +2004,7 @@ pub(crate) fn set_label(
         let tree = target.tree_mut();
         tree.mark_a11y(node);
         sync_a11y_patch(tree, node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2035,7 +2035,7 @@ pub(crate) fn set_placeholder(
         tree.mark_paint(node);
         tree.mark_a11y(node);
         sync_a11y_patch(tree, node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2064,7 +2064,7 @@ pub(crate) fn set_a11y_invalid(
         let tree = target.tree_mut();
         tree.mark_a11y(node);
         sync_a11y_patch(tree, node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2096,7 +2096,7 @@ pub(crate) fn set_color(
             refresh_display_text(tree, node)?;
         }
         tree.mark_paint(node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2150,7 +2150,7 @@ pub(crate) fn set_text_style(
         tree.set_text_content(node, TextContent::new(SmolStr::new(display), style));
         tree.invalidate_text_layout(node);
         tree.mark_paint(node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2326,7 +2326,7 @@ fn commit_result(
         return Err(EngineError::UnknownWindow { window });
     };
     write_commit_effects(target.tree_mut(), node, result);
-    app.request_frame();
+    app.wake();
     note_activity(app, window);
     Ok(true)
 }
@@ -2914,7 +2914,7 @@ fn store_selection(
         changed
     };
     if changed {
-        app.request_frame();
+        app.wake();
         note_activity(app, window);
     }
     Ok(changed)
@@ -3184,7 +3184,7 @@ pub(crate) fn handle_ime(app: &mut App, window: WindowId, event: &ImeEvent) -> b
         return true;
     }
     if ime_edit(app, window, context.node, event) {
-        app.request_frame();
+        app.wake();
         note_activity(app, window);
     }
     true
@@ -3941,7 +3941,7 @@ pub(crate) fn resume_after_owner_release(app: &mut App) {
         }
     }
     if marked {
-        app.request_frame();
+        app.wake();
     }
 }
 
@@ -4071,7 +4071,7 @@ fn sync_caret_visible(
         tree.mark_paint(node);
     }
     if changed && request_frame {
-        app.request_frame();
+        app.wake();
     }
     changed
 }

@@ -2091,7 +2091,7 @@ impl Menu {
 
         let timer = app.after(window, delay, move |app| {
             if chain.clear_grace(child) {
-                let _ = app.request_repaint(window);
+                let _ = app.request_repaint_window(window);
             }
         })?;
         self.inner.grace_timer.set(Some(timer));
@@ -2254,7 +2254,7 @@ impl Menu {
         if let Some(parent_menu) = self.inner.sink.owner(parent) {
             parent_menu.close_submenu_row(app, row);
         }
-        let _ = app.request_repaint(window);
+        let _ = app.request_repaint_window(window);
     }
 
     fn open_submenu_at(&self, app: &App, row: usize) -> Option<Menu> {
@@ -3018,7 +3018,7 @@ impl Menu {
             parent.set_active_row(app, Some(row));
             parent.focus(app);
         }
-        let _ = app.request_repaint(window);
+        let _ = app.request_repaint_window(window);
     }
 
     fn fire_close(&self, app: &mut App, reason: DismissReason) {
@@ -4610,7 +4610,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_repaint_window(harness.window)
             .expect("请求重绘");
         let repainted = harness.drain(&menu);
         let drawn = repainted
@@ -4675,7 +4675,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_repaint_window(harness.window)
             .expect("请求重绘");
         let repainted = harness.drain(&menu);
         let drawn = repainted
