@@ -41,7 +41,7 @@ use crate::{
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, Vec2},
     node::{
-        dependency::ReadCtx,
+        dependency::{BindChannel, ReadCtx},
         dirty::{DirtyFlags, DirtySet},
         id::{Arena, NodeId},
         image::ImageContent,
@@ -296,9 +296,35 @@ struct NodeAux {
     text_content_width: LogicalPx,
     canvas_generation: u32,
     damage: LogicalRect,
-    deps: Option<Box<SmallVec<[SignalId; 8]>>>,
+    deps: Option<Box<BindDeps>>,
+    channel_interactions: [InteractionSubscription; 3],
     interaction: Option<Box<NodeInteraction>>,
     chunk_offset: LogicalPoint,
+}
+
+#[derive(Default)]
+pub(crate) struct BindDeps {
+    style: SmallVec<[SignalId; 8]>,
+    text: SmallVec<[SignalId; 8]>,
+    a11y: SmallVec<[SignalId; 8]>,
+}
+
+impl BindDeps {
+    pub(crate) fn channel(&self, channel: BindChannel) -> &[SignalId] {
+        match channel {
+            BindChannel::Style => &self.style,
+            BindChannel::Text => &self.text,
+            BindChannel::A11y => &self.a11y,
+        }
+    }
+
+    pub(crate) fn set(&mut self, channel: BindChannel, deps: SmallVec<[SignalId; 8]>) {
+        match channel {
+            BindChannel::Style => self.style = deps,
+            BindChannel::Text => self.text = deps,
+            BindChannel::A11y => self.a11y = deps,
+        }
+    }
 }
 
 impl Default for NodeAux {
@@ -318,6 +344,7 @@ impl Default for NodeAux {
             canvas_generation: 0,
             damage: LogicalRect::default(),
             deps: None,
+            channel_interactions: [InteractionSubscription::EMPTY; 3],
             interaction: None,
             chunk_offset: LogicalPoint::ZERO,
         }
@@ -363,6 +390,9 @@ pub struct Node {
     children: ChildRange,
     kind: NodeKindTag,
     dirty: DirtyFlags,
+    paint_cache: bool,
+    effect_intent: bool,
+    cleanup_queued: bool,
     laid_out_epoch: u32,
     layout: LayoutBox,
     local: LogicalRect,
@@ -391,7 +421,10 @@ impl fmt::Debug for Node {
             .field("local_border", &self.local_border())
             .field("laid_out_epoch", &self.laid_out_epoch)
             .field("damage", &self.damage())
-            .field("deps", &self.deps())
+            .field(
+                "bind_deps",
+                &self.aux().and_then(|aux| aux.deps.as_deref()).is_some(),
+            )
             .field("dirty", &self.dirty)
             .field("interaction", &self.interaction())
             .field("chunk_offset", &self.chunk_offset())
@@ -507,6 +540,33 @@ impl Node {
     #[must_use]
     pub fn dirty(&self) -> DirtyFlags {
         self.dirty
+    }
+
+    #[must_use]
+    pub(crate) fn paint_cache(&self) -> bool {
+        self.paint_cache
+    }
+
+    pub(crate) fn set_paint_cache(&mut self, reusable: bool) {
+        self.paint_cache = reusable;
+    }
+
+    #[must_use]
+    pub(crate) fn effect_intent(&self) -> bool {
+        self.effect_intent
+    }
+
+    pub(crate) fn set_effect_intent(&mut self, intent: bool) {
+        self.effect_intent = intent;
+    }
+
+    #[must_use]
+    pub(crate) fn damage_cleanup_queued(&self) -> bool {
+        self.cleanup_queued
+    }
+
+    pub(crate) fn set_damage_cleanup_queued(&mut self, queued: bool) {
+        self.cleanup_queued = queued;
     }
 
     #[must_use]
@@ -652,31 +712,56 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn deps(&self) -> Option<&[SignalId]> {
-        self.aux()
-            .and_then(|aux| aux.deps.as_deref())
-            .map(SmallVec::as_slice)
+    pub(crate) fn channel_deps(&self, channel: BindChannel) -> Option<&[SignalId]> {
+        let deps = self.aux().and_then(|aux| aux.deps.as_deref())?;
+        let slice = deps.channel(channel);
+        (!slice.is_empty()).then_some(slice)
     }
 
-    pub(crate) fn set_deps(&mut self, deps: SmallVec<[SignalId; 8]>) {
+    pub(crate) fn set_channel_deps(&mut self, channel: BindChannel, deps: SmallVec<[SignalId; 8]>) {
         if deps.is_empty() && self.aux().is_none() {
             return;
         }
         let aux = self.aux_mut();
         match &mut aux.deps {
-            Some(existing) => {
-                existing.clear();
-                existing.extend_from_slice(&deps);
+            Some(existing) => existing.set(channel, deps),
+            None => {
+                let mut bind_deps = BindDeps::default();
+                bind_deps.set(channel, deps);
+                aux.deps = Some(Box::new(bind_deps));
             }
-            None => aux.deps = Some(Box::new(deps)),
         }
     }
 
-    pub(crate) fn take_deps(self) -> Option<SmallVec<[SignalId; 8]>> {
+    pub(crate) fn take_raw_deps(self) -> Option<BindDeps> {
         self.cold
             .and_then(|cold| cold.aux)
             .and_then(|aux| aux.deps)
             .map(|deps| *deps)
+    }
+
+    #[must_use]
+    pub(crate) fn channel_interactions(&self) -> [InteractionSubscription; 3] {
+        self.aux()
+            .map_or([InteractionSubscription::EMPTY; 3], |aux| {
+                aux.channel_interactions
+            })
+    }
+
+    pub(crate) fn set_channel_interaction(
+        &mut self,
+        channel: BindChannel,
+        subscription: InteractionSubscription,
+    ) {
+        self.aux_mut().channel_interactions[channel.index()] = subscription;
+    }
+
+    #[must_use]
+    pub(crate) fn interaction_union(&self) -> InteractionSubscription {
+        self.channel_interactions().into_iter().fold(
+            InteractionSubscription::EMPTY,
+            InteractionSubscription::union,
+        )
     }
 
     #[must_use]
@@ -812,10 +897,10 @@ pub struct NodeTree {
     dirty_bind: DirtySet,
     dirty_layout: DirtySet,
     dirty_paint: DirtySet,
-    dirty_effect: DirtySet,
     dirty_a11y: DirtySet,
-    dirty_settle: DirtySet,
-    moved_nodes: DirtySet,
+    paint_effects: Vec<NodeId>,
+    damage_cleanup: Vec<NodeId>,
+    layout_moved: Vec<NodeId>,
     interaction_subscribers: ahash::HashMap<InteractionState, SmallVec<[NodeSlot; 4]>>,
     interaction_subscription: Vec<InteractionSubscription>,
     scroll_containers: Vec<NodeId>,
@@ -1131,13 +1216,6 @@ impl NodeTree {
     pub(crate) fn subscribed_to(&self, node: NodeId, state: InteractionState) -> bool {
         subscribers::subscribed_to(self, node, state)
     }
-    pub(crate) fn set_interaction_subscription(
-        &mut self,
-        node: NodeId,
-        subscription: InteractionSubscription,
-    ) {
-        subscribers::note(self, node, subscription);
-    }
     #[must_use]
     pub(crate) fn interaction_subscribers(&self, state: InteractionState) -> &[NodeSlot] {
         subscribers::subscribers(self, state)
@@ -1322,7 +1400,14 @@ impl NodeTree {
     pub fn remove(
         &mut self,
         node: NodeId,
-    ) -> Result<Vec<(NodeId, SmallVec<[SignalId; 8]>)>, EngineError> {
+    ) -> Result<
+        Vec<(
+            NodeId,
+            crate::node::dependency::BindChannel,
+            SmallVec<[SignalId; 8]>,
+        )>,
+        EngineError,
+    > {
         let removed = arena::remove(self, node)?;
         if self
             .a11y_focus
@@ -1611,6 +1696,20 @@ impl NodeTree {
     pub(crate) fn mark_bind(&mut self, node: NodeId) -> bool {
         dirty::mark_bind(self, node)
     }
+    pub(crate) fn mark_bind_channel(
+        &mut self,
+        node: NodeId,
+        channel: crate::node::dependency::BindChannel,
+    ) -> bool {
+        dirty::mark_bind_channel(self, node, channel)
+    }
+    pub(crate) fn mark_interaction_channels(
+        &mut self,
+        node: NodeId,
+        state: InteractionState,
+    ) -> usize {
+        dirty::mark_interaction_channels(self, node, state)
+    }
     pub(crate) fn mark_paint(&mut self, node: NodeId) -> bool {
         dirty::mark_paint(self, node)
     }
@@ -1618,7 +1717,7 @@ impl NodeTree {
         content::try_mark_effect_fx(self, node)
     }
     pub(crate) fn clear_effect(&mut self, node: NodeId) -> bool {
-        dirty::clear_effect(self, node)
+        dirty::clear_effect_fx(self, node)
     }
     #[must_use]
     pub(crate) fn has_effect_work(&self) -> bool {
@@ -1635,6 +1734,9 @@ impl NodeTree {
     }
     pub(crate) fn mark_paint_without_damage(&mut self, node: NodeId) -> bool {
         dirty::mark_paint_without_damage(self, node)
+    }
+    pub(crate) fn mark_paint_keep_cache(&mut self, node: NodeId) -> bool {
+        dirty::mark_paint_keep_cache(self, node)
     }
     pub(crate) fn mark_translate_change(&mut self, node: NodeId) -> bool {
         dirty::mark_translate_change(self, node)
@@ -1750,9 +1852,6 @@ impl NodeTree {
     }
     pub(crate) fn clear_paint(&mut self, node: NodeId) -> bool {
         dirty::clear_paint(self, node)
-    }
-    pub(crate) fn mark_moved_a11y(&mut self) -> usize {
-        dirty::mark_moved_a11y(self)
     }
     pub(crate) fn clear_a11y(&mut self, node: NodeId) -> bool {
         dirty::clear_a11y(self, node)
@@ -1933,14 +2032,11 @@ impl NodeTree {
     pub(crate) fn take_dirty_bind(&mut self) -> Vec<NodeId> {
         dirty::take_dirty_bind(self)
     }
-    pub(crate) fn take_settle(&mut self) -> Vec<NodeId> {
-        dirty::take_settle(self)
+    pub(crate) fn take_damage_cleanup(&mut self) -> Vec<NodeId> {
+        dirty::take_damage_cleanup(self)
     }
     pub(crate) fn take_a11y(&mut self) -> Vec<NodeId> {
         dirty::take_a11y(self)
-    }
-    pub(crate) fn take_moved(&mut self) -> Vec<NodeId> {
-        dirty::take_moved(self)
     }
     pub(crate) fn recycle(&mut self, mut buffer: Vec<NodeId>) {
         buffer.clear();
@@ -1951,12 +2047,27 @@ impl NodeTree {
         self.bound_nodes > 0
     }
     #[cfg(test)]
+    #[must_use]
+    pub(crate) fn paint_cache(&self, node: NodeId) -> bool {
+        self.arena.get(node).is_some_and(Node::paint_cache)
+    }
+    #[cfg(test)]
     pub(crate) fn clear_all_dirty_for_test(&mut self) {
         dirty::clear_all_dirty_for_test(self)
     }
     #[cfg(test)]
     pub(crate) fn set_dirty_for_test(&mut self, node: NodeId, flags: DirtyFlags) -> bool {
         dirty::set_dirty_for_test(self, node, flags)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_paint_cache_for_test(&mut self, node: NodeId, reusable: bool) -> bool {
+        match self.arena.get_mut(node) {
+            Some(target) => {
+                target.set_paint_cache(reusable);
+                true
+            }
+            None => false,
+        }
     }
     #[cfg(feature = "test-support")]
     pub(crate) fn note_scanned(&self, node: NodeId) {
@@ -2435,9 +2546,6 @@ impl NodeTree {
     pub(crate) fn set_a11y_patch(&mut self, node: NodeId, patch: crate::a11y::A11yPatch) -> bool {
         content::set_a11y_patch(self, node, patch)
     }
-    pub(crate) fn has_a11y_bind(&self, node: NodeId) -> bool {
-        content::has_a11y_bind(self, node)
-    }
     pub(crate) fn take_bind_style(
         &mut self,
         node: NodeId,
@@ -2451,17 +2559,58 @@ impl NodeTree {
     ) -> bool {
         content::put_bind_style(self, node, bind_style)
     }
-    pub(crate) fn deps(&self, node: NodeId) -> Option<&[SignalId]> {
-        self.arena.get(node).and_then(Node::deps)
+    pub(crate) fn channel_deps(&self, node: NodeId, channel: BindChannel) -> Option<&[SignalId]> {
+        self.arena
+            .get(node)
+            .and_then(|target| target.channel_deps(channel))
     }
-    pub(crate) fn set_deps(&mut self, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
-        content::set_deps(self, node, deps)
+    pub(crate) fn set_channel_deps(
+        &mut self,
+        node: NodeId,
+        channel: BindChannel,
+        deps: SmallVec<[SignalId; 8]>,
+    ) -> bool {
+        content::set_channel_deps(self, node, channel, deps)
+    }
+    #[cfg(test)]
+    pub(crate) fn channel_deps_all(&self, node: NodeId) -> SmallVec<[SignalId; 8]> {
+        let mut out = SmallVec::new();
+        for channel in BindChannel::ALL {
+            if let Some(deps) = self.channel_deps(node, channel) {
+                for signal in deps {
+                    if !out.contains(signal) {
+                        out.push(*signal);
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub(crate) fn set_channel_interaction(
+        &mut self,
+        node: NodeId,
+        channel: BindChannel,
+        subscription: InteractionSubscription,
+    ) -> InteractionSubscription {
+        let union = match self.arena.get_mut(node) {
+            Some(target) => {
+                target.set_channel_interaction(channel, subscription);
+                target.interaction_union()
+            }
+            None => InteractionSubscription::EMPTY,
+        };
+        subscribers::note(self, node, union);
+        union
+    }
+    #[must_use]
+    pub(crate) fn channel_interactions(&self, node: NodeId) -> [InteractionSubscription; 3] {
+        self.arena.get(node).map_or(
+            [InteractionSubscription::EMPTY; 3],
+            Node::channel_interactions,
+        )
     }
     pub(crate) fn set_style_patch(&mut self, node: NodeId, patch: StylePatch) -> bool {
         content::set_style_patch(self, node, patch)
-    }
-    pub(crate) fn has_visual_bind(&self, node: NodeId) -> bool {
-        content::has_visual_bind(self, node)
     }
     #[must_use]
     pub(crate) fn interaction(&self, node: NodeId) -> Option<&NodeInteraction> {

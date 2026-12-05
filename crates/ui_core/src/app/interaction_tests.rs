@@ -558,7 +558,7 @@ fn focus_ring_marks_paint() {
     let tree = app.window(window).expect("window").tree();
     let dirty = tree.get(node).expect("node").dirty();
     assert!(dirty.contains(DirtyFlags::PAINT), "有 ring ⇒ PAINT");
-    assert!(!dirty.contains(DirtyFlags::REUSABLE));
+    assert!(!tree.paint_cache(node));
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn focus_ring_only_change_repaints_without_relayout() {
     {
         let tree = app.window(window).expect("window").tree();
         let dirty = tree.get(node).expect("node").dirty();
-        assert!(dirty.contains(DirtyFlags::BIND), "环来自 bind ⇒ BIND");
+        assert!(dirty.intersects(DirtyFlags::BIND), "环来自 bind ⇒ BIND");
         assert!(
             !dirty.contains(DirtyFlags::PAINT),
             "写阶段只登记 BIND，比较结果前不得标 PAINT"
@@ -6260,7 +6260,7 @@ fn hover_rebinds_only_the_nodes_that_read_hover() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND),
+        dirty.intersects(DirtyFlags::BIND),
         "读者必须重算 bind：{dirty:?}"
     );
     assert!(dirty.contains(DirtyFlags::PAINT), "读者必须重绘：{dirty:?}");
@@ -6283,7 +6283,7 @@ fn hover_rebinds_only_the_nodes_that_read_hover() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "离开链上的读者必须重算并重绘：{dirty:?}"
     );
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
@@ -6352,7 +6352,7 @@ fn unmounting_a_hover_subscriber_leaves_no_ghost_mark() {
             .get(reused)
             .expect("reused")
             .dirty()
-            .contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            .has_bind_and(DirtyFlags::PAINT),
         "幽灵订阅会让 hover 变化标到复用槽位（反向门禁）"
     );
 }
@@ -6411,7 +6411,7 @@ fn press_rebinds_only_the_nodes_that_read_press() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "按下必须重算读 press 的节点：{dirty:?}"
     );
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
@@ -6428,7 +6428,7 @@ fn press_rebinds_only_the_nodes_that_read_press() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "抬起必须重算读 press 的节点：{dirty:?}"
     );
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
@@ -6468,7 +6468,7 @@ fn pointer_leave_clears_the_press_readers() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "指针离开窗口必须重算 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6513,7 +6513,7 @@ fn hover_contains_reports_the_composite_control_chain() {
     assert_eq!(app.hovered(window), Some(cell), "前置：命中格是 hover 目标");
     let dirty = dirty_of(&app, window, part);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "复合控件的部件必须按祖先链成员重算：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6732,12 +6732,12 @@ fn the_old_target_loses_hovered_when_the_pointer_moves_onto_its_child() {
     );
     let parent_dirty = dirty_of(&app, window, parent);
     assert!(
-        parent_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        parent_dirty.has_bind_and(DirtyFlags::PAINT),
         "链上保持成员的旧目标必须被标脏：{parent_dirty:?}"
     );
     let child_dirty = dirty_of(&app, window, child);
     assert!(
-        child_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        child_dirty.has_bind_and(DirtyFlags::PAINT),
         "新目标必须被标脏：{child_dirty:?}"
     );
     frame(&mut app, window);
@@ -6789,7 +6789,7 @@ fn hover_moving_between_siblings_invalidates_both_sides() {
     for (node, label) in [(first, "离开"), (second, "进入")] {
         let dirty = dirty_of(&app, window, node);
         assert!(
-            dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            dirty.has_bind_and(DirtyFlags::PAINT),
             "{label}侧的悬停读者必须重算：{dirty:?}"
         );
     }
@@ -6831,7 +6831,7 @@ fn a_hover_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "读 hover 的节点必须随 hover 变化重算：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6847,7 +6847,7 @@ fn a_hover_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "离开悬停同样必须让 hover 读者重算：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6884,7 +6884,7 @@ fn a_press_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "读 press 的节点必须随按下重算：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6900,7 +6900,7 @@ fn a_press_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "抬起同样必须让 press 读者重算：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6941,7 +6941,7 @@ fn removing_a_pressed_subtree_recomputes_the_surviving_press_readers() {
     app.remove_node(window, child).expect("删除按下的子树");
     let dirty = dirty_of(&app, window, parent);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "删除按下子树后存活祖先必须重算 press：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6979,7 +6979,7 @@ fn a_pointer_cancel_clears_the_press_readers() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "取消指针会话必须重算 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7012,7 +7012,7 @@ fn losing_window_focus_clears_the_press_readers() {
     app.window_focus_lost(window);
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "窗口失活必须重算 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7056,7 +7056,7 @@ fn a_press_consumed_by_a_modal_popup_clears_the_press_readers() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "弹层吞掉按下后必须清除 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7091,7 +7091,7 @@ fn ending_a_local_drag_session_clears_the_press_readers() {
         .expect("本地拖拽窗口控制");
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "Linux 本地拖拽开始必须清除 press 读者：{dirty:?}"
     );
     frame(&mut app, window);

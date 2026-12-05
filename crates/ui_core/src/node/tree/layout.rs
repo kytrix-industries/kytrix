@@ -27,7 +27,7 @@ pub(crate) fn invalidate_layout(tree: &mut NodeTree, node: NodeId) -> bool {
     let reusable = tree
         .arena
         .get(node)
-        .is_some_and(|target| target.dirty.contains(DirtyFlags::REUSABLE));
+        .is_some_and(|target| target.paint_cache());
     if !tree.touch(
         node,
         DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
@@ -35,7 +35,7 @@ pub(crate) fn invalidate_layout(tree: &mut NodeTree, node: NodeId) -> bool {
         return false;
     }
     if reusable && let Some(target) = tree.arena.get_mut(node) {
-        target.dirty.insert(DirtyFlags::REUSABLE);
+        target.set_paint_cache(true);
     }
     tree.bubble_layout(node);
     tree.invalidate_caches_upwards(node);
@@ -333,6 +333,7 @@ pub(crate) fn take_invalid_measure(tree: &mut NodeTree) -> Option<EngineError> {
 }
 
 pub(crate) fn absolutize(tree: &mut NodeTree) {
+    tree.layout_moved.clear();
     let epoch = tree.layout_epoch;
     tree.place_subtree(tree.root, LogicalPoint::ZERO, epoch, true, false);
     expand_hoisted_ancestors(tree);
@@ -392,7 +393,7 @@ pub(crate) fn place_subtree(
             && tree
                 .arena
                 .get(node)
-                .is_some_and(|target| target.dirty.contains(DirtyFlags::REUSABLE));
+                .is_some_and(|target| target.paint_cache());
         if let Some(target) = tree.arena.get_mut(node) {
             target.set_damage(target.damage().union(old.bounds).union(painted));
             target.layout = LayoutBox {
@@ -400,11 +401,12 @@ pub(crate) fn place_subtree(
                 border: target.local_border(),
             };
             if !translate_only {
-                target.dirty.remove(DirtyFlags::REUSABLE);
+                target.set_paint_cache(false);
             }
         }
-        tree.moved_nodes.insert(node);
-        tree.dirty_settle.insert(node);
+        super::dirty::schedule_damage_cleanup(tree, node);
+        tree.layout_moved.push(node);
+        let _ = tree.touch(node, DirtyFlags::A11Y);
         if translate_only {
             tree.mark_translate_change(node);
         } else {
@@ -462,11 +464,10 @@ fn store_subtree_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) 
 }
 
 fn expand_hoisted_ancestors(tree: &mut NodeTree) {
-    if tree.moved_nodes.is_empty() {
+    if tree.layout_moved.is_empty() {
         return;
     }
-    let mut moved = std::mem::take(&mut tree.dirty_scratch);
-    tree.moved_nodes.snapshot_into(&mut moved);
+    let moved = std::mem::take(&mut tree.layout_moved);
 
     let mut ancestors: Vec<(u32, NodeId)> = Vec::new();
     let mut seen: ahash::HashSet<NodeId> = ahash::HashSet::default();
@@ -609,11 +610,12 @@ pub(crate) fn invalidate_caches_upwards(tree: &mut NodeTree, node: NodeId) {
 }
 
 pub(crate) fn settle_frame(tree: &mut NodeTree) {
-    let ids = tree.take_settle();
+    let ids = tree.take_damage_cleanup();
     for id in &ids {
         if let Some(target) = tree.arena.get_mut(*id) {
             target.set_damage(LogicalRect::default());
-            target.dirty.insert(DirtyFlags::REUSABLE);
+            target.set_paint_cache(true);
+            target.set_damage_cleanup_queued(false);
         }
     }
     tree.recycle(ids);

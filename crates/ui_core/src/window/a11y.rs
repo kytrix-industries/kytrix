@@ -103,22 +103,6 @@ pub(crate) fn a11y_note_scroll(window: &mut Window, container: crate::node::id::
     }
 }
 
-pub(crate) fn a11y_note_binding(window: &mut Window, node: crate::node::id::NodeId) -> bool {
-    window.a11y.note_binding_work(node)
-}
-
-pub(crate) fn a11y_binding_work(window: &Window) -> bool {
-    window.a11y.binding_work()
-}
-
-pub(crate) fn a11y_take_bindings(window: &mut Window) -> Vec<crate::node::id::NodeId> {
-    window.a11y.take_bindings()
-}
-
-pub(crate) fn a11y_recycle_bindings(window: &mut Window, buffer: Vec<crate::node::id::NodeId>) {
-    window.a11y.recycle_bindings(buffer);
-}
-
 pub(crate) fn a11y_only_frame(window: &Window) -> bool {
     a11y_pending(window)
         && !window.tree.has_layout_work()

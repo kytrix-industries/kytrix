@@ -69,6 +69,10 @@ impl InteractionSubscription {
         self.0 == 0
     }
 
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     pub(crate) fn states(self) -> impl Iterator<Item = InteractionState> {
         InteractionState::ALL
             .into_iter()

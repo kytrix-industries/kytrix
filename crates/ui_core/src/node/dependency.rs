@@ -11,9 +11,37 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BindChannel {
+    Style,
+    Text,
+    A11y,
+}
+
+impl BindChannel {
+    pub(crate) const ALL: [Self; 3] = [Self::Style, Self::Text, Self::A11y];
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Style => 0,
+            Self::Text => 1,
+            Self::A11y => 2,
+        }
+    }
+
+    pub(crate) const fn bind_flag(self) -> crate::node::dirty::DirtyFlags {
+        match self {
+            Self::Style => crate::node::dirty::DirtyFlags::BIND_STYLE,
+            Self::Text => crate::node::dirty::DirtyFlags::BIND_TEXT,
+            Self::A11y => crate::node::dirty::DirtyFlags::BIND_A11Y,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Owner {
     pub window: WindowId,
     pub node: NodeId,
+    pub channel: BindChannel,
 }
 
 pub(crate) type OwnerSet = SmallVec<[Owner; 2]>;
@@ -193,7 +221,6 @@ pub struct ReadCtx<'a> {
     focus: FocusStyle,
     interaction: InteractionStyle<'a>,
     tracker: &'a mut ReadTracker,
-    owner: Owner,
 }
 
 impl<'a> ReadCtx<'a> {
@@ -202,19 +229,13 @@ impl<'a> ReadCtx<'a> {
         focus: FocusStyle,
         interaction: InteractionStyle<'a>,
         tracker: &'a mut ReadTracker,
-        owner: Owner,
     ) -> Self {
         Self {
             values,
             focus,
             interaction,
             tracker,
-            owner,
         }
-    }
-
-    pub(crate) fn owner(&self) -> Owner {
-        self.owner
     }
 
     pub fn focus(&mut self) -> FocusStyle {
@@ -288,6 +309,7 @@ mod tests {
         Owner {
             window: WindowId::for_test(1),
             node: NodeId::for_test(index, 1),
+            channel: super::BindChannel::Style,
         }
     }
 
@@ -406,7 +428,6 @@ mod tests {
                 hover_chain: &[],
             },
             &mut tracker,
-            node_owner(0),
         );
 
         assert_eq!(*ctx.peek(&signal), 7);

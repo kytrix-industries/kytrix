@@ -6,11 +6,12 @@ use crate::{
     focus::visible,
     interaction::{ActionCtx, InteractionSubscription, style},
     node::{
-        dependency::{Owner, ReadCtx, ReadTracker},
+        dependency::{BindChannel, DependencyGraph, Owner, ReadCtx, ReadTracker},
         dirty::DirtyFlags,
+        id::NodeId,
         signal::SignalId,
+        tree::NodeTree,
     },
-    paint::style::StylePatch,
     text::{TextContent, TextStylePatch},
     window::WindowId,
 };
@@ -134,118 +135,94 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
     let mut follow_up = false;
     let nodes = tree.take_dirty_bind();
     for node in nodes.iter().copied() {
-        let needs_eval = tree
-            .get(node)
-            .is_ok_and(|n| n.dirty().contains(DirtyFlags::BIND));
-        if !needs_eval {
+        let Ok(target) = tree.get(node) else {
+            continue;
+        };
+        let channels = bind_channels(target.dirty());
+        if channels.is_empty() {
             tree.clear_bind(node);
             continue;
         }
-        let compute = tree.take_bind_style(node);
-        let bind_text = tree.take_bind_text(node);
-        let bind_a11y = tree.take_bind_a11y(node);
-        if compute.is_none() && bind_text.is_none() && bind_a11y.is_none() {
-            let ghost_deps = tree.deps(node).unwrap_or(&[]);
-            graph.replace_deps(Owner { window, node }, ghost_deps, &[]);
-            tree.set_deps(node, SmallVec::new());
-            tree.set_interaction_subscription(node, InteractionSubscription::EMPTY);
-            tree.clear_bind(node);
-            continue;
-        }
-
+        let mut bind_style = tree.take_bind_style(node);
+        let mut bind_text = tree.take_bind_text(node);
+        let mut bind_a11y = tree.take_bind_a11y(node);
         let values = store.values();
-        let mut tracker = ReadTracker::new();
         let focus = visible::style(tree, node, focus_target, focus_visible);
         let interaction = style::InteractionStyle {
             hover: style::hover(&hover_chain, node),
             press: style::press(&press_chain, node),
             hover_chain: &hover_chain,
         };
-        let (patch, text_value, a11y_value, owner) = {
-            let mut ctx = ReadCtx::new(
-                values,
-                focus,
-                interaction,
-                &mut tracker,
-                Owner { window, node },
-            );
-            let patch = compute
-                .as_ref()
-                .map_or_else(StylePatch::default, |compute| compute(&mut ctx));
-            let text_value = bind_text.as_ref().map(|bind| bind(&mut ctx));
-            let a11y_value = bind_a11y
-                .as_ref()
-                .map_or_else(crate::a11y::A11yPatch::default, |bind| bind(&mut ctx));
-            (patch, text_value, a11y_value, ctx.owner())
-        };
-        if compute.is_some() {
-            evaluated += 1;
-        }
-        if text_value.is_some() {
-            text_evaluated += 1;
-        }
-
-        let old_deps = tree.deps(node).unwrap_or(&[]);
-        graph.replace_deps(owner, old_deps, tracker.as_slice());
-        tree.set_interaction_subscription(
-            node,
-            InteractionSubscription::new(
-                tracker.reads_focus(),
-                tracker.reads_hover(),
-                tracker.reads_pressed(),
-            ),
-        );
-        follow_up |= tracker.wake_requested();
-        for ancestor in tracker.hover_ancestors() {
-            debug_assert!(
-                *ancestor == node || tree.is_ancestor(*ancestor, node),
-                "hover_contains 的查询节点必须是读取节点的自身或祖先"
-            );
-        }
-        tree.set_deps(node, tracker.into_inner());
-
-        if let Some(compute) = compute {
-            tree.set_style_patch(node, patch);
-            tree.put_bind_style(node, compute);
-        }
-        let mut text_changed_here = false;
-        if let Some(bind) = bind_text {
-            tree.put_bind_text(node, bind);
-        }
-        if let Some(value) = text_value {
-            let style = tree
-                .text_content(node)
-                .map_or_else(TextStylePatch::default, |content| content.style.clone());
-            let changed = tree
-                .text_content(node)
-                .is_none_or(|content| content.text != value);
-            if changed {
-                let mut content = tree
-                    .text_content(node)
-                    .cloned()
-                    .unwrap_or_else(|| TextContent::new(value.clone(), style.clone()));
-                content.text = value;
-                content.style = style;
-                let clipped_runs = content.clip_runs_to_text();
-                if clipped_runs > 0 {
-                    text.push_diagnostics(vec![crate::text::TextDiagnostic::TextRunClipped {
-                        runs: clipped_runs,
-                    }]);
+        for channel in channels.iter().copied() {
+            let tracker = ReadTracker::new();
+            match channel {
+                BindChannel::Style => {
+                    let Some(compute) = bind_style.as_ref() else {
+                        clear_channel(tree, graph, window, node, channel);
+                        continue;
+                    };
+                    let (patch, tracker) =
+                        read_channel(values, focus, interaction, tracker, |ctx| compute(ctx));
+                    evaluated += 1;
+                    follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
+                    tree.set_style_patch(node, patch);
                 }
-                tree.set_text_content(node, content);
-                text_changed += 1;
-                text_changed_here = true;
+                BindChannel::Text => {
+                    let Some(bind) = bind_text.as_ref() else {
+                        clear_channel(tree, graph, window, node, channel);
+                        continue;
+                    };
+                    let (value, tracker) =
+                        read_channel(values, focus, interaction, tracker, |ctx| bind(ctx));
+                    text_evaluated += 1;
+                    follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
+                    let style = tree
+                        .text_content(node)
+                        .map_or_else(TextStylePatch::default, |content| content.style.clone());
+                    let changed = tree
+                        .text_content(node)
+                        .is_none_or(|content| content.text != value);
+                    if changed {
+                        let mut content = tree
+                            .text_content(node)
+                            .cloned()
+                            .unwrap_or_else(|| TextContent::new(value.clone(), style.clone()));
+                        content.text = value;
+                        content.style = style;
+                        let clipped_runs = content.clip_runs_to_text();
+                        if clipped_runs > 0 {
+                            text.push_diagnostics(vec![
+                                crate::text::TextDiagnostic::TextRunClipped { runs: clipped_runs },
+                            ]);
+                        }
+                        tree.set_text_content(node, content);
+                        text_changed += 1;
+                        tree.mark_paint(node);
+                        tree.mark_a11y(node);
+                    }
+                }
+                BindChannel::A11y => {
+                    let Some(bind) = bind_a11y.as_ref() else {
+                        clear_channel(tree, graph, window, node, channel);
+                        continue;
+                    };
+                    let (value, tracker) =
+                        read_channel(values, focus, interaction, tracker, |ctx| bind(ctx));
+                    follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
+                    let _ = crate::a11y::tree::write_a11y_patch(tree, node, value);
+                }
             }
         }
-        if let Some(bind) = bind_a11y {
-            let _ = crate::a11y::tree::write_a11y_patch(tree, node, a11y_value);
+        if let Some(compute) = bind_style.take() {
+            tree.put_bind_style(node, compute);
+        }
+        if let Some(bind) = bind_text.take() {
+            tree.put_bind_text(node, bind);
+        }
+        if let Some(bind) = bind_a11y.take() {
             tree.put_bind_a11y(node, bind);
         }
         tree.clear_bind(node);
-        if text_changed_here {
-            tree.mark_paint(node);
-            tree.mark_a11y(node);
-        }
     }
     tree.recycle(nodes);
 
@@ -260,6 +237,90 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         text_evaluated,
         text_changed,
     })
+}
+
+fn bind_channels(flags: DirtyFlags) -> SmallVec<[BindChannel; 3]> {
+    let mut channels = SmallVec::new();
+    for channel in BindChannel::ALL {
+        if flags.contains(channel.bind_flag()) {
+            channels.push(channel);
+        }
+    }
+    channels
+}
+
+fn read_channel<T>(
+    values: &[crate::node::signal::SignalSlot],
+    focus: crate::focus::visible::FocusStyle,
+    interaction: style::InteractionStyle<'_>,
+    mut tracker: ReadTracker,
+    read: impl FnOnce(&mut ReadCtx<'_>) -> T,
+) -> (T, ReadTracker) {
+    let value = {
+        let mut ctx = ReadCtx::new(values, focus, interaction, &mut tracker);
+        read(&mut ctx)
+    };
+    (value, tracker)
+}
+
+fn commit_channel(
+    tree: &mut NodeTree,
+    graph: &mut DependencyGraph,
+    window: WindowId,
+    node: NodeId,
+    channel: BindChannel,
+    tracker: ReadTracker,
+) -> bool {
+    let old: SmallVec<[SignalId; 8]> = tree
+        .channel_deps(node, channel)
+        .map_or_else(SmallVec::new, |deps| deps.iter().copied().collect());
+    let subscription = InteractionSubscription::new(
+        tracker.reads_focus(),
+        tracker.reads_hover(),
+        tracker.reads_pressed(),
+    );
+    let follow_up = tracker.wake_requested();
+    for ancestor in tracker.hover_ancestors() {
+        debug_assert!(
+            *ancestor == node || tree.is_ancestor(*ancestor, node),
+            "hover_contains 的查询节点必须是读取节点的自身或祖先"
+        );
+    }
+    graph.replace_deps(
+        Owner {
+            window,
+            node,
+            channel,
+        },
+        &old,
+        tracker.as_slice(),
+    );
+    tree.set_channel_deps(node, channel, tracker.into_inner());
+    tree.set_channel_interaction(node, channel, subscription);
+    follow_up
+}
+
+fn clear_channel(
+    tree: &mut NodeTree,
+    graph: &mut DependencyGraph,
+    window: WindowId,
+    node: NodeId,
+    channel: BindChannel,
+) {
+    let old: SmallVec<[SignalId; 8]> = tree
+        .channel_deps(node, channel)
+        .map_or_else(SmallVec::new, |deps| deps.iter().copied().collect());
+    graph.replace_deps(
+        Owner {
+            window,
+            node,
+            channel,
+        },
+        &old,
+        &[],
+    );
+    tree.set_channel_deps(node, channel, SmallVec::new());
+    tree.set_channel_interaction(node, channel, InteractionSubscription::EMPTY);
 }
 
 pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
@@ -280,15 +341,15 @@ pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
     let snapshot: SmallVec<[Owner; 8]> = owners.iter().copied().collect();
     let mut marked = 0usize;
     for owner in snapshot {
-        let Owner { window, node } = owner;
+        let Owner {
+            window,
+            node,
+            channel,
+        } = owner;
         let Some(target) = windows.get_mut(&window) else {
             continue;
         };
-        let a11y_only = target.tree().has_a11y_bind(node) && !target.tree().has_visual_bind(node);
-        if a11y_only {
-            let _ = target.a11y_note_binding(node);
-        }
-        if target.tree_mut().mark_bind(node) {
+        if target.tree_mut().mark_bind_channel(node, channel) {
             marked += 1;
         }
     }

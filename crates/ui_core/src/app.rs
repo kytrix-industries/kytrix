@@ -2085,9 +2085,6 @@ impl App {
 
     pub fn refresh_styles(&mut self, window: WindowId) -> Option<StylePassReport> {
         let report = style_pass::refresh_styles(self, window);
-        if report.is_some() {
-            self.refresh_a11y_bindings(window);
-        }
         if report.is_some_and(|report| report.follow_up) {
             self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
             self.request_frame();
@@ -2174,10 +2171,6 @@ impl App {
     }
     pub(crate) fn a11y_take(&mut self, window: WindowId) -> Option<crate::a11y::A11yTreeSnapshot> {
         a11y::a11y_take(self, window)
-    }
-
-    pub(crate) fn refresh_a11y_bindings(&mut self, window: WindowId) {
-        a11y::refresh_a11y_bindings(self, window)
     }
 
     #[cfg(feature = "test-support")]

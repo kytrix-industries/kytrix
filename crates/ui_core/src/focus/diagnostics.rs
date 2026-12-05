@@ -73,7 +73,7 @@ fn style_pending(tree: &crate::node::tree::NodeTree, node: NodeId) -> bool {
         };
         if target
             .dirty()
-            .contains(crate::node::dirty::DirtyFlags::BIND)
+            .intersects(crate::node::dirty::DirtyFlags::BIND)
         {
             return true;
         }

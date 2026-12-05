@@ -894,7 +894,7 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
             .get(keep)
             .expect("keep")
             .dirty()
-            .contains(DirtyFlags::BIND),
+            .intersects(DirtyFlags::BIND),
         "存活祖先失去 :hover ⇒ 必须标 BIND 重算 bind_style"
     );
 

@@ -1416,7 +1416,7 @@ mod target_tests {
                 .get(node)
                 .expect("node")
                 .dirty()
-                .contains(crate::node::dirty::DirtyFlags::BIND),
+                .intersects(crate::node::dirty::DirtyFlags::BIND),
             "opacity 动画不得重新运行应用层绑定"
         );
     }

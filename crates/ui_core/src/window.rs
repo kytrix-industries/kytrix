@@ -663,19 +663,6 @@ impl Window {
     pub(crate) fn a11y_force_full(&mut self) {
         a11y::a11y_force_full(self);
     }
-    pub(crate) fn a11y_note_binding(&mut self, node: crate::node::id::NodeId) -> bool {
-        a11y::a11y_note_binding(self, node)
-    }
-    #[must_use]
-    pub(crate) fn a11y_binding_work(&self) -> bool {
-        a11y::a11y_binding_work(self)
-    }
-    pub(crate) fn a11y_take_bindings(&mut self) -> Vec<crate::node::id::NodeId> {
-        a11y::a11y_take_bindings(self)
-    }
-    pub(crate) fn a11y_recycle_bindings(&mut self, buffer: Vec<crate::node::id::NodeId>) {
-        a11y::a11y_recycle_bindings(self, buffer)
-    }
     #[must_use]
     pub(crate) fn a11y_only_frame(&self) -> bool {
         a11y::a11y_only_frame(self)

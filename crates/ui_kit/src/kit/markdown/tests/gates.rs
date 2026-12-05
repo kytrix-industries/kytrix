@@ -260,7 +260,7 @@ fn gate_six_the_markdown_subtree_holds_no_dependency_edges() {
         .expect("remove the markdown root");
     assert_eq!(root_edges.len(), 1);
     assert_eq!(root_edges[0].0, node.root());
-    assert_eq!(root_edges[0].1.len(), 1);
+    assert_eq!(root_edges[0].2.len(), 1);
 }
 
 #[test]

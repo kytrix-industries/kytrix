@@ -312,6 +312,7 @@ pub struct SignalDump {
 pub struct DependencyOwnerDump {
     pub window: WindowId,
     pub node: NodeId,
+    pub channel: crate::node::dependency::BindChannel,
 }
 
 #[must_use]
@@ -325,6 +326,7 @@ pub fn dependency_dump(app: &App) -> DependencyGraphDump {
                 .map(|owner| DependencyOwnerDump {
                     window: owner.window,
                     node: owner.node,
+                    channel: owner.channel,
                 })
                 .collect();
             owners.sort_by_key(|owner| {
@@ -332,6 +334,7 @@ pub fn dependency_dump(app: &App) -> DependencyGraphDump {
                     owner.window.to_bits(),
                     owner.node.index(),
                     owner.node.generation(),
+                    owner.channel.index(),
                 )
             });
             SignalDump {
@@ -366,9 +369,14 @@ impl fmt::Display for DependencyGraphDump {
             for owner in &signal.owners {
                 writeln!(
                     f,
-                    "    node w{} n{}",
+                    "    node w{} n{} {}",
                     owner.window.to_bits(),
-                    owner.node.index()
+                    owner.node.index(),
+                    match owner.channel {
+                        crate::node::dependency::BindChannel::Style => "style",
+                        crate::node::dependency::BindChannel::Text => "text",
+                        crate::node::dependency::BindChannel::A11y => "a11y",
+                    }
                 )?;
             }
         }
@@ -782,7 +790,12 @@ mod tests {
         assert_eq!(dump.signals[0].signal.index(), signal.id().index());
         assert_eq!(dump.signals[0].owners.len(), 1);
         assert_eq!(dump.signals[0].owners[0].window, window);
+        assert_eq!(
+            dump.signals[0].owners[0].channel,
+            crate::node::dependency::BindChannel::Style
+        );
         assert!(dump.to_string().contains("node w"));
+        assert!(dump.to_string().contains("style"));
     }
 
     #[test]

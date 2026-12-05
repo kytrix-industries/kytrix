@@ -190,10 +190,7 @@ pub(crate) fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) 
             return;
         }
         let parent = tree.parent(current);
-        if tree.subscribed_to(current, crate::interaction::InteractionState::Focus) {
-            tree.mark_bind(current);
-            tree.mark_paint(current);
-        }
+        tree.mark_interaction_channels(current, crate::interaction::InteractionState::Focus);
         cursor = parent;
     }
 }

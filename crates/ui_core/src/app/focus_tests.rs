@@ -1270,11 +1270,11 @@ fn reads_focus_nodes_are_rebound_on_focus_change() {
     assert!(app.set_focus(window, Some(child)));
 
     assert!(
-        dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "读过焦点的新目标祖先链必须标 BIND"
     );
     assert!(
-        !dirty(&app, window, plain).contains(DirtyFlags::BIND),
+        !dirty(&app, window, plain).intersects(DirtyFlags::BIND),
         "不读焦点的节点不得被焦点变化打搅"
     );
 }
@@ -1668,7 +1668,7 @@ fn visible_flip_recomputes_sibling_focus_readers() {
     press_key(&mut app, window, KeyCode::KeyA, Modifiers::empty());
 
     assert!(
-        dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "visible 翻转必须让窗口内所有读焦点的节点重算 BIND"
     );
     assert!(
@@ -1716,7 +1716,7 @@ fn focus_reads_are_rebound_on_focus_change() {
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
     assert!(
-        dirty(&app, window, button).contains(DirtyFlags::BIND),
+        dirty(&app, window, button).intersects(DirtyFlags::BIND),
         "读焦点的节点必须在焦点变化后重算"
     );
     frame(&mut app, window);
@@ -1786,7 +1786,7 @@ fn focus_change_marks_only_focus_subscribers() {
     let tree = app.window(window).expect("window").tree();
     let subscriber_dirty = tree.get(subscriber).expect("subscriber").dirty();
     assert!(
-        subscriber_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        subscriber_dirty.has_bind_and(DirtyFlags::PAINT),
         "订阅者必须 BIND+PAINT：{subscriber_dirty:?}"
     );
     assert!(
@@ -1893,7 +1893,7 @@ fn unmounting_a_focus_subscriber_leaves_no_ghost_mark() {
             .get(reused)
             .expect("reused")
             .dirty()
-            .contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            .has_bind_and(DirtyFlags::PAINT),
         "幽灵订阅会让焦点变化标到复用槽位（反向门禁）"
     );
 }
@@ -1957,7 +1957,7 @@ fn a11y_bind_focus_reads_are_rebound_on_focus_change() {
 
     assert_eq!(app.focus(window).node, Some(button));
     assert!(
-        dirty(&app, window, shell).contains(DirtyFlags::BIND),
+        dirty(&app, window, shell).intersects(DirtyFlags::BIND),
         "焦点变化必须让读焦点的 a11y bind 重算"
     );
     frame(&mut app, window);
@@ -2126,7 +2126,7 @@ fn window_activation_does_not_rebind_focus_readers() {
         "失活必须重画环宿主（擦掉环）"
     );
     assert!(
-        !dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        !dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "窗口态不进 FocusStyle ⇒ 失活不得重算读焦点的样式"
     );
     assert!(
@@ -2145,7 +2145,7 @@ fn window_activation_does_not_rebind_focus_readers() {
         "重新激活必须重画环宿主"
     );
     assert!(
-        !dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        !dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "重新激活同样不得重算读焦点的样式"
     );
 }

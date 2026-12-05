@@ -666,8 +666,7 @@ mod tests {
         app.window(window)
             .expect("窗口存在")
             .tree()
-            .deps(node)
-            .expect("节点存在")
+            .channel_deps_all(node)
             .to_vec()
     }
 
@@ -760,10 +759,10 @@ mod tests {
             ..StylePatch::default()
         });
         app.refresh_styles(window).expect("窗口存在");
-        assert!(!dirty(&app, window, node).contains(DirtyFlags::BIND));
+        assert!(!dirty(&app, window, node).intersects(DirtyFlags::BIND));
 
         assert!(!app.write(&signal, 7), "等值写入必须短路");
-        assert!(!dirty(&app, window, node).contains(DirtyFlags::BIND));
+        assert!(!dirty(&app, window, node).intersects(DirtyFlags::BIND));
         assert!(!app.take_wake_request(), "等值写入不得请求唤醒");
     }
 
@@ -1012,7 +1011,7 @@ mod tests {
         assert!(!app.take_wake_request(), "且只请求一次");
         assert_eq!(*app.read(&signal), 10, "批内写法照常生效（最终状态可见）");
         assert!(
-            dirty(&app, window, node).contains(DirtyFlags::BIND),
+            dirty(&app, window, node).intersects(DirtyFlags::BIND),
             "节点被标 BIND，下一帧样式求值会看到最终值"
         );
     }
@@ -1302,6 +1301,7 @@ mod tests {
         let owner = Owner {
             window: WindowId::for_test(1),
             node: NodeId::for_test(1, 1),
+            channel: crate::node::dependency::BindChannel::Style,
         };
         graph.replace_deps(owner, &[], &[old]);
         assert_eq!(graph.signal_count(), 1, "先建立一条依赖边");

@@ -588,8 +588,7 @@ fn deps(app: &App, window: WindowId, node: NodeId) -> Vec<SignalId> {
     app.window(window)
         .expect("窗口存在")
         .tree()
-        .deps(node)
-        .expect("节点存在")
+        .channel_deps_all(node)
         .to_vec()
 }
 
@@ -634,9 +633,9 @@ fn write_only_reaches_the_owning_window() {
 
     assert!(app.write(&signal, 1));
 
-    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::BIND));
+    assert!(flags(&app, window_a, node_a).intersects(DirtyFlags::BIND));
     assert!(
-        !flags(&app, window_b, node_b).contains(DirtyFlags::BIND),
+        !flags(&app, window_b, node_b).intersects(DirtyFlags::BIND),
         "不得命中另一个窗口的同号节点"
     );
 }
@@ -657,7 +656,7 @@ fn write_marks_only_bind_and_the_comparison_marks_paint() {
 
     assert!(app.write(&channel, 1));
     let written = flags(&app, window, node);
-    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(written.intersects(DirtyFlags::BIND), "写只登记 BIND");
     assert!(
         !written.contains(DirtyFlags::PAINT),
         "写阶段不得直接标 PAINT（比较结果前不知道是否真的变了）"
@@ -665,13 +664,16 @@ fn write_marks_only_bind_and_the_comparison_marks_paint() {
     assert!(!written.contains(DirtyFlags::LAYOUT));
     assert!(!written.contains(DirtyFlags::A11Y));
     assert!(
-        !root_flags(&app, window).contains(DirtyFlags::BIND),
+        !root_flags(&app, window).intersects(DirtyFlags::BIND),
         "BIND 不得冒泡到祖先"
     );
 
     app.refresh_styles(window).expect("窗口存在");
     let compared = flags(&app, window, node);
-    assert!(!compared.contains(DirtyFlags::BIND), "求值后 BIND 必须清空");
+    assert!(
+        !compared.intersects(DirtyFlags::BIND),
+        "求值后 BIND 必须清空"
+    );
     assert!(
         compared.contains(DirtyFlags::PAINT),
         "比较出结果变化后才标 PAINT"
@@ -995,7 +997,7 @@ fn write_isolates_sibling_nodes() {
     assert!(app.write(&signal_a, 1));
 
     assert!(
-        flags(&app, window, node_a).contains(DirtyFlags::BIND),
+        flags(&app, window, node_a).intersects(DirtyFlags::BIND),
         "读者必须被登记 BIND"
     );
     assert_eq!(
@@ -1335,8 +1337,8 @@ fn write_marks_across_windows() {
 
     assert!(app.write(&signal, 9));
 
-    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::BIND));
-    assert!(flags(&app, window_b, node_b).contains(DirtyFlags::BIND));
+    assert!(flags(&app, window_a, node_a).intersects(DirtyFlags::BIND));
+    assert!(flags(&app, window_b, node_b).intersects(DirtyFlags::BIND));
     assert!(app.take_wake_request());
 }
 

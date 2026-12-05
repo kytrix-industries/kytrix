@@ -12,7 +12,6 @@ use crate::{
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     node::{
         dependency::ReadCtx,
-        dirty::DirtyFlags,
         id::{NodeId, NodeSlot},
         signal::SignalId,
     },
@@ -1559,8 +1558,7 @@ pub(crate) fn mark_geometry_updated(tree: &mut NodeTree, geometry: GeometryId) -
         if is_canvas {
             tree.mark_paint(node);
         } else {
-            tree.dirty_paint.insert(node);
-            tree.dirty_settle.insert(node);
+            tree.mark_paint_keep_cache(node);
         }
         touched += 1;
     }
@@ -1810,7 +1808,7 @@ pub(crate) fn paint_state(
     let animated_alpha = animated_opacity;
     let opacity = inherited_opacity * style_alpha * animated_alpha;
     let alpha_local = (style_alpha * animated_alpha).clamp(0.0, 1.0);
-    let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
+    let reusable = target.paint_cache()
         && paint_scale_at(tree, index) == paint_scale
         && stored_screen_bounds == current_screen_bounds
         && (externalized || target.chunk_offset() == effective_bake);
@@ -1921,7 +1919,7 @@ fn paint_scale_at(tree: &NodeTree, index: usize) -> (f32, LogicalPoint) {
 
 pub(crate) fn set_reusable(tree: &mut NodeTree, node: NodeId) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.dirty.insert(DirtyFlags::REUSABLE);
+        target.set_paint_cache(true);
     }
 }
 
@@ -1933,7 +1931,7 @@ pub(crate) fn force_repaint_all(tree: &mut NodeTree) {
     for id in ids {
         let _ = tree.mark_paint(id);
         if let Some(target) = tree.arena.get_mut(id) {
-            target.dirty.remove(DirtyFlags::REUSABLE);
+            target.set_paint_cache(false);
         }
     }
 }
@@ -1991,13 +1989,6 @@ pub(crate) fn set_a11y_patch(
     true
 }
 
-pub(crate) fn has_a11y_bind(tree: &NodeTree, node: NodeId) -> bool {
-    tree.a11y_slots
-        .get(node.index() as usize)
-        .and_then(|slot| slot.as_ref())
-        .is_some_and(|slot| slot.bind.is_some())
-}
-
 pub(crate) fn take_bind_style(
     tree: &mut NodeTree,
     node: NodeId,
@@ -2019,9 +2010,14 @@ pub(crate) fn put_bind_style(
     }
 }
 
-pub(crate) fn set_deps(tree: &mut NodeTree, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
+pub(crate) fn set_channel_deps(
+    tree: &mut NodeTree,
+    node: NodeId,
+    channel: crate::node::dependency::BindChannel,
+    deps: SmallVec<[SignalId; 8]>,
+) -> bool {
     match tree.arena.get_mut(node) {
-        Some(target) => target.set_deps(deps),
+        Some(target) => target.set_channel_deps(channel, deps),
         None => return false,
     }
     true
@@ -2081,12 +2077,6 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
         tree.mark_paint(node);
     }
     true
-}
-
-pub(crate) fn has_visual_bind(tree: &NodeTree, node: NodeId) -> bool {
-    tree.arena
-        .get(node)
-        .is_some_and(|target| target.bind_style().is_some() || target.text_bind().is_some())
 }
 
 pub(crate) fn interaction(tree: &NodeTree, node: NodeId) -> Option<&NodeInteraction> {

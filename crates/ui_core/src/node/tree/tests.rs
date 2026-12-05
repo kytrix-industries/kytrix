@@ -336,8 +336,9 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         tree.set_popup_pointer_transparent(node, true);
         tree.set_paint_scale(node, 0.95, LogicalPoint::new(px(3.0), px(4.0)));
         tree.set_scroll_slot(node, 3);
-        tree.set_interaction_subscription(
+        tree.set_channel_interaction(
             node,
+            crate::node::dependency::BindChannel::Style,
             crate::interaction::InteractionSubscription::new(
                 round % 2 == 0,
                 round % 3 != 0,
@@ -531,9 +532,21 @@ fn insert_child_and_bind_style_roundtrip() {
     assert!(tree.put_bind_style(node, Box::new(|_cx| StylePatch::default())));
     assert!(tree.take_bind_style(node).is_some());
 
-    assert_eq!(tree.deps(node), None, "从未求值 ⇒ 没有依赖集合");
-    assert!(tree.set_deps(node, smallvec![SignalId::for_test(0)]));
-    assert_eq!(tree.deps(node).map(<[SignalId]>::len), Some(1));
+    assert_eq!(
+        tree.channel_deps(node, crate::node::dependency::BindChannel::Style),
+        None,
+        "从未求值 ⇒ 没有依赖集合"
+    );
+    assert!(tree.set_channel_deps(
+        node,
+        crate::node::dependency::BindChannel::Style,
+        smallvec![SignalId::for_test(0)]
+    ));
+    assert_eq!(
+        tree.channel_deps(node, crate::node::dependency::BindChannel::Style)
+            .map(<[SignalId]>::len),
+        Some(1)
+    );
     assert!(tree.set_style_patch(node, StylePatch::default()));
 }
 
@@ -899,8 +912,9 @@ fn append_child_marks_moved_subtree_paint() {
     let to = boxed(&mut tree, root);
     let child = boxed(&mut tree, from);
     let grandchild = boxed(&mut tree, child);
-    tree.set_dirty_for_test(child, DirtyFlags::REUSABLE);
-    tree.set_dirty_for_test(grandchild, DirtyFlags::REUSABLE | DirtyFlags::LAYOUT);
+    tree.set_dirty_for_test(grandchild, DirtyFlags::LAYOUT);
+    tree.set_paint_cache_for_test(child, true);
+    tree.set_paint_cache_for_test(grandchild, true);
 
     tree.append_child(to, child).expect("重挂成功");
 
@@ -911,8 +925,8 @@ fn append_child_marks_moved_subtree_paint() {
             "被移动子树的每个节点都必须标 PAINT（实际 {flags:?}）"
         );
         assert!(
-            !flags.contains(DirtyFlags::REUSABLE),
-            "REUSABLE 必须被清（实际 {flags:?}）"
+            !tree.paint_cache(moved),
+            "paint 缓存必须被清（实际 {flags:?}）"
         );
     }
     assert!(
@@ -1352,7 +1366,7 @@ fn settle_frame_resets_damage_bits_and_prev_layout() {
         !node.layout().bounds.is_empty(),
         "布局盒保留（不再有 prev_layout 字段）"
     );
-    assert!(node.dirty().contains(DirtyFlags::REUSABLE));
+    assert!(node.paint_cache());
     assert!(node.dirty().contains(DirtyFlags::PAINT));
     assert!(node.dirty().contains(DirtyFlags::LAYOUT));
     assert!(
@@ -1505,8 +1519,8 @@ fn canvas_referenced_geometries_are_bound_and_unbound() {
         state.dirty()
     );
     assert!(
-        !state.dirty().contains(DirtyFlags::REUSABLE),
-        "Canvas 没有块级 revision 判据 ⇒ 必须清 REUSABLE 让 chunk 重建"
+        !tree.paint_cache(node),
+        "Canvas 没有块级 revision 判据 ⇒ 必须清 paint 缓存让 chunk 重建"
     );
 
     tree.remove(node).expect("卸载 Canvas");
@@ -2415,4 +2429,67 @@ fn reorder_children_reports_a_stale_parent() {
         Err(EngineError::StaleNode { node }) if node == parent
     ));
     assert!(child_ids(&tree, parent).is_empty(), "陈旧父没有子段");
+}
+
+#[test]
+fn the_channel_queues_dedupe_and_drain_idempotently() {
+    let mut tree = NodeTree::new();
+    let root = tree.root();
+    let node = boxed(&mut tree, root);
+    tree.clear_all_dirty_for_test();
+
+    assert!(tree.mark_bind_channel(node, crate::node::dependency::BindChannel::Style));
+    assert!(tree.mark_bind_channel(node, crate::node::dependency::BindChannel::A11y));
+    assert!(tree.mark_paint(node));
+    assert!(tree.mark_a11y(node));
+    assert!(tree.mark_layout(node));
+
+    let flags = tree.get(node).expect("node").dirty();
+    assert!(flags.contains(DirtyFlags::BIND_STYLE));
+    assert!(flags.contains(DirtyFlags::BIND_A11Y));
+    assert!(!flags.contains(DirtyFlags::BIND_TEXT));
+    assert!(
+        tree.take_dirty_bind().len() == 1,
+        "BIND 队列按节点去重（通道位在节点上）"
+    );
+    let _ = tree.clear_bind(node);
+    assert!(tree.take_dirty_bind().is_empty(), "清位后 BIND 队列排空");
+    assert_eq!(tree.take_paint_work(), vec![node]);
+    let _ = tree.clear_paint(node);
+    assert!(tree.take_paint_work().is_empty(), "清位后 PAINT 队列排空");
+    assert_eq!(tree.take_a11y(), vec![node]);
+    assert!(tree.take_a11y().is_empty(), "A11Y 队列排空幂等");
+    let cleanup = tree.take_damage_cleanup();
+    assert!(cleanup.contains(&node), "damage 清理列表记录被标脏节点");
+    assert!(tree.take_damage_cleanup().is_empty(), "damage 清理列表幂等");
+
+    assert!(super::dirty::mark_effect_fx(&mut tree, node));
+    assert!(tree.has_effect_work());
+    assert!(
+        !tree.has_paint_work(),
+        "effect 意图是 PAINT 侧意图列表，不占 PAINT 队列"
+    );
+    assert_eq!(tree.take_effect_work(), vec![node]);
+    assert!(tree.take_effect_work().is_empty(), "effect 意图列表幂等");
+    assert!(!tree.has_effect_work());
+
+    assert!(tree.mark_translate_change(node));
+    assert_eq!(tree.take_paint_work(), vec![node]);
+    assert!(
+        tree.get(node)
+            .expect("node")
+            .dirty()
+            .contains(DirtyFlags::PAINT),
+        "纯位移进入 PAINT 通道"
+    );
+    let _ = tree.clear_paint(node);
+
+    assert!(tree.has_layout_work());
+    let _ = tree
+        .compute_layout(taffy::geometry::Size {
+            width: Some(320.0),
+            height: Some(240.0),
+        })
+        .expect("layout");
+    assert!(!tree.has_layout_work(), "LAYOUT 队列布局后排空");
 }

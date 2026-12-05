@@ -117,13 +117,14 @@ fn remove(
         };
         target.tree_mut().remove(node)?
     };
-    for (removed_node, deps) in detached {
+    for (removed_node, channel, deps) in detached {
         for signal in deps {
             app.graph.detach(
                 signal,
                 Owner {
                     window,
                     node: removed_node,
+                    channel,
                 },
             );
         }
@@ -491,9 +492,18 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     }
     let nodes = window.tree().dfs_ids();
     for node in nodes {
-        if let Some(deps) = window.tree().deps(node) {
-            for signal in deps {
-                app.graph.detach(*signal, Owner { window: id, node });
+        for channel in crate::node::dependency::BindChannel::ALL {
+            if let Some(deps) = window.tree().channel_deps(node, channel) {
+                for signal in deps {
+                    app.graph.detach(
+                        *signal,
+                        Owner {
+                            window: id,
+                            node,
+                            channel,
+                        },
+                    );
+                }
             }
         }
     }

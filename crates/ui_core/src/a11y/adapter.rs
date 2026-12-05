@@ -60,8 +60,6 @@ pub(crate) struct A11yBridge {
     consumer_epoch: A11yConsumerEpoch,
     seen_consumer_epoch: u64,
     subtrees: SmallVec<[NodeId; 2]>,
-    bindings: Vec<NodeId>,
-    binding_set: ahash::HashSet<NodeId>,
     #[cfg(feature = "test-support")]
     a11y_only_frames: usize,
     ids: A11yIds,
@@ -90,8 +88,6 @@ impl A11yBridge {
             consumer_epoch: A11yConsumerEpoch::new(),
             seen_consumer_epoch: 0,
             subtrees: SmallVec::new(),
-            bindings: Vec::new(),
-            binding_set: ahash::HashSet::default(),
             #[cfg(feature = "test-support")]
             a11y_only_frames: 0,
             ids: A11yIds::new(),
@@ -159,29 +155,6 @@ impl A11yBridge {
 
     pub(crate) fn note_bounds_changed(&mut self) {
         self.bounds_epoch = self.bounds_epoch.wrapping_add(1);
-    }
-
-    pub(crate) fn note_binding_work(&mut self, node: NodeId) -> bool {
-        if self.binding_set.insert(node) {
-            self.bindings.push(node);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn binding_work(&self) -> bool {
-        !self.bindings.is_empty()
-    }
-
-    pub(crate) fn take_bindings(&mut self) -> Vec<NodeId> {
-        self.binding_set.clear();
-        std::mem::take(&mut self.bindings)
-    }
-
-    pub(crate) fn recycle_bindings(&mut self, mut buffer: Vec<NodeId>) {
-        buffer.clear();
-        self.bindings = buffer;
     }
 
     #[cfg(feature = "test-support")]

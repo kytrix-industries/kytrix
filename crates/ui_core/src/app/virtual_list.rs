@@ -221,13 +221,14 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
         let mut ids: Vec<NodeId> = Vec::new();
         target.tree().for_each_subtree(*row, |id| ids.push(id));
         if let Ok(detached) = target.tree_mut().remove(*row) {
-            for (removed_node, deps) in detached {
+            for (removed_node, channel, deps) in detached {
                 for signal in deps {
                     app.graph.detach(
                         signal,
                         Owner {
                             window,
                             node: removed_node,
+                            channel,
                         },
                     );
                 }

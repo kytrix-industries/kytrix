@@ -78,7 +78,6 @@ pub(crate) fn needs_frame(window: &Window, wake: bool) -> bool {
     wake || window.full_damage_pending
         || window.pending_damage.is_some()
         || window.scroll_slides_dirty()
-        || window.a11y_binding_work()
         || window.tree.has_bind_work()
         || window.tree.has_layout_work()
         || window.tree.has_paint_work()
@@ -412,7 +411,6 @@ pub(crate) fn compute_layout(window: &mut Window) -> Result<LayoutReport, Engine
         width: Some(window.options.size.width.value()),
         height: Some(window.options.size.height.value()),
     })?;
-    window.tree.mark_moved_a11y();
     Ok(report)
 }
 

@@ -36,6 +36,9 @@ pub(crate) fn new() -> NodeTree {
         children: ChildRange::default(),
         kind: NodeKindTag::Box,
         dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        paint_cache: false,
+        effect_intent: false,
+        cleanup_queued: true,
         laid_out_epoch: 0,
         layout: LayoutBox::default(),
         local: LogicalRect::default(),
@@ -50,8 +53,6 @@ pub(crate) fn new() -> NodeTree {
     dirty_paint.insert(root);
     let mut dirty_a11y = DirtySet::new();
     dirty_a11y.insert(root);
-    let mut dirty_settle = DirtySet::new();
-    dirty_settle.insert(root);
     NodeTree {
         arena,
         root,
@@ -83,10 +84,10 @@ pub(crate) fn new() -> NodeTree {
         dirty_bind: DirtySet::new(),
         dirty_layout,
         dirty_paint,
-        dirty_effect: DirtySet::new(),
         dirty_a11y,
-        dirty_settle,
-        moved_nodes: DirtySet::new(),
+        paint_effects: Vec::new(),
+        damage_cleanup: vec![root],
+        layout_moved: Vec::new(),
         interaction_subscribers: ahash::HashMap::default(),
         interaction_subscription: vec![crate::interaction::InteractionSubscription::EMPTY],
         scroll_containers: Vec::new(),
@@ -166,13 +167,13 @@ pub(crate) fn bind_window(tree: &mut NodeTree, window: crate::window::WindowId) 
     for set in [
         &mut tree.dirty_layout,
         &mut tree.dirty_paint,
-        &mut tree.dirty_effect,
         &mut tree.dirty_a11y,
-        &mut tree.dirty_settle,
     ] {
         set.clear();
         set.insert(root);
     }
+    tree.damage_cleanup.clear();
+    tree.damage_cleanup.push(root);
 }
 
 pub(crate) fn get(tree: &NodeTree, node: NodeId) -> Result<&Node, EngineError> {
@@ -284,6 +285,9 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         children: ChildRange::default(),
         kind: kind_tag,
         dirty: DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        paint_cache: false,
+        effect_intent: false,
+        cleanup_queued: true,
         laid_out_epoch: 0,
         layout: LayoutBox::default(),
         local: LogicalRect::default(),
@@ -319,7 +323,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     tree.dirty_layout.insert(id);
     tree.dirty_paint.insert(id);
     tree.dirty_a11y.insert(id);
-    tree.dirty_settle.insert(id);
+    tree.damage_cleanup.push(id);
     tree.hoisted.remove(&id);
     if let Some(node) = tree.arena.get_mut(id) {
         node.parent = NodeSlot::from_index(parent.index());
@@ -688,7 +692,14 @@ fn mark_order_a11y(tree: &mut NodeTree, parent: NodeId) {
 pub(crate) fn remove(
     tree: &mut NodeTree,
     node: NodeId,
-) -> Result<Vec<(NodeId, SmallVec<[SignalId; 8]>)>, EngineError> {
+) -> Result<
+    Vec<(
+        NodeId,
+        crate::node::dependency::BindChannel,
+        SmallVec<[SignalId; 8]>,
+    )>,
+    EngineError,
+> {
     if node == tree.root {
         return Err(EngineError::StaleNode { node });
     }
@@ -766,17 +777,27 @@ pub(crate) fn remove(
     if let Some(p) = tree.arena.get_mut(parent) {
         p.set_damage(p.damage().union(subtree_damage));
     }
-    let mut detached: Vec<(NodeId, SmallVec<[SignalId; 8]>)> = Vec::with_capacity(block.len());
+    let mut detached: Vec<(
+        NodeId,
+        crate::node::dependency::BindChannel,
+        SmallVec<[SignalId; 8]>,
+    )> = Vec::with_capacity(block.len());
     for id in block.iter().rev() {
         let index = id.index() as usize;
         reset_slot_tables(tree, index);
         tree.dirty_bind.remove(*id);
         tree.dirty_layout.remove(*id);
         tree.dirty_paint.remove(*id);
-        tree.dirty_effect.remove(*id);
         tree.dirty_a11y.remove(*id);
-        tree.dirty_settle.remove(*id);
-        tree.moved_nodes.remove(*id);
+        let (had_effect, had_cleanup) = tree.arena.get(*id).map_or((false, false), |target| {
+            (target.effect_intent(), target.damage_cleanup_queued())
+        });
+        if had_effect {
+            tree.paint_effects.retain(|candidate| candidate != id);
+        }
+        if had_cleanup {
+            tree.damage_cleanup.retain(|candidate| candidate != id);
+        }
         tree.hoisted.remove(id);
         tree.geometry_transforms.remove(id);
         tree.geometry_chunks.remove(id);
@@ -812,10 +833,14 @@ pub(crate) fn remove(
         }
         tree.release_children(*id);
         if let Some(target) = tree.arena.remove(*id)
-            && let Some(deps) = target.take_deps()
-            && !deps.is_empty()
+            && let Some(deps) = target.take_raw_deps()
         {
-            detached.push((*id, deps));
+            for channel in crate::node::dependency::BindChannel::ALL {
+                let channel_deps = deps.channel(channel);
+                if !channel_deps.is_empty() {
+                    detached.push((*id, channel, SmallVec::from_slice(channel_deps)));
+                }
+            }
         }
     }
     if !tree.hoisted.is_empty() {
@@ -845,10 +870,7 @@ pub(crate) fn remove(
     tree.dirty_bind.shrink_stale();
     tree.dirty_layout.shrink_stale();
     tree.dirty_paint.shrink_stale();
-    tree.dirty_effect.shrink_stale();
     tree.dirty_a11y.shrink_stale();
-    tree.dirty_settle.shrink_stale();
-    tree.moved_nodes.shrink_stale();
     tree.compact_children_if_needed();
     tree.mark_structure(parent);
     super::layout::recompute_bounds_upwards(tree, parent);

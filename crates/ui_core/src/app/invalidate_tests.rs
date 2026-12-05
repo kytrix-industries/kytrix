@@ -138,7 +138,10 @@ fn node_repaint_marks_only_the_subtree_and_requests_one_frame() {
         sibling,
     } = warm(&mut app, window);
     assert!(
-        dirty(&app, window, panel).contains(DirtyFlags::REUSABLE),
+        app.window(window)
+            .expect("window")
+            .tree()
+            .paint_cache(panel),
         "前置条件：暖帧后祖先可复用"
     );
 
@@ -154,7 +157,10 @@ fn node_repaint_marks_only_the_subtree_and_requests_one_frame() {
         let flags = dirty(&app, window, subtree);
         assert!(flags.contains(DirtyFlags::PAINT), "子树节点必须标 PAINT");
         assert!(
-            !flags.contains(DirtyFlags::REUSABLE),
+            !app.window(window)
+                .expect("window")
+                .tree()
+                .paint_cache(subtree),
             "子树节点的 chunk 必须失效"
         );
     }
@@ -165,7 +171,10 @@ fn node_repaint_marks_only_the_subtree_and_requests_one_frame() {
             "子树外的节点不得被标 PAINT（祖先链只做可见性校验）"
         );
         assert!(
-            flags.contains(DirtyFlags::REUSABLE),
+            app.window(window)
+                .expect("window")
+                .tree()
+                .paint_cache(outside),
             "子树外的节点 chunk 必须仍可复用"
         );
     }
@@ -728,7 +737,7 @@ fn a_same_value_update_yields_an_idle_frame_without_damage() {
         "update 没有等值短路（必须进一次结果比较）"
     );
     let written = dirty(&app, window, node);
-    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(written.intersects(DirtyFlags::BIND), "写只登记 BIND");
     assert!(
         !written.contains(DirtyFlags::PAINT),
         "写阶段不得直接标 PAINT"
@@ -749,7 +758,7 @@ fn a_same_value_update_yields_an_idle_frame_without_damage() {
     assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
     assert!(record.dirty_nodes.is_empty(), "不得有节点进入重绘列表");
     assert!(
-        !dirty(&app, window, node).contains(DirtyFlags::BIND),
+        !dirty(&app, window, node).intersects(DirtyFlags::BIND),
         "求值后 BIND 必须清空"
     );
 }
@@ -846,7 +855,7 @@ fn a_bound_text_change_relayouts_and_a_same_value_text_stays_idle() {
         "update 没有等值短路（必须进一次结果比较）"
     );
     let written = dirty(&app, window, node);
-    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(written.intersects(DirtyFlags::BIND), "写只登记 BIND");
     assert!(
         !written.contains(DirtyFlags::PAINT),
         "写阶段不得直接标 PAINT"
@@ -918,13 +927,13 @@ fn a_same_value_opacity_update_produces_no_palette_damage() {
         "update 没有等值短路（必须进一次结果比较）"
     );
     let written = dirty(&app, window, node);
-    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(written.intersects(DirtyFlags::BIND), "写只登记 BIND");
     assert!(
         !written.contains(DirtyFlags::PAINT),
         "写阶段不得直接标 PAINT"
     );
     assert!(
-        !written.contains(DirtyFlags::EFFECT_FX),
+        !app.window(window).expect("window").tree().has_effect_work(),
         "写阶段不得直接登记效果工作"
     );
 
@@ -982,7 +991,7 @@ fn a_same_value_a11y_update_stays_idle_without_a11y_dirty() {
         "update 没有等值短路（必须进一次结果比较）"
     );
     let written = dirty(&app, window, node);
-    assert!(written.contains(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(written.intersects(DirtyFlags::BIND), "写只登记 BIND");
     assert!(!written.contains(DirtyFlags::A11Y), "写阶段不得直接标 A11Y");
 
     let outcome = app.frame(window).expect("window").expect("frame");
@@ -1001,5 +1010,222 @@ fn a_same_value_a11y_update_stays_idle_without_a11y_dirty() {
         app.window(window).expect("window").tree().a11y_dirty(),
         0,
         "同值 a11y 结果不得标 A11Y 脏位"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_style_channel_result_change_marks_only_paint() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let color = app.signal(Color::from_rgba8([10, 20, 30, 255]));
+    let node = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(80.0),
+            px(40.0),
+        )))
+        .paint(paint())
+        .bind_style(move |cx| StylePatch {
+            background: Some(*cx.read(&color)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.write(&color, Color::from_rgba8([200, 40, 40, 255])));
+    let written = dirty(&app, window, node);
+    assert_eq!(
+        written.intersection(DirtyFlags::BIND),
+        DirtyFlags::BIND_STYLE,
+        "颜色 bind 只登记 style 通道：{written:?}"
+    );
+    assert!(!written.contains(DirtyFlags::PAINT));
+
+    let report = app.refresh_styles(window).expect("window");
+    assert!(!report.layout_dirty, "仅颜色变化不得产生 LAYOUT 通道工作");
+    assert!(report.paint_dirty, "颜色变化必须进入 PAINT 通道");
+    let compared = dirty(&app, window, node);
+    assert!(
+        compared.contains(DirtyFlags::PAINT),
+        "结果比较后只标 PAINT：{compared:?}"
+    );
+    assert!(
+        !compared.intersects(DirtyFlags::LAYOUT | DirtyFlags::A11Y),
+        "颜色变化不得污染 LAYOUT/A11Y 通道：{compared:?}"
+    );
+    assert!(!app.window(window).expect("window").tree().has_layout_work());
+    assert_eq!(
+        app.window(window).expect("window").tree().a11y_dirty(),
+        0,
+        "颜色变化不得标 A11Y"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_text_metric_channel_change_marks_text_pipeline_without_eager_layout() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let size = app.signal(14u32);
+    let container = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(300.0),
+            px(120.0),
+        )))
+        .bind_style(move |cx| StylePatch {
+            text: crate::text::TextStylePatch::new(px(*cx.read(&size) as f32)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("container");
+    NodeBuilder::text("WWWWWWWW", crate::text::TextStylePatch::default())
+        .build(
+            app.window_mut(window).expect("window").tree_mut(),
+            container,
+        )
+        .expect("text");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.write(&size, 24u32));
+    let written = dirty(&app, window, container);
+    assert_eq!(
+        written.intersection(DirtyFlags::BIND),
+        DirtyFlags::BIND_STYLE,
+        "text 度量声明来自 style bind，只登记 style 通道：{written:?}"
+    );
+
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Committed(_)),
+        "字号变化必须重新测量并提交（实际 {outcome:?}）"
+    );
+    let record = app
+        .window(window)
+        .expect("window")
+        .record()
+        .expect("record");
+    assert!(
+        !record.stats.styles.layout_dirty,
+        "style pass 不得为文本度量保守预标 LAYOUT（等重测量后精确触发）"
+    );
+    let layout = record.stats.layout.expect("文本测量变宽必须触发 LAYOUT");
+    assert!(layout.laid_out > 0, "LAYOUT 通道必须真正重排：{layout:?}");
+    assert!(
+        record.stats.text.is_some_and(|text| text.shaped > 0),
+        "TEXT 通道必须重新整形"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn an_a11y_channel_result_change_marks_only_a11y() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let label = app.signal(smol_str::SmolStr::new_static("旧"));
+    let node = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(80.0),
+            px(30.0),
+        )))
+        .paint(paint())
+        .bind_a11y(move |cx| crate::a11y::A11yPatch {
+            label: Some(cx.read(&label).clone()),
+            ..crate::a11y::A11yPatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.write(&label, smol_str::SmolStr::new_static("新")));
+    let written = dirty(&app, window, node);
+    assert_eq!(
+        written.intersection(DirtyFlags::BIND),
+        DirtyFlags::BIND_A11Y,
+        "a11y bind 只登记 a11y 通道：{written:?}"
+    );
+
+    let report = app.refresh_styles(window).expect("window");
+    assert!(!report.layout_dirty, "a11y 变化不得产生 LAYOUT");
+    assert!(!report.paint_dirty, "a11y 变化不得产生 PAINT");
+    let compared = dirty(&app, window, node);
+    assert!(compared.contains(DirtyFlags::A11Y));
+    assert!(
+        !compared.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT),
+        "a11y 结果不得污染像素通道：{compared:?}"
+    );
+    let outcome = app.frame(window).expect("window").expect("frame");
+    assert!(
+        matches!(outcome, FrameOutcome::Idle),
+        "仅 a11y 变化必须走 a11y-only 空闲帧（实际 {outcome:?}）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn hiding_and_showing_a_subtree_converges_layout_work() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let visible = app.signal(true);
+    let container = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(10.0),
+            px(10.0),
+            px(200.0),
+            px(100.0),
+        )))
+        .bind_style(move |cx| StylePatch {
+            visible: Some(*cx.read(&visible)),
+            ..StylePatch::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("container");
+    let child = NodeBuilder::boxed()
+        .style(StyleBuilder::new().size(px(40.0), px(20.0)).build())
+        .build(
+            app.window_mut(window).expect("window").tree_mut(),
+            container,
+        )
+        .expect("child");
+    frame(&mut app, window);
+    let _ = app.a11y_take(window);
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+    let _ = child;
+
+    assert!(app.write(&visible, false));
+    frame(&mut app, window);
+    assert!(
+        !app.window(window).expect("window").tree().has_layout_work(),
+        "隐藏后不得残留 LAYOUT 工作"
+    );
+    assert!(app.write(&visible, true));
+    frame(&mut app, window);
+    assert!(
+        !app.window(window).expect("window").tree().has_layout_work(),
+        "恢复显示后 LAYOUT 工作必须排空"
     );
 }

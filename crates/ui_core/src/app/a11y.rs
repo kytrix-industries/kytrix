@@ -1,8 +1,5 @@
-use smallvec::SmallVec;
-
 use super::{A11Y_DIAGNOSTIC_CAPACITY, A11Y_THROTTLE, App};
 use crate::{
-    node::dependency::{Owner, ReadCtx, ReadTracker},
     platform::dispatcher::Dispatcher,
     window::{Window, WindowId},
 };
@@ -141,88 +138,6 @@ pub(crate) fn set_a11y_patch(
     Ok(())
 }
 
-pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
-    if !app
-        .windows
-        .get(&window)
-        .is_some_and(Window::a11y_binding_work)
-    {
-        return;
-    }
-    let App {
-        store,
-        graph,
-        windows,
-        ..
-    } = app;
-    let Some(target) = windows.get_mut(&window) else {
-        return;
-    };
-    let nodes = target.a11y_take_bindings();
-    let focus_target = target.effective_focus();
-    let focus_visible = target.focus_record().visible();
-    let hover_target = target.pointer().hovered;
-    let press_target = target.press_style_target();
-    let tree = target.tree_mut();
-    let hover_chain = crate::interaction::style::chain(tree, hover_target);
-    let press_chain = crate::interaction::style::chain(tree, press_target);
-    let mut follow_up = false;
-    for node in nodes.iter().copied() {
-        if tree.get(node).is_err() {
-            continue;
-        }
-        let Some(bind) = tree.take_bind_a11y(node) else {
-            let ghost_deps = tree.deps(node).unwrap_or(&[]);
-            graph.replace_deps(Owner { window, node }, ghost_deps, &[]);
-            tree.set_deps(node, SmallVec::new());
-            continue;
-        };
-        let values = store.values();
-        let mut tracker = ReadTracker::new();
-        let focus = crate::focus::visible::style(tree, node, focus_target, focus_visible);
-        let interaction = crate::interaction::style::InteractionStyle {
-            hover: crate::interaction::style::hover(&hover_chain, node),
-            press: crate::interaction::style::press(&press_chain, node),
-            hover_chain: &hover_chain,
-        };
-        let (value, owner) = {
-            let mut ctx = ReadCtx::new(
-                values,
-                focus,
-                interaction,
-                &mut tracker,
-                Owner { window, node },
-            );
-            (bind(&mut ctx), ctx.owner())
-        };
-        let old_deps = tree.deps(node).unwrap_or(&[]);
-        graph.replace_deps(owner, old_deps, tracker.as_slice());
-        tree.set_interaction_subscription(
-            node,
-            crate::interaction::InteractionSubscription::new(
-                tracker.reads_focus(),
-                tracker.reads_hover(),
-                tracker.reads_pressed(),
-            ),
-        );
-        follow_up |= tracker.wake_requested();
-        for ancestor in tracker.hover_ancestors() {
-            debug_assert!(
-                *ancestor == node || tree.is_ancestor(*ancestor, node),
-                "hover_contains 的查询节点必须是读取节点的自身或祖先"
-            );
-        }
-        tree.set_deps(node, tracker.into_inner());
-        let _ = crate::a11y::tree::write_a11y_patch(tree, node, value);
-        tree.put_bind_a11y(node, bind);
-    }
-    target.a11y_recycle_bindings(nodes);
-    if follow_up {
-        app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
-        app.request_frame();
-    }
-}
-
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn set_a11y_capture(app: &mut App, window: WindowId, on: bool) {
     if let Some(target) = app.windows.get_mut(&window) {
@@ -320,19 +235,23 @@ mod tests {
         let before = app.window(window).expect("window").frame_index();
 
         app.write(&label_signal, SmolStr::new_static("新的"));
+        let dirty = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(label)
+            .expect("label")
+            .dirty();
         assert!(
-            app.window(window).expect("window").a11y_binding_work(),
-            "写 a11y 绑定后必须登记待重算（不得走像素通道）"
+            dirty.contains(crate::node::dirty::DirtyFlags::BIND_A11Y),
+            "写只登记 a11y 通道的 BIND，A11Y 由求值后的结果比较决定"
         );
         assert!(
-            app.window(window)
-                .expect("window")
-                .tree()
-                .get(label)
-                .expect("label")
-                .dirty()
-                .contains(crate::node::dirty::DirtyFlags::BIND),
-            "写只登记 BIND，A11Y 由求值后的结果比较决定"
+            !dirty.intersects(
+                crate::node::dirty::DirtyFlags::BIND_STYLE
+                    | crate::node::dirty::DirtyFlags::BIND_TEXT
+            ),
+            "仅 a11y bind 的写不得标样式/文本通道：{dirty:?}"
         );
         assert!(
             !app.window(window).expect("window").a11y_pending(),
