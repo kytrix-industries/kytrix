@@ -1,7 +1,10 @@
 param(
     [string]$FragmentsDir = '',
     [string]$Out = '',
-    [string]$MergeHost = ''
+    [string]$MergeHost = '',
+    [string]$Phase = '',
+    [string]$PhaseFragmentsDir = '',
+    [string]$PhaseEnvFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,7 +46,7 @@ $MergeWarnings = [System.Collections.Generic.List[string]]::new()
 $BaseLimitations = @(
     'reference hardware gap: the captured machines (Windows RTX 5080 desktop, macOS Intel Iris Plus integrated GPU, Ubuntu VMware virtual GPU) are not PLAN section 7 mid-range reference hardware (open-decisions OD-2/OD-3)',
     'Linux numbers come from a VMware VM with virtual GPU (llvmpipe), 2 vCPU and 5.3GB RAM: only relative regressions on the same VM are meaningful (OD-3)',
-    'perf-probe instrumentation is enabled in every baseline run; absolute values are only comparable across runs of the same build profile and feature set (open-decisions OD-1); gates must re-capture after M2-06 permanent metrics land',
+    'perf-probe instrumentation is enabled in every baseline run; absolute values are only comparable across runs of the same build profile and feature set (open-decisions OD-1); the OD-1 decision keeps perf-probe as a dedicated measurement build for M7 gates (PLAN 7.2) and adds no permanent FrameMetrics, so a post-M2-06 re-capture is not required for that reason',
     'cargo_profile/representative are recorded per platform and must not be compared across profiles',
     'drop_rate and interval p99 are sensitive to discrete vsync misses; platform stability fields record the same-machine spread, do not use a single run as a hard threshold',
     'host names and filesystem paths are sanitized placeholders (windows-dev/macos-dev/linux-dev, <repo>/...) so the committed baseline carries no usernames'
@@ -105,6 +108,132 @@ if (Test-Path $Out) {
         }
     }
 }
+$PhaseNote = 'phases.<phase> holds later phase captures (m1/m2/...); each phase node mirrors the platform fragment schema (status/captured_at/git_head/features/machine/run.scenarios/stability/idle_probe/memory/sources/limitations plus env_status) and is replaced wholesale when that phase is re-captured; the root platforms node is the M0-01b baseline and stays unchanged'
+
+if ($Phase) {
+    if (-not $Existing) { Fail 2 "phase merge requires an existing baseline file with root platforms: $Out" }
+    $PhaseDir = if ($PhaseFragmentsDir) { $PhaseFragmentsDir } else { $FragmentsDir }
+    if (-not (Test-Path $PhaseDir)) { Fail 2 "phase fragments dir not found: $PhaseDir" }
+    $PhaseFiles = @(Get-ChildItem $PhaseDir -Filter '*.json' -File | Sort-Object Name)
+    if ($PhaseFiles.Count -eq 0) { Fail 2 "no phase fragments in $PhaseDir" }
+    $PhasePlatforms = [ordered]@{}
+    $PhaseSources = @{}
+    $PhaseWarnings = [System.Collections.Generic.List[string]]::new()
+    foreach ($File in $PhaseFiles) {
+        $PhaseText = Get-Content $File.FullName -Raw
+        Test-Privacy $PhaseText $File.FullName
+        try {
+            $PhaseFragment = $PhaseText | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            Fail 2 "phase fragment is not valid JSON: $($File.FullName): $($_.Exception.Message)"
+        }
+        if (-not (Test-StrictSchemaVersion $PhaseFragment.schema_version)) {
+            Fail 2 ("phase fragment schema_version must be the integer 1 (got type={0} value={1}): {2}" -f $PhaseFragment.schema_version.GetType().Name, $PhaseFragment.schema_version, $File.FullName)
+        }
+        $PhasePlatform = [string]$PhaseFragment.platform
+        if ($AllowedPlatforms -notcontains $PhasePlatform) { Fail 2 "phase fragment has unknown platform '$PhasePlatform': $($File.FullName)" }
+        if (-not $PhaseFragment.captured_at) { Fail 2 "phase fragment missing captured_at: $($File.FullName)" }
+        if (-not $PhaseFragment.git_head) { Fail 2 "phase fragment missing git_head: $($File.FullName)" }
+        $PhaseStatus = if ($PhaseFragment.status) { [string]$PhaseFragment.status } else { 'ok' }
+        if ($PhaseStatus -notin @('ok', 'blocked')) { Fail 2 "phase fragment has invalid status '$PhaseStatus': $($File.FullName)" }
+        if ($PhaseStatus -eq 'blocked' -and -not $PhaseFragment.reason) { Fail 2 "blocked phase fragment missing reason: $($File.FullName)" }
+        if ($PhasePlatforms.Contains($PhasePlatform)) {
+            $PhaseWarnings.Add("duplicate phase platform fragment '$PhasePlatform': $(Split-Path -Leaf $PhaseSources[$PhasePlatform]) replaced by $($File.Name)")
+        }
+        $PhasePlatforms[$PhasePlatform] = $PhaseFragment
+        $PhaseSources[$PhasePlatform] = $File.FullName
+        Write-Host ("perf-baseline-merge: phase {0} accepted {1} [{2}] {3}" -f $Phase, $PhasePlatform, $PhaseStatus, $File.Name)
+    }
+    $OrderedPhase = [ordered]@{}
+    foreach ($Name in $AllowedPlatforms) { if ($PhasePlatforms.Contains($Name)) { $OrderedPhase[$Name] = $PhasePlatforms[$Name] } }
+    if ($OrderedPhase.Count -eq 0) { Fail 2 "no accepted phase fragments in $PhaseDir" }
+    $MissingPhase = @($AllowedPlatforms | Where-Object { -not $PhasePlatforms.Contains($_) })
+    if ($MissingPhase.Count -gt 0) { $PhaseWarnings.Add("missing phase platform node(s): $($MissingPhase -join ', ')") }
+    $PhaseHeads = @($OrderedPhase.Values | ForEach-Object { $_.git_head } | Where-Object { $_ } | Select-Object -Unique)
+    $PhaseBranches = @($OrderedPhase.Values | ForEach-Object { $_.git_branch } | Where-Object { $_ } | Select-Object -Unique)
+    $PhaseGitHead = if ($PhaseHeads.Count -eq 1) { $PhaseHeads[0] } else { $null }
+    $PhaseGitBranch = if ($PhaseBranches.Count -eq 1) { $PhaseBranches[0] } else { $null }
+    $PhaseEnv = [ordered]@{}
+    if ($PhaseEnvFile) {
+        if (-not (Test-Path $PhaseEnvFile)) { Fail 2 "phase env file not found: $PhaseEnvFile" }
+        try { $EnvObject = Get-Content $PhaseEnvFile -Raw | ConvertFrom-Json -ErrorAction Stop } catch { Fail 2 "phase env file is not valid JSON: $PhaseEnvFile" }
+        foreach ($Property in $EnvObject.PSObject.Properties) { $PhaseEnv[$Property.Name] = [string]$Property.Value }
+    }
+    $PhaseNode = [ordered]@{
+        phase = $Phase
+        schema_version = $SchemaVersion
+        captured_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        git_head = $PhaseGitHead
+        git_branch = $PhaseGitBranch
+        git_dirty = (@($OrderedPhase.Values | Where-Object { $_.git_dirty -eq $true }).Count -gt 0)
+        features = @($OrderedPhase.Values | ForEach-Object { @($_.features) } | Where-Object { $_ } | Select-Object -Unique)
+        env_status = $PhaseEnv
+        platforms = $OrderedPhase
+        notes = @('phase captures are additive: the root platforms node (M0-01b baseline) was not modified by this merge; phases.<phase>.captured_at is this merge time while each platforms.<os>.captured_at is the actual capture time')
+        schema_notes = @(
+            'read phase metrics from phases.<phase>.platforms.<os>.run.scenarios.* exactly like root platforms.<os>.run.scenarios.*; M2 scenario metric blocks add batches/drawn_runs/drawn_quads/clip_limit_hits/clip_limit_dropped/expand_ms/upload bytes',
+            'status="ok" means the capture produced usable metrics; env_status records the environment caveat and may be ENV-BLOCKED (Windows DWM throttling) while status stays ok: read status for data validity and env_status for the caveat',
+            'Ubuntu VM captures can report frames > expected_frames because the session timer delivers more wakes than the requested 60 Hz and there is no vsync-bound drop accounting; expected_frames uses requested_refresh_hz and p50/p99 are arrival spacing for same-machine comparison only',
+            'OD-1 decision: M7 gates use a dedicated --features perf-probe build (PLAN 7.2), no permanent FrameMetrics are added, and M6 keeps perf-probe as the measurement build',
+            'batches/drawn_runs/drawn_quads are recorded payload counts (not GPU submission counts); expand_ms is render-thread RenderRequest::expand timing carried via FramePayload/RenderStats.expand_ns, not a UI-thread segment and not part of submit_ns'
+        )
+        merge_warnings = @($PhaseWarnings)
+    }
+    $Phases = [ordered]@{}
+    if ($Existing.phases) {
+        foreach ($Property in $Existing.phases.PSObject.Properties) {
+            if ($Property.Name -eq $Phase) { continue }
+            $Phases[$Property.Name] = $Property.Value
+        }
+    }
+    $Phases[$Phase] = $PhaseNode
+    $Report = [ordered]@{}
+    foreach ($Property in $Existing.PSObject.Properties) {
+        if ($Property.Name -in @('phases', 'generated_at', 'schema_notes', 'merge_warnings', 'limitations')) { continue }
+        $Report[$Property.Name] = $Property.Value
+    }
+    $Report['generated_at'] = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $ExistingNotes = @($Existing.schema_notes)
+    if ($ExistingNotes -notcontains $PhaseNote) { $ExistingNotes += $PhaseNote }
+    $EnvNote = 'env_status semantics: per-platform status="ok" means usable metrics; env_status may still be ENV-BLOCKED when the machine/session throttles presentation (e.g. Windows DWM), so read status for data validity and env_status for the environment caveat; Ubuntu VM captures may report frames > expected_frames because the session timer delivers more wakes than requested 60 Hz and has no vsync-bound accounting (OD-3), compare p50/p99 same-machine only'
+    if ($ExistingNotes -notcontains $EnvNote) { $ExistingNotes += $EnvNote }
+    $OdNote = 'OD-1 decision (lead): M7 gates use a dedicated --features perf-probe build (PLAN 7.2); no permanent FrameMetrics are added, M6 keeps perf-probe as the measurement build, and root limitations/notes from before this decision are updated here instead of triggering a re-capture'
+    if ($ExistingNotes -notcontains $OdNote) { $ExistingNotes += $OdNote }
+    $TimeNote = 'phase timing semantics: phases.<phase>.captured_at is the merge time of the phase node, platforms.<os>.captured_at inside it is the actual capture time, and root generated_at is the last merge time; the root platforms node is never rewritten by phase merges'
+    if ($ExistingNotes -notcontains $TimeNote) { $ExistingNotes += $TimeNote }
+    $Report['schema_notes'] = @($ExistingNotes)
+    $OldLimitation = 'perf-probe instrumentation is enabled in every baseline run; absolute values are only comparable across runs of the same build profile and feature set (open-decisions OD-1); gates must re-capture after M2-06 permanent metrics land'
+    $NewLimitation = 'perf-probe instrumentation is enabled in every baseline run; absolute values are only comparable across runs of the same build profile and feature set (open-decisions OD-1); the OD-1 decision keeps perf-probe as a dedicated measurement build for M7 gates (PLAN 7.2) and adds no permanent FrameMetrics, so a post-M2-06 re-capture is not required for that reason'
+    $Report['limitations'] = @($Existing.limitations | ForEach-Object { if ($_ -eq $OldLimitation) { $NewLimitation } else { $_ } })
+    $ExistingWarnings = @($Existing.merge_warnings)
+    $Report['merge_warnings'] = @($ExistingWarnings + @($PhaseWarnings))
+    $Report['phases'] = $Phases
+    $PhaseJson = $Report | ConvertTo-Json -Depth 40
+    Test-Privacy $PhaseJson 'merged report'
+    $OutParent = Split-Path -Parent $Out
+    if ($OutParent) { New-Item -ItemType Directory -Force -Path $OutParent | Out-Null }
+    $TempPath = "$Out.tmp"
+    $PhaseJson | Out-File -FilePath $TempPath -Encoding utf8
+    try {
+        $PhaseCheck = Get-Content $TempPath -Raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        Remove-Item -Force $TempPath -ErrorAction SilentlyContinue
+        Fail 3 "written baseline file failed to re-parse: $Out"
+    }
+    if (-not (Test-StrictSchemaVersion $PhaseCheck.schema_version)) {
+        Remove-Item -Force $TempPath -ErrorAction SilentlyContinue
+        Fail 3 'written baseline file has an invalid schema_version'
+    }
+    if (-not $PhaseCheck.phases.PSObject.Properties[$Phase]) {
+        Remove-Item -Force $TempPath -ErrorAction SilentlyContinue
+        Fail 3 "written baseline file is missing phases.$Phase"
+    }
+    Move-Item -Force -Path $TempPath -Destination $Out
+    foreach ($Warning in $PhaseWarnings) { Write-Host "perf-baseline-merge: WARN $Warning" -ForegroundColor Yellow }
+    Write-Host ("perf-baseline-merge: wrote {0} phase={1} phase_platforms=[{2}] root_platforms=[{3}] warnings={4}" -f $Out, $Phase, (($OrderedPhase.Keys) -join ', '), (($Existing.platforms.PSObject.Properties.Name) -join ', '), $PhaseWarnings.Count)
+    exit 0
+}
+
 $Missing = @($AllowedPlatforms | Where-Object { -not $Platforms.Contains($_) })
 if ($Missing.Count -gt 0) {
     $MergeWarnings.Add("missing platform node(s): $($Missing -join ', ')")
@@ -146,7 +275,10 @@ $SchemaNotes = @(
     'GPU memory: memory.gpu_dedicated_bytes/gpu_shared_bytes/gpu_total_bytes when measurable (Windows GPU Process Memory counters), null with memory.gpu_memory_source otherwise',
     'stability.runs lists each captured run with wall_s and animation/scroll interval p99/drop; delta fields compare run 1 vs run 2 on the same machine',
     'paths use the <repo> placeholder and machine.host uses windows-dev/macos-dev/linux-dev placeholders; no usernames or absolute paths are stored',
-    'blocked platforms expose status="blocked", reason, attempts, representative_reason, and (when available) partial evidence; consumers must skip their scenario metrics'
+    'blocked platforms expose status="blocked", reason, attempts, representative_reason, and (when available) partial evidence; consumers must skip their scenario metrics',
+    'phases.<phase> holds later phase captures (m1/m2/...); each phase node mirrors the platform fragment schema (status/captured_at/git_head/features/machine/run.scenarios/stability/idle_probe/memory/sources/limitations plus env_status) and is replaced wholesale when that phase is re-captured; the root platforms node is the M0-01b baseline and stays unchanged',
+    'env_status semantics: status="ok" means the capture produced usable metrics; env_status may be ENV-BLOCKED (e.g. Windows DWM throttling) while status stays ok, read both; phases.<phase>.captured_at is merge time, platforms.<os>.captured_at is capture time, root generated_at is last merge time',
+    'OD-1 decision: M7 gates use a dedicated --features perf-probe build (PLAN 7.2); no permanent FrameMetrics are added and M6 keeps perf-probe as the measurement build'
 )
 $GeneratedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $Report = [ordered]@{
@@ -176,6 +308,8 @@ $Report = [ordered]@{
     merge_warnings = @($MergeWarnings)
     limitations = @($BaseLimitations + @($OrderedPlatforms.Values | ForEach-Object { foreach ($Line in @($_.limitations)) { if ($Line) { $Line } } }))
 }
+
+if ($Existing -and $Existing.phases) { $Report['phases'] = $Existing.phases }
 
 $Json = $Report | ConvertTo-Json -Depth 40
 Test-Privacy $Json 'merged report'

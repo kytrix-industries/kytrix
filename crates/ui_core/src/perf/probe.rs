@@ -517,7 +517,13 @@ pub(crate) fn apply_observation(
         return;
     }
     profile.draw_calls = Some(stats.draw_calls);
+    profile.batches = Some(stats.batches);
     profile.instances = Some(stats.instances);
+    profile.drawn_runs = Some(stats.glyph_runs);
+    profile.drawn_quads = Some(stats.glyph_quads);
+    profile.clip_limit_hits = Some(stats.clip_limit_hits);
+    profile.clip_limit_dropped = Some(stats.clip_limit_dropped);
+    profile.expand_ns = stats.expand_ns;
     profile.clip_draws = Some(stats.clip_draws);
     profile.clip_baked_draws = Some(stats.clip_baked_draws);
     profile.clipped_px = Some(stats.clipped_px);
@@ -1128,6 +1134,10 @@ mod tests {
             &mut profile,
             RenderStats {
                 draw_calls: 7,
+                batches: 3,
+                expand_ns: 0,
+                clip_limit_hits: 0,
+                clip_limit_dropped: 0,
                 instances: 9,
                 clip_draws: 1,
                 clip_baked_draws: 0,
@@ -1264,6 +1274,10 @@ mod tests {
 
         let stats = RenderStats {
             draw_calls: 7,
+            batches: 3,
+            expand_ns: 0,
+            clip_limit_hits: 0,
+            clip_limit_dropped: 0,
             instances: 9,
             clip_draws: 1,
             clip_baked_draws: 0,

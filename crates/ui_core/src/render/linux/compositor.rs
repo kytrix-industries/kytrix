@@ -897,6 +897,14 @@ impl GpuRenderer {
                 glyph_runs: payload.drawn_runs(),
                 glyph_quads: payload.drawn_quads(),
                 #[cfg(feature = "perf-probe")]
+                batches: u32::try_from(payload.batches().len()).unwrap_or(u32::MAX),
+                #[cfg(feature = "perf-probe")]
+                clip_limit_hits: payload.clip_limit_hits(),
+                #[cfg(feature = "perf-probe")]
+                clip_limit_dropped: payload.clip_limit_dropped(),
+                #[cfg(feature = "perf-probe")]
+                expand_ns: payload.expand_ns(),
+                #[cfg(feature = "perf-probe")]
                 clip_draws: 0,
                 #[cfg(feature = "perf-probe")]
                 clip_baked_draws: 0,

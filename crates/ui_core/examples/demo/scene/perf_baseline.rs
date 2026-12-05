@@ -57,6 +57,19 @@ const SOURCE_DROP_RATE: &str = "drop_rate = dropped_frames / (presented_frames -
 const SOURCE_EXPECTED_FRAMES: &str = "round(duration_s x requested_refresh_hz) when drives_frames, null otherwise; presented_frames counts frames with presentation evidence in the measurement window";
 const SOURCE_REFRESH_HZ: &str = "requested_refresh_hz is the CLI value used for drop threshold and expected_frames; measured_refresh_hz is the window display refresh used by the frame ticker. They may differ slightly; warnings lists mismatches >= 0.5 Hz, and when measured_refresh_hz is unavailable the ticker falls back to requested_refresh_hz";
 const SOURCE_IDLE: &str = "idle waits at least duration_s with the frame ticker disarmed and no frame requests; frames_committed/drives_frames=false/ticker_armed=false/frame_hook_invocations are deltas over the measurement window; wake_reason is not exposed by the public API";
+const SOURCE_BATCHES: &str = "perf-probe FrameProfile.batches: RenderStats.batches = payload DrawBatch count for the presented frame (recorded batch/payload count that drives draw calls, not a GPU submission count)";
+const SOURCE_DRAWN_RUNS: &str = "perf-probe FrameProfile.drawn_runs: payload.drawn_runs() glyph run count after glyph-run batching (recorded payload count, not a submitted-command count)";
+const SOURCE_DRAWN_QUADS: &str = "perf-probe FrameProfile.drawn_quads: payload.drawn_quads() glyph quad payload count (recorded payload count, not a submitted-command count)";
+const SOURCE_CLIP_LIMIT_HITS: &str = "FramePayload::clip_limit_hits(): clip table references redirected to the conservative overflow entry when the rebuilt table exceeds MAX_CLIP_ENTRIES";
+const SOURCE_CLIP_LIMIT_DROPPED: &str = "FramePayload::clip_limit_dropped(): original clip table entries truncated when the rebuilt table exceeds MAX_CLIP_ENTRIES";
+const SOURCE_EXPAND_MS: &str = "render-thread RenderRequest::expand compose cost incl. clip-table rebuild/limit enforcement; timed on the render thread and carried via FramePayload/RenderStats.expand_ns (not a UI-thread segment, not part of submit_ns)";
+const SOURCE_UPLOAD_BYTES: &str = "perf-probe FrameProfile.instance_bytes_uploaded/glyph_run_bytes_uploaded/glyph_quad_bytes_uploaded/geometry_uploaded_bytes for the presented frame";
+const SCHEMA_NOTES: &[&str] = &[
+    "schema_version stays 1: M2 metric blocks are additive optional fields, so M0/M1 readers that ignore unknown fields keep working",
+    "M2 blocks per load scenario: batches, drawn_runs, drawn_quads, instances, clip_limit_hits, clip_limit_dropped, expand_ms, instance_bytes_uploaded, glyph_run_bytes_uploaded, glyph_quad_bytes_uploaded, geometry_uploaded_bytes",
+    "every metric block is an object with p50/p95/p99/max over the measurement window; *_ms values are milliseconds, *_bytes values are bytes, expand_ms is render-thread RenderRequest::expand timing carried via FramePayload/RenderStats.expand_ns (not a UI-thread segment)",
+    "static/idle stay cadence-free (null cadence blocks) while draw/batch/upload blocks remain available for static frames when present",
+];
 const PRESENTED_SOURCE: &str = "presented_at";
 const COMPLETED_SOURCE: &str = "completed_at_fallback";
 const UNAVAILABLE_SOURCE: &str = "unavailable_timeout";
@@ -258,6 +271,7 @@ struct BaselineReport {
     window: WindowJson,
     scenarios: ScenariosReport,
     sources: SourcesJson,
+    schema_notes: Vec<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -272,6 +286,13 @@ struct SourcesJson {
     frame_present_interval_ms: &'static str,
     frame_gpu_ms: &'static str,
     draw_calls: &'static str,
+    batches: &'static str,
+    drawn_runs: &'static str,
+    drawn_quads: &'static str,
+    clip_limit_hits: &'static str,
+    clip_limit_dropped: &'static str,
+    expand_ms: &'static str,
+    upload_bytes: &'static str,
     drives_frames: &'static str,
     drop_rate: &'static str,
     expected_frames: &'static str,
@@ -342,7 +363,17 @@ struct FrameMetrics {
     dropped_frames: Option<u64>,
     drop_rate: Option<f64>,
     draw_calls: Option<MetricStats>,
+    batches: Option<MetricStats>,
     instances: Option<MetricStats>,
+    drawn_runs: Option<MetricStats>,
+    drawn_quads: Option<MetricStats>,
+    clip_limit_hits: Option<MetricStats>,
+    clip_limit_dropped: Option<MetricStats>,
+    expand_ms: Option<MetricStats>,
+    instance_bytes_uploaded: Option<MetricStats>,
+    glyph_run_bytes_uploaded: Option<MetricStats>,
+    glyph_quad_bytes_uploaded: Option<MetricStats>,
+    geometry_uploaded_bytes: Option<MetricStats>,
     damage_rects_p50: Option<f64>,
     full_blit_frames: u64,
 }
@@ -365,7 +396,17 @@ struct FrameSample {
     upload_cpu_ns: Option<u64>,
     present_cpu_ns: Option<u64>,
     draw_calls: Option<u32>,
+    batches: Option<u32>,
     instances: Option<u32>,
+    drawn_runs: Option<u32>,
+    drawn_quads: Option<u32>,
+    clip_limit_hits: Option<u32>,
+    clip_limit_dropped: Option<u32>,
+    expand_ns: Option<u64>,
+    instance_bytes_uploaded: Option<u64>,
+    glyph_run_bytes_uploaded: Option<u64>,
+    glyph_quad_bytes_uploaded: Option<u64>,
+    geometry_uploaded_bytes: Option<u64>,
     damage_rects: Option<u32>,
     full_blit: Option<bool>,
 }
@@ -480,6 +521,11 @@ fn stats_from_counts<'a>(values: impl Iterator<Item = &'a u32>) -> Option<Metric
     metric_stats(&samples)
 }
 
+fn stats_from_u64_counts<'a>(values: impl Iterator<Item = &'a u64>) -> Option<MetricStats> {
+    let samples: Vec<f64> = values.map(|value| *value as f64).collect();
+    metric_stats(&samples)
+}
+
 fn is_dropped(interval: Duration, refresh_hz: u32) -> bool {
     interval.as_secs_f64() > 1.5 / f64::from(refresh_hz)
 }
@@ -554,10 +600,56 @@ fn load_metrics(
                 .iter()
                 .filter_map(|sample| sample.draw_calls.as_ref()),
         ),
+        batches: stats_from_counts(measured.iter().filter_map(|sample| sample.batches.as_ref())),
         instances: stats_from_counts(
             measured
                 .iter()
                 .filter_map(|sample| sample.instances.as_ref()),
+        ),
+        drawn_runs: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.drawn_runs.as_ref()),
+        ),
+        drawn_quads: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.drawn_quads.as_ref()),
+        ),
+        clip_limit_hits: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.clip_limit_hits.as_ref()),
+        ),
+        clip_limit_dropped: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.clip_limit_dropped.as_ref()),
+        ),
+        expand_ms: stats_from_milliseconds(
+            measured
+                .iter()
+                .filter_map(|sample| sample.expand_ns.as_ref()),
+        ),
+        instance_bytes_uploaded: stats_from_u64_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.instance_bytes_uploaded.as_ref()),
+        ),
+        glyph_run_bytes_uploaded: stats_from_u64_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.glyph_run_bytes_uploaded.as_ref()),
+        ),
+        glyph_quad_bytes_uploaded: stats_from_u64_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.glyph_quad_bytes_uploaded.as_ref()),
+        ),
+        geometry_uploaded_bytes: stats_from_u64_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.geometry_uploaded_bytes.as_ref()),
         ),
         damage_rects_p50: stats_from_counts(
             measured
@@ -1086,6 +1178,13 @@ impl RunState {
                 frame_present_interval_ms: SOURCE_FRAME_PRESENT_INTERVAL,
                 frame_gpu_ms: SOURCE_FRAME_GPU,
                 draw_calls: SOURCE_DRAW_CALLS,
+                batches: SOURCE_BATCHES,
+                drawn_runs: SOURCE_DRAWN_RUNS,
+                drawn_quads: SOURCE_DRAWN_QUADS,
+                clip_limit_hits: SOURCE_CLIP_LIMIT_HITS,
+                clip_limit_dropped: SOURCE_CLIP_LIMIT_DROPPED,
+                expand_ms: SOURCE_EXPAND_MS,
+                upload_bytes: SOURCE_UPLOAD_BYTES,
                 drives_frames: SOURCE_DRIVES_FRAMES,
                 drop_rate: SOURCE_DROP_RATE,
                 expected_frames: SOURCE_EXPECTED_FRAMES,
@@ -1093,6 +1192,7 @@ impl RunState {
                 startup: SOURCE_STARTUP,
                 idle: SOURCE_IDLE,
             },
+            schema_notes: SCHEMA_NOTES.to_vec(),
         }
     }
 
@@ -1154,7 +1254,21 @@ impl RunState {
                 upload_cpu_ns: profile.and_then(|profile| profile.upload_cpu_ns),
                 present_cpu_ns: profile.and_then(|profile| profile.present_cpu_ns),
                 draw_calls: profile.and_then(|profile| profile.draw_calls),
+                batches: profile.and_then(|profile| profile.batches),
                 instances: profile.and_then(|profile| profile.instances),
+                drawn_runs: profile.and_then(|profile| profile.drawn_runs),
+                drawn_quads: profile.and_then(|profile| profile.drawn_quads),
+                clip_limit_hits: profile.and_then(|profile| profile.clip_limit_hits),
+                clip_limit_dropped: profile.and_then(|profile| profile.clip_limit_dropped),
+                expand_ns: profile.map(|profile| profile.expand_ns),
+                instance_bytes_uploaded: profile
+                    .and_then(|profile| profile.instance_bytes_uploaded),
+                glyph_run_bytes_uploaded: profile
+                    .and_then(|profile| profile.glyph_run_bytes_uploaded),
+                glyph_quad_bytes_uploaded: profile
+                    .and_then(|profile| profile.glyph_quad_bytes_uploaded),
+                geometry_uploaded_bytes: profile
+                    .and_then(|profile| profile.geometry_uploaded_bytes),
                 damage_rects: profile.and_then(|profile| profile.damage_rects),
                 full_blit: profile.and_then(|profile| profile.full_blit),
             });
@@ -1296,9 +1410,19 @@ mod tests {
             upload_cpu_ns: Some(cpu_ms * 100_000),
             present_cpu_ns: Some(cpu_ms * 200_000),
             draw_calls: Some(index),
+            batches: Some(index / 2),
             instances: Some(index * 2),
+            drawn_runs: Some(index / 3),
+            drawn_quads: Some(index / 4),
+            clip_limit_hits: Some(0),
+            clip_limit_dropped: Some(0),
+            expand_ns: Some(cpu_ms * 10_000),
+            instance_bytes_uploaded: Some(index as u64 * 100),
+            glyph_run_bytes_uploaded: Some(index as u64 * 10),
+            glyph_quad_bytes_uploaded: Some(index as u64 * 20),
+            geometry_uploaded_bytes: Some(index as u64 * 4),
             damage_rects: Some(index * 3),
-            full_blit: Some(index % 2 == 0),
+            full_blit: Some(index.is_multiple_of(2)),
         }
     }
 
@@ -1494,7 +1618,44 @@ mod tests {
         assert_eq!(metrics.dropped_frames, Some(1));
         assert!((metrics.drop_rate.expect("drop_rate") - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(metrics.draw_calls.expect("draw call 样本").p50, 2.5);
+        assert_eq!(metrics.batches.expect("batches 样本").p50, 1.0);
         assert_eq!(metrics.instances.expect("实例样本").p50, 5.0);
+        assert_eq!(metrics.drawn_runs.expect("drawn_runs 样本").p50, 0.5);
+        assert_eq!(metrics.drawn_quads.expect("drawn_quads 样本").p50, 0.0);
+        assert_eq!(
+            metrics.clip_limit_hits.expect("clip_limit_hits 样本").p50,
+            0.0
+        );
+        assert_eq!(
+            metrics
+                .clip_limit_dropped
+                .expect("clip_limit_dropped 样本")
+                .p50,
+            0.0
+        );
+        assert!((metrics.expand_ms.expect("expand_ms 样本").p50 - 0.03).abs() < 1e-12);
+        assert_eq!(
+            metrics.instance_bytes_uploaded.expect("实例字节样本").p50,
+            250.0
+        );
+        assert_eq!(
+            metrics.glyph_run_bytes_uploaded.expect("run 字节样本").p50,
+            25.0
+        );
+        assert_eq!(
+            metrics
+                .glyph_quad_bytes_uploaded
+                .expect("quad 字节样本")
+                .p50,
+            50.0
+        );
+        assert_eq!(
+            metrics
+                .geometry_uploaded_bytes
+                .expect("geometry 字节样本")
+                .p50,
+            10.0
+        );
         assert_eq!(metrics.damage_rects_p50, Some(7.5));
         assert_eq!(metrics.full_blit_frames, 2);
         assert!(metrics.frame_gpu_ms.is_none());
@@ -1972,6 +2133,13 @@ mod tests {
                 frame_present_interval_ms: SOURCE_FRAME_PRESENT_INTERVAL,
                 frame_gpu_ms: SOURCE_FRAME_GPU,
                 draw_calls: SOURCE_DRAW_CALLS,
+                batches: SOURCE_BATCHES,
+                drawn_runs: SOURCE_DRAWN_RUNS,
+                drawn_quads: SOURCE_DRAWN_QUADS,
+                clip_limit_hits: SOURCE_CLIP_LIMIT_HITS,
+                clip_limit_dropped: SOURCE_CLIP_LIMIT_DROPPED,
+                expand_ms: SOURCE_EXPAND_MS,
+                upload_bytes: SOURCE_UPLOAD_BYTES,
                 drives_frames: SOURCE_DRIVES_FRAMES,
                 drop_rate: SOURCE_DROP_RATE,
                 expected_frames: SOURCE_EXPECTED_FRAMES,
@@ -1979,6 +2147,7 @@ mod tests {
                 startup: SOURCE_STARTUP,
                 idle: SOURCE_IDLE,
             },
+            schema_notes: SCHEMA_NOTES.to_vec(),
         };
 
         let value = serde_json::to_value(&report).expect("序列化");
@@ -1995,6 +2164,7 @@ mod tests {
             "window",
             "scenarios",
             "sources",
+            "schema_notes",
         ] {
             assert!(value.get(key).is_some(), "缺少顶层字段 {key}");
         }
@@ -2067,6 +2237,13 @@ mod tests {
             "frame_present_interval_ms",
             "frame_gpu_ms",
             "draw_calls",
+            "batches",
+            "drawn_runs",
+            "drawn_quads",
+            "clip_limit_hits",
+            "clip_limit_dropped",
+            "expand_ms",
+            "upload_bytes",
             "drives_frames",
             "drop_rate",
             "expected_frames",
@@ -2112,7 +2289,17 @@ mod tests {
             "dropped_frames",
             "drop_rate",
             "draw_calls",
+            "batches",
             "instances",
+            "drawn_runs",
+            "drawn_quads",
+            "clip_limit_hits",
+            "clip_limit_dropped",
+            "expand_ms",
+            "instance_bytes_uploaded",
+            "glyph_run_bytes_uploaded",
+            "glyph_quad_bytes_uploaded",
+            "geometry_uploaded_bytes",
             "damage_rects_p50",
             "full_blit_frames",
         ] {

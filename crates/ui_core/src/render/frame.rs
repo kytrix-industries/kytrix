@@ -71,6 +71,8 @@ pub(crate) struct FramePayload {
     clip_limit_hits: u32,
     clip_limit_dropped: u32,
     batches: Vec<DrawBatch>,
+    #[cfg(feature = "perf-probe")]
+    expand_ns: u64,
 }
 
 impl FramePayload {
@@ -118,6 +120,8 @@ impl FramePayload {
             clip_limit_hits: 0,
             clip_limit_dropped: 0,
             batches: Vec::new(),
+            #[cfg(feature = "perf-probe")]
+            expand_ns: 0,
         };
         payload.build_batches();
         payload
@@ -244,6 +248,8 @@ impl FramePayload {
             clip_limit_hits: 0,
             clip_limit_dropped: 0,
             batches: Vec::new(),
+            #[cfg(feature = "perf-probe")]
+            expand_ns: 0,
         }
     }
 
@@ -343,6 +349,16 @@ impl FramePayload {
 
     pub(crate) fn clip_limit_dropped(&self) -> u32 {
         self.clip_limit_dropped
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn expand_ns(&self) -> u64 {
+        self.expand_ns
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn set_expand_ns(&mut self, expand_ns: u64) {
+        self.expand_ns = expand_ns;
     }
 
     pub(crate) fn clip_bytes_bounded(&self, max_entries: usize) -> &[u8] {
@@ -535,8 +551,13 @@ impl FrameRequest {
             return Ok(self);
         };
         let deadline = self.present_deadline.take().unwrap_or(now);
+        #[cfg(feature = "perf-probe")]
+        let expand_started = Instant::now();
         let expanded = crate::render::compose::expand_at(&scene, now, deadline)?;
         self.payload = expanded.payload;
+        #[cfg(feature = "perf-probe")]
+        self.payload
+            .set_expand_ns(u64::try_from(expand_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         self.plan = expanded.plan.merge(self.extra_plan);
         self.extra_plan = Plan::Idle;
         self.content_epoch = expanded.content_epoch;

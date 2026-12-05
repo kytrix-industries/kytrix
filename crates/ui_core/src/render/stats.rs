@@ -18,6 +18,14 @@ pub(crate) struct RenderStats {
     pub glyph_runs: u32,
     pub glyph_quads: u32,
     #[cfg(feature = "perf-probe")]
+    pub batches: u32,
+    #[cfg(feature = "perf-probe")]
+    pub clip_limit_hits: u32,
+    #[cfg(feature = "perf-probe")]
+    pub clip_limit_dropped: u32,
+    #[cfg(feature = "perf-probe")]
+    pub expand_ns: u64,
+    #[cfg(feature = "perf-probe")]
     pub clip_draws: u32,
     #[cfg(feature = "perf-probe")]
     pub clip_baked_draws: u32,
