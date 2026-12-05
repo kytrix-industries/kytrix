@@ -801,20 +801,6 @@ impl InstanceBuffer {
         self.changed_quads.clear();
     }
 
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn glyph_kinds(&self) -> Vec<f32> {
-        self.quads
-            .iter()
-            .map(|quad| {
-                if (quad.wh_page_flags >> GLYPH_QUAD_FLAGS_SHIFT) & GLYPH_QUAD_FLAG_COLOR != 0 {
-                    KIND_COLOR_GLYPH
-                } else {
-                    KIND_GLYPH
-                }
-            })
-            .collect()
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.drawn as usize
     }
@@ -875,22 +861,13 @@ impl InstanceBuffer {
         self.used_quads
     }
 
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn image_layers(&self) -> Vec<u16> {
-        let mut layers = Vec::new();
-        for segment in self.segments.iter().flatten() {
-            for instance in &self.instances[segment.start as usize..segment.end as usize] {
-                if encoded_kind(instance.params1[2]) == KIND_IMAGE as u32 {
-                    layers.push(encoded_page(instance.params1[2]) as u16);
-                }
-            }
-        }
-        layers.sort_unstable();
-        layers
-    }
-
     pub(crate) fn as_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.instances)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ops(&self) -> &[FrameOp] {
+        &self.ops
     }
 
     pub(crate) fn runs_as_bytes(&self) -> &[u8] {
@@ -899,11 +876,6 @@ impl InstanceBuffer {
 
     pub(crate) fn quads_as_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.quads)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn ops(&self) -> &[FrameOp] {
-        &self.ops
     }
 
     pub(crate) fn ops_shared(&self) -> std::sync::Arc<[FrameOp]> {
@@ -915,11 +887,6 @@ impl InstanceBuffer {
             self.ops_shared = std::sync::Arc::from(self.ops.as_slice());
             self.ops_shared_stale = false;
         }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn instances(&self) -> &[GpuPrimitive] {
-        &self.instances
     }
 
     #[cfg(test)]
@@ -1854,11 +1821,6 @@ impl InstanceEncoder {
             self.buffer
                 .account_glyphs((segment.run_len(), segment.quad_len()), (0, 0));
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fast_encodes(&self) -> u32 {
-        self.fast_encodes
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]

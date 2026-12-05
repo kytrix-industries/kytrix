@@ -616,10 +616,6 @@ fn a_position_only_move_updates_the_transform_palette_instead_of_re_emitting() {
         record.stats.painted_chunks, 0,
         "仅位置变化不得重发射任何 chunk"
     );
-    assert_eq!(
-        record.stats.encoded_chunks, 0,
-        "仅位置变化不得重编码任何 chunk"
-    );
     assert!(!record.damage.is_empty(), "移动必须产生旧∪新 damage");
     for (position, node) in nodes.iter().copied().enumerate() {
         let after = chunk_state(&app, window, node).expect("chunk");
@@ -691,9 +687,5 @@ fn a_position_only_move_of_a_baked_chunk_still_re_emits() {
     assert_eq!(
         record.stats.painted_chunks, 64,
         "带 Shadow 的 chunk 不在外提范围，仍必须逐 chunk 重发射（= 外提前的行为）"
-    );
-    assert_eq!(
-        record.stats.encoded_chunks, 64,
-        "带 Shadow 的 chunk 必须重编码（= 外提前的行为）"
     );
 }

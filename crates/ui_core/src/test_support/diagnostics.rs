@@ -135,34 +135,47 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
         .app()
         .window(app.window_id())
         .expect("TestApp's window must exist");
-    let Some(buffer) = window.instance_buffer() else {
-        panic!("frame_dump requires an inline (headless) window");
+    let record = window.record();
+    let viewport =
+        window
+            .device_pixel_ratio()
+            .to_covering_device_rect(LogicalRect::from_origin_size(
+                LogicalPoint::ZERO,
+                window.size(),
+            ));
+    let mut dump = FrameDump {
+        frame_index: record.map_or(0, |record| record.frame_index.get()),
+        viewport,
+        scale: window.device_pixel_ratio().factor(),
+        damage: record.map_or_else(Vec::new, |record| record.damage.clone()),
+        instances: Vec::new(),
+        ops: Vec::new(),
+        clips: Vec::new(),
     };
-    let palette = window.tree().chains().palette_payload();
-    let mut instances: Vec<InstanceDump> = Vec::new();
-    for op in buffer.ops() {
+    let Some(scene) = window.pending_scene().cloned() else {
+        return dump;
+    };
+    let now = std::time::Instant::now();
+    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("frame_dump expand");
+    let payload = &expanded.payload;
+    let Some(palette) = payload.palette() else {
+        return dump;
+    };
+    let primitives = payload.instance_primitives();
+    for op in payload.ops() {
         let FrameOp::Instances { start, len, .. } = *op else {
             continue;
         };
         for index in start..start.saturating_add(len) {
-            if let Some(instance) = buffer.instances().get(index as usize) {
+            if let Some(instance) = primitives.get(index as usize) {
                 let transform = palette.slot_transform(instance.params1[1] as u32);
-                instances.push(instance_dump(instance, transform));
+                dump.instances.push(instance_dump(instance, transform));
             }
         }
     }
-    let record = window.record();
-    FrameDump {
-        frame_index: record.map_or(0, |record| record.frame_index.get()),
-        viewport: window.device_pixel_ratio().to_covering_device_rect(
-            LogicalRect::from_origin_size(LogicalPoint::ZERO, window.size()),
-        ),
-        scale: window.device_pixel_ratio().factor(),
-        damage: record.map_or_else(Vec::new, |record| record.damage.clone()),
-        instances,
-        ops: buffer.ops().iter().map(op_dump).collect(),
-        clips: buffer.clips().iter().map(clip_dump).collect(),
-    }
+    dump.ops = payload.ops().iter().map(op_dump).collect();
+    dump.clips = payload.clips().iter().map(clip_entry_dump).collect();
+    dump
 }
 
 fn instance_dump(instance: &GpuPrimitive, transform: [f32; 4]) -> InstanceDump {
@@ -216,8 +229,7 @@ fn op_dump(op: &FrameOp) -> OpDump {
     }
 }
 
-fn clip_dump(chain: &crate::paint::instance::ClipChain) -> ClipDump {
-    let entry = chain.gpu_entry();
+fn clip_entry_dump(entry: &crate::paint::instance::GpuClipEntry) -> ClipDump {
     let parent = entry.meta[0];
     ClipDump {
         rect: entry.rect,
@@ -588,7 +600,7 @@ mod tests {
         let record = app.frame_record();
 
         assert_eq!(dump.frame_index, record.frame_index.get());
-        assert_eq!(dump.instances.len(), record.stats.instances);
+        assert_eq!(dump.instances.len(), 3, "3 个 box 必须导出 3 个实例");
         assert_eq!(dump.damage, record.damage);
         assert!(dump.instances.iter().all(|instance| instance.kind == 0));
     }
@@ -619,7 +631,7 @@ mod tests {
         assert_eq!(dump.frame_index, 0, "无提交帧 ⇒ 帧号 0");
         assert!(dump.damage.is_empty());
         assert!(dump.instances.is_empty());
-        assert_eq!(dump.clips.len(), 1, "clip 表恒有哨兵项 0");
+        assert!(dump.clips.is_empty(), "无提交 Scene ⇒ 无 clip 表");
         assert!(dump.to_string().starts_with("frame 0 "));
     }
 

@@ -356,7 +356,6 @@ mod tests {
         assert!(record.frame.is_none(), "不得产生 RenderedFrame");
         assert!(record.damage.is_empty(), "a11y-only 帧不得产生 damage");
         assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
-        assert_eq!(record.stats.encoded_chunks, 0, "不得重编码任何 chunk");
         assert!(
             record.paint_log.chunks.is_empty(),
             "paint pass 不得访问任何 chunk（实际 {:?}）",

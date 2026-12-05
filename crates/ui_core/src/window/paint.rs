@@ -2,6 +2,7 @@ use smallvec::SmallVec;
 
 use super::Window;
 #[cfg(feature = "test-support")]
+#[cfg(all(test, feature = "test-support"))]
 use crate::paint::instance::InstanceBuffer;
 #[cfg(feature = "test-support")]
 use crate::render::compose::ComposeStats;
@@ -590,7 +591,7 @@ pub(crate) fn needs_node_repaint(window: &Window) -> bool {
     window.tree.has_paint_work() || window.tree.has_effect_work()
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn instance_buffer(window: &Window) -> Option<&InstanceBuffer> {
     window
         .composer
@@ -600,14 +601,6 @@ pub(crate) fn instance_buffer(window: &Window) -> Option<&InstanceBuffer> {
 
 pub(crate) fn scene(window: &Window) -> &ChunkStore {
     &window.tree.chunks
-}
-
-#[cfg(test)]
-pub(crate) fn encoded_geometry(window: &Window) -> &[crate::paint::instance::GeometryDrawGpu] {
-    window
-        .composer
-        .as_ref()
-        .map_or(&[], |composer| composer.buffer().geometry())
 }
 
 pub(crate) fn request_damage(window: &mut Window, rect: LogicalRect) {
@@ -1425,8 +1418,7 @@ mod tests {
                 "空 chunk 必须留在绘制序里（隐藏/清空不改 order 成员）"
             );
             let record = window_ref.record().expect("提交帧必须有记录");
-            assert_eq!(record.delta.removed, 0, "保留分配的空 chunk 不得发移除通知");
-            assert_eq!(record.delta.chunks, 1, "空 payload 必须随 delta 发布一次");
+            assert!(record.rendered, "空 chunk 内容变化必须提交一帧");
         }
     }
 
@@ -1834,14 +1826,7 @@ mod tests {
             );
             {
                 let record = app.frame_record();
-                assert!(
-                    record.delta.chunks == 0
-                        && !record.delta.order_some
-                        && record.delta.scroll == 0
-                        && !record.delta.full,
-                    "palette-only 帧不得携带 chunk/order/scroll/full 变化：{:?}",
-                    record.delta
-                );
+                assert!(!record.damage_full, "palette-only 帧不得退化为整帧 damage");
             }
         }
 
@@ -1904,14 +1889,8 @@ mod tests {
             let record = app.frame_record();
             assert!(record.rendered, "滚动帧必须提交");
             assert!(
-                record.delta.scroll > 0,
-                "滚动帧必须发布滚动快照：{:?}",
-                record.delta
-            );
-            assert!(
-                record.delta.chunks == 0 && !record.delta.order_some && !record.delta.full,
-                "纯滚动帧不得携带 chunk/order/full 内容变化：{:?}",
-                record.delta
+                !record.damage_full,
+                "纯滚动帧只损伤视口范围，不得退化为整帧"
             );
         }
 

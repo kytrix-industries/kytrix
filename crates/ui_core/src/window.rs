@@ -33,6 +33,7 @@ use self::{
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 use crate::paint::color::ColorResolver;
 #[cfg(feature = "test-support")]
+#[cfg(all(test, feature = "test-support"))]
 use crate::paint::instance::InstanceBuffer;
 #[cfg(any(target_os = "linux", test))]
 use crate::render::present_evidence::clamp_presented_at;
@@ -937,25 +938,6 @@ impl Window {
         self.test_frame_sink = Some(sink);
     }
 
-    #[cfg(test)]
-    pub(crate) fn composer_motion(
-        &self,
-    ) -> Option<std::sync::Arc<crate::render::motion::MotionTable>> {
-        self.composer
-            .as_ref()
-            .map(|composer| composer.motion_table())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn composer_scroll_slides(
-        &self,
-    ) -> std::sync::Arc<[crate::render::motion::ScrollSlide]> {
-        self.composer.as_ref().map_or_else(
-            || std::sync::Arc::from([]),
-            |composer| composer.scroll_slides(),
-        )
-    }
-
     pub(crate) fn set_motion(&mut self, table: std::sync::Arc<crate::render::motion::MotionTable>) {
         self.motion_scale = self.scale().factor();
         self.motion = Some(table);
@@ -994,7 +976,7 @@ impl Window {
         frame::pump_motion_frame(self, now);
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(all(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn instance_buffer(&self) -> Option<&InstanceBuffer> {
         paint::instance_buffer(self)
@@ -1008,15 +990,26 @@ impl Window {
     pub(crate) fn pending_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
         self.pending_scene.as_ref()
     }
-    #[cfg(all(windows, test, feature = "test-support"))]
-    #[must_use]
-    pub(crate) fn pending_delta(&self) -> Option<&crate::render::delta::SceneDelta> {
-        self.pending_delta.as_ref()
-    }
 
     #[cfg(test)]
-    pub(crate) fn encoded_geometry(&self) -> &[crate::paint::instance::GeometryDrawGpu] {
-        paint::encoded_geometry(self)
+    pub(crate) fn legacy_full_motion_frame_at(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<(
+        crate::render::delta::FrameHeader,
+        crate::render::frame::FramePayload,
+    )> {
+        let frame = self.composer.as_mut()?.motion_frame(now)?;
+        let scroll = frame.payload.scroll().to_vec();
+        let clip = frame.payload.scroll_clip().to_vec();
+        let mut payload = crate::render::frame::FramePayload::full(
+            self.composer.as_ref()?.buffer(),
+            scroll,
+            clip,
+        );
+        payload.set_palette(frame.payload.palette().cloned());
+        payload.set_layers(frame.payload.layers().cloned());
+        Some((frame.header, payload))
     }
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]

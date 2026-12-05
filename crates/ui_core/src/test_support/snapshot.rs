@@ -1341,15 +1341,18 @@ mod tests {
     }
 
     fn ab_glyph_ops(app: &TestApp) -> (Vec<FrameOp>, Vec<GpuGlyphRun>) {
-        let buffer = app
+        let scene = app
             .app()
             .window(app.window_id())
             .expect("window")
-            .instance_buffer()
-            .expect("inline window must keep its encoded instance buffer");
+            .pending_scene()
+            .cloned()
+            .expect("ab scene must be published");
+        let now = std::time::Instant::now();
+        let expanded = crate::render::compose::expand_at(&scene, now, now).expect("ab expand");
         (
-            buffer.ops().to_vec(),
-            bytemuck::cast_slice(buffer.runs_as_bytes()).to_vec(),
+            expanded.payload.ops().to_vec(),
+            bytemuck::cast_slice(expanded.payload.run_bytes()).to_vec(),
         )
     }
 
@@ -1456,7 +1459,6 @@ mod tests {
         verify_run_headers: bool,
     ) -> Result<SnapshotImage, SnapshotError> {
         let mut app = ab_app(case);
-        let window = app.window_id();
         match scene {
             AbClipScene::Rect => ab_build_text_in_rect_clip(&mut app),
             AbClipScene::Rounded => ab_build_text_in_rounded_clip(&mut app),
@@ -1468,19 +1470,7 @@ mod tests {
         if verify_run_headers {
             ab_assert_run_headers(&app, scene);
         }
-        match scene {
-            AbClipScene::Scroll if verify_run_headers => app.read_pixels(),
-            AbClipScene::Scroll => {
-                let slots = app
-                    .app()
-                    .window(window)
-                    .expect("window")
-                    .scroll_slots()
-                    .to_vec();
-                app.read_pixels_with_painted_scroll(&slots)
-            }
-            AbClipScene::Rect | AbClipScene::Rounded => app.snapshot(case),
-        }
+        app.snapshot(case)
     }
 
     fn pixel_cases() -> Vec<SnapshotCase> {

@@ -2203,8 +2203,12 @@ mod cpu_motion_tests {
     fn motion_table(app: &TestApp) -> Arc<MotionTable> {
         app.app()
             .window(app.window_id())
-            .expect("window")
-            .composer_motion()
+            .and_then(|window| {
+                window
+                    .pending_scene()
+                    .and_then(|scene| scene.motion())
+                    .cloned()
+            })
             .unwrap_or_default()
     }
 
@@ -3013,15 +3017,16 @@ mod cpu_motion_tests {
         for _ in 0..3 {
             tick(&mut app, 16);
         }
-        let composer_empty = app
+        let scene_motion_empty = app
             .app()
             .window(app.window_id())
             .expect("window")
-            .composer_motion()
+            .pending_scene()
+            .and_then(|scene| scene.motion())
             .is_none_or(|table| table.is_empty());
         assert!(
-            composer_empty,
-            "交棒完成后生产 composer 必须清空 motion 表（不依赖下一帧 paint 清表）"
+            scene_motion_empty,
+            "交棒完成后发布 Scene 的 motion 表必须为空（不依赖下一帧 paint 清表）"
         );
         assert_eq!(
             sink.frames(),

@@ -554,8 +554,7 @@ mod tests {
             "headless 帧必须提交（没有渲染器时 `frame_reaches_gpu` 恒真）"
         );
         let view = app.window(window).expect("window");
-        assert!(view.pending_delta.is_none(), "帧末必须释放 SceneDelta");
-        assert!(view.pending_payload.is_none(), "帧末必须释放载荷");
+        assert!(view.pending_scene().is_some(), "提交帧必须发布不可变 Scene");
     }
 
     #[cfg(feature = "test-support")]
@@ -591,10 +590,10 @@ mod tests {
         }
         let _ = app.frame(window).expect("window").expect("full frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            3,
-            "首帧必须全量编码"
+        let first = view.record().expect("record").clone();
+        assert!(
+            first.frame.is_some() && first.stats.painted_chunks > 0,
+            "首帧必须整帧绘制全部内容"
         );
         let _ = app
             .window_mut(window)
@@ -606,10 +605,10 @@ mod tests {
             .expect("window")
             .expect("incremental frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            1,
-            "前置条件：稳态帧是增量（只重编码 1 条 chunk）"
+        let incremental = view.record().expect("record").clone();
+        assert!(
+            !incremental.damage_full && !incremental.damage.is_empty(),
+            "前置条件：稳态帧是增量（只损伤被标脏的一条 chunk）"
         );
         let view = app.window_mut(window).expect("window");
         assert!(
@@ -628,10 +627,6 @@ mod tests {
             record.damage_full,
             "重建后的第一帧必须是 Plan::Full（持久目标也是新的）"
         );
-        assert_eq!(
-            record.stats.encoded_chunks, 3,
-            "重建后的第一帧必须重编码全部 chunk（只发变化 chunk ⇒ 镜像里其余段是 0）"
-        );
         let _ = app
             .window_mut(window)
             .expect("window")
@@ -642,10 +637,10 @@ mod tests {
             .expect("window")
             .expect("incremental frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            1,
-            "整帧重发只发生一次，之后回到增量"
+        let next = view.record().expect("record").clone();
+        assert!(
+            !next.damage_full && !next.damage.is_empty(),
+            "整帧重发只发生一次，之后恢复为局部 damage 的增量帧"
         );
     }
 

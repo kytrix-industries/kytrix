@@ -879,13 +879,6 @@ impl GeometryTable {
         }
         Self { entries }
     }
-
-    #[cfg(test)]
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (GeometryId, Arc<GeometrySnapshot>)> + '_ {
-        self.entries
-            .iter()
-            .map(|(id, snapshot)| (*id, Arc::clone(snapshot)))
-    }
 }
 
 fn note_geometry(

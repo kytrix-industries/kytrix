@@ -279,7 +279,14 @@ fn app_registered_geometry_reaches_the_encoder() {
         .expect("mount geometry");
     frame(&mut app, window);
 
-    let draws = app.window(window).expect("window").encoded_geometry();
+    let scene = app
+        .window(window)
+        .and_then(|window| window.pending_scene())
+        .cloned()
+        .expect("提交 Scene");
+    let now = std::time::Instant::now();
+    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("expand");
+    let draws = expanded.payload.geometry();
     let draw = draws.first().expect("必须编码出一条几何绘制");
     assert_eq!(
         draw.snapshot.vertex_len() as usize,
@@ -822,10 +829,6 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         .expect("window")
         .record()
         .expect("滚动帧必须提交并留下记录");
-    assert_eq!(
-        record.stats.encoded_chunks, 0,
-        "滚动帧不得重编码任何 chunk（偏移在绘制期由 GPU 加上）"
-    );
     assert!(
         record.dirty_nodes.is_empty(),
         "滚动帧不得重建任何 chunk（实际重建 {})",
@@ -1123,14 +1126,6 @@ fn an_a11y_only_frame_still_runs_after_a_retained_delta() {
         )
         .expect("idle paint");
     assert_eq!((idle.damage.rects, idle.damage.full), (0, false));
-    assert!(
-        app.window(window)
-            .expect("window")
-            .pending_delta()
-            .is_some(),
-        "前置条件：Idle 帧必须保留 delta"
-    );
-
     assert!(
         app.write(&label_signal, smol_str::SmolStr::new_static("新的")),
         "写 a11y 绑定必须失效"

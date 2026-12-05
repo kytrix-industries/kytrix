@@ -378,13 +378,14 @@ mod cpu_scroll_motion_tests {
         let handoff = begin_handoff(&mut app, container, 120.0);
         assert!(app.app().needs_continuous_frames());
         tick(&mut app, 16);
+        let slides_published = app
+            .app()
+            .window(app.window_id())
+            .and_then(|window| window.pending_scene())
+            .is_some_and(|scene| !scene.scroll_slides().is_empty());
         assert!(
-            !app.app()
-                .window(app.window_id())
-                .expect("window")
-                .composer_scroll_slides()
-                .is_empty(),
-            "交棒后的首帧必须把 CPU 滑轨快照交给合成器"
+            slides_published,
+            "交棒后的首帧必须把 CPU 滑轨快照发布进 Scene"
         );
         for _ in 0..2 {
             tick(&mut app, 16);

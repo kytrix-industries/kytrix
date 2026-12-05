@@ -567,13 +567,8 @@ fn images_on_layers_without_an_established_array_are_not_drawn() {
         .set_image_drawable_layers(1);
     app.window_mut(window).expect("窗口存在").request_repaint();
     let _ = app.frame(window).expect("帧").expect("首帧不报错");
-    let buffer = app
-        .window(window)
-        .expect("窗口存在")
-        .instance_buffer()
-        .expect("inline 合成器");
     assert_eq!(
-        buffer.image_layers(),
+        image_layers_in_expanded_payload(&app, window),
         vec![0],
         "层 1 还没有建立 ⇒ 它的 Image 图元不得产生实例；层 0 照画"
     );
@@ -583,16 +578,39 @@ fn images_on_layers_without_an_established_array_are_not_drawn() {
         .set_image_drawable_layers(2);
     app.window_mut(window).expect("窗口存在").request_repaint();
     let _ = app.frame(window).expect("帧").expect("次帧不报错");
-    let buffer = app
-        .window(window)
-        .expect("窗口存在")
-        .instance_buffer()
-        .expect("inline 合成器");
     assert_eq!(
-        buffer.image_layers(),
+        image_layers_in_expanded_payload(&app, window),
         vec![0, 1],
         "数组建立之后两层的图元都必须上屏"
     );
+}
+
+fn image_layers_in_expanded_payload(
+    app: &crate::app::App,
+    window: crate::window::WindowId,
+) -> Vec<u16> {
+    let scene = app
+        .window(window)
+        .expect("窗口存在")
+        .pending_scene()
+        .cloned()
+        .expect("提交 Scene");
+    let now = std::time::Instant::now();
+    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("expand");
+    let mut layers: Vec<u16> = Vec::new();
+    for instance in expanded.payload.instance_primitives() {
+        if crate::paint::instance::encoded_kind(instance.params1[2])
+            != crate::paint::instance::KIND_IMAGE as u32
+        {
+            continue;
+        }
+        let layer = crate::paint::instance::encoded_page(instance.params1[2]) as u16;
+        if !layers.contains(&layer) {
+            layers.push(layer);
+        }
+    }
+    layers.sort_unstable();
+    layers
 }
 
 #[cfg(windows)]

@@ -775,10 +775,10 @@ mod tests {
             .expect("window")
             .expect("incremental frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            1,
-            "前置条件：稳态帧必须是增量帧"
+        let incremental = view.record().expect("record").clone();
+        assert!(
+            !incremental.damage_full && !incremental.damage.is_empty(),
+            "前置条件：稳态帧必须是局部 damage 的增量帧"
         );
 
         request_full_republish_after_recovery(app.window_mut(window).expect("window"));
@@ -798,10 +798,6 @@ mod tests {
         assert!(
             record.damage_full,
             "恢复后第一帧必须是 Plan::Full（新 persist 是空的）"
-        );
-        assert_eq!(
-            record.stats.encoded_chunks, 3,
-            "恢复后必须重编码全部 chunk（新 GPU 侧实例镜像是空的）"
         );
     }
 }

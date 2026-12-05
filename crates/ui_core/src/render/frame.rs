@@ -324,24 +324,16 @@ impl FramePayload {
         self.chunks.first().map_or(&[], |chunk| &chunk.bytes)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn instance_primitives(&self) -> &[crate::paint::instance::GpuPrimitive] {
+        self.chunks
+            .first()
+            .map_or(&[], |chunk| bytemuck::cast_slice(&chunk.bytes))
+    }
+
     #[cfg(test)]
     pub(crate) fn run_bytes(&self) -> &[u8] {
         self.run_chunks.first().map_or(&[], |chunk| &chunk.bytes)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn quad_bytes(&self) -> &[u8] {
-        self.quad_chunks.first().map_or(&[], |chunk| &chunk.bytes)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn uploaded_bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .chain(&self.run_chunks)
-            .chain(&self.quad_chunks)
-            .map(|chunk| chunk.bytes.len())
-            .sum::<usize>()
     }
 
     pub(crate) fn empty() -> Self {
@@ -369,7 +361,7 @@ impl FramePayload {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(test)]
+#[cfg(all(test, feature = "perf-probe"))]
 pub(crate) struct ExpandStats {
     pub encoded_chunks: usize,
     pub encoded_geometry_chunks: usize,
@@ -386,14 +378,6 @@ pub(crate) struct ExpandedFrame {
     pub payload: FramePayload,
     pub plan: Plan,
     pub content_epoch: u32,
-    #[cfg(test)]
-    pub motion: Option<Arc<crate::render::motion::MotionTable>>,
-    #[cfg(test)]
-    pub scroll_slides: Arc<[crate::render::motion::ScrollSlide]>,
-    #[cfg(test)]
-    pub evaluated_at: Instant,
-    #[cfg(test)]
-    pub stats: ExpandStats,
 }
 
 fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>, count: u32) {

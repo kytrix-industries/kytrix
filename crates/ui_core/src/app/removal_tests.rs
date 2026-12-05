@@ -1279,7 +1279,6 @@ fn inserting_a_shadowed_subtree_paints_incrementally() {
 
     let record = latest_record(&app, window);
     assert!(!record.damage_full, "插入子树不得整帧");
-    assert_eq!(record.delta.removed, 0, "插入帧不得报告移除");
     assert!(
         record.dirty_nodes.contains(&panel),
         "新子树必须重建 chunk：{:?}",
@@ -1338,12 +1337,16 @@ fn removing_a_painted_subtree_stays_incremental_and_reports_delta_removed() {
     frame_once(&mut app, window);
     let extent = painted_extent(&app, window, panel);
 
+    let order_before = scene_order_len(&app, window);
     app.remove_node(window, panel).expect("remove panel");
     frame_once(&mut app, window);
+    let order_after = scene_order_len(&app, window);
     let record = latest_record(&app, window);
     assert!(!record.damage_full, "删除子树不得整帧");
-    assert_eq!(record.delta.removed, 1, "删除帧必须报告一条 chunk 释放");
-    assert!(!record.delta.full, "删除帧的 delta 不得退化为 full");
+    assert!(
+        order_after < order_before,
+        "删除子树必须释放 Scene 绘制序成员（{order_before} -> {order_after}）"
+    );
     assert_damage_covers_extent(&app, window, &record.damage, extent, "被删面板旧");
 
     app.window_mut(window)
@@ -1354,11 +1357,6 @@ fn removing_a_painted_subtree_stays_incremental_and_reports_delta_removed() {
     frame_once(&mut app, window);
     let reuse = latest_record(&app, window);
     assert!(!reuse.damage_full, "删除后的局部改动不得整帧");
-    assert!(
-        reuse.stats.reused_segments > 0,
-        "删除之后未变化 chunk 的实例段必须继续复用：{:?}",
-        reuse.stats
-    );
 }
 
 #[test]
@@ -1598,7 +1596,6 @@ fn adding_and_removing_scrolled_content_stays_incremental() {
         full_frames,
         "滚动容器内删除不得触发全量遍历"
     );
-    assert_eq!(removed.delta.removed, 1, "删除行必须报告 chunk 释放");
     assert_damage_covers_extent(&app, window, &removed.damage, extent, "滚动容器内旧行");
 }
 
@@ -1650,7 +1647,6 @@ fn removing_a_scrolled_container_child_damages_its_screen_position() {
     frame_once(&mut app, window);
     let removed = latest_record(&app, window);
     assert!(!removed.damage_full, "删除滚动容器直接子节点不得整帧");
-    assert_eq!(removed.delta.removed, 1, "删除行必须报告 chunk 释放");
     assert_damage_covers_extent(
         &app,
         window,
@@ -1658,6 +1654,12 @@ fn removing_a_scrolled_container_child_damages_its_screen_position() {
         screen_extent,
         "滚动容器直接子节点的屏幕位置",
     );
+}
+
+fn scene_order_len(app: &App, window: WindowId) -> usize {
+    app.window(window)
+        .and_then(|window| window.pending_scene())
+        .map_or(0, |scene| scene.order().len())
 }
 
 fn assert_scroll_table(
@@ -1737,7 +1739,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let scrolled = latest_record(&app, window);
     assert!(!scrolled.damage_full, "虚拟列表滚动不得整帧");
-    assert_eq!(scrolled.delta.scroll, 1, "滚动帧必须携带槽位增量");
     assert_scroll_table(
         &app,
         window,
@@ -1750,10 +1751,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let grown = latest_record(&app, window);
     assert!(!grown.damage_full, "虚拟列表增行不得整帧");
-    assert_eq!(
-        grown.delta.scroll, 0,
-        "增行不得发布滚动表增量（否则说明槽位被错误重映射）"
-    );
     assert_scroll_table(
         &app,
         window,
@@ -1766,7 +1763,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let shrunk = latest_record(&app, window);
     assert!(!shrunk.damage_full, "虚拟列表减行不得整帧");
-    assert_eq!(shrunk.delta.scroll, 0, "减行不得发布滚动表增量");
     assert_scroll_table(
         &app,
         window,
@@ -1785,7 +1781,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let opened = latest_record(&app, window);
     assert!(!opened.damage_full, "虚拟列表存在时打开 popup 不得整帧");
-    assert_eq!(opened.delta.scroll, 0, "popup 开启不得改变滚动槽位表");
     assert_scroll_table(
         &app,
         window,
@@ -1797,7 +1792,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let closed = latest_record(&app, window);
     assert!(!closed.damage_full, "虚拟列表存在时关闭 popup 不得整帧");
-    assert_eq!(closed.delta.scroll, 0, "popup 关闭不得改变滚动槽位表");
     assert_scroll_table(
         &app,
         window,
