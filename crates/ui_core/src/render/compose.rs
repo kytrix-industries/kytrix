@@ -43,6 +43,33 @@ pub(crate) struct ComposeStats {
     pub layer_empty_targets: usize,
 }
 
+fn thumb_pads(
+    thumbs: &[crate::render::delta::ScrollThumbOverlay],
+    scale: crate::math::DevicePixelRatio,
+) -> smallvec::SmallVec<[(u32, [i32; 2]); 4]> {
+    let factor = scale.factor();
+    let mut pads: smallvec::SmallVec<[(u32, [i32; 2]); 4]> = smallvec::SmallVec::new();
+    for overlay in thumbs {
+        let pad = [
+            if overlay.limit[0] > 0.0 {
+                (overlay.travel[0] * factor).ceil() as i32
+            } else {
+                0
+            },
+            if overlay.limit[1] > 0.0 {
+                (overlay.travel[1] * factor).ceil() as i32
+            } else {
+                0
+            },
+        ];
+        if pad[0] <= 0 && pad[1] <= 0 {
+            continue;
+        }
+        pads.push((overlay.translate_slot.saturating_sub(1), pad));
+    }
+    pads
+}
+
 fn merge_overlapping_damage(damage: &mut crate::render::compositor::DamageRects) {
     loop {
         let mut merged = None;
@@ -235,26 +262,7 @@ impl WindowComposer {
     }
 
     fn refresh_thumb_pads(&mut self, scale: crate::math::DevicePixelRatio) -> bool {
-        let factor = scale.factor();
-        let mut pads: smallvec::SmallVec<[(u32, [i32; 2]); 4]> = smallvec::SmallVec::new();
-        for overlay in self.scroll_thumbs.iter() {
-            let pad = [
-                if overlay.limit[0] > 0.0 {
-                    (overlay.travel[0] * factor).ceil() as i32
-                } else {
-                    0
-                },
-                if overlay.limit[1] > 0.0 {
-                    (overlay.travel[1] * factor).ceil() as i32
-                } else {
-                    0
-                },
-            ];
-            if pad[0] <= 0 && pad[1] <= 0 {
-                continue;
-            }
-            pads.push((overlay.translate_slot.saturating_sub(1), pad));
-        }
+        let pads = thumb_pads(&self.scroll_thumbs, scale);
         if pads == self.thumb_pads {
             return false;
         }
@@ -601,6 +609,159 @@ impl WindowComposer {
             stats: self.stats,
         })
     }
+}
+
+#[cfg(test)]
+struct SceneSource<'a> {
+    scene: &'a crate::paint::scene::Scene,
+}
+
+#[cfg(test)]
+impl crate::paint::instance::ChunkSource for SceneSource<'_> {
+    fn chunk_state(
+        &self,
+        id: crate::paint::scene::ChunkId,
+    ) -> Option<(u32, &[crate::paint::primitive::Primitive])> {
+        let chunk = self.scene.chunk(id)?;
+        Some((0, chunk.payload.as_ref()))
+    }
+
+    fn order(&self) -> &[crate::paint::scene::ChunkId] {
+        self.scene.order()
+    }
+
+    fn chunk_scroll(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        self.scene.chunk(id).map_or(0, |chunk| chunk.scroll)
+    }
+
+    fn chunk_translate(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        self.scene
+            .chunk(id)
+            .map_or(crate::paint::scene::CHUNK_TRANSLATE_NONE, |chunk| {
+                chunk.translate
+            })
+    }
+
+    fn chunk_geometry(
+        &self,
+        id: crate::paint::scene::ChunkId,
+    ) -> Option<(crate::paint::geometry::GeometryId, u32)> {
+        self.scene.chunk(id).and_then(|chunk| chunk.geometry_chunk)
+    }
+
+    fn chunk_effect(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        self.scene
+            .chunk(id)
+            .map_or(crate::paint::scene::CHUNK_EFFECT_NONE, |chunk| chunk.effect)
+    }
+
+    fn chunk_chain(&self, id: crate::paint::scene::ChunkId) -> crate::paint::scene::ChainId {
+        self.scene
+            .chunk(id)
+            .map_or(crate::paint::scene::ChainId::NONE, |chunk| chunk.chain)
+    }
+
+    fn chunk_bake(&self, id: crate::paint::scene::ChunkId) -> crate::math::LogicalPoint {
+        self.scene
+            .chunk(id)
+            .map_or(crate::math::LogicalPoint::ZERO, |chunk| chunk.bake)
+    }
+}
+
+#[cfg(test)]
+fn scene_scroll_deltas(
+    scene: &crate::paint::scene::Scene,
+) -> Vec<crate::render::delta::ScrollDelta> {
+    scene
+        .scroll()
+        .iter()
+        .enumerate()
+        .map(|(slot, entry)| crate::render::delta::ScrollDelta {
+            slot: slot as u32,
+            parent: entry.parent,
+            offset: entry.offset,
+            own_viewport: entry.viewport,
+            clean: true,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn scene_frame_rect(surface: (u32, u32)) -> crate::math::DeviceRect {
+    crate::math::DeviceRect::new(
+        crate::math::dp(0),
+        crate::math::dp(0),
+        crate::math::dp(surface.0 as i32),
+        crate::math::dp(surface.1 as i32),
+    )
+}
+
+#[cfg(test)]
+fn scene_base_plan(scene: &crate::paint::scene::Scene) -> Plan {
+    let damage = scene.damage();
+    crate::render::compositor::plan(
+        crate::render::damage::DamageSummary {
+            full: damage.is_full(),
+            rects: damage.rects().len(),
+        },
+        damage.rects(),
+        scene_frame_rect(scene.meta().surface),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn expand(
+    scene: &crate::paint::scene::Scene,
+    now: std::time::Instant,
+) -> Result<crate::render::frame::ExpandedFrame, EngineError> {
+    let scale = scene.meta().scale;
+    let mut encoder = crate::paint::instance::InstanceEncoder::new();
+    encoder.set_image_layers(scene.image_layers());
+    encoder.set_palette(Some(std::sync::Arc::clone(scene.palette())));
+    encoder.set_translate_pads(&thumb_pads(scene.thumbs(), scale));
+    encoder.encode(
+        &SceneSource { scene },
+        scale,
+        crate::paint::color::ColorResolver,
+        scene.geometries(),
+    )?;
+    let stats = crate::render::frame::ExpandStats {
+        encoded_chunks: encoder.encoded_chunks(),
+        encoded_geometry_chunks: encoder.encoded_geometry_chunks(),
+        instance_count: encoder.buffer().instance_count(),
+        drawn_instances: encoder.buffer().len() as u32,
+        drawn_runs: encoder.buffer().run_len() as u32,
+        drawn_quads: encoder.buffer().quad_len() as u32,
+        clip_entries: encoder.buffer().clips().len(),
+        scroll_slots: scene.scroll().len(),
+        ops: encoder.buffer().ops().len(),
+    };
+    let scroll_deltas = scene_scroll_deltas(scene);
+    let mut scroll_table = ScrollTable::new();
+    scroll_table.apply(&scroll_deltas, scale);
+    let mut scroll_payload = Vec::new();
+    scroll_table.to_payload(scale, &mut scroll_payload);
+    let mut scroll_clip = Vec::new();
+    scroll_table.viewports_to_payload(scale, &mut scroll_clip);
+    let mut payload = FramePayload::full(encoder.buffer(), scroll_payload, scroll_clip);
+    payload.set_palette(Some(std::sync::Arc::clone(scene.palette())));
+    payload.set_layers(Some(std::sync::Arc::from(scene.layers())));
+    payload.set_bounds_reliable(true);
+    let viewports: Vec<_> = scene
+        .scroll()
+        .iter()
+        .filter_map(|entry| scroll_damage(entry.viewport))
+        .collect();
+    let plan = push_scroll_damage(scene_base_plan(scene), &viewports);
+    Ok(crate::render::frame::ExpandedFrame {
+        payload,
+        plan,
+        content_epoch: scene.content_epoch(),
+        motion: scene.motion().cloned(),
+        scroll_slides: std::sync::Arc::from(scene.scroll_slides()),
+        evaluated_at: now,
+        stats,
+    })
 }
 
 #[cfg(test)]
@@ -1799,5 +1960,1129 @@ mod tests {
                 .is_none(),
             "空表不再产动画面"
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod expand_equivalence {
+    use std::{sync::Arc, time::Instant};
+
+    use super::{WindowComposer, expand};
+    use crate::{
+        interaction::ScrollConfig,
+        math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, Transform, px},
+        node::builder::NodeBuilder,
+        paint::{
+            canvas::Canvas,
+            color::{Color, ColorResolver},
+            geometry::{GeometryDesc, GeometryPipeline, IndexType, Topology},
+            instance::GeometryDrawGpu,
+            primitive::GeometryDraw,
+            scene::Scene,
+            style::{Clip, PaintSpec, Style, StylePatch},
+            style_builder::StyleBuilder,
+        },
+        popup::{Anchor, PlacementSpec, PopupAnimation, PopupSpec},
+        render::{
+            chain::{PaletteDelta, PaletteUpdate},
+            compositor::Plan,
+            delta::{ChunkDelta, FrameHeader, SceneDelta},
+            frame::{ExpandedFrame, FramePayload},
+        },
+        test_support::app::TestApp,
+    };
+
+    fn white() -> PaintSpec {
+        PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        }
+    }
+
+    fn tile(rect: LogicalRect, color: Color) -> NodeBuilder {
+        NodeBuilder::boxed().layout_override(rect).paint(PaintSpec {
+            background: color,
+            ..PaintSpec::default()
+        })
+    }
+
+    fn clipped_style(bounds: LogicalRect) -> Style {
+        let mut style = StyleBuilder::new()
+            .absolute()
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .size(bounds.size.width, bounds.size.height)
+            .build();
+        style.clip = Clip::Bounds;
+        style
+    }
+
+    fn reference_header(scene: &Scene, plan: Plan) -> FrameHeader {
+        let meta = scene.meta();
+        FrameHeader {
+            index: meta.index,
+            plan,
+            surface: meta.surface,
+            scale: meta.scale,
+            #[cfg(target_os = "linux")]
+            surface_local: LogicalSize::new(
+                px(meta.surface.0 as f32 / meta.scale.factor()),
+                px(meta.surface.1 as f32 / meta.scale.factor()),
+            ),
+            #[cfg(target_os = "linux")]
+            buffer_scale: 1,
+            published_at: meta.published_at,
+        }
+    }
+
+    fn reference_delta(scene: &Scene) -> SceneDelta {
+        let mut delta = SceneDelta::empty(reference_header(scene, super::scene_base_plan(scene)));
+        delta.full = true;
+        delta.order = Some(Arc::from(scene.order()));
+        delta.chunks = scene
+            .order()
+            .iter()
+            .filter_map(|id| {
+                let chunk = scene.chunk(*id)?;
+                Some(ChunkDelta {
+                    chunk: *id,
+                    version: 0,
+                    scroll: chunk.scroll,
+                    translate: chunk.translate,
+                    chain: chunk.chain,
+                    effect: chunk.effect,
+                    geometry_chunk: chunk.geometry_chunk,
+                    primitives: Arc::clone(&chunk.payload),
+                })
+            })
+            .collect();
+        delta.scroll = super::scene_scroll_deltas(scene);
+        delta.palette = Some(PaletteUpdate {
+            values: Arc::clone(scene.palette()),
+            delta: PaletteDelta::snapshot(scene.palette().epoch(), scene.palette()),
+        });
+        delta.layers = Some(Arc::from(scene.layers()));
+        delta.motion = scene.motion().cloned();
+        if !scene.scroll_slides().is_empty() {
+            delta.scroll_slides = Some(Arc::from(scene.scroll_slides()));
+        }
+        if !scene.thumbs().is_empty() {
+            delta.scroll_thumbs = Some(Arc::from(scene.thumbs()));
+        }
+        delta.geometries = scene.geometries().entries().collect();
+        delta.image_layers = scene.image_layers();
+        delta
+    }
+
+    fn compose_reference(scene: &Scene) -> crate::render::compose::ComposedFrame {
+        let delta = reference_delta(scene);
+        let mut composer = WindowComposer::new();
+        composer
+            .compose(&delta, ColorResolver)
+            .expect("参考 composer 必须成功")
+    }
+
+    fn clip_bytes(entries: &[crate::paint::instance::GpuClipEntry]) -> &[u8] {
+        bytemuck::cast_slice(entries)
+    }
+
+    fn geometry_draws_equal(reference: &[GeometryDrawGpu], expanded: &[GeometryDrawGpu]) {
+        assert_eq!(reference.len(), expanded.len(), "geometry draw 数量");
+        for (reference, expanded) in reference.iter().zip(expanded) {
+            assert_eq!(reference.id, expanded.id);
+            assert_eq!(reference.range, expanded.range);
+            assert_eq!(reference.transform, expanded.transform);
+            assert_eq!(reference.color, expanded.color);
+            assert!(
+                Arc::ptr_eq(&reference.snapshot, &expanded.snapshot),
+                "geometry snapshot 必须复用同一 Arc"
+            );
+        }
+    }
+
+    fn assert_payloads_equal(reference: &FramePayload, expanded: &FramePayload) {
+        assert_eq!(
+            reference.instance_count(),
+            expanded.instance_count(),
+            "instance_count"
+        );
+        assert_eq!(reference.run_count(), expanded.run_count(), "run_count");
+        assert_eq!(reference.quad_count(), expanded.quad_count(), "quad_count");
+        assert_eq!(
+            reference.drawn_instances(),
+            expanded.drawn_instances(),
+            "drawn_instances"
+        );
+        assert_eq!(reference.drawn_runs(), expanded.drawn_runs(), "drawn_runs");
+        assert_eq!(
+            reference.drawn_quads(),
+            expanded.drawn_quads(),
+            "drawn_quads"
+        );
+        assert_eq!(
+            reference.instance_bytes(),
+            expanded.instance_bytes(),
+            "实例字节必须逐字节一致"
+        );
+        assert_eq!(
+            reference.run_bytes(),
+            expanded.run_bytes(),
+            "glyph run 字节必须逐字节一致"
+        );
+        assert_eq!(
+            reference.quad_bytes(),
+            expanded.quad_bytes(),
+            "glyph quad 字节必须逐字节一致"
+        );
+        assert_eq!(reference.ops(), expanded.ops(), "ops 顺序流");
+        assert_eq!(
+            clip_bytes(reference.clips()),
+            clip_bytes(expanded.clips()),
+            "clip 表（含父链/rect/圆角）"
+        );
+        geometry_draws_equal(reference.geometry(), expanded.geometry());
+        assert_eq!(reference.scroll(), expanded.scroll(), "scroll 偏移 payload");
+        assert_eq!(
+            reference.scroll_clip(),
+            expanded.scroll_clip(),
+            "scroll 裁剪 payload"
+        );
+        let (Some(reference_palette), Some(expanded_palette)) =
+            (reference.palette(), expanded.palette())
+        else {
+            panic!("full 帧必须携带 palette");
+        };
+        assert!(
+            Arc::ptr_eq(reference_palette, expanded_palette),
+            "palette 必须复用 Scene 的同一 Arc"
+        );
+        assert_eq!(
+            reference.layers().map(|layers| layers.as_ref()),
+            expanded.layers().map(|layers| layers.as_ref()),
+            "layer 表"
+        );
+        assert_eq!(
+            reference.bounds_reliable(),
+            expanded.bounds_reliable(),
+            "bounds_reliable"
+        );
+    }
+
+    fn clipped_chunks_with_bake(scene: &Scene) -> usize {
+        scene
+            .order()
+            .iter()
+            .filter_map(|id| scene.chunk(*id))
+            .filter(|chunk| {
+                scene
+                    .palette()
+                    .chain(chunk.chain)
+                    .is_some_and(|chain| !chain.clip.is_none())
+                    && chunk.bake != LogicalPoint::ZERO
+            })
+            .count()
+    }
+
+    fn assert_reference_is_valid(scene: &Scene) {
+        assert!(
+            !scene.order().is_empty(),
+            "等价性场景必须至少产生一条 chunk"
+        );
+        assert_eq!(
+            clipped_chunks_with_bake(scene),
+            0,
+            "带 clip 的 chunk 必须 bake=0：旧 composer 的 delta 无 bake（B5），\
+             bake 场景由 expand_keeps_bake_in_the_clip_chain 单独锁定"
+        );
+    }
+
+    fn assert_expand_matches_reference(app: &TestApp) {
+        let window = app
+            .app()
+            .window(app.window_id())
+            .expect("TestApp 的窗口必须存在");
+        let scene = window.pending_scene().expect("paint 帧必须构建 Scene");
+        assert_reference_is_valid(scene);
+        assert!(
+            scene.motion().is_none_or(|motion| motion.is_empty())
+                && scene.scroll_slides().is_empty(),
+            "等价性参考假设动画静止：motion/slide 求值 patch 属 M1-06b（B6b-2 之后），\
+             本批 expand 只把 motion/slides 原样携带给渲染线程"
+        );
+        let expanded = expand(scene, Instant::now()).expect("expand");
+        let reference = compose_reference(scene);
+        assert_eq!(expanded.plan, reference.plan, "plan");
+        assert_eq!(
+            expanded.content_epoch,
+            scene.content_epoch(),
+            "content_epoch"
+        );
+        assert!(
+            expanded.evaluated_at <= Instant::now(),
+            "evaluated_at 必须是本次展开的采样时刻"
+        );
+        assert_eq!(
+            expanded.stats.encoded_chunks,
+            scene.order().len(),
+            "无状态展开必须全量重编码所有 chunk"
+        );
+        assert_eq!(
+            expanded.stats.instance_count,
+            expanded.payload.instance_count()
+        );
+        assert_eq!(
+            expanded.stats.drawn_instances,
+            expanded.payload.drawn_instances()
+        );
+        assert_eq!(expanded.stats.drawn_runs, expanded.payload.drawn_runs());
+        assert_eq!(expanded.stats.drawn_quads, expanded.payload.drawn_quads());
+        assert_eq!(expanded.stats.clip_entries, expanded.payload.clips().len());
+        assert_eq!(expanded.stats.ops, expanded.payload.ops().len());
+        assert_eq!(expanded.stats.scroll_slots, scene.scroll().len());
+        assert_eq!(
+            expanded.scroll_slides.as_ref(),
+            scene.scroll_slides(),
+            "scroll_slides 必须原样携带"
+        );
+        assert_eq!(
+            expanded.motion.is_some(),
+            scene.motion().is_some(),
+            "motion 必须原样携带"
+        );
+        assert_payloads_equal(&reference.payload, &expanded.payload);
+    }
+
+    #[test]
+    fn expanded_frame_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ExpandedFrame>();
+        assert_send_sync::<std::sync::Arc<ExpandedFrame>>();
+    }
+
+    #[test]
+    fn expand_matches_the_inline_composer_for_static_cjk_and_dpr_variants() {
+        for factor in [1.0f32, 1.25, 2.0] {
+            let dpr = DevicePixelRatio::new(factor).expect("合法 DPR");
+            let mut app = TestApp::with_scale(dpr);
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                for index in 0..4u32 {
+                    tile(
+                        LogicalRect::new(px(index as f32 * 40.0), px(10.0), px(36.0), px(24.0)),
+                        Color::WHITE,
+                    )
+                    .build(tree, root)
+                    .expect("静态 tile");
+                }
+                NodeBuilder::text(
+                    smol_str::SmolStr::new_static("中文测试 ABC"),
+                    crate::text::TextStylePatch::new(px(14.0)),
+                )
+                .layout_override(LogicalRect::new(px(0.0), px(60.0), px(240.0), px(24.0)))
+                .build(tree, root)
+                .expect("CJK 文本");
+            }
+            app.drain().expect("首帧");
+            assert_expand_matches_reference(&app);
+
+            {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                let target = tree.child_at(root, 0).expect("第一个 tile");
+                tree.set_style_patch_for_test(
+                    target,
+                    StylePatch {
+                        background: Some(Color::from_rgba8([200, 10, 10, 255])),
+                        ..StylePatch::default()
+                    },
+                );
+                tree.mark_paint(target);
+            }
+            app.drain().expect("增量帧");
+            assert_expand_matches_reference(&app);
+        }
+    }
+
+    #[test]
+    fn expand_matches_the_inline_composer_across_a_thirty_frame_sequence() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let color = app.app_mut().signal(Color::WHITE);
+        let text = app.app_mut().signal(0u32);
+        let (target, container) = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let mut target = root;
+            for index in 0..6u32 {
+                let node = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(
+                        px(index as f32 * 40.0),
+                        px(8.0),
+                        px(36.0),
+                        px(24.0),
+                    ))
+                    .paint(white())
+                    .bind_style(move |cx| StylePatch {
+                        background: Some(*cx.read(&color)),
+                        ..StylePatch::default()
+                    })
+                    .build(tree, root)
+                    .expect("信号 tile");
+                if index == 0 {
+                    target = node;
+                }
+            }
+            NodeBuilder::text(
+                smol_str::SmolStr::new_static("v0"),
+                crate::text::TextStylePatch::new(px(13.0)),
+            )
+            .layout_override(LogicalRect::new(px(0.0), px(40.0), px(160.0), px(20.0)))
+            .bind_text(move |cx| smol_str::SmolStr::new(format!("v{}", *cx.read(&text))))
+            .build(tree, root)
+            .expect("信号文本");
+            let mut style = StyleBuilder::new()
+                .absolute()
+                .left(px(0.0))
+                .top(px(80.0))
+                .size(px(240.0), px(100.0))
+                .build();
+            style.clip = Clip::Bounds;
+            let container = NodeBuilder::boxed()
+                .style(style)
+                .paint(white())
+                .build(tree, root)
+                .expect("滚动容器");
+            for row in 0..8u32 {
+                tile(
+                    LogicalRect::new(px(0.0), px(row as f32 * 18.0), px(220.0), px(16.0)),
+                    Color::WHITE,
+                )
+                .build(tree, container)
+                .expect("滚动行");
+            }
+            (target, container)
+        };
+        let scroll = app
+            .app_mut()
+            .make_scroll(window, container, ScrollConfig::default())
+            .expect("滚动");
+        app.app_mut()
+            .set_scroll_content(&scroll, LogicalSize::new(px(220.0), px(200.0)))
+            .expect("滚动内容");
+        app.drain().expect("首帧");
+        assert_expand_matches_reference(&app);
+
+        for step in 0..30u32 {
+            match step % 6 {
+                0 => {
+                    app.app_mut().write(
+                        &color,
+                        Color::from_rgba8([0x20 + step as u8, 0x40, 0x80, 0xFF]),
+                    );
+                }
+                1 => {
+                    app.app_mut().write(&text, step);
+                }
+                2 => {
+                    app.app_mut()
+                        .scroll_to(
+                            &scroll,
+                            LogicalPoint::new(px(0.0), px((step as f32 * 13.0) % 120.0)),
+                        )
+                        .expect("滚动");
+                }
+                3 => {
+                    app.app_mut()
+                        .request_node_repaint(window, target)
+                        .expect("节点级重绘");
+                }
+                4 => {
+                    let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                    tree.set_style_patch_for_test(
+                        target,
+                        StylePatch {
+                            opacity: Some(0.35 + (step as f32) * 0.01),
+                            ..StylePatch::default()
+                        },
+                    );
+                    tree.mark_paint(target);
+                }
+                _ => {}
+            }
+            app.drain().expect("增量帧");
+            if app.frame_record().rendered {
+                assert_expand_matches_reference(&app);
+            }
+        }
+    }
+
+    #[test]
+    fn expand_matches_the_inline_composer_for_nested_clips_and_canvas_geometry() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let geometry_id = {
+            let vertices = [0.0f32, 0.0, 0.0, 60.0, 0.0, 0.0, 0.0, 40.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<u8>>();
+            app.app_mut()
+                .geometry_mut()
+                .insert(GeometryDesc {
+                    vertex_bytes: bytes::Bytes::from(vertices),
+                    index_bytes: bytes::Bytes::from(vec![0u8, 0, 1, 0, 2, 0]),
+                    vertex_stride: 12,
+                    index_type: IndexType::U16,
+                    topology: Topology::TriangleList,
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(60.0), px(40.0)),
+                    pipeline: GeometryPipeline::Ui,
+                })
+                .expect("注册 geometry")
+        };
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let outer = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(320.0),
+                    px(220.0),
+                )))
+                .paint(white())
+                .build(tree, root)
+                .expect("外层裁剪");
+            let inner = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(24.0),
+                    px(24.0),
+                    px(220.0),
+                    px(140.0),
+                )))
+                .paint(white())
+                .build(tree, outer)
+                .expect("内层裁剪");
+            for index in 0..4u32 {
+                tile(
+                    LogicalRect::new(px(8.0), px(index as f32 * 30.0), px(180.0), px(24.0)),
+                    Color::WHITE,
+                )
+                .build(tree, inner)
+                .expect("裁剪内容");
+            }
+            let mut canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(40.0)));
+            canvas.push_geometry(GeometryDraw::full(
+                geometry_id,
+                Transform::IDENTITY,
+                Color::WHITE,
+            ));
+            NodeBuilder::canvas(canvas)
+                .layout_override(LogicalRect::new(px(120.0), px(150.0), px(60.0), px(40.0)))
+                .build(tree, inner)
+                .expect("geometry 画布");
+        }
+        app.drain().expect("首帧");
+        assert_expand_matches_reference(&app);
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let outer = tree.child_at(root, 0).expect("外层裁剪");
+            let inner = tree.child_at(outer, 0).expect("内层裁剪");
+            tree.set_style_patch_for_test(
+                inner,
+                StylePatch {
+                    background: Some(Color::from_rgba8([30, 120, 220, 255])),
+                    ..StylePatch::default()
+                },
+            );
+            tree.mark_paint(inner);
+        }
+        app.drain().expect("增量帧");
+        assert_expand_matches_reference(&app);
+    }
+
+    #[test]
+    fn expand_matches_the_inline_composer_for_a_popup() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let anchor = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tile(
+                LogicalRect::new(px(420.0), px(24.0), px(80.0), px(24.0)),
+                Color::WHITE,
+            )
+            .build(tree, root)
+            .expect("popup 锚点")
+        };
+        let mut spec = PopupSpec::new(Anchor::Node { node: anchor }, PlacementSpec::default());
+        spec.animation = PopupAnimation::None;
+        app.app_mut()
+            .open_popup(
+                window,
+                spec,
+                |app, window, content| {
+                    let tree = app.window_mut(window).expect("窗口").tree_mut();
+                    tile(
+                        LogicalRect::new(px(4.0), px(6.0), px(160.0), px(70.0)),
+                        Color::WHITE,
+                    )
+                    .build(tree, content)?;
+                    NodeBuilder::text(
+                        smol_str::SmolStr::new_static("popup"),
+                        crate::text::TextStylePatch::new(px(12.0)),
+                    )
+                    .layout_override(LogicalRect::new(px(8.0), px(40.0), px(120.0), px(20.0)))
+                    .build(tree, content)?;
+                    Ok(())
+                },
+                None,
+            )
+            .expect("打开 popup");
+        for _ in 0..3 {
+            app.drain().expect("popup 帧");
+            if app.frame_record().rendered {
+                assert_expand_matches_reference(&app);
+            }
+        }
+    }
+
+    fn expected_rect_for_chunk(
+        chunk: &crate::paint::scene::ChunkSnapshot,
+        scene: &Scene,
+    ) -> Option<[f32; 4]> {
+        let chain = scene.palette().chain(chunk.chain)?;
+        let mut cursor = chain.clip;
+        if cursor.is_none() {
+            return None;
+        }
+        let mut rect: Option<LogicalRect> = None;
+        let mut depth = 0u8;
+        while !cursor.is_none() && depth < crate::render::chain::MAX_CHAIN_DEPTH {
+            let node = scene.palette().clip_node(cursor)?;
+            if node.corner_radius.iter().any(|radius| *radius != 0.0) {
+                return None;
+            }
+            rect = Some(match rect {
+                None => node.rect,
+                Some(existing) => existing.intersect(node.rect),
+            });
+            cursor = node.parent;
+            depth += 1;
+        }
+        let rect = rect?.translate(LogicalPoint::new(
+            px(-chunk.bake.x.value()),
+            px(-chunk.bake.y.value()),
+        ));
+        let device = scene.meta().scale.to_covering_device_rect(rect);
+        Some([
+            device.x0.value() as f32,
+            device.y0.value() as f32,
+            device.width().value() as f32,
+            device.height().value() as f32,
+        ])
+    }
+
+    fn has_clip_rect(expanded: &ExpandedFrame, rect: [f32; 4]) -> bool {
+        expanded
+            .payload
+            .clips()
+            .iter()
+            .any(|entry| entry.rect == rect)
+    }
+
+    #[test]
+    fn expand_keeps_bake_in_the_clip_chain() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let (outer, inner) = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let outer = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(300.0),
+                    px(160.0),
+                )))
+                .paint(white())
+                .build(tree, root)
+                .expect("外滚动容器");
+            for row in 0..10u32 {
+                tile(
+                    LogicalRect::new(px(0.0), px(row as f32 * 24.0), px(280.0), px(20.0)),
+                    Color::WHITE,
+                )
+                .build(tree, outer)
+                .expect("外滚动行");
+            }
+            let inner = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(8.0),
+                    px(8.0),
+                    px(240.0),
+                    px(120.0),
+                )))
+                .paint(white())
+                .build(tree, outer)
+                .expect("内滚动容器");
+            for row in 0..8u32 {
+                tile(
+                    LogicalRect::new(px(0.0), px(row as f32 * 22.0), px(220.0), px(18.0)),
+                    Color::WHITE,
+                )
+                .build(tree, inner)
+                .expect("内滚动行");
+            }
+            let clip = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(10.0),
+                    px(40.0),
+                    px(180.0),
+                    px(80.0),
+                )))
+                .paint(white())
+                .build(tree, inner)
+                .expect("裁剪容器");
+            for index in 0..3u32 {
+                tile(
+                    LogicalRect::new(px(4.0), px(index as f32 * 24.0), px(160.0), px(20.0)),
+                    Color::WHITE,
+                )
+                .build(tree, clip)
+                .expect("裁剪内容");
+            }
+            (outer, inner)
+        };
+        let outer_scroll = app
+            .app_mut()
+            .make_scroll(window, outer, ScrollConfig::default())
+            .expect("外滚动");
+        app.app_mut()
+            .set_scroll_content(&outer_scroll, LogicalSize::new(px(280.0), px(400.0)))
+            .expect("外滚动内容");
+        let inner_scroll = app
+            .app_mut()
+            .make_scroll(window, inner, ScrollConfig::default())
+            .expect("内滚动");
+        app.app_mut()
+            .set_scroll_content(&inner_scroll, LogicalSize::new(px(220.0), px(320.0)))
+            .expect("内滚动内容");
+        app.drain().expect("首帧");
+        app.app_mut()
+            .scroll_to(&outer_scroll, LogicalPoint::new(px(0.0), px(48.0)))
+            .expect("外滚动");
+        app.drain().expect("外滚动帧");
+        app.app_mut()
+            .scroll_to(&inner_scroll, LogicalPoint::new(px(0.0), px(24.0)))
+            .expect("内滚动");
+        app.drain().expect("内滚动帧");
+
+        let window_ref = app.app().window(window).expect("窗口");
+        let scene = window_ref.pending_scene().expect("Scene");
+        let baked_id = scene
+            .order()
+            .iter()
+            .copied()
+            .find(|id| {
+                let chunk = scene.chunk(*id).expect("order 中的 chunk 必须存活");
+                scene
+                    .palette()
+                    .chain(chunk.chain)
+                    .is_some_and(|chain| !chain.clip.is_none())
+                    && chunk.bake != LogicalPoint::ZERO
+            })
+            .expect("场景必须包含 bake 非零且带 clip 的 chunk（B5 覆盖面）");
+        let baked_clip = scene.chunk(baked_id).expect("chunk");
+        let expected = expected_rect_for_chunk(baked_clip, scene).expect("矩形 clip 链");
+        let zero_baked_scene = scene.with_zero_bake_for_test();
+        let expected_zero = expected_rect_for_chunk(
+            zero_baked_scene.chunk(baked_id).expect("chunk"),
+            &zero_baked_scene,
+        )
+        .expect("矩形 clip 链");
+        assert_ne!(
+            expected, expected_zero,
+            "bake 非零 chunk 的 clip rect 必须与 bake=0 时不同（否则场景没有覆盖 B5）"
+        );
+        let expanded = expand(scene, Instant::now()).expect("expand bake");
+        let expanded_zero = expand(&zero_baked_scene, Instant::now()).expect("expand 无 bake");
+        assert!(
+            has_clip_rect(&expanded, expected),
+            "bake 必须参与 clip 链：期望 clip rect {expected:?}，实际 {:?}",
+            expanded
+                .payload
+                .clips()
+                .iter()
+                .map(|entry| entry.rect)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            has_clip_rect(&expanded_zero, expected_zero),
+            "bake=0 场景的 clip rect 必须等于无 bake 期望 {expected_zero:?}"
+        );
+        assert_ne!(
+            clip_bytes(expanded.payload.clips()),
+            clip_bytes(expanded_zero.payload.clips()),
+            "bake=0 与 bake≠0 的 clip 表必须不同（旧 delta 丢 bake 会退化为相同）"
+        );
+        assert_ne!(
+            expected, expected_zero,
+            "bake 必须把 clip rect 平移出可观测差异"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "perf-probe", feature = "test-support"))]
+mod expand_perf {
+    use std::{sync::Arc, time::Instant};
+
+    use serde_json::json;
+
+    use super::expand;
+    use crate::{
+        interaction::ScrollConfig,
+        math::{
+            DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Transform, dp, px,
+        },
+        node::builder::NodeBuilder,
+        paint::{
+            canvas::Canvas,
+            color::Color,
+            geometry::{GeometryDesc, GeometryPipeline, IndexType, Topology},
+            geometry_store::GeometryStore,
+            primitive::{GeometryDraw, Primitive, Quad, QuadPaint},
+            scene::{ChunkId, ChunkStore, DamagePlan, Scene, SceneBuilder, SceneMeta},
+            style::{Clip, PaintSpec, Style},
+            style_builder::StyleBuilder,
+        },
+        render::{chain::Palettes, delta::ScrollSlotPaint, frame::ExpandStats},
+        test_support::app::TestApp,
+        window::{FrameIndex, WindowId},
+    };
+
+    const SAMPLES: usize = 300;
+    const WARMUP: usize = 20;
+    const RUNS: usize = 3;
+    const QUADS: usize = 2000;
+
+    fn white() -> PaintSpec {
+        PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        }
+    }
+
+    fn tile(rect: LogicalRect) -> NodeBuilder {
+        NodeBuilder::boxed().layout_override(rect).paint(white())
+    }
+
+    fn clipped_style(bounds: LogicalRect) -> Style {
+        let mut style = StyleBuilder::new()
+            .absolute()
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .size(bounds.size.width, bounds.size.height)
+            .build();
+        style.clip = Clip::Bounds;
+        style
+    }
+
+    fn quad_payload() -> Arc<[Primitive]> {
+        Arc::from([Primitive::Quad(Quad {
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(48.0), px(20.0)),
+            corner_radius: [px(0.0); 4],
+            paint: QuadPaint::Solid {
+                fill: Color::WHITE,
+                border: None,
+            },
+        })])
+    }
+
+    fn synthetic_quad_scene() -> Scene {
+        let mut store = ChunkStore::empty();
+        let payload = quad_payload();
+        let mut order: Vec<ChunkId> = Vec::with_capacity(QUADS);
+        for index in 0..QUADS {
+            let bounds = LogicalRect::new(
+                px((index % 40) as f32 * 60.0),
+                px((index / 40) as f32 * 28.0),
+                px(48.0),
+                px(20.0),
+            );
+            order.push(store.alloc_payload(Arc::clone(&payload), 0, bounds, bounds));
+        }
+        store.set_order(&order);
+        let geometry = GeometryStore::new();
+        let scroll = [ScrollSlotPaint {
+            offset: LogicalPoint::ZERO,
+            viewport: DeviceRect::new(dp(0), dp(0), dp(2560), dp(1440)),
+            parent: 0,
+        }];
+        SceneBuilder {
+            chunks: &store,
+            geometry: &geometry,
+            scroll: &scroll,
+            previous: None,
+            palette: Some(Arc::new(Palettes::default())),
+            layers: None,
+            motion: None,
+            scroll_slides: None,
+            thumbs: None,
+            damage: DamagePlan::from_summary(false, &[]),
+            image_layers: 1,
+            content_changed: true,
+            meta: SceneMeta {
+                window: WindowId::from_raw(1),
+                index: FrameIndex::from_raw(1),
+                surface: (2560, 1440),
+                scale: DevicePixelRatio::ONE,
+                published_at: Instant::now(),
+            },
+        }
+        .build()
+    }
+
+    fn mixed_ui_scene(app: &mut TestApp) -> Arc<Scene> {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let geometry_id = {
+            let vertices = [0.0f32, 0.0, 0.0, 60.0, 0.0, 0.0, 0.0, 40.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<u8>>();
+            app.app_mut()
+                .geometry_mut()
+                .insert(GeometryDesc {
+                    vertex_bytes: bytes::Bytes::from(vertices),
+                    index_bytes: bytes::Bytes::from(vec![0u8, 0, 1, 0, 2, 0]),
+                    vertex_stride: 12,
+                    index_type: IndexType::U16,
+                    topology: Topology::TriangleList,
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(60.0), px(40.0)),
+                    pipeline: GeometryPipeline::Ui,
+                })
+                .expect("geometry")
+        };
+        let container = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            for index in 0..1400u32 {
+                tile(LogicalRect::new(
+                    px((index % 40) as f32 * 32.0),
+                    px((index / 40) as f32 * 20.0),
+                    px(28.0),
+                    px(16.0),
+                ))
+                .build(tree, root)
+                .expect("quad tile");
+            }
+            let outer = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(320.0),
+                    px(220.0),
+                )))
+                .paint(white())
+                .build(tree, root)
+                .expect("外层裁剪");
+            let inner = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(20.0),
+                    px(20.0),
+                    px(280.0),
+                    px(180.0),
+                )))
+                .paint(white())
+                .build(tree, outer)
+                .expect("内层裁剪");
+            for index in 0..100u32 {
+                tile(LogicalRect::new(
+                    px((index % 10) as f32 * 26.0),
+                    px((index / 10) as f32 * 16.0),
+                    px(22.0),
+                    px(12.0),
+                ))
+                .build(tree, inner)
+                .expect("clip 内容");
+            }
+            for index in 0..200u32 {
+                NodeBuilder::text(
+                    smol_str::SmolStr::new_static("ABC 123"),
+                    crate::text::TextStylePatch::new(px(12.0)),
+                )
+                .layout_override(LogicalRect::new(
+                    px(360.0 + (index % 20) as f32 * 36.0),
+                    px((index / 20) as f32 * 18.0),
+                    px(34.0),
+                    px(16.0),
+                ))
+                .build(tree, root)
+                .expect("text");
+            }
+            let mut canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(60.0), px(40.0)));
+            canvas.push_geometry(GeometryDraw::full(
+                geometry_id,
+                Transform::IDENTITY,
+                Color::WHITE,
+            ));
+            NodeBuilder::canvas(canvas)
+                .layout_override(LogicalRect::new(px(900.0), px(0.0), px(60.0), px(40.0)))
+                .build(tree, root)
+                .expect("canvas geometry");
+            let container = NodeBuilder::boxed()
+                .style(clipped_style(LogicalRect::new(
+                    px(0.0),
+                    px(460.0),
+                    px(260.0),
+                    px(120.0),
+                )))
+                .paint(white())
+                .build(tree, root)
+                .expect("滚动容器");
+            for row in 0..12u32 {
+                tile(LogicalRect::new(
+                    px(0.0),
+                    px(row as f32 * 18.0),
+                    px(240.0),
+                    px(16.0),
+                ))
+                .build(tree, container)
+                .expect("滚动行");
+            }
+            tile(LogicalRect::new(px(0.0), px(0.0), px(8.0), px(24.0)))
+                .build(tree, container)
+                .expect("滑轨 thumb");
+            container
+        };
+        let scroll = app
+            .app_mut()
+            .make_scroll(window, container, ScrollConfig::default())
+            .expect("滚动");
+        app.app_mut()
+            .set_scroll_content(&scroll, LogicalSize::new(px(240.0), px(400.0)))
+            .expect("滚动内容");
+        let thumb = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .child_at(container, 12)
+            .expect("thumb 节点");
+        app.app_mut()
+            .set_scroll_thumb(window, container, Some(thumb))
+            .expect("滑轨注册");
+        for _ in 0..4 {
+            let _ = app.drain().expect("混合场景帧");
+        }
+        Arc::clone(app.pending_scene().expect("混合场景必须构建 Scene"))
+    }
+
+    struct Measured {
+        samples: Vec<f64>,
+        stats: ExpandStats,
+        geometry_draws: usize,
+        chunks: usize,
+        thumbs: usize,
+    }
+
+    fn measure(scene: &Scene) -> Measured {
+        for _ in 0..WARMUP {
+            let _ = expand(scene, Instant::now()).expect("warmup expand");
+        }
+        let mut samples = Vec::with_capacity(SAMPLES);
+        let mut stats = ExpandStats::default();
+        let mut geometry_draws = 0;
+        for _ in 0..SAMPLES {
+            let started = Instant::now();
+            let expanded = expand(scene, Instant::now()).expect("expand");
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            stats = expanded.stats;
+            geometry_draws = expanded.payload.geometry().len();
+        }
+        Measured {
+            samples,
+            stats,
+            geometry_draws,
+            chunks: scene.order().len(),
+            thumbs: scene.thumbs().len(),
+        }
+    }
+
+    fn quantiles(samples: &mut [f64]) -> (f64, f64, f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        let at = |quantile: f64| samples[((samples.len() - 1) as f64 * quantile) as usize];
+        (at(0.5), at(0.95), at(0.99), samples[samples.len() - 1])
+    }
+
+    fn round_ms(value: f64) -> f64 {
+        (value * 1000.0).round() / 1000.0
+    }
+
+    fn report(scenario: &str, run: usize, measured: &mut Measured) -> serde_json::Value {
+        let (p50, p95, p99, max) = quantiles(&mut measured.samples);
+        json!({
+            "scenario": scenario,
+            "run": run,
+            "samples": SAMPLES,
+            "p50_ms": round_ms(p50),
+            "p95_ms": round_ms(p95),
+            "p99_ms": round_ms(p99),
+            "max_ms": round_ms(max),
+            "draw_metric": "drawn_instances + drawn_runs + drawn_quads + geometry_draws",
+            "chunks": measured.chunks,
+            "drawn_instances": measured.stats.drawn_instances,
+            "drawn_runs": measured.stats.drawn_runs,
+            "drawn_quads": measured.stats.drawn_quads,
+            "geometry_draws": measured.geometry_draws,
+            "clip_entries": measured.stats.clip_entries,
+            "ops": measured.stats.ops,
+            "thumbs": measured.thumbs,
+        })
+    }
+
+    #[test]
+    #[ignore = "S-02 实测：release + perf-probe/test-support 下手动运行 --ignored --nocapture"]
+    fn s02_expand_quads_only_and_mixed() {
+        let quads = synthetic_quad_scene();
+        let mut app = TestApp::new();
+        let mixed = mixed_ui_scene(&mut app);
+        assert!(!mixed.thumbs().is_empty(), "混合场景必须含滑轨 overlay");
+        let probe = expand(&mixed, Instant::now()).expect("混合场景 expand");
+        assert!(probe.stats.drawn_runs > 0, "混合场景必须含 glyph runs");
+        assert!(probe.stats.drawn_quads > 0, "混合场景必须含 glyph quads");
+        assert!(probe.stats.clip_entries > 0, "混合场景必须含 clip 链");
+        assert!(
+            !probe.payload.geometry().is_empty(),
+            "混合场景必须含 geometry draw"
+        );
+        for (scenario, scene) in [("quads_only", &quads), ("mixed", &mixed)] {
+            let mut p50 = Vec::with_capacity(RUNS);
+            let mut p95 = Vec::with_capacity(RUNS);
+            let mut p99 = Vec::with_capacity(RUNS);
+            let mut max = Vec::with_capacity(RUNS);
+            for run in 1..=RUNS {
+                let mut measured = measure(scene);
+                let entry = report(scenario, run, &mut measured);
+                println!("S02 {}", entry);
+                p50.push(entry["p50_ms"].as_f64().expect("p50"));
+                p95.push(entry["p95_ms"].as_f64().expect("p95"));
+                p99.push(entry["p99_ms"].as_f64().expect("p99"));
+                max.push(entry["max_ms"].as_f64().expect("max"));
+            }
+            let avg = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+            println!(
+                "S02_AGG {}",
+                json!({
+                    "scenario": scenario,
+                    "runs": RUNS,
+                    "p50_ms_avg": round_ms(avg(&p50)),
+                    "p95_ms_avg": round_ms(avg(&p95)),
+                    "p99_ms_avg": round_ms(avg(&p99)),
+                    "p99_ms_worst": round_ms(p99.iter().copied().fold(0.0, f64::max)),
+                    "max_ms_worst": round_ms(max.iter().copied().fold(0.0, f64::max)),
+                })
+            );
+        }
     }
 }

@@ -307,6 +307,21 @@ impl FramePayload {
         &self.scroll_clip
     }
 
+    #[cfg(test)]
+    pub(crate) fn instance_bytes(&self) -> &[u8] {
+        self.chunks.first().map_or(&[], |chunk| &chunk.bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_bytes(&self) -> &[u8] {
+        self.run_chunks.first().map_or(&[], |chunk| &chunk.bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quad_bytes(&self) -> &[u8] {
+        self.quad_chunks.first().map_or(&[], |chunk| &chunk.bytes)
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn uploaded_bytes(&self) -> usize {
         self.chunks
@@ -339,6 +354,31 @@ impl FramePayload {
             bounds_reliable: true,
         }
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExpandStats {
+    pub encoded_chunks: usize,
+    pub encoded_geometry_chunks: usize,
+    pub instance_count: u32,
+    pub drawn_instances: u32,
+    pub drawn_runs: u32,
+    pub drawn_quads: u32,
+    pub clip_entries: usize,
+    pub scroll_slots: usize,
+    pub ops: usize,
+}
+
+#[cfg(test)]
+pub(crate) struct ExpandedFrame {
+    pub payload: FramePayload,
+    pub plan: Plan,
+    pub content_epoch: u32,
+    pub motion: Option<Arc<crate::render::motion::MotionTable>>,
+    pub scroll_slides: Arc<[crate::render::motion::ScrollSlide]>,
+    pub evaluated_at: Instant,
+    pub stats: ExpandStats,
 }
 
 fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>, count: u32) {

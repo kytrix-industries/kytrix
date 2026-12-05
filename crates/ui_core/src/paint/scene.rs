@@ -871,6 +871,12 @@ impl GeometryTable {
         }
         Self { entries }
     }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (GeometryId, Arc<GeometrySnapshot>)> + '_ {
+        self.entries
+            .iter()
+            .map(|(id, snapshot)| (*id, Arc::clone(snapshot)))
+    }
 }
 
 #[cfg(test)]
@@ -978,6 +984,33 @@ impl Scene {
 
     pub(crate) fn content_epoch(&self) -> u32 {
         self.content_epoch
+    }
+
+    pub(crate) fn with_zero_bake_for_test(&self) -> Scene {
+        let chunks: Vec<ChunkSnapshot> = self
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let mut zeroed = chunk.clone();
+                zeroed.bake = LogicalPoint::ZERO;
+                zeroed
+            })
+            .collect();
+        Scene {
+            meta: self.meta,
+            chunks: Arc::from(chunks),
+            order: Arc::clone(&self.order),
+            palette: Arc::clone(&self.palette),
+            scroll: Arc::clone(&self.scroll),
+            layers: Arc::clone(&self.layers),
+            geometries: Arc::clone(&self.geometries),
+            motion: self.motion.clone(),
+            scroll_slides: Arc::clone(&self.scroll_slides),
+            thumbs: Arc::clone(&self.thumbs),
+            damage: self.damage.clone(),
+            image_layers: self.image_layers,
+            content_epoch: self.content_epoch,
+        }
     }
 }
 
