@@ -10,7 +10,7 @@ use objc2_metal::{
 use crate::{
     error::EngineError,
     paint::{atlas::AtlasKind, geometry::GeometryPipeline},
-    render::{batch::QuadPath, macos::device::init_error},
+    render::macos::device::init_error,
 };
 
 const QUAD_METALLIB: &str = concat!(env!("OUT_DIR"), "/shaders/quad.metallib");
@@ -97,13 +97,7 @@ pub(crate) enum BlendMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineLayout {
     Quad,
-    QuadSolid,
-    QuadRounded,
-    QuadShadow,
-    QuadClip,
-    QuadClipInterp,
     QuadRun,
-    QuadRunInterp,
     Layer,
     GeometryUi,
     GeometryTextured(AtlasKind),
@@ -119,15 +113,7 @@ impl PipelineLayout {
 
     fn vertex_stride(self) -> Option<usize> {
         match self {
-            Self::Quad
-            | Self::QuadSolid
-            | Self::QuadRounded
-            | Self::QuadShadow
-            | Self::QuadClip
-            | Self::QuadClipInterp
-            | Self::QuadRun
-            | Self::QuadRunInterp
-            | Self::Layer => None,
+            Self::Quad | Self::QuadRun | Self::Layer => None,
             Self::GeometryUi => Some(12),
             Self::GeometryTextured(_) => Some(16),
         }
@@ -135,15 +121,7 @@ impl PipelineLayout {
 
     fn second_attribute(self) -> Option<MTLVertexFormat> {
         match self {
-            Self::Quad
-            | Self::QuadSolid
-            | Self::QuadRounded
-            | Self::QuadShadow
-            | Self::QuadClip
-            | Self::QuadClipInterp
-            | Self::QuadRun
-            | Self::QuadRunInterp
-            | Self::Layer => None,
+            Self::Quad | Self::QuadRun | Self::Layer => None,
             Self::GeometryUi => Some(MTLVertexFormat::Float),
             Self::GeometryTextured(_) => Some(MTLVertexFormat::Float2),
         }
@@ -152,13 +130,7 @@ impl PipelineLayout {
     fn functions(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Quad => (QUAD_METALLIB, "vs_main", "ps_main"),
-            Self::QuadSolid => (QUAD_METALLIB, "vs_quad_solid", "ps_quad_solid"),
-            Self::QuadRounded => (QUAD_METALLIB, "vs_quad_rounded", "ps_quad_rounded"),
-            Self::QuadShadow => (QUAD_METALLIB, "vs_quad_shadow", "ps_quad_shadow"),
-            Self::QuadClip => (QUAD_METALLIB, "vs_main", "ps_quad_clip"),
-            Self::QuadClipInterp => (QUAD_METALLIB, "vs_quad_clip_interp", "ps_quad_clip_interp"),
             Self::QuadRun => (QUAD_METALLIB, "vs_run", "ps_run"),
-            Self::QuadRunInterp => (QUAD_METALLIB, "vs_run_interp", "ps_run_interp"),
             Self::Layer => (LAYER_METALLIB, "vs_layer", "ps_layer"),
             Self::GeometryUi => (GEOMETRY_METALLIB, "vs_ui", "ps_ui"),
             Self::GeometryTextured(AtlasKind::Image) => {
@@ -188,13 +160,7 @@ pub(crate) struct PipelineKey {
 
 pub(crate) struct PipelineSet {
     quad: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quad_solid: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quad_rounded: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quad_shadow: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quad_clip: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quad_clip_interp: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quad_run: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quad_run_interp: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     layer: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_ui: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_image: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -202,7 +168,7 @@ pub(crate) struct PipelineSet {
 }
 
 impl PipelineSet {
-    pub(crate) const KEYS: usize = 12;
+    pub(crate) const KEYS: usize = 6;
 
     pub(crate) fn keys(format: MTLPixelFormat, blend: BlendMode) -> [PipelineKey; Self::KEYS] {
         [
@@ -214,37 +180,7 @@ impl PipelineSet {
             PipelineKey {
                 format,
                 blend,
-                layout: PipelineLayout::QuadSolid,
-            },
-            PipelineKey {
-                format,
-                blend,
-                layout: PipelineLayout::QuadRounded,
-            },
-            PipelineKey {
-                format,
-                blend,
-                layout: PipelineLayout::QuadShadow,
-            },
-            PipelineKey {
-                format,
-                blend,
-                layout: PipelineLayout::QuadClip,
-            },
-            PipelineKey {
-                format,
-                blend,
-                layout: PipelineLayout::QuadClipInterp,
-            },
-            PipelineKey {
-                format,
-                blend,
                 layout: PipelineLayout::QuadRun,
-            },
-            PipelineKey {
-                format,
-                blend,
-                layout: PipelineLayout::QuadRunInterp,
             },
             PipelineKey {
                 format,
@@ -278,13 +214,7 @@ impl PipelineSet {
     ) -> Self {
         let [
             quad,
-            quad_solid,
-            quad_rounded,
-            quad_shadow,
-            quad_clip,
-            quad_clip_interp,
             quad_run,
-            quad_run_interp,
             layer,
             geometry_ui,
             geometry_image,
@@ -292,13 +222,7 @@ impl PipelineSet {
         ] = resolved;
         Self {
             quad,
-            quad_solid,
-            quad_rounded,
-            quad_shadow,
-            quad_clip,
-            quad_clip_interp,
             quad_run,
-            quad_run_interp,
             layer,
             geometry_ui,
             geometry_image,
@@ -310,27 +234,12 @@ impl PipelineSet {
         &self.quad
     }
 
-    pub(crate) fn quad_path(&self, path: QuadPath) -> &ProtocolObject<dyn MTLRenderPipelineState> {
-        match path {
-            QuadPath::Solid => &self.quad_solid,
-            QuadPath::Rounded => &self.quad_rounded,
-            QuadPath::Shadow => &self.quad_shadow,
-            QuadPath::ClipInterp => &self.quad_clip_interp,
-            QuadPath::QuadClip => &self.quad_clip,
-            QuadPath::Uber => &self.quad,
-        }
-    }
-
     pub(crate) fn layer(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
         &self.layer
     }
 
     pub(crate) fn quad_run(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
         &self.quad_run
-    }
-
-    pub(crate) fn quad_run_interp(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
-        &self.quad_run_interp
     }
 
     pub(crate) fn geometry(
@@ -352,13 +261,7 @@ impl PipelineSet {
     pub(crate) fn distinct_states(&self) -> bool {
         let pointers = [
             Retained::as_ptr(&self.quad),
-            Retained::as_ptr(&self.quad_solid),
-            Retained::as_ptr(&self.quad_rounded),
-            Retained::as_ptr(&self.quad_shadow),
-            Retained::as_ptr(&self.quad_clip),
-            Retained::as_ptr(&self.quad_clip_interp),
             Retained::as_ptr(&self.quad_run),
-            Retained::as_ptr(&self.quad_run_interp),
             Retained::as_ptr(&self.layer),
             Retained::as_ptr(&self.geometry_ui),
             Retained::as_ptr(&self.geometry_image),
@@ -466,28 +369,22 @@ mod tests {
     #[test]
     fn the_pipeline_set_keys_match_the_geometry_selector() {
         let keys = PipelineSet::keys(MTLPixelFormat::BGRA8Unorm_sRGB, BlendMode::Premultiplied);
-        assert_eq!(keys.len(), 12);
+        assert_eq!(keys.len(), 6);
         assert_eq!(keys[0].layout, PipelineLayout::Quad);
-        assert_eq!(keys[1].layout, PipelineLayout::QuadSolid);
-        assert_eq!(keys[2].layout, PipelineLayout::QuadRounded);
-        assert_eq!(keys[3].layout, PipelineLayout::QuadShadow);
-        assert_eq!(keys[4].layout, PipelineLayout::QuadClip);
-        assert_eq!(keys[5].layout, PipelineLayout::QuadClipInterp);
-        assert_eq!(keys[6].layout, PipelineLayout::QuadRun);
-        assert_eq!(keys[7].layout, PipelineLayout::QuadRunInterp);
-        assert_eq!(keys[8].layout, PipelineLayout::Layer);
+        assert_eq!(keys[1].layout, PipelineLayout::QuadRun);
+        assert_eq!(keys[2].layout, PipelineLayout::Layer);
         assert_eq!(
-            keys[9].layout,
+            keys[3].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Ui)
         );
         assert_eq!(
-            keys[10].layout,
+            keys[4].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Image,
             })
         );
         assert_eq!(
-            keys[11].layout,
+            keys[5].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Glyph,
             })
@@ -497,13 +394,7 @@ mod tests {
         }
         for layout in [
             PipelineLayout::Quad,
-            PipelineLayout::QuadSolid,
-            PipelineLayout::QuadRounded,
-            PipelineLayout::QuadShadow,
-            PipelineLayout::QuadClip,
-            PipelineLayout::QuadClipInterp,
             PipelineLayout::QuadRun,
-            PipelineLayout::QuadRunInterp,
             PipelineLayout::Layer,
         ] {
             assert_eq!(layout.vertex_stride(), None, "{layout:?} 不用顶点缓冲");

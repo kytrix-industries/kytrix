@@ -626,21 +626,6 @@ impl InstanceBuffer {
         self.instances.len() as u32
     }
 
-    #[cfg(all(test, feature = "perf-probe", windows))]
-    pub(crate) fn from_raw_instances(instances: Vec<GpuPrimitive>, bounds: DeviceRect) -> Self {
-        let mut buffer = Self::new();
-        let len = u32::try_from(instances.len()).unwrap_or(u32::MAX);
-        buffer.instances = instances;
-        buffer.ops.push(FrameOp::Instances {
-            start: 0,
-            len,
-            bounds,
-            scroll: 0,
-            effect: 0,
-        });
-        buffer
-    }
-
     pub(crate) fn run_count(&self) -> u32 {
         self.runs.len() as u32
     }

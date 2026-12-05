@@ -24,7 +24,6 @@ use crate::{
         instance::{FrameOp, GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES},
     },
     render::{
-        batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
         compositor::{
             DamageRects, FramePlan, MAX_DRAW_PASSES, Plan, clamped_copy_metrics, rect_contains,
@@ -480,7 +479,6 @@ impl GpuRenderer {
         let mut full = frame.is_full();
         let mut draw_calls = 0u32;
         let mut layer_content_draws = 0u32;
-        let mut fast_path_draws = FastPathDraws::default();
         let mut geometry_uploaded_bytes = 0usize;
         let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
         self.geometry.begin_frame();
@@ -543,8 +541,6 @@ impl GpuRenderer {
         }
         {
             let instances = self.upload.slot(slot.index).instances.clone();
-            let solid_bytes = payload.instance_bytes();
-            let run_bytes = payload.run_bytes();
             let (palette_buffer, alpha_buffer, layer_alpha_buffer, layer_transform_buffer) = (
                 self.upload.slot(slot.index).palette(),
                 self.upload.slot(slot.index).alpha(),
@@ -576,9 +572,6 @@ impl GpuRenderer {
                     plan,
                     palette,
                     scale: self.scale,
-                    solid_bytes,
-                    run_bytes,
-                    fast_path_draws: &mut fast_path_draws,
                     instance_count,
                 })?;
             }
@@ -615,9 +608,6 @@ impl GpuRenderer {
                 layer_pass,
                 palette,
                 scale: self.scale,
-                solid_bytes,
-                run_bytes,
-                fast_path_draws: &mut fast_path_draws,
                 instance_count,
             };
             match full {
@@ -737,11 +727,6 @@ impl GpuRenderer {
                 instances: payload.drawn_instances() + payload.drawn_runs(),
                 glyph_runs: payload.drawn_runs(),
                 glyph_quads: payload.drawn_quads(),
-                solid_draws: fast_path_draws.solid,
-                rounded_draws: fast_path_draws.rounded,
-                shadow_draws: fast_path_draws.shadow,
-                clip_interp_draws: fast_path_draws.clip_interp,
-                text_run_draws: fast_path_draws.text_run,
                 #[cfg(feature = "perf-probe")]
                 clip_draws: 0,
                 #[cfg(feature = "perf-probe")]
@@ -1348,14 +1333,10 @@ fn draw_ops(
     root: RootUniform,
     pipeline: &PipelineSet,
     geometry: &mut GeometryRegistry,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
     palette: Option<&Palettes>,
     view: DrawView,
 ) -> Result<u32, EngineError> {
     let mut draw_calls = 0u32;
-    let gates = fast_path_gates();
     let shift = view.shift();
     let device_scissor = [
         scissor[0] - shift[0],
@@ -1440,9 +1421,8 @@ fn draw_ops(
                     }
                     encoder.setScissorRect(scissor_rect(rect));
                 }
-                let path = QuadPath::select(batch_draw_flags(solid_bytes, start, len), gates);
                 unsafe {
-                    encoder.setRenderPipelineState(pipeline.quad_path(path));
+                    encoder.setRenderPipelineState(pipeline.quad());
                     encoder.setVertexBytes_length_atIndex(
                         NonNull::from(uniform.words()).cast::<c_void>(),
                         ROOT_UNIFORM_BYTES,
@@ -1459,7 +1439,6 @@ fn draw_ops(
                 if narrowed.is_some() {
                     encoder.setScissorRect(scissor_rect(scissor));
                 }
-                fast_path_draws.note_quad(path);
                 draw_calls = draw_calls.saturating_add(1);
             }
             FrameOp::GlyphRun {
@@ -1505,13 +1484,8 @@ fn draw_ops(
                     }
                     encoder.setScissorRect(scissor_rect(rect));
                 }
-                let text_run = gates.text_run && run_is_interp(run_bytes, run).unwrap_or(false);
                 unsafe {
-                    encoder.setRenderPipelineState(if text_run {
-                        pipeline.quad_run_interp()
-                    } else {
-                        pipeline.quad_run()
-                    });
+                    encoder.setRenderPipelineState(pipeline.quad_run());
                     encoder.setVertexBytes_length_atIndex(
                         NonNull::from(uniform.words()).cast::<c_void>(),
                         ROOT_UNIFORM_BYTES,
@@ -1528,7 +1502,6 @@ fn draw_ops(
                 if narrowed.is_some() {
                     encoder.setScissorRect(scissor_rect(scissor));
                 }
-                fast_path_draws.note_text_run(text_run);
                 draw_calls = draw_calls.saturating_add(1);
             }
             FrameOp::Geometry {
@@ -1603,9 +1576,6 @@ struct LayerContentPass<'a> {
     plan: &'a LayerPlan,
     palette: Option<&'a Palettes>,
     scale: f32,
-    solid_bytes: &'a [u8],
-    run_bytes: &'a [u8],
-    fast_path_draws: &'a mut FastPathDraws,
     instance_count: u32,
 }
 
@@ -1621,9 +1591,6 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
         plan,
         palette,
         scale,
-        solid_bytes,
-        run_bytes,
-        fast_path_draws,
         instance_count,
     } = pass;
     if !layer_targets.active() {
@@ -1689,9 +1656,6 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
                     root,
                     bindings.pipeline,
                     &mut *geometry,
-                    solid_bytes,
-                    run_bytes,
-                    &mut *fast_path_draws,
                     palette,
                     view.range(cursor, boundary),
                 )?);
@@ -1736,9 +1700,6 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
                 root,
                 bindings.pipeline,
                 &mut *geometry,
-                solid_bytes,
-                run_bytes,
-                &mut *fast_path_draws,
                 palette,
                 view.range(cursor, ops_len),
             )?);
@@ -1765,9 +1726,6 @@ struct ScenePass<'a> {
     layer_pass: bool,
     palette: Option<&'a Palettes>,
     scale: f32,
-    solid_bytes: &'a [u8],
-    run_bytes: &'a [u8],
-    fast_path_draws: &'a mut FastPathDraws,
     instance_count: u32,
 }
 
@@ -1800,9 +1758,6 @@ fn draw_scene(
                     root,
                     pass.bindings.pipeline,
                     &mut *pass.geometry,
-                    pass.solid_bytes,
-                    pass.run_bytes,
-                    &mut *pass.fast_path_draws,
                     pass.palette,
                     view.range(cursor, boundary),
                 )?);
@@ -1853,9 +1808,6 @@ fn draw_scene(
             root,
             pass.bindings.pipeline,
             &mut *pass.geometry,
-            pass.solid_bytes,
-            pass.run_bytes,
-            &mut *pass.fast_path_draws,
             pass.palette,
             view.range(cursor, ops_len),
         )?);

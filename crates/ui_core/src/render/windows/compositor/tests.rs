@@ -24,7 +24,6 @@ use crate::{
     },
     render::{
         RenderStats,
-        batch::FastPathDraws,
         chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,
@@ -1739,9 +1738,6 @@ fn render_layer_composite(
                     layer_scissor,
                     None,
                     DrawView::ALL,
-                    &[],
-                    &[],
-                    &mut FastPathDraws::default(),
                 )
                 .expect("layer content ops");
             }
@@ -3553,14 +3549,6 @@ fn solid_quad_scene() -> ChunkStore {
     ))
 }
 
-#[cfg(feature = "perf-probe")]
-fn fractional_solid_quad_scene() -> ChunkStore {
-    one_chunk_scene(quad(
-        LogicalRect::new(px(8.5), px(8.25), px(20.75), px(13.5)),
-        Color::srgb(0.2, 0.4, 0.8, 0.75),
-    ))
-}
-
 fn rounded_quad_scene() -> ChunkStore {
     one_chunk_scene(Primitive::Quad(Quad {
         bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
@@ -3573,7 +3561,7 @@ fn rounded_quad_scene() -> ChunkStore {
 }
 
 #[test]
-fn a_solid_batch_takes_the_solid_fast_path_pso() {
+fn a_solid_quad_draws_once_and_renders_exactly() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
@@ -3593,19 +3581,15 @@ fn a_solid_batch_takes_the_solid_fast_path_pso() {
     let stats = renderer
         .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
         .expect("submit");
-    assert_eq!(stats.draw_calls, 1, "一个全 solid 的实例 op 仍是一条 draw");
+    assert_eq!(stats.draw_calls, 1, "一个实例 op 是一条 draw");
     assert_eq!(stats.instances, 1);
-    assert_eq!(
-        stats.solid_draws, 1,
-        "solid/borderless/unrounded/unclipped 的批次必须走 solid 快路径 PSO"
-    );
     let image = renderer.readback().expect("readback");
     assert_eq!(pixel(&image, 64, 24, 20), [255, 127, 64, 255]);
     assert_eq!(pixel(&image, 64, 4, 4), [0, 0, 0, 0]);
 }
 
 #[test]
-fn a_rounded_batch_takes_the_rounded_fast_path_pso() {
+fn a_rounded_quad_renders_its_corners_transparent() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
@@ -3626,12 +3610,6 @@ fn a_rounded_batch_takes_the_rounded_fast_path_pso() {
         .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
         .expect("submit");
     assert_eq!(stats.draw_calls, 1);
-    assert_eq!(stats.solid_draws, 0, "圆角批次不得走 solid 快路径");
-    assert_eq!(
-        stats.rounded_draws, 1,
-        "无 clip、无渐变的圆角批次必须走 rounded 插值器 PSO"
-    );
-    assert_eq!(stats.shadow_draws, 0);
     let image = renderer.readback().expect("readback");
     assert_eq!(
         pixel(&image, 64, 8, 8),
@@ -3642,7 +3620,7 @@ fn a_rounded_batch_takes_the_rounded_fast_path_pso() {
 }
 
 #[test]
-fn a_shadow_batch_takes_the_shadow_fast_path_pso() {
+fn a_shadow_quad_renders_its_blur_inside_the_geometry() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
@@ -3669,8 +3647,6 @@ fn a_shadow_batch_takes_the_shadow_fast_path_pso() {
         .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
         .expect("submit");
     assert_eq!(stats.draw_calls, 1);
-    assert_eq!(stats.shadow_draws, 1, "无 clip 的阴影批次必须走 shadow PSO");
-    assert_eq!(stats.rounded_draws, 0);
     let image = renderer.readback().expect("readback");
     let center_alpha = pixel(&image, 64, 28, 28)[3];
     assert!(
@@ -3685,7 +3661,7 @@ fn a_shadow_batch_takes_the_shadow_fast_path_pso() {
 }
 
 #[test]
-fn a_mixed_instance_batch_falls_back_to_the_uber_quad_pso() {
+fn a_mixed_instance_batch_draws_once_with_each_primitive() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
@@ -3732,271 +3708,11 @@ fn a_mixed_instance_batch_falls_back_to_the_uber_quad_pso() {
         .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
         .expect("submit");
     assert_eq!(stats.draw_calls, 1, "合并后的单个实例 op 只画一次");
-    assert_eq!(
-        stats.solid_draws, 0,
-        "混批（含圆角实例）必须整体回退，不得拆条改变 draw 数"
-    );
-    assert_eq!(
-        stats.rounded_draws, 1,
-        "无 clip/无渐变的方角+圆角混批由 rounded 插值器变体整体接管（同一次 draw）"
-    );
-    assert_eq!(stats.shadow_draws, 0);
-}
-
-#[cfg(feature = "perf-probe")]
-const QUAD_FAST_PATHS: [bool; 4] = [true, true, true, true];
-
-#[cfg(feature = "perf-probe")]
-const QUAD_UBER_PATHS: [bool; 4] = [false, false, false, false];
-
-#[cfg(feature = "perf-probe")]
-fn set_quad_fast_paths([solid, rounded, shadow, single_clip]: [bool; 4]) {
-    crate::perf::gate::set_solid_fast_path(solid);
-    crate::perf::gate::set_rounded_fast_path(rounded);
-    crate::perf::gate::set_shadow_fast_path(shadow);
-    crate::perf::gate::set_clip_single_item(single_clip);
-}
-
-#[cfg(feature = "perf-probe")]
-struct QuadFastPathReset;
-
-#[cfg(feature = "perf-probe")]
-impl Drop for QuadFastPathReset {
-    fn drop(&mut self) {
-        set_quad_fast_paths(QUAD_FAST_PATHS);
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-fn submit_buffer_pixels(
-    renderer: &mut GpuRenderer,
-    buffer: &crate::paint::instance::InstanceBuffer,
-    frame: u32,
-) -> (crate::render::RenderStats, Vec<u8>) {
-    let mut frame_plan = full_plan((64, 64));
-    let mut timings = FrameTimings::new();
-    let stats = renderer
-        .submit_buffer(
-            FrameIndex::from_raw(frame),
-            buffer,
-            &mut frame_plan,
-            &mut timings,
-        )
-        .expect("submit");
+    assert_eq!(stats.instances, 2);
     let image = renderer.readback().expect("readback");
-    (stats, image.rgba8)
-}
-
-#[cfg(feature = "perf-probe")]
-fn submit_fast_path_pixels(
-    renderer: &mut GpuRenderer,
-    scene: &ChunkStore,
-    frame: u32,
-    fast_paths: [bool; 4],
-) -> (crate::render::RenderStats, Vec<u8>) {
-    set_quad_fast_paths(fast_paths);
-    let mut encoder = InstanceEncoder::new();
-    let buffer = encoder
-        .encode(
-            scene,
-            DevicePixelRatio::ONE,
-            resolver(),
-            &crate::paint::geometry_store::GeometryStore::new(),
-        )
-        .expect("encode");
-    submit_buffer_pixels(renderer, buffer, frame)
-}
-
-#[cfg(feature = "perf-probe")]
-fn rounded_fractional_quad_scene() -> ChunkStore {
-    one_chunk_scene(Primitive::Quad(Quad {
-        bounds: LogicalRect::new(px(8.5), px(8.25), px(20.75), px(13.5)),
-        corner_radius: [px(5.5), px(2.25), px(7.75), px(0.5)],
-        paint: QuadPaint::Solid {
-            fill: Color::srgb(0.2, 0.4, 0.8, 0.75),
-            border: None,
-        },
-    }))
-}
-
-#[cfg(feature = "perf-probe")]
-fn rounded_bordered_quad_scene() -> ChunkStore {
-    one_chunk_scene(Primitive::Quad(Quad {
-        bounds: LogicalRect::new(px(6.0), px(6.0), px(40.0), px(28.0)),
-        corner_radius: [px(10.0), px(4.0), px(10.0), px(4.0)],
-        paint: QuadPaint::Solid {
-            fill: Color::srgb(0.1, 0.2, 0.3, 0.6),
-            border: Some(Border {
-                width: px(3.0),
-                color: Color::srgb(0.9, 0.1, 0.1, 0.8),
-            }),
-        },
-    }))
-}
-
-#[cfg(feature = "perf-probe")]
-fn negative_rounded_raw_buffer() -> crate::paint::instance::InstanceBuffer {
-    let primitive = crate::paint::instance::GpuPrimitive {
-        bounds: [24.0, 24.0, -18.0, -12.0],
-        corner_radius: [5.0; 4],
-        color0: [0.25, 0.5, 1.0, 0.8],
-        color1: [0.0; 4],
-        params0: [0.0, 0.0, crate::paint::instance::GRADIENT_NONE, 6.0],
-        params1: [0.0, 0.0, crate::paint::instance::KIND_QUAD, 0.0],
-        uv: [0.0; 4],
-        clip_rect: [0.0, 0.0, 1.0e30, 1.0e30],
-    };
-    crate::paint::instance::InstanceBuffer::from_raw_instances(
-        vec![primitive],
-        DeviceRect::new(dp(0), dp(0), dp(64), dp(64)),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
-#[test]
-fn the_solid_fast_path_is_pixel_identical_to_the_uber_quad() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = QuadFastPathReset;
-    for scene in [solid_quad_scene(), fractional_solid_quad_scene()] {
-        let (uber_stats, uber) = submit_fast_path_pixels(&mut renderer, &scene, 1, QUAD_UBER_PATHS);
-        assert_eq!(uber_stats.solid_draws, 0);
-        let (solid_stats, solid) =
-            submit_fast_path_pixels(&mut renderer, &scene, 2, QUAD_FAST_PATHS);
-        assert_eq!(solid_stats.solid_draws, 1);
-        assert_eq!(
-            solid, uber,
-            "solid 快路径与 uber-quad 的像素必须逐字节一致（含分数位置的 AA 边缘）"
-        );
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-#[test]
-fn the_rounded_fast_path_is_pixel_identical_to_the_uber_quad() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = QuadFastPathReset;
-    for (index, scene) in [
-        rounded_quad_scene(),
-        rounded_fractional_quad_scene(),
-        rounded_bordered_quad_scene(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (uber_stats, uber) = submit_fast_path_pixels(&mut renderer, &scene, 1, QUAD_UBER_PATHS);
-        assert_eq!(uber_stats.rounded_draws, 0);
-        let (rounded_stats, rounded) =
-            submit_fast_path_pixels(&mut renderer, &scene, 2, QUAD_FAST_PATHS);
-        assert_eq!(
-            rounded_stats.rounded_draws, 1,
-            "场景 {index}：rounded 批次必须命中插值器 PSO"
-        );
-        assert_eq!(
-            rounded, uber,
-            "场景 {index}：rounded PSO 与 uber-quad 的像素必须逐字节一致（AA 边/分数位置/边框）"
-        );
-    }
-    let buffer = negative_rounded_raw_buffer();
-    set_quad_fast_paths(QUAD_UBER_PATHS);
-    let (uber_stats, uber) = submit_buffer_pixels(&mut renderer, &buffer, 3);
-    assert_eq!(uber_stats.rounded_draws, 0);
-    set_quad_fast_paths(QUAD_FAST_PATHS);
-    let (rounded_stats, rounded) = submit_buffer_pixels(&mut renderer, &buffer, 4);
-    assert_eq!(rounded_stats.rounded_draws, 1);
-    assert_eq!(
-        rounded, uber,
-        "负尺寸实例：rounded PSO 与 uber-quad 的像素必须逐字节一致"
-    );
-}
-
-#[cfg(feature = "perf-probe")]
-fn shadow_quad_scene(offset: (f32, f32), blur: f32, radius: f32, color: Color) -> ChunkStore {
-    one_chunk_scene(Primitive::Shadow(Shadow {
-        rect: LogicalRect::new(px(10.0), px(10.0), px(30.0), px(24.0)),
-        offset: LogicalPoint::new(px(offset.0), px(offset.1)),
-        blur: px(blur),
-        color,
-        corner_radius: [px(radius); 4],
-    }))
-}
-
-#[cfg(feature = "perf-probe")]
-fn shadow_spread_quad_scene() -> ChunkStore {
-    one_chunk_scene(Primitive::Shadow(Shadow {
-        rect: LogicalRect::new(px(7.0), px(7.0), px(36.0), px(30.0)),
-        offset: LogicalPoint::new(px(0.0), px(0.0)),
-        blur: px(4.0),
-        color: Color::srgb(0.05, 0.05, 0.2, 0.9),
-        corner_radius: [px(9.0); 4],
-    }))
-}
-
-#[cfg(feature = "perf-probe")]
-#[test]
-fn the_shadow_fast_path_is_pixel_identical_to_the_uber_quad() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = QuadFastPathReset;
-    for (index, scene) in [
-        shadow_quad_scene((4.5, -2.25), 6.0, 6.0, Color::srgb(0.1, 0.2, 0.3, 0.8)),
-        shadow_quad_scene((0.0, 0.0), 30.0, 0.0, Color::srgb(0.0, 0.0, 0.0, 0.5)),
-        shadow_quad_scene((-3.5, 2.5), 2.0, 12.0, Color::srgb(0.2, 0.6, 0.3, 1.0)),
-        shadow_spread_quad_scene(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (uber_stats, uber) = submit_fast_path_pixels(&mut renderer, &scene, 1, QUAD_UBER_PATHS);
-        assert_eq!(uber_stats.shadow_draws, 0);
-        let (shadow_stats, shadow) =
-            submit_fast_path_pixels(&mut renderer, &scene, 2, QUAD_FAST_PATHS);
-        assert_eq!(
-            shadow_stats.shadow_draws, 1,
-            "场景 {index}：shadow 批次必须命中插值器 PSO"
-        );
-        assert_eq!(
-            shadow, uber,
-            "场景 {index}：shadow PSO 与 uber-quad 的像素必须逐字节一致（offset/blur/spread/颜色）"
-        );
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-use crate::paint::primitive::Border;
-
-#[cfg(feature = "perf-probe")]
-struct ClipSingleItemReset;
-
-#[cfg(feature = "perf-probe")]
-impl Drop for ClipSingleItemReset {
-    fn drop(&mut self) {
-        crate::perf::gate::set_clip_single_item(true);
-        crate::perf::gate::set_clip_precompose(true);
-        crate::perf::gate::set_clip_interp(true);
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-fn submit_clip_interp_pixels(
-    renderer: &mut GpuRenderer,
-    scene: &ClipScene,
-    frame: u32,
-    interp: bool,
-) -> (crate::render::RenderStats, Vec<u8>) {
-    crate::perf::gate::set_clip_precompose(true);
-    crate::perf::gate::set_clip_single_item(true);
-    crate::perf::gate::set_clip_interp(interp);
-    let mut encoder = InstanceEncoder::new();
-    let buffer = scene.encode(&mut encoder);
-    submit_buffer_pixels(renderer, buffer, frame)
+    assert_eq!(pixel(&image, 64, 24, 20), [255, 127, 64, 255]);
+    assert_eq!(pixel(&image, 64, 8, 8), [0, 127, 0, 255]);
+    assert_eq!(pixel(&image, 64, 4, 4), [0, 0, 0, 0], "圆角切角仍透明");
 }
 
 #[cfg(feature = "perf-probe")]
@@ -4007,13 +3723,6 @@ struct ClipScene {
 
 #[cfg(feature = "perf-probe")]
 impl ClipScene {
-    fn plain(chunks: ChunkStore) -> Self {
-        Self {
-            chunks,
-            chains: crate::render::chain::ChainStore::new(),
-        }
-    }
-
     fn clipped(clips: &[(LogicalRect, [crate::math::LogicalPx; 4])], primitive: Primitive) -> Self {
         Self::clipped_with_padding(clips, primitive, 0)
     }
@@ -4083,62 +3792,6 @@ fn rounded_clip(
 }
 
 #[cfg(feature = "perf-probe")]
-fn clipped_rounded_scene() -> ClipScene {
-    ClipScene::clipped(
-        &[rounded_clip(
-            LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
-            [px(0.0); 4],
-        )],
-        Primitive::Quad(Quad {
-            bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
-            corner_radius: [px(6.0); 4],
-            paint: QuadPaint::Solid {
-                fill: Color::srgb(1.0, 0.5, 0.25, 1.0),
-                border: None,
-            },
-        }),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
-fn rounded_clip_scene() -> ClipScene {
-    ClipScene::clipped(
-        &[rounded_clip(
-            LogicalRect::new(px(4.0), px(4.0), px(40.0), px(32.0)),
-            [px(8.0); 4],
-        )],
-        Primitive::Quad(Quad {
-            bounds: LogicalRect::new(px(8.0), px(8.0), px(32.0), px(24.0)),
-            corner_radius: [px(6.0); 4],
-            paint: QuadPaint::Solid {
-                fill: Color::srgb(1.0, 0.5, 0.25, 1.0),
-                border: None,
-            },
-        }),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
-fn axis_cut_rounded_clip_scene() -> ClipScene {
-    ClipScene::clipped(
-        &[
-            rounded_clip(
-                LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
-                [px(10.0); 4],
-            ),
-            rounded_clip(
-                LogicalRect::new(px(2.0), px(2.0), px(30.0), px(60.0)),
-                [px(0.0); 4],
-            ),
-        ],
-        quad(
-            LogicalRect::new(px(2.0), px(2.0), px(60.0), px(60.0)),
-            Color::srgb(0.2, 0.7, 0.4, 1.0),
-        ),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
 fn nested_rounded_clip_scene() -> ClipScene {
     ClipScene::clipped(
         &[
@@ -4180,35 +3833,13 @@ fn approximate_clip_scene_at(offset: f32, pad_chunks: u32) -> ClipScene {
 }
 
 #[cfg(feature = "perf-probe")]
-fn nested_rect_clip_scene() -> ClipScene {
-    ClipScene::clipped(
-        &[
-            rounded_clip(
-                LogicalRect::new(px(2.0), px(2.0), px(56.0), px(56.0)),
-                [px(0.0); 4],
-            ),
-            rounded_clip(
-                LogicalRect::new(px(6.5), px(6.25), px(48.0), px(40.0)),
-                [px(0.0); 4],
-            ),
-        ],
-        quad(
-            LogicalRect::new(px(4.0), px(4.0), px(52.0), px(52.0)),
-            Color::srgb(0.2, 0.4, 0.8, 0.75),
-        ),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
 fn submit_clip_pixels(
     renderer: &mut GpuRenderer,
     scene: &ClipScene,
     frame: u32,
     precompose: bool,
-    single: bool,
 ) -> (crate::render::RenderStats, Vec<u8>) {
     crate::perf::gate::set_clip_precompose(precompose);
-    crate::perf::gate::set_clip_single_item(single);
     let mut encoder = InstanceEncoder::new();
     let buffer = scene.encode(&mut encoder);
     let mut frame_plan = full_plan((64, 64));
@@ -4226,86 +3857,12 @@ fn submit_clip_pixels(
 }
 
 #[cfg(feature = "perf-probe")]
-#[test]
-fn the_single_clip_pso_is_pixel_identical_to_the_chain_pso() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = ClipSingleItemReset;
-    for (index, scene) in [
-        clipped_rounded_scene(),
-        rounded_clip_scene(),
-        axis_cut_rounded_clip_scene(),
-        nested_rect_clip_scene(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (chained_stats, chained) = submit_clip_pixels(&mut renderer, &scene, 1, false, false);
-        let (single_stats, single) = submit_clip_pixels(&mut renderer, &scene, 2, true, true);
-        let differing = single
-            .iter()
-            .zip(&chained)
-            .enumerate()
-            .filter(|(_, (single, chained))| single != chained)
-            .map(|(index, (single, chained))| {
-                (index / 4 % 64, index / 4 / 64, index % 4, *single, *chained)
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            differing.is_empty(),
-            "场景 {index}：单条预合成 clip（新 PSO）与逐条链（旧 PSO）的像素必须逐字节一致，差异 {} 个：{:?}",
-            differing.len(),
-            differing
-        );
-        assert_eq!(
-            chained_stats.clip_draws + chained_stats.clip_baked_draws,
-            1,
-            "场景 {index}：旧链必须走 clip 通道（stats={chained_stats:?}）"
-        );
-        assert_eq!(
-            single_stats.clip_draws, 1,
-            "场景 {index}：新 PSO 仍是一次 clip 通道读取"
-        );
-        assert_eq!(
-            single_stats.approximate_clips, 0,
-            "场景 {index}：没有近似吸附"
-        );
-    }
-}
+struct ClipPrecomposeReset;
 
 #[cfg(feature = "perf-probe")]
-#[test]
-fn the_clip_interp_pso_is_pixel_identical_to_the_quad_clip_pso() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = ClipSingleItemReset;
-    for (index, scene) in [
-        nested_rect_clip_scene(),
-        rounded_clip_scene(),
-        axis_cut_rounded_clip_scene(),
-        clipped_rounded_scene(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (fallback_stats, fallback) = submit_clip_interp_pixels(&mut renderer, &scene, 1, false);
-        assert_eq!(
-            fallback_stats.clip_interp_draws, 0,
-            "场景 {index}：关闭插值器时必须回退 quad_clip PSO"
-        );
-        let (interp_stats, interp) = submit_clip_interp_pixels(&mut renderer, &scene, 2, true);
-        assert_eq!(
-            interp_stats.clip_interp_draws, 1,
-            "场景 {index}：单条 clip 的 Quad 批次必须命中 clip 插值器 PSO"
-        );
-        assert_eq!(
-            interp, fallback,
-            "场景 {index}：clip 插值器（ps_quad_clip_interp）与 quad_clip 的像素必须逐字节一致（矩形/圆角/直边切角/嵌套矩形）"
-        );
+impl Drop for ClipPrecomposeReset {
+    fn drop(&mut self) {
+        crate::perf::gate::set_clip_precompose(true);
     }
 }
 
@@ -4316,10 +3873,10 @@ fn the_clip_baked_chain_is_pixel_identical_with_and_without_precompose() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let _reset = ClipSingleItemReset;
+    let _reset = ClipPrecomposeReset;
     let scene = nested_rounded_clip_scene();
-    let (legacy_stats, legacy) = submit_clip_pixels(&mut renderer, &scene, 1, false, false);
-    let (baked_stats, baked) = submit_clip_pixels(&mut renderer, &scene, 2, true, false);
+    let (legacy_stats, legacy) = submit_clip_pixels(&mut renderer, &scene, 1, false);
+    let (baked_stats, baked) = submit_clip_pixels(&mut renderer, &scene, 2, true);
     assert_eq!(baked, legacy, "重构后的 ClipBaked 链必须与旧链逐字节一致");
     assert_eq!(legacy_stats.clip_baked_draws, 1, "旧链是多圆角嵌套");
     assert_eq!(
@@ -4337,16 +3894,16 @@ fn the_approximate_snap_never_moves_a_pixel_by_more_than_one_level() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let _reset = ClipSingleItemReset;
+    let _reset = ClipPrecomposeReset;
     let scene = approximate_clip_scene_at(0.0, 0);
-    let (chained_stats, chained) = submit_clip_pixels(&mut renderer, &scene, 1, false, false);
-    let (snapped_stats, snapped) = submit_clip_pixels(&mut renderer, &scene, 2, true, true);
+    let (chained_stats, chained) = submit_clip_pixels(&mut renderer, &scene, 1, false);
+    let (snapped_stats, snapped) = submit_clip_pixels(&mut renderer, &scene, 2, true);
     assert_eq!(chained_stats.approximate_clips, 0, "旧逐条链没有近似标记");
     assert_eq!(
         snapped_stats.approximate_clips, 1,
         "近似条目必须被算作当前帧的活条目"
     );
-    assert_eq!(snapped_stats.clip_draws, 1, "单条预合成走新 PSO");
+    assert_eq!(snapped_stats.clip_draws, 1, "单条预合成走 clip 通道");
     let max_diff = chained
         .iter()
         .zip(&snapped)
@@ -4366,9 +3923,8 @@ fn approximate_clip_stats_count_only_live_entries() {
     let Some(mut renderer) = warp_renderer((64, 64)) else {
         return;
     };
-    let _reset = ClipSingleItemReset;
+    let _reset = ClipPrecomposeReset;
     crate::perf::gate::set_clip_precompose(true);
-    crate::perf::gate::set_clip_single_item(true);
     let store = crate::paint::geometry_store::GeometryStore::new();
     let mut encoder = InstanceEncoder::new();
     let first = approximate_clip_scene_at(0.0, 0);
@@ -4405,261 +3961,6 @@ fn approximate_clip_stats_count_only_live_entries() {
     assert_eq!(
         stats.approximate_clips, 1,
         "统计只数当前实例引用的活条目（表里的 2 条中只有 1 条活）"
-    );
-}
-
-#[cfg(feature = "perf-probe")]
-struct TextRunInterpReset;
-
-#[cfg(feature = "perf-probe")]
-impl Drop for TextRunInterpReset {
-    fn drop(&mut self) {
-        crate::perf::gate::set_text_run_interp(true);
-        crate::perf::gate::set_clip_precompose(true);
-        crate::perf::gate::set_clip_single_item(true);
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-fn text_run_tile(atlas: AtlasKind, origin: (u32, u32), size: u32) -> AtlasTile {
-    let page = super::TEST_ATLAS_PAGE as f32;
-    AtlasTile {
-        atlas,
-        page: 0,
-        u0: origin.0 as f32 / page,
-        v0: origin.1 as f32 / page,
-        u1: (origin.0 + size) as f32 / page,
-        v1: (origin.1 + size) as f32 / page,
-        generation: 0,
-        slot: 0,
-        slot_epoch: 0,
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-fn text_run_glyph(position: (f32, f32), size: (f32, f32), tile: AtlasTile) -> PositionedGlyph {
-    PositionedGlyph {
-        tile,
-        position: LogicalPoint::new(px(position.0), px(position.1)),
-        size: LogicalSize::new(px(size.0), px(size.1)),
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-fn upload_text_run_atlases(renderer: &mut GpuRenderer) {
-    let page = super::TEST_ATLAS_PAGE;
-    let mut glyph = vec![0u8; (page * page) as usize];
-    for y in 1..9u32 {
-        for x in 1..9u32 {
-            glyph[(y * page + x) as usize] = u8::try_from((x + y) * 12).unwrap_or(u8::MAX);
-        }
-    }
-    for y in 1..7u32 {
-        for x in 10..16u32 {
-            glyph[(y * page + x) as usize] =
-                u8::try_from(200 - i32::try_from(x).unwrap_or(0) * 7).unwrap_or(0);
-        }
-    }
-    let rects = crate::render::atlas::DirtyRects::full();
-    renderer.queue_atlas_upload(AtlasKind::Glyph, 0, spec(page, 1), glyph, rects.clone());
-    let mut color = vec![0u8; (page * page * 4) as usize];
-    for y in 1..9u32 {
-        for x in 1..9u32 {
-            let index = ((y * page + x) * 4) as usize;
-            let alpha = if x > 4 { 220 } else { 120 };
-            color[index..index + 4].copy_from_slice(&[0xE0, 0x90, 0x30, alpha]);
-        }
-    }
-    renderer.queue_atlas_upload(AtlasKind::ColorGlyph, 0, spec(page, 1), color, rects);
-}
-
-#[cfg(feature = "perf-probe")]
-fn submit_text_run_pixels(
-    renderer: &mut GpuRenderer,
-    scene: &ClipScene,
-    frame: u32,
-    interp: bool,
-) -> (crate::render::RenderStats, Vec<u8>) {
-    crate::perf::gate::set_clip_precompose(true);
-    crate::perf::gate::set_clip_single_item(true);
-    crate::perf::gate::set_text_run_interp(interp);
-    let mut encoder = InstanceEncoder::new();
-    let buffer = scene.encode(&mut encoder);
-    submit_buffer_pixels(renderer, buffer, frame)
-}
-
-#[cfg(feature = "perf-probe")]
-fn text_run_diff(interp: &[u8], fallback: &[u8]) -> Vec<(usize, u8, u8)> {
-    interp
-        .iter()
-        .zip(fallback)
-        .enumerate()
-        .filter(|(_, (interp, fallback))| interp != fallback)
-        .map(|(index, (interp, fallback))| (index, *interp, *fallback))
-        .collect()
-}
-
-#[cfg(feature = "perf-probe")]
-fn clipped_text_run(glyphs: Vec<PositionedGlyph>, color: Color, radius: f32) -> ClipScene {
-    ClipScene::clipped(
-        &[rounded_clip(
-            LogicalRect::new(px(4.5), px(3.0), px(44.0), px(36.0)),
-            [px(radius); 4],
-        )],
-        Primitive::GlyphRun(GlyphRun { color, glyphs }),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
-fn clip_baked_text_run(glyphs: Vec<PositionedGlyph>, color: Color) -> ClipScene {
-    ClipScene::clipped(
-        &[
-            rounded_clip(
-                LogicalRect::new(px(2.0), px(2.0), px(48.0), px(40.0)),
-                [px(9.0); 4],
-            ),
-            rounded_clip(
-                LogicalRect::new(px(5.0), px(4.0), px(44.0), px(37.0)),
-                [px(11.0); 4],
-            ),
-        ],
-        Primitive::GlyphRun(GlyphRun { color, glyphs }),
-    )
-}
-
-#[cfg(feature = "perf-probe")]
-#[test]
-fn the_text_run_interp_pso_is_pixel_identical_to_the_quad_run_pso() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = TextRunInterpReset;
-    upload_text_run_atlases(&mut renderer);
-    let ascii = vec![
-        text_run_glyph(
-            (4.0, 4.0),
-            (16.0, 16.0),
-            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
-        ),
-        text_run_glyph(
-            (22.0, 6.5),
-            (12.0, 12.0),
-            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
-        ),
-        text_run_glyph(
-            (6.5, 28.0),
-            (18.0, 11.0),
-            text_run_tile(AtlasKind::Glyph, (10, 1), 6),
-        ),
-    ];
-    let cjk = vec![
-        text_run_glyph(
-            (10.0, 8.0),
-            (24.0, 24.0),
-            text_run_tile(AtlasKind::Glyph, (10, 1), 6),
-        ),
-        text_run_glyph(
-            (38.0, 14.5),
-            (20.0, 20.0),
-            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
-        ),
-    ];
-    let color_glyphs = vec![
-        text_run_glyph(
-            (8.0, 8.0),
-            (20.0, 20.0),
-            text_run_tile(AtlasKind::ColorGlyph, (1, 1), 8),
-        ),
-        text_run_glyph(
-            (34.0, 22.0),
-            (16.0, 16.0),
-            text_run_tile(AtlasKind::ColorGlyph, (1, 1), 8),
-        ),
-    ];
-    let scenes = [
-        ClipScene::plain(one_chunk_scene(Primitive::GlyphRun(GlyphRun {
-            color: Color::WHITE,
-            glyphs: ascii.clone(),
-        }))),
-        ClipScene::plain(one_chunk_scene(Primitive::GlyphRun(GlyphRun {
-            color: Color::srgb(0.3, 0.6, 0.9, 0.85),
-            glyphs: cjk,
-        }))),
-        ClipScene::plain(one_chunk_scene(Primitive::GlyphRun(GlyphRun {
-            color: Color::WHITE,
-            glyphs: color_glyphs.clone(),
-        }))),
-        clipped_text_run(ascii.clone(), Color::srgb(0.8, 0.4, 0.2, 0.9), 0.0),
-        clipped_text_run(ascii, Color::WHITE, 12.0),
-        clipped_text_run(color_glyphs, Color::WHITE, 0.0),
-    ];
-    let mut frame = 1u32;
-    for (index, scene) in scenes.iter().enumerate() {
-        let (fallback_stats, fallback) = submit_text_run_pixels(&mut renderer, scene, frame, false);
-        frame = frame.saturating_add(1);
-        assert_eq!(
-            fallback_stats.text_run_draws, 0,
-            "场景 {index}：关闭插值器时必须回退旧 quad_run PSO"
-        );
-        let (interp_stats, interp) = submit_text_run_pixels(&mut renderer, scene, frame, true);
-        frame = frame.saturating_add(1);
-        assert_eq!(
-            interp_stats.text_run_draws, 1,
-            "场景 {index}：单 run 文本批次必须命中 run 插值器 PSO"
-        );
-        assert_eq!(
-            interp_stats.instances, 1,
-            "场景 {index}：一个 glyph run 只算 1 个实例（run 头不走 128 B 实例槽）"
-        );
-        let differing = text_run_diff(&interp, &fallback);
-        assert!(
-            differing.is_empty(),
-            "场景 {index}：run 插值器（ps_run_interp）与旧 quad_run 的像素必须逐字节一致，差异 {} 个：{:?}",
-            differing.len(),
-            &differing[..differing.len().min(8)]
-        );
-    }
-}
-
-#[cfg(feature = "perf-probe")]
-#[test]
-fn a_clip_baked_text_run_stays_on_the_quad_run_pso_and_matches_the_chain_pixels() {
-    let _guard = lock();
-    let Some(mut renderer) = warp_renderer((64, 64)) else {
-        return;
-    };
-    let _reset = TextRunInterpReset;
-    upload_text_run_atlases(&mut renderer);
-    let glyphs = vec![
-        text_run_glyph(
-            (6.0, 6.0),
-            (22.0, 22.0),
-            text_run_tile(AtlasKind::Glyph, (1, 1), 8),
-        ),
-        text_run_glyph(
-            (26.5, 24.0),
-            (18.0, 12.0),
-            text_run_tile(AtlasKind::Glyph, (10, 1), 6),
-        ),
-    ];
-    let scene = clip_baked_text_run(glyphs, Color::srgb(0.2, 0.7, 0.5, 0.95));
-    let (fallback_stats, fallback) = submit_text_run_pixels(&mut renderer, &scene, 1, false);
-    let (interp_stats, interp) = submit_text_run_pixels(&mut renderer, &scene, 2, true);
-    assert_eq!(
-        fallback_stats.text_run_draws, 0,
-        "ClipBaked（链长 2）不得被 run 插值器接管"
-    );
-    assert_eq!(
-        interp_stats.text_run_draws, 0,
-        "打开插值器后 ClipBaked run 仍必须整 run 回退（不拆条）"
-    );
-    let differing = text_run_diff(&interp, &fallback);
-    assert!(
-        differing.is_empty(),
-        "ClipBaked run 在开关插值器前后的像素必须逐字节一致，差异 {} 个：{:?}",
-        differing.len(),
-        &differing[..differing.len().min(8)]
     );
 }
 

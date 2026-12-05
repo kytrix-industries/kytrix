@@ -41,33 +41,8 @@ pub(crate) const MAX_WINDOWS: u32 = (SRV_HEAP_CAPACITY - ATLAS_DESCRIPTORS) / WI
 
 const QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.dxil"));
 const QUAD_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.dxil"));
-const QUAD_SOLID_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.vs.dxil"));
-const QUAD_SOLID_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.dxil"));
-const QUAD_CLIP_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip.ps.dxil"));
-const QUAD_CLIP_INTERP_VS: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/shaders/quad_clip_interp.vs.dxil"
-));
-const QUAD_CLIP_INTERP_PS: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/shaders/quad_clip_interp.ps.dxil"
-));
-const QUAD_ROUNDED_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.vs.dxil"));
-const QUAD_ROUNDED_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.ps.dxil"));
-const QUAD_SHADOW_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.vs.dxil"));
-const QUAD_SHADOW_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.ps.dxil"));
 const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
 const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
-const QUAD_RUN_INTERP_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.vs.dxil"));
-const QUAD_RUN_INTERP_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.ps.dxil"));
 const LAYER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.dxil"));
 const LAYER_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.ps.dxil"));
 const GEOMETRY_VS_UI: &[u8] =
@@ -101,13 +76,7 @@ fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], Eng
 pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
     quad: ID3D12PipelineState,
-    quad_solid: ID3D12PipelineState,
-    quad_rounded: ID3D12PipelineState,
-    quad_shadow: ID3D12PipelineState,
-    quad_clip: ID3D12PipelineState,
-    quad_clip_interp: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
-    quad_run_interp: ID3D12PipelineState,
     layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
     geometry_image: ID3D12PipelineState,
@@ -118,19 +87,10 @@ impl Pipeline {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Self, EngineError> {
         let quad_vs = shader(QUAD_VS, "quad.vs.dxil")?;
         let quad_ps = shader(QUAD_PS, "quad.ps.dxil")?;
-        let quad_solid_vs = shader(QUAD_SOLID_VS, "quad_solid.vs.dxil")?;
-        let quad_solid_ps = shader(QUAD_SOLID_PS, "quad_solid.ps.dxil")?;
-        let quad_clip_ps = shader(QUAD_CLIP_PS, "quad_clip.ps.dxil")?;
-        let quad_clip_interp_vs = shader(QUAD_CLIP_INTERP_VS, "quad_clip_interp.vs.dxil")?;
-        let quad_clip_interp_ps = shader(QUAD_CLIP_INTERP_PS, "quad_clip_interp.ps.dxil")?;
-        let quad_rounded_vs = shader(QUAD_ROUNDED_VS, "quad_rounded.vs.dxil")?;
-        let quad_rounded_ps = shader(QUAD_ROUNDED_PS, "quad_rounded.ps.dxil")?;
-        let quad_shadow_vs = shader(QUAD_SHADOW_VS, "quad_shadow.vs.dxil")?;
-        let quad_shadow_ps = shader(QUAD_SHADOW_PS, "quad_shadow.ps.dxil")?;
+
         let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
         let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
-        let quad_run_interp_vs = shader(QUAD_RUN_INTERP_VS, "quad_run_interp.vs.dxil")?;
-        let quad_run_interp_ps = shader(QUAD_RUN_INTERP_PS, "quad_run_interp.ps.dxil")?;
+
         let layer_vs = shader(LAYER_VS, "layer.vs.dxil")?;
         let layer_ps = shader(LAYER_PS, "layer.ps.dxil")?;
         let geometry_vs_ui = shader(GEOMETRY_VS_UI, "geometry.vs_ui.dxil")?;
@@ -156,66 +116,6 @@ impl Pipeline {
                 &root_signature,
                 quad_run_vs,
                 quad_run_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_run_interp = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_run_interp_vs,
-                quad_run_interp_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_solid = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_solid_vs,
-                quad_solid_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_rounded = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_rounded_vs,
-                quad_rounded_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_shadow = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_shadow_vs,
-                quad_shadow_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_clip = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_vs,
-                quad_clip_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_clip_interp = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_clip_interp_vs,
-                quad_clip_interp_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -272,13 +172,7 @@ impl Pipeline {
         Ok(Self {
             root_signature,
             quad,
-            quad_solid,
-            quad_rounded,
-            quad_shadow,
-            quad_clip,
-            quad_clip_interp,
             quad_run,
-            quad_run_interp,
             layer,
             geometry_ui,
             geometry_image,
@@ -294,32 +188,8 @@ impl Pipeline {
         &self.quad
     }
 
-    pub(crate) fn quad_solid(&self) -> &ID3D12PipelineState {
-        &self.quad_solid
-    }
-
-    pub(crate) fn quad_rounded(&self) -> &ID3D12PipelineState {
-        &self.quad_rounded
-    }
-
-    pub(crate) fn quad_shadow(&self) -> &ID3D12PipelineState {
-        &self.quad_shadow
-    }
-
-    pub(crate) fn quad_clip(&self) -> &ID3D12PipelineState {
-        &self.quad_clip
-    }
-
-    pub(crate) fn quad_clip_interp(&self) -> &ID3D12PipelineState {
-        &self.quad_clip_interp
-    }
-
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
         &self.quad_run
-    }
-
-    pub(crate) fn quad_run_interp(&self) -> &ID3D12PipelineState {
-        &self.quad_run_interp
     }
 
     pub(crate) fn layer(&self) -> &ID3D12PipelineState {
@@ -1205,13 +1075,9 @@ mod tests {
         let pipeline = Pipeline::new(device.raw()).expect("pipeline");
         let _ = pipeline.root_signature();
         let _ = pipeline.quad();
-        let _ = pipeline.quad_solid();
-        let _ = pipeline.quad_rounded();
-        let _ = pipeline.quad_shadow();
-        let _ = pipeline.quad_clip();
-        let _ = pipeline.quad_clip_interp();
+
         let _ = pipeline.quad_run();
-        let _ = pipeline.quad_run_interp();
+
         let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
     }

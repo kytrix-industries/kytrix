@@ -29,7 +29,6 @@ use crate::{
     },
     render::{
         RenderStats,
-        batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
         damage::MAX_DAMAGE_RECTS,
@@ -406,17 +405,12 @@ pub(super) fn record(
         recorder.geometry.begin_frame();
     }
     let mut geometry_uploaded_bytes = 0usize;
+    #[cfg(feature = "perf-probe")]
     let instance_bytes: &[u8] = if recorder.prime {
         &[]
     } else {
         payload.instance_bytes()
     };
-    let run_bytes: &[u8] = if recorder.prime {
-        &[]
-    } else {
-        payload.run_bytes()
-    };
-    let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]
     let clip_stats = clip_frame_stats(payload, instance_bytes);
     #[cfg(feature = "perf-probe")]
@@ -472,9 +466,6 @@ pub(super) fn record(
                     alpha_table: recorder.alpha_table,
                     layer_alpha_table: recorder.layer_alpha_table,
                     layer_transform_table: recorder.layer_transform_table,
-                    solid_bytes: instance_bytes,
-                    run_bytes,
-                    fast_path_draws: &mut fast_path_draws,
                 },
                 payload,
                 layers,
@@ -533,9 +524,6 @@ pub(super) fn record(
                     root,
                     palette,
                     recorder.scale,
-                    instance_bytes,
-                    run_bytes,
-                    &mut fast_path_draws,
                 )?;
                 transition(
                     list,
@@ -599,9 +587,6 @@ pub(super) fn record(
                     root,
                     palette,
                     recorder.scale,
-                    instance_bytes,
-                    run_bytes,
-                    &mut fast_path_draws,
                 )?;
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
@@ -692,9 +677,6 @@ pub(super) fn record(
                         root,
                         palette,
                         recorder.scale,
-                        instance_bytes,
-                        run_bytes,
-                        &mut fast_path_draws,
                     )?);
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
@@ -750,11 +732,6 @@ pub(super) fn record(
         instances: payload.drawn_instances() + payload.drawn_runs(),
         glyph_runs: payload.drawn_runs(),
         glyph_quads: payload.drawn_quads(),
-        solid_draws: fast_path_draws.solid,
-        rounded_draws: fast_path_draws.rounded,
-        shadow_draws: fast_path_draws.shadow,
-        clip_interp_draws: fast_path_draws.clip_interp,
-        text_run_draws: fast_path_draws.text_run,
         #[cfg(feature = "perf-probe")]
         clip_draws: clip_stats.0,
         #[cfg(feature = "perf-probe")]
@@ -789,22 +766,6 @@ pub(super) fn record(
         #[cfg(feature = "perf-probe")]
         frame: None,
     };
-    debug_assert!(
-        stats.solid_draws <= stats.draw_calls,
-        "solid 快路径的 draw 数不得超过总 draw 数"
-    );
-    debug_assert!(
-        stats.rounded_draws <= stats.draw_calls && stats.shadow_draws <= stats.draw_calls,
-        "rounded/shadow 快路径的 draw 数不得超过总 draw 数"
-    );
-    debug_assert!(
-        stats.clip_interp_draws <= stats.draw_calls,
-        "clip 插值器快路径的 draw 数不得超过总 draw 数"
-    );
-    debug_assert!(
-        stats.text_run_draws <= stats.glyph_runs && stats.text_run_draws <= stats.draw_calls,
-        "text run 插值器快路径的 draw 数不得超过字形 run 数与总 draw 数"
-    );
     Ok(RecordedFrame { stats, present })
 }
 
@@ -852,13 +813,7 @@ pub(super) fn bind_frame(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PsoTag {
     Quad,
-    QuadSolid,
-    QuadRounded,
-    QuadShadow,
-    QuadClip,
-    QuadClipInterp,
     QuadRun,
-    QuadRunInterp,
     Geometry(GeometryPipeline),
 }
 
@@ -873,12 +828,24 @@ fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32
         let FrameOp::Instances { start, len, .. } = *op else {
             continue;
         };
-        let Some(entries) = crate::render::batch::batch_entries(bytes, start, len) else {
+        let stride = core::mem::size_of::<crate::paint::instance::GpuPrimitive>();
+        let (Some(begin), Some(span)) = (
+            (start as usize).checked_mul(stride),
+            (len as usize).checked_mul(stride),
+        ) else {
+            continue;
+        };
+        let Some(instances) = begin
+            .checked_add(span)
+            .and_then(|end| bytes.get(begin..end))
+        else {
             continue;
         };
         let mut clipped = false;
         let mut baked = false;
-        for primitive in entries {
+        for primitive in instances.chunks_exact(stride) {
+            let primitive =
+                bytemuck::pod_read_unaligned::<crate::paint::instance::GpuPrimitive>(primitive);
             clipped |= primitive.params1[0] != 0.0;
             baked |= primitive.params1[3] > crate::paint::instance::CLIP_SINGLE_ITEM_DEPTH as f32;
             let head = primitive.params1[0] as u32;
@@ -980,13 +947,9 @@ pub(super) fn draw_ops(
     scissor: RECT,
     palette: Option<&crate::render::chain::Palettes>,
     view: DrawView,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
     let mut visited = 0u32;
-    let gates = fast_path_gates();
     let mut last_pipeline: Option<PsoTag> = None;
     let mut last_topology: Option<i32> = None;
     let hits = buckets.and_then(|buckets| buckets.hits(scissor));
@@ -1085,28 +1048,10 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
-                let path = QuadPath::select(batch_draw_flags(solid_bytes, start, len), gates);
-                let tag = match path {
-                    QuadPath::Solid => PsoTag::QuadSolid,
-                    QuadPath::Rounded => PsoTag::QuadRounded,
-                    QuadPath::Shadow => PsoTag::QuadShadow,
-                    QuadPath::ClipInterp => PsoTag::QuadClipInterp,
-                    QuadPath::QuadClip => PsoTag::QuadClip,
-                    QuadPath::Uber => PsoTag::Quad,
-                };
                 unsafe {
-                    if last_pipeline != Some(tag) {
-                        match tag {
-                            PsoTag::QuadSolid => list.SetPipelineState(pipeline.quad_solid()),
-                            PsoTag::QuadRounded => list.SetPipelineState(pipeline.quad_rounded()),
-                            PsoTag::QuadShadow => list.SetPipelineState(pipeline.quad_shadow()),
-                            PsoTag::QuadClipInterp => {
-                                list.SetPipelineState(pipeline.quad_clip_interp())
-                            }
-                            PsoTag::QuadClip => list.SetPipelineState(pipeline.quad_clip()),
-                            _ => list.SetPipelineState(pipeline.quad()),
-                        }
-                        last_pipeline = Some(tag);
+                    if last_pipeline != Some(PsoTag::Quad) {
+                        list.SetPipelineState(pipeline.quad());
+                        last_pipeline = Some(PsoTag::Quad);
                     }
                     list.SetGraphicsRoot32BitConstants(
                         0,
@@ -1123,7 +1068,6 @@ pub(super) fn draw_ops(
                 if narrowed.is_some() {
                     unsafe { list.RSSetScissorRects(&[scissor]) };
                 }
-                fast_path_draws.note_quad(path);
                 draw_calls = draw_calls.saturating_add(1);
             }
             FrameOp::GlyphRun {
@@ -1175,21 +1119,10 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
-                let text_run = gates.text_run && run_is_interp(run_bytes, run).unwrap_or(false);
                 unsafe {
-                    let tag = if text_run {
-                        PsoTag::QuadRunInterp
-                    } else {
-                        PsoTag::QuadRun
-                    };
-                    if last_pipeline != Some(tag) {
-                        match tag {
-                            PsoTag::QuadRunInterp => {
-                                list.SetPipelineState(pipeline.quad_run_interp())
-                            }
-                            _ => list.SetPipelineState(pipeline.quad_run()),
-                        }
-                        last_pipeline = Some(tag);
+                    if last_pipeline != Some(PsoTag::QuadRun) {
+                        list.SetPipelineState(pipeline.quad_run());
+                        last_pipeline = Some(PsoTag::QuadRun);
                     }
                     list.SetGraphicsRoot32BitConstants(
                         0,
@@ -1202,7 +1135,6 @@ pub(super) fn draw_ops(
                         last_topology = Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0);
                     }
                 }
-                fast_path_draws.note_text_run(text_run);
                 unsafe { list.DrawInstanced(6 * quads, 1, 0, 0) };
                 if narrowed.is_some() {
                     unsafe { list.RSSetScissorRects(&[scissor]) };
@@ -1302,9 +1234,6 @@ pub(super) struct LayerContentPass<'a> {
     pub alpha_table: u64,
     pub layer_alpha_table: u64,
     pub layer_transform_table: u64,
-    pub solid_bytes: &'a [u8],
-    pub run_bytes: &'a [u8],
-    pub fast_path_draws: &'a mut FastPathDraws,
 }
 
 pub(super) fn draw_layer_contents(
@@ -1396,9 +1325,6 @@ pub(super) fn draw_layer_contents(
                         scissor,
                         pass.palette,
                         view.range(cursor, boundary),
-                        pass.solid_bytes,
-                        pass.run_bytes,
-                        &mut *pass.fast_path_draws,
                     )
                     .ok()?
                     .0,
@@ -1451,9 +1377,6 @@ pub(super) fn draw_layer_contents(
                     scissor,
                     pass.palette,
                     view.range(cursor, ops.len()),
-                    pass.solid_bytes,
-                    pass.run_bytes,
-                    &mut *pass.fast_path_draws,
                 )
                 .ok()?
                 .0,
@@ -1509,9 +1432,6 @@ pub(super) fn draw_scene_pass(
     root: RootUniform,
     palette: Option<&Palettes>,
     scale: f32,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let view = if layer_pass {
         DrawView::unlayered()
@@ -1537,9 +1457,6 @@ pub(super) fn draw_scene_pass(
                         scissor,
                         palette,
                         view.range(cursor, boundary),
-                        solid_bytes,
-                        run_bytes,
-                        &mut *fast_path_draws,
                     )?
                     .0,
                 );
@@ -1576,9 +1493,6 @@ pub(super) fn draw_scene_pass(
                 scissor,
                 palette,
                 view.range(cursor, ops.len()),
-                solid_bytes,
-                run_bytes,
-                &mut *fast_path_draws,
             )?
             .0,
         );

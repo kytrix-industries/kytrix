@@ -17,11 +17,6 @@ pub(crate) struct RenderStats {
     pub instances: u32,
     pub glyph_runs: u32,
     pub glyph_quads: u32,
-    pub solid_draws: u32,
-    pub rounded_draws: u32,
-    pub shadow_draws: u32,
-    pub clip_interp_draws: u32,
-    pub text_run_draws: u32,
     #[cfg(feature = "perf-probe")]
     pub clip_draws: u32,
     #[cfg(feature = "perf-probe")]
@@ -157,7 +152,6 @@ mod tests {
         assert_eq!(stats.instances, 0);
         assert_eq!(stats.glyph_runs, 0);
         assert_eq!(stats.glyph_quads, 0);
-        assert_eq!(stats.solid_draws, 0);
         assert_eq!(stats.geometry_uploaded_bytes, 0);
         assert_eq!(stats, RenderStats::default());
     }

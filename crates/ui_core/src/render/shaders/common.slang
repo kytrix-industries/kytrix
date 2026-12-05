@@ -101,10 +101,6 @@ float2 apply_transform(float2 local_px, float4 transform) {
     return local_px * transform.zw + transform.xy;
 }
 
-uint primitive_kind(GpuPrimitive p) { return uint(p.params1.z) & KYTRIX_KIND_MASK; }
-
-uint primitive_page(GpuPrimitive p) { return uint(p.params1.z) >> KYTRIX_KIND_PAGE_SHIFT; }
-
 float4 primitive_transform(GpuPrimitive p, StructuredBuffer<float4> transform_palette) {
     return transform_palette[uint(p.params1.y)];
 }
@@ -250,27 +246,6 @@ float clip_rect_scissor(float2 world_px, float4 rect) {
         return 0.0;
     }
     return 1.0;
-}
-
-float clip_item_mask(float2 world_px, uint clip_index, StructuredBuffer<ClipEntry> clips) {
-    if (clip_index == 0u) {
-        return 1.0;
-    }
-    ClipEntry e = clips[clip_index];
-    if (e.rect.z <= 0.0 || e.rect.w <= 0.0) {
-        return 0.0;
-    }
-    if (e.meta.y != KYTRIX_CLIP_KIND_ROUNDED) {
-        return clip_rect_scissor(world_px, e.rect);
-    }
-    float2 half_size = e.rect.zw * 0.5;
-    float2 p = world_px - (e.rect.xy + half_size);
-    float radius = (p.x > 0.0) ? ((p.y > 0.0) ? e.corner_radius.z : e.corner_radius.y)
-                               : ((p.y > 0.0) ? e.corner_radius.w : e.corner_radius.x);
-    if (radius <= 0.0) {
-        return clip_rect_scissor(world_px, e.rect);
-    }
-    return aa_coverage(sd_rounded_rect(p, half_size, e.corner_radius));
 }
 
 float4 apply_gamma(float4 premultiplied_linear) { return premultiplied_linear; }

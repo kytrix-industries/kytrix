@@ -10,7 +10,24 @@ struct PsoVariantLedger {
 
 const CHANNEL_BUDGET_BYTES: u32 = 68;
 
-const PSO_VARIANT_LEDGER: [PsoVariantLedger; 5] = [
+const PSO_VARIANT_LEDGER: [PsoVariantLedger; 2] = [
+    PsoVariantLedger {
+        name: "quad_uber",
+        vertex: "vs_main",
+        fragment: "ps_main",
+        bytes_px_current: 16,
+        bytes_px_target: 64,
+    },
+    PsoVariantLedger {
+        name: "text_run",
+        vertex: "vs_run",
+        fragment: "ps_run",
+        bytes_px_current: 64,
+        bytes_px_target: 64,
+    },
+];
+
+const LEGACY_FAST_PATH_LEDGER: [PsoVariantLedger; 5] = [
     PsoVariantLedger {
         name: "solid",
         vertex: "vs_quad_solid",
@@ -40,7 +57,7 @@ const PSO_VARIANT_LEDGER: [PsoVariantLedger; 5] = [
         bytes_px_target: 64,
     },
     PsoVariantLedger {
-        name: "text_run",
+        name: "text_run_interp",
         vertex: "vs_run_interp",
         fragment: "ps_run_interp",
         bytes_px_current: 64,
@@ -69,14 +86,30 @@ fn pso_variant_ledger_entries_are_within_channel_budget() {
 }
 
 #[test]
-fn pso_variant_ledger_covers_all_fast_paths() {
+fn pso_variant_ledger_covers_uber_and_run() {
     let names: Vec<&str> = PSO_VARIANT_LEDGER
         .iter()
         .map(|variant| variant.name)
         .collect();
-    assert_eq!(names, ["solid", "rounded", "shadow", "clip", "text_run"]);
+    assert_eq!(names, ["quad_uber", "text_run"]);
     for variant in &PSO_VARIANT_LEDGER {
         assert!(variant.vertex.starts_with("vs_"));
         assert!(variant.fragment.starts_with("ps_"));
+    }
+}
+
+#[test]
+fn legacy_fast_path_ledger_retained_for_behavior_test_replacement() {
+    let names: Vec<&str> = LEGACY_FAST_PATH_LEDGER
+        .iter()
+        .map(|variant| variant.name)
+        .collect();
+    assert_eq!(
+        names,
+        ["solid", "rounded", "shadow", "clip", "text_run_interp"]
+    );
+    for variant in &LEGACY_FAST_PATH_LEDGER {
+        assert!(variant.bytes_px_current <= CHANNEL_BUDGET_BYTES);
+        assert!(variant.bytes_px_target <= CHANNEL_BUDGET_BYTES);
     }
 }

@@ -1,5 +1,4 @@
 pub(crate) mod atlas;
-pub(crate) mod batch;
 pub(crate) mod chain;
 pub(crate) mod color;
 pub(crate) mod colorspace;

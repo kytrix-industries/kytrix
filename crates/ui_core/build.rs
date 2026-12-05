@@ -13,32 +13,11 @@ const SHADER_SOURCES: [&str; 4] = [
     "layer.slang",
 ];
 
-const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
+const D3D12_ENTRIES: [(&str, &str, &str, &str); 11] = [
     ("quad", "vs_6_2", "vs_main", "quad.vs.dxil"),
     ("quad", "ps_6_2", "ps_main", "quad.ps.dxil"),
-    ("quad", "ps_6_2", "ps_quad_clip", "quad_clip.ps.dxil"),
-    (
-        "quad",
-        "vs_6_2",
-        "vs_quad_clip_interp",
-        "quad_clip_interp.vs.dxil",
-    ),
-    (
-        "quad",
-        "ps_6_2",
-        "ps_quad_clip_interp",
-        "quad_clip_interp.ps.dxil",
-    ),
-    ("quad", "vs_6_2", "vs_quad_solid", "quad_solid.vs.dxil"),
-    ("quad", "ps_6_2", "ps_quad_solid", "quad_solid.ps.dxil"),
-    ("quad", "vs_6_2", "vs_quad_rounded", "quad_rounded.vs.dxil"),
-    ("quad", "ps_6_2", "ps_quad_rounded", "quad_rounded.ps.dxil"),
-    ("quad", "vs_6_2", "vs_quad_shadow", "quad_shadow.vs.dxil"),
-    ("quad", "ps_6_2", "ps_quad_shadow", "quad_shadow.ps.dxil"),
     ("quad", "vs_6_2", "vs_run", "quad_run.vs.dxil"),
     ("quad", "ps_6_2", "ps_run", "quad_run.ps.dxil"),
-    ("quad", "vs_6_2", "vs_run_interp", "quad_run_interp.vs.dxil"),
-    ("quad", "ps_6_2", "ps_run_interp", "quad_run_interp.ps.dxil"),
     ("layer", "vs_6_2", "vs_layer", "layer.vs.dxil"),
     ("layer", "ps_6_2", "ps_layer", "layer.ps.dxil"),
     ("geometry", "vs_6_2", "vs_ui", "geometry.vs_ui.dxil"),
@@ -62,67 +41,13 @@ const D3D12_ENTRIES: [(&str, &str, &str, &str); 22] = [
         "geometry.ps_textured_glyph.dxil",
     ),
 ];
-
-const VULKAN_ENTRIES: [(&str, &str, &str, bool, &str); 22] = [
-    ("layer", "vs_layer", "main", true, "layer.vs.spv"),
-    ("layer", "ps_layer", "main", false, "layer.ps.spv"),
+const VULKAN_ENTRIES: [(&str, &str, &str, bool, &str); 11] = [
     ("quad", "vs_main", "main", true, "quad.vs.spv"),
     ("quad", "ps_main", "main", false, "quad.ps.spv"),
-    ("quad", "ps_quad_clip", "main", false, "quad_clip.ps.spv"),
-    ("quad", "vs_quad_solid", "main", true, "quad_solid.vs.spv"),
-    ("quad", "ps_quad_solid", "main", false, "quad_solid.ps.spv"),
-    (
-        "quad",
-        "vs_quad_rounded",
-        "main",
-        true,
-        "quad_rounded.vs.spv",
-    ),
-    (
-        "quad",
-        "ps_quad_rounded",
-        "main",
-        false,
-        "quad_rounded.ps.spv",
-    ),
-    ("quad", "vs_quad_shadow", "main", true, "quad_shadow.vs.spv"),
-    (
-        "quad",
-        "ps_quad_shadow",
-        "main",
-        false,
-        "quad_shadow.ps.spv",
-    ),
-    (
-        "quad",
-        "vs_quad_clip_interp",
-        "main",
-        true,
-        "quad_clip_interp.vs.spv",
-    ),
-    (
-        "quad",
-        "ps_quad_clip_interp",
-        "main",
-        false,
-        "quad_clip_interp.ps.spv",
-    ),
     ("quad", "vs_run", "main", true, "quad_run.vs.spv"),
     ("quad", "ps_run", "main", false, "quad_run.ps.spv"),
-    (
-        "quad",
-        "vs_run_interp",
-        "main",
-        true,
-        "quad_run_interp.vs.spv",
-    ),
-    (
-        "quad",
-        "ps_run_interp",
-        "main",
-        false,
-        "quad_run_interp.ps.spv",
-    ),
+    ("layer", "vs_layer", "main", true, "layer.vs.spv"),
+    ("layer", "ps_layer", "main", false, "layer.ps.spv"),
     ("geometry", "vs_ui", "main", true, "geometry.vs_ui.spv"),
     (
         "geometry",
@@ -147,25 +72,7 @@ const VULKAN_ENTRIES: [(&str, &str, &str, bool, &str); 22] = [
         "geometry.ps_textured_glyph.spv",
     ),
 ];
-
-const QUAD_METAL_ENTRIES: [&str; 15] = [
-    "vs_main",
-    "ps_main",
-    "ps_quad_clip",
-    "vs_quad_clip_interp",
-    "ps_quad_clip_interp",
-    "vs_quad_solid",
-    "ps_quad_solid",
-    "vs_quad_rounded",
-    "ps_quad_rounded",
-    "vs_quad_shadow",
-    "ps_quad_shadow",
-    "vs_run",
-    "ps_run",
-    "vs_run_interp",
-    "ps_run_interp",
-];
-
+const QUAD_METAL_ENTRIES: [&str; 4] = ["vs_main", "ps_main", "vs_run", "ps_run"];
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let shader_dir = manifest.join("src/render/shaders");
@@ -1261,8 +1168,8 @@ fn require_tool(tool: &str, hint: &str) {
 }
 
 fn assert_entry_tables() {
-    assert_eq!(D3D12_ENTRIES.len(), 22, "D3D12 entry 表必须 22 项");
-    assert_eq!(VULKAN_ENTRIES.len(), 22, "Vulkan entry 表必须 22 项");
+    assert_eq!(D3D12_ENTRIES.len(), 11, "D3D12 entry 表必须 11 项");
+    assert_eq!(VULKAN_ENTRIES.len(), 11, "Vulkan artifact 表必须 11 项");
     let mut d3d_names: Vec<&str> = D3D12_ENTRIES.iter().map(|entry| entry.2).collect();
     let mut vulkan_names: Vec<&str> = VULKAN_ENTRIES.iter().map(|entry| entry.1).collect();
     let mut metal_names: Vec<&str> = QUAD_METAL_ENTRIES.to_vec();
@@ -1280,9 +1187,9 @@ fn assert_entry_tables() {
     vulkan_names.dedup();
     metal_names.sort_unstable();
     metal_names.dedup();
-    assert_eq!(d3d_names.len(), 22, "D3D12 entry 名必须唯一");
-    assert_eq!(vulkan_names.len(), 22, "Vulkan entry 名必须唯一");
-    assert_eq!(metal_names.len(), 22, "Metal entry 名必须唯一");
+    assert_eq!(d3d_names.len(), 11, "D3D12 entry 名必须唯一");
+    assert_eq!(vulkan_names.len(), 11, "Vulkan entry 名必须唯一");
+    assert_eq!(metal_names.len(), 11, "Metal entry 名必须唯一");
     assert_eq!(
         d3d_names, vulkan_names,
         "D3D12 与 Vulkan entry 集合必须一致"
@@ -1291,11 +1198,11 @@ fn assert_entry_tables() {
     let mut d3d_artifacts: Vec<&str> = D3D12_ENTRIES.iter().map(|entry| entry.3).collect();
     d3d_artifacts.sort_unstable();
     d3d_artifacts.dedup();
-    assert_eq!(d3d_artifacts.len(), 22, "D3D12 产物名必须唯一");
+    assert_eq!(d3d_artifacts.len(), 11, "D3D12 产物名必须唯一");
     let mut vulkan_artifacts: Vec<&str> = VULKAN_ENTRIES.iter().map(|entry| entry.4).collect();
     vulkan_artifacts.sort_unstable();
     vulkan_artifacts.dedup();
-    assert_eq!(vulkan_artifacts.len(), 22, "Vulkan 产物名必须唯一");
+    assert_eq!(vulkan_artifacts.len(), 11, "Vulkan 产物名必须唯一");
     for (module, entry, _stage, is_vertex, _artifact) in VULKAN_ENTRIES {
         assert_eq!(
             entry.starts_with("vs_"),
@@ -1303,7 +1210,7 @@ fn assert_entry_tables() {
             "Vulkan 表 stage 标记与 entry 前缀不一致：{module}.{entry}"
         );
     }
-    assert_eq!(QUAD_METAL_ENTRIES.len(), 15, "Metal quad 函数必须 15 个");
+    assert_eq!(QUAD_METAL_ENTRIES.len(), 4, "Metal quad 函数必须 4 个");
 }
 
 const SPIRV_BINDINGS: [&[(&str, u32, u32)]; 3] = [

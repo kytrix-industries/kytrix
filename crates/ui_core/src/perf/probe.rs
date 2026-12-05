@@ -518,11 +518,6 @@ pub(crate) fn apply_observation(
     }
     profile.draw_calls = Some(stats.draw_calls);
     profile.instances = Some(stats.instances);
-    profile.solid_draws = Some(stats.solid_draws);
-    profile.rounded_draws = Some(stats.rounded_draws);
-    profile.shadow_draws = Some(stats.shadow_draws);
-    profile.clip_interp_draws = Some(stats.clip_interp_draws);
-    profile.text_run_draws = Some(stats.text_run_draws);
     profile.clip_draws = Some(stats.clip_draws);
     profile.clip_baked_draws = Some(stats.clip_baked_draws);
     profile.clipped_px = Some(stats.clipped_px);
@@ -1134,7 +1129,6 @@ mod tests {
             RenderStats {
                 draw_calls: 7,
                 instances: 9,
-                solid_draws: 1,
                 clip_draws: 1,
                 clip_baked_draws: 0,
                 clipped_px: 64,
@@ -1150,10 +1144,6 @@ mod tests {
                 cache_content_draws: 0,
                 cache_evictions: 0,
                 clip_ops: 2,
-                rounded_draws: 0,
-                shadow_draws: 0,
-                clip_interp_draws: 0,
-                text_run_draws: 0,
                 damage_rects: Some(2),
                 copy_rects: Some(2),
                 blit_bytes: Some(4_608),
@@ -1275,7 +1265,6 @@ mod tests {
         let stats = RenderStats {
             draw_calls: 7,
             instances: 9,
-            solid_draws: 1,
             clip_draws: 1,
             clip_baked_draws: 0,
             clipped_px: 64,
@@ -1291,10 +1280,6 @@ mod tests {
             cache_content_draws: 0,
             cache_evictions: 0,
             clip_ops: 2,
-            rounded_draws: 0,
-            shadow_draws: 0,
-            clip_interp_draws: 0,
-            text_run_draws: 0,
             damage_rects: Some(0),
             copy_rects: Some(0),
             blit_bytes: Some(33_177_600),
