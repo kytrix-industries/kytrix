@@ -191,20 +191,7 @@ async fn run_stream<S>(
 ) where
     S: CalendarSource,
 {
-    let mut next_refresh = Instant::now();
-
     loop {
-        tokio::select! {
-            biased;
-            () = publisher.clone().cancelled_owned() => return,
-            command = commands.recv() => {
-                if !matches!(command, Some(StreamCommand::Refresh)) {
-                    return;
-                }
-            }
-            () = sleep_until(next_refresh) => {}
-        }
-
         let fetch = source.fetch_calendar();
         let result = tokio::select! {
             biased;
@@ -213,13 +200,23 @@ async fn run_stream<S>(
         };
         match result {
             Ok(calendar) => {
-                next_refresh = Instant::now() + REFRESH_INTERVAL;
+                let next_refresh = Instant::now() + REFRESH_INTERVAL;
                 let message = CalendarStreamMessage::Snapshot {
                     calendar,
                     next_refresh_at: deadline_millis(next_refresh),
                 };
                 if publisher.publish_latest(message).is_err() {
                     return;
+                }
+                tokio::select! {
+                    biased;
+                    () = publisher.clone().cancelled_owned() => return,
+                    command = commands.recv() => {
+                        if !matches!(command, Some(StreamCommand::Refresh)) {
+                            return;
+                        }
+                    }
+                    () = sleep_until(next_refresh) => {}
                 }
             }
             Err(error) => {
@@ -231,7 +228,6 @@ async fn run_stream<S>(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::{sync::Arc, time::Duration};
@@ -644,6 +640,98 @@ mod tests {
             source.fetch_count(),
             fetches,
             "a shut-down service reads nothing"
+        );
+    }
+    #[test]
+    fn a_stream_starts_without_any_timer_tick_and_serves_refresh_and_stop() {
+        use std::task::{Context, Poll, Waker};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let source = FakeSource::new([FetchPlan::Snapshot(2), FetchPlan::Snapshot(3)]);
+        let widget_runtime = WidgetRuntime::spawn(runtime.handle(), service(source.clone()));
+        let mut latest = widget_runtime.latest_stream();
+        let client = widget_runtime.client();
+        let mut context = Context::from_waker(Waker::noop());
+
+        let mut load = Box::pin(client.call(CalendarRequest::Load(account())));
+        let mut answered = false;
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+            if let Poll::Ready(result) = load.as_mut().poll(&mut context) {
+                let response = result.expect("the load is accepted");
+                assert_eq!(response.into_value(), CalendarResponse::StreamStarted);
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "the load answer arrives without a timer tick");
+        assert_eq!(
+            source.fetch_count(),
+            1,
+            "the first read starts without a timer tick"
+        );
+        let mut published = false;
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+            if latest.next_unseen().is_some() {
+                published = true;
+                break;
+            }
+        }
+        assert!(published, "the first read publishes without a timer tick");
+
+        let mut refresh = Box::pin(client.call(CalendarRequest::Refresh));
+        let mut refreshed = false;
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+            if let Poll::Ready(result) = refresh.as_mut().poll(&mut context) {
+                let response = result.expect("the refresh is accepted");
+                assert_eq!(response.into_value(), CalendarResponse::RefreshQueued);
+                refreshed = true;
+                break;
+            }
+        }
+        assert!(refreshed, "the refresh answer arrives");
+        let mut second = false;
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+            if source.fetch_count() == 2 {
+                second = true;
+                break;
+            }
+        }
+        assert!(second, "the refresh command starts the second read");
+        let mut second_published = false;
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+            if latest.next_unseen().is_some() {
+                second_published = true;
+                break;
+            }
+        }
+        assert!(second_published, "the second read publishes");
+
+        let mut stop = Box::pin(client.call(CalendarRequest::Stop));
+        let mut stopped = false;
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+            if let Poll::Ready(result) = stop.as_mut().poll(&mut context) {
+                result.expect("the stop is accepted");
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "the stop answer arrives");
+        for _ in 0..256 {
+            runtime.block_on(tokio::task::yield_now());
+        }
+        assert_eq!(
+            source.fetch_count(),
+            2,
+            "a stopped stream reads nothing more"
         );
     }
 }

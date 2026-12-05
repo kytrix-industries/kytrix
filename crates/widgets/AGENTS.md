@@ -220,7 +220,7 @@ cx.scope() / cx.frame_router()
 cx.unique_key("header.sound")       // kit 组件 key：`<后缀>@<本实例 scope>`，跨 pane 唯一（§9）
 cx.signal(v) / cx.transient(v)       // 铸进 widget scope
 cx.read(&s) / cx.write(&s, v) / cx.update(&s, f)
-cx.request_frame() / cx.request_node_repaint(node) / cx.set_a11y_patch(node, patch)
+cx.request_frame() / cx.request_repaint(node) / cx.set_a11y_patch(node, patch)
 cx.handle() / cx.spawn(future) / cx.runtime()
 ```
 
