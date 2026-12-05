@@ -24,11 +24,11 @@ use objc2_quartz_core::{
 };
 use smol_str::{SmolStr, format_smolstr};
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-use crate::render::layer::PoolMemoryReport;
 #[cfg(any(test, feature = "test-support"))]
+use crate::render::layer::PoolMemoryReport;
+#[cfg(test)]
 use crate::render::macos::readback::ReadbackImage;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::timer::FrameTimings;
 #[cfg(feature = "hud")]
 use crate::render::timer::GpuTimerSample;
@@ -210,7 +210,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         match &self.target {
             RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
@@ -252,11 +252,21 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish(&mut self, request: FrameRequest) -> RenderStats {
         if self.error.is_some() {
             return RenderStats::default();
         }
+        let request = match &self.target {
+            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.error = Some(StickyError::capture(error));
+                    return RenderStats::default();
+                }
+            },
+            RenderTarget::Window(_) => request,
+        };
         match &mut self.target {
             RenderTarget::Offscreen(gpu) => {
                 gpu.set_scale(request.scale);
@@ -382,7 +392,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &crate::paint::instance::InstanceBuffer,
@@ -550,7 +560,7 @@ struct WindowRenderer {
     samples: Vec<GpuTimerSample>,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -609,7 +619,7 @@ impl WindowRenderer {
             samples: Vec::with_capacity(3),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             last_published: None,
         })
     }
@@ -619,12 +629,12 @@ impl WindowRenderer {
         self.shared.target_bytes()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.shared.layer_pool_report()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -754,7 +764,7 @@ impl WindowRenderer {
             feedback.samples.len() <= 3,
             "at most three GPU sections per frame"
         );
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             debug_assert!(
                 self.last_published
@@ -853,7 +863,7 @@ struct State {
     background: Option<[f32; 4]>,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: u64,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     layer_pool: Option<PoolMemoryReport>,
 }
 
@@ -875,7 +885,7 @@ impl State {
             background: None,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: 0,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             layer_pool: None,
         }
     }
@@ -1109,12 +1119,12 @@ impl Shared {
         self.lock().target_bytes
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn note_layer_pool_report(&self, report: PoolMemoryReport) {
         self.lock().layer_pool = Some(report);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.lock().layer_pool
     }
@@ -1437,7 +1447,7 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
     let guard = PanicGuard::new(Arc::clone(&shared));
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     shared.note_target_bytes(renderer.gpu_target_bytes());
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     shared.note_layer_pool_report(renderer.layer_pool_report());
     let mut feedback = FeedbackQueue::new();
     let mut surface = SurfaceMismatch::new();
@@ -1457,7 +1467,7 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
         }
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         let flow = with_frame_pool(|| {
             frame_tick(
@@ -1535,6 +1545,13 @@ fn frame_tick(
     let Some(request) = shared.take_frame_for_drawable(target, degrade) else {
         renderer.release_upload_slot();
         return ControlFlow::Continue(());
+    };
+    let request = match request.expand(Instant::now()) {
+        Ok(request) => request,
+        Err(error) => {
+            shared.publish_error(error);
+            return ControlFlow::Break(());
+        }
     };
     if let Some(linear) = shared.take_background() {
         renderer.set_background_color(linear);
@@ -1667,6 +1684,10 @@ mod tests {
     fn request(index: u32, surface: (u32, u32)) -> crate::render::frame::FrameRequest {
         crate::render::frame::FrameRequest {
             index: FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan: Plan::Full,
             surface,
@@ -1805,6 +1826,10 @@ mod tests {
         assert!(!frame.has_pending());
         let request = |index: u32, plan: Plan| crate::render::frame::FrameRequest {
             index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan,
             surface: (1, 1),

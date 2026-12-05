@@ -101,7 +101,7 @@ impl LayerTargets {
         self.cache_frame.evictions = self.cache_frame.evictions.saturating_add(evictions);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.pool.memory_report()
     }

@@ -524,6 +524,7 @@ const MAX_SEGMENTS_PER_OP: u32 = 64;
 
 const CLIP_TABLE_LIMIT: usize = 2048;
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 const CHANGE_MERGE_GAP: u32 = 8;
 
 struct ChunkSegment {
@@ -620,6 +621,7 @@ impl ChangeSet {
         self.ranges.push(range);
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn merged(&mut self) -> &[std::ops::Range<u32>] {
         if !self.sorted {
             self.ranges.sort_unstable_by_key(|range| range.start);
@@ -938,18 +940,22 @@ impl InstanceBuffer {
         out.extend(self.clips().iter().copied().map(ClipChain::gpu_entry));
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn changes(&mut self) -> &[std::ops::Range<u32>] {
         self.changed.merged()
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn changes_runs(&mut self) -> &[std::ops::Range<u32>] {
         self.changed_runs.merged()
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn changes_quads(&mut self) -> &[std::ops::Range<u32>] {
         self.changed_quads.merged()
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn clear_changes(&mut self) {
         self.changed.clear();
         self.changed_runs.clear();
@@ -1401,10 +1407,12 @@ impl InstanceEncoder {
         self.palette = palette;
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn ops_transform_epoch(&self) -> u32 {
         self.buffer.ops_transform_epoch
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn rebuild_ops<S: ChunkSource>(&mut self, source: &S) {
         build_ops(
             &mut self.buffer,
@@ -1830,6 +1838,7 @@ impl InstanceEncoder {
         Ok(ops_stale)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn release_chunk(&mut self, chunk: crate::paint::scene::ChunkId) {
         let slot = chunk.slot() as usize;
         let matches = self.buffer.segments.get(slot).is_some_and(|entry| {
@@ -1852,30 +1861,37 @@ impl InstanceEncoder {
         self.fast_encodes
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn encoded_chunks(&self) -> usize {
         self.encoded_chunks
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn encoded_geometry_chunks(&self) -> usize {
         self.encoded_geometry_chunks
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn written_bytes(&self) -> usize {
         self.written_bytes
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn reused_segments(&self) -> usize {
         self.reused_segments
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn scanned_chunks(&self) -> usize {
         self.scanned_chunks
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn needs_reset(&self, scale: DevicePixelRatio) -> bool {
         self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn invalidate(&mut self) {
         self.buffer.reset();
         self.chains.clear();
@@ -1893,6 +1909,7 @@ impl InstanceEncoder {
         &self.buffer
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn buffer_mut(&mut self) -> &mut InstanceBuffer {
         &mut self.buffer
     }

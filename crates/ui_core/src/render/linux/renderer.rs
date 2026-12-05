@@ -13,13 +13,9 @@ use smol_str::{SmolStr, format_smolstr};
 use wayland_client::protocol::wl_surface;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-#[cfg(feature = "test-support")]
-use crate::paint::instance::InstanceBuffer;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::layer::PoolMemoryReport;
-#[cfg(feature = "test-support")]
-use crate::render::linux::readback::ReadbackImage;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::timer::FrameTimings;
 #[cfg(feature = "perf-probe")]
 use crate::render::timer::GpuTimings;
@@ -119,7 +115,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         match &self.target {
             RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
@@ -143,11 +139,21 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish(&mut self, request: FrameRequest) -> RenderStats {
         if self.error.is_some() {
             return RenderStats::default();
         }
+        let request = match &self.target {
+            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.error = Some(StickyError::capture(error));
+                    return RenderStats::default();
+                }
+            },
+            RenderTarget::Window(_) => request,
+        };
         match &mut self.target {
             RenderTarget::Offscreen(gpu) => {
                 if gpu.surface() != request.surface
@@ -254,23 +260,6 @@ impl Renderer {
             RenderTarget::Window(window) => window.observed_timings,
         }
     }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn render_snapshot(
-        &mut self,
-        buffer: &InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-    ) -> Result<ReadbackImage, EngineError> {
-        match &mut self.target {
-            RenderTarget::Offscreen(gpu) => gpu.render_snapshot(buffer, palette, layers),
-            RenderTarget::Window(_) => Err(EngineError::AppInit {
-                detail: SmolStr::new_static(
-                    "render_snapshot requires an offscreen renderer (window renderer is threaded)",
-                ),
-            }),
-        }
-    }
 }
 
 enum StickyError {
@@ -341,7 +330,7 @@ struct WindowRenderer {
     samples: Vec<GpuTimerSample>,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -376,7 +365,7 @@ impl WindowRenderer {
             samples: Vec::with_capacity(3),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             last_published: None,
         })
     }
@@ -386,12 +375,12 @@ impl WindowRenderer {
         self.shared.target_bytes()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.shared.layer_pool_report()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -449,7 +438,7 @@ impl WindowRenderer {
             feedback.samples.len() <= 3,
             "at most three GPU sections per frame"
         );
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             debug_assert!(
                 self.last_published
@@ -526,7 +515,7 @@ struct State {
     background: Option<[f32; 4]>,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: u64,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     layer_pool: Option<PoolMemoryReport>,
 }
 
@@ -542,7 +531,7 @@ impl State {
             background: None,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: 0,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             layer_pool: None,
         }
     }
@@ -645,12 +634,12 @@ impl Shared {
         self.lock().target_bytes
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn note_layer_pool_report(&self, report: PoolMemoryReport) {
         self.lock().layer_pool = Some(report);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.lock().layer_pool
     }
@@ -831,18 +820,14 @@ fn run_gpu_loop(
     loop {
         if let Some(next) = shared.take_frame() {
             pending = Some(match pending.take() {
-                None => next,
-                Some(older) => {
-                    let mut newer = next;
-                    newer.plan = older.plan.merge(newer.plan);
-                    newer
-                }
+                None => next.expand(Instant::now())?,
+                Some(older) => next.merge_dropped(older).expand(Instant::now())?,
             });
         }
         drain_completed(renderer, shared, submitted)?;
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         if shared.shutdown_requested() {
             return Ok(());
@@ -1013,6 +998,10 @@ mod tests {
     fn frame_request(index: u32) -> crate::render::frame::FrameRequest {
         crate::render::frame::FrameRequest {
             index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan: Plan::Full,
             surface: (1, 1),
@@ -1264,6 +1253,10 @@ mod tests {
         assert!(!frame.has_pending());
         let request = |index: u32, plan: Plan| crate::render::frame::FrameRequest {
             index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan,
             surface: (1, 1),

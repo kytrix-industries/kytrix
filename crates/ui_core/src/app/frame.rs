@@ -37,12 +37,19 @@ pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutco
     perf_frame_begin!(window);
     app.atlas_fanout = 0;
     let outcome = frame_impl(app, window);
+
     let committed = matches!(
         outcome.as_ref(),
         Some(Ok(crate::window::FrameOutcome::Committed(_)))
     );
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     if !committed && let Some(target) = app.windows.get_mut(&window) {
         target.pump_motion_frame(app.clock);
+    }
+    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    if !committed && let Some(target) = app.windows.get_mut(&window) {
+        target.pump_scene_frame();
     }
     #[cfg(feature = "perf-probe")]
     {

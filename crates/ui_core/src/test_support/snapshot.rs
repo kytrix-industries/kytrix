@@ -1469,6 +1469,7 @@ mod tests {
             ab_assert_run_headers(&app, scene);
         }
         match scene {
+            AbClipScene::Scroll if verify_run_headers => app.read_pixels(),
             AbClipScene::Scroll => {
                 let slots = app
                     .app()

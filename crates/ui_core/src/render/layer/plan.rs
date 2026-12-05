@@ -229,7 +229,7 @@ impl LayerTargetPool {
         self.report.observe(0, 0);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn memory_report(&self) -> PoolMemoryReport {
         self.report
     }

@@ -10,9 +10,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
 };
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::paint::instance::InstanceBuffer;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::render::compositor::Plan;
 #[cfg(feature = "perf-probe")]
 use crate::render::timer::GpuTimings;
@@ -274,7 +274,7 @@ impl GpuRenderer {
         self.surface
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.layer_targets.pool_report()
     }
@@ -408,7 +408,7 @@ impl GpuRenderer {
         Ok(rebuilt)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn resize(&mut self, size: (u32, u32)) -> Result<(), EngineError> {
         persist::resize_offscreen(self, size)
     }
@@ -430,7 +430,7 @@ impl GpuRenderer {
         record::prime_detached(self, swapchain)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -490,7 +490,7 @@ impl GpuRenderer {
         self.shared.adapter_warp()
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(all(feature = "perf-probe", any(test, feature = "test-support")))]
     fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
         self.observed_stats = stats;
         self.observed_timings = timings.gpu_timings();
@@ -508,7 +508,7 @@ impl GpuRenderer {
         self.submit_snapshot(index, &payload, frame, timings)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn finish_sync(
         &mut self,
         slot: FrameSlot,
@@ -589,7 +589,7 @@ impl GpuRenderer {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &InstanceBuffer,
@@ -766,6 +766,7 @@ struct UploadSlot {
     alpha_capacity: u32,
     alpha_ptr: *mut u8,
     alpha_epoch: u64,
+    instance_epoch: u32,
 }
 
 unsafe impl Send for UploadSlot {}

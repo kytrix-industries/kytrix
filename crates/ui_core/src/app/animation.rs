@@ -3219,4 +3219,54 @@ mod cpu_motion_tests {
             "新动画完成事件不得重复"
         );
     }
+
+    #[test]
+    fn a_cancelled_scene_expands_to_the_base_palette_in_one_frame_on_the_render_path() {
+        use crate::render::frame::FrameRequest;
+        let (mut app, node, _sink, log) = setup();
+        let window = app.window_id();
+        let id = animate_translate(&mut app, node, LogicalPoint::new(px(40.0), px(0.0)), 1000);
+        assert!(drive_until(&mut app, has_handoff));
+        let start = app.app().clock();
+        let _ = sample_expander(&app, deadline_series(start, Duration::from_millis(9), 8));
+        assert!(app.app_mut().cancel_animation(&id));
+        let _ = app.drain().expect("取消帧");
+        app.app_mut()
+            .request_node_repaint(window, node)
+            .expect("取消后重绘");
+        let _ = app.drain().expect("取消重绘帧");
+        assert_eq!(kinds(&log), vec![AnimationEndKind::Cancelled]);
+        let scene = Arc::clone(app.pending_scene().expect("取消后的 Scene"));
+        let surface = scene.meta().surface;
+        let scale = scene.meta().scale.factor();
+        let request = FrameRequest::from_scene(
+            crate::window::FrameIndex::from_raw(1),
+            Arc::clone(&scene),
+            start + Duration::from_millis(500),
+            surface,
+            scale,
+            #[cfg(target_os = "linux")]
+            crate::math::LogicalSize::new(px(800.0), px(600.0)),
+            #[cfg(target_os = "linux")]
+            1,
+        );
+        let expanded = request
+            .expand(std::time::Instant::now())
+            .expect("展开取消后的 Scene");
+        assert_eq!(
+            expanded
+                .payload
+                .palette()
+                .expect("palette")
+                .device_transforms(),
+            scene.palette().device_transforms(),
+            "S-04：取消后的 Scene 在渲染请求展开路径上必须 1 帧归位（无旧 patch）"
+        );
+        assert!(expanded.payload.bounds_reliable());
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Cancelled],
+            "展开不得再派发完成"
+        );
+    }
 }

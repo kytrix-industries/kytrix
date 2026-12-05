@@ -1,3 +1,7 @@
+#[cfg(test)]
+use crate::render::delta::{ScrollDelta, ScrollTable};
+#[cfg(test)]
+use crate::render::frame::FramePayload;
 use crate::{
     app::App,
     error::{EngineError, PixelHarnessCause},
@@ -8,8 +12,6 @@ use crate::{
         backend::compositor::GpuRenderer,
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,
-        delta::{ScrollDelta, ScrollTable},
-        frame::FramePayload,
         timer::FrameTimings,
     },
     test_support::{
@@ -21,10 +23,12 @@ use crate::{
 
 pub type ScrollSlot = (LogicalPoint, DeviceRect);
 
+#[cfg(test)]
 fn attach_palette(window: &Window, payload: &mut FramePayload) {
     payload.set_palette(Some(window.tree().chains().palette_payload()));
 }
 
+#[cfg(test)]
 pub(crate) fn attach_layers(window: &Window, payload: &mut FramePayload) {
     let layers = window.tree().layers().published();
     payload.set_layers(Some(layers));
@@ -34,11 +38,10 @@ pub fn render_offscreen(
     app: &App,
     window: &Window,
     size: (u32, u32),
-    scale: DevicePixelRatio,
-    scroll: &[ScrollSlot],
+    _scale: DevicePixelRatio,
+    _scroll: &[ScrollSlot],
 ) -> Result<SnapshotImage, EngineError> {
-    let (offsets, clip) = scroll_payload(scroll, scale);
-    render_offscreen_payload(app, window, size, offsets, clip)
+    render_offscreen_scene(app, window, size, std::time::Instant::now())
 }
 
 #[cfg(test)]
@@ -53,6 +56,7 @@ pub(crate) fn render_offscreen_painted(
     render_offscreen_payload(app, window, size, offsets, clip)
 }
 
+#[cfg(test)]
 fn render_offscreen_payload(
     app: &App,
     window: &Window,
@@ -69,6 +73,33 @@ fn render_offscreen_payload(
     let mut frame = FramePlan::new(Plan::Full, true);
     let mut timings = FrameTimings::new();
     renderer.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
+    readback(&mut renderer)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn render_offscreen_scene(
+    app: &App,
+    window: &Window,
+    size: (u32, u32),
+    now: std::time::Instant,
+) -> Result<SnapshotImage, EngineError> {
+    let scene = window
+        .pending_scene()
+        .cloned()
+        .ok_or(EngineError::PixelHarness {
+            cause: PixelHarnessCause::NoCommittedFrame,
+        })?;
+    let mut renderer = offscreen_gpu(size)?;
+    upload_atlases(app, &mut renderer);
+    let expanded = crate::render::compose::expand_at(&scene, now, now)?;
+    let mut frame = FramePlan::new(Plan::Full, true);
+    let mut timings = FrameTimings::new();
+    renderer.submit_snapshot(
+        FrameIndex::from_raw(1),
+        &expanded.payload,
+        &mut frame,
+        &mut timings,
+    )?;
     readback(&mut renderer)
 }
 
@@ -128,7 +159,11 @@ impl PersistentPixels {
                 cause: PixelHarnessCause::SurfaceResized,
             });
         }
-        let buffer = inline_buffer(target)?;
+        let scene = target.pending_scene().ok_or(EngineError::PixelHarness {
+            cause: PixelHarnessCause::NoCommittedFrame,
+        })?;
+        let now = std::time::Instant::now();
+        let expanded = crate::render::compose::expand_at(scene, now, now)?;
         let damage = record.damage.clone();
         let plan = if record.damage_full {
             Plan::Full
@@ -143,16 +178,15 @@ impl PersistentPixels {
             )
         };
         upload_atlases(app, &mut self.renderer);
-        let (offsets, clip) =
-            painted_scroll_payload(target.scroll_slots(), target.device_pixel_ratio());
-        let mut payload = FramePayload::full(buffer, offsets, clip);
-        attach_palette(target, &mut payload);
-        attach_layers(target, &mut payload);
         let fresh = self.renderer.is_fresh();
         let mut frame = FramePlan::new(plan, fresh);
         let mut timings = FrameTimings::new();
-        self.renderer
-            .submit_snapshot(record.frame_index, &payload, &mut frame, &mut timings)?;
+        self.renderer.submit_snapshot(
+            record.frame_index,
+            &expanded.payload,
+            &mut frame,
+            &mut timings,
+        )?;
         let pixels = readback(&mut self.renderer)?;
         Ok(match (fresh, plan) {
             (false, Plan::Partial(_)) => PixelFrame::Incremental { pixels, damage },
@@ -264,6 +298,7 @@ pub fn changed_pixels(
     outside
 }
 
+#[cfg(test)]
 fn inline_buffer(window: &Window) -> Result<&crate::paint::instance::InstanceBuffer, EngineError> {
     window.instance_buffer().ok_or(EngineError::PixelHarness {
         cause: PixelHarnessCause::NotInlineWindow,
@@ -353,24 +388,7 @@ fn offscreen_gpu(size: (u32, u32)) -> Result<GpuRenderer, EngineError> {
     }
 }
 
-fn scroll_payload(
-    scroll: &[ScrollSlot],
-    scale: DevicePixelRatio,
-) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
-    let deltas: Vec<ScrollDelta> = scroll
-        .iter()
-        .enumerate()
-        .map(|(slot, (offset, viewport))| ScrollDelta {
-            slot: slot as u32,
-            parent: 0,
-            offset: *offset,
-            own_viewport: *viewport,
-            clean: true,
-        })
-        .collect();
-    table_payload(&deltas, scale)
-}
-
+#[cfg(test)]
 pub(crate) fn painted_scroll_payload(
     scroll: &[crate::render::delta::ScrollSlotPaint],
     scale: DevicePixelRatio,
@@ -389,6 +407,7 @@ pub(crate) fn painted_scroll_payload(
     table_payload(&deltas, scale)
 }
 
+#[cfg(test)]
 fn table_payload(
     deltas: &[ScrollDelta],
     scale: DevicePixelRatio,
@@ -499,7 +518,10 @@ pub fn describe_error(error: &SnapshotError) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{PersistentPixels, PixelFrame, changed_pixels, compare_pixels, pixel};
+    use super::{
+        PersistentPixels, PixelFrame, changed_pixels, compare_pixels, covering_size, pixel,
+        render_offscreen_scene,
+    };
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing},
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Vec2, px},
@@ -3499,5 +3521,256 @@ mod tests {
                 "稳定帧内部必须与直接重绘逐字节一致：{point:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_scene_expand_submit_path_matches_the_painted_reference_for_scrolled_content() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let (viewport, handle) = mount_scrolled_viewport(&mut app);
+        let window_id = app.window_id();
+        {
+            let tree = app
+                .app_mut()
+                .window_mut(window_id)
+                .expect("窗口")
+                .tree_mut();
+            for row in 0..12u32 {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(
+                        px(10.0),
+                        px(row as f32 * 90.0),
+                        px(180.0),
+                        px(60.0),
+                    ))
+                    .paint(if row % 2 == 0 { blue() } else { white() })
+                    .build(tree, viewport)
+                    .expect("滚动行");
+            }
+        }
+        app.app_mut()
+            .set_scroll_content(&handle, LogicalSize::new(px(240.0), px(1200.0)))
+            .expect("内容尺寸");
+        app.app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+            .expect("滚动");
+        let _ = drain(&mut app);
+        let painted = baseline_scrolled(&app);
+        let size = {
+            let window = app.app().window(window_id).expect("窗口");
+            covering_size(window).expect("可读回尺寸")
+        };
+        let expanded = render_offscreen_scene(
+            app.app(),
+            app.app().window(window_id).expect("窗口"),
+            size,
+            std::time::Instant::now(),
+        )
+        .expect("expand→submit 读回");
+        assert_eq!(
+            painted, expanded,
+            "S-03：新 expand→submit 路径必须与 painted 参考逐字节一致（滚动+裁剪）"
+        );
+    }
+    #[test]
+    fn the_scene_expand_submit_path_matches_the_painted_reference_for_nested_scroll_bake() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let (outer, outer_handle) = mount_scrolled_viewport(&mut app);
+        let inner = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(24.0))
+                        .top(px(24.0))
+                        .size(px(160.0), px(120.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, outer)
+                .expect("内层滚动容器")
+        };
+        let inner_handle = app
+            .app_mut()
+            .make_scroll(window, inner, crate::interaction::ScrollConfig::default())
+            .expect("内层滚动登记");
+        app.app_mut()
+            .set_scroll_content(&inner_handle, LogicalSize::new(px(160.0), px(800.0)))
+            .expect("内层内容尺寸");
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            for row in 0..8u32 {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(
+                        px(8.0),
+                        px(row as f32 * 70.0),
+                        px(140.0),
+                        px(50.0),
+                    ))
+                    .paint(if row % 2 == 0 {
+                        red_fill()
+                    } else {
+                        green_fill()
+                    })
+                    .build(tree, inner)
+                    .expect("内层行");
+            }
+            let clipped = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(12.0))
+                        .top(px(40.0))
+                        .size(px(130.0), px(60.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, inner)
+                .expect("内层裁剪容器");
+            for index in 0..3u32 {
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(
+                        px(0.0),
+                        px(index as f32 * 18.0),
+                        px(120.0),
+                        px(16.0),
+                    ))
+                    .paint(if index % 2 == 0 {
+                        green_fill()
+                    } else {
+                        red_fill()
+                    })
+                    .build(tree, clipped)
+                    .expect("裁剪行");
+            }
+        }
+        app.app_mut()
+            .scroll_to(&inner_handle, LogicalPoint::new(px(0.0), px(60.0)))
+            .expect("内层滚动");
+        app.app_mut()
+            .scroll_to(&outer_handle, LogicalPoint::new(px(0.0), px(200.0)))
+            .expect("外层滚动");
+        let _ = drain(&mut app);
+        let scene = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .pending_scene()
+            .cloned()
+            .expect("场景");
+        let clipped_baked = scene
+            .order()
+            .iter()
+            .filter_map(|id| scene.chunk(*id))
+            .filter(|chunk| {
+                scene
+                    .palette()
+                    .chain(chunk.chain)
+                    .is_some_and(|chain| !chain.clip.is_none())
+                    && chunk.bake != LogicalPoint::ZERO
+            })
+            .count();
+        assert!(
+            clipped_baked > 0,
+            "嵌套滚动必须在 clip 链内产生非零 bake，否则测试没有覆盖带裁剪的 bake≠0"
+        );
+        let painted = baseline_scrolled(&app);
+        let size = covering_size(app.app().window(window).expect("窗口")).expect("尺寸");
+        let expanded = render_offscreen_scene(
+            app.app(),
+            app.app().window(window).expect("窗口"),
+            size,
+            std::time::Instant::now(),
+        )
+        .expect("expand→submit 读回");
+        assert_eq!(
+            painted, expanded,
+            "S-03：嵌套滚动（bake≠0）新路径必须与 painted 参考逐字节一致"
+        );
+    }
+
+    #[test]
+    fn the_scene_expand_submit_path_matches_the_painted_reference_for_clipped_canvas() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let clip = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(120.0))
+                        .top(px(90.0))
+                        .size(px(120.0), px(90.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .paint(white())
+                .build(tree, root)
+                .expect("裁剪容器")
+        };
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let canvas = canvas_with_quad(
+                LogicalRect::new(px(0.0), px(0.0), px(220.0), px(180.0)),
+                LogicalRect::new(px(10.0), px(10.0), px(180.0), px(150.0)),
+                Color::srgb(1.0, 0.0, 0.0, 1.0),
+            );
+            NodeBuilder::canvas(canvas)
+                .layout_override(LogicalRect::new(px(0.0), px(0.0), px(220.0), px(180.0)))
+                .build(tree, clip)
+                .expect("裁剪画布");
+        }
+        let _ = drain(&mut app);
+        let painted = baseline_scrolled(&app);
+        let size = covering_size(app.app().window(window).expect("窗口")).expect("尺寸");
+        let expanded = render_offscreen_scene(
+            app.app(),
+            app.app().window(window).expect("窗口"),
+            size,
+            std::time::Instant::now(),
+        )
+        .expect("expand→submit 读回");
+        assert_eq!(
+            painted, expanded,
+            "S-03：裁剪 canvas 新路径必须与 painted 参考逐字节一致"
+        );
+    }
+
+    #[test]
+    fn the_scene_expand_submit_path_matches_the_painted_reference_for_a_shifted_popup() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let (id, _content, _panel) = panel_popup(&mut app, crate::popup::PopupAnimation::None);
+        let _ = drain(&mut app);
+        let anchor = LogicalRect::new(px(100.0), px(100.0), px(60.0), px(20.0));
+        let settled = app.app().popup_rect(id).expect("rect").hit;
+        assert!(
+            settled.origin.x != anchor.origin.x || settled.origin.y != anchor.origin.y,
+            "弹出面板必须相对 anchor 矩形偏移，否则测试没有覆盖 popup offset：settled={settled:?} anchor={anchor:?}"
+        );
+        let painted = baseline_scrolled(&app);
+        let size = covering_size(app.app().window(window).expect("窗口")).expect("尺寸");
+        let expanded = render_offscreen_scene(
+            app.app(),
+            app.app().window(window).expect("窗口"),
+            size,
+            std::time::Instant::now(),
+        )
+        .expect("expand→submit 读回");
+        assert_eq!(
+            painted, expanded,
+            "S-03：popup 偏移新路径必须与 painted 参考逐字节一致"
+        );
     }
 }

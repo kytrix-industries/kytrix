@@ -283,7 +283,7 @@ pub(crate) struct GpuRenderer {
     observed_stats: RenderStats,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     snapshot_index: u32,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
@@ -402,7 +402,7 @@ impl GpuRenderer {
             observed_stats: RenderStats::default(),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             snapshot_index: 0,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
@@ -417,7 +417,7 @@ impl GpuRenderer {
         self.surface
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.layer_targets.pool_report()
     }
@@ -627,7 +627,7 @@ impl GpuRenderer {
         })
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -678,7 +678,7 @@ impl GpuRenderer {
         self.observed_timings
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(all(feature = "perf-probe", any(test, feature = "test-support")))]
     fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
         self.observed_stats = stats;
         self.observed_timings = timings.gpu_timings();
@@ -784,7 +784,7 @@ impl GpuRenderer {
         self.readback.fetch(size)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &crate::paint::instance::InstanceBuffer,
@@ -1078,7 +1078,7 @@ impl GpuRenderer {
         self.last_sequence = slot.signal_value;
         Ok((draw_calls, geometry_uploaded_bytes, fast_path_draws, blit))
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn finish_sync(
         &mut self,
         slot: FrameSlot,
@@ -1992,6 +1992,7 @@ struct UploadSlot {
     palette_epoch: u32,
     alpha_capacity: u32,
     alpha_token: u64,
+    instance_epoch: u32,
     regions: UploadRegions,
 }
 
@@ -2097,23 +2098,40 @@ impl UploadArena {
         let palette_write =
             palette.is_some_and(|palette| self.slots[slot].palette_epoch != palette.epoch());
         let alpha_write = self.slots[slot].alpha_token != alpha_token;
-        mirror.prepare(slot, payload);
+        let capacity_grew = needs_instances
+            || needs_runs
+            || needs_quads
+            || needs_clips
+            || needs_palette
+            || needs_alpha;
+        let upload_instances = crate::render::frame::should_upload_instances(
+            payload.content_epoch(),
+            self.slots[slot].instance_epoch,
+            capacity_grew,
+        );
         #[cfg(feature = "perf-probe")]
-        let uploaded = {
-            let (instances, runs, quads) = mirror.uploaded_bytes();
-            crate::render::stats::glyph_upload_bytes(instances, runs, quads)
-        };
+        let mut uploaded = crate::render::stats::glyph_upload_bytes(0, 0, 0);
+        if upload_instances {
+            mirror.prepare(slot, payload);
+            #[cfg(feature = "perf-probe")]
+            {
+                let (instances, runs, quads) = mirror.uploaded_bytes();
+                uploaded = crate::render::stats::glyph_upload_bytes(instances, runs, quads);
+            }
+        }
         unsafe {
-            mirror.instances().copy_into(base);
-            mirror.runs().copy_into(base.add(regions.runs as usize));
-            mirror.quads().copy_into(base.add(regions.quads as usize));
-            if !clips.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    bytemuck::cast_slice::<crate::paint::instance::GpuClipEntry, u8>(clips)
-                        .as_ptr(),
-                    base.add(regions.clips as usize),
-                    clips.len() * 48,
-                );
+            if upload_instances {
+                mirror.instances().copy_into(base);
+                mirror.runs().copy_into(base.add(regions.runs as usize));
+                mirror.quads().copy_into(base.add(regions.quads as usize));
+                if !clips.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        bytemuck::cast_slice::<crate::paint::instance::GpuClipEntry, u8>(clips)
+                            .as_ptr(),
+                        base.add(regions.clips as usize),
+                        clips.len() * 48,
+                    );
+                }
             }
             if let Some(palette) = palette
                 && palette_write
@@ -2166,7 +2184,10 @@ impl UploadArena {
         if alpha_write {
             self.slots[slot].alpha_token = alpha_token;
         }
-        mirror.finish(slot);
+        if upload_instances {
+            mirror.finish(slot);
+            self.slots[slot].instance_epoch = payload.content_epoch();
+        }
         let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
         upload.palette = palette_count;
         #[cfg(feature = "perf-probe")]
@@ -2227,6 +2248,7 @@ impl UploadSlot {
             palette_epoch: u32::MAX,
             alpha_capacity,
             alpha_token: ALPHA_TOKEN_NONE,
+            instance_epoch: u32::MAX,
             regions: UploadRegions {
                 runs: run_offset,
                 quads: quad_offset,

@@ -4,6 +4,10 @@ use super::Window;
 #[cfg(feature = "test-support")]
 use crate::paint::instance::InstanceBuffer;
 #[cfg(feature = "test-support")]
+use crate::render::compose::ComposeStats;
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::render::delta::{FrameHeader, SceneDelta};
+#[cfg(feature = "test-support")]
 use crate::test_support::record::{DeltaRecord, PaintLog};
 use crate::{
     error::EngineError,
@@ -13,10 +17,6 @@ use crate::{
     paint::{
         pass::{PaintPass, PaintReport},
         scene::{ChunkId, ChunkStore},
-    },
-    render::{
-        compose::ComposeStats,
-        delta::{FrameHeader, SceneDelta},
     },
 };
 
@@ -178,74 +178,44 @@ pub(crate) fn paint_frame(
             paint_report
         }
     };
+    #[cfg(any(test, feature = "test-support"))]
     let mut report = report;
+    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    let report = report;
     if full_paint {
         perf_class!(Full);
     } else if report.order_rebuilt || structure_changed || order_dirty || !removed.is_empty() {
         perf_class!(Structural);
     }
-    let mut delta = {
-        perf_guard!(Delta);
-        let surface = window.surface;
-        let mut delta = SceneDelta::empty(FrameHeader {
-            index: crate::window::FrameIndex::default(),
-            plan: crate::render::compositor::Plan::Idle,
-            surface,
-            scale,
-            #[cfg(target_os = "linux")]
-            surface_local: window.size(),
-            #[cfg(target_os = "linux")]
-            buffer_scale: window.buffer_scale,
-            published_at: std::time::Instant::now(),
-        });
-        let full = window.delta_builder.full_for(scale);
-        let scroll_start = delta.scroll.len();
-        {
-            let Window {
-                tree,
-                delta_builder,
-                scroll_slots,
-                ..
-            } = window;
-            delta_builder.collect(&mut tree.chunks, geometry, scroll_slots, full, &mut delta);
-            delta.layers = tree.layers_mut().snapshot();
-        }
-        for entry in &mut delta.scroll[scroll_start..] {
-            let nested = entry.slot != 0 && window.scroll_slot_has_nested(entry.slot);
-            entry.clean = full_paint || !nested;
-        }
-        for chunk in removed {
-            window.delta_builder.note_removed(chunk, &mut delta);
-        }
-        delta
-    };
-    delta.palette = window.tree.chains_mut().take_palette();
-    delta.motion = window.take_motion();
-    delta.scroll_slides = crate::app::scroll_motion::take_slides(window, full_paint);
-    delta.scroll_thumbs = scroll_thumb_overlays(window);
-    {
-        perf_guard!(Absorb);
-        if let Some(previous) = window.pending_delta.take() {
-            crate::render::delta::absorb(previous, &mut delta);
-        }
-    }
-    delta.image_layers = window.image_drawable_layers;
-    let scroll_pending = !delta.scroll.is_empty();
-    let motion_pending = delta.motion.is_some();
-    let slides_pending = delta
-        .scroll_slides
+    let palette = window.tree.chains_mut().take_palette();
+    let layers = window.tree.layers_mut().snapshot();
+    let motion = window.take_motion();
+    let scroll_slides = crate::app::scroll_motion::take_slides(window, full_paint);
+    let thumbs = scroll_thumb_overlays(window);
+    let image_layers = window.image_drawable_layers;
+    let motion_pending = motion.as_ref().is_some_and(|table| !table.is_empty());
+    let slides_pending = scroll_slides
         .as_ref()
         .is_some_and(|slides| !slides.is_empty());
-    #[cfg(feature = "test-support")]
-    {
-        report.delta = DeltaRecord {
-            full: delta.full,
-            order_some: delta.order.is_some(),
-            chunks: delta.chunks.len(),
-            removed: delta.removed.len(),
-            scroll: delta.scroll.len(),
-        };
-    }
+    let previous_scene = window
+        .pending_scene
+        .clone()
+        .or_else(|| window.published_scene.clone());
+    let scroll_pending = match previous_scene.as_deref() {
+        None => true,
+        Some(previous) => {
+            previous.scroll().len() != window.scroll_slots.len()
+                || previous
+                    .scroll()
+                    .iter()
+                    .zip(window.scroll_slots.iter())
+                    .any(|(before, after)| {
+                        before.offset != after.offset
+                            || before.parent != after.parent
+                            || before.viewport != after.viewport
+                    })
+        }
+    };
     let publish = perf_stage!(
         Encode,
         super::frame::publish_decision(
@@ -253,69 +223,141 @@ pub(crate) fn paint_frame(
             &report,
             scroll_pending,
             motion_pending,
-            slides_pending,
+            slides_pending
         )
     );
-    if let super::frame::PublishDecision::Publish(plan) = publish {
-        delta.header.plan = plan;
-    }
     window.pending_publish = Some(publish);
-    if let super::frame::PublishDecision::Publish(_) = publish
-        && let Some(mut composed) = perf_stage!(Encode, compose_inline(window, &delta))?
+    let content_changed = full_paint
+        || report.rebuilt > 0
+        || report.order_rebuilt
+        || structure_changed
+        || order_dirty
+        || !removed.is_empty()
+        || palette.is_some();
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     {
-        if composed.plan == crate::render::compositor::Plan::Idle {
-            composed.plan = crate::render::compositor::Plan::Full;
-        }
-        #[cfg(feature = "perf-probe")]
-        crate::perf::note_instance_reencoded(composed.stats.written_bytes);
-        #[cfg(feature = "perf-probe")]
-        crate::perf::note_compose_counts(
-            composed.stats.encoded_chunks,
-            composed.stats.reused_segments,
-        );
-        report = annotate_report(report, composed.stats);
-        window.pending_payload = Some(composed);
-    }
-    #[cfg(test)]
-    {
-        let content_changed = full_paint
-            || !delta.chunks.is_empty()
-            || !delta.removed.is_empty()
-            || delta.order.is_some()
-            || delta.palette.is_some();
-        let scene = crate::paint::scene::SceneBuilder {
-            chunks: &window.tree.chunks,
-            geometry,
-            scroll: &window.scroll_slots,
-            previous: window.pending_scene.as_deref(),
-            palette: delta
-                .palette
-                .as_ref()
-                .map(|update| std::sync::Arc::clone(&update.values)),
-            layers: delta.layers.clone(),
-            motion: delta.motion.clone(),
-            scroll_slides: delta.scroll_slides.clone(),
-            thumbs: delta.scroll_thumbs.clone(),
-            damage: crate::paint::scene::DamagePlan::from_summary(
-                report.damage.full,
-                window.damage.rects(),
-            ),
-            image_layers: delta.image_layers,
-            content_changed,
-            meta: crate::paint::scene::SceneMeta {
-                window: window.id,
-                index: crate::window::FrameIndex::at_least_one(
-                    window.frame_index().get().saturating_add(1),
-                ),
-                surface: window.surface,
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        let surface = window.surface;
+        let delta = {
+            perf_guard!(Delta);
+            let mut delta = SceneDelta::empty(FrameHeader {
+                index: crate::window::FrameIndex::default(),
+                plan: match publish {
+                    super::frame::PublishDecision::Publish(plan) => plan,
+                    _ => crate::render::compositor::Plan::Idle,
+                },
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+                surface,
                 scale,
+                #[cfg(target_os = "linux")]
+                surface_local: window.size(),
+                #[cfg(target_os = "linux")]
+                buffer_scale: window.buffer_scale,
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
                 published_at: std::time::Instant::now(),
-            },
+            });
+            let full = window.delta_builder.full_for(scale);
+            let scroll_start = delta.scroll.len();
+            {
+                let Window {
+                    tree,
+                    delta_builder,
+                    scroll_slots,
+                    ..
+                } = window;
+                delta_builder.collect(&mut tree.chunks, geometry, scroll_slots, full, &mut delta);
+            }
+            for entry in &mut delta.scroll[scroll_start..] {
+                let nested = entry.slot != 0 && window.scroll_slot_has_nested(entry.slot);
+                entry.clean = full_paint || !nested;
+            }
+            for chunk in removed.iter().copied() {
+                window.delta_builder.note_removed(chunk, &mut delta);
+            }
+            delta.layers = layers.clone();
+            delta.palette = palette.clone();
+            delta.motion = motion.clone();
+            delta.scroll_slides = scroll_slides.clone();
+            delta.scroll_thumbs = thumbs.clone();
+            delta.image_layers = image_layers;
+            {
+                perf_guard!(Absorb);
+                if let Some(previous) = window.pending_delta.take() {
+                    crate::render::delta::absorb(previous, &mut delta);
+                }
+            }
+            delta
+        };
+        #[cfg(feature = "test-support")]
+        {
+            report.delta = DeltaRecord {
+                full: delta.full,
+                order_some: delta.order.is_some(),
+                chunks: delta.chunks.len(),
+                removed: delta.removed.len(),
+                scroll: delta.scroll.len(),
+            };
         }
-        .build();
-        window.pending_scene = Some(std::sync::Arc::new(scene));
+        if let super::frame::PublishDecision::Publish(_) = publish
+            && let Some(mut composed) = perf_stage!(Encode, compose_inline(window, &delta))?
+        {
+            if composed.plan == crate::render::compositor::Plan::Idle {
+                composed.plan = crate::render::compositor::Plan::Full;
+            }
+            #[cfg(feature = "perf-probe")]
+            crate::perf::note_instance_reencoded(composed.stats.written_bytes);
+            #[cfg(feature = "perf-probe")]
+            crate::perf::note_compose_counts(
+                composed.stats.encoded_chunks,
+                composed.stats.reused_segments,
+            );
+            #[cfg(feature = "test-support")]
+            {
+                report = annotate_report(report, composed.stats);
+            }
+            window.pending_payload = Some(composed);
+        }
+        window.pending_delta = Some(delta);
     }
-    window.pending_delta = Some(delta);
+    let force_full_damage = match publish {
+        super::frame::PublishDecision::Publish(plan) => {
+            plan == crate::render::compositor::Plan::Idle
+        }
+        _ => false,
+    };
+    let scene = crate::paint::scene::SceneBuilder {
+        chunks: &window.tree.chunks,
+        geometry,
+        scroll: &window.scroll_slots,
+        previous: previous_scene.as_deref(),
+        palette: palette
+            .as_ref()
+            .map(|update| std::sync::Arc::clone(&update.values)),
+        layers,
+        motion,
+        scroll_slides,
+        thumbs,
+        damage: crate::paint::scene::DamagePlan::from_summary(
+            report.damage.full || force_full_damage,
+            window.damage.rects(),
+        ),
+        image_layers,
+        content_changed,
+        meta: crate::paint::scene::SceneMeta {
+            #[cfg(test)]
+            window: window.id,
+            #[cfg(test)]
+            index: crate::window::FrameIndex::at_least_one(
+                window.frame_index().get().saturating_add(1),
+            ),
+            surface: window.surface,
+            scale,
+            #[cfg(test)]
+            published_at: std::time::Instant::now(),
+        },
+    }
+    .build();
+    window.pending_scene = Some(std::sync::Arc::new(scene));
     #[cfg(feature = "hud")]
     {
         window.frame_cpu = window.frame_started_at.map(|started| started.elapsed());
@@ -332,11 +374,6 @@ fn annotate_report(mut report: PaintReport, stats: ComposeStats) -> PaintReport 
     report.geometry_encoded_chunks = stats.geometry_encoded_chunks;
     report.geometry_uploaded_bytes = stats.geometry_uploaded_bytes;
     report.scroll_slots = stats.scroll_slots;
-    report
-}
-
-#[cfg(not(feature = "test-support"))]
-fn annotate_report(report: PaintReport, _stats: ComposeStats) -> PaintReport {
     report
 }
 
@@ -537,6 +574,7 @@ fn has_nested_scroll_slot(window: &Window, container: NodeId) -> bool {
         .any(|other| other != container && window.tree.is_ancestor(container, other))
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn compose_inline(
     window: &mut Window,
     delta: &SceneDelta,

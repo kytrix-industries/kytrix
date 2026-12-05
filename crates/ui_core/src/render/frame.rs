@@ -54,9 +54,11 @@ pub(crate) struct FramePayload {
     palette: Option<Arc<Palettes>>,
     layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     bounds_reliable: bool,
+    content_epoch: u32,
 }
 
 impl FramePayload {
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn from_buffer_delta(
         buffer: &mut InstanceBuffer,
         scroll: Vec<[f32; 2]>,
@@ -136,6 +138,7 @@ impl FramePayload {
             palette: None,
             layers: None,
             bounds_reliable: true,
+            content_epoch: 0,
         }
     }
 
@@ -201,6 +204,7 @@ impl FramePayload {
             palette: None,
             layers: None,
             bounds_reliable: true,
+            content_epoch: 0,
         }
     }
 
@@ -237,6 +241,14 @@ impl FramePayload {
 
     pub(crate) fn bounds_reliable(&self) -> bool {
         self.bounds_reliable
+    }
+
+    pub(crate) fn content_epoch(&self) -> u32 {
+        self.content_epoch
+    }
+
+    pub(crate) fn set_content_epoch(&mut self, epoch: u32) {
+        self.content_epoch = epoch;
     }
 
     pub(crate) fn palette(&self) -> Option<&Arc<Palettes>> {
@@ -322,7 +334,7 @@ impl FramePayload {
         self.quad_chunks.first().map_or(&[], |chunk| &chunk.bytes)
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(test)]
     pub(crate) fn uploaded_bytes(&self) -> usize {
         self.chunks
             .iter()
@@ -332,7 +344,6 @@ impl FramePayload {
             .sum::<usize>()
     }
 
-    #[cfg(any(windows, test))]
     pub(crate) fn empty() -> Self {
         Self {
             chunks: Vec::new(),
@@ -352,12 +363,13 @@ impl FramePayload {
             palette: None,
             layers: None,
             bounds_reliable: true,
+            content_epoch: 0,
         }
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct ExpandStats {
     pub encoded_chunks: usize,
     pub encoded_geometry_chunks: usize,
@@ -370,14 +382,17 @@ pub(crate) struct ExpandStats {
     pub ops: usize,
 }
 
-#[cfg(test)]
 pub(crate) struct ExpandedFrame {
     pub payload: FramePayload,
     pub plan: Plan,
     pub content_epoch: u32,
+    #[cfg(test)]
     pub motion: Option<Arc<crate::render::motion::MotionTable>>,
+    #[cfg(test)]
     pub scroll_slides: Arc<[crate::render::motion::ScrollSlide]>,
+    #[cfg(test)]
     pub evaluated_at: Instant,
+    #[cfg(test)]
     pub stats: ExpandStats,
 }
 
@@ -462,8 +477,12 @@ impl Drop for FramePayload {
 
 pub(crate) struct FrameRequest {
     pub index: FrameIndex,
+    pub scene: Option<Arc<crate::paint::scene::Scene>>,
+    pub present_deadline: Option<Instant>,
+    pub content_epoch: u32,
     pub payload: FramePayload,
     pub plan: Plan,
+    pub extra_plan: Plan,
     pub surface: (u32, u32),
     pub scale: f32,
     #[cfg(target_os = "linux")]
@@ -474,14 +493,19 @@ pub(crate) struct FrameRequest {
 }
 
 impl FrameRequest {
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn from_header(
         header: crate::render::delta::FrameHeader,
         payload: FramePayload,
     ) -> Self {
         Self {
             index: header.index,
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
             payload,
             plan: header.plan,
+            extra_plan: Plan::Idle,
             surface: header.surface,
             scale: header.scale.factor(),
             #[cfg(target_os = "linux")]
@@ -491,6 +515,71 @@ impl FrameRequest {
             published_at: header.published_at,
         }
     }
+
+    pub(crate) fn from_scene(
+        index: FrameIndex,
+        scene: Arc<crate::paint::scene::Scene>,
+        present_deadline: Instant,
+        surface: (u32, u32),
+        scale: f32,
+        #[cfg(target_os = "linux")] surface_local: LogicalSize,
+        #[cfg(target_os = "linux")] buffer_scale: i32,
+    ) -> Self {
+        Self {
+            index,
+            content_epoch: scene.content_epoch(),
+            scene: Some(scene),
+            present_deadline: Some(present_deadline),
+            payload: FramePayload::empty(),
+            plan: Plan::Idle,
+            extra_plan: Plan::Idle,
+            surface,
+            scale,
+            #[cfg(target_os = "linux")]
+            surface_local,
+            #[cfg(target_os = "linux")]
+            buffer_scale,
+            published_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn expand(mut self, now: Instant) -> Result<Self, crate::error::EngineError> {
+        let Some(scene) = self.scene.take() else {
+            return Ok(self);
+        };
+        let deadline = self.present_deadline.take().unwrap_or(now);
+        let expanded = crate::render::compose::expand_at(&scene, now, deadline)?;
+        self.payload = expanded.payload;
+        self.plan = expanded.plan.merge(self.extra_plan);
+        self.extra_plan = Plan::Idle;
+        self.content_epoch = expanded.content_epoch;
+        self.payload.set_content_epoch(expanded.content_epoch);
+        Ok(self)
+    }
+
+    pub(crate) fn merge_dropped(mut self, dropped: Self) -> Self {
+        let at = dropped.present_deadline.unwrap_or_else(Instant::now);
+        let dropped_plan = match dropped.scene.as_ref() {
+            Some(scene) => crate::render::compose::scene_plan_at(scene, at),
+            None => dropped.plan,
+        }
+        .merge(dropped.extra_plan);
+        if self.scene.is_some() {
+            self.extra_plan = self.extra_plan.merge(dropped_plan);
+        } else {
+            self.plan = dropped_plan.merge(self.plan);
+            self.payload.absorb(dropped.payload);
+        }
+        self
+    }
+}
+
+pub(crate) fn should_upload_instances(
+    payload_epoch: u32,
+    slot_epoch: u32,
+    capacity_grew: bool,
+) -> bool {
+    capacity_grew || payload_epoch == 0 || payload_epoch != slot_epoch
 }
 
 pub(crate) trait FrameSink: Send + Sync {
@@ -531,10 +620,7 @@ impl LatestFrame {
             self.pending = Some(request);
             return;
         };
-        let mut next = request;
-        next.plan = previous.plan.merge(next.plan);
-        next.payload.absorb(previous.payload);
-        self.pending = Some(next);
+        self.pending = Some(request.merge_dropped(previous));
     }
 
     pub(crate) fn take(&mut self) -> Option<FrameRequest> {
@@ -963,6 +1049,10 @@ mod tests {
     fn request(index: u32, plan: Plan) -> FrameRequest {
         FrameRequest {
             index: FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: FramePayload::empty(),
             plan,
             surface: (64, 64),
@@ -1279,6 +1369,7 @@ mod tests {
             palette: None,
             layers: None,
             bounds_reliable: true,
+            content_epoch: 0,
         }
     }
 
@@ -1436,5 +1527,214 @@ mod tests {
         let mut stateless = ResyncGate::default();
         assert!(!stateless.observe(0));
         assert!(!stateless.observe(0));
+    }
+    #[test]
+    fn dm1_08_instance_upload_skips_only_when_the_slot_holds_the_same_content_epoch() {
+        use super::should_upload_instances;
+        assert!(
+            should_upload_instances(7, 6, false),
+            "内容 epoch 变化必须重传"
+        );
+        assert!(
+            !should_upload_instances(7, 7, false),
+            "同 slot 同 epoch 必须跳过实例上传"
+        );
+        assert!(
+            should_upload_instances(7, 7, true),
+            "槽容量重建/失效后必须重传"
+        );
+        assert!(
+            should_upload_instances(0, 0, false),
+            "旧 delta 载荷无内容 epoch，必须上传"
+        );
+        assert!(
+            should_upload_instances(9, 9, true),
+            "复用轮转槽在重建后不得误跳过"
+        );
+    }
+    fn damage_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> DeviceRect {
+        DeviceRect {
+            x0: dp(x0 as i32),
+            y0: dp(y0 as i32),
+            x1: dp(x1 as i32),
+            y1: dp(y1 as i32),
+        }
+    }
+
+    fn scene_with_damage(rect: DeviceRect) -> Arc<crate::paint::scene::Scene> {
+        let chunks = crate::paint::scene::ChunkStore::empty();
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let damage = crate::paint::scene::DamagePlan::from_summary(false, &[rect]);
+        Arc::new(
+            crate::paint::scene::SceneBuilder {
+                chunks: &chunks,
+                geometry: &geometry,
+                scroll: &[],
+                previous: None,
+                palette: None,
+                layers: None,
+                motion: None,
+                scroll_slides: None,
+                thumbs: None,
+                damage,
+                image_layers: 0,
+                content_changed: true,
+                meta: crate::paint::scene::SceneMeta {
+                    window: crate::window::WindowId::for_test(1),
+                    index: FrameIndex::from_raw(1),
+                    surface: (64, 64),
+                    scale: crate::math::DevicePixelRatio::ONE,
+                    published_at: Instant::now(),
+                },
+            }
+            .build(),
+        )
+    }
+
+    fn scene_request(scene: Arc<crate::paint::scene::Scene>, index: u32) -> FrameRequest {
+        let deadline = Instant::now();
+        FrameRequest::from_scene(
+            FrameIndex::from_raw(index),
+            scene,
+            deadline,
+            (64, 64),
+            1.0,
+            #[cfg(target_os = "linux")]
+            crate::math::LogicalSize::new(px(64.0), px(64.0)),
+            #[cfg(target_os = "linux")]
+            1,
+        )
+    }
+
+    fn partial_rects(plan: Plan) -> Vec<DeviceRect> {
+        match plan {
+            Plan::Partial(rects) => rects.as_slice().to_vec(),
+            Plan::Idle => Vec::new(),
+            Plan::Full => panic!("期望 Partial plan"),
+        }
+    }
+
+    fn scene_with_scroll(
+        rect: DeviceRect,
+        viewport: DeviceRect,
+        slide: bool,
+    ) -> Arc<crate::paint::scene::Scene> {
+        let chunks = crate::paint::scene::ChunkStore::empty();
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let damage = crate::paint::scene::DamagePlan::from_summary(false, &[rect]);
+        let scroll = [crate::render::delta::ScrollSlotPaint {
+            offset: crate::math::LogicalPoint::ZERO,
+            viewport,
+            parent: 0,
+        }];
+        let scroll_slides = slide.then(|| {
+            Arc::from([crate::render::motion::ScrollSlide::new(
+                1,
+                0,
+                [0.0, 0.0],
+                [0.0, 40.0],
+                [0.0, 0.0],
+                Instant::now(),
+            )])
+        });
+        Arc::new(
+            crate::paint::scene::SceneBuilder {
+                chunks: &chunks,
+                geometry: &geometry,
+                scroll: &scroll,
+                previous: None,
+                palette: None,
+                layers: None,
+                motion: None,
+                scroll_slides,
+                thumbs: None,
+                damage,
+                image_layers: 0,
+                content_changed: true,
+                meta: crate::paint::scene::SceneMeta {
+                    window: crate::window::WindowId::for_test(1),
+                    index: FrameIndex::from_raw(1),
+                    surface: (64, 64),
+                    scale: crate::math::DevicePixelRatio::ONE,
+                    published_at: Instant::now(),
+                },
+            }
+            .build(),
+        )
+    }
+
+    #[test]
+    fn replacing_a_scrolled_scene_merges_the_dropped_scroll_and_slide_extras() {
+        let viewport = damage_rect(8.0, 8.0, 40.0, 40.0);
+        let dropped = scene_with_scroll(damage_rect(10.0, 10.0, 20.0, 20.0), viewport, true);
+        let kept = scene_with_damage(damage_rect(40.0, 40.0, 50.0, 50.0));
+        let mut latest = LatestFrame::new();
+        latest.publish(scene_request(dropped, 1));
+        latest.publish(scene_request(Arc::clone(&kept), 2));
+        let expanded = latest
+            .take()
+            .expect("帧")
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(10.0, 10.0, 20.0, 20.0)));
+        assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
+        assert!(
+            rects.contains(&viewport),
+            "被替换的未展开 Scene 必须把 scroll viewport/slide 额外 damage 并入下一帧：{rects:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_scene_requests_merges_the_dropped_damage_into_the_next_expand() {
+        let dropped = scene_with_damage(damage_rect(10.0, 10.0, 20.0, 20.0));
+        let kept = scene_with_damage(damage_rect(40.0, 40.0, 50.0, 50.0));
+        let mut latest = LatestFrame::new();
+        latest.publish(scene_request(Arc::clone(&dropped), 1));
+        latest.publish(scene_request(Arc::clone(&kept), 2));
+        let expanded = latest
+            .take()
+            .expect("帧")
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(10.0, 10.0, 20.0, 20.0)));
+        assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
+        assert!(expanded.scene.is_none());
+    }
+
+    #[test]
+    fn chained_scene_replacements_keep_every_dropped_damage_rect() {
+        let first = scene_with_damage(damage_rect(4.0, 4.0, 8.0, 8.0));
+        let second = scene_with_damage(damage_rect(20.0, 4.0, 24.0, 8.0));
+        let third = scene_with_damage(damage_rect(40.0, 40.0, 48.0, 48.0));
+        let mut latest = LatestFrame::new();
+        latest.publish(scene_request(Arc::clone(&first), 1));
+        latest.publish(scene_request(Arc::clone(&second), 2));
+        latest.publish(scene_request(Arc::clone(&third), 3));
+        let expanded = latest
+            .take()
+            .expect("帧")
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(4.0, 4.0, 8.0, 8.0)));
+        assert!(rects.contains(&damage_rect(20.0, 4.0, 24.0, 8.0)));
+        assert!(rects.contains(&damage_rect(40.0, 40.0, 48.0, 48.0)));
+    }
+
+    #[test]
+    fn an_expanded_replaced_frame_merges_its_plan_into_the_next_scene_expand() {
+        let older = scene_request(scene_with_damage(damage_rect(6.0, 6.0, 12.0, 12.0)), 1)
+            .expand(Instant::now())
+            .expect("older expand");
+        let newer = scene_request(scene_with_damage(damage_rect(30.0, 30.0, 36.0, 36.0)), 2);
+        let expanded = newer
+            .merge_dropped(older)
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(6.0, 6.0, 12.0, 12.0)));
+        assert!(rects.contains(&damage_rect(30.0, 30.0, 36.0, 36.0)));
     }
 }

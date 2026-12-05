@@ -25,6 +25,7 @@ pub(crate) struct GeometryBufferPlan {
 }
 
 impl GeometryBufferPlan {
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn byte_len(&self) -> usize {
         self.pages.iter().map(|page| page.bytes.len()).sum()
     }
@@ -39,6 +40,7 @@ pub(crate) struct GeometryUploadPlan {
 }
 
 impl GeometryUploadPlan {
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn uploaded_bytes(&self) -> usize {
         self.vertex.byte_len() + self.index.byte_len()
     }
@@ -62,6 +64,7 @@ impl GeometryUploadTracker {
         Self::default()
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn clear(&mut self) {
         self.states.clear();
     }

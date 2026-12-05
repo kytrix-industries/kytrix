@@ -10,7 +10,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::CAMetalDrawable;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::paint::instance::InstanceBuffer;
 #[cfg(any(test, feature = "test-support"))]
 use crate::render::macos::readback::{Readback, ReadbackImage};
@@ -207,7 +207,7 @@ impl GpuRenderer {
         self.surface
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.layer_targets.pool_report()
     }
@@ -251,7 +251,7 @@ impl GpuRenderer {
         Ok(true)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_scale(&mut self, scale: f32) {
         self.scale = scale;
     }
@@ -305,7 +305,7 @@ impl GpuRenderer {
         Ok((stats, timings.samples().to_vec()))
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -360,7 +360,7 @@ impl GpuRenderer {
         self.observed_timings
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(all(feature = "perf-probe", any(test, feature = "test-support")))]
     fn note_observation(&mut self, stats: crate::render::RenderStats, timings: &FrameTimings) {
         self.observed_stats = stats;
         self.observed_timings = timings.gpu_timings();
@@ -396,7 +396,7 @@ impl GpuRenderer {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &InstanceBuffer,
@@ -1054,6 +1054,7 @@ struct UploadSlot {
     alpha_handle: GpuResourceHandle,
     alpha_capacity: u32,
     alpha_epoch: u32,
+    instance_epoch: u32,
 }
 
 impl UploadSlot {
@@ -1104,6 +1105,7 @@ impl UploadArena {
                 alpha_handle,
                 alpha_capacity: 64,
                 alpha_epoch: u32::MAX,
+                instance_epoch: u32::MAX,
             });
         }
         Ok(Self { slots })
@@ -1129,6 +1131,7 @@ impl UploadArena {
         let clip_count = clips.len() as u32;
         let palette = payload.palette();
         let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
+        let mut capacity_grew = false;
         if instance_count > self.slots[slot].instance_capacity {
             let capacity = instance_count.next_power_of_two().max(256);
             let buffer = create_upload(device, u64::from(capacity) * 128)?;
@@ -1139,6 +1142,7 @@ impl UploadArena {
             self.slots[slot].instance_capacity = capacity;
             queue.retire(sequence, old);
             mirror.invalidate(slot);
+            capacity_grew = true;
         }
         if clip_count > self.slots[slot].clip_capacity {
             let capacity = clip_count.next_power_of_two().max(8);
@@ -1149,6 +1153,7 @@ impl UploadArena {
             self.slots[slot].clip_handle = handle;
             self.slots[slot].clip_capacity = capacity;
             queue.retire(sequence, old);
+            capacity_grew = true;
         }
         if run_count > self.slots[slot].run_capacity {
             let capacity = run_count.next_power_of_two().max(16);
@@ -1160,6 +1165,7 @@ impl UploadArena {
             self.slots[slot].run_capacity = capacity;
             queue.retire(sequence, old);
             mirror.invalidate(slot);
+            capacity_grew = true;
         }
         if quad_count > self.slots[slot].quad_capacity {
             let capacity = quad_count.next_power_of_two().max(64);
@@ -1171,6 +1177,7 @@ impl UploadArena {
             self.slots[slot].quad_capacity = capacity;
             queue.retire(sequence, old);
             mirror.invalidate(slot);
+            capacity_grew = true;
         }
         if palette_count > self.slots[slot].palette_capacity {
             let capacity = palette_count.next_power_of_two().max(64);
@@ -1182,6 +1189,7 @@ impl UploadArena {
             self.slots[slot].palette_capacity = capacity;
             self.slots[slot].palette_epoch = u32::MAX;
             queue.retire(sequence, old);
+            capacity_grew = true;
         }
         let alpha_count = palette.map_or(0, |palette| palette.alpha_table_len());
         if alpha_count > self.slots[slot].alpha_capacity {
@@ -1194,23 +1202,33 @@ impl UploadArena {
             self.slots[slot].alpha_capacity = capacity;
             self.slots[slot].alpha_epoch = u32::MAX;
             queue.retire(sequence, old);
+            capacity_grew = true;
         }
-        mirror.prepare(slot, payload);
+        let upload_instances = crate::render::frame::should_upload_instances(
+            payload.content_epoch(),
+            self.slots[slot].instance_epoch,
+            capacity_grew,
+        );
         #[cfg(feature = "perf-probe")]
-        let uploaded = {
-            let (instances, runs, quads) = mirror.uploaded_bytes();
-            crate::render::stats::glyph_upload_bytes(instances, runs, quads)
-        };
-        mirror
-            .instances()
-            .copy_into(self.slots[slot].instances.contents().as_ptr().cast::<u8>());
-        mirror
-            .runs()
-            .copy_into(self.slots[slot].runs.contents().as_ptr().cast::<u8>());
-        mirror
-            .quads()
-            .copy_into(self.slots[slot].quads.contents().as_ptr().cast::<u8>());
-        write_upload(&self.slots[slot].clips, bytemuck::cast_slice(clips));
+        let mut uploaded = crate::render::stats::glyph_upload_bytes(0, 0, 0);
+        if upload_instances {
+            mirror.prepare(slot, payload);
+            #[cfg(feature = "perf-probe")]
+            {
+                let (instances, runs, quads) = mirror.uploaded_bytes();
+                uploaded = crate::render::stats::glyph_upload_bytes(instances, runs, quads);
+            }
+            mirror
+                .instances()
+                .copy_into(self.slots[slot].instances.contents().as_ptr().cast::<u8>());
+            mirror
+                .runs()
+                .copy_into(self.slots[slot].runs.contents().as_ptr().cast::<u8>());
+            mirror
+                .quads()
+                .copy_into(self.slots[slot].quads.contents().as_ptr().cast::<u8>());
+            write_upload(&self.slots[slot].clips, bytemuck::cast_slice(clips));
+        }
         if let Some(palette) = palette
             && self.slots[slot].palette_epoch != palette.epoch()
         {
@@ -1255,7 +1273,10 @@ impl UploadArena {
                 }
             }
         }
-        mirror.finish(slot);
+        if upload_instances {
+            mirror.finish(slot);
+            self.slots[slot].instance_epoch = payload.content_epoch();
+        }
         let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
         upload.palette = palette_count;
         #[cfg(feature = "perf-probe")]

@@ -303,14 +303,22 @@ pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineE
             deferred += 1;
             continue;
         }
-        let Some(window) = app.windows.get(&id) else {
-            continue;
-        };
-        let Some(_frame) = window.frame_clock().take_begin_frame() else {
+        let Some(frame) = app
+            .windows
+            .get(&id)
+            .and_then(|window| window.frame_clock().take_begin_frame())
+        else {
             continue;
         };
         taken += 1;
-        match super::frame::frame(app, id) {
+        if let Some(window) = app.windows.get_mut(&id) {
+            window.set_frame_present_deadline(frame.present_deadline());
+        }
+        let result = super::frame::frame(app, id);
+        if let Some(window) = app.windows.get_mut(&id) {
+            let _ = window.take_frame_present_deadline();
+        }
+        match result {
             Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
             Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
             Some(Err(error)) => return Err(error),

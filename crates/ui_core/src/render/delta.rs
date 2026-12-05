@@ -1,23 +1,31 @@
-use std::{sync::Arc, time::Instant};
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use std::time::Instant;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    any(test, feature = "test-support", feature = "perf-probe"),
+    target_os = "linux"
+))]
 use crate::math::LogicalSize;
 use crate::{
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, dp},
+    render::compositor::{DamageRects, Plan},
+};
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::{
     paint::{
         geometry::GeometryId,
         geometry_store::GeometryStore,
         primitive::Primitive,
         scene::{Chunk, ChunkId, ChunkStore},
     },
-    render::{
-        chain::PaletteUpdate,
-        compositor::{DamageRects, Plan},
-    },
+    render::chain::PaletteUpdate,
     window::FrameIndex,
 };
 
 #[derive(Clone)]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct ChunkDelta {
     pub chunk: ChunkId,
     pub version: u32,
@@ -67,19 +75,24 @@ impl ScrollSlotPaint {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct FrameHeader {
     pub index: FrameIndex,
     pub plan: Plan,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub surface: (u32, u32),
     pub scale: DevicePixelRatio,
     #[cfg(target_os = "linux")]
     pub surface_local: LogicalSize,
     #[cfg(target_os = "linux")]
     pub buffer_scale: i32,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub published_at: Instant,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct SceneDelta {
     pub header: FrameHeader,
     pub chunks: Vec<ChunkDelta>,
@@ -96,6 +109,7 @@ pub(crate) struct SceneDelta {
     pub image_layers: u32,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 impl SceneDelta {
     pub(crate) fn empty(header: FrameHeader) -> Self {
         Self {
@@ -116,6 +130,7 @@ impl SceneDelta {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     let SceneDelta {
         header,
@@ -225,6 +240,7 @@ pub(crate) fn absorb(old: SceneDelta, new: &mut SceneDelta) {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn chain_contains(scroll: &[ScrollSlotPaint], mut parent: u32, slot: u32) -> bool {
     let mut hops = 0;
     while parent != 0 && hops < crate::interaction::scroll::MAX_CHAIN_HOPS {
@@ -237,6 +253,7 @@ fn chain_contains(scroll: &[ScrollSlotPaint], mut parent: u32, slot: u32) -> boo
     false
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn has_nested_slots(scroll: &[ScrollSlotPaint], slot: u32) -> bool {
     scroll
         .iter()
@@ -244,6 +261,7 @@ fn has_nested_slots(scroll: &[ScrollSlotPaint], slot: u32) -> bool {
         .any(|(index, state)| index as u32 != slot && chain_contains(scroll, state.parent, slot))
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct DeltaBuilder {
     versions: Vec<(u32, u32)>,
     order_epoch: Option<u32>,
@@ -258,6 +276,7 @@ pub(crate) struct DeltaBuilder {
     visited_chunks: usize,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 impl DeltaBuilder {
     pub(crate) fn new() -> Self {
         Self {
@@ -456,6 +475,7 @@ impl DeltaBuilder {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
     store.begin_apply(delta.full);
     let mut changed = delta.full;
@@ -515,10 +535,12 @@ pub(crate) fn apply_delta(store: &mut ChunkStore, delta: &SceneDelta) -> bool {
 }
 
 #[derive(Default)]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct GeometryCatalog {
     entries: ahash::HashMap<GeometryId, Arc<crate::paint::geometry::GeometrySnapshot>>,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 impl GeometryCatalog {
     pub(crate) fn new() -> Self {
         Self {
@@ -536,6 +558,7 @@ impl GeometryCatalog {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 impl crate::paint::instance::GeometryLookup for GeometryCatalog {
     fn snapshot_arc(
         &self,

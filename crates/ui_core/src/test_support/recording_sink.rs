@@ -59,12 +59,15 @@ impl RecordingSink {
 
 impl FrameSink for RecordingSink {
     fn submit(&self, request: FrameRequest) -> bool {
+        let expanded = request
+            .expand(std::time::Instant::now())
+            .expect("test frame must expand");
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(RecordedRequest {
-                palette: request.payload.palette().cloned(),
-                bounds_reliable: request.payload.bounds_reliable(),
+                palette: expanded.payload.palette().cloned(),
+                bounds_reliable: expanded.payload.bounds_reliable(),
             });
         self.frames.fetch_add(1, Ordering::AcqRel);
         true

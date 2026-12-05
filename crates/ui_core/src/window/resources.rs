@@ -172,7 +172,7 @@ impl WindowResources {
         self.state = WindowResourceState::Failed;
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn report(&self, gpu_target_bytes: u64) -> WindowResourceReport {
         WindowResourceReport {
             state: self.state,
@@ -189,15 +189,16 @@ fn elapsed_ns(started: Instant, finished: Instant) -> u64 {
     u64::try_from(finished.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OffscreenBackend {
     Hardware,
     Warp,
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 impl OffscreenBackend {
+    #[cfg(any(test, feature = "test-support"))]
     fn create(self, size: (u32, u32)) -> Result<Renderer, EngineError> {
         match self {
             Self::Hardware => Renderer::new_offscreen(size),
@@ -277,7 +278,7 @@ impl WindowSchedule {
     }
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn request_offscreen(
     window: &mut Window,
     backend: OffscreenBackend,
@@ -353,7 +354,7 @@ pub(crate) fn window_gpu_target_bytes(window: &Window) -> u64 {
         .map_or(0, Renderer::gpu_target_bytes)
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn window_layer_pool_report(window: &Window) -> Option<LayerPoolReport> {
     window
         .renderer
@@ -362,7 +363,7 @@ pub(crate) fn window_layer_pool_report(window: &Window) -> Option<LayerPoolRepor
         .map(LayerPoolReport::from)
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn submit_state(window: &Window) -> WindowResourceReport {
     window.resources.report(window_gpu_target_bytes(window))
 }

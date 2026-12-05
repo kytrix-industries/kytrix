@@ -182,6 +182,7 @@ pub(crate) enum Segment {
     Delta,
     Absorb,
     Encode,
+    #[cfg(any(test, feature = "test-support"))]
     Submit,
     A11y,
     Focus,

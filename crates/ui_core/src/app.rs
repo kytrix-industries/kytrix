@@ -731,12 +731,7 @@ impl App {
         (pending, total)
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn glyph_page_pixels(&self) -> ((u32, u32), Vec<u8>) {
-        text_pass::glyph_page_pixels(self)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn color_glyph_page_pixels(&self) -> Option<((u32, u32), Vec<u8>)> {
         text_pass::color_glyph_page_pixels(self)
     }

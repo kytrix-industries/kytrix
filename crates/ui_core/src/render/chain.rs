@@ -1,4 +1,6 @@
-use std::{ops::Range, sync::Arc};
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use std::ops::Range;
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -585,10 +587,12 @@ impl Palettes {
 #[derive(Clone, Debug)]
 pub(crate) struct PaletteUpdate {
     pub values: Arc<Palettes>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub delta: PaletteDelta,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct PaletteDelta {
     pub base_epoch: u32,
     pub buffer: u8,
@@ -598,6 +602,7 @@ pub(crate) struct PaletteDelta {
     pub full: bool,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 impl PaletteDelta {
     pub(crate) fn snapshot(epoch: u32, palettes: &Palettes) -> Self {
         Self {
@@ -611,6 +616,7 @@ impl PaletteDelta {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn full_range(len: usize) -> SmallVec<[Range<u32>; 4]> {
     let mut ranges = SmallVec::new();
     if len > 0 {
@@ -1607,6 +1613,7 @@ impl ChainStore {
             self.palettes.transform_epoch = self.transform_epoch;
             self.pending = Some(PaletteUpdate {
                 values: Arc::new(self.palettes.clone()),
+                #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
                 delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
             });
             return true;
@@ -1674,6 +1681,7 @@ impl ChainStore {
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
             values: Arc::new(self.palettes.clone()),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
         });
         true

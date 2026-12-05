@@ -490,7 +490,7 @@ pub(crate) fn upload_image_page(app: &mut App) {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(test)]
 pub(crate) fn glyph_page_pixels(app: &App) -> ((u32, u32), Vec<u8>) {
     let page = app.glyph_atlas.page_extent();
     let mut pixels = vec![0u8; (page as usize) * (page as usize)];
@@ -510,7 +510,7 @@ pub(crate) fn glyph_page_pixels_all(app: &App) -> Vec<((u32, u32), Vec<u8>)> {
         .collect()
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn color_glyph_page_pixels(app: &App) -> Option<((u32, u32), Vec<u8>)> {
     if app.glyph_atlas.color_page_count() == 0 || !app.glyph_atlas.has_color_records() {
         return None;

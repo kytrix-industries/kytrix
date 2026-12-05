@@ -1,20 +1,27 @@
+use crate::render::{
+    compositor::Plan,
+    delta::{ScrollTable, push_scroll_damage, scroll_damage},
+    frame::FramePayload,
+};
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 use crate::{
     error::EngineError,
     paint::{color::ColorResolver, instance::InstanceEncoder, scene::ChunkStore},
     render::{
-        compositor::Plan,
-        delta::{GeometryCatalog, SceneDelta, ScrollTable, push_scroll_damage, scroll_damage},
-        frame::FramePayload,
+        delta::{GeometryCatalog, SceneDelta},
         geometry_upload::{GeometryUploadPlan, GeometryUploadTracker},
     },
 };
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct ComposedFrame {
     pub plan: Plan,
+    #[cfg(test)]
     pub payload: FramePayload,
     pub stats: ComposeStats,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct MotionFrame {
     pub header: crate::render::delta::FrameHeader,
     pub payload: FramePayload,
@@ -22,6 +29,7 @@ pub(crate) struct MotionFrame {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct ComposeStats {
     pub encoded_chunks: usize,
     pub reused_segments: usize,
@@ -70,6 +78,7 @@ fn thumb_pads(
     pads
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn merge_overlapping_damage(damage: &mut crate::render::compositor::DamageRects) {
     loop {
         let mut merged = None;
@@ -106,6 +115,7 @@ fn merge_overlapping_damage(damage: &mut crate::render::compositor::DamageRects)
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 fn scroll_frame_plan(damage: &crate::render::compositor::DamageRects, surface: (u32, u32)) -> Plan {
     let width = i32::try_from(surface.0).unwrap_or(i32::MAX);
     let height = i32::try_from(surface.1).unwrap_or(i32::MAX);
@@ -132,6 +142,7 @@ fn scroll_frame_plan(damage: &crate::render::compositor::DamageRects, surface: (
     Plan::Partial(rects)
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct WindowComposer {
     encoder: InstanceEncoder,
     chunks: ChunkStore,
@@ -155,6 +166,7 @@ pub(crate) struct WindowComposer {
     thumb_pads: smallvec::SmallVec<[(u32, [i32; 2]); 4]>,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 impl WindowComposer {
     pub(crate) fn new() -> Self {
         Self {
@@ -218,6 +230,7 @@ impl WindowComposer {
         (applied, damage)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn thumb_palette(
         &mut self,
         base: Option<std::sync::Arc<crate::render::chain::Palettes>>,
@@ -271,6 +284,7 @@ impl WindowComposer {
         true
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn push_thumb_damage(
         &self,
         damage: &mut crate::render::compositor::DamageRects,
@@ -355,6 +369,7 @@ impl WindowComposer {
         self.layer_patch(evaluation.layer_alpha.as_slice(), &[])
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn motion_frame(&mut self, now: std::time::Instant) -> Option<MotionFrame> {
         if !self.motion_active() {
             return None;
@@ -415,6 +430,7 @@ impl WindowComposer {
         std::sync::Arc::clone(&self.scroll_slides)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_motion(
         &mut self,
         motion: std::sync::Arc<crate::render::motion::MotionTable>,
@@ -422,6 +438,7 @@ impl WindowComposer {
         self.motion = motion;
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn set_scroll_slides(
         &mut self,
         slides: std::sync::Arc<[crate::render::motion::ScrollSlide]>,
@@ -623,18 +640,17 @@ impl WindowComposer {
             .sum();
         Ok(ComposedFrame {
             plan,
+            #[cfg(test)]
             payload,
             stats: self.stats,
         })
     }
 }
 
-#[cfg(test)]
 struct SceneSource<'a> {
     scene: &'a crate::paint::scene::Scene,
 }
 
-#[cfg(test)]
 impl crate::paint::instance::ChunkSource for SceneSource<'_> {
     fn chunk_state(
         &self,
@@ -686,7 +702,6 @@ impl crate::paint::instance::ChunkSource for SceneSource<'_> {
     }
 }
 
-#[cfg(test)]
 fn scene_scroll_deltas(
     scene: &crate::paint::scene::Scene,
 ) -> Vec<crate::render::delta::ScrollDelta> {
@@ -704,7 +719,6 @@ fn scene_scroll_deltas(
         .collect()
 }
 
-#[cfg(test)]
 fn scene_frame_rect(surface: (u32, u32)) -> crate::math::DeviceRect {
     crate::math::DeviceRect::new(
         crate::math::dp(0),
@@ -714,8 +728,7 @@ fn scene_frame_rect(surface: (u32, u32)) -> crate::math::DeviceRect {
     )
 }
 
-#[cfg(test)]
-fn scene_base_plan(scene: &crate::paint::scene::Scene) -> Plan {
+pub(crate) fn scene_base_plan(scene: &crate::paint::scene::Scene) -> Plan {
     let damage = scene.damage();
     crate::render::compositor::plan(
         crate::render::damage::DamageSummary {
@@ -727,7 +740,6 @@ fn scene_base_plan(scene: &crate::paint::scene::Scene) -> Plan {
     )
 }
 
-#[cfg(test)]
 fn scroll_slides_damage(
     scroll_table: &mut ScrollTable,
     slides: &[crate::render::motion::ScrollSlide],
@@ -750,7 +762,6 @@ fn scroll_slides_damage(
     damage
 }
 
-#[cfg(test)]
 fn palette_content_epoch(
     base: &crate::render::chain::Palettes,
     patched: &crate::render::chain::Palettes,
@@ -765,20 +776,19 @@ fn palette_content_epoch(
             value.to_bits().hash(&mut hasher);
         }
     }
-    for value in patched.alphas() {
-        value.to_bits().hash(&mut hasher);
-    }
-    for effect in patched.effects() {
-        effect.local.to_bits().hash(&mut hasher);
-        effect.linear_up.to_bits().hash(&mut hasher);
-        (effect.channel as u8).hash(&mut hasher);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        for index in 0..patched.alpha_table_len() {
+            for value in patched.alpha_table_entry(index) {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
     }
     crate::render::motion::MOTION_EPOCH_BASE
         .wrapping_add(hasher.finish() as u32)
         .max(1)
 }
 
-#[cfg(test)]
 fn patch_palette_once(
     scene: &crate::paint::scene::Scene,
     evaluation: &crate::render::motion::MotionEvaluation,
@@ -828,7 +838,6 @@ fn patch_palette_once(
     palette
 }
 
-#[cfg(test)]
 fn patched_palette(
     scene: &crate::paint::scene::Scene,
     evaluation: &crate::render::motion::MotionEvaluation,
@@ -847,7 +856,6 @@ fn patched_palette(
     patch_palette_once(scene, evaluation, scroll_table, epoch)
 }
 
-#[cfg(test)]
 fn patched_layers(
     layers: &[crate::render::layer::LayerOp],
     evaluation: &crate::render::motion::MotionEvaluation,
@@ -870,7 +878,6 @@ fn patched_layers(
     std::sync::Arc::from(patched)
 }
 
-#[cfg(test)]
 fn transformed_device_rect(
     local: crate::math::DeviceRect,
     scale: [f32; 2],
@@ -888,7 +895,6 @@ fn transformed_device_rect(
     )
 }
 
-#[cfg(test)]
 fn layer_world_rect(words: &[f32]) -> crate::math::DeviceRect {
     let target = crate::math::DeviceRect::new(
         crate::math::dp(words[0].floor() as i32),
@@ -899,7 +905,6 @@ fn layer_world_rect(words: &[f32]) -> crate::math::DeviceRect {
     transformed_device_rect(target, [words[18], words[19]], [words[16], words[17]])
 }
 
-#[cfg(test)]
 fn animated_bounds(
     scene: &crate::paint::scene::Scene,
     evaluation: &crate::render::motion::MotionEvaluation,
@@ -996,7 +1001,6 @@ fn animated_bounds(
     bounds
 }
 
-#[cfg(test)]
 fn thumb_damage_rects(
     scene: &crate::paint::scene::Scene,
     scroll_table: &ScrollTable,
@@ -1017,17 +1021,17 @@ fn thumb_damage_rects(
 pub(crate) fn expand(
     scene: &crate::paint::scene::Scene,
     now: std::time::Instant,
-) -> Result<crate::render::frame::ExpandedFrame, EngineError> {
+) -> Result<crate::render::frame::ExpandedFrame, crate::error::EngineError> {
     expand_at(scene, now, now)
 }
 
-#[cfg(test)]
 pub(crate) fn expand_at(
     scene: &crate::paint::scene::Scene,
     now: std::time::Instant,
     present_deadline: std::time::Instant,
-) -> Result<crate::render::frame::ExpandedFrame, EngineError> {
+) -> Result<crate::render::frame::ExpandedFrame, crate::error::EngineError> {
     let scale = scene.meta().scale;
+    let _ = now;
     let mut encoder = crate::paint::instance::InstanceEncoder::new();
     encoder.set_image_layers(scene.image_layers());
     encoder.set_palette(Some(std::sync::Arc::clone(scene.palette())));
@@ -1038,17 +1042,69 @@ pub(crate) fn expand_at(
         crate::paint::color::ColorResolver,
         scene.geometries(),
     )?;
-    let stats = crate::render::frame::ExpandStats {
-        encoded_chunks: encoder.encoded_chunks(),
-        encoded_geometry_chunks: encoder.encoded_geometry_chunks(),
-        instance_count: encoder.buffer().instance_count(),
-        drawn_instances: encoder.buffer().len() as u32,
-        drawn_runs: encoder.buffer().run_len() as u32,
-        drawn_quads: encoder.buffer().quad_len() as u32,
-        clip_entries: encoder.buffer().clips().len(),
-        scroll_slots: scene.scroll().len(),
-        ops: encoder.buffer().ops().len(),
+    #[cfg(test)]
+    let stats = {
+        let mut clip_entries = Vec::new();
+        encoder.buffer().write_clips_gpu(&mut clip_entries);
+        crate::render::frame::ExpandStats {
+            encoded_chunks: encoder.encoded_chunks(),
+            encoded_geometry_chunks: encoder.encoded_geometry_chunks(),
+            instance_count: encoder.buffer().instance_count(),
+            drawn_instances: encoder.buffer().len() as u32,
+            drawn_runs: encoder.buffer().run_len() as u32,
+            drawn_quads: encoder.buffer().quad_len() as u32,
+            clip_entries: clip_entries.len(),
+            scroll_slots: scene.scroll().len(),
+            ops: encoder.buffer().ops_shared().len(),
+        }
     };
+    let sample = sample_scene(scene, present_deadline);
+    let palette = patched_palette(
+        scene,
+        &sample.evaluation,
+        &sample.scroll_table,
+        sample.motion_active,
+    );
+    let layers = patched_layers(scene.layers(), &sample.evaluation);
+    let mut scroll_payload = Vec::new();
+    sample.scroll_table.to_payload(scale, &mut scroll_payload);
+    let mut scroll_clip = Vec::new();
+    sample
+        .scroll_table
+        .viewports_to_payload(scale, &mut scroll_clip);
+    let mut payload = FramePayload::full(encoder.buffer(), scroll_payload, scroll_clip);
+    payload.set_palette(Some(std::sync::Arc::clone(&palette)));
+    payload.set_layers(Some(layers));
+    payload.set_bounds_reliable(
+        sample.evaluation.translates.is_empty() && sample.evaluation.scales.is_empty(),
+    );
+    let extras = plan_extras(scene, &sample, &palette, payload.scroll(), scale);
+    let plan = apply_extras(scene_base_plan(scene), &extras);
+    Ok(crate::render::frame::ExpandedFrame {
+        payload,
+        plan,
+        content_epoch: scene.content_epoch(),
+        #[cfg(test)]
+        motion: scene.motion().cloned(),
+        #[cfg(test)]
+        scroll_slides: std::sync::Arc::from(scene.scroll_slides()),
+        #[cfg(test)]
+        evaluated_at: now,
+        #[cfg(test)]
+        stats,
+    })
+}
+
+struct SceneSample {
+    scroll_table: ScrollTable,
+    slide_damage: crate::render::compositor::DamageRects,
+    evaluation: crate::render::motion::MotionEvaluation,
+    motion_active: bool,
+    base_scroll: Vec<[f32; 2]>,
+}
+
+fn sample_scene(scene: &crate::paint::scene::Scene, at: std::time::Instant) -> SceneSample {
+    let scale = scene.meta().scale;
     let scroll_deltas = scene_scroll_deltas(scene);
     let mut base_scroll_table = ScrollTable::new();
     base_scroll_table.apply(&scroll_deltas, scale);
@@ -1056,55 +1112,70 @@ pub(crate) fn expand_at(
     base_scroll_table.to_payload(scale, &mut base_scroll);
     let mut scroll_table = ScrollTable::new();
     scroll_table.apply(&scroll_deltas, scale);
-    let slide_damage =
-        scroll_slides_damage(&mut scroll_table, scene.scroll_slides(), present_deadline);
+    let slide_damage = scroll_slides_damage(&mut scroll_table, scene.scroll_slides(), at);
     let evaluation = scene
         .motion()
         .map_or_else(crate::render::motion::MotionEvaluation::default, |motion| {
-            motion.evaluate(present_deadline)
+            motion.evaluate(at)
         });
     let motion_active = !evaluation.is_empty() || !scene.scroll_slides().is_empty();
-    let palette = patched_palette(scene, &evaluation, &scroll_table, motion_active);
-    let layers = patched_layers(scene.layers(), &evaluation);
-    let mut scroll_payload = Vec::new();
-    scroll_table.to_payload(scale, &mut scroll_payload);
-    let mut scroll_clip = Vec::new();
-    scroll_table.viewports_to_payload(scale, &mut scroll_clip);
-    let mut payload = FramePayload::full(encoder.buffer(), scroll_payload, scroll_clip);
-    payload.set_palette(Some(std::sync::Arc::clone(&palette)));
-    payload.set_layers(Some(layers));
-    payload.set_bounds_reliable(evaluation.translates.is_empty() && evaluation.scales.is_empty());
+    SceneSample {
+        scroll_table,
+        slide_damage,
+        evaluation,
+        motion_active,
+        base_scroll,
+    }
+}
+
+fn plan_extras(
+    scene: &crate::paint::scene::Scene,
+    sample: &SceneSample,
+    palette: &crate::render::chain::Palettes,
+    scroll_payload: &[[f32; 2]],
+    scale: crate::math::DevicePixelRatio,
+) -> Vec<crate::math::DeviceRect> {
     let mut extras: Vec<crate::math::DeviceRect> = scene
         .scroll()
         .iter()
         .filter_map(|entry| scroll_damage(entry.viewport))
         .collect();
-    extras.extend(slide_damage.as_slice().iter().copied());
-    if motion_active {
-        extras.extend(thumb_damage_rects(scene, &scroll_table, scale));
+    extras.extend(sample.slide_damage.as_slice().iter().copied());
+    if sample.motion_active {
+        extras.extend(thumb_damage_rects(scene, &sample.scroll_table, scale));
     }
     if let Some(bounds) = animated_bounds(
         scene,
-        &evaluation,
-        &palette,
-        &base_scroll,
-        payload.scroll(),
+        &sample.evaluation,
+        palette,
+        &sample.base_scroll,
+        scroll_payload,
         scale.factor(),
     ) {
         extras.push(bounds);
     }
-    let plan = extras.iter().fold(scene_base_plan(scene), |plan, rect| {
-        push_scroll_damage(plan, &[*rect])
-    });
-    Ok(crate::render::frame::ExpandedFrame {
-        payload,
-        plan,
-        content_epoch: scene.content_epoch(),
-        motion: scene.motion().cloned(),
-        scroll_slides: std::sync::Arc::from(scene.scroll_slides()),
-        evaluated_at: now,
-        stats,
-    })
+    extras
+}
+
+fn apply_extras(plan: Plan, extras: &[crate::math::DeviceRect]) -> Plan {
+    extras
+        .iter()
+        .fold(plan, |plan, rect| push_scroll_damage(plan, &[*rect]))
+}
+
+pub(crate) fn scene_plan_at(scene: &crate::paint::scene::Scene, at: std::time::Instant) -> Plan {
+    let scale = scene.meta().scale;
+    let sample = sample_scene(scene, at);
+    let palette = patched_palette(
+        scene,
+        &sample.evaluation,
+        &sample.scroll_table,
+        sample.motion_active,
+    );
+    let mut scroll_payload = Vec::new();
+    sample.scroll_table.to_payload(scale, &mut scroll_payload);
+    let extras = plan_extras(scene, &sample, &palette, &scroll_payload, scale);
+    apply_extras(scene_base_plan(scene), &extras)
 }
 
 #[cfg(test)]
@@ -3335,18 +3406,58 @@ mod expand_perf {
         thumbs: usize,
     }
 
-    fn measure(scene: &Scene) -> Measured {
+    fn frame_stats(request: &crate::render::frame::FrameRequest) -> ExpandStats {
+        ExpandStats {
+            encoded_chunks: 0,
+            encoded_geometry_chunks: 0,
+            instance_count: request.payload.instance_count(),
+            drawn_instances: request.payload.drawn_instances(),
+            drawn_runs: request.payload.drawn_runs(),
+            drawn_quads: request.payload.drawn_quads(),
+            clip_entries: request.payload.clips().len(),
+            scroll_slots: request.payload.scroll().len(),
+            ops: request.payload.ops().len(),
+        }
+    }
+
+    fn expand_render_request(
+        scene: &Arc<Scene>,
+        now: Instant,
+        deadline: Instant,
+    ) -> Result<crate::render::frame::FrameRequest, crate::error::EngineError> {
+        let factor = scene.meta().scale.factor();
+        let surface = scene.meta().surface;
+        let request = crate::render::frame::FrameRequest::from_scene(
+            crate::window::FrameIndex::from_raw(1),
+            Arc::clone(scene),
+            deadline,
+            surface,
+            factor,
+            #[cfg(target_os = "linux")]
+            crate::math::LogicalSize::new(
+                crate::math::px(surface.0 as f32 / factor),
+                crate::math::px(surface.1 as f32 / factor),
+            ),
+            #[cfg(target_os = "linux")]
+            1,
+        );
+        request.expand(now)
+    }
+
+    fn measure(scene: &Arc<Scene>) -> Measured {
         for _ in 0..WARMUP {
-            let _ = expand(scene, Instant::now()).expect("warmup expand");
+            let _ = expand_render_request(scene, Instant::now(), Instant::now())
+                .expect("warmup render expand");
         }
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut stats = ExpandStats::default();
         let mut geometry_draws = 0;
         for _ in 0..SAMPLES {
+            let now = Instant::now();
             let started = Instant::now();
-            let expanded = expand(scene, Instant::now()).expect("expand");
+            let expanded = expand_render_request(scene, now, now).expect("render expand");
             samples.push(started.elapsed().as_secs_f64() * 1000.0);
-            stats = expanded.stats;
+            stats = frame_stats(&expanded);
             geometry_draws = expanded.payload.geometry().len();
         }
         Measured {
@@ -3358,18 +3469,18 @@ mod expand_perf {
         }
     }
 
-    fn measure_animated(scene: &Scene, deadline: Instant) -> Measured {
+    fn measure_animated(scene: &Arc<Scene>, deadline: Instant) -> Measured {
         for _ in 0..WARMUP {
-            let _ = expand_at(scene, deadline, deadline).expect("warmup expand_at");
+            let _ = expand_render_request(scene, deadline, deadline).expect("warmup render expand");
         }
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut stats = ExpandStats::default();
         let mut geometry_draws = 0;
         for _ in 0..SAMPLES {
             let started = Instant::now();
-            let expanded = expand_at(scene, deadline, deadline).expect("expand_at");
+            let expanded = expand_render_request(scene, deadline, deadline).expect("render expand");
             samples.push(started.elapsed().as_secs_f64() * 1000.0);
-            stats = expanded.stats;
+            stats = frame_stats(&expanded);
             geometry_draws = expanded.payload.geometry().len();
         }
         Measured {
@@ -3416,7 +3527,7 @@ mod expand_perf {
     #[test]
     #[ignore = "S-02 实测：release + perf-probe/test-support 下手动运行 --ignored --nocapture"]
     fn s02_expand_quads_only_and_mixed() {
-        let quads = synthetic_quad_scene();
+        let quads = Arc::new(synthetic_quad_scene());
         let mut app = TestApp::new();
         let mixed = mixed_ui_scene(&mut app);
         assert!(!mixed.thumbs().is_empty(), "混合场景必须含滑轨 overlay");
@@ -3428,13 +3539,14 @@ mod expand_perf {
             !probe.payload.geometry().is_empty(),
             "混合场景必须含 geometry draw"
         );
-        for (scenario, scene) in [("quads_only", &quads), ("mixed", &mixed)] {
+        let scenarios = [("quads_only", quads), ("mixed", mixed)];
+        for (scenario, scene) in scenarios {
             let mut p50 = Vec::with_capacity(RUNS);
             let mut p95 = Vec::with_capacity(RUNS);
             let mut p99 = Vec::with_capacity(RUNS);
             let mut max = Vec::with_capacity(RUNS);
             for run in 1..=RUNS {
-                let mut measured = measure(scene);
+                let mut measured = measure(&scene);
                 let entry = report(scenario, run, &mut measured);
                 println!("S02 {}", entry);
                 p50.push(entry["p50_ms"].as_f64().expect("p50"));

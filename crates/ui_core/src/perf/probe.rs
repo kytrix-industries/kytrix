@@ -228,6 +228,7 @@ pub(crate) fn note_elapsed(segment: Segment, elapsed: std::time::Duration) {
             Segment::Delta => &mut profile.delta_ns,
             Segment::Absorb => &mut profile.absorb_ns,
             Segment::Encode => &mut profile.encode_ns,
+            #[cfg(any(test, feature = "test-support"))]
             Segment::Submit => &mut profile.submit_ns,
             Segment::A11y => &mut profile.a11y_ns,
             Segment::Focus => &mut profile.focus_ns,

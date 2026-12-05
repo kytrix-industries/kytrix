@@ -22,7 +22,7 @@ use std::{
 use bytes::Bytes;
 use smol_str::SmolStr;
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use self::resources::WindowResourceReport;
 use self::{
     canvas_text::ResolvedCanvasText,
@@ -30,10 +30,14 @@ use self::{
     resources::WindowResources,
     surface::covering_surface,
 };
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::paint::color::ColorResolver;
 #[cfg(feature = "test-support")]
 use crate::paint::instance::InstanceBuffer;
 #[cfg(any(target_os = "linux", test))]
 use crate::render::present_evidence::clamp_presented_at;
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+use crate::render::{compose::WindowComposer, delta::SceneDelta};
 #[cfg(feature = "test-support")]
 use crate::test_support::record::{FrameRecord, FrameStats};
 use crate::{
@@ -45,15 +49,12 @@ use crate::{
     node::{id::NodeId, tree::NodeTree},
     paint::{
         atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
-        color::{Color, ColorResolver},
+        color::Color,
         pass::PaintReport,
         scene::ChunkStore,
     },
     popup::PopupStack,
-    render::{
-        backend::Renderer, compose::WindowComposer, damage::DamageAccumulator, delta::SceneDelta,
-        timer::FrameTimings,
-    },
+    render::{backend::Renderer, damage::DamageAccumulator, timer::FrameTimings},
 };
 
 pub(crate) const MAX_WINDOW_ID: u32 = crate::node::id::MAX_WINDOW_TAG;
@@ -190,12 +191,13 @@ impl FrameIndex {
         self.0
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) const fn at_least_one(value: u32) -> Self {
         assert!(value >= 1, "FrameIndex 0 从未提交");
         Self(value)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", not(feature = "perf-probe")))]
     pub(crate) const fn from_raw(value: u32) -> Self {
         debug_assert!(value >= 1, "FrameIndex 0 从未提交");
         Self(value)
@@ -284,15 +286,26 @@ pub struct Window {
     #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     frame_clock: frame_clock::FrameClock,
     input_frame_pending: bool,
+    frame_present_deadline: Option<std::time::Instant>,
+    #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+    last_present_deadline: Option<std::time::Instant>,
+    #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+    pump_index: u32,
+    #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+    pump_deadline: Option<std::time::Instant>,
     scheduler: FrameScheduler,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     composer: Option<WindowComposer>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pending_delta: Option<SceneDelta>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pending_payload: Option<crate::render::compose::ComposedFrame>,
     pending_publish: Option<crate::window::frame::PublishDecision>,
-    #[cfg(test)]
     pending_scene: Option<std::sync::Arc<crate::paint::scene::Scene>>,
+    published_scene: Option<std::sync::Arc<crate::paint::scene::Scene>>,
     motion: Option<std::sync::Arc<crate::render::motion::MotionTable>>,
     motion_scale: f32,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     delta_builder: crate::render::delta::DeltaBuilder,
     scroll_slots: Vec<crate::render::delta::ScrollSlotPaint>,
     scroll_slot_nodes: Vec<crate::node::id::NodeId>,
@@ -304,6 +317,7 @@ pub struct Window {
     #[cfg(any(test, feature = "test-support"))]
     test_frame_sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
     damage: DamageAccumulator,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     resolver: ColorResolver,
     renderer: Option<Renderer>,
     resources: WindowResources,
@@ -394,15 +408,26 @@ impl Window {
             #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
             frame_clock: frame_clock::FrameClock::default(),
             input_frame_pending: false,
+            frame_present_deadline: None,
+            #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+            last_present_deadline: None,
+            #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+            pump_index: 0,
+            #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+            pump_deadline: None,
             scheduler: FrameScheduler::new(),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             composer: Some(WindowComposer::new()),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             pending_delta: None,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             pending_payload: None,
             pending_publish: None,
-            #[cfg(test)]
             pending_scene: None,
+            published_scene: None,
             motion: None,
             motion_scale: 1.0,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             delta_builder: crate::render::delta::DeltaBuilder::new(),
             scroll_slots: Vec::new(),
             scroll_slot_nodes: Vec::new(),
@@ -414,6 +439,7 @@ impl Window {
             #[cfg(any(test, feature = "test-support"))]
             test_frame_sink: None,
             damage: DamageAccumulator::new(scale),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             resolver: ColorResolver,
             renderer: None,
             resources: WindowResources::new(initial_size, scale),
@@ -869,9 +895,6 @@ impl Window {
     fn needs_node_repaint(&self) -> bool {
         paint::needs_node_repaint(self)
     }
-    pub(crate) fn pump_motion_frame(&mut self, now: Instant) {
-        frame::pump_motion_frame(self, now)
-    }
 
     #[must_use]
     pub(crate) fn frame_sink(&self) -> Option<std::sync::Arc<dyn crate::render::frame::FrameSink>> {
@@ -949,6 +972,28 @@ impl Window {
         self.motion.take()
     }
 
+    pub(crate) fn set_frame_present_deadline(&mut self, deadline: std::time::Instant) {
+        #[cfg(any(test, not(any(feature = "test-support", feature = "perf-probe"))))]
+        {
+            self.last_present_deadline = Some(deadline);
+        }
+        self.frame_present_deadline = Some(deadline);
+    }
+
+    pub(crate) fn take_frame_present_deadline(&mut self) -> Option<std::time::Instant> {
+        self.frame_present_deadline.take()
+    }
+
+    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    pub(crate) fn pump_scene_frame(&mut self) {
+        frame::pump_scene_frame(self);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn pump_motion_frame(&mut self, now: std::time::Instant) {
+        frame::pump_motion_frame(self, now);
+    }
+
     #[cfg(feature = "test-support")]
     #[must_use]
     pub(crate) fn instance_buffer(&self) -> Option<&InstanceBuffer> {
@@ -958,8 +1003,8 @@ impl Window {
     pub fn scene(&self) -> &ChunkStore {
         paint::scene(self)
     }
-    #[cfg(test)]
     #[must_use]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pending_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
         self.pending_scene.as_ref()
     }
@@ -975,6 +1020,7 @@ impl Window {
     }
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn scroll_slots(&self) -> &[crate::render::delta::ScrollSlotPaint] {
         &self.scroll_slots
     }
@@ -993,6 +1039,7 @@ impl Window {
             .any(|handoff| handoff.node == node)
     }
     #[must_use]
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn scroll_slot_has_nested(&self, slot: u32) -> bool {
         let Some(container) = slot
             .checked_sub(1)
@@ -1266,7 +1313,7 @@ impl Window {
     pub fn offscreen_gpu_adapter_warp(&self) -> Option<bool> {
         self.renderer.as_ref()?.offscreen_adapter_warp()
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn request_offscreen_resources(
         &mut self,
         backend: resources::OffscreenBackend,
@@ -1276,12 +1323,12 @@ impl Window {
     pub(crate) fn poll_window_resources(&mut self) -> bool {
         resources::poll(self)
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn window_resources(&self) -> WindowResourceReport {
         resources::submit_state(self)
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn layer_pool_report(&self) -> Option<crate::window::resources::LayerPoolReport> {
         resources::window_layer_pool_report(self)
@@ -1326,12 +1373,12 @@ impl Window {
         surface::frame_rect(self)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn device_pixel_ratio(&self) -> DevicePixelRatio {
         self.scale
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_device_pixel_ratio(&mut self, dpr: DevicePixelRatio) {
         scale::set_scale(self, dpr)
     }

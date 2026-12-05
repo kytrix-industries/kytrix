@@ -372,74 +372,8 @@ impl TestApp {
             surface.width().max(dp(1)).value() as u32,
             surface.height().max(dp(1)).value() as u32,
         );
-        let (glyph_page, glyph_pixels) = self.app.glyph_page_pixels();
-        let mut renderer = Self::offscreen_renderer(size).map_err(gpu_error)?;
-        renderer.queue_atlas_upload(
-            crate::paint::atlas::AtlasKind::Glyph,
-            0,
-            crate::render::AtlasArraySpec {
-                page: glyph_page.0,
-                layers: 1,
-            },
-            &glyph_pixels,
-            crate::render::DirtyRects::full(),
-        );
-        if let Some((color_page, color_pixels)) = self.app.color_glyph_page_pixels() {
-            renderer.queue_atlas_upload(
-                crate::paint::atlas::AtlasKind::ColorGlyph,
-                0,
-                crate::render::AtlasArraySpec {
-                    page: color_page.0,
-                    layers: 1,
-                },
-                &color_pixels,
-                crate::render::DirtyRects::full(),
-            );
-        }
-        let image_pages = self.app.resource_page_pixels_all();
-        let image_layers = u32::try_from(image_pages.len()).expect("image page count fits u32");
-        for (layer, (image_page, image_pixels)) in image_pages.into_iter().enumerate() {
-            renderer.queue_atlas_upload(
-                crate::paint::atlas::AtlasKind::Image,
-                layer as u16,
-                crate::render::AtlasArraySpec {
-                    page: image_page.0,
-                    layers: image_layers,
-                },
-                image_pixels,
-                crate::render::DirtyRects::full(),
-            );
-        }
-        let palette = window.tree().chains().palette_payload();
-        let layers = window.tree().layers().published();
-        let image = renderer
-            .render_snapshot(
-                window
-                    .instance_buffer()
-                    .expect("render_snapshot requires an inline (headless) window"),
-                Some(palette),
-                Some(layers),
-            )
-            .map_err(gpu_error)?;
-        Ok(SnapshotImage {
-            width: image.width,
-            height: image.height,
-            rgba8: image.rgba8,
-        })
-    }
-
-    #[cfg(windows)]
-    fn offscreen_renderer(
-        size: (u32, u32),
-    ) -> Result<crate::render::backend::Renderer, EngineError> {
-        crate::render::backend::Renderer::new_warp_offscreen(size)
-    }
-
-    #[cfg(not(windows))]
-    fn offscreen_renderer(
-        size: (u32, u32),
-    ) -> Result<crate::render::backend::Renderer, EngineError> {
-        crate::render::backend::Renderer::new_offscreen(size)
+        super::pixels::render_offscreen_scene(&self.app, window, size, Instant::now())
+            .map_err(gpu_error)
     }
 
     fn readback_surface(&self) -> ((u32, u32), crate::math::DevicePixelRatio) {
@@ -723,7 +657,8 @@ mod tests {
 
     #[test]
     fn snapshot_result_is_typed_per_platform() {
-        let app = TestApp::new();
+        let mut app = TestApp::new();
+        let _ = app.drain().expect("empty frame must paint a Scene");
         let result = app.snapshot(SnapshotCase {
             scene: crate::test_support::snapshot::SnapshotScene::Shapes,
             theme: crate::test_support::snapshot::SnapshotTheme::Light,

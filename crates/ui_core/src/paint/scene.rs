@@ -208,9 +208,12 @@ pub struct ChunkStore {
     frame: u32,
     live_count: usize,
     dirty: Vec<ChunkId>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     dirty_complete: bool,
     changed: Vec<ChunkId>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     changed_marks: Vec<u32>,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     changed_epoch: u32,
     fast: bool,
     order: Vec<ChunkId>,
@@ -230,9 +233,12 @@ impl ChunkStore {
             frame: 0,
             live_count: 0,
             dirty: Vec::new(),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             dirty_complete: true,
             changed: Vec::new(),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             changed_marks: Vec::new(),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             changed_epoch: 0,
             fast: false,
             order: Vec::new(),
@@ -404,6 +410,7 @@ impl ChunkStore {
         self.geometry_chunks.remove(&id);
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn remove_now(&mut self, id: ChunkId) {
         if self.get(id).is_none() {
             return;
@@ -418,6 +425,7 @@ impl ChunkStore {
         self.geometry_chunks.remove(&id);
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn install(&mut self, id: ChunkId, mut chunk: Chunk) {
         let slot = id.slot() as usize;
         if self.slots.len() <= slot {
@@ -436,6 +444,7 @@ impl ChunkStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn clear_live(&mut self) {
         for index in 0..self.slots.len() {
             if self.live[index] {
@@ -601,6 +610,7 @@ impl ChunkStore {
         true
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn take_dirty_chunks(&mut self, into: &mut Vec<ChunkId>) -> bool {
         std::mem::swap(into, &mut self.dirty);
         self.dirty.clear();
@@ -648,6 +658,7 @@ impl ChunkStore {
         self.order_epoch = self.order_epoch.wrapping_add(1);
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn clear_order(&mut self) {
         self.order.clear();
         self.order_epoch = self.order_epoch.wrapping_add(1);
@@ -657,10 +668,12 @@ impl ChunkStore {
         &self.order
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn order_epoch(&self) -> u32 {
         self.order_epoch
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn len(&self) -> usize {
         self.live_count
     }
@@ -673,10 +686,12 @@ impl ChunkStore {
         self.fast.then_some(self.changed.as_slice())
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn apply(&mut self, delta: &crate::render::delta::SceneDelta) -> bool {
         crate::render::delta::apply_delta(self, delta)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn begin_apply(&mut self, full: bool) {
         self.changed.clear();
         self.changed_epoch = self.changed_epoch.wrapping_add(1);
@@ -687,6 +702,7 @@ impl ChunkStore {
         self.fast = !full;
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn mark_changed(&mut self, id: ChunkId) {
         let slot = id.slot() as usize;
         if self.changed_marks.len() <= slot {
@@ -699,6 +715,7 @@ impl ChunkStore {
         self.changed.push(id);
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn note_structural_change(&mut self) {
         self.fast = false;
     }
@@ -723,20 +740,18 @@ impl ChunkStore {
 use std::time::Instant;
 
 #[cfg(test)]
+use crate::window::{FrameIndex, WindowId};
 use crate::{
     math::{DevicePixelRatio, DeviceRect},
     paint::{geometry::GeometrySnapshot, geometry_store::GeometryStore, instance::GeometryLookup},
     render::{
         chain::Palettes,
-        delta::ScrollSlotPaint,
-        delta::ScrollThumbOverlay,
+        delta::{ScrollSlotPaint, ScrollThumbOverlay},
         layer::LayerOp,
         motion::{MotionTable, ScrollSlide},
     },
-    window::{FrameIndex, WindowId},
 };
 
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChunkSnapshot {
     pub payload: Arc<[Primitive]>,
@@ -755,7 +770,6 @@ pub(crate) struct ChunkSnapshot {
     pub geometry_chunk: Option<(GeometryId, u32)>,
 }
 
-#[cfg(test)]
 impl Default for ChunkSnapshot {
     fn default() -> Self {
         Self {
@@ -777,7 +791,6 @@ impl Default for ChunkSnapshot {
     }
 }
 
-#[cfg(test)]
 impl ChunkSnapshot {
     fn from_store(chunk: &Chunk, effect: u32, geometry_chunk: Option<(GeometryId, u32)>) -> Self {
         Self {
@@ -799,7 +812,6 @@ impl ChunkSnapshot {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SceneScrollSlot {
     pub offset: LogicalPoint,
@@ -807,14 +819,12 @@ pub(crate) struct SceneScrollSlot {
     pub parent: u32,
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DamagePlan {
     full: bool,
     rects: Vec<DeviceRect>,
 }
 
-#[cfg(test)]
 impl DamagePlan {
     pub(crate) fn from_summary(full: bool, rects: &[DeviceRect]) -> Self {
         Self {
@@ -832,13 +842,11 @@ impl DamagePlan {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GeometryTable {
     entries: ahash::HashMap<GeometryId, Arc<GeometrySnapshot>>,
 }
 
-#[cfg(test)]
 impl GeometryTable {
     fn collect(chunks: &[ChunkSnapshot], store: &GeometryStore) -> Self {
         let mut entries: ahash::HashMap<GeometryId, Arc<GeometrySnapshot>> =
@@ -872,6 +880,7 @@ impl GeometryTable {
         Self { entries }
     }
 
+    #[cfg(test)]
     pub(crate) fn entries(&self) -> impl Iterator<Item = (GeometryId, Arc<GeometrySnapshot>)> + '_ {
         self.entries
             .iter()
@@ -879,7 +888,6 @@ impl GeometryTable {
     }
 }
 
-#[cfg(test)]
 fn note_geometry(
     id: GeometryId,
     store: &GeometryStore,
@@ -893,24 +901,24 @@ fn note_geometry(
     }
 }
 
-#[cfg(test)]
 impl GeometryLookup for GeometryTable {
     fn snapshot_arc(&self, id: GeometryId) -> Option<Arc<GeometrySnapshot>> {
         self.entries.get(&id).map(Arc::clone)
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SceneMeta {
+    #[cfg(test)]
     pub window: WindowId,
+    #[cfg(test)]
     pub index: FrameIndex,
     pub surface: (u32, u32),
     pub scale: DevicePixelRatio,
+    #[cfg(test)]
     pub published_at: Instant,
 }
 
-#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Scene {
     meta: SceneMeta,
@@ -928,12 +936,12 @@ pub(crate) struct Scene {
     content_epoch: u32,
 }
 
-#[cfg(test)]
 impl Scene {
     pub(crate) fn meta(&self) -> SceneMeta {
         self.meta
     }
 
+    #[cfg(test)]
     pub(crate) fn chunks(&self) -> &[ChunkSnapshot] {
         &self.chunks
     }
@@ -986,6 +994,7 @@ impl Scene {
         self.content_epoch
     }
 
+    #[cfg(test)]
     pub(crate) fn with_zero_bake_for_test(&self) -> Scene {
         let chunks: Vec<ChunkSnapshot> = self
             .chunks
@@ -1001,6 +1010,7 @@ impl Scene {
         scene
     }
 
+    #[cfg(test)]
     fn duplicate_for_test(&self) -> Scene {
         Scene {
             meta: self.meta,
@@ -1019,24 +1029,28 @@ impl Scene {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_motion_for_test(&self, motion: Option<Arc<MotionTable>>) -> Scene {
         let mut scene = self.duplicate_for_test();
         scene.motion = motion;
         scene
     }
 
+    #[cfg(test)]
     pub(crate) fn with_scroll_slides_for_test(&self, slides: Arc<[ScrollSlide]>) -> Scene {
         let mut scene = self.duplicate_for_test();
         scene.scroll_slides = slides;
         scene
     }
 
+    #[cfg(test)]
     pub(crate) fn with_thumbs_for_test(&self, thumbs: Arc<[ScrollThumbOverlay]>) -> Scene {
         let mut scene = self.duplicate_for_test();
         scene.thumbs = thumbs;
         scene
     }
 
+    #[cfg(test)]
     pub(crate) fn with_layers_for_test(&self, layers: Arc<[LayerOp]>) -> Scene {
         let mut scene = self.duplicate_for_test();
         scene.layers = layers;
@@ -1044,7 +1058,6 @@ impl Scene {
     }
 }
 
-#[cfg(test)]
 pub(crate) struct SceneBuilder<'a> {
     pub chunks: &'a ChunkStore,
     pub geometry: &'a GeometryStore,
@@ -1061,7 +1074,6 @@ pub(crate) struct SceneBuilder<'a> {
     pub meta: SceneMeta,
 }
 
-#[cfg(test)]
 impl<'a> SceneBuilder<'a> {
     pub(crate) fn build(self) -> Scene {
         let Self {

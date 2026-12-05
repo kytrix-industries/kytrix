@@ -185,6 +185,7 @@ impl LayerOp {
         self.target.logical_rect().scaled_about(pivot, scale)
     }
 
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn op_count(&self, chunks: &ChunkStore) -> u32 {
         let content = self.content.iter().fold(0u32, |total, content| {
             let ops = chunks
@@ -197,6 +198,7 @@ impl LayerOp {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) struct LayerAudit {
     pub layers: usize,
     pub content_chunks: usize,
@@ -209,6 +211,7 @@ pub(crate) struct LayerAudit {
     pub cache_target_bytes: u64,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn audit(layers: &[LayerOp], chunks: &ChunkStore) -> LayerAudit {
     let mut audit = LayerAudit::default();
     for layer in layers {
