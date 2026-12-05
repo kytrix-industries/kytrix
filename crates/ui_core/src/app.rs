@@ -1544,6 +1544,16 @@ impl App {
         virtual_list::set_virtual_items(self, list, count, build)
     }
 
+    pub fn set_virtual_items_keyed(
+        &mut self,
+        list: &VirtualList,
+        count: usize,
+        key: impl Fn(usize) -> u64,
+        build: impl FnMut(usize) -> NodeBuilder + 'static,
+    ) -> Result<(), EngineError> {
+        virtual_list::set_virtual_items_keyed(self, list, count, key, build)
+    }
+
     #[must_use]
     pub fn virtual_list_state(&self, list: &VirtualList) -> Option<VirtualListState> {
         virtual_list::virtual_list_state(self, list)

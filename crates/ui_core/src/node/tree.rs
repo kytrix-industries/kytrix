@@ -906,6 +906,9 @@ pub struct NodeTree {
     interaction_subscription: Vec<InteractionSubscription>,
     scroll_containers: Vec<NodeId>,
     virtual_containers: Vec<NodeId>,
+    virtual_keys: ahash::HashMap<NodeId, Vec<u64>>,
+    #[cfg(any(test, feature = "test-support"))]
+    virtual_rewindow_calls: usize,
     text_dirty: content::TextDirtyQueue,
     text_layout_dirty: content::TextDirtyQueue,
     removed_chunks: Vec<ChunkId>,
@@ -1481,6 +1484,26 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn virtual_containers(&self) -> &[NodeId] {
         &self.virtual_containers
+    }
+    #[must_use]
+    pub(crate) fn virtual_keys(&self, node: NodeId) -> Option<&[u64]> {
+        self.virtual_keys.get(&node).map(Vec::as_slice)
+    }
+    pub(crate) fn set_virtual_keys(&mut self, node: NodeId, keys: Vec<u64>) {
+        if keys.is_empty() {
+            self.virtual_keys.remove(&node);
+        } else {
+            self.virtual_keys.insert(node, keys);
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn note_virtual_rewindow(&mut self) {
+        self.virtual_rewindow_calls = self.virtual_rewindow_calls.saturating_add(1);
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn virtual_rewindow_calls(&self) -> usize {
+        self.virtual_rewindow_calls
     }
 
     #[cfg(feature = "hud")]

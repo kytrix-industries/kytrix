@@ -65,8 +65,40 @@ pub(crate) fn set_virtual_items(
     count: usize,
     build: impl FnMut(usize) -> NodeBuilder + 'static,
 ) -> Result<(), EngineError> {
+    set_virtual_items_with_keys(app, list, count, None, build)
+}
+
+pub(crate) fn set_virtual_items_keyed(
+    app: &mut App,
+    list: &VirtualList,
+    count: usize,
+    key: impl Fn(usize) -> u64,
+    build: impl FnMut(usize) -> NodeBuilder + 'static,
+) -> Result<(), EngineError> {
+    let keys: Vec<u64> = (0..count).map(key).collect();
+    set_virtual_items_with_keys(app, list, count, Some(keys), build)
+}
+
+fn set_virtual_items_with_keys(
+    app: &mut App,
+    list: &VirtualList,
+    count: usize,
+    keys: Option<Vec<u64>>,
+    build: impl FnMut(usize) -> NodeBuilder + 'static,
+) -> Result<(), EngineError> {
+    app.batch(|app| set_virtual_items_inner(app, list, count, keys, build))
+}
+
+fn set_virtual_items_inner(
+    app: &mut App,
+    list: &VirtualList,
+    count: usize,
+    keys: Option<Vec<u64>>,
+    build: impl FnMut(usize) -> NodeBuilder + 'static,
+) -> Result<(), EngineError> {
     let window = list.window();
     let node = list.node();
+    let new_keys: Vec<u64> = keys.unwrap_or_else(|| (0..count as u64).collect());
     let Some(target) = app.windows.get(&window) else {
         return Ok(());
     };
@@ -74,22 +106,90 @@ pub(crate) fn set_virtual_items(
         return Err(EngineError::NotVirtualList { node });
     };
     let old_count = slot.count;
-    let count_changed = count != old_count;
+    let old_mounted = slot.mounted.clone();
+    let old_keys: Vec<u64> = target.tree().virtual_keys(node).map_or_else(
+        || (0..old_count as u64).collect(),
+        |stored| {
+            if stored.len() == old_count {
+                stored.to_vec()
+            } else {
+                (0..old_count as u64).collect()
+            }
+        },
+    );
     let Some(scroll_slot) = target.tree().scroll_slot(node) else {
         return Err(EngineError::NotVirtualList { node });
     };
-    let offset = scroll_slot.offset.y;
-    let viewport_width = scroll::viewport(target.tree(), node).size.width;
-    let content_width = slot.content_width.unwrap_or(viewport_width);
-    let anchor = virtual_list::offset_anchor(slot, offset);
-    let (anchored, extents_dropped) = {
+    let viewport = scroll::viewport(target.tree(), node).size;
+    let content_width = slot.content_width.unwrap_or(viewport.width);
+    let anchor = virtual_list::offset_anchor(slot, scroll_slot.offset.y);
+    let current_offset = scroll_slot.offset;
+    let anchor_key = old_keys.get(anchor.0).copied();
+    if count == old_count && old_keys == new_keys {
+        if let Some(target) = app.windows.get_mut(&window) {
+            let tree = target.tree_mut();
+            tree.mark_a11y(node);
+            if let Some(slot) = tree.virtual_slot_mut(node) {
+                slot.builder = Some(Box::new(build));
+            }
+        }
+        app.rewindow_virtual(window, node);
+        return Ok(());
+    }
+    let mut by_key: ahash::HashMap<u64, Vec<usize>> = ahash::HashMap::default();
+    for (position, (index, _)) in old_mounted.iter().enumerate() {
+        if let Some(key) = old_keys.get(*index) {
+            by_key.entry(*key).or_default().push(position);
+        }
+    }
+    let mut kept: Vec<(usize, NodeId)> = Vec::with_capacity(old_mounted.len().min(count));
+    let mut used = vec![false; old_mounted.len()];
+    for (index, key) in new_keys.iter().enumerate() {
+        let Some(candidates) = by_key.get_mut(key) else {
+            continue;
+        };
+        let Some(position) = candidates.pop() else {
+            continue;
+        };
+        used[position] = true;
+        kept.push((index, old_mounted[position].1));
+    }
+    let removed_rows: Vec<NodeId> = old_mounted
+        .iter()
+        .zip(used.iter())
+        .filter_map(|((_, row), used)| (!used).then_some(*row))
+        .collect();
+    let mounted_changed = kept.len() != old_mounted.len()
+        || kept
+            .iter()
+            .zip(old_mounted.iter())
+            .any(|(left, right)| left.0 != right.0);
+    let keys_changed = old_keys != new_keys;
+    let count_changed = count != old_count;
+    let old_extents: Option<Vec<LogicalPx>> = slot
+        .extents
+        .as_deref()
+        .filter(|extents| extents.len() == old_count)
+        .map(|extents| extents.to_vec());
+    let mapped_extents: Option<Vec<LogicalPx>> = old_extents.as_ref().and_then(|extents| {
+        let mut old_index_by_key: ahash::HashMap<u64, Vec<usize>> = ahash::HashMap::default();
+        for (index, key) in old_keys.iter().enumerate() {
+            old_index_by_key.entry(*key).or_default().push(index);
+        }
+        let mut mapped = Vec::with_capacity(count);
+        for key in &new_keys {
+            let index = old_index_by_key.get_mut(key)?.pop()?;
+            mapped.push(extents[index]);
+        }
+        Some(mapped)
+    });
+    let (target_offset, content, extents_dropped) = {
         let Some(target) = app.windows.get_mut(&window) else {
             return Ok(());
         };
         let Some(slot) = target.tree_mut().virtual_slot_mut(node) else {
             return Err(EngineError::NotVirtualList { node });
         };
-        let mut anchored = None;
         let mut extents_dropped = false;
         if slot
             .extents
@@ -97,45 +197,103 @@ pub(crate) fn set_virtual_items(
             .is_some_and(|extents| extents.len() != count)
         {
             slot.clear_extents();
-            slot.count = count;
             extents_dropped = true;
-            if count != old_count {
-                anchored = Some(virtual_list::offset_for_anchor(slot, anchor.0, anchor.1));
-            }
-        } else {
-            slot.count = count;
         }
+        slot.count = count;
         slot.builder = Some(Box::new(build));
+        kept.sort_unstable_by_key(|(index, _)| *index);
+        slot.mounted = kept;
+        if !extents_dropped
+            && keys_changed
+            && let Some(extents) = mapped_extents
+        {
+            slot.set_extents(extents.into_boxed_slice());
+        }
         let content = virtual_list::content_height(slot);
+        let anchored_index = anchor_key
+            .and_then(|key| new_keys.iter().position(|candidate| *candidate == key))
+            .unwrap_or_else(|| anchor.0.min(count.saturating_sub(1)));
+        let target_offset = if count > 0 {
+            let max = (content - viewport.height).max(LogicalPx::ZERO);
+            scroll::clamp(
+                virtual_list::offset_for_anchor(slot, anchored_index, anchor.1),
+                max,
+            )
+        } else {
+            LogicalPx::ZERO
+        };
+        (target_offset, content, extents_dropped)
+    };
+    {
+        let Some(target) = app.windows.get_mut(&window) else {
+            return Ok(());
+        };
         let tree = target.tree_mut();
+        tree.set_virtual_keys(node, new_keys);
         tree.mark_a11y(node);
         if count_changed
             && let Some(root) = crate::a11y::tree::nearest_collection_ancestor(tree, node)
         {
             tree.mark_subtree_a11y(root);
         }
-        if anchored.is_some()
-            && let Some(scroll) = target.tree_mut().scroll_slot_mut(node)
-        {
+        if let Some(scroll) = tree.scroll_slot_mut(node) {
             scroll.content = LogicalSize::new(content_width, content);
         }
-        (anchored, extents_dropped)
+    }
+    if !removed_rows.is_empty() {
+        let mut removed: ahash::HashSet<NodeId> = ahash::HashSet::default();
+        if let Some(target) = app.windows.get_mut(&window) {
+            for row in removed_rows {
+                target.tree().for_each_subtree(row, |id| {
+                    removed.insert(id);
+                });
+                if let Ok(detached) = target.tree_mut().remove(row) {
+                    for (removed_node, channel, deps) in detached {
+                        for signal in deps {
+                            app.graph.detach(
+                                signal,
+                                Owner {
+                                    window,
+                                    node: removed_node,
+                                    channel,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            reorder_virtual_rows(target.tree_mut(), node);
+        }
+        let _ = super::window_set::cleanup_removed_subtree(app, window, &removed);
+    }
+    if target_offset != current_offset.y {
+        app.scroll_to(
+            &ScrollHandle::new(window, node),
+            LogicalPoint::new(current_offset.x, target_offset),
+        )?;
+    }
+    app.rewindow_virtual(window, node);
+    if extents_dropped || mounted_changed {
+        reposition_mounted_rows(app, window, node);
+    }
+    if count_changed || keys_changed || mounted_changed || target_offset != current_offset.y {
+        app.wake();
+    }
+    Ok(())
+}
+
+fn reorder_virtual_rows(tree: &mut NodeTree, node: NodeId) {
+    let Some(slot) = tree.virtual_slot(node) else {
+        return;
     };
-    app.batch(|app| {
-        if let Some(target_offset) = anchored
-            && target_offset != offset
-        {
-            app.scroll_to(
-                &ScrollHandle::new(window, node),
-                LogicalPoint::new(scroll_slot.offset.x, target_offset),
-            )?;
-        }
-        app.rewindow_virtual(window, node);
-        if extents_dropped {
-            reposition_mounted_rows(app, window, node);
-        }
-        Ok(())
-    })
+    let desired: Vec<NodeId> = slot.mounted.iter().map(|(_, row)| *row).collect();
+    let current: Vec<NodeId> = tree.children_ids(node).collect();
+    if desired == current || desired.len() != current.len() {
+        return;
+    }
+    if current.iter().all(|row| desired.contains(row)) {
+        let _ = tree.reorder_children(node, &desired);
+    }
 }
 
 #[must_use]
@@ -179,38 +337,42 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
     let Some(target) = app.windows.get_mut(&window) else {
         return;
     };
-    let Some((range, content, content_width)) = target.tree().virtual_slot(node).and_then(|slot| {
-        let scroll = target.tree().scroll_slot(node)?;
-        let viewport = scroll::viewport(target.tree(), node).size;
-        Some((
-            virtual_list::visible_window(slot, scroll.offset.y, viewport.height),
-            virtual_list::content_height(slot),
-            slot.content_width.unwrap_or(viewport.width),
-        ))
-    }) else {
+    let Some((range, content, content_width, mounted)) =
+        target.tree().virtual_slot(node).and_then(|slot| {
+            let scroll = target.tree().scroll_slot(node)?;
+            let viewport = scroll::viewport(target.tree(), node).size;
+            Some((
+                virtual_list::visible_window(slot, scroll.offset.y, viewport.height),
+                virtual_list::content_height(slot),
+                slot.content_width.unwrap_or(viewport.width),
+                slot.mounted.clone(),
+            ))
+        })
+    else {
         return;
     };
-    let mut missing: Vec<(usize, LogicalPx, LogicalPx)> = Vec::new();
+    #[cfg(any(test, feature = "test-support"))]
+    target.tree_mut().note_virtual_rewindow();
+    let first_inside = mounted.partition_point(|(index, _)| *index < range.start);
+    let last_inside = mounted.partition_point(|(index, _)| *index < range.end);
+    let mut missing: Vec<(usize, LogicalPx, LogicalPx)> = Vec::with_capacity(range.len());
     if let Some(slot) = target.tree().virtual_slot(node) {
-        for index in range.clone() {
-            if slot.mounted.iter().any(|(mounted, _)| *mounted == index) {
+        let mut cursor = first_inside;
+        for index in range {
+            while cursor < last_inside && mounted[cursor].0 < index {
+                cursor += 1;
+            }
+            if cursor < last_inside && mounted[cursor].0 == index {
+                cursor += 1;
                 continue;
             }
             let (top, height) = virtual_list::row_top_height(slot, index);
             missing.push((index, top, height));
         }
     }
-    let stale: Vec<(usize, NodeId)> = target
-        .tree()
-        .virtual_slot(node)
-        .map(|slot| {
-            slot.mounted
-                .iter()
-                .copied()
-                .filter(|(index, _)| !range.contains(index))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut stale: Vec<(usize, NodeId)> = Vec::with_capacity(mounted.len());
+    stale.extend_from_slice(&mounted[..first_inside]);
+    stale.extend_from_slice(&mounted[last_inside..]);
     let mut changed = false;
     let mut removed: ahash::HashSet<NodeId> = ahash::HashSet::default();
     for (_, row) in &stale {
@@ -234,7 +396,7 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
         }
     }
     if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
-        slot.mounted.retain(|(index, _)| range.contains(index));
+        slot.mounted = mounted[first_inside..last_inside].to_vec();
     }
     for (index, top, height) in missing {
         let Some(mut builder) = target
@@ -260,10 +422,33 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
     if let Some(slot) = target.tree_mut().scroll_slot_mut(node) {
         slot.content = LogicalSize::new(content_width, content);
     }
+    let mut moved = false;
+    let rows: Vec<(NodeId, LogicalPx, LogicalPx)> = target
+        .tree()
+        .virtual_slot(node)
+        .map(|slot| {
+            slot.mounted
+                .iter()
+                .map(|&(index, row)| {
+                    let (top, height) = virtual_list::row_top_height(slot, index);
+                    (row, top, height)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (row, top, height) in rows {
+        if row_matches(target.tree(), row, top, height) {
+            continue;
+        }
+        target.tree_mut().set_virtual_row(row, top, height);
+        moved = true;
+    }
+    changed |= moved;
     if changed {
         if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
             slot.mounted.sort_unstable_by_key(|(index, _)| *index);
         }
+        reorder_virtual_rows(target.tree_mut(), node);
         target.tree_mut().mark_structure(node);
         app.wake();
     }
@@ -430,7 +615,9 @@ pub(crate) fn scroll_to_item(
         app.scroll_to(
             &ScrollHandle::new(window, node),
             LogicalPoint::new(scroll.offset.x, target_offset),
-        )
+        )?;
+        app.rewindow_virtual(window, node);
+        Ok(())
     })
 }
 
@@ -459,9 +646,16 @@ fn row_matches(tree: &NodeTree, row: NodeId, top: LogicalPx, height: LogicalPx) 
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
     use super::*;
     use crate::{
-        math::{LogicalPx, LogicalRect},
+        event::{InputEvent, Modifiers, ScrollPhase, ScrollUnit},
+        math::{DeviceRect, LogicalPoint, LogicalPx, LogicalRect, dp},
         paint::style_builder::StyleBuilder,
         window::WindowOptions,
     };
@@ -1427,6 +1621,645 @@ mod tests {
         assert!(
             delivered <= 6,
             "裸列表只标窗口 + 新挂载行，不得整树标脏（重发 {delivered} / 共 {tree_len}）"
+        );
+    }
+
+    fn keyed_row(index: usize) -> NodeBuilder {
+        NodeBuilder::boxed().id(format!("row{index}"))
+    }
+
+    fn set_keyed(app: &mut App, list: &VirtualList, keys: &[u64]) {
+        let keys = keys.to_vec();
+        let count = keys.len();
+        app.set_virtual_items_keyed(list, count, move |index| keys[index], keyed_row)
+            .expect("keyed items");
+    }
+
+    fn container_order(app: &App, window: WindowId, container: NodeId) -> Vec<NodeId> {
+        app.window(window)
+            .expect("window")
+            .tree()
+            .children_ids(container)
+            .collect()
+    }
+
+    fn scroll_wheel(
+        app: &mut App,
+        window: WindowId,
+        container: NodeId,
+        phase: ScrollPhase,
+        delta: f32,
+    ) {
+        let bounds = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(container)
+            .expect("container")
+            .layout()
+            .bounds;
+        let position = LogicalPoint::new(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        );
+        app.advance_clock(Duration::from_millis(16));
+        let _ = app.dispatch_input_tracked_for_test(
+            window,
+            InputEvent::Scroll {
+                position,
+                delta: LogicalPoint::new(px(0.0), px(delta)),
+                unit: ScrollUnit::Pixel,
+                phase,
+                modifiers: Modifiers::empty(),
+                timestamp: Instant::now(),
+            },
+        );
+    }
+
+    #[test]
+    fn keyed_insert_deletes_only_changed_rows_and_preserves_survivor_nodes() {
+        let (_rt, mut app, window, container, list) = fixture(px(20.0), 0, None);
+        let keys: Vec<u64> = (0..10).map(|index| 1_000 + index as u64).collect();
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        let initial = mounted_rows(&app, window, &list);
+        assert_eq!(
+            initial.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        let node_of = |key: u64, mounted: &[(usize, NodeId)]| {
+            mounted
+                .iter()
+                .find(|(index, _)| keys[*index] == key)
+                .map(|(_, row)| *row)
+                .expect("mounted key")
+        };
+        let survivor = node_of(1_002, &initial);
+        let builds = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&builds);
+        let mut inserted = Vec::with_capacity(11);
+        inserted.push(999);
+        inserted.extend_from_slice(&keys);
+        let keyed = inserted.clone();
+        let requests = app.frame_requests();
+        app.set_virtual_items_keyed(
+            &list,
+            inserted.len(),
+            move |index| keyed[index],
+            move |index| {
+                counter.set(counter.get() + 1);
+                keyed_row(index)
+            },
+        )
+        .expect("insert");
+        assert_eq!(
+            builds.get(),
+            0,
+            "锚点保持时窗口内的 items 不变，不得重建任何行"
+        );
+        assert_eq!(
+            app.frame_requests() - requests,
+            1,
+            "一次 keyed 更新只允许唤醒一帧"
+        );
+        let after = mounted_rows(&app, window, &list);
+        assert_eq!(
+            after.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5],
+            "插入到锚点上方后可见窗口按新 index 平移"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|(index, _)| *index == 3)
+                .map(|(_, row)| *row),
+            Some(survivor),
+            "同 key 行移动后必须复用原 NodeId"
+        );
+        assert_eq!(
+            container_order(&app, window, container),
+            after.iter().map(|(_, row)| *row).collect::<Vec<_>>(),
+            "容器子节点顺序必须等于 keyed 窗口顺序"
+        );
+        let handle = app.scroll_handle(window, list.node()).expect("handle");
+        app.scroll_to(&handle, LogicalPoint::new(px(0.0), px(0.0)))
+            .expect("scroll home");
+        frame(&mut app, window);
+        assert_eq!(
+            builds.get(),
+            1,
+            "滚回顶部只允许挂载新进入窗口的 key999 一行"
+        );
+        let home = mounted_rows(&app, window, &list);
+        assert_eq!(
+            home.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            home.iter()
+                .find(|(index, _)| *index == 1)
+                .map(|(_, row)| *row),
+            Some(node_of(1_000, &initial)),
+            "key1000 从 index0 平移到 index1 后仍复用原节点"
+        );
+    }
+
+    #[test]
+    fn keyed_delete_and_move_keep_identity_and_recycle_only_removed_rows() {
+        let (_rt, mut app, window, container, list) = fixture(px(20.0), 0, None);
+        let keys: Vec<u64> = (0..10).map(|index| 100 + index as u64).collect();
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        let before = mounted_rows(&app, window, &list);
+        let row_of = |mounted: &[(usize, NodeId)], index: usize| {
+            mounted
+                .iter()
+                .find(|(mounted, _)| *mounted == index)
+                .map(|(_, row)| *row)
+                .expect("mounted row")
+        };
+        let key1_row = row_of(&before, 1);
+        let key2_row = row_of(&before, 2);
+        let mut rotated = keys.clone();
+        rotated.swap(1, 2);
+        let keyed = rotated.clone();
+        app.set_virtual_items_keyed(&list, rotated.len(), move |index| keyed[index], keyed_row)
+            .expect("move");
+        let after = mounted_rows(&app, window, &list);
+        assert_eq!(
+            row_of(&after, 1),
+            key2_row,
+            "key102 移到 index1 后复用原 NodeId"
+        );
+        assert_eq!(
+            row_of(&after, 2),
+            key1_row,
+            "key101 移到 index2 后复用原 NodeId"
+        );
+        assert_eq!(
+            container_order(&app, window, container),
+            after.iter().map(|(_, row)| *row).collect::<Vec<_>>()
+        );
+        let removed_row = key1_row;
+        let removed_key = rotated[2];
+        let mut deleted = rotated.clone();
+        deleted.remove(2);
+        let keyed = deleted.clone();
+        app.set_virtual_items_keyed(&list, deleted.len(), move |index| keyed[index], keyed_row)
+            .expect("delete");
+        assert!(
+            app.window(window)
+                .expect("window")
+                .tree()
+                .get(removed_row)
+                .is_err(),
+            "删除 key 后旧行必须从树回收"
+        );
+        assert!(
+            !deleted.contains(&removed_key),
+            "测试数据必须真正删除该 key"
+        );
+        frame(&mut app, window);
+        let mounted = mounted_rows(&app, window, &list);
+        assert_eq!(
+            mounted.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(row_of(&mounted, 1), key2_row);
+        assert_eq!(
+            container_order(&app, window, container),
+            mounted.iter().map(|(_, row)| *row).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_unchanged_keyed_list_does_not_rebuild_mounted_rows_or_request_frames() {
+        let (_rt, mut app, window, _container, list) = fixture(px(20.0), 0, None);
+        let keys: Vec<u64> = (0..20).map(|index| 7_000 + index as u64).collect();
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        let before = mounted_rows(&app, window, &list);
+        let requests = app.frame_requests();
+        let builds = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&builds);
+        let keyed = keys.clone();
+        app.set_virtual_items_keyed(
+            &list,
+            keys.len(),
+            move |index| keyed[index],
+            move |index| {
+                counter.set(counter.get() + 1);
+                keyed_row(index)
+            },
+        )
+        .expect("same keys");
+        assert_eq!(builds.get(), 0, "同 key/count 不得重建任何行");
+        assert_eq!(app.frame_requests(), requests, "无变化不得请求帧");
+        assert_eq!(
+            mounted_rows(&app, window, &list),
+            before,
+            "无变化不得移动/重挂载行"
+        );
+    }
+
+    #[test]
+    fn one_row_paint_update_damages_only_that_row() {
+        let (_rt, mut app, window, _container, list) = fixture(px(20.0), 0, None);
+        set_keyed(&mut app, &list, &(0..20u64).collect::<Vec<_>>());
+        frame(&mut app, window);
+        let mounted = mounted_rows(&app, window, &list);
+        let (target_index, target) = mounted[2];
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .mark_paint(target);
+        let row_rect = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(target)
+            .expect("row")
+            .layout()
+            .bounds;
+        frame(&mut app, window);
+        let scene = app
+            .window(window)
+            .expect("window")
+            .pending_scene()
+            .expect("scene");
+        let factor = scene.meta().scale.factor();
+        let to_device = |rect: LogicalRect| {
+            DeviceRect::new(
+                dp((rect.origin.x.value() * factor) as i32),
+                dp((rect.origin.y.value() * factor) as i32),
+                dp(((rect.origin.x + rect.size.width).value() * factor) as i32),
+                dp(((rect.origin.y + rect.size.height).value() * factor) as i32),
+            )
+        };
+        let damaged = scene.damage().rects();
+        let target_device = to_device(row_rect);
+        assert!(
+            damaged
+                .iter()
+                .any(|rect| rect.overlaps_inclusive(target_device)),
+            "单行更新必须覆盖该行 damage：{damaged:?} row={row_rect:?} index={target_index}"
+        );
+        for (index, row) in mounted {
+            if index == target_index {
+                continue;
+            }
+            let bounds = app
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(row)
+                .expect("row")
+                .layout()
+                .bounds;
+            let device = to_device(bounds);
+            let covered = damaged.iter().any(|rect| {
+                rect.x0 <= device.x0
+                    && rect.y0 <= device.y0
+                    && rect.x1 >= device.x1
+                    && rect.y1 >= device.y1
+            });
+            assert!(
+                !covered,
+                "单行更新不得整片重绘其它行：index={index} rects={damaged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewindow_runs_at_most_once_per_frame() {
+        let (_rt, mut app, window, _container, list) = fixture(px(20.0), 0, None);
+        set_keyed(&mut app, &list, &(0..50u64).collect::<Vec<_>>());
+        frame(&mut app, window);
+        let before = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .virtual_rewindow_calls();
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .mark_structure(list.node());
+        frame(&mut app, window);
+        let after = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .virtual_rewindow_calls();
+        assert_eq!(after - before, 1, "每帧每容器只允许一次 rewindow");
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn inertia_scroll_keeps_the_mounted_window_equal_to_the_scroll_truth() {
+        let (_rt, mut app, window, container, list) = fixture(px(20.0), 0, None);
+        let keys: Vec<u64> = (0..1_000u64).collect();
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        scroll_wheel(&mut app, window, container, ScrollPhase::Begin, 0.0);
+        for _ in 0..4 {
+            scroll_wheel(&mut app, window, container, ScrollPhase::Update, -8.0);
+        }
+        scroll_wheel(&mut app, window, container, ScrollPhase::End, 0.0);
+        assert!(
+            crate::app::scroll::has_momentum(&app, window),
+            "真输入 End 后必须启动解析式惯性"
+        );
+        let mut frames = 0usize;
+        let mut costs = Vec::with_capacity(10);
+        let mut max_rewindows = 0usize;
+        while crate::app::scroll::has_momentum(&app, window) && frames < 10 {
+            app.advance_clock(Duration::from_millis(16));
+            let rewindows_before = app
+                .window(window)
+                .expect("window")
+                .tree()
+                .virtual_rewindow_calls();
+            let started = Instant::now();
+            let _ = app.frame(window).expect("window").expect("inertia frame");
+            costs.push(started.elapsed());
+            let rewindows_after = app
+                .window(window)
+                .expect("window")
+                .tree()
+                .virtual_rewindow_calls();
+            let delta = rewindows_after - rewindows_before;
+            assert!(
+                (1..=2).contains(&delta),
+                "惯性帧 rewindow 次数必须为 pre-layout+post-layout 的 1..=2：{delta}"
+            );
+            max_rewindows = max_rewindows.max(delta);
+            let state = app.virtual_list_state(&list).expect("state");
+            let mounted = mounted_rows(&app, window, &list);
+            assert_eq!(
+                mounted.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+                (state.first..state.last).collect::<Vec<_>>(),
+                "惯性帧 mounted 窗口必须等于 C1 单一真值派生窗口"
+            );
+            frames += 1;
+        }
+        assert!(frames > 0, "测试必须覆盖惯性帧");
+        costs.sort_unstable();
+        let p95 = costs[costs.len() * 95 / 100];
+        assert!(
+            p95 < Duration::from_millis(50),
+            "惯性帧 p95 必须 <50ms：{p95:?}"
+        );
+        eprintln!(
+            "M3-C2 inertia+virtual frame p50={:?} p95={p95:?} max_rewindows={max_rewindows}",
+            costs[costs.len() / 2]
+        );
+        scroll_wheel(&mut app, window, container, ScrollPhase::Begin, 0.0);
+        scroll_wheel(&mut app, window, container, ScrollPhase::Update, -8.0);
+        scroll_wheel(&mut app, window, container, ScrollPhase::End, 0.0);
+        app.scroll_to_item(&list, 500, crate::interaction::ItemAlign::Start)
+            .expect("scroll to item");
+        assert!(
+            !crate::app::scroll::has_momentum(&app, window),
+            "scroll_to_item 必须取消惯性"
+        );
+        let state = app.virtual_list_state(&list).expect("state");
+        assert_eq!((state.first, state.last), (500, 505));
+        assert_eq!(
+            mounted_rows(&app, window, &list)
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            (500..505).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn inertia_frames_layout_new_rows_with_nonzero_bounds_in_the_same_frame() {
+        let (_rt, mut app, window, container, list) = fixture(px(25.0), 0, None);
+        set_items(&mut app, &list, 1_000);
+        frame(&mut app, window);
+        scroll_wheel(&mut app, window, container, ScrollPhase::Begin, 0.0);
+        for _ in 0..4 {
+            scroll_wheel(&mut app, window, container, ScrollPhase::Update, -30.0);
+        }
+        scroll_wheel(&mut app, window, container, ScrollPhase::End, 0.0);
+        assert!(crate::app::scroll::has_momentum(&app, window));
+        let mut previous: Vec<usize> = mounted_rows(&app, window, &list)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        let mut frames = 0usize;
+        let mut mounted_new_rows = false;
+        while crate::app::scroll::has_momentum(&app, window) && frames < 8 {
+            app.advance_clock(Duration::from_millis(16));
+            let _ = app.frame(window).expect("window").expect("inertia frame");
+            let mounted = mounted_rows(&app, window, &list);
+            let slot = app
+                .window(window)
+                .expect("window")
+                .tree()
+                .virtual_slot(list.node())
+                .expect("virtual slot");
+            for &(index, row) in &mounted {
+                let (top, height) = virtual_list::row_top_height(slot, index);
+                let bounds = row_bounds(&app, window, container, row);
+                assert_eq!(
+                    bounds.origin.y, top,
+                    "惯性帧 frame={frames} row={index} 必须在当帧完成布局（top）"
+                );
+                assert_eq!(
+                    bounds.size.height, height,
+                    "惯性帧 frame={frames} row={index} 必须在当帧完成布局（height）"
+                );
+            }
+            let current: Vec<usize> = mounted.iter().map(|(index, _)| *index).collect();
+            mounted_new_rows |= current.iter().any(|index| !previous.contains(index));
+            previous = current;
+            frames += 1;
+        }
+        assert!(frames > 0, "必须覆盖惯性帧");
+        assert!(
+            mounted_new_rows,
+            "惯性帧必须发生新行挂载，才能覆盖 pre-layout rewindow 回归"
+        );
+    }
+
+    #[test]
+    fn keyed_reorder_carries_variable_extents_with_the_key() {
+        let (_rt, mut app, window, container, list) = fixture(px(20.0), 2, None);
+        let keys: Vec<u64> = (0..6).map(|index| 300 + index as u64).collect();
+        set_keyed(&mut app, &list, &keys);
+        app.set_virtual_extents(
+            &list,
+            &[px(20.0), px(50.0), px(60.0), px(30.0), px(20.0), px(20.0)],
+        )
+        .expect("extents");
+        frame(&mut app, window);
+        let before = mounted_rows(&app, window, &list);
+        let row_of = |mounted: &[(usize, NodeId)], index: usize| {
+            mounted
+                .iter()
+                .find(|(mounted, _)| *mounted == index)
+                .map(|(_, row)| *row)
+                .expect("mounted row")
+        };
+        let key12_row = row_of(&before, 2);
+        let key13_row = row_of(&before, 3);
+        let rotated = [300_u64, 301, 303, 302, 304, 305];
+        let keyed = rotated;
+        app.set_virtual_items_keyed(&list, 6, move |index| keyed[index], keyed_row)
+            .expect("reorder");
+        frame(&mut app, window);
+        let after = mounted_rows(&app, window, &list);
+        assert_eq!(row_of(&after, 2), key13_row, "key13 保留 NodeId");
+        assert_eq!(row_of(&after, 3), key12_row, "key12 保留 NodeId");
+        let index2 = row_bounds(&app, window, container, key13_row);
+        assert_eq!(index2.origin.y, px(70.0), "key13 高度 30 跟 key 移动");
+        assert_eq!(index2.size.height, px(30.0));
+        let index3 = row_bounds(&app, window, container, key12_row);
+        assert_eq!(index3.origin.y, px(100.0), "key12 高度 60 跟 key 移动");
+        assert_eq!(index3.size.height, px(60.0));
+    }
+
+    #[test]
+    fn duplicate_keys_remain_mountable_and_unique_per_index() {
+        let (_rt, mut app, window, container, list) = fixture(px(20.0), 0, None);
+        let keys = [7_u64, 7, 7, 8, 9, 10, 11, 12, 13, 14];
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        let mut rotated = keys;
+        rotated.swap(0, 2);
+        let keyed = rotated;
+        app.set_virtual_items_keyed(&list, rotated.len(), move |index| keyed[index], keyed_row)
+            .expect("duplicate move");
+        frame(&mut app, window);
+        let after = mounted_rows(&app, window, &list);
+        let mut seen: ahash::HashSet<NodeId> = ahash::HashSet::default();
+        let unique = after.iter().all(|(_, row)| seen.insert(*row));
+        assert!(unique, "每个 index 必须挂载唯一行");
+        assert_eq!(
+            container_order(&app, window, container),
+            after.iter().map(|(_, row)| *row).collect::<Vec<_>>()
+        );
+        assert_eq!(frame_window(&app, window, &list), after);
+    }
+
+    fn frame_window(app: &App, window: WindowId, list: &VirtualList) -> Vec<(usize, NodeId)> {
+        let state = app.virtual_list_state(list).expect("state");
+        let mounted = mounted_rows(app, window, list);
+        assert_eq!(
+            mounted.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            (state.first..state.last).collect::<Vec<_>>()
+        );
+        mounted
+    }
+
+    #[test]
+    fn keyed_window_is_a_differential_oracle_under_random_scroll_positions() {
+        let (_rt, mut app, window, _container, list) = fixture(px(20.0), 0, None);
+        let count = 100_000;
+        let keys: Vec<u64> = (0..count as u64).map(|index| index * 2 + 1).collect();
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        let handle = app
+            .scroll_handle(window, list.node())
+            .expect("scroll handle");
+        let viewport = app
+            .virtual_list_state(&list)
+            .expect("state")
+            .viewport
+            .height;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut durations = Vec::with_capacity(80);
+        for _ in 0..80 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let max = (px(20.0) * count as f32 - viewport).max(LogicalPx::ZERO);
+            let offset = px((seed >> 11) as f32 % (max.value() + 1.0));
+            let started = Instant::now();
+            app.scroll_to(&handle, LogicalPoint::new(LogicalPx::ZERO, offset))
+                .expect("scroll");
+            frame(&mut app, window);
+            durations.push(started.elapsed());
+            let state = app.virtual_list_state(&list).expect("state");
+            let mounted = mounted_rows(&app, window, &list);
+            assert_eq!(
+                mounted.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+                (state.first..state.last).collect::<Vec<_>>(),
+                "随机 offset {offset:?} 的差分窗口不一致"
+            );
+            assert!(mounted.len() <= 7, "windowing 必须保持常量级 mounted");
+        }
+        let at_least = durations
+            .iter()
+            .filter(|elapsed| **elapsed < Duration::from_millis(50))
+            .count();
+        assert!(
+            at_least >= 76,
+            "滚动帧 p95 必须 <50ms（headless debug）：{}",
+            durations.len()
+        );
+        let mut sorted = durations;
+        sorted.sort_unstable();
+        eprintln!(
+            "M3-C2 keyed scroll p50={:?} p95={:?} max={:?}",
+            sorted[sorted.len() / 2],
+            sorted[sorted.len() * 95 / 100],
+            sorted.last().expect("samples")
+        );
+        let mut updated = keys.clone();
+        updated[count / 2] = u64::MAX;
+        let keyed = updated.clone();
+        let started = Instant::now();
+        app.set_virtual_items_keyed(&list, updated.len(), move |index| keyed[index], keyed_row)
+            .expect("large update");
+        let update_cost = started.elapsed();
+        assert!(
+            update_cost < Duration::from_millis(50),
+            "100k 列表单 key 更新必须 O(变化项)：{update_cost:?}"
+        );
+        eprintln!("M3-C2 100k single-key update={update_cost:?}");
+        frame(&mut app, window);
+        let state = app.virtual_list_state(&list).expect("state");
+        assert_eq!(
+            mounted_rows(&app, window, &list)
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            (state.first..state.last).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn keyed_move_keeps_a11y_node_identity_and_collection_order() {
+        let (_rt, mut app, window, container, list) = fixture(px(20.0), 0, None);
+        let keys: Vec<u64> = (0..10).map(|index| 900 + index as u64).collect();
+        set_keyed(&mut app, &list, &keys);
+        frame(&mut app, window);
+        let _ = take_a11y(&mut app, window);
+        let before = mounted_rows(&app, window, &list);
+        let node = before[2].1;
+        let mut rotated = keys.clone();
+        rotated.swap(0, 1);
+        let keyed = rotated.clone();
+        app.set_virtual_items_keyed(&list, rotated.len(), move |index| keyed[index], keyed_row)
+            .expect("move");
+        frame(&mut app, window);
+        let after = mounted_rows(&app, window, &list);
+        assert!(
+            after.iter().any(|(_, row)| *row == node),
+            "移动的 key 必须保留同一 a11y NodeId"
+        );
+        assert_eq!(
+            container_order(&app, window, container),
+            after.iter().map(|(_, row)| *row).collect::<Vec<_>>(),
+            "a11y/命中顺序必须按 keyed index 排序"
+        );
+        let batches = take_a11y(&mut app, window);
+        assert!(
+            batches.iter().all(|snapshot| !snapshot.full),
+            "keyed 移动只允许增量 a11y 交付"
         );
     }
 }

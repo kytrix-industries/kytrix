@@ -176,7 +176,11 @@ pub(crate) fn advance_momentum(app: &mut App, window: WindowId, now: Instant) {
             momentum.node,
             if finished { settled } else { next },
         );
-        if changed {
+        if changed
+            && app
+                .window(window)
+                .is_some_and(|target| target.tree().virtual_slot(momentum.node).is_some())
+        {
             app.rewindow_virtual(window, momentum.node);
         }
         if !finished {
@@ -362,7 +366,13 @@ pub(crate) fn scroll_to(
     write_offset(app, window, node, next);
     app.note_frame_hook_trigger(FrameHookTrigger::Explicit);
     app.wake();
-    app.rewindow_virtual(window, node);
+    if app
+        .windows
+        .get(&window)
+        .is_some_and(|target| target.tree().virtual_slot(node).is_some())
+    {
+        app.rewindow_virtual(window, node);
+    }
     Ok(())
 }
 

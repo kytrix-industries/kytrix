@@ -92,6 +92,9 @@ pub(crate) fn new() -> NodeTree {
         interaction_subscription: vec![crate::interaction::InteractionSubscription::EMPTY],
         scroll_containers: Vec::new(),
         virtual_containers: Vec::new(),
+        virtual_keys: ahash::HashMap::default(),
+        #[cfg(any(test, feature = "test-support"))]
+        virtual_rewindow_calls: 0,
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
         text_layout_dirty: crate::node::tree::content::TextDirtyQueue::new(),
         removed_chunks: Vec::new(),
@@ -857,6 +860,9 @@ pub(crate) fn remove(
     }
     if !tree.virtual_containers.is_empty() {
         tree.virtual_containers.retain(|id| !removed.contains(id));
+    }
+    if !tree.virtual_keys.is_empty() {
+        tree.virtual_keys.retain(|id, _| !removed.contains(id));
     }
     if !tree.image_nodes.is_empty() {
         tree.image_nodes.retain(|id| !removed.contains(id));
