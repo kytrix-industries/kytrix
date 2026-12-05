@@ -5369,6 +5369,19 @@ fn real_pixel_marker_pixel(pixel: [u8; 4], tone: RealPixelTone) -> bool {
     }
 }
 
+fn request_full_window_repaint(app: &mut App, window: WindowId) {
+    let Some(size) = app.window(window).map(ui_core::window::Window::size) else {
+        return;
+    };
+    let damage = ui_core::math::LogicalRect::new(
+        ui_core::math::px(0.0),
+        ui_core::math::px(0.0),
+        size.width,
+        size.height,
+    );
+    let _ = app.request_repaint(window, damage);
+}
+
 fn real_pixel_detect_marker(
     shot: &RgbaImage,
     expected_w: u32,
@@ -6525,7 +6538,7 @@ impl RealPixelAcceptance {
             return false;
         }
         if self.stage_ready(app, &report, now, frame) {
-            let _ = app.request_frame(self.window);
+            request_full_window_repaint(app, self.window);
             report.wait = RealPixelWait::Capture;
             report.wait_since = Some(now);
             report.stage_frame = frame;
@@ -7228,7 +7241,7 @@ impl RealPixelAcceptance {
         report.interact_step = 0;
         report.interact_at = None;
         report.marker_retries = 0;
-        let _ = app.request_frame(self.window);
+        request_full_window_repaint(app, self.window);
     }
 
     fn save_evidence(
@@ -7301,7 +7314,7 @@ impl RealPixelAcceptance {
                 "stage={stage:?} 截图未得到完整标记框（合成撕裂/窗口被遮挡），重试 #{attempts}/{REAL_PIXEL_CAPTURE_RETRIES}"
             ));
             std::thread::sleep(Duration::from_millis(REAL_PIXEL_CAPTURE_RETRY_MS));
-            let _ = app.request_frame(self.window);
+            request_full_window_repaint(app, self.window);
             match self.screenshot(stage) {
                 Ok(next) => shot = next,
                 Err(error) => {
