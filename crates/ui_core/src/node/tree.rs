@@ -1942,16 +1942,6 @@ impl NodeTree {
         out
     }
 
-    pub(crate) fn paint_work_snapshot(&mut self) -> &[NodeId] {
-        let NodeTree {
-            dirty_scratch,
-            dirty_paint,
-            ..
-        } = self;
-        dirty_paint.snapshot_into(dirty_scratch);
-        dirty_scratch
-    }
-
     pub(crate) fn begin_order_frame(&mut self) {
         self.order_tracking = true;
         self.order_frame_splices = 0;

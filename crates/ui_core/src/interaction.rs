@@ -329,7 +329,6 @@ pub(crate) struct VirtualSlot {
     pub content_width: Option<LogicalPx>,
     pub builder: Option<Box<dyn FnMut(usize) -> NodeBuilder>>,
     pub mounted: Vec<(usize, NodeId)>,
-    pub hold: Option<(usize, usize)>,
 }
 
 impl VirtualSlot {
@@ -343,7 +342,6 @@ impl VirtualSlot {
             content_width: None,
             builder: None,
             mounted: Vec::new(),
-            hold: None,
         }
     }
 

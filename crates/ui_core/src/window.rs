@@ -287,10 +287,7 @@ pub struct Window {
     motion_scale: f32,
     scroll_slots: Vec<crate::render::delta::ScrollSlotPaint>,
     scroll_slot_nodes: Vec<crate::node::id::NodeId>,
-    scroll_handoffs: Vec<crate::render::motion::ScrollHandoff>,
     scroll_thumbs: Vec<(crate::node::id::NodeId, crate::node::id::NodeId)>,
-    scroll_slides_dirty: bool,
-    scroll_handoffs_stale: bool,
     resync: crate::render::frame::ResyncGate,
     #[cfg(any(test, feature = "test-support"))]
     test_frame_sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
@@ -399,10 +396,7 @@ impl Window {
             motion_scale: 1.0,
             scroll_slots: Vec::new(),
             scroll_slot_nodes: Vec::new(),
-            scroll_handoffs: Vec::new(),
             scroll_thumbs: Vec::new(),
-            scroll_slides_dirty: false,
-            scroll_handoffs_stale: false,
             resync: crate::render::frame::ResyncGate::default(),
             #[cfg(any(test, feature = "test-support"))]
             test_frame_sink: None,
@@ -937,48 +931,6 @@ impl Window {
     pub(crate) fn scroll_slots(&self) -> &[crate::render::delta::ScrollSlotPaint] {
         &self.scroll_slots
     }
-    #[must_use]
-    pub(crate) fn scroll_slot_nodes(&self) -> &[crate::node::id::NodeId] {
-        &self.scroll_slot_nodes
-    }
-    #[must_use]
-    pub(crate) fn scroll_handoffs(&self) -> &[crate::render::motion::ScrollHandoff] {
-        &self.scroll_handoffs
-    }
-    #[must_use]
-    pub(crate) fn scroll_handoff(&self, node: crate::node::id::NodeId) -> bool {
-        self.scroll_handoffs
-            .iter()
-            .any(|handoff| handoff.node == node)
-    }
-    pub(crate) fn replace_scroll_handoff(&mut self, handoff: crate::render::motion::ScrollHandoff) {
-        match self
-            .scroll_handoffs
-            .iter_mut()
-            .find(|active| active.slide.slot == handoff.slide.slot)
-        {
-            Some(active) => *active = handoff,
-            None => self.scroll_handoffs.push(handoff),
-        }
-    }
-    pub(crate) fn remove_scroll_handoff(&mut self, node: crate::node::id::NodeId) -> bool {
-        let before = self.scroll_handoffs.len();
-        self.scroll_handoffs.retain(|handoff| handoff.node != node);
-        self.scroll_handoffs.len() != before
-    }
-    pub(crate) fn note_scroll_slides(&mut self) {
-        self.scroll_slides_dirty = true;
-    }
-    #[must_use]
-    pub(crate) fn scroll_slides_dirty(&self) -> bool {
-        self.scroll_slides_dirty
-    }
-    pub(crate) fn clear_scroll_slides_dirty(&mut self) {
-        self.scroll_slides_dirty = false;
-    }
-    pub(crate) fn note_scroll_handoffs_stale(&mut self) {
-        self.scroll_handoffs_stale = true;
-    }
     pub(crate) fn set_scroll_thumb(
         &mut self,
         container: crate::node::id::NodeId,
@@ -997,9 +949,6 @@ impl Window {
         if let Some(thumb) = thumb {
             self.scroll_thumbs.push((container, thumb));
         }
-    }
-    pub(crate) fn take_scroll_handoffs_stale(&mut self) -> bool {
-        std::mem::take(&mut self.scroll_handoffs_stale)
     }
     pub(crate) fn request_damage(&mut self, rect: LogicalRect) {
         paint::request_damage(self, rect)

@@ -122,28 +122,6 @@ pub(crate) fn scene_base_plan(scene: &crate::paint::scene::Scene) -> Plan {
     )
 }
 
-fn scroll_slides_damage(
-    scroll_table: &mut ScrollTable,
-    slides: &[crate::render::motion::ScrollSlide],
-    at: std::time::Instant,
-) -> crate::render::compositor::DamageRects {
-    let mut damage = crate::render::compositor::DamageRects::new();
-    for slide in slides {
-        let offset = slide.sample_at(at);
-        let logical =
-            crate::math::LogicalPoint::new(crate::math::px(offset[0]), crate::math::px(offset[1]));
-        if !scroll_table.set_offset(slide.slot, logical) {
-            continue;
-        }
-        if let Some(viewport) = scroll_table.viewport(slide.slot)
-            && let Some(rect) = scroll_damage(viewport)
-        {
-            let _ = damage.push(rect);
-        }
-    }
-    damage
-}
-
 fn palette_content_epoch(
     base: &crate::render::chain::Palettes,
     patched: &crate::render::chain::Palettes,
@@ -466,7 +444,6 @@ pub(crate) fn expand_at(
 
 struct SceneSample {
     scroll_table: ScrollTable,
-    slide_damage: crate::render::compositor::DamageRects,
     evaluation: crate::render::motion::MotionEvaluation,
     motion_active: bool,
     base_scroll: Vec<[f32; 2]>,
@@ -481,16 +458,14 @@ fn sample_scene(scene: &crate::paint::scene::Scene, at: std::time::Instant) -> S
     base_scroll_table.to_payload(scale, &mut base_scroll);
     let mut scroll_table = ScrollTable::new();
     scroll_table.apply(&scroll_deltas, scale);
-    let slide_damage = scroll_slides_damage(&mut scroll_table, scene.scroll_slides(), at);
     let evaluation = scene
         .motion()
         .map_or_else(crate::render::motion::MotionEvaluation::default, |motion| {
             motion.evaluate(at)
         });
-    let motion_active = !evaluation.is_empty() || !scene.scroll_slides().is_empty();
+    let motion_active = !evaluation.is_empty() || scene.scroll_changed();
     SceneSample {
         scroll_table,
-        slide_damage,
         evaluation,
         motion_active,
         base_scroll,
@@ -509,7 +484,6 @@ fn plan_extras(
         .iter()
         .filter_map(|entry| scroll_damage(entry.viewport))
         .collect();
-    extras.extend(sample.slide_damage.as_slice().iter().copied());
     if sample.motion_active {
         extras.extend(thumb_damage_rects(scene, &sample.scroll_table, scale));
     }
@@ -885,7 +859,7 @@ mod expand_perf {
             palette: Some(Arc::new(Palettes::default())),
             layers: None,
             motion: None,
-            scroll_slides: None,
+            scroll_changed: false,
             thumbs: None,
             damage: DamagePlan::from_summary(false, &[]),
             image_layers: 1,
@@ -1306,7 +1280,7 @@ mod expand_animation {
 
     use super::{expand, expand_at};
     use crate::{
-        interaction::{AnimationSpec, AnimationTarget, Easing, ScrollConfig},
+        interaction::{AnimationSpec, AnimationTarget, Easing, MotionCurve, ScrollConfig},
         math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
         node::builder::NodeBuilder,
         paint::{
@@ -1320,9 +1294,7 @@ mod expand_animation {
             compositor::Plan,
             delta::ScrollThumbOverlay,
             layer::{LayerOp, LayerTarget},
-            motion::{
-                MotionBinding, MotionEvaluation, MotionTable, MotionTrack, MotionValue, ScrollSlide,
-            },
+            motion::{MotionBinding, MotionEvaluation, MotionTable, MotionTrack, MotionValue},
         },
         test_support::{app::TestApp, recording_sink::recording_sink},
         window::frame_clock::FrameClock,
@@ -1418,10 +1390,10 @@ mod expand_animation {
     }
 
     fn scroll_scene() -> (TestApp, Arc<Scene>) {
-        scroll_scene_with_opacity(None)
+        scroll_scene_with(None, 0.0)
     }
 
-    fn scroll_scene_with_opacity(opacity: Option<f32>) -> (TestApp, Arc<Scene>) {
+    fn scroll_scene_with(opacity: Option<f32>, scroll_y: f32) -> (TestApp, Arc<Scene>) {
         let mut app = TestApp::new();
         let window = app.window_id();
         let root = app.app().window(window).expect("窗口").tree().root();
@@ -1459,6 +1431,11 @@ mod expand_animation {
         app.app_mut()
             .set_scroll_content(&scroll, LogicalSize::new(px(180.0), px(240.0)))
             .expect("滚动内容");
+        if scroll_y > 0.0 {
+            app.app_mut()
+                .scroll_to(&scroll, LogicalPoint::new(px(0.0), px(scroll_y)))
+                .expect("滚动落位");
+        }
         for _ in 0..2 {
             let _ = app.drain().expect("滚动帧");
         }
@@ -1615,10 +1592,9 @@ mod expand_animation {
 
     #[test]
     fn palette_patch_epoch_is_content_addressed() {
-        let (app, scene) = scroll_scene();
+        let (app, scene) = scroll_scene_with(None, 90.0);
         let start = app.app().clock();
         let (translate_slot, base_translate) = translate_slot_of(&scene);
-        let slide = ScrollSlide::new(1, 1, [0.0, 0.0], [0.0, 120.0], [0.0, 0.0], start);
         let thumb = |travel: f32| -> Arc<[ScrollThumbOverlay]> {
             Arc::from([ScrollThumbOverlay {
                 scroll_slot: 1,
@@ -1631,9 +1607,23 @@ mod expand_animation {
                 thumb_scroll: 1,
             }])
         };
+        let motion = Arc::new(MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Translate {
+                slot: translate_slot,
+            },
+            value: MotionValue::DevicePair {
+                from: [0.0, 0.0],
+                to: [0.0, 120.0],
+            },
+            start,
+            curve: MotionCurve::Tween {
+                duration: Duration::from_millis(400),
+                easing: Easing::Linear,
+            },
+        }]));
         let scene = Arc::new(
             scene
-                .with_scroll_slides_for_test(Arc::from([slide]))
+                .with_motion_for_test(Some(motion))
                 .with_thumbs_for_test(thumb(100.0)),
         );
         let t = start + Duration::from_millis(120);
@@ -1649,13 +1639,12 @@ mod expand_animation {
         assert_ne!(
             first.payload.palette().expect("palette").epoch(),
             third.payload.palette().expect("palette").epoch(),
-            "thumb overlay 内容变化必须改变 epoch"
+            "同一滚动位置下 thumb 几何变化必须改变 patched palette epoch"
         );
 
-        let (app_b, scene_b) = scroll_scene_with_opacity(Some(0.5));
+        let (app_b, scene_b) = scroll_scene_with(Some(0.5), 0.0);
         let start_b = app_b.app().clock();
         let (slot_b, base_b) = translate_slot_of(&scene_b);
-        let slide_b = ScrollSlide::new(1, 1, [0.0, 0.0], [0.0, 120.0], [0.0, 0.0], start_b);
         let thumbs_b: Arc<[ScrollThumbOverlay]> = Arc::from([ScrollThumbOverlay {
             scroll_slot: 1,
             translate_slot: slot_b,
@@ -1666,9 +1655,21 @@ mod expand_animation {
             damage: DeviceRect::new(dp(0), dp(0), dp(20), dp(20)),
             thumb_scroll: 1,
         }]);
+        let motion_b = Arc::new(MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Translate { slot: slot_b },
+            value: MotionValue::DevicePair {
+                from: [0.0, 0.0],
+                to: [0.0, 120.0],
+            },
+            start: start_b,
+            curve: MotionCurve::Tween {
+                duration: Duration::from_millis(400),
+                easing: Easing::Linear,
+            },
+        }]));
         let scene_b = Arc::new(
             scene_b
-                .with_scroll_slides_for_test(Arc::from([slide_b]))
+                .with_motion_for_test(Some(motion_b))
                 .with_thumbs_for_test(thumbs_b),
         );
         let t_b = start_b + Duration::from_millis(120);
@@ -1692,14 +1693,18 @@ mod expand_animation {
             "两个场景的 patched palette 内容确实不同"
         );
 
-        let static_scene = Arc::new(scene.with_scroll_slides_for_test(Arc::from([])));
+        let static_scene = Arc::new(
+            scene
+                .with_motion_for_test(None)
+                .with_scroll_changed_for_test(false),
+        );
         let static_frame = expand_at(&static_scene, t, t).expect("static");
         assert!(
             Arc::ptr_eq(
                 static_frame.payload.palette().expect("palette"),
                 static_scene.palette()
             ),
-            "无 motion/slide 的静态帧不得 patch palette（与旧 compose 一致）"
+            "无 motion 的静态帧不得 patch palette（与旧 compose 一致）"
         );
         assert_eq!(
             static_frame.payload.palette().expect("palette").epoch(),

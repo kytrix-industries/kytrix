@@ -114,7 +114,6 @@ pub(crate) fn a11y_only_frame(window: &Window) -> bool {
         && !window.atlas_rects_pending()
         && !window.popups().dirty().any()
         && !window.popups().animating()
-        && !window.scroll_slides_dirty()
 }
 
 #[cfg(feature = "test-support")]

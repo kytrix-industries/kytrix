@@ -467,6 +467,8 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     }
     app.ime_disabled.remove(&id);
     app.animations.retain(|slot| slot.window != id);
+    app.scroll_momenta
+        .retain(|momentum| momentum.window() != id);
     super::timer::cancel_window(app, id);
     super::animation::drop_completions_for_window(app, id);
     app.held_keys.remove(&id);

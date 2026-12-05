@@ -948,10 +948,7 @@ pub(crate) fn needs_service(app: &App, window: WindowId) -> bool {
             .animation_completions
             .iter()
             .any(|event| event.id.window() == window)
-        || app
-            .windows
-            .get(&window)
-            .is_some_and(|target| !target.scroll_handoffs().is_empty())
+        || super::scroll::has_momentum(app, window)
 }
 
 #[cfg(test)]
@@ -961,11 +958,7 @@ pub(crate) fn has_animations(app: &App) -> bool {
 
 #[cfg(test)]
 pub(crate) fn needs_continuous_frames(app: &App) -> bool {
-    has_animations(app)
-        || app
-            .windows
-            .values()
-            .any(|window| !window.scroll_handoffs().is_empty())
+    has_animations(app) || !app.scroll_momenta.is_empty()
 }
 
 fn finish_at(start: Instant, duration: Duration) -> Option<Instant> {
@@ -980,14 +973,6 @@ pub(crate) fn completion_deadline(app: &App) -> Option<Instant> {
         };
         deadline = Some(deadline.map_or(finish_at, |current| current.min(finish_at)));
     }
-    for window in app.windows.values() {
-        for handoff in window.scroll_handoffs() {
-            let Some(finish_at) = finish_at(handoff.slide.start, handoff.slide.duration) else {
-                continue;
-            };
-            deadline = Some(deadline.map_or(finish_at, |current| current.min(finish_at)));
-        }
-    }
     deadline
 }
 
@@ -998,19 +983,12 @@ pub(crate) fn deadline_tick(app: &mut App, now: Instant) {
         let due = app.animations.iter().any(|slot| {
             slot.window == window
                 && now.saturating_duration_since(slot.start) >= slot.curve.duration()
-        }) || app.windows.get(&window).is_some_and(|target| {
-            !target.scroll_handoffs().is_empty()
-                && target
-                    .scroll_handoffs()
-                    .iter()
-                    .all(|handoff| handoff.slide.finished_at(now))
         });
         if !due {
             continue;
         }
         tick_animations(app, window);
         sync_handoff_completions(app, window, now);
-        super::scroll_motion::sync_completion(app, window);
         touched = true;
     }
     if touched {

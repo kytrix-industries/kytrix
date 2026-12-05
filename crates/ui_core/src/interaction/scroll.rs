@@ -399,17 +399,6 @@ fn session_target_alive(app: &App, window: WindowId, target: NodeId) -> bool {
         && tree.is_effectively_interactive(target)
 }
 
-fn session_kind(phase: ScrollPhase) -> SessionKind {
-    match phase {
-        ScrollPhase::Discrete => SessionKind::Discrete,
-        ScrollPhase::Begin
-        | ScrollPhase::Update
-        | ScrollPhase::End
-        | ScrollPhase::Momentum
-        | ScrollPhase::Cancel => SessionKind::Continuous,
-    }
-}
-
 fn settle_phase_without_scroll(
     app: &mut App,
     window: WindowId,
@@ -417,30 +406,20 @@ fn settle_phase_without_scroll(
     session: Option<ScrollSession>,
     timestamp: Instant,
 ) {
-    match phase {
-        ScrollPhase::Cancel | ScrollPhase::Begin => set_scroll_session(app, window, None),
-        ScrollPhase::End => {
-            let ended = session.and_then(|active| {
-                (active.kind == SessionKind::Continuous).then_some(ScrollSession {
-                    last_event_at: timestamp,
-                    ended_at: Some(timestamp),
-                    ..active
-                })
-            });
-            set_scroll_session(app, window, ended);
-        }
-        ScrollPhase::Discrete | ScrollPhase::Update | ScrollPhase::Momentum => {
-            if let Some(active) = session {
-                set_scroll_session(
-                    app,
-                    window,
-                    Some(ScrollSession {
-                        last_event_at: timestamp,
-                        ..active
-                    }),
-                );
-            }
-        }
+    debug_assert!(!matches!(phase, ScrollPhase::End | ScrollPhase::Cancel));
+    if phase == ScrollPhase::Begin {
+        set_scroll_session(app, window, None);
+        return;
+    }
+    if let Some(active) = session {
+        set_scroll_session(
+            app,
+            window,
+            Some(ScrollSession {
+                last_event_at: timestamp,
+                ..active
+            }),
+        );
     }
 }
 
@@ -461,32 +440,47 @@ pub(crate) fn route_wheel(
         session = None;
         clear_scroll_session(app, window);
     }
-    if phase == ScrollPhase::End
-        && session.is_none_or(|active| !session_target_alive(app, window, active.target))
-    {
+    if phase == ScrollPhase::End {
+        if let Some(active) = session.filter(|active| {
+            active.kind == SessionKind::Continuous
+                && session_target_alive(app, window, active.target)
+        }) {
+            crate::app::scroll::begin_momentum(
+                app,
+                window,
+                active.target,
+                active.velocity,
+                timestamp,
+            );
+            set_scroll_session(
+                app,
+                window,
+                Some(ScrollSession {
+                    last_event_at: timestamp,
+                    ended_at: Some(timestamp),
+                    ..active
+                }),
+            );
+        } else {
+            clear_scroll_session(app, window);
+        }
+        return;
+    }
+    crate::app::scroll::cancel_momentum(app, window, None);
+    if phase == ScrollPhase::Cancel {
         clear_scroll_session(app, window);
         return;
     }
-    if hit.is_none() {
+    if hit.is_none() || (raw.x == LogicalPx::ZERO && raw.y == LogicalPx::ZERO) {
         settle_phase_without_scroll(app, window, phase, session, timestamp);
         return;
     }
-    if raw.x == LogicalPx::ZERO && raw.y == LogicalPx::ZERO {
-        settle_phase_without_scroll(app, window, phase, session, timestamp);
-        return;
+    if phase == ScrollPhase::Begin {
+        session = None;
     }
-    match phase {
-        ScrollPhase::Cancel => {
-            clear_scroll_session(app, window);
-            return;
-        }
-        ScrollPhase::Begin => session = None,
-        ScrollPhase::Discrete | ScrollPhase::Update | ScrollPhase::End | ScrollPhase::Momentum => {}
-    }
-    let locked = session.filter(|active| session_target_alive(app, window, active.target));
     let previous_session =
         session.filter(|active| session_target_alive(app, window, active.target));
-    let target = match locked {
+    let target = match previous_session {
         Some(active) => Some(active.target),
         None => {
             session = None;
@@ -507,70 +501,38 @@ pub(crate) fn route_wheel(
         let tree = target_window.tree();
         let slot = tree.scroll_slot(target)?;
         let viewport = viewport(tree, target).size;
-        let anchor = target_window
-            .scroll_handoffs()
-            .iter()
-            .find(|handoff| handoff.node == target)
-            .map_or(slot.offset, |handoff| {
-                LogicalPoint::new(px(handoff.slide.to[0]), px(handoff.slide.to[1]))
-            });
-        let mut pending = slot;
-        pending.offset = anchor;
         let requested = request_px(&slot, raw, unit);
-        let application = apply_scroll(&pending, viewport, requested);
-        Some((anchor, application))
+        let application = apply_scroll(&slot, viewport, requested);
+        Some((slot.offset, application))
     }) else {
         clear_scroll_session(app, window);
         return;
     };
+    let velocity = tracked_velocity(previous_session, timestamp, application.applied);
     if application.moved {
         let goal = LogicalPoint::new(
             offset.x + application.applied.x,
             offset.y + application.applied.y,
         );
         let handle = ScrollHandle::new(window, target);
-        let compositor_owned = app.window(window).is_some_and(|target_window| {
-            crate::app::scroll_motion::eligible(target_window, target)
-        });
-        let from = if compositor_owned {
-            crate::app::scroll_motion::current_visual(app, window, target).unwrap_or(offset)
-        } else {
-            offset
-        };
-        let velocity = tracked_velocity(previous_session, timestamp, application.applied);
         let _ = app.scroll_to(&handle, goal);
-        if compositor_owned {
-            let landed = app
-                .window(window)
-                .and_then(|target_window| target_window.tree().scroll_slot(target))
-                .map_or(goal, |slot| slot.offset);
-            if crate::app::scroll_motion::hold_virtual(app, window, target, from, landed) {
-                crate::app::scroll_motion::begin(
-                    app,
-                    window,
-                    target,
-                    from,
-                    landed,
-                    velocity,
-                    app.clock(),
-                );
-            }
-        }
         refresh_hover_under_pointer(app, window);
     }
-    let kind = session.map_or(session_kind(phase), |active| active.kind);
-    if phase == ScrollPhase::End && kind == SessionKind::Discrete {
-        clear_scroll_session(app, window);
-        return;
-    }
-    let ended_at = match phase {
-        ScrollPhase::End => Some(timestamp),
-        ScrollPhase::Momentum => session.and_then(|active| active.ended_at),
-        ScrollPhase::Begin | ScrollPhase::Update | ScrollPhase::Discrete | ScrollPhase::Cancel => {
-            None
-        }
+    let kind = session.map_or_else(
+        || {
+            if phase == ScrollPhase::Discrete {
+                SessionKind::Discrete
+            } else {
+                SessionKind::Continuous
+            }
+        },
+        |active| active.kind,
+    );
+    let velocity = if application.moved {
+        velocity
+    } else {
+        session.map_or(LogicalPoint::ZERO, |active| active.velocity)
     };
-    let velocity = session.map_or(LogicalPoint::ZERO, |active| active.velocity);
     set_scroll_session(
         app,
         window,
@@ -578,7 +540,7 @@ pub(crate) fn route_wheel(
             target,
             kind,
             last_event_at: timestamp,
-            ended_at,
+            ended_at: None,
             velocity,
         }),
     );

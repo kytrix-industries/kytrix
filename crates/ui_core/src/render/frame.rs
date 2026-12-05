@@ -1243,7 +1243,7 @@ mod tests {
                 palette: None,
                 layers: None,
                 motion: None,
-                scroll_slides: None,
+                scroll_changed: false,
                 thumbs: None,
                 damage,
                 image_layers: 0,
@@ -1343,7 +1343,7 @@ mod tests {
                 palette: None,
                 layers: None,
                 motion: None,
-                scroll_slides: None,
+                scroll_changed: false,
                 thumbs: None,
                 damage,
                 image_layers: 0,
@@ -1386,7 +1386,6 @@ mod tests {
     fn scene_with_scroll(
         rect: DeviceRect,
         viewport: DeviceRect,
-        slide: bool,
     ) -> Arc<crate::paint::scene::Scene> {
         let chunks = crate::paint::scene::ChunkStore::empty();
         let geometry = crate::paint::geometry_store::GeometryStore::new();
@@ -1396,16 +1395,6 @@ mod tests {
             viewport,
             parent: 0,
         }];
-        let scroll_slides = slide.then(|| {
-            Arc::from([crate::render::motion::ScrollSlide::new(
-                1,
-                0,
-                [0.0, 0.0],
-                [0.0, 40.0],
-                [0.0, 0.0],
-                Instant::now(),
-            )])
-        });
         Arc::new(
             crate::paint::scene::SceneBuilder {
                 chunks: &chunks,
@@ -1415,7 +1404,7 @@ mod tests {
                 palette: None,
                 layers: None,
                 motion: None,
-                scroll_slides,
+                scroll_changed: false,
                 thumbs: None,
                 damage,
                 image_layers: 0,
@@ -1433,9 +1422,9 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_scrolled_scene_merges_the_dropped_scroll_and_slide_extras() {
+    fn replacing_a_scrolled_scene_merges_the_dropped_scroll_extras() {
         let viewport = damage_rect(8.0, 8.0, 40.0, 40.0);
-        let dropped = scene_with_scroll(damage_rect(10.0, 10.0, 20.0, 20.0), viewport, true);
+        let dropped = scene_with_scroll(damage_rect(10.0, 10.0, 20.0, 20.0), viewport);
         let kept = scene_with_damage(damage_rect(40.0, 40.0, 50.0, 50.0));
         let mut latest = LatestFrame::new();
         latest.publish(scene_request(dropped, 1));
@@ -1450,7 +1439,7 @@ mod tests {
         assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
         assert!(
             rects.contains(&viewport),
-            "被替换的未展开 Scene 必须把 scroll viewport/slide 额外 damage 并入下一帧：{rects:?}"
+            "被替换的未展开 Scene 必须把 scroll viewport 额外 damage 并入下一帧：{rects:?}"
         );
     }
 

@@ -589,7 +589,7 @@ use crate::{
         chain::Palettes,
         delta::{ScrollSlotPaint, ScrollThumbOverlay},
         layer::LayerOp,
-        motion::{MotionTable, ScrollSlide},
+        motion::MotionTable,
     },
 };
 
@@ -763,7 +763,7 @@ pub(crate) struct Scene {
     layers: Arc<[LayerOp]>,
     geometries: Arc<GeometryTable>,
     motion: Option<Arc<MotionTable>>,
-    scroll_slides: Arc<[ScrollSlide]>,
+    scroll_changed: bool,
     thumbs: Arc<[ScrollThumbOverlay]>,
     damage: DamagePlan,
     image_layers: u32,
@@ -808,8 +808,8 @@ impl Scene {
         self.motion.as_ref()
     }
 
-    pub(crate) fn scroll_slides(&self) -> &[ScrollSlide] {
-        &self.scroll_slides
+    pub(crate) fn scroll_changed(&self) -> bool {
+        self.scroll_changed
     }
 
     pub(crate) fn thumbs(&self) -> &[ScrollThumbOverlay] {
@@ -855,7 +855,7 @@ impl Scene {
             layers: Arc::clone(&self.layers),
             geometries: Arc::clone(&self.geometries),
             motion: self.motion.clone(),
-            scroll_slides: Arc::clone(&self.scroll_slides),
+            scroll_changed: self.scroll_changed,
             thumbs: Arc::clone(&self.thumbs),
             damage: self.damage.clone(),
             image_layers: self.image_layers,
@@ -871,9 +871,9 @@ impl Scene {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_scroll_slides_for_test(&self, slides: Arc<[ScrollSlide]>) -> Scene {
+    pub(crate) fn with_scroll_changed_for_test(&self, changed: bool) -> Scene {
         let mut scene = self.duplicate_for_test();
-        scene.scroll_slides = slides;
+        scene.scroll_changed = changed;
         scene
     }
 
@@ -900,7 +900,7 @@ pub(crate) struct SceneBuilder<'a> {
     pub palette: Option<Arc<Palettes>>,
     pub layers: Option<Arc<[LayerOp]>>,
     pub motion: Option<Arc<MotionTable>>,
-    pub scroll_slides: Option<Arc<[ScrollSlide]>>,
+    pub scroll_changed: bool,
     pub thumbs: Option<Arc<[ScrollThumbOverlay]>>,
     pub damage: DamagePlan,
     pub image_layers: u32,
@@ -918,7 +918,7 @@ impl<'a> SceneBuilder<'a> {
             palette,
             layers,
             motion,
-            scroll_slides,
+            scroll_changed,
             thumbs,
             damage,
             image_layers,
@@ -957,11 +957,6 @@ impl<'a> SceneBuilder<'a> {
             (None, Some(previous)) => previous.motion.clone(),
             (None, None) => None,
         };
-        let scroll_slides = match (scroll_slides, previous) {
-            (Some(slides), _) => slides,
-            (None, Some(previous)) => Arc::clone(&previous.scroll_slides),
-            (None, None) => Arc::from([]),
-        };
         let thumbs = match (thumbs, previous) {
             (Some(thumbs), _) => thumbs,
             (None, Some(previous)) => Arc::clone(&previous.thumbs),
@@ -996,7 +991,7 @@ impl<'a> SceneBuilder<'a> {
             layers,
             geometries,
             motion,
-            scroll_slides,
+            scroll_changed,
             thumbs,
             damage,
             image_layers,
@@ -1355,7 +1350,7 @@ mod scene_snapshot_tests {
             palette,
             layers,
             motion: None,
-            scroll_slides: None,
+            scroll_changed: false,
             thumbs: None,
             damage: DamagePlan::from_summary(false, &[DeviceRect::new(dp(1), dp(2), dp(3), dp(4))]),
             image_layers: 2,
@@ -1497,7 +1492,7 @@ mod scene_snapshot_tests {
             palette: Some(Arc::clone(&palette)),
             layers: Some(Arc::clone(&layers)),
             motion: Some(Arc::clone(&motion)),
-            scroll_slides: None,
+            scroll_changed: false,
             thumbs: None,
             damage: DamagePlan::from_summary(false, &[]),
             image_layers: 3,
@@ -1694,7 +1689,7 @@ mod scene_snapshot_tests {
             palette: None,
             layers: None,
             motion: None,
-            scroll_slides: None,
+            scroll_changed: false,
             thumbs: Some(Arc::clone(&thumbs)),
             damage: DamagePlan::from_summary(true, &[DeviceRect::new(dp(1), dp(1), dp(2), dp(2))]),
             image_layers: u32::MAX,
@@ -1709,7 +1704,6 @@ mod scene_snapshot_tests {
         assert!(scene.layers().is_empty());
         assert_eq!(Arc::strong_count(scene.palette()), 1);
         assert!(scene.motion().is_none());
-        assert!(scene.scroll_slides().is_empty());
         assert_eq!(scene.content_epoch(), 1);
     }
 }

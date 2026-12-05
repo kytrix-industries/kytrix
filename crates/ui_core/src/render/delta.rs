@@ -109,6 +109,12 @@ impl ScrollTable {
         total
     }
 
+    #[cfg(test)]
+    pub(crate) fn viewport(&self, slot: u32) -> Option<DeviceRect> {
+        self.viewports.get(slot as usize).copied()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_offset(&mut self, slot: u32, offset: LogicalPoint) -> bool {
         let index = slot as usize;
         if self.paint.len() <= index {
@@ -129,10 +135,6 @@ impl ScrollTable {
             .get(slot as usize)
             .copied()
             .unwrap_or(LogicalPoint::ZERO)
-    }
-
-    pub(crate) fn viewport(&self, slot: u32) -> Option<DeviceRect> {
-        self.viewports.get(slot as usize).copied()
     }
 
     pub(crate) fn to_payload(&self, scale: DevicePixelRatio, out: &mut Vec<[f32; 2]>) {

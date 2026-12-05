@@ -83,8 +83,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         super::animation::catch_up_handoffs_on_scale_change(app, window);
         super::animation::sync_motion_visual(app, window);
     }
-    super::scroll_motion::sync_completion(app, window);
-    super::scroll_motion::sync_visual(app, window);
+    super::scroll::advance_momentum(app, window, now);
     super::animation::dispatch_completions(app);
     if !app.windows.contains_key(&window) {
         return None;
@@ -347,13 +346,6 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             return None;
         }
     };
-    if app
-        .windows
-        .get_mut(&window)
-        .is_some_and(Window::take_scroll_handoffs_stale)
-    {
-        super::scroll_motion::catch_up_all(app, window, false);
-    }
     #[cfg(feature = "test-support")]
     {
         let Some(target) = app.windows.get(&window) else {

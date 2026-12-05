@@ -45,11 +45,7 @@ pub(crate) fn paint_frame(
     if let Some(pending) = window.pending_damage.take() {
         window.damage.push_logical(pending, physical_px(1.0), None);
     }
-    if !has_damage
-        && !window.needs_node_repaint()
-        && removed.is_empty()
-        && !window.scroll_slides_dirty()
-    {
+    if !has_damage && !window.needs_node_repaint() && removed.is_empty() {
         return Ok(PaintReport {
             rebuilt: 0,
             damage: crate::render::damage::DamageSummary::default(),
@@ -67,9 +63,7 @@ pub(crate) fn paint_frame(
     let registry_changed = window.tree.scroll_registry_changed();
     let first_paint = window.tree.paint_counters().full_frames == 0;
     let epoch_full = force_full || registry_changed || first_paint;
-    let handoff_repaint = nested_handoff_repaint(window);
     let report = if !full_damage
-        && !handoff_repaint
         && removed.is_empty()
         && !epoch_full
         && !structure_changed
@@ -81,7 +75,7 @@ pub(crate) fn paint_frame(
     } else {
         None
     };
-    let mut full_paint = full_damage || epoch_full || handoff_repaint;
+    let mut full_paint = full_damage || epoch_full;
     let report = match report {
         Some(damage) => {
             window.tree.note_paint_frame(false, 0);
@@ -148,13 +142,9 @@ pub(crate) fn paint_frame(
     let palette = window.tree.chains_mut().take_palette();
     let layers = window.tree.layers_mut().snapshot();
     let motion = window.take_motion();
-    let scroll_slides = crate::app::scroll_motion::take_slides(window, full_paint);
     let thumbs = scroll_thumb_overlays(window);
     let image_layers = window.image_drawable_layers;
     let motion_pending = motion.as_ref().is_some_and(|table| !table.is_empty());
-    let slides_pending = scroll_slides
-        .as_ref()
-        .is_some_and(|slides| !slides.is_empty());
     let previous_scene = window
         .pending_scene
         .clone()
@@ -176,13 +166,7 @@ pub(crate) fn paint_frame(
     };
     let publish = perf_stage!(
         Encode,
-        super::frame::publish_decision(
-            window,
-            &report,
-            scroll_pending,
-            motion_pending,
-            slides_pending
-        )
+        super::frame::publish_decision(window, &report, scroll_pending, motion_pending)
     );
     window.pending_publish = Some(publish);
     let content_changed = full_paint
@@ -208,7 +192,7 @@ pub(crate) fn paint_frame(
             .map(|update| std::sync::Arc::clone(&update.values)),
         layers,
         motion,
-        scroll_slides,
+        scroll_changed: scroll_pending,
         thumbs,
         damage: crate::paint::scene::DamagePlan::from_summary(
             report.damage.full || force_full_damage,
@@ -361,9 +345,6 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
         let Some(state) = window.tree.scroll_slot(node) else {
             return false;
         };
-        if window.scroll_handoff(node) {
-            continue;
-        }
         let Some(slot) = window.scroll_slots.get(index + 1) else {
             return false;
         };
@@ -388,43 +369,11 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
         let Some(state) = window.tree.scroll_slot(node) else {
             return false;
         };
-        if window.scroll_handoff(node) {
-            continue;
-        }
         if let Some(slot) = window.scroll_slots.get_mut(index + 1) {
             slot.offset = state.offset;
         }
     }
     true
-}
-
-fn nested_handoff_repaint(window: &mut Window) -> bool {
-    let handoffs: SmallVec<[NodeId; 2]> = window
-        .scroll_handoffs()
-        .iter()
-        .map(|handoff| handoff.node)
-        .collect();
-    if handoffs.is_empty() {
-        return false;
-    }
-    let mut nested: SmallVec<[NodeId; 4]> = SmallVec::new();
-    for container in window.tree().scroll_containers().iter().copied() {
-        if handoffs
-            .iter()
-            .any(|handoff| window.tree().is_ancestor(*handoff, container))
-        {
-            nested.push(container);
-        }
-    }
-    if nested.is_empty() {
-        return false;
-    }
-    let dirty = window.tree_mut().paint_work_snapshot().to_vec();
-    dirty.iter().any(|node| {
-        nested
-            .iter()
-            .any(|container| *container == *node || window.tree().is_ancestor(*container, *node))
-    })
 }
 
 fn has_nested_scroll_slot(window: &Window, container: NodeId) -> bool {

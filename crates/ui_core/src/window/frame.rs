@@ -78,7 +78,6 @@ pub(crate) fn needs_frame(window: &Window, wake: bool) -> bool {
     wake || window.frame_requested
         || window.full_damage_pending
         || window.pending_damage.is_some()
-        || window.scroll_slides_dirty()
         || window.tree.has_bind_work()
         || window.tree.has_layout_work()
         || window.tree.has_paint_work()
@@ -147,16 +146,12 @@ pub(crate) fn publish_decision(
     report: &PaintReport,
     scroll_pending: bool,
     motion_pending: bool,
-    slides_pending: bool,
 ) -> PublishDecision {
     if motion_pending {
         return PublishDecision::Publish(Plan::Full);
     }
-    let has_pixels = report.rebuilt > 0
-        || report.damage.full
-        || report.damage.rects > 0
-        || scroll_pending
-        || slides_pending;
+    let has_pixels =
+        report.rebuilt > 0 || report.damage.full || report.damage.rects > 0 || scroll_pending;
     if !has_pixels {
         return PublishDecision::NoPixels;
     }
@@ -165,8 +160,7 @@ pub(crate) fn publish_decision(
     let plan = plan(report.damage, window.damage.rects(), frame);
     #[cfg(windows)]
     let plan = surface_change_plan(plan, renderer_surface, window.surface);
-    if scroll_pending || slides_pending || frame_reaches_gpu(plan, renderer_surface, window.surface)
-    {
+    if scroll_pending || frame_reaches_gpu(plan, renderer_surface, window.surface) {
         PublishDecision::Publish(plan)
     } else {
         PublishDecision::NoGpuWork
@@ -185,7 +179,7 @@ pub(crate) fn commit_frame(
     );
     let decision = match window.pending_publish.take() {
         Some(decision) => decision,
-        None => publish_decision(window, &report, false, false, false),
+        None => publish_decision(window, &report, false, false),
     };
     match decision {
         PublishDecision::NoPixels => {
@@ -304,8 +298,7 @@ pub(crate) fn pump_scene_frame(window: &mut Window, now: Instant) {
     let Some(scene) = scene else {
         return;
     };
-    let active = scene.motion().is_some_and(|motion| !motion.is_empty())
-        || !scene.scroll_slides().is_empty();
+    let active = scene.motion().is_some_and(|motion| !motion.is_empty());
     if !active {
         return;
     }
@@ -778,7 +771,7 @@ mod tests {
             palette: None,
             layers: None,
             motion: Some(std::sync::Arc::new(table)),
-            scroll_slides: None,
+            scroll_changed: false,
             thumbs: None,
             damage: crate::paint::scene::DamagePlan::from_summary(true, &[]),
             image_layers: 0,
@@ -834,7 +827,7 @@ mod tests {
             palette: None,
             layers: None,
             motion: None,
-            scroll_slides: None,
+            scroll_changed: false,
             thumbs: None,
             damage: crate::paint::scene::DamagePlan::from_summary(true, &[]),
             image_layers: 0,

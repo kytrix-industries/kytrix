@@ -17,8 +17,7 @@ mod input;
 mod invalidate;
 pub(crate) mod popup;
 mod resources;
-mod scroll;
-pub(crate) mod scroll_motion;
+pub(crate) mod scroll;
 mod signal_api;
 mod style_pass;
 mod text_pass;
@@ -151,7 +150,7 @@ pub struct App {
     next_animation: u32,
     reduce_motion: bool,
     reduce_motion_source: Option<Signal<bool>>,
-    next_scroll_revision: u64,
+    scroll_momenta: Vec<scroll::ScrollMomentum>,
     animation_completions: std::collections::VecDeque<AnimationCompletion>,
     animation_complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
     dispatching_animation_completions: bool,
@@ -451,7 +450,7 @@ impl App {
             next_animation: 1,
             reduce_motion: false,
             reduce_motion_source: None,
-            next_scroll_revision: 1,
+            scroll_momenta: Vec::new(),
             animation_completions: std::collections::VecDeque::new(),
             animation_complete_handler: None,
             dispatching_animation_completions: false,
@@ -1499,7 +1498,7 @@ impl App {
 
     #[must_use]
     pub fn scroll_visual_offset(&self, handle: &ScrollHandle) -> Option<LogicalPoint> {
-        scroll_motion::current_visual(self, handle.window(), handle.node())
+        scroll::scroll_state(self, handle).map(|state| state.offset)
     }
 
     fn normalize_scroll_offsets(&mut self, window: WindowId) {
@@ -1915,6 +1914,7 @@ impl App {
         input::take_capture_requests(self)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clock(&self) -> Instant {
         self.clock
     }
