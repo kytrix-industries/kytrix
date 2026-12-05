@@ -42,7 +42,7 @@ use crate::{
         chain::Palettes,
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan, clamped_copy_metrics},
         damage::MAX_DAMAGE_RECTS,
-        frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        frame::{FramePayload, FrameRequest, FrameSlot, MAX_FRAMES_IN_FLIGHT},
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
             layer_composite_bounds, layer_composite_words, layer_slot,
@@ -251,7 +251,6 @@ pub(crate) struct GpuRenderer {
     written_slots: [Option<WrittenSlot>; MAX_FRAMES_IN_FLIGHT],
     atlas_uploads: AtlasUploads,
     upload: UploadArena,
-    mirror: InstanceMirror,
     command_pool: vk::CommandPool,
     commands: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
     timer: Option<GpuTimer>,
@@ -354,7 +353,6 @@ impl GpuRenderer {
         let persist = Persist::new(&shared, target)?;
         let swapchain_images = swapchain.as_ref().map_or(1, Swapchain::image_count);
         let upload = UploadArena::new(&shared)?;
-        let mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         let (command_pool, commands) = create_commands(&shared)?;
         let timer = GpuTimer::new(&shared)?;
         let sync = FrameSync::new(&shared)?;
@@ -369,7 +367,6 @@ impl GpuRenderer {
             descriptors,
             atlas_uploads: AtlasUploads::new(),
             upload,
-            mirror,
             command_pool,
             commands,
             timer,
@@ -824,9 +821,7 @@ impl GpuRenderer {
         let shared = Arc::clone(&self.shared);
         let upload_started = Instant::now();
         let mut retired: Vec<GpuResourceHandle> = Vec::new();
-        let written = self
-            .upload
-            .write(&mut self.mirror, slot.index, payload, &mut retired);
+        let written = self.upload.write(slot.index, payload, &mut retired);
         let (upload, regions, palette_uploaded) = match written {
             Ok(values) => values,
             Err(error) => {
@@ -1397,8 +1392,8 @@ impl GpuRenderer {
         let mut draw_calls = 0u32;
         let mut layer_content_draws = 0u32;
         let mut fast_path_draws = FastPathDraws::default();
-        let solid_bytes = self.mirror.instances().bytes();
-        let run_bytes = self.mirror.runs().bytes();
+        let solid_bytes = payload.instance_bytes();
+        let run_bytes = payload.run_bytes();
         let extent = self.extent();
         let pipeline = shared.pipeline();
         let set = self.descriptors.sets()[slot.index];
@@ -1993,6 +1988,8 @@ struct UploadSlot {
     alpha_capacity: u32,
     alpha_token: u64,
     instance_epoch: u32,
+    #[cfg(test)]
+    instance_uploads: u32,
     regions: UploadRegions,
 }
 
@@ -2014,7 +2011,6 @@ impl UploadArena {
 
     fn write(
         &mut self,
-        mirror: &mut InstanceMirror,
         slot: usize,
         payload: &FramePayload,
         retired: &mut Vec<GpuResourceHandle>,
@@ -2085,7 +2081,6 @@ impl UploadArena {
             )?;
             let old = std::mem::replace(&mut self.slots[slot], replacement);
             retired.push(old.buffer.handle);
-            mirror.invalidate(slot);
         }
         let slot_ref = &self.slots[slot];
         let Some(base) = slot_ref.buffer.pointer else {
@@ -2111,26 +2106,45 @@ impl UploadArena {
         );
         #[cfg(feature = "perf-probe")]
         let mut uploaded = crate::render::stats::glyph_upload_bytes(0, 0, 0);
-        if upload_instances {
-            mirror.prepare(slot, payload);
-            #[cfg(feature = "perf-probe")]
-            {
-                let (instances, runs, quads) = mirror.uploaded_bytes();
-                uploaded = crate::render::stats::glyph_upload_bytes(instances, runs, quads);
-            }
-        }
         unsafe {
             if upload_instances {
-                mirror.instances().copy_into(base);
-                mirror.runs().copy_into(base.add(regions.runs as usize));
-                mirror.quads().copy_into(base.add(regions.quads as usize));
-                if !clips.is_empty() {
-                    std::ptr::copy_nonoverlapping(
-                        bytemuck::cast_slice::<crate::paint::instance::GpuClipEntry, u8>(clips)
-                            .as_ptr(),
-                        base.add(regions.clips as usize),
-                        clips.len() * 48,
+                let instances = payload.instance_bytes();
+                let runs = payload.run_bytes();
+                let quads = payload.quad_bytes();
+                let clip_bytes = payload.clip_bytes();
+                #[cfg(feature = "perf-probe")]
+                {
+                    uploaded = crate::render::stats::glyph_upload_bytes(
+                        instances.len(),
+                        runs.len(),
+                        quads.len(),
                     );
+                }
+                std::ptr::copy_nonoverlapping(instances.as_ptr(), base, instances.len());
+                if !runs.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        runs.as_ptr(),
+                        base.add(regions.runs as usize),
+                        runs.len(),
+                    );
+                }
+                if !quads.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        quads.as_ptr(),
+                        base.add(regions.quads as usize),
+                        quads.len(),
+                    );
+                }
+                if !clip_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        clip_bytes.as_ptr(),
+                        base.add(regions.clips as usize),
+                        clip_bytes.len(),
+                    );
+                }
+                #[cfg(test)]
+                {
+                    self.slots[slot].instance_uploads += 1;
                 }
             }
             if let Some(palette) = palette
@@ -2185,7 +2199,6 @@ impl UploadArena {
             self.slots[slot].alpha_token = alpha_token;
         }
         if upload_instances {
-            mirror.finish(slot);
             self.slots[slot].instance_epoch = payload.content_epoch();
         }
         let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
@@ -2249,6 +2262,8 @@ impl UploadSlot {
             alpha_capacity,
             alpha_token: ALPHA_TOKEN_NONE,
             instance_epoch: u32::MAX,
+            #[cfg(test)]
+            instance_uploads: 0,
             regions: UploadRegions {
                 runs: run_offset,
                 quads: quad_offset,
@@ -3967,6 +3982,129 @@ mod tests {
             readback_pixel(&image, 48, 48),
             [0, 255, 0, 255],
             "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
+    }
+
+    fn dm1_08_quad_payload(epoch: u32) -> FramePayload {
+        use crate::paint::{
+            color::Color,
+            instance::InstanceEncoder,
+            primitive::{Primitive, Quad, QuadPaint},
+            scene::ChunkStore,
+        };
+
+        let mut chunks = ChunkStore::empty();
+        let chunk = chunks.new_chunk();
+        assert!(chunks.push(
+            chunk,
+            Primitive::Quad(Quad {
+                bounds: crate::math::LogicalRect::new(px(2.0), px(2.0), px(16.0), px(16.0)),
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid {
+                    fill: Color::srgb(1.0, 0.0, 0.0, 1.0),
+                    border: None,
+                },
+            })
+        ));
+        chunks.set_order(&[chunk]);
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &chunks,
+                crate::math::DevicePixelRatio::ONE,
+                crate::paint::color::ColorResolver,
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode");
+        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        payload.set_content_epoch(epoch);
+        payload
+    }
+
+    fn dm1_08_uploaded_frames(renderer: &GpuRenderer) -> u32 {
+        renderer
+            .upload
+            .slots
+            .iter()
+            .map(|slot| slot.instance_uploads)
+            .sum()
+    }
+
+    fn dm1_08_submit(
+        renderer: &mut GpuRenderer,
+        index: u32,
+        payload: &FramePayload,
+    ) -> super::ReadbackImage {
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(index),
+                payload,
+                &mut frame,
+                &mut timings,
+            )
+            .expect("submit");
+        renderer.readback().expect("readback")
+    }
+
+    #[test]
+    fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let payload = dm1_08_quad_payload(7);
+        let mut reference: Option<Vec<u8>> = None;
+        for index in 1..=4u32 {
+            let image = dm1_08_submit(&mut renderer, index, &payload);
+            match &reference {
+                None => reference = Some(image.rgba8),
+                Some(bytes) => assert_eq!(
+                    image.rgba8, *bytes,
+                    "第 {index} 帧像素必须与首帧一致（跳过上传不得丢实例数据）"
+                ),
+            }
+        }
+        assert_eq!(
+            dm1_08_uploaded_frames(&renderer),
+            MAX_FRAMES_IN_FLIGHT as u32,
+            "三槽首次各上传一次，回到槽 0 的第四帧必须跳过"
+        );
+    }
+
+    #[test]
+    fn dm1_08_a_content_epoch_change_forces_the_upload_even_when_the_bytes_are_identical() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let first = dm1_08_quad_payload(5);
+        let second = dm1_08_quad_payload(6);
+        assert_eq!(
+            first.instance_bytes(),
+            second.instance_bytes(),
+            "两个 payload 的实例字节必须逐字节相同"
+        );
+        for index in 1..=MAX_FRAMES_IN_FLIGHT as u32 {
+            dm1_08_submit(&mut renderer, index, &first);
+        }
+        dm1_08_submit(&mut renderer, MAX_FRAMES_IN_FLIGHT as u32 + 1, &second);
+        assert_eq!(
+            dm1_08_uploaded_frames(&renderer),
+            MAX_FRAMES_IN_FLIGHT as u32 + 1,
+            "epoch 变化即使字节相同也必须重传"
+        );
+    }
+
+    #[test]
+    fn dm1_08_a_zero_content_epoch_payload_always_uploads() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let payload = dm1_08_quad_payload(0);
+        for index in 1..=MAX_FRAMES_IN_FLIGHT as u32 + 1 {
+            dm1_08_submit(&mut renderer, index, &payload);
+        }
+        assert_eq!(
+            dm1_08_uploaded_frames(&renderer),
+            MAX_FRAMES_IN_FLIGHT as u32 + 1,
+            "epoch=0（首帧/resync/旧载荷）必须每帧上传"
         );
     }
 }

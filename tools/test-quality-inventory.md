@@ -27,14 +27,14 @@
 
 | 编号 | 类别 | 出现处 | 其中 src | 其中 examples | 涉及文件 | 高密度文件（单文件 ≥ 20 处） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | `cfg(feature = "test-support")` | 491 | 480 | 11 | 83 | 8 |
-| 2 | `cfg(feature = "perf-probe")` | 391 | 383 | 8 | 41 | 6 |
+| 1 | `cfg(feature = "test-support")` | 492 | 481 | 11 | 83 | 8 |
+| 2 | `cfg(feature = "perf-probe")` | 385 | 377 | 8 | 41 | 6 |
 | 3 | `cfg(feature = "automation")` | 10 | 10 | 0 | 3 | 0 |
 | 4 | `cfg(feature = "hud")` | 74 | 68 | 6 | 18 | 0 |
 | 5 | `include_str!` | 64 | 64 | 0 | 7 | 1 |
 | 6 | `#[ignore]` | 3 | 3 | 0 | 2 | 0 |
-| — | cfg 插桩合计（四个 feature） | 966 | 941 | 25 | 93 | 18 |
-| — | 全部类别合计 | 1033 | 1008 | 25 | 99 | 19 |
+| — | cfg 插桩合计（四个 feature） | 961 | 936 | 25 | 93 | 18 |
+| — | 全部类别合计 | 1028 | 1003 | 25 | 99 | 19 |
 
 ## 重点文件
 
@@ -44,8 +44,8 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `crates/ui_core/src/app.rs` | 33 | 17 | 7 | 8 | 0 | 0 | 65 |
 | `crates/ui_core/src/window.rs` | 34 | 16 | 0 | 12 | 0 | 0 | 62 |
+| `crates/ui_core/src/render/windows/compositor/tests.rs` | 1 | 48 | 0 | 0 | 1 | 0 | 50 |
 | `crates/ui_core/src/render/windows/renderer.rs` | 26 | 19 | 0 | 5 | 0 | 0 | 50 |
-| `crates/ui_core/src/render/windows/compositor/tests.rs` | 1 | 47 | 0 | 0 | 1 | 0 | 49 |
 | `crates/ui_core/src/render/macos/renderer.rs` | 27 | 15 | 0 | 6 | 0 | 0 | 48 |
 | `crates/ui_core/src/render/linux/compositor.rs` | 10 | 32 | 0 | 0 | 5 | 0 | 47 |
 | `crates/ui_core/src/render/shader_contract.rs` | 0 | 0 | 0 | 0 | 47 | 0 | 47 |
@@ -55,7 +55,7 @@
 
 ## 1. `cfg(feature = "test-support")`
 
-- 出现处：491（其中 src 480、examples 11）
+- 出现处：492（其中 src 481、examples 11）
 - 涉及文件：83
 - 高密度文件（单文件 ≥ 20 处）：8
 
@@ -108,6 +108,7 @@
 | `crates/ui_core/src/app/style_pass.rs` | 2 |
 | `crates/ui_core/src/app/window_set.rs` | 2 |
 | `crates/ui_core/src/paint/style.rs` | 2 |
+| `crates/ui_core/src/render/frame.rs` | 2 |
 | `crates/ui_core/src/render/linux/layer.rs` | 2 |
 | `crates/ui_core/src/render/macos/layer.rs` | 2 |
 | `crates/ui_core/src/render/windows/layer.rs` | 2 |
@@ -132,7 +133,6 @@
 | `crates/ui_core/src/perf/profile.rs` | 1 |
 | `crates/ui_core/src/popup/settle.rs` | 1 |
 | `crates/ui_core/src/render/chain.rs` | 1 |
-| `crates/ui_core/src/render/frame.rs` | 1 |
 | `crates/ui_core/src/render/layer.rs` | 1 |
 | `crates/ui_core/src/render/layer/plan.rs` | 1 |
 | `crates/ui_core/src/render/linux.rs` | 1 |
@@ -234,8 +234,8 @@
 - `crates/ui_core/src/app/invalidate_tests.rs:212`
 - `crates/ui_core/src/app/invalidate_tests.rs:372`
 - `crates/ui_core/src/app/invalidate_tests.rs:390`
-- `crates/ui_core/src/app/invalidate_tests.rs:557`
-- `crates/ui_core/src/app/invalidate_tests.rs:655`
+- `crates/ui_core/src/app/invalidate_tests.rs:560`
+- `crates/ui_core/src/app/invalidate_tests.rs:664`
 - `crates/ui_core/src/app/multi_window_tests.rs:2`
 - `crates/ui_core/src/app/multi_window_tests.rs:248`
 - `crates/ui_core/src/app/multi_window_tests.rs:321`
@@ -350,9 +350,9 @@
 - `crates/ui_core/src/node/tree/traverse.rs:39`
 - `crates/ui_core/src/node/tree/traverse.rs:50`
 - `crates/ui_core/src/paint/geometry.rs:28`
-- `crates/ui_core/src/paint/instance.rs:207`
-- `crates/ui_core/src/paint/instance.rs:216`
-- `crates/ui_core/src/paint/instance.rs:221`
+- `crates/ui_core/src/paint/instance.rs:209`
+- `crates/ui_core/src/paint/instance.rs:218`
+- `crates/ui_core/src/paint/instance.rs:223`
 - `crates/ui_core/src/paint/pass.rs:5`
 - `crates/ui_core/src/paint/pass.rs:59`
 - `crates/ui_core/src/paint/pass.rs:82`
@@ -363,17 +363,17 @@
 - `crates/ui_core/src/paint/pass.rs:962`
 - `crates/ui_core/src/paint/pass.rs:964`
 - `crates/ui_core/src/paint/pass.rs:1400`
-- `crates/ui_core/src/paint/pass.rs:2586`
-- `crates/ui_core/src/paint/pass.rs:2651`
-- `crates/ui_core/src/paint/pass.rs:3004`
-- `crates/ui_core/src/paint/pass.rs:3130`
-- `crates/ui_core/src/paint/pass.rs:3244`
-- `crates/ui_core/src/paint/pass.rs:3385`
-- `crates/ui_core/src/paint/pass.rs:4540`
-- `crates/ui_core/src/paint/pass.rs:4576`
-- `crates/ui_core/src/paint/pass.rs:7938`
-- `crates/ui_core/src/paint/pass.rs:9365`
-- `crates/ui_core/src/paint/scene.rs:534`
+- `crates/ui_core/src/paint/pass.rs:2584`
+- `crates/ui_core/src/paint/pass.rs:2649`
+- `crates/ui_core/src/paint/pass.rs:3002`
+- `crates/ui_core/src/paint/pass.rs:3128`
+- `crates/ui_core/src/paint/pass.rs:3242`
+- `crates/ui_core/src/paint/pass.rs:3383`
+- `crates/ui_core/src/paint/pass.rs:4538`
+- `crates/ui_core/src/paint/pass.rs:4574`
+- `crates/ui_core/src/paint/pass.rs:7901`
+- `crates/ui_core/src/paint/pass.rs:9322`
+- `crates/ui_core/src/paint/scene.rs:522`
 - `crates/ui_core/src/paint/style.rs:28`
 - `crates/ui_core/src/paint/style.rs:34`
 - `crates/ui_core/src/perf/probe.rs:228`
@@ -426,20 +426,21 @@
 - `crates/ui_core/src/render/damage.rs:334`
 - `crates/ui_core/src/render/damage.rs:347`
 - `crates/ui_core/src/render/damage.rs:403`
-- `crates/ui_core/src/render/frame.rs:215`
+- `crates/ui_core/src/render/frame.rs:10`
+- `crates/ui_core/src/render/frame.rs:132`
 - `crates/ui_core/src/render/layer.rs:276`
 - `crates/ui_core/src/render/layer/plan.rs:232`
 - `crates/ui_core/src/render/linux.rs:10`
 - `crates/ui_core/src/render/linux/compositor.rs:11`
 - `crates/ui_core/src/render/linux/compositor.rs:66`
-- `crates/ui_core/src/render/linux/compositor.rs:288`
-- `crates/ui_core/src/render/linux/compositor.rs:407`
-- `crates/ui_core/src/render/linux/compositor.rs:420`
-- `crates/ui_core/src/render/linux/compositor.rs:425`
-- `crates/ui_core/src/render/linux/compositor.rs:630`
-- `crates/ui_core/src/render/linux/compositor.rs:681`
-- `crates/ui_core/src/render/linux/compositor.rs:730`
-- `crates/ui_core/src/render/linux/compositor.rs:1081`
+- `crates/ui_core/src/render/linux/compositor.rs:287`
+- `crates/ui_core/src/render/linux/compositor.rs:404`
+- `crates/ui_core/src/render/linux/compositor.rs:417`
+- `crates/ui_core/src/render/linux/compositor.rs:422`
+- `crates/ui_core/src/render/linux/compositor.rs:627`
+- `crates/ui_core/src/render/linux/compositor.rs:678`
+- `crates/ui_core/src/render/linux/compositor.rs:727`
+- `crates/ui_core/src/render/linux/compositor.rs:1076`
 - `crates/ui_core/src/render/linux/layer.rs:94`
 - `crates/ui_core/src/render/linux/layer.rs:290`
 - `crates/ui_core/src/render/linux/memory.rs:19`
@@ -467,14 +468,14 @@
 - `crates/ui_core/src/render/macos.rs:10`
 - `crates/ui_core/src/render/macos/compositor.rs:15`
 - `crates/ui_core/src/render/macos/compositor.rs:65`
-- `crates/ui_core/src/render/macos/compositor.rs:112`
-- `crates/ui_core/src/render/macos/compositor.rs:183`
-- `crates/ui_core/src/render/macos/compositor.rs:210`
-- `crates/ui_core/src/render/macos/compositor.rs:215`
-- `crates/ui_core/src/render/macos/compositor.rs:254`
-- `crates/ui_core/src/render/macos/compositor.rs:308`
-- `crates/ui_core/src/render/macos/compositor.rs:363`
-- `crates/ui_core/src/render/macos/compositor.rs:387`
+- `crates/ui_core/src/render/macos/compositor.rs:111`
+- `crates/ui_core/src/render/macos/compositor.rs:180`
+- `crates/ui_core/src/render/macos/compositor.rs:207`
+- `crates/ui_core/src/render/macos/compositor.rs:212`
+- `crates/ui_core/src/render/macos/compositor.rs:251`
+- `crates/ui_core/src/render/macos/compositor.rs:305`
+- `crates/ui_core/src/render/macos/compositor.rs:360`
+- `crates/ui_core/src/render/macos/compositor.rs:384`
 - `crates/ui_core/src/render/macos/layer.rs:84`
 - `crates/ui_core/src/render/macos/layer.rs:157`
 - `crates/ui_core/src/render/macos/queue.rs:13`
@@ -511,17 +512,17 @@
 - `crates/ui_core/src/render/timer.rs:79`
 - `crates/ui_core/src/render/windows.rs:11`
 - `crates/ui_core/src/render/windows/compositor.rs:19`
-- `crates/ui_core/src/render/windows/compositor.rs:108`
-- `crates/ui_core/src/render/windows/compositor.rs:119`
-- `crates/ui_core/src/render/windows/compositor.rs:264`
-- `crates/ui_core/src/render/windows/compositor.rs:277`
-- `crates/ui_core/src/render/windows/compositor.rs:282`
-- `crates/ui_core/src/render/windows/compositor.rs:411`
-- `crates/ui_core/src/render/windows/compositor.rs:433`
-- `crates/ui_core/src/render/windows/compositor.rs:493`
-- `crates/ui_core/src/render/windows/compositor.rs:511`
-- `crates/ui_core/src/render/windows/compositor.rs:577`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4855`
+- `crates/ui_core/src/render/windows/compositor.rs:107`
+- `crates/ui_core/src/render/windows/compositor.rs:118`
+- `crates/ui_core/src/render/windows/compositor.rs:261`
+- `crates/ui_core/src/render/windows/compositor.rs:274`
+- `crates/ui_core/src/render/windows/compositor.rs:279`
+- `crates/ui_core/src/render/windows/compositor.rs:408`
+- `crates/ui_core/src/render/windows/compositor.rs:430`
+- `crates/ui_core/src/render/windows/compositor.rs:490`
+- `crates/ui_core/src/render/windows/compositor.rs:508`
+- `crates/ui_core/src/render/windows/compositor.rs:574`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4858`
 - `crates/ui_core/src/render/windows/compositor/timings.rs:40`
 - `crates/ui_core/src/render/windows/device.rs:191`
 - `crates/ui_core/src/render/windows/device.rs:409`
@@ -643,7 +644,7 @@
 
 ## 2. `cfg(feature = "perf-probe")`
 
-- 出现处：391（其中 src 383、examples 8）
+- 出现处：385（其中 src 377、examples 8）
 - 涉及文件：41
 - 高密度文件（单文件 ≥ 20 处）：6
 
@@ -651,10 +652,10 @@
 
 | 文件 | 出现处 |
 | --- | ---: |
-| `crates/ui_core/src/render/windows/compositor/tests.rs` | 47 |
-| `crates/ui_core/src/render/stats.rs` | 34 |
+| `crates/ui_core/src/render/windows/compositor/tests.rs` | 48 |
 | `crates/ui_core/src/render/linux/compositor.rs` | 32 |
 | `crates/ui_core/src/render/macos/compositor.rs` | 31 |
+| `crates/ui_core/src/render/stats.rs` | 31 |
 | `crates/ui_core/src/render/windows/compositor/record.rs` | 26 |
 | `crates/ui_core/src/text/atlas.rs` | 24 |
 | `crates/ui_core/src/render/windows/renderer.rs` | 19 |
@@ -670,14 +671,13 @@
 | `crates/ui_core/src/app/input.rs` | 7 |
 | `crates/ui_core/src/window/record.rs` | 7 |
 | `crates/ui_core/examples/demo/scene.rs` | 5 |
-| `crates/ui_core/src/paint/instance.rs` | 5 |
 | `crates/ui_core/src/render/windows/device.rs` | 5 |
 | `crates/ui_core/src/render/windows/compositor/plan.rs` | 4 |
 | `crates/ui_core/examples/demo/main.rs` | 3 |
 | `crates/ui_core/src/a11y/adapter.rs` | 3 |
 | `crates/ui_core/src/app/text_pass.rs` | 3 |
 | `crates/ui_core/src/app/window_set.rs` | 3 |
-| `crates/ui_core/src/render/frame.rs` | 3 |
+| `crates/ui_core/src/paint/instance.rs` | 3 |
 | `crates/ui_core/src/render/windows/compositor/upload.rs` | 3 |
 | `crates/ui_core/src/render/batch.rs` | 2 |
 | `crates/ui_core/src/window/paint.rs` | 2 |
@@ -687,6 +687,7 @@
 | `crates/ui_core/src/app/multi_window_tests.rs` | 1 |
 | `crates/ui_core/src/lib.rs` | 1 |
 | `crates/ui_core/src/render/compose.rs` | 1 |
+| `crates/ui_core/src/render/frame.rs` | 1 |
 | `crates/ui_core/src/render/linux/layer.rs` | 1 |
 | `crates/ui_core/src/render/macos/layer.rs` | 1 |
 | `crates/ui_core/src/render/windows/layer.rs` | 1 |
@@ -747,11 +748,9 @@
 - `crates/ui_core/src/app/window_set.rs:227`
 - `crates/ui_core/src/app/window_set.rs:479`
 - `crates/ui_core/src/lib.rs:21`
-- `crates/ui_core/src/paint/instance.rs:418`
-- `crates/ui_core/src/paint/instance.rs:422`
-- `crates/ui_core/src/paint/instance.rs:429`
-- `crates/ui_core/src/paint/instance.rs:433`
-- `crates/ui_core/src/paint/instance.rs:761`
+- `crates/ui_core/src/paint/instance.rs:420`
+- `crates/ui_core/src/paint/instance.rs:424`
+- `crates/ui_core/src/paint/instance.rs:629`
 - `crates/ui_core/src/paint/pass.rs:280`
 - `crates/ui_core/src/paint/pass.rs:285`
 - `crates/ui_core/src/paint/pass.rs:289`
@@ -775,41 +774,39 @@
 - `crates/ui_core/src/render/batch.rs:62`
 - `crates/ui_core/src/render/batch.rs:73`
 - `crates/ui_core/src/render/compose.rs:780`
-- `crates/ui_core/src/render/frame.rs:252`
-- `crates/ui_core/src/render/frame.rs:530`
-- `crates/ui_core/src/render/frame.rs:661`
+- `crates/ui_core/src/render/frame.rs:206`
 - `crates/ui_core/src/render/linux/compositor.rs:29`
 - `crates/ui_core/src/render/linux/compositor.rs:66`
-- `crates/ui_core/src/render/linux/compositor.rs:282`
-- `crates/ui_core/src/render/linux/compositor.rs:284`
-- `crates/ui_core/src/render/linux/compositor.rs:401`
-- `crates/ui_core/src/render/linux/compositor.rs:403`
-- `crates/ui_core/src/render/linux/compositor.rs:425`
-- `crates/ui_core/src/render/linux/compositor.rs:650`
-- `crates/ui_core/src/render/linux/compositor.rs:659`
-- `crates/ui_core/src/render/linux/compositor.rs:671`
-- `crates/ui_core/src/render/linux/compositor.rs:676`
-- `crates/ui_core/src/render/linux/compositor.rs:681`
-- `crates/ui_core/src/render/linux/compositor.rs:886`
-- `crates/ui_core/src/render/linux/compositor.rs:894`
-- `crates/ui_core/src/render/linux/compositor.rs:908`
-- `crates/ui_core/src/render/linux/compositor.rs:910`
-- `crates/ui_core/src/render/linux/compositor.rs:912`
-- `crates/ui_core/src/render/linux/compositor.rs:914`
-- `crates/ui_core/src/render/linux/compositor.rs:916`
-- `crates/ui_core/src/render/linux/compositor.rs:918`
-- `crates/ui_core/src/render/linux/compositor.rs:920`
-- `crates/ui_core/src/render/linux/compositor.rs:927`
-- `crates/ui_core/src/render/linux/compositor.rs:929`
-- `crates/ui_core/src/render/linux/compositor.rs:931`
-- `crates/ui_core/src/render/linux/compositor.rs:933`
-- `crates/ui_core/src/render/linux/compositor.rs:935`
-- `crates/ui_core/src/render/linux/compositor.rs:937`
-- `crates/ui_core/src/render/linux/compositor.rs:939`
-- `crates/ui_core/src/render/linux/compositor.rs:2112`
-- `crates/ui_core/src/render/linux/compositor.rs:2116`
-- `crates/ui_core/src/render/linux/compositor.rs:2193`
-- `crates/ui_core/src/render/linux/compositor.rs:3210`
+- `crates/ui_core/src/render/linux/compositor.rs:281`
+- `crates/ui_core/src/render/linux/compositor.rs:283`
+- `crates/ui_core/src/render/linux/compositor.rs:398`
+- `crates/ui_core/src/render/linux/compositor.rs:400`
+- `crates/ui_core/src/render/linux/compositor.rs:422`
+- `crates/ui_core/src/render/linux/compositor.rs:647`
+- `crates/ui_core/src/render/linux/compositor.rs:656`
+- `crates/ui_core/src/render/linux/compositor.rs:668`
+- `crates/ui_core/src/render/linux/compositor.rs:673`
+- `crates/ui_core/src/render/linux/compositor.rs:678`
+- `crates/ui_core/src/render/linux/compositor.rs:881`
+- `crates/ui_core/src/render/linux/compositor.rs:889`
+- `crates/ui_core/src/render/linux/compositor.rs:903`
+- `crates/ui_core/src/render/linux/compositor.rs:905`
+- `crates/ui_core/src/render/linux/compositor.rs:907`
+- `crates/ui_core/src/render/linux/compositor.rs:909`
+- `crates/ui_core/src/render/linux/compositor.rs:911`
+- `crates/ui_core/src/render/linux/compositor.rs:913`
+- `crates/ui_core/src/render/linux/compositor.rs:915`
+- `crates/ui_core/src/render/linux/compositor.rs:922`
+- `crates/ui_core/src/render/linux/compositor.rs:924`
+- `crates/ui_core/src/render/linux/compositor.rs:926`
+- `crates/ui_core/src/render/linux/compositor.rs:928`
+- `crates/ui_core/src/render/linux/compositor.rs:930`
+- `crates/ui_core/src/render/linux/compositor.rs:932`
+- `crates/ui_core/src/render/linux/compositor.rs:934`
+- `crates/ui_core/src/render/linux/compositor.rs:2107`
+- `crates/ui_core/src/render/linux/compositor.rs:2115`
+- `crates/ui_core/src/render/linux/compositor.rs:2206`
+- `crates/ui_core/src/render/linux/compositor.rs:3225`
 - `crates/ui_core/src/render/linux/layer.rs:290`
 - `crates/ui_core/src/render/linux/renderer.rs:20`
 - `crates/ui_core/src/render/linux/renderer.rs:110`
@@ -827,35 +824,35 @@
 - `crates/ui_core/src/render/linux/renderer.rs:828`
 - `crates/ui_core/src/render/macos/compositor.rs:17`
 - `crates/ui_core/src/render/macos/compositor.rs:65`
-- `crates/ui_core/src/render/macos/compositor.rs:108`
-- `crates/ui_core/src/render/macos/compositor.rs:110`
-- `crates/ui_core/src/render/macos/compositor.rs:179`
-- `crates/ui_core/src/render/macos/compositor.rs:181`
-- `crates/ui_core/src/render/macos/compositor.rs:215`
-- `crates/ui_core/src/render/macos/compositor.rs:336`
-- `crates/ui_core/src/render/macos/compositor.rs:343`
-- `crates/ui_core/src/render/macos/compositor.rs:353`
-- `crates/ui_core/src/render/macos/compositor.rs:358`
-- `crates/ui_core/src/render/macos/compositor.rs:363`
-- `crates/ui_core/src/render/macos/compositor.rs:725`
+- `crates/ui_core/src/render/macos/compositor.rs:107`
+- `crates/ui_core/src/render/macos/compositor.rs:109`
+- `crates/ui_core/src/render/macos/compositor.rs:176`
+- `crates/ui_core/src/render/macos/compositor.rs:178`
+- `crates/ui_core/src/render/macos/compositor.rs:212`
+- `crates/ui_core/src/render/macos/compositor.rs:333`
+- `crates/ui_core/src/render/macos/compositor.rs:340`
+- `crates/ui_core/src/render/macos/compositor.rs:350`
+- `crates/ui_core/src/render/macos/compositor.rs:355`
+- `crates/ui_core/src/render/macos/compositor.rs:360`
+- `crates/ui_core/src/render/macos/compositor.rs:721`
+- `crates/ui_core/src/render/macos/compositor.rs:743`
+- `crates/ui_core/src/render/macos/compositor.rs:745`
 - `crates/ui_core/src/render/macos/compositor.rs:747`
 - `crates/ui_core/src/render/macos/compositor.rs:749`
 - `crates/ui_core/src/render/macos/compositor.rs:751`
 - `crates/ui_core/src/render/macos/compositor.rs:753`
 - `crates/ui_core/src/render/macos/compositor.rs:755`
-- `crates/ui_core/src/render/macos/compositor.rs:757`
-- `crates/ui_core/src/render/macos/compositor.rs:759`
+- `crates/ui_core/src/render/macos/compositor.rs:762`
+- `crates/ui_core/src/render/macos/compositor.rs:764`
 - `crates/ui_core/src/render/macos/compositor.rs:766`
 - `crates/ui_core/src/render/macos/compositor.rs:768`
 - `crates/ui_core/src/render/macos/compositor.rs:770`
 - `crates/ui_core/src/render/macos/compositor.rs:772`
 - `crates/ui_core/src/render/macos/compositor.rs:774`
-- `crates/ui_core/src/render/macos/compositor.rs:776`
-- `crates/ui_core/src/render/macos/compositor.rs:778`
-- `crates/ui_core/src/render/macos/compositor.rs:1212`
-- `crates/ui_core/src/render/macos/compositor.rs:1216`
-- `crates/ui_core/src/render/macos/compositor.rs:1282`
-- `crates/ui_core/src/render/macos/compositor.rs:2081`
+- `crates/ui_core/src/render/macos/compositor.rs:1208`
+- `crates/ui_core/src/render/macos/compositor.rs:1214`
+- `crates/ui_core/src/render/macos/compositor.rs:1280`
+- `crates/ui_core/src/render/macos/compositor.rs:2079`
 - `crates/ui_core/src/render/macos/layer.rs:157`
 - `crates/ui_core/src/render/macos/renderer.rs:35`
 - `crates/ui_core/src/render/macos/renderer.rs:205`
@@ -873,39 +870,36 @@
 - `crates/ui_core/src/render/macos/renderer.rs:1448`
 - `crates/ui_core/src/render/macos/renderer.rs:1468`
 - `crates/ui_core/src/render/stats.rs:1`
-- `crates/ui_core/src/render/stats.rs:4`
-- `crates/ui_core/src/render/stats.rs:28`
-- `crates/ui_core/src/render/stats.rs:30`
-- `crates/ui_core/src/render/stats.rs:32`
-- `crates/ui_core/src/render/stats.rs:34`
-- `crates/ui_core/src/render/stats.rs:36`
-- `crates/ui_core/src/render/stats.rs:38`
-- `crates/ui_core/src/render/stats.rs:40`
-- `crates/ui_core/src/render/stats.rs:47`
-- `crates/ui_core/src/render/stats.rs:49`
-- `crates/ui_core/src/render/stats.rs:51`
-- `crates/ui_core/src/render/stats.rs:53`
-- `crates/ui_core/src/render/stats.rs:55`
-- `crates/ui_core/src/render/stats.rs:57`
-- `crates/ui_core/src/render/stats.rs:59`
-- `crates/ui_core/src/render/stats.rs:70`
-- `crates/ui_core/src/render/stats.rs:72`
-- `crates/ui_core/src/render/stats.rs:74`
-- `crates/ui_core/src/render/stats.rs:86`
-- `crates/ui_core/src/render/stats.rs:88`
-- `crates/ui_core/src/render/stats.rs:90`
-- `crates/ui_core/src/render/stats.rs:95`
-- `crates/ui_core/src/render/stats.rs:106`
-- `crates/ui_core/src/render/stats.rs:114`
-- `crates/ui_core/src/render/stats.rs:123`
-- `crates/ui_core/src/render/stats.rs:140`
-- `crates/ui_core/src/render/stats.rs:150`
-- `crates/ui_core/src/render/stats.rs:160`
-- `crates/ui_core/src/render/stats.rs:184`
-- `crates/ui_core/src/render/stats.rs:193`
-- `crates/ui_core/src/render/stats.rs:206`
-- `crates/ui_core/src/render/stats.rs:227`
-- `crates/ui_core/src/render/stats.rs:239`
+- `crates/ui_core/src/render/stats.rs:25`
+- `crates/ui_core/src/render/stats.rs:27`
+- `crates/ui_core/src/render/stats.rs:29`
+- `crates/ui_core/src/render/stats.rs:31`
+- `crates/ui_core/src/render/stats.rs:33`
+- `crates/ui_core/src/render/stats.rs:35`
+- `crates/ui_core/src/render/stats.rs:37`
+- `crates/ui_core/src/render/stats.rs:44`
+- `crates/ui_core/src/render/stats.rs:46`
+- `crates/ui_core/src/render/stats.rs:48`
+- `crates/ui_core/src/render/stats.rs:50`
+- `crates/ui_core/src/render/stats.rs:52`
+- `crates/ui_core/src/render/stats.rs:54`
+- `crates/ui_core/src/render/stats.rs:56`
+- `crates/ui_core/src/render/stats.rs:67`
+- `crates/ui_core/src/render/stats.rs:69`
+- `crates/ui_core/src/render/stats.rs:71`
+- `crates/ui_core/src/render/stats.rs:83`
+- `crates/ui_core/src/render/stats.rs:85`
+- `crates/ui_core/src/render/stats.rs:87`
+- `crates/ui_core/src/render/stats.rs:92`
+- `crates/ui_core/src/render/stats.rs:103`
+- `crates/ui_core/src/render/stats.rs:111`
+- `crates/ui_core/src/render/stats.rs:124`
+- `crates/ui_core/src/render/stats.rs:134`
+- `crates/ui_core/src/render/stats.rs:144`
+- `crates/ui_core/src/render/stats.rs:168`
+- `crates/ui_core/src/render/stats.rs:177`
+- `crates/ui_core/src/render/stats.rs:199`
+- `crates/ui_core/src/render/stats.rs:211`
 - `crates/ui_core/src/render/timer.rs:17`
 - `crates/ui_core/src/render/timer.rs:26`
 - `crates/ui_core/src/render/timer.rs:79`
@@ -915,50 +909,50 @@
 - `crates/ui_core/src/render/timer.rs:176`
 - `crates/ui_core/src/render/timer.rs:190`
 - `crates/ui_core/src/render/windows/compositor.rs:17`
-- `crates/ui_core/src/render/windows/compositor.rs:104`
-- `crates/ui_core/src/render/windows/compositor.rs:106`
-- `crates/ui_core/src/render/windows/compositor.rs:119`
-- `crates/ui_core/src/render/windows/compositor.rs:260`
-- `crates/ui_core/src/render/windows/compositor.rs:262`
-- `crates/ui_core/src/render/windows/compositor.rs:282`
-- `crates/ui_core/src/render/windows/compositor.rs:456`
-- `crates/ui_core/src/render/windows/compositor.rs:463`
-- `crates/ui_core/src/render/windows/compositor.rs:473`
-- `crates/ui_core/src/render/windows/compositor.rs:478`
-- `crates/ui_core/src/render/windows/compositor.rs:483`
-- `crates/ui_core/src/render/windows/compositor.rs:488`
-- `crates/ui_core/src/render/windows/compositor.rs:493`
+- `crates/ui_core/src/render/windows/compositor.rs:103`
+- `crates/ui_core/src/render/windows/compositor.rs:105`
+- `crates/ui_core/src/render/windows/compositor.rs:118`
+- `crates/ui_core/src/render/windows/compositor.rs:257`
+- `crates/ui_core/src/render/windows/compositor.rs:259`
+- `crates/ui_core/src/render/windows/compositor.rs:279`
+- `crates/ui_core/src/render/windows/compositor.rs:453`
+- `crates/ui_core/src/render/windows/compositor.rs:460`
+- `crates/ui_core/src/render/windows/compositor.rs:470`
+- `crates/ui_core/src/render/windows/compositor.rs:475`
+- `crates/ui_core/src/render/windows/compositor.rs:480`
+- `crates/ui_core/src/render/windows/compositor.rs:485`
+- `crates/ui_core/src/render/windows/compositor.rs:490`
 - `crates/ui_core/src/render/windows/compositor/plan.rs:87`
 - `crates/ui_core/src/render/windows/compositor/plan.rs:95`
 - `crates/ui_core/src/render/windows/compositor/plan.rs:103`
 - `crates/ui_core/src/render/windows/compositor/plan.rs:109`
-- `crates/ui_core/src/render/windows/compositor/record.rs:421`
-- `crates/ui_core/src/render/windows/compositor/record.rs:423`
-- `crates/ui_core/src/render/windows/compositor/record.rs:425`
-- `crates/ui_core/src/render/windows/compositor/record.rs:427`
-- `crates/ui_core/src/render/windows/compositor/record.rs:429`
-- `crates/ui_core/src/render/windows/compositor/record.rs:431`
-- `crates/ui_core/src/render/windows/compositor/record.rs:547`
-- `crates/ui_core/src/render/windows/compositor/record.rs:612`
-- `crates/ui_core/src/render/windows/compositor/record.rs:711`
-- `crates/ui_core/src/render/windows/compositor/record.rs:723`
-- `crates/ui_core/src/render/windows/compositor/record.rs:745`
-- `crates/ui_core/src/render/windows/compositor/record.rs:759`
-- `crates/ui_core/src/render/windows/compositor/record.rs:761`
-- `crates/ui_core/src/render/windows/compositor/record.rs:763`
-- `crates/ui_core/src/render/windows/compositor/record.rs:765`
-- `crates/ui_core/src/render/windows/compositor/record.rs:767`
-- `crates/ui_core/src/render/windows/compositor/record.rs:769`
-- `crates/ui_core/src/render/windows/compositor/record.rs:771`
-- `crates/ui_core/src/render/windows/compositor/record.rs:778`
-- `crates/ui_core/src/render/windows/compositor/record.rs:780`
-- `crates/ui_core/src/render/windows/compositor/record.rs:782`
-- `crates/ui_core/src/render/windows/compositor/record.rs:784`
-- `crates/ui_core/src/render/windows/compositor/record.rs:786`
-- `crates/ui_core/src/render/windows/compositor/record.rs:788`
-- `crates/ui_core/src/render/windows/compositor/record.rs:790`
-- `crates/ui_core/src/render/windows/compositor/record.rs:866`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:98`
+- `crates/ui_core/src/render/windows/compositor/record.rs:418`
+- `crates/ui_core/src/render/windows/compositor/record.rs:420`
+- `crates/ui_core/src/render/windows/compositor/record.rs:422`
+- `crates/ui_core/src/render/windows/compositor/record.rs:424`
+- `crates/ui_core/src/render/windows/compositor/record.rs:426`
+- `crates/ui_core/src/render/windows/compositor/record.rs:428`
+- `crates/ui_core/src/render/windows/compositor/record.rs:544`
+- `crates/ui_core/src/render/windows/compositor/record.rs:609`
+- `crates/ui_core/src/render/windows/compositor/record.rs:708`
+- `crates/ui_core/src/render/windows/compositor/record.rs:720`
+- `crates/ui_core/src/render/windows/compositor/record.rs:742`
+- `crates/ui_core/src/render/windows/compositor/record.rs:756`
+- `crates/ui_core/src/render/windows/compositor/record.rs:758`
+- `crates/ui_core/src/render/windows/compositor/record.rs:760`
+- `crates/ui_core/src/render/windows/compositor/record.rs:762`
+- `crates/ui_core/src/render/windows/compositor/record.rs:764`
+- `crates/ui_core/src/render/windows/compositor/record.rs:766`
+- `crates/ui_core/src/render/windows/compositor/record.rs:768`
+- `crates/ui_core/src/render/windows/compositor/record.rs:775`
+- `crates/ui_core/src/render/windows/compositor/record.rs:777`
+- `crates/ui_core/src/render/windows/compositor/record.rs:779`
+- `crates/ui_core/src/render/windows/compositor/record.rs:781`
+- `crates/ui_core/src/render/windows/compositor/record.rs:783`
+- `crates/ui_core/src/render/windows/compositor/record.rs:785`
+- `crates/ui_core/src/render/windows/compositor/record.rs:787`
+- `crates/ui_core/src/render/windows/compositor/record.rs:863`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:99`
 - `crates/ui_core/src/render/windows/compositor/tests.rs:3554`
 - `crates/ui_core/src/render/windows/compositor/tests.rs:3744`
 - `crates/ui_core/src/render/windows/compositor/tests.rs:3747`
@@ -994,20 +988,21 @@
 - `crates/ui_core/src/render/windows/compositor/tests.rs:4310`
 - `crates/ui_core/src/render/windows/compositor/tests.rs:4331`
 - `crates/ui_core/src/render/windows/compositor/tests.rs:4360`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4406`
 - `crates/ui_core/src/render/windows/compositor/tests.rs:4409`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4418`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4434`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4443`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4471`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4486`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4497`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4508`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4525`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:4620`
-- `crates/ui_core/src/render/windows/compositor/upload.rs:378`
-- `crates/ui_core/src/render/windows/compositor/upload.rs:382`
-- `crates/ui_core/src/render/windows/compositor/upload.rs:402`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4412`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4421`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4437`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4446`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4474`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4489`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4500`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4511`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4528`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:4623`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:5134`
+- `crates/ui_core/src/render/windows/compositor/upload.rs:376`
+- `crates/ui_core/src/render/windows/compositor/upload.rs:383`
+- `crates/ui_core/src/render/windows/compositor/upload.rs:420`
 - `crates/ui_core/src/render/windows/device.rs:191`
 - `crates/ui_core/src/render/windows/device.rs:409`
 - `crates/ui_core/src/render/windows/device.rs:837`
@@ -1250,11 +1245,11 @@
 - `crates/ui_core/src/render/colorspace.rs:105`
 - `crates/ui_core/src/render/colorspace.rs:106`
 - `crates/ui_core/src/render/colorspace.rs:118`
-- `crates/ui_core/src/render/linux/compositor.rs:3294`
-- `crates/ui_core/src/render/linux/compositor.rs:3307`
-- `crates/ui_core/src/render/linux/compositor.rs:3308`
-- `crates/ui_core/src/render/linux/compositor.rs:3383`
-- `crates/ui_core/src/render/linux/compositor.rs:3440`
+- `crates/ui_core/src/render/linux/compositor.rs:3309`
+- `crates/ui_core/src/render/linux/compositor.rs:3322`
+- `crates/ui_core/src/render/linux/compositor.rs:3323`
+- `crates/ui_core/src/render/linux/compositor.rs:3398`
+- `crates/ui_core/src/render/linux/compositor.rs:3455`
 - `crates/ui_core/src/render/shader_contract.rs:1800`
 - `crates/ui_core/src/render/shader_contract.rs:1804`
 - `crates/ui_core/src/render/shader_contract.rs:1813`
@@ -1302,7 +1297,7 @@
 - `crates/ui_core/src/render/shader_contract.rs:2924`
 - `crates/ui_core/src/render/shader_contract.rs:2934`
 - `crates/ui_core/src/render/shader_contract.rs:2942`
-- `crates/ui_core/src/render/windows/compositor/tests.rs:307`
+- `crates/ui_core/src/render/windows/compositor/tests.rs:308`
 - `crates/ui_core/src/render/windows/swapchain.rs:369`
 
 ## 6. `#[ignore]`

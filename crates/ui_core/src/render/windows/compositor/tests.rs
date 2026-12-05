@@ -23,6 +23,7 @@ use crate::{
         scene::ChunkStore,
     },
     render::{
+        RenderStats,
         batch::FastPathDraws,
         chain::{ChainId, ClipId, EffectId, Palettes, TransformId},
         compositor::{FramePlan, Plan, plan},
@@ -1664,7 +1665,6 @@ fn render_layer_composite(
             let payload = FramePayload::full(buffer, Vec::new(), Vec::new());
             let written = super::upload::write_uploads(
                 &mut renderer.upload,
-                &mut renderer.mirror,
                 &shared,
                 &mut renderer.stream,
                 slot.signal_value,
@@ -4391,7 +4391,10 @@ fn approximate_clip_stats_count_only_live_entries() {
         .iter()
         .filter(|entry| entry.is_approximate())
         .count();
-    assert_eq!(stale, 2, "编码器不回收旧近似条目：表里应留下 2 条");
+    assert_eq!(
+        stale, 1,
+        "每帧重建 clip 表：只保留当前帧引用的 1 条近似条目"
+    );
     let mut frame = full_plan((64, 64));
     let mut timings = FrameTimings::new();
     let stats = renderer
@@ -4938,5 +4941,364 @@ fn a_transparent_window_heals_removed_pixels_with_an_incremental_clear() {
         harness_pixel(&healed_pixels, center.0, center.1),
         [0, 0, 0, 0],
         "旧位置必须清成透明背景，不能残留蓝块"
+    );
+}
+
+fn dm1_08_uploaded_frames(renderer: &GpuRenderer) -> u32 {
+    renderer
+        .upload
+        .slots
+        .iter()
+        .map(|slot| slot.instance_uploads)
+        .sum()
+}
+
+fn dm1_08_submit(
+    renderer: &mut GpuRenderer,
+    index: u32,
+    payload: &FramePayload,
+) -> (super::ReadbackImage, RenderStats) {
+    let mut frame = full_plan(renderer.buffer());
+    let mut timings = FrameTimings::new();
+    let stats = renderer
+        .submit_snapshot(
+            FrameIndex::from_raw(index),
+            payload,
+            &mut frame,
+            &mut timings,
+        )
+        .expect("submit");
+    let image = renderer.readback().expect("readback");
+    (image, stats)
+}
+
+fn dm1_08_scene(primitive: Primitive) -> FramePayload {
+    let scene = one_chunk_scene(primitive);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    FramePayload::full(buffer, Vec::new(), Vec::new())
+}
+
+fn dm1_08_red_quad_scene() -> FramePayload {
+    dm1_08_scene(quad(
+        LogicalRect::new(px(2.0), px(2.0), px(16.0), px(16.0)),
+        Color::srgb(1.0, 0.0, 0.0, 1.0),
+    ))
+}
+
+fn dm1_08_blue_quad_scene() -> FramePayload {
+    dm1_08_scene(quad(
+        LogicalRect::new(px(2.0), px(2.0), px(16.0), px(16.0)),
+        Color::srgb(0.0, 0.0, 1.0, 1.0),
+    ))
+}
+
+fn dm1_08_grid_scene(count: usize) -> FramePayload {
+    let mut chunks = ChunkStore::empty();
+    let chunk = chunks.new_chunk();
+    for index in 0..count {
+        let x = (index % 32) as f32 * 2.0;
+        let y = (index / 32) as f32 * 2.0;
+        assert!(chunks.push(
+            chunk,
+            quad(
+                LogicalRect::new(px(x), px(y), px(2.0), px(2.0)),
+                Color::srgb(0.5, 0.5, 0.5, 1.0),
+            )
+        ));
+    }
+    chunks.set_order(&[chunk]);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &chunks,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    FramePayload::full(buffer, Vec::new(), Vec::new())
+}
+
+fn dm1_08_upload_glyph_atlas(renderer: &mut GpuRenderer) {
+    let page = 64u32;
+    let mut pixels = vec![0u8; (page * page) as usize];
+    for y in 1..11u32 {
+        for x in 1..11u32 {
+            pixels[(y * page + x) as usize] = 255;
+        }
+    }
+    renderer.queue_atlas_upload(
+        AtlasKind::Glyph,
+        0,
+        spec(page, 1),
+        pixels,
+        crate::render::atlas::DirtyRects::full(),
+    );
+}
+
+fn dm1_08_glyph_clip_payload() -> FramePayload {
+    let page = 64u32;
+    let tile = AtlasTile {
+        atlas: AtlasKind::Glyph,
+        page: 0,
+        u0: 1.0 / page as f32,
+        v0: 1.0 / page as f32,
+        u1: 11.0 / page as f32,
+        v1: 11.0 / page as f32,
+        generation: 0,
+        slot: 0,
+        slot_epoch: 0,
+    };
+    let mut chunks = ChunkStore::empty();
+    let chunk = chunks.new_chunk();
+    assert!(chunks.push(
+        chunk,
+        Primitive::GlyphRun(GlyphRun {
+            color: Color::WHITE,
+            glyphs: vec![PositionedGlyph {
+                tile,
+                position: LogicalPoint::new(px(8.0), px(8.0)),
+                size: LogicalSize::new(px(16.0), px(16.0)),
+            }],
+        })
+    ));
+    assert!(chunks.push(
+        chunk,
+        quad(
+            LogicalRect::new(px(24.0), px(24.0), px(8.0), px(8.0)),
+            Color::srgb(0.0, 1.0, 0.0, 1.0),
+        )
+    ));
+    chunks.set_order(&[chunk]);
+    let mut chains = crate::render::chain::ChainStore::new();
+    let parent = chains.chain_clip(ChainId::NONE);
+    let chain = chains.extend_chain(
+        ChainId::NONE,
+        crate::render::chain::ChainOwn {
+            clip: Some(crate::render::chain::ClipNode {
+                parent,
+                rect: LogicalRect::new(px(4.0), px(4.0), px(40.0), px(40.0)),
+                corner_radius: [0.0; 4],
+                flags: 0,
+            }),
+            ..crate::render::chain::ChainOwn::default()
+        },
+    );
+    chunks.set_chain(chunk, chain);
+    chunks.set_bake(chunk, LogicalPoint::ZERO);
+    assert!(chains.rebuild_palettes(DevicePixelRatio::ONE));
+    let mut encoder = InstanceEncoder::new();
+    encoder.set_palette(Some(std::sync::Arc::new(chains.palettes().clone())));
+    let buffer = encoder
+        .encode(
+            &chunks,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    FramePayload::full(buffer, Vec::new(), Vec::new())
+}
+
+#[test]
+fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut payload = dm1_08_red_quad_scene();
+    payload.set_content_epoch(7);
+    let mut reference: Option<Vec<u8>> = None;
+    for index in 1..=4u32 {
+        let (image, _stats) = dm1_08_submit(&mut renderer, index, &payload);
+        match &reference {
+            None => reference = Some(image.rgba8),
+            Some(first) => assert_eq!(
+                image.rgba8, *first,
+                "第 {index} 帧像素必须与首帧一致（跳过上传不得丢实例数据）"
+            ),
+        }
+        if index == 4 {
+            assert_eq!(
+                renderer.upload.slots[0].instance_uploads, 1,
+                "第 4 帧回到槽 0 且内容 epoch 相同：实例必须跳过上传"
+            );
+            #[cfg(feature = "perf-probe")]
+            assert_eq!(
+                _stats.instance_bytes_uploaded, 0,
+                "同 epoch 跳过帧的实例上传字节必须为 0"
+            );
+        }
+    }
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        3,
+        "三槽首次各上传一次，回到槽 0 的第四帧必须跳过"
+    );
+}
+
+#[test]
+fn dm1_08_a_b_a_slot_rotation_uploads_only_where_the_slot_epoch_differs() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut payload_a = dm1_08_red_quad_scene();
+    payload_a.set_content_epoch(5);
+    let mut payload_b = dm1_08_blue_quad_scene();
+    payload_b.set_content_epoch(6);
+    let sequence = [
+        &payload_a, &payload_b, &payload_a, &payload_a, &payload_b, &payload_a,
+    ];
+    let mut images: Vec<Vec<u8>> = Vec::new();
+    for (offset, payload) in sequence.iter().enumerate() {
+        let (image, _) = dm1_08_submit(&mut renderer, offset as u32 + 1, payload);
+        images.push(image.rgba8);
+    }
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        3,
+        "A-B-A 轮转只在三槽首次写入；回到各自槽位后 epoch 相同必须跳过"
+    );
+    for position in [0usize, 2, 3, 5] {
+        assert_eq!(
+            images[position], images[0],
+            "A 帧像素必须一致（位置 {position}）"
+        );
+    }
+    assert_eq!(images[1], images[4], "B 帧像素必须一致");
+    assert_ne!(images[0], images[1], "A/B 内容不同，像素必须不同");
+}
+
+#[test]
+fn dm1_08_capacity_growth_forces_the_upload_at_an_unchanged_content_epoch() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut small = dm1_08_grid_scene(10);
+    small.set_content_epoch(9);
+    for index in 1..=3u32 {
+        dm1_08_submit(&mut renderer, index, &small);
+    }
+    assert_eq!(dm1_08_uploaded_frames(&renderer), 3, "小载荷三槽首次上传");
+    let mut large = dm1_08_grid_scene(300);
+    large.set_content_epoch(9);
+    let (first_large, _) = dm1_08_submit(&mut renderer, 4, &large);
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        4,
+        "容量 256→512 的槽重建必须强制上传（即使内容 epoch 未变）"
+    );
+    let (again, _) = dm1_08_submit(&mut renderer, 5, &large);
+    assert_eq!(first_large.rgba8, again.rgba8, "大载荷重复帧像素一致");
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        5,
+        "槽 1 的容量重建同样强制上传"
+    );
+    dm1_08_submit(&mut renderer, 6, &large);
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        6,
+        "槽 2 的容量重建同样强制上传"
+    );
+    dm1_08_submit(&mut renderer, 7, &large);
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        6,
+        "三槽都扩容完成后，同 epoch 回到槽 0 必须重新跳过"
+    );
+}
+
+#[test]
+fn dm1_08_a_content_epoch_change_forces_the_upload_even_when_the_bytes_are_identical() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut first = dm1_08_red_quad_scene();
+    first.set_content_epoch(5);
+    let mut second = dm1_08_red_quad_scene();
+    second.set_content_epoch(6);
+    assert_eq!(
+        first.instance_bytes(),
+        second.instance_bytes(),
+        "两个 payload 的实例字节必须逐字节相同"
+    );
+    let mut reference: Option<Vec<u8>> = None;
+    for index in 1..=3u32 {
+        let (image, _) = dm1_08_submit(&mut renderer, index, &first);
+        match &reference {
+            None => reference = Some(image.rgba8),
+            Some(bytes) => assert_eq!(image.rgba8, *bytes),
+        }
+    }
+    let (image, _) = dm1_08_submit(&mut renderer, 4, &second);
+    assert_eq!(
+        image.rgba8,
+        *reference.as_ref().expect("reference"),
+        "字节相同则像素一致"
+    );
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        4,
+        "epoch 变化即使字节相同也必须重传"
+    );
+}
+
+#[test]
+fn dm1_08_a_zero_content_epoch_payload_always_uploads() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let payload = dm1_08_red_quad_scene();
+    assert_eq!(payload.content_epoch(), 0, "旧载荷没有内容 epoch");
+    for index in 1..=4u32 {
+        dm1_08_submit(&mut renderer, index, &payload);
+    }
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        4,
+        "epoch=0（首帧/resync/旧载荷）必须每帧上传"
+    );
+}
+
+#[test]
+fn dm1_08_a_skipped_upload_keeps_the_glyph_and_clip_arena_current() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    dm1_08_upload_glyph_atlas(&mut renderer);
+    let mut payload = dm1_08_glyph_clip_payload();
+    assert!(payload.run_count() > 0, "载荷必须包含 glyph run");
+    assert!(payload.quad_count() > 0, "载荷必须包含 glyph quad");
+    assert!(payload.clips().len() > 1, "载荷必须包含 clip 链");
+    payload.set_content_epoch(21);
+    let mut reference: Option<Vec<u8>> = None;
+    for index in 1..=4u32 {
+        let (image, _) = dm1_08_submit(&mut renderer, index, &payload);
+        match &reference {
+            None => reference = Some(image.rgba8),
+            Some(bytes) => assert_eq!(
+                image.rgba8, *bytes,
+                "第 {index} 帧（含跳过）的 glyph/clip 像素必须与首帧一致"
+            ),
+        }
+    }
+    assert_eq!(
+        dm1_08_uploaded_frames(&renderer),
+        3,
+        "glyph/clip 载荷同样按 slot content epoch 跳过"
     );
 }

@@ -14,8 +14,6 @@ static TEXT_RUN_INTERP: AtomicBool = AtomicBool::new(true);
 
 static CLIP_PRECOMPOSE: AtomicBool = AtomicBool::new(true);
 
-static CLIP_TABLE_RESET: AtomicBool = AtomicBool::new(false);
-
 pub fn set_solid_fast_path(enabled: bool) {
     SOLID_FAST_PATH.store(enabled, Ordering::Relaxed);
 }
@@ -70,12 +68,4 @@ pub fn set_clip_precompose(enabled: bool) {
 
 pub(crate) fn clip_precompose() -> bool {
     CLIP_PRECOMPOSE.load(Ordering::Relaxed)
-}
-
-pub fn request_clip_table_reset() {
-    CLIP_TABLE_RESET.store(true, Ordering::Relaxed);
-}
-
-pub(crate) fn take_clip_table_reset() -> bool {
-    CLIP_TABLE_RESET.swap(false, Ordering::Relaxed)
 }

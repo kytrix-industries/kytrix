@@ -25,7 +25,7 @@ use crate::{
     render::{
         RenderStats,
         compositor::{DamageRects, FramePlan},
-        frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        frame::{FramePayload, FrameRequest, FrameSlot},
         retire::GpuResourceHandle,
         stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample},
@@ -81,7 +81,6 @@ pub(crate) struct GpuRenderer {
     persist: Persist,
     upload: UploadArena,
     geometry_upload: GeometryUploadArena,
-    mirror: InstanceMirror,
     geometry: GeometryRegistry,
     layer_targets: LayerTargets,
     timer: Option<GpuTimer>,
@@ -225,7 +224,6 @@ impl GpuRenderer {
         let persist = Persist::new(&shared, size, rtv)?;
         let upload = UploadArena::new(&shared)?;
         let geometry_upload = GeometryUploadArena::new(&shared)?;
-        let mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         let timer = GpuTimer::new(&shared, &stream)?;
         let layer_targets = LayerTargets::new(&shared, descriptors.base())?;
 
@@ -237,7 +235,6 @@ impl GpuRenderer {
             persist,
             upload,
             geometry_upload,
-            mirror,
             geometry: GeometryRegistry::new(),
             layer_targets,
             timer,
@@ -677,7 +674,6 @@ struct FrameRecorder<'a> {
     persist: &'a Persist,
     upload: &'a mut UploadArena,
     geometry_upload: &'a mut GeometryUploadArena,
-    mirror: &'a mut InstanceMirror,
     geometry: &'a mut GeometryRegistry,
     layer_targets: &'a mut LayerTargets,
     timer: Option<&'a GpuTimer>,
@@ -767,6 +763,8 @@ struct UploadSlot {
     alpha_ptr: *mut u8,
     alpha_epoch: u64,
     instance_epoch: u32,
+    #[cfg(test)]
+    instance_uploads: u32,
 }
 
 unsafe impl Send for UploadSlot {}
@@ -793,14 +791,13 @@ impl UploadArena {
 
     fn write(
         &mut self,
-        mirror: &mut InstanceMirror,
         shared: &SharedGpu,
         stream: &mut CommandStream,
         sequence: u64,
         slot: usize,
         payload: &FramePayload,
     ) -> Result<InstanceUpload, EngineError> {
-        upload::write_uploads(self, mirror, shared, stream, sequence, slot, payload)
+        upload::write_uploads(self, shared, stream, sequence, slot, payload)
     }
 }
 

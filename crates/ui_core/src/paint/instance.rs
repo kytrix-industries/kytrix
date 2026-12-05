@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub(crate) trait ChunkSource {
-    fn chunk_state(&self, id: crate::paint::scene::ChunkId) -> Option<(u32, &[Primitive])>;
+    fn chunk_primitives(&self, id: crate::paint::scene::ChunkId) -> Option<&[Primitive]>;
 
     fn order(&self) -> &[crate::paint::scene::ChunkId];
 
@@ -55,8 +55,8 @@ pub(crate) trait GeometryLookup {
 }
 
 impl ChunkSource for crate::paint::scene::ChunkStore {
-    fn chunk_state(&self, id: crate::paint::scene::ChunkId) -> Option<(u32, &[Primitive])> {
-        crate::paint::scene::ChunkStore::chunk_state(self, id)
+    fn chunk_primitives(&self, id: crate::paint::scene::ChunkId) -> Option<&[Primitive]> {
+        crate::paint::scene::ChunkStore::chunk_primitives(self, id)
     }
 
     fn order(&self) -> &[crate::paint::scene::ChunkId] {
@@ -141,8 +141,10 @@ pub(crate) const GLYPH_RUN_META_CLIP_DEPTH_MASK: u32 = 0xFF;
 #[cfg(any(debug_assertions, test))]
 pub(crate) const GLYPH_RUN_META_FLAGS_SHIFT: u32 = 24;
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) const GLYPH_RUN_META_QUAD_COUNT_WORD: usize = 1;
 
+#[cfg(any(debug_assertions, test))]
 pub(crate) const GLYPH_RUN_META_QUAD_COUNT_MASK: u32 = 0xFFFF;
 
 #[cfg(any(debug_assertions, test))]
@@ -425,17 +427,6 @@ fn clip_precompose() -> bool {
     }
 }
 
-fn clip_table_reset_requested() -> bool {
-    #[cfg(feature = "perf-probe")]
-    {
-        crate::perf::gate::take_clip_table_reset()
-    }
-    #[cfg(not(feature = "perf-probe"))]
-    {
-        false
-    }
-}
-
 fn run_bounds(instances: &[GpuPrimitive]) -> DeviceRect {
     instances
         .iter()
@@ -513,97 +504,15 @@ fn extent_of(x: f32, y: f32, w: f32, h: f32, pad: f32) -> Option<[i32; 4]> {
     ])
 }
 
-const MAX_SEGMENTS_PER_OP: u32 = 64;
-
-const CLIP_TABLE_LIMIT: usize = 2048;
-
-struct ChunkSegment {
-    generation: u32,
-    version: u32,
-    scroll: u32,
-    translate: u32,
-    effect: u32,
-    clip: ClipId,
-    bake: LogicalPoint,
-    start: u32,
-    end: u32,
-    run_start: u32,
-    run_end: u32,
-    quad_start: u32,
-    quad_end: u32,
-    parts: SmallVec<[SegmentPart; 2]>,
-}
-
-impl ChunkSegment {
-    fn range(&self) -> std::ops::Range<u32> {
-        self.start..self.end
-    }
-
-    fn len(&self) -> u32 {
-        self.end - self.start
-    }
-
-    fn run_range(&self) -> std::ops::Range<u32> {
-        self.run_start..self.run_end
-    }
-
-    fn quad_range(&self) -> std::ops::Range<u32> {
-        self.quad_start..self.quad_end
-    }
-
-    fn run_len(&self) -> u32 {
-        self.run_end - self.run_start
-    }
-
-    fn quad_len(&self) -> u32 {
-        self.quad_end - self.quad_start
-    }
-}
-
-enum SegmentPart {
-    Instances {
-        len: u32,
-        bounds: DeviceRect,
-        effect: u32,
-        kinds: u16,
-    },
-    Glyphs {
-        run_offset: u32,
-        run_len: u32,
-        quad_offset: u32,
-        quad_len: u32,
-        bounds: DeviceRect,
-        effect: u32,
-    },
-    Geometry(Box<SegmentGeometry>),
-}
-
-struct SegmentGeometry {
-    draw: GeometryDrawGpu,
-    clip_index: u32,
-    clip_rect: [u32; 4],
-    bounds: DeviceRect,
-}
+const MAX_CHUNKS_PER_OP: u32 = 64;
 
 pub(crate) struct InstanceBuffer {
     instances: Vec<GpuPrimitive>,
-    free: Vec<std::ops::Range<u32>>,
-    used: u32,
-    drawn: u32,
     runs: Vec<GpuGlyphRun>,
-    free_runs: Vec<std::ops::Range<u32>>,
-    used_runs: u32,
-    drawn_runs: u32,
     quads: Vec<GpuGlyphQuad>,
-    free_quads: Vec<std::ops::Range<u32>>,
-    used_quads: u32,
-    drawn_quads: u32,
     clips: Vec<ClipChain>,
     geometry: Vec<GeometryDrawGpu>,
     ops: Vec<FrameOp>,
-    ops_shared: std::sync::Arc<[FrameOp]>,
-    ops_shared_stale: bool,
-    segments: Vec<Option<Box<ChunkSegment>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -681,81 +590,40 @@ impl InstanceBuffer {
     fn new() -> Self {
         let mut buffer = Self {
             instances: Vec::with_capacity(256),
-            free: Vec::new(),
-            used: 0,
-            drawn: 0,
             runs: Vec::new(),
-            free_runs: Vec::new(),
-            used_runs: 0,
-            drawn_runs: 0,
             quads: Vec::new(),
-            free_quads: Vec::new(),
-            used_quads: 0,
-            drawn_quads: 0,
             clips: Vec::with_capacity(8),
             geometry: Vec::with_capacity(8),
             ops: Vec::with_capacity(16),
-            ops_shared: std::sync::Arc::from([]),
-            ops_shared_stale: false,
-            segments: Vec::new(),
         };
         buffer.clips.push(CLIP_SENTINEL);
         buffer
     }
 
-    fn reset(&mut self) {
+    fn clear(&mut self) {
         self.instances.clear();
-        self.free.clear();
-        self.used = 0;
-        self.drawn = 0;
         self.runs.clear();
-        self.free_runs.clear();
-        self.used_runs = 0;
-        self.drawn_runs = 0;
         self.quads.clear();
-        self.free_quads.clear();
-        self.used_quads = 0;
-        self.drawn_quads = 0;
         self.clips.clear();
         self.clips.push(CLIP_SENTINEL);
         self.geometry.clear();
         self.ops.clear();
-        self.ops_shared = std::sync::Arc::from([]);
-        self.ops_shared_stale = false;
-        self.segments.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.drawn as usize
+        self.instances.len()
     }
 
     pub(crate) fn run_len(&self) -> usize {
-        self.drawn_runs as usize
+        self.runs.len()
     }
 
     pub(crate) fn quad_len(&self) -> usize {
-        self.drawn_quads as usize
-    }
-
-    fn account_segment(&mut self, previous: u32, current: u32) {
-        debug_assert!(self.drawn >= previous);
-        self.drawn = self.drawn.saturating_sub(previous).saturating_add(current);
-    }
-
-    fn account_glyphs(&mut self, previous: (u32, u32), current: (u32, u32)) {
-        debug_assert!(self.drawn_runs >= previous.0 && self.drawn_quads >= previous.1);
-        self.drawn_runs = self
-            .drawn_runs
-            .saturating_sub(previous.0)
-            .saturating_add(current.0);
-        self.drawn_quads = self
-            .drawn_quads
-            .saturating_sub(previous.1)
-            .saturating_add(current.1);
+        self.quads.len()
     }
 
     pub(crate) fn instance_count(&self) -> u32 {
-        self.used
+        self.instances.len() as u32
     }
 
     #[cfg(all(test, feature = "perf-probe", windows))]
@@ -763,8 +631,6 @@ impl InstanceBuffer {
         let mut buffer = Self::new();
         let len = u32::try_from(instances.len()).unwrap_or(u32::MAX);
         buffer.instances = instances;
-        buffer.used = len;
-        buffer.drawn = len;
         buffer.ops.push(FrameOp::Instances {
             start: 0,
             len,
@@ -772,24 +638,21 @@ impl InstanceBuffer {
             scroll: 0,
             effect: 0,
         });
-        buffer.ops_shared_stale = true;
-        buffer.refresh_ops_shared();
         buffer
     }
 
     pub(crate) fn run_count(&self) -> u32 {
-        self.used_runs
+        self.runs.len() as u32
     }
 
     pub(crate) fn quad_count(&self) -> u32 {
-        self.used_quads
+        self.quads.len() as u32
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.instances)
     }
 
-    #[cfg(test)]
     pub(crate) fn ops(&self) -> &[FrameOp] {
         &self.ops
     }
@@ -800,17 +663,6 @@ impl InstanceBuffer {
 
     pub(crate) fn quads_as_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.quads)
-    }
-
-    pub(crate) fn ops_shared(&self) -> std::sync::Arc<[FrameOp]> {
-        std::sync::Arc::clone(&self.ops_shared)
-    }
-
-    fn refresh_ops_shared(&mut self) {
-        if self.ops_shared_stale {
-            self.ops_shared = std::sync::Arc::from(self.ops.as_slice());
-            self.ops_shared_stale = false;
-        }
     }
 
     #[cfg(test)]
@@ -830,142 +682,6 @@ impl InstanceBuffer {
         out.clear();
         out.extend(self.clips().iter().copied().map(ClipChain::gpu_entry));
     }
-
-    fn allocate(&mut self, len: u32) -> std::ops::Range<u32> {
-        let range = allocate_range(&mut self.free, &mut self.used, len);
-        if self.instances.len() < self.used as usize {
-            self.instances
-                .resize(self.used as usize, bytemuck::Zeroable::zeroed());
-        }
-        range
-    }
-
-    fn allocate_runs(&mut self, len: u32) -> std::ops::Range<u32> {
-        let range = allocate_range(&mut self.free_runs, &mut self.used_runs, len);
-        if self.runs.len() < self.used_runs as usize {
-            self.runs
-                .resize(self.used_runs as usize, bytemuck::Zeroable::zeroed());
-        }
-        range
-    }
-
-    fn allocate_quads(&mut self, len: u32) -> std::ops::Range<u32> {
-        let range = allocate_range(&mut self.free_quads, &mut self.used_quads, len);
-        if self.quads.len() < self.used_quads as usize {
-            self.quads
-                .resize(self.used_quads as usize, bytemuck::Zeroable::zeroed());
-        }
-        range
-    }
-
-    fn release(&mut self, range: std::ops::Range<u32>) {
-        release_range(&mut self.free, range);
-    }
-
-    fn release_runs(&mut self, range: std::ops::Range<u32>) {
-        release_range(&mut self.free_runs, range);
-    }
-
-    fn release_quads(&mut self, range: std::ops::Range<u32>) {
-        release_range(&mut self.free_quads, range);
-    }
-
-    fn write_instances(&mut self, range: std::ops::Range<u32>, source: &[GpuPrimitive]) {
-        debug_assert_eq!(range.len(), source.len());
-        self.instances[range.start as usize..range.end as usize].copy_from_slice(source);
-    }
-
-    fn write_runs(&mut self, range: std::ops::Range<u32>, source: &[GpuGlyphRun]) {
-        debug_assert_eq!(range.len(), source.len());
-        self.runs[range.start as usize..range.end as usize].copy_from_slice(source);
-    }
-
-    fn write_quads(&mut self, range: std::ops::Range<u32>, source: &[GpuGlyphQuad]) {
-        debug_assert_eq!(range.len(), source.len());
-        self.quads[range.start as usize..range.end as usize].copy_from_slice(source);
-    }
-}
-
-fn allocate_range(
-    free: &mut Vec<std::ops::Range<u32>>,
-    used: &mut u32,
-    len: u32,
-) -> std::ops::Range<u32> {
-    if len == 0 {
-        return *used..*used;
-    }
-    for index in 0..free.len() {
-        let range = free[index].clone();
-        if range.end - range.start < len {
-            continue;
-        }
-        let start = range.start;
-        if range.end - start > len {
-            free[index] = start + len..range.end;
-        } else {
-            free.remove(index);
-        }
-        return start..start + len;
-    }
-    let start = *used;
-    *used += len;
-    start..start + len
-}
-
-fn release_range(free: &mut Vec<std::ops::Range<u32>>, range: std::ops::Range<u32>) {
-    if range.is_empty() {
-        return;
-    }
-    let mut index = 0;
-    while index < free.len() && free[index].start < range.start {
-        index += 1;
-    }
-    free.insert(index, range);
-    if index + 1 < free.len() && free[index].end == free[index + 1].start {
-        let next = free.remove(index + 1);
-        free[index].end = next.end;
-    }
-    if index > 0 && free[index - 1].end == free[index].start {
-        let current = free.remove(index);
-        free[index - 1].end = current.end;
-    }
-}
-
-#[inline(never)]
-fn write_glyph_arenas(
-    buffer: &mut InstanceBuffer,
-    segment: &mut ChunkSegment,
-    existed: bool,
-    run_len: u32,
-    quad_len: u32,
-    runs: &[GpuGlyphRun],
-    quads: &[GpuGlyphQuad],
-) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
-    let run_range = if existed && segment.run_len() == run_len {
-        let range = segment.run_range();
-        buffer.write_runs(range.clone(), runs);
-        range
-    } else {
-        if existed {
-            buffer.release_runs(segment.run_range());
-        }
-        let range = buffer.allocate_runs(run_len);
-        buffer.write_runs(range.clone(), runs);
-        range
-    };
-    let quad_range = if existed && segment.quad_len() == quad_len {
-        let range = segment.quad_range();
-        buffer.write_quads(range.clone(), quads);
-        range
-    } else {
-        if existed {
-            buffer.release_quads(segment.quad_range());
-        }
-        let range = buffer.allocate_quads(quad_len);
-        buffer.write_quads(range.clone(), quads);
-        range
-    };
-    (run_range, quad_range)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1200,21 +916,14 @@ const CLIP_SENTINEL: ClipChain = ClipChain {
     approximate: false,
 };
 
-struct ChunkSet<'a> {
-    chunks: &'a [crate::paint::scene::ChunkId],
-    rebuild_ops: bool,
-}
-
 pub(crate) struct InstanceEncoder {
     buffer: InstanceBuffer,
     state: ClipState,
     chains: ahash::HashMap<(u32, u32, [u32; 4], [u32; 4], u32), ClipChainId>,
     colors: crate::paint::color::ResolveCache,
-    scale: Option<DevicePixelRatio>,
     scratch: Vec<GpuPrimitive>,
     scratch_runs: Vec<GpuGlyphRun>,
     scratch_quads: Vec<GpuGlyphQuad>,
-    scratch_parts: SmallVec<[SegmentPart; 2]>,
     translate_pads: SmallVec<[(u32, [i32; 2]); 4]>,
     image_layers: u32,
     palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
@@ -1227,11 +936,9 @@ impl InstanceEncoder {
             state: ClipState::unbounded(),
             chains: ahash::HashMap::default(),
             colors: crate::paint::color::ResolveCache::new(),
-            scale: None,
             scratch: Vec::with_capacity(64),
             scratch_runs: Vec::new(),
             scratch_quads: Vec::new(),
-            scratch_parts: SmallVec::new(),
             translate_pads: SmallVec::new(),
             image_layers: u32::MAX,
             palette: None,
@@ -1262,636 +969,330 @@ impl InstanceEncoder {
         geometry: &dyn GeometryLookup,
     ) -> Result<&InstanceBuffer, EngineError> {
         self.colors.clear();
-        let forced_reset = clip_table_reset_requested();
-        let reset =
-            forced_reset || self.scale != Some(scale) || self.buffer.clips.len() > CLIP_TABLE_LIMIT;
-        if reset {
-            self.buffer.reset();
-            self.chains.clear();
-            self.scale = Some(scale);
-        }
-        let order = source.order();
-        self.encode_scanned(source, order, scale, resolver, geometry)?;
+        self.buffer.clear();
+        self.state = ClipState::unbounded();
+        self.chains.clear();
+        self.encode_scanned(source, scale, resolver, geometry)?;
         #[cfg(debug_assertions)]
-        self.self_check(order);
-        self.buffer.refresh_ops_shared();
+        self_check(&self.buffer);
         Ok(&self.buffer)
     }
 
     fn encode_scanned<S: ChunkSource>(
         &mut self,
         source: &S,
-        order: &[crate::paint::scene::ChunkId],
         scale: DevicePixelRatio,
         resolver: ColorResolver,
         geometry: &dyn GeometryLookup,
     ) -> Result<(), EngineError> {
-        self.encode_chunks(
-            source,
-            ChunkSet {
-                chunks: order,
-                rebuild_ops: true,
-            },
-            scale,
-            resolver,
-            geometry,
-        )?;
-        Ok(())
-    }
-
-    fn encode_chunks<S: ChunkSource>(
-        &mut self,
-        source: &S,
-        set: ChunkSet<'_>,
-        scale: DevicePixelRatio,
-        resolver: ColorResolver,
-        geometry: &dyn GeometryLookup,
-    ) -> Result<bool, EngineError> {
-        let ChunkSet {
-            chunks,
-            rebuild_ops,
-        } = set;
-        let mut ops_stale = false;
-        {
-            let Self {
-                buffer,
-                state,
-                chains,
-                colors,
-                scratch,
-                scratch_runs,
-                scratch_quads,
-                scratch_parts,
-                image_layers,
-                palette,
-                translate_pads,
-                ..
-            } = self;
-            let mut ops = if rebuild_ops {
-                let mut ops = std::mem::take(&mut buffer.ops);
-                ops.clear();
-                ops
-            } else {
-                Vec::new()
+        let Self {
+            buffer,
+            state,
+            chains,
+            colors,
+            scratch,
+            scratch_runs,
+            scratch_quads,
+            translate_pads,
+            image_layers,
+            palette,
+        } = self;
+        let mut group = OpGroup::new();
+        for chunk_id in source.order() {
+            let Some(primitives) = source.chunk_primitives(*chunk_id) else {
+                continue;
             };
-            let mut geometry_ops = if rebuild_ops {
-                let mut geometry = std::mem::take(&mut buffer.geometry);
-                geometry.clear();
-                geometry
-            } else {
-                Vec::new()
-            };
-            let mut group = OpGroup::new();
-            for chunk_id in chunks {
-                let slot = chunk_id.slot() as usize;
-                let previous = buffer.segments.get(slot).and_then(Option::as_ref);
-                let mut previous_len = previous.map_or(0, |segment| segment.len());
-                let mut previous_runs = previous.map_or(0, |segment| segment.run_len());
-                let mut previous_quads = previous.map_or(0, |segment| segment.quad_len());
-                let stale =
-                    previous.is_some_and(|segment| segment.generation != chunk_id.generation());
-                if stale && let Some(old) = buffer.segments[slot].take() {
-                    buffer.release(old.range());
-                    buffer.release_runs(old.run_range());
-                    buffer.release_quads(old.quad_range());
-                    buffer.account_segment(previous_len, 0);
-                    buffer.account_glyphs((previous_runs, previous_quads), (0, 0));
-                    previous_len = 0;
-                    previous_runs = 0;
-                    previous_quads = 0;
-                    ops_stale = true;
-                }
-                let Some((version, primitives)) = source.chunk_state(*chunk_id) else {
-                    continue;
+            let translate = source.chunk_translate(*chunk_id);
+            let chunk_clip = palette
+                .as_deref()
+                .and_then(|palette| palette.chain(source.chunk_chain(*chunk_id)))
+                .map_or(ClipId::NONE, |chain| chain.clip);
+            let geometry_chunk = source.chunk_geometry(*chunk_id);
+            let shift = chunk_translate_shift(palette.as_deref(), translate);
+            let chunk_scale = crate::render::chain::chunk_scale(palette.as_deref(), translate);
+            let pad = translate_pads
+                .iter()
+                .find(|(index, _)| *index == translate)
+                .map(|(_, pad)| *pad);
+            let instance_base = buffer.instances.len() as u32;
+            let run_base = buffer.runs.len() as u32;
+            let quad_base = buffer.quads.len() as u32;
+            scratch.clear();
+            scratch_runs.clear();
+            scratch_quads.clear();
+            {
+                let mut encoder = SegmentEncoder {
+                    instances: scratch,
+                    runs: scratch_runs,
+                    quads: scratch_quads,
+                    clips: &mut buffer.clips,
+                    ops: &mut buffer.ops,
+                    geometry_draws: &mut buffer.geometry,
+                    group: &mut group,
+                    chunk_scroll: source.chunk_scroll(*chunk_id),
+                    shift,
+                    chunk_scale,
+                    pad,
+                    instance_base,
+                    run_base,
+                    quad_base,
+                    chunk_counted: false,
+                    chains,
+                    state,
+                    scale,
+                    resolver,
+                    colors,
+                    geometry,
+                    chunk_scope: geometry_chunk,
+                    run_start: 0,
+                    image_layers: *image_layers,
+                    effect: source.chunk_effect(*chunk_id),
+                    transform_slot: transform_slot(translate),
+                    kinds: 0,
                 };
-                let scroll_slot = source.chunk_scroll(*chunk_id);
-                let translate = source.chunk_translate(*chunk_id);
-                let chunk_effect = source.chunk_effect(*chunk_id);
-                let chunk_chain = source.chunk_chain(*chunk_id);
-                let chunk_bake = source.chunk_bake(*chunk_id);
-                let chunk_clip = palette
-                    .as_deref()
-                    .and_then(|palette| palette.chain(chunk_chain))
-                    .map_or(ClipId::NONE, |chain| chain.clip);
-                let geometry_chunk = source.chunk_geometry(*chunk_id);
-                let reusable = buffer
-                    .segments
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|segment| {
-                        segment.version == version
-                            && segment.scroll == scroll_slot
-                            && segment.translate == translate
-                            && segment.effect == chunk_effect
-                            && segment.clip == chunk_clip
-                            && segment.bake == chunk_bake
-                    });
-                if reusable {
-                    if rebuild_ops
-                        && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                        && segment.generation == chunk_id.generation()
-                    {
-                        append_segment_ops(
-                            &mut ops,
-                            &mut geometry_ops,
-                            &mut group,
-                            segment,
-                            &buffer.runs,
-                            palette.as_deref(),
-                            translate_pads,
-                        );
-                    }
-                    continue;
-                }
-                let previous_ranges =
-                    buffer
-                        .segments
-                        .get(slot)
-                        .and_then(Option::as_ref)
-                        .map(|segment| {
-                            (
-                                segment.range(),
-                                segment.run_range(),
-                                segment.quad_range(),
-                                segment.scroll,
-                                segment.translate,
-                                segment.effect,
-                                segment.clip,
-                                segment.bake,
-                            )
-                        });
-                scratch.clear();
-                scratch_runs.clear();
-                scratch_quads.clear();
-                scratch_parts.clear();
-                {
-                    let mut encoder = SegmentEncoder {
-                        instances: scratch,
-                        runs: scratch_runs,
-                        quads: scratch_quads,
-                        parts: scratch_parts,
-                        clips: &mut buffer.clips,
-                        chains,
-                        state,
-                        scale,
-                        resolver,
-                        colors,
-                        geometry,
-                        chunk_scope: geometry_chunk,
-                        run_start: 0,
-                        image_layers: *image_layers,
-                        effect: chunk_effect,
-                        transform_slot: TRANSFORM_SLOT_NONE,
-                        kinds: 0,
-                    };
-                    encoder.encode_chunk(
-                        primitives,
-                        geometry_chunk,
-                        translate,
-                        chunk_clip,
-                        chunk_bake,
-                        palette.as_deref(),
-                    )?;
-                }
-                if !rebuild_ops {
-                    let parts_unchanged = previous_ranges.is_some()
-                        && buffer
-                            .segments
-                            .get(slot)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|segment| {
-                                segment.effect == chunk_effect
-                                    && segment.translate == translate
-                                    && segment.clip == chunk_clip
-                                    && segment.bake == chunk_bake
-                                    && parts_equal(&segment.parts, scratch_parts)
-                            });
-                    ops_stale |= !parts_unchanged;
-                }
-                let len = scratch.len() as u32;
-                let run_len = scratch_runs.len() as u32;
-                let quad_len = scratch_quads.len() as u32;
-                let previous = buffer.segments.get_mut(slot).and_then(Option::take);
-                let existed = previous.is_some();
-                let mut segment = previous.unwrap_or_else(|| {
-                    Box::new(ChunkSegment {
-                        generation: chunk_id.generation(),
-                        version,
-                        scroll: scroll_slot,
-                        translate,
-                        effect: chunk_effect,
-                        clip: chunk_clip,
-                        bake: chunk_bake,
-                        start: 0,
-                        end: 0,
-                        run_start: 0,
-                        run_end: 0,
-                        quad_start: 0,
-                        quad_end: 0,
-                        parts: SmallVec::new(),
-                    })
-                });
-                let inst_range = if existed && segment.len() == len {
-                    let range = segment.range();
-                    buffer.write_instances(range.clone(), scratch);
-                    range
-                } else {
-                    if existed {
-                        buffer.release(segment.range());
-                    }
-                    let range = buffer.allocate(len);
-                    buffer.write_instances(range.clone(), scratch);
-                    range
-                };
-                let glyphs =
-                    run_len != 0 || quad_len != 0 || previous_runs != 0 || previous_quads != 0;
-                let (run_range, quad_range) = if glyphs {
-                    write_glyph_arenas(
-                        buffer,
-                        &mut segment,
-                        existed,
-                        run_len,
-                        quad_len,
-                        scratch_runs,
-                        scratch_quads,
-                    )
-                } else {
-                    (segment.run_range(), segment.quad_range())
-                };
-                segment.generation = chunk_id.generation();
-                segment.version = version;
-                segment.scroll = scroll_slot;
-                segment.translate = translate;
-                segment.effect = chunk_effect;
-                segment.clip = chunk_clip;
-                segment.bake = chunk_bake;
-                segment.start = inst_range.start;
-                segment.end = inst_range.start + len;
-                segment.run_start = run_range.start;
-                segment.run_end = run_range.start + run_len;
-                segment.quad_start = quad_range.start;
-                segment.quad_end = quad_range.start + quad_len;
-                segment.parts.clear();
-                std::mem::swap(&mut segment.parts, scratch_parts);
-                if buffer.segments.len() <= slot {
-                    buffer.segments.resize_with(slot + 1, || None);
-                }
-                buffer.segments[slot] = Some(segment);
-                buffer.account_segment(previous_len, len);
-                buffer.account_glyphs((previous_runs, previous_quads), (run_len, quad_len));
-                if !rebuild_ops {
-                    ops_stale |= previous_ranges.is_none_or(
-                        |(inst, runs, quads, scroll, prev_translate, effect, clip, bake)| {
-                            inst != inst_range
-                                || runs != run_range
-                                || quads != quad_range
-                                || scroll != scroll_slot
-                                || prev_translate != translate
-                                || effect != chunk_effect
-                                || clip != chunk_clip
-                                || bake != chunk_bake
-                        },
-                    );
-                }
-                if rebuild_ops
-                    && let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                    && segment.generation == chunk_id.generation()
-                {
-                    append_segment_ops(
-                        &mut ops,
-                        &mut geometry_ops,
-                        &mut group,
-                        segment,
-                        &buffer.runs,
-                        palette.as_deref(),
-                        translate_pads,
-                    );
-                }
+                encoder.encode_chunk(
+                    primitives,
+                    geometry_chunk,
+                    translate,
+                    chunk_clip,
+                    source.chunk_bake(*chunk_id),
+                    palette.as_deref(),
+                )?;
             }
-            if rebuild_ops {
-                flush_group(&mut ops, &mut group);
-                buffer.ops = ops;
-                buffer.ops_shared_stale = true;
-                buffer.geometry = geometry_ops;
-            }
+            buffer.instances.extend_from_slice(scratch);
+            buffer.runs.extend_from_slice(scratch_runs);
+            buffer.quads.extend_from_slice(scratch_quads);
         }
-        Ok(ops_stale)
+        flush_group(&mut buffer.ops, &mut group);
+        Ok(())
     }
 
     pub(crate) fn buffer(&self) -> &InstanceBuffer {
         &self.buffer
     }
+}
 
-    #[cfg(debug_assertions)]
-    fn self_check(&self, order: &[crate::paint::scene::ChunkId]) {
-        let buffer = &self.buffer;
-        let mut covered = 0usize;
-        let mut covered_runs = 0usize;
-        let mut covered_quads = 0usize;
-        for op in &buffer.ops {
-            match *op {
-                FrameOp::Instances { start, len, .. } => {
-                    covered += len as usize;
-                    debug_assert!(len > 0, "FrameOp::Instances must not be empty");
-                    debug_assert!(
-                        (start as usize) + (len as usize) <= buffer.instances.len(),
-                        "FrameOp::Instances out of range"
-                    );
-                }
-                FrameOp::GlyphRun {
-                    run,
-                    quad_base,
-                    quads,
-                    ..
-                } => {
-                    debug_assert!(
-                        (run as usize) < buffer.runs.len(),
-                        "FrameOp::GlyphRun run index out of range"
-                    );
-                    let header = buffer.runs[run as usize];
-                    let count = header.meta[GLYPH_RUN_META_QUAD_COUNT_WORD]
-                        & GLYPH_RUN_META_QUAD_COUNT_MASK;
-                    let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
-                    debug_assert!(count > 0, "FrameOp::GlyphRun must carry at least one quad");
-                    debug_assert_eq!(
-                        count, quads,
-                        "FrameOp::GlyphRun quad count must match its run"
-                    );
-                    debug_assert!(
-                        (quad_base as usize) + count as usize <= buffer.quads.len(),
-                        "FrameOp::GlyphRun quad range out of range"
-                    );
-                    debug_assert!(
-                        (clip_index as usize) < buffer.clips.len(),
-                        "FrameOp::GlyphRun clip index out of range"
-                    );
-                    covered_runs += 1;
-                    covered_quads += count as usize;
-                }
-                FrameOp::Geometry {
-                    index,
-                    clip_index,
-                    clip_rect,
-                    ..
-                } => {
-                    debug_assert!(
-                        (index as usize) < buffer.geometry.len(),
-                        "FrameOp::Geometry out of range"
-                    );
-                    debug_assert!(
-                        (clip_index as usize) < buffer.clips.len(),
-                        "FrameOp::Geometry clip out of range"
-                    );
-                    debug_assert!(
-                        clip_rect
-                            .iter()
-                            .all(|bits| f32::from_bits(*bits).is_finite()),
-                        "FrameOp::Geometry clip rect must be finite"
-                    );
-                }
+#[cfg(debug_assertions)]
+fn self_check(buffer: &InstanceBuffer) {
+    let mut covered = 0usize;
+    let mut covered_runs = 0usize;
+    let mut covered_quads = 0usize;
+    for op in &buffer.ops {
+        match *op {
+            FrameOp::Instances { start, len, .. } => {
+                covered += len as usize;
+                debug_assert!(len > 0, "FrameOp::Instances must not be empty");
+                debug_assert!(
+                    (start as usize) + (len as usize) <= buffer.instances.len(),
+                    "FrameOp::Instances out of range"
+                );
+            }
+            FrameOp::GlyphRun {
+                run,
+                quad_base,
+                quads,
+                ..
+            } => {
+                debug_assert!(
+                    (run as usize) < buffer.runs.len(),
+                    "FrameOp::GlyphRun run index out of range"
+                );
+                let header = buffer.runs[run as usize];
+                let count =
+                    header.meta[GLYPH_RUN_META_QUAD_COUNT_WORD] & GLYPH_RUN_META_QUAD_COUNT_MASK;
+                let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
+                debug_assert!(count > 0, "FrameOp::GlyphRun must carry at least one quad");
+                debug_assert_eq!(
+                    count, quads,
+                    "FrameOp::GlyphRun quad count must match its run"
+                );
+                debug_assert!(
+                    (quad_base as usize) + count as usize <= buffer.quads.len(),
+                    "FrameOp::GlyphRun quad range out of range"
+                );
+                debug_assert!(
+                    (clip_index as usize) < buffer.clips.len(),
+                    "FrameOp::GlyphRun clip index out of range"
+                );
+                covered_runs += 1;
+                covered_quads += count as usize;
+            }
+            FrameOp::Geometry {
+                index,
+                clip_index,
+                clip_rect,
+                ..
+            } => {
+                debug_assert!(
+                    (index as usize) < buffer.geometry.len(),
+                    "FrameOp::Geometry out of range"
+                );
+                debug_assert!(
+                    (clip_index as usize) < buffer.clips.len(),
+                    "FrameOp::Geometry clip out of range"
+                );
+                debug_assert!(
+                    clip_rect
+                        .iter()
+                        .all(|bits| f32::from_bits(*bits).is_finite()),
+                    "FrameOp::Geometry clip rect must be finite"
+                );
             }
         }
-        for draw in &buffer.geometry {
+    }
+    debug_assert_eq!(
+        covered,
+        buffer.instances.len(),
+        "FrameOp must cover every instance"
+    );
+    debug_assert_eq!(
+        covered_runs,
+        buffer.runs.len(),
+        "FrameOp must cover every live glyph run exactly once"
+    );
+    debug_assert_eq!(
+        covered_quads,
+        buffer.quads.len(),
+        "FrameOp must cover every live glyph quad exactly once"
+    );
+    for draw in &buffer.geometry {
+        debug_assert!(
+            draw.range.start <= draw.range.end,
+            "geometry draw range must be a half-open interval"
+        );
+        debug_assert!(
+            draw.range.is_empty() || draw.range.end <= draw.snapshot.index_count(),
+            "geometry draw range must stay inside the snapshot index buffer"
+        );
+    }
+    for (index, header) in buffer.runs.iter().enumerate() {
+        debug_assert!(
+            header.color.iter().all(|value| value.is_finite()),
+            "glyph run {index} color must be finite"
+        );
+        debug_assert!(
+            header.clip_rect.iter().all(|value| value.is_finite()),
+            "glyph run {index} clip rect must be finite"
+        );
+        let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
+        let clip_depth =
+            (header.meta[0] >> GLYPH_RUN_META_CLIP_DEPTH_SHIFT) & GLYPH_RUN_META_CLIP_DEPTH_MASK;
+        debug_assert!(
+            (clip_index as usize) < buffer.clips.len(),
+            "glyph run {index} clip index out of range"
+        );
+        let mut depth = 0usize;
+        let mut cursor = clip_index as usize;
+        while cursor != 0 {
+            depth += 1;
             debug_assert!(
-                draw.range.start <= draw.range.end,
-                "geometry draw range must be a half-open interval"
+                depth <= MAX_CLIP_ITEMS as usize,
+                "glyph run {index} clip chain longer than MAX_CLIP_ITEMS"
             );
-            debug_assert!(
-                draw.range.is_empty() || draw.range.end <= draw.snapshot.index_count(),
-                "geometry draw range must stay inside the snapshot index buffer"
-            );
+            cursor = buffer.clips[cursor]
+                .parent
+                .map_or(0, |parent| parent.index());
         }
-        let mut live = 0usize;
-        let mut live_runs = 0usize;
-        let mut live_quads = 0usize;
-        let mut ranges: Vec<std::ops::Range<u32>> = Vec::new();
-        let mut run_ranges: Vec<std::ops::Range<u32>> = Vec::new();
-        let mut quad_ranges: Vec<std::ops::Range<u32>> = Vec::new();
-        for (slot, entry) in buffer.segments.iter().enumerate() {
-            let Some(segment) = entry.as_deref() else {
-                continue;
-            };
-            debug_assert_eq!(
-                segment.end,
-                segment.start + segment.len(),
-                "segment {slot} range mismatch"
-            );
-            debug_assert!(
-                (segment.end as usize) <= buffer.instances.len(),
-                "segment {slot} escapes the instance arena"
-            );
-            debug_assert!(
-                (segment.run_end as usize) <= buffer.runs.len(),
-                "segment {slot} escapes the glyph run arena"
-            );
-            debug_assert!(
-                (segment.quad_end as usize) <= buffer.quads.len(),
-                "segment {slot} escapes the glyph quad arena"
-            );
-            let mut parts_len = 0u32;
-            let mut parts_runs = 0u32;
-            let mut parts_quads = 0u32;
-            for part in &segment.parts {
-                match part {
-                    SegmentPart::Instances { len, .. } => parts_len += *len,
-                    SegmentPart::Glyphs {
-                        run_len, quad_len, ..
-                    } => {
-                        parts_runs += *run_len;
-                        parts_quads += *quad_len;
-                    }
-                    SegmentPart::Geometry(_) => {}
-                }
-            }
-            debug_assert_eq!(
-                parts_len,
-                segment.len(),
-                "segment {slot} parts disagree with its length"
-            );
-            debug_assert_eq!(
-                parts_runs,
-                segment.run_len(),
-                "segment {slot} glyph parts disagree with its run range"
-            );
-            debug_assert_eq!(
-                parts_quads,
-                segment.quad_len(),
-                "segment {slot} glyph parts disagree with its quad range"
-            );
-            if !segment.range().is_empty() {
-                ranges.push(segment.range());
-            }
-            if !segment.run_range().is_empty() {
-                run_ranges.push(segment.run_range());
-            }
-            if !segment.quad_range().is_empty() {
-                quad_ranges.push(segment.quad_range());
-            }
-        }
-        for chunk_id in order {
-            let slot = chunk_id.slot() as usize;
-            if let Some(segment) = buffer.segments.get(slot).and_then(Option::as_deref)
-                && segment.generation == chunk_id.generation()
-            {
-                live += segment.len() as usize;
-                live_runs += segment.run_len() as usize;
-                live_quads += segment.quad_len() as usize;
-            }
-        }
-        debug_assert_eq!(covered, live, "FrameOp must cover every live instance");
         debug_assert_eq!(
-            covered_runs, live_runs,
-            "FrameOp must cover every live glyph run exactly once"
+            depth, clip_depth as usize,
+            "glyph run {index} clip depth must match the chain length"
         );
         debug_assert_eq!(
-            covered_quads, live_quads,
-            "FrameOp must cover every live glyph quad exactly once"
+            header.meta[0] >> GLYPH_RUN_META_FLAGS_SHIFT,
+            0,
+            "glyph run {index} meta flags are reserved and must stay 0"
         );
-        for ranges in [&mut ranges, &mut run_ranges, &mut quad_ranges] {
-            ranges.sort_unstable_by_key(|range| range.start);
-            for pair in ranges.windows(2) {
-                debug_assert!(
-                    pair[0].end <= pair[1].start,
-                    "arena segments must not overlap"
-                );
+        debug_assert_eq!(
+            header.meta[GLYPH_RUN_META_QUAD_COUNT_WORD] & !GLYPH_RUN_META_QUAD_COUNT_MASK,
+            0,
+            "glyph run {index} quad count must fit its 16-bit field"
+        );
+    }
+    for (index, quad) in buffer.quads.iter().enumerate() {
+        debug_assert!(
+            quad.x.is_finite() && quad.y.is_finite(),
+            "glyph quad {index} origin must be finite"
+        );
+        debug_assert!(
+            ((quad.wh_page_flags >> GLYPH_QUAD_PAGE_SHIFT) & GLYPH_QUAD_COMPONENT_MASK)
+                < crate::paint::atlas::MAX_GLYPH_PAGES as u32,
+            "glyph quad {index} page out of range"
+        );
+        debug_assert_eq!(
+            (quad.wh_page_flags >> GLYPH_QUAD_FLAGS_SHIFT) & !GLYPH_QUAD_FLAG_COLOR,
+            0,
+            "glyph quad {index} flags must only use known bits"
+        );
+    }
+    for (index, chain) in buffer.clips.iter().enumerate() {
+        debug_assert!(
+            chain.rect.iter().all(|value| value.is_finite()),
+            "clip rect must be finite"
+        );
+        debug_assert!(
+            chain.corner_radius.iter().all(|value| value.is_finite()),
+            "clip corner radius must be finite"
+        );
+        if let Some(parent) = chain.parent {
+            debug_assert!(
+                parent.index() < index,
+                "clip chain parent must precede its child"
+            );
+        }
+        let entry = chain.gpu_entry();
+        let rect_kind = chain.corner_radius.iter().all(|radius| *radius == 0.0);
+        let expected = if rect_kind {
+            CLIP_KIND_RECT as u32
+        } else {
+            CLIP_KIND_ROUNDED as u32
+        };
+        debug_assert_eq!(
+            entry.meta[1], expected,
+            "GpuClipEntry.meta.y 必须与覆盖率语义一致（1 = 矩形 scissor、2 = 圆角 AA）"
+        );
+        debug_assert_eq!(
+            entry.meta[2] & !CLIP_FLAG_ROUNDED_APPROXIMATE,
+            0,
+            "ClipEntry.meta.z 只使用 rounded_approximate 位"
+        );
+        debug_assert_eq!(entry.meta[3], 0, "ClipEntry.meta.w 保留恒 0");
+    }
+    for primitive in &buffer.instances {
+        let clip_index = primitive.params1[0] as usize;
+        debug_assert!(
+            clip_index < buffer.clips.len(),
+            "instance clip index out of range"
+        );
+        debug_assert_eq!(
+            primitive.params1[2].fract(),
+            0.0,
+            "kind | atlas_page 必须是整数值"
+        );
+        debug_assert!(
+            encoded_kind(primitive.params1[2]) <= KIND_COLOR_GLYPH as u32,
+            "instance kind out of range"
+        );
+        let mut depth = 0usize;
+        let mut rects = 0usize;
+        let mut cursor = clip_index;
+        while cursor != 0 {
+            depth += 1;
+            debug_assert!(
+                depth <= MAX_CLIP_ITEMS as usize,
+                "clip chain longer than MAX_CLIP_ITEMS"
+            );
+            let entry = buffer.clips[cursor];
+            if entry.kind == ClipKind::Rect {
+                rects += 1;
+                debug_assert_eq!(entry.parent, None, "矩形项必须是链根");
             }
+            cursor = entry.parent.map_or(0, |parent| parent.index());
         }
-        for (index, header) in buffer.runs.iter().enumerate() {
-            debug_assert!(
-                header.color.iter().all(|value| value.is_finite()),
-                "glyph run {index} color must be finite"
-            );
-            debug_assert!(
-                header.clip_rect.iter().all(|value| value.is_finite()),
-                "glyph run {index} clip rect must be finite"
-            );
-            let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
-            let clip_depth = (header.meta[0] >> GLYPH_RUN_META_CLIP_DEPTH_SHIFT)
-                & GLYPH_RUN_META_CLIP_DEPTH_MASK;
-            debug_assert!(
-                (clip_index as usize) < buffer.clips.len(),
-                "glyph run {index} clip index out of range"
-            );
-            let mut depth = 0usize;
-            let mut cursor = clip_index as usize;
-            while cursor != 0 {
-                depth += 1;
-                debug_assert!(
-                    depth <= MAX_CLIP_ITEMS as usize,
-                    "glyph run {index} clip chain longer than MAX_CLIP_ITEMS"
-                );
-                cursor = buffer.clips[cursor]
-                    .parent
-                    .map_or(0, |parent| parent.index());
-            }
-            debug_assert_eq!(
-                depth, clip_depth as usize,
-                "glyph run {index} clip depth must match the chain length"
-            );
-            debug_assert_eq!(
-                header.meta[0] >> GLYPH_RUN_META_FLAGS_SHIFT,
-                0,
-                "glyph run {index} meta flags are reserved and must stay 0"
-            );
-            debug_assert_eq!(
-                header.meta[GLYPH_RUN_META_QUAD_COUNT_WORD] & !GLYPH_RUN_META_QUAD_COUNT_MASK,
-                0,
-                "glyph run {index} quad count must fit its 16-bit field"
-            );
-        }
-        for (index, quad) in buffer.quads.iter().enumerate() {
-            debug_assert!(
-                quad.x.is_finite() && quad.y.is_finite(),
-                "glyph quad {index} origin must be finite"
-            );
-            debug_assert!(
-                ((quad.wh_page_flags >> GLYPH_QUAD_PAGE_SHIFT) & GLYPH_QUAD_COMPONENT_MASK)
-                    < crate::paint::atlas::MAX_GLYPH_PAGES as u32,
-                "glyph quad {index} page out of range"
-            );
-            debug_assert_eq!(
-                (quad.wh_page_flags >> GLYPH_QUAD_FLAGS_SHIFT) & !GLYPH_QUAD_FLAG_COLOR,
-                0,
-                "glyph quad {index} flags must only use known bits"
-            );
-        }
-        for (index, chain) in buffer.clips.iter().enumerate() {
-            debug_assert!(
-                chain.rect.iter().all(|value| value.is_finite()),
-                "clip rect must be finite"
-            );
-            debug_assert!(
-                chain.corner_radius.iter().all(|value| value.is_finite()),
-                "clip corner radius must be finite"
-            );
-            if let Some(parent) = chain.parent {
-                debug_assert!(
-                    parent.index() < index,
-                    "clip chain parent must precede its child"
-                );
-            }
-            let entry = chain.gpu_entry();
-            let rect_kind = chain.corner_radius.iter().all(|radius| *radius == 0.0);
-            let expected = if rect_kind {
-                CLIP_KIND_RECT as u32
-            } else {
-                CLIP_KIND_ROUNDED as u32
-            };
-            debug_assert_eq!(
-                entry.meta[1], expected,
-                "GpuClipEntry.meta.y 必须与覆盖率语义一致（1 = 矩形 scissor、2 = 圆角 AA）"
-            );
-            debug_assert_eq!(
-                entry.meta[2] & !CLIP_FLAG_ROUNDED_APPROXIMATE,
-                0,
-                "ClipEntry.meta.z 只使用 rounded_approximate 位"
-            );
-            debug_assert_eq!(entry.meta[3], 0, "ClipEntry.meta.w 保留恒 0");
-        }
-        for segment in buffer.segments.iter().flatten() {
-            let slot = transform_slot(segment.translate);
-            for primitive in &buffer.instances[segment.start as usize..segment.end as usize] {
-                let clip_index = primitive.params1[0] as usize;
-                debug_assert!(
-                    clip_index < buffer.clips.len(),
-                    "instance clip index out of range"
-                );
-                debug_assert_eq!(
-                    primitive.params1[1], slot,
-                    "instance transform slot must match its chunk translate"
-                );
-                debug_assert_eq!(
-                    primitive.params1[2].fract(),
-                    0.0,
-                    "kind | atlas_page 必须是整数值"
-                );
-                debug_assert!(
-                    encoded_kind(primitive.params1[2]) <= KIND_COLOR_GLYPH as u32,
-                    "instance kind out of range"
-                );
-                let mut depth = 0usize;
-                let mut rects = 0usize;
-                let mut cursor = clip_index;
-                while cursor != 0 {
-                    depth += 1;
-                    debug_assert!(
-                        depth <= MAX_CLIP_ITEMS as usize,
-                        "clip chain longer than MAX_CLIP_ITEMS"
-                    );
-                    let entry = buffer.clips[cursor];
-                    if entry.kind == ClipKind::Rect {
-                        rects += 1;
-                        debug_assert_eq!(entry.parent, None, "矩形项必须是链根");
-                    }
-                    cursor = entry.parent.map_or(0, |parent| parent.index());
-                }
-                debug_assert!(rects <= 1, "链上至多一条矩形 clip 项");
-                debug_assert_eq!(
-                    depth, primitive.params1[3] as usize,
-                    "instance clip_depth must match the chain length"
-                );
-            }
-        }
+        debug_assert!(rects <= 1, "链上至多一条矩形 clip 项");
+        debug_assert_eq!(
+            depth, primitive.params1[3] as usize,
+            "instance clip_depth must match the chain length"
+        );
     }
 }
 
@@ -1921,7 +1322,10 @@ impl OpGroup {
     }
 }
 
-fn segment_translate(palette: Option<&crate::render::chain::Palettes>, translate: u32) -> [i32; 2] {
+fn chunk_translate_shift(
+    palette: Option<&crate::render::chain::Palettes>,
+    translate: u32,
+) -> [i32; 2] {
     let [x, y] = crate::render::chain::chunk_translate(palette, translate);
     [x as i32, y as i32]
 }
@@ -1936,169 +1340,6 @@ fn map_bounds(bounds: DeviceRect, scale: crate::math::Vec2, shift: [i32; 2]) -> 
         dp((bounds.x1.value() as f32 * scale.x).ceil() as i32 + shift[0]),
         dp((bounds.y1.value() as f32 * scale.y).ceil() as i32 + shift[1]),
     )
-}
-
-fn append_segment_ops(
-    ops: &mut Vec<FrameOp>,
-    geometry: &mut Vec<GeometryDrawGpu>,
-    group: &mut OpGroup,
-    segment: &ChunkSegment,
-    runs: &[GpuGlyphRun],
-    palette: Option<&crate::render::chain::Palettes>,
-    pads: &[(u32, [i32; 2])],
-) {
-    let mut cursor = segment.start;
-    let mut chunk_counted = false;
-    let shift = segment_translate(palette, segment.translate);
-    let scale = crate::render::chain::chunk_scale(palette, segment.translate);
-    let pad = pads
-        .iter()
-        .find(|(index, _)| *index == segment.translate)
-        .map(|(_, pad)| *pad);
-    for part in &segment.parts {
-        match part {
-            SegmentPart::Instances {
-                len,
-                bounds,
-                effect,
-                kinds,
-            } => {
-                if *len == 0 {
-                    continue;
-                }
-                let contiguous = group.active
-                    && group.start + group.len == cursor
-                    && group.members < MAX_SEGMENTS_PER_OP
-                    && group.scroll == segment.scroll
-                    && group.effect == *effect
-                    && group.kinds == *kinds;
-                if group.active && !contiguous {
-                    flush_group(ops, group);
-                }
-                if !group.active {
-                    *group = OpGroup {
-                        active: true,
-                        start: cursor,
-                        scroll: segment.scroll,
-                        effect: *effect,
-                        kinds: *kinds,
-                        ..OpGroup::new()
-                    };
-                }
-                if !chunk_counted {
-                    group.members += 1;
-                    chunk_counted = true;
-                }
-                group.len += *len;
-                let mut mapped = map_bounds(*bounds, scale, shift);
-                if let Some(pad) = pad
-                    && (pad[0] > 0 || pad[1] > 0)
-                {
-                    mapped = DeviceRect::from_edges(
-                        mapped.x0 - dp(pad[0]),
-                        mapped.y0 - dp(pad[1]),
-                        mapped.x1 + dp(pad[0]),
-                        mapped.y1 + dp(pad[1]),
-                    );
-                }
-                group.bounds = group.bounds.union(mapped);
-                cursor += *len;
-            }
-            SegmentPart::Glyphs {
-                run_offset,
-                run_len,
-                quad_offset,
-                bounds,
-                effect,
-                ..
-            } => {
-                flush_group(ops, group);
-                let run_base = segment.run_start + run_offset;
-                let mut quad = segment.quad_start + quad_offset;
-                let shifted = map_bounds(*bounds, scale, shift);
-                for index in 0..*run_len {
-                    let run = run_base + index;
-                    let count = runs[run as usize].meta[GLYPH_RUN_META_QUAD_COUNT_WORD]
-                        & GLYPH_RUN_META_QUAD_COUNT_MASK;
-                    ops.push(FrameOp::GlyphRun {
-                        run,
-                        quad_base: quad,
-                        quads: count,
-                        bounds: shifted,
-                        scroll: segment.scroll,
-                        effect: *effect,
-                    });
-                    quad += count;
-                }
-            }
-            SegmentPart::Geometry(part) => {
-                flush_group(ops, group);
-                let index = geometry.len() as u32;
-                geometry.push(part.draw.clone());
-                ops.push(FrameOp::Geometry {
-                    index,
-                    clip_index: part.clip_index,
-                    clip_rect: part.clip_rect,
-                    bounds: map_bounds(part.bounds, scale, shift),
-                    effect: segment.effect,
-                });
-            }
-        }
-    }
-}
-
-fn parts_equal(previous: &[SegmentPart], current: &[SegmentPart]) -> bool {
-    previous.len() == current.len()
-        && previous
-            .iter()
-            .zip(current)
-            .all(|(old, new)| match (old, new) {
-                (
-                    SegmentPart::Instances {
-                        len: old_len,
-                        bounds: old_bounds,
-                        effect: old_effect,
-                        kinds: old_kinds,
-                    },
-                    SegmentPart::Instances {
-                        len: new_len,
-                        bounds: new_bounds,
-                        effect: new_effect,
-                        kinds: new_kinds,
-                    },
-                ) => {
-                    old_len == new_len
-                        && old_bounds == new_bounds
-                        && old_effect == new_effect
-                        && old_kinds == new_kinds
-                }
-                (
-                    SegmentPart::Glyphs {
-                        run_offset: old_run_offset,
-                        run_len: old_run_len,
-                        quad_offset: old_quad_offset,
-                        quad_len: old_quad_len,
-                        bounds: old_bounds,
-                        effect: old_effect,
-                    },
-                    SegmentPart::Glyphs {
-                        run_offset: new_run_offset,
-                        run_len: new_run_len,
-                        quad_offset: new_quad_offset,
-                        quad_len: new_quad_len,
-                        bounds: new_bounds,
-                        effect: new_effect,
-                    },
-                ) => {
-                    old_run_offset == new_run_offset
-                        && old_run_len == new_run_len
-                        && old_quad_offset == new_quad_offset
-                        && old_quad_len == new_quad_len
-                        && old_bounds == new_bounds
-                        && old_effect == new_effect
-                }
-                _ => false,
-            })
 }
 
 fn flush_group(ops: &mut Vec<FrameOp>, group: &mut OpGroup) {
@@ -2120,8 +1361,18 @@ struct SegmentEncoder<'a> {
     instances: &'a mut Vec<GpuPrimitive>,
     runs: &'a mut Vec<GpuGlyphRun>,
     quads: &'a mut Vec<GpuGlyphQuad>,
-    parts: &'a mut SmallVec<[SegmentPart; 2]>,
     clips: &'a mut Vec<ClipChain>,
+    ops: &'a mut Vec<FrameOp>,
+    geometry_draws: &'a mut Vec<GeometryDrawGpu>,
+    group: &'a mut OpGroup,
+    chunk_scroll: u32,
+    shift: [i32; 2],
+    chunk_scale: crate::math::Vec2,
+    pad: Option<[i32; 2]>,
+    instance_base: u32,
+    run_base: u32,
+    quad_base: u32,
+    chunk_counted: bool,
     state: &'a mut ClipState,
     chains: &'a mut ahash::HashMap<(u32, u32, [u32; 4], [u32; 4], u32), ClipChainId>,
     scale: DevicePixelRatio,
@@ -2418,15 +1669,51 @@ impl SegmentEncoder<'_> {
         let len = self.instances.len() - self.run_start;
         if len > 0 {
             let bounds = run_bounds(&self.instances[self.run_start..]);
-            self.parts.push(SegmentPart::Instances {
-                len: len as u32,
-                bounds,
-                effect: self.effect,
-                kinds: self.kinds,
-            });
+            let cursor = self.instance_base + self.run_start as u32;
+            self.note_instances(cursor, len as u32, bounds);
             self.run_start = self.instances.len();
             self.kinds = 0;
         }
+    }
+
+    fn note_instances(&mut self, cursor: u32, len: u32, bounds: DeviceRect) {
+        let kinds = self.kinds;
+        let contiguous = self.group.active
+            && self.group.start + self.group.len == cursor
+            && self.group.members < MAX_CHUNKS_PER_OP
+            && self.group.scroll == self.chunk_scroll
+            && self.group.effect == self.effect
+            && self.group.kinds == kinds;
+        if self.group.active && !contiguous {
+            flush_group(self.ops, self.group);
+        }
+        if !self.group.active {
+            *self.group = OpGroup {
+                active: true,
+                start: cursor,
+                scroll: self.chunk_scroll,
+                effect: self.effect,
+                kinds,
+                ..OpGroup::new()
+            };
+        }
+        if !self.chunk_counted {
+            self.group.members += 1;
+            self.chunk_counted = true;
+        }
+        self.group.len += len;
+        let mut mapped = map_bounds(bounds, self.chunk_scale, self.shift);
+        if let Some(pad) = self.pad
+            && (pad[0] > 0 || pad[1] > 0)
+        {
+            mapped = DeviceRect::from_edges(
+                mapped.x0 - dp(pad[0]),
+                mapped.y0 - dp(pad[1]),
+                mapped.x1 + dp(pad[0]),
+                mapped.y1 + dp(pad[1]),
+            );
+        }
+        self.group.bounds = self.group.bounds.union(mapped);
     }
 
     fn geometry_snapshot(
@@ -2450,27 +1737,6 @@ impl SegmentEncoder<'_> {
         let clip_index = self.clip_index() as u32;
         let clip_rect = clip_aabb.map(f32::to_bits);
         let scope = self.chunk_scope.filter(|(scoped, _)| *scoped == id);
-        let mut emitted = 0usize;
-        let mut push_part = |emitted: &mut usize,
-                             clipped: std::ops::Range<u32>,
-                             bounds: LogicalRect,
-                             snapshot: std::sync::Arc<_>| {
-            let visible = visible_aabb(transformed_aabb(transform, bounds), self.scale, clip_aabb);
-            self.parts
-                .push(SegmentPart::Geometry(Box::new(SegmentGeometry {
-                    draw: GeometryDrawGpu {
-                        id,
-                        range: clipped,
-                        transform,
-                        color,
-                        snapshot,
-                    },
-                    clip_index,
-                    clip_rect,
-                    bounds: bounds_of_aabb(visible),
-                })));
-            *emitted += 1;
-        };
         match (&registered, scope) {
             (Some(snapshot), Some((_, chunk))) => {
                 if let Some(meta) = snapshot.chunk(chunk)
@@ -2486,11 +1752,17 @@ impl SegmentEncoder<'_> {
                         (None, false) => meta.bounds,
                         (None, true) => snapshot.bounds(),
                     };
-                    push_part(
-                        &mut emitted,
-                        clipped,
+                    self.emit_geometry_draw(
+                        GeometryDrawGpu {
+                            id,
+                            range: clipped,
+                            transform,
+                            color,
+                            snapshot: std::sync::Arc::clone(snapshot),
+                        },
                         local,
-                        std::sync::Arc::clone(snapshot),
+                        clip_index,
+                        clip_rect,
                     );
                 }
             }
@@ -2509,17 +1781,28 @@ impl SegmentEncoder<'_> {
                         (None, false) => meta.bounds,
                         (None, true) => snapshot.bounds(),
                     };
-                    push_part(
-                        &mut emitted,
-                        clipped,
+                    self.emit_geometry_draw(
+                        GeometryDrawGpu {
+                            id,
+                            range: clipped,
+                            transform,
+                            color,
+                            snapshot: std::sync::Arc::clone(snapshot),
+                        },
                         local,
-                        std::sync::Arc::clone(snapshot),
+                        clip_index,
+                        clip_rect,
                     );
                 }
             }
-            (None, _) => push_part(
-                &mut emitted,
-                0..0,
+            (None, _) => self.emit_geometry_draw(
+                GeometryDrawGpu {
+                    id,
+                    range: 0..0,
+                    transform,
+                    color,
+                    snapshot: crate::paint::geometry_store::missing_snapshot(),
+                },
                 op_bounds.unwrap_or_else(|| {
                     LogicalRect::new(
                         px(clip_aabb[0]),
@@ -2528,9 +1811,34 @@ impl SegmentEncoder<'_> {
                         px((clip_aabb[3] - clip_aabb[1]).max(0.0)),
                     )
                 }),
-                crate::paint::geometry_store::missing_snapshot(),
+                clip_index,
+                clip_rect,
             ),
         }
+    }
+
+    fn emit_geometry_draw(
+        &mut self,
+        draw: GeometryDrawGpu,
+        bounds: LogicalRect,
+        clip_index: u32,
+        clip_rect: [u32; 4],
+    ) {
+        let visible = visible_aabb(
+            transformed_aabb(draw.transform, bounds),
+            self.scale,
+            self.clip_aabb(),
+        );
+        let index = self.geometry_draws.len() as u32;
+        self.geometry_draws.push(draw);
+        flush_group(self.ops, self.group);
+        self.ops.push(FrameOp::Geometry {
+            index,
+            clip_index,
+            clip_rect,
+            bounds: map_bounds(bounds_of_aabb(visible), self.chunk_scale, self.shift),
+            effect: self.effect,
+        });
     }
 
     fn emit_quad(&mut self, quad: &crate::paint::primitive::Quad, offset: LogicalPoint) {
@@ -2798,12 +2106,13 @@ impl SegmentEncoder<'_> {
                 count,
             ],
         });
-        self.parts.push(SegmentPart::Glyphs {
-            run_offset: run_index,
-            run_len: 1,
-            quad_offset: quad_base,
-            quad_len: count,
-            bounds,
+        flush_group(self.ops, self.group);
+        self.ops.push(FrameOp::GlyphRun {
+            run: self.run_base + run_index,
+            quad_base: self.quad_base + quad_base,
+            quads: count,
+            bounds: map_bounds(bounds, self.chunk_scale, self.shift),
+            scroll: self.chunk_scroll,
             effect: self.effect,
         });
     }
@@ -5015,7 +4324,6 @@ mod tests {
         );
 
         assert!(scene.set_chunk_effect(second, 7));
-        assert!(scene.bump_version(second));
         let split = encode(&scene);
         assert_eq!(split.ops.len(), 2, "effect 变化必须切断 op 合并");
         assert_eq!(
@@ -5245,7 +4553,7 @@ mod tests {
             "10k 个位置各异的 Quad 节点 draw calls 必须 ≤200（实际 {draws}）"
         );
         assert!(
-            draws >= (NODES as u32).div_ceil(super::MAX_SEGMENTS_PER_OP),
+            draws >= (NODES as u32).div_ceil(super::MAX_CHUNKS_PER_OP),
             "draw 数不得少于合并上限允许的下界"
         );
         assert_eq!(
@@ -5270,7 +4578,7 @@ mod tests {
             .collect();
         assert_eq!(
             instances_ops.len(),
-            200usize.div_ceil(super::MAX_SEGMENTS_PER_OP as usize),
+            200usize.div_ceil(super::MAX_CHUNKS_PER_OP as usize),
             "连续 chunk 必须合并成 op（不是一条 chunk 一条 op）"
         );
         let first = instances_ops[0];

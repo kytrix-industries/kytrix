@@ -98,7 +98,6 @@ pub(super) fn prime_detached(
             persist: &renderer.persist,
             upload: &mut renderer.upload,
             geometry_upload: &mut renderer.geometry_upload,
-            mirror: &mut renderer.mirror,
             geometry: &mut renderer.geometry,
             layer_targets: &mut renderer.layer_targets,
             timer: None,
@@ -257,7 +256,6 @@ fn record_and_submit(
             persist: &renderer.persist,
             upload: &mut renderer.upload,
             geometry_upload: &mut renderer.geometry_upload,
-            mirror: &mut renderer.mirror,
             geometry: &mut renderer.geometry,
             layer_targets: &mut renderer.layer_targets,
             timer: renderer.timer.as_ref(),
@@ -302,7 +300,6 @@ pub(super) fn record(
         InstanceUpload::default()
     } else {
         let written = recorder.upload.write(
-            recorder.mirror,
             recorder.shared,
             recorder.stream,
             slot.signal_value,
@@ -410,12 +407,12 @@ pub(super) fn record(
     let instance_bytes: &[u8] = if recorder.prime {
         &[]
     } else {
-        recorder.mirror.instances().bytes()
+        payload.instance_bytes()
     };
     let run_bytes: &[u8] = if recorder.prime {
         &[]
     } else {
-        recorder.mirror.runs().bytes()
+        payload.run_bytes()
     };
     let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]

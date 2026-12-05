@@ -525,10 +525,13 @@ fn chunk_state(
     app: &App,
     window: WindowId,
     node: NodeId,
-) -> Option<(crate::paint::scene::ChunkId, u32)> {
+) -> Option<(
+    crate::paint::scene::ChunkId,
+    std::sync::Arc<[crate::paint::primitive::Primitive]>,
+)> {
     let target = app.window(window).expect("window");
     let chunk = target.tree().chunk_of(node)?;
-    let version = target.scene().chunk_state(chunk)?.0;
+    let version = target.scene().chunk_payload(chunk)?;
     Some((chunk, version))
 }
 
@@ -578,14 +581,20 @@ fn a_position_only_move_updates_the_transform_palette_instead_of_re_emitting() {
         .expect("record")
         .stats;
     assert_eq!(first.painted_chunks, 64, "首帧必须发射 64 条 chunk");
-    let before: Vec<Option<(crate::paint::scene::ChunkId, u32)>> = nodes
+    let before: Vec<
+        Option<(
+            crate::paint::scene::ChunkId,
+            std::sync::Arc<[crate::paint::primitive::Primitive]>,
+        )>,
+    > = nodes
         .iter()
         .map(|node| chunk_state(&app, window, *node))
         .collect();
     let translates_before: Vec<Option<crate::math::LogicalPoint>> = before
         .iter()
         .map(|state| {
-            let (chunk, _) = state.expect("chunk");
+            let (chunk, _) = state.as_ref().expect("chunk");
+            let chunk = *chunk;
             let target = app.window(window).expect("window");
             let index = target.scene().chunk_translate(chunk);
             target.tree().chains().translate_at(index)
@@ -619,7 +628,7 @@ fn a_position_only_move_updates_the_transform_palette_instead_of_re_emitting() {
     for (position, node) in nodes.iter().copied().enumerate() {
         let after = chunk_state(&app, window, node).expect("chunk");
         assert_eq!(
-            before[position].expect("chunk").1,
+            before[position].as_ref().expect("chunk").1,
             after.1,
             "chunk 内容版本不得前进"
         );

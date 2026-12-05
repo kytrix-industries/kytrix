@@ -387,14 +387,17 @@ mod tests {
             .expect("注册几何")
     }
 
-    fn chunk_versions(app: &TestApp, node: crate::node::id::NodeId) -> Vec<u32> {
+    fn chunk_versions(
+        app: &TestApp,
+        node: crate::node::id::NodeId,
+    ) -> Vec<Option<std::sync::Arc<[crate::paint::primitive::Primitive]>>> {
         let window = app.window_id();
         let window_state = app.app().window(window).expect("窗口存在");
         let tree = window_state.tree();
         (0..tree.chunk_count(node))
             .map(|chunk| {
                 let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
-                window_state.scene().chunk_state(chunk).expect("chunk").0
+                window_state.scene().chunk_payload(chunk)
             })
             .collect()
     }
@@ -451,15 +454,20 @@ mod tests {
             .update_geometry_vertices(id, 0..12, &vertex(100.0, 100.0))
             .expect("顶点 range 更新");
         assert!(!update.damaged.is_empty(), "受影响块必须给出 damage 范围");
-        let (damage, damage_full) = {
+        let (damage, damage_full, painted_chunks) = {
             let record = app.drain().expect("更新帧");
-            (record.damage.clone(), record.damage_full)
+            (
+                record.damage.clone(),
+                record.damage_full,
+                record.stats.painted_chunks,
+            )
         };
 
         let after = chunk_versions(&app, node);
-        assert!(
-            after[0] > before[0],
-            "块 0 的 chunk 必须重建：before={before:?} after={after:?}"
+        assert_eq!(painted_chunks, 1, "只有受影响块重画（块 0）");
+        assert_eq!(
+            after[0], before[0],
+            "几何内容变化不改 chunk 图元载荷（重建由 painted_chunks 断言）"
         );
         assert_eq!(after[1], before[1], "块 1 的 chunk 不得被触碰");
         assert!(!damage_full, "damage 不得退化为整帧");
@@ -494,7 +502,7 @@ mod tests {
         let after = chunk_versions(&app, node);
         assert_eq!(after[0], before[0], "前面块 chunk 不得重建（追加只动尾块）");
         assert!(
-            after[1] > before[1],
+            after[1] != before[1],
             "尾块 chunk 必须重建：before={before:?} after={after:?}"
         );
         assert_eq!(order_after, order_before, "尾块增长不改变 Scene 绘制序成员");

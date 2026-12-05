@@ -267,7 +267,7 @@ gl_Position = vec4(to_ndc(apply_transform(world_px, primitive_transform(p)) + ro
    `to_ndc` 之前同样加一次 `frame.params.yz`，但 `world_px`（片元 `clip_mask` 的判定坐标）保持
    烘焙空间不变，所以层 pass 用 `view.offset` 把内容重基到层 target 时裁剪语义不受影响；
 2. **一条 op 只有一个偏移**：`FrameOp::Instances.scroll` 相同的相邻 lane 段才允许合并
-   （`append_segment_ops` 在槽位变化时切断合并），否则一个 draw call 会把两组偏移加到同一批顶点；
+   （合并会随滚动槽位变化而切断），否则一个 draw call 会把两组偏移加到同一批顶点；
 3. **hardware scissor 不参与**：`damage` 的 scissor 是屏幕空间的脏矩形（不是 op 的 clip），
    平移顶点后它仍然正确；滚动帧的 damage 取滚动容器的视口（`scroll_damage`）。
 
@@ -292,11 +292,11 @@ frame.params.yz = scroll_offset(op.scroll) + view.offset        // 物理像素
 2. **clip 留在 chunk 局部空间**：外提后 chunk 内的 `Clip` 矩形随图元一起减掉同一个节点原点，
    片元侧 `clip_mask` 的判定坐标（`quad_world_px`）不参与本通道 ⇒ 裁剪语义不变；
 3. **合并规则**：`FrameOp::Instances` 在相邻段 `scroll`、`effect` **与实例 kind 集合（`kind_bit` 掩码）**
-   都相同时合并（`append_segment_ops`）；槽位（节点平移）**不是**合并条件——它逐实例存在 `params1.y`
+   都相同时合并；槽位（节点平移）**不是**合并条件——它逐实例存在 `params1.y`
    里，所以一条 draw 只有一个 `frame.params.yz`（滚动）但可以有很多节点平移。kind 集合相同保证
    `QuadPath::select` 的 PSO 变体选择与拆分前一致（纯 Quad 段仍可进 solid/rounded/shadow 变体，
    不因混入图集图元而整段退化成 uber）。op 的 `bounds` 是**设备空间**（逐 chunk 局部包围盒 +
-   该 chunk 的调色板平移的并集），因此平移变化时 op 包围盒必须重建（只重建 op，不重编码实例）；
+   该 chunk 的调色板平移的并集），因此平移/滚动变化时 op 包围盒必须逐帧重建；
 4. **像素等价**：调色板平移在录制期按整物理像素取整（`round`），节点局部尺寸 × dpr 为整数时
    与旧「逐图元 `round((local + origin) × dpr)`」逐字节一致（golden 15 份零 diff）；
    局部尺寸 × dpr 为分数时偏差 ≤1 物理像素（AA 边），见 P6b④ 的逐块解释。

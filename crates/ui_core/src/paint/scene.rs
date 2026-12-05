@@ -59,6 +59,7 @@ impl ChunkId {
         self.index
     }
 
+    #[cfg(test)]
     pub(crate) const fn generation(self) -> u32 {
         self.generation
     }
@@ -152,7 +153,6 @@ pub struct Chunk {
     pub payload: Arc<[Primitive]>,
     pub batch: BatchKey,
     pub chain: ChainId,
-    pub version: u32,
     pub generation: u32,
     pub structure_epoch: u32,
     pub glyph_atlas_epoch: u32,
@@ -173,7 +173,6 @@ impl Default for Chunk {
             payload: Arc::from([]),
             batch: BatchKey::default(),
             chain: ChainId::NONE,
-            version: 0,
             generation: 0,
             structure_epoch: 0,
             glyph_atlas_epoch: 0,
@@ -194,7 +193,7 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<ChunkId>() == 8);
     assert!(size_of::<RenderSlot>() == 48);
-    assert!(size_of::<Chunk>() == 120);
+    assert!(size_of::<Chunk>() == 112);
 };
 
 #[derive(Debug)]
@@ -284,7 +283,6 @@ impl ChunkStore {
         self.slots[index] = Chunk {
             payload,
             generation,
-            version: 1,
             scroll,
             bounds_local: bounds,
             painted_bounds_local: painted,
@@ -308,7 +306,6 @@ impl ChunkStore {
             return false;
         };
         chunk.payload = payload;
-        chunk.version = chunk.version.wrapping_add(1);
         chunk.scroll = scroll;
         chunk.bounds_local = bounds;
         chunk.painted_bounds_local = painted;
@@ -421,12 +418,14 @@ impl ChunkStore {
         })
     }
 
-    pub(crate) fn chunk_state(&self, id: ChunkId) -> Option<(u32, &[Primitive])> {
-        self.get(id).map(|chunk| (chunk.version, &*chunk.payload))
-    }
-
     pub fn chunk_primitives(&self, id: ChunkId) -> Option<&[Primitive]> {
         self.get(id).map(|chunk| &*chunk.payload)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_payload(&self, id: ChunkId) -> Option<std::sync::Arc<[Primitive]>> {
+        self.get(id)
+            .map(|chunk| std::sync::Arc::clone(&chunk.payload))
     }
 
     pub(crate) fn chunk_scroll(&self, id: ChunkId) -> u32 {
@@ -474,14 +473,6 @@ impl ChunkStore {
         true
     }
 
-    pub(crate) fn bump_version(&mut self, id: ChunkId) -> bool {
-        let Some(chunk) = self.get_mut(id) else {
-            return false;
-        };
-        chunk.version = chunk.version.wrapping_add(1);
-        true
-    }
-
     #[cfg(test)]
     pub(crate) fn set_chunk_scroll(&mut self, id: ChunkId, slot: u32) -> bool {
         let Some(chunk) = self.get_mut(id) else {
@@ -489,7 +480,6 @@ impl ChunkStore {
         };
         if chunk.scroll != slot {
             chunk.scroll = slot;
-            chunk.version = chunk.version.wrapping_add(1);
         }
         true
     }
@@ -517,7 +507,6 @@ impl ChunkStore {
         let mut primitives = chunk.payload.to_vec();
         primitives.push(primitive);
         chunk.payload = Arc::from(primitives);
-        chunk.version = chunk.version.wrapping_add(1);
         true
     }
 
@@ -527,7 +516,6 @@ impl ChunkStore {
             return false;
         };
         chunk.payload = Arc::from([]);
-        chunk.version = chunk.version.wrapping_add(1);
         true
     }
 
@@ -537,7 +525,6 @@ impl ChunkStore {
         for index in 0..self.slots.len() {
             if self.live[index] {
                 self.slots[index].payload = Arc::from([]);
-                self.slots[index].version = self.slots[index].version.wrapping_add(1);
             }
         }
     }
@@ -1082,7 +1069,7 @@ mod tests {
 
     #[test]
     fn chunk_and_render_slot_sizes_match_design() {
-        assert_eq!(std::mem::size_of::<super::Chunk>(), 120);
+        assert_eq!(std::mem::size_of::<super::Chunk>(), 112);
         assert_eq!(std::mem::size_of::<RenderSlot>(), 48);
         assert_eq!(std::mem::size_of::<ChunkId>(), 8);
     }
@@ -1124,10 +1111,10 @@ mod tests {
     }
 
     #[test]
-    fn push_appends_and_versions_advance() {
+    fn push_appends_and_advances_the_payload() {
         let mut store = ChunkStore::empty();
         let chunk = store.new_chunk();
-        let initial = store.chunk_state(chunk).expect("chunk").0;
+        let initial = store.chunk_payload(chunk);
         assert!(store.push(chunk, quad()));
         assert!(store.push(chunk, image()));
         assert!(store.push(chunk, shadow()));
@@ -1135,7 +1122,7 @@ mod tests {
             store.chunk_primitives(chunk).map(<[Primitive]>::len),
             Some(3)
         );
-        assert_ne!(store.chunk_state(chunk).expect("chunk").0, initial);
+        assert_ne!(store.chunk_payload(chunk), initial);
         assert!(store.set_chunk_scroll(chunk, 7));
         assert_eq!(store.chunk_scroll(chunk), 7);
         assert!(store.clear_chunk(chunk));
@@ -1222,10 +1209,10 @@ mod tests {
         let mut store = ChunkStore::empty();
         let a = store.new_chunk();
         assert!(store.push(a, quad()));
-        let version = store.chunk_state(a).expect("chunk").0;
+        let payload = store.chunk_payload(a);
         store.clear_frame();
         assert_eq!(store.chunk_primitives(a).map(<[Primitive]>::len), Some(0));
-        assert_ne!(store.chunk_state(a).expect("chunk").0, version);
+        assert_ne!(store.chunk_payload(a), payload);
         assert!(store.push(a, quad()));
     }
 

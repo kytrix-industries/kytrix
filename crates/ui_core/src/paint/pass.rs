@@ -2046,9 +2046,7 @@ fn clear_palette_ancestors(context: &mut PaintContext<'_>, effect: EffectId) {
 }
 
 fn set_chunk_effect(context: &mut PaintContext<'_>, id: ChunkId, effect: u32) {
-    if context.tree.chunks.set_chunk_effect(id, effect) {
-        context.tree.chunks.bump_version(id);
-    }
+    context.tree.chunks.set_chunk_effect(id, effect);
 }
 
 fn sync_chunk_translate(
@@ -4800,7 +4798,7 @@ mod tests {
             Some(child_bounds.origin),
             "chunk translate = 节点绝对原点 − 滚动槽烘焙原点"
         );
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         h.tree.scroll_slot_mut(container).expect("slot").offset =
             LogicalPoint::new(px(0.0), px(30.0));
         let second = h.paint();
@@ -4816,7 +4814,7 @@ mod tests {
             "滚动不得改图元字节（偏移在绘制期由 GPU 加上）"
         );
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "图元没变 ⇒ 内容版本不得前进（否则合成端会重编码）"
         );
@@ -4911,7 +4909,7 @@ mod tests {
         set_layout(&mut h.tree, node, start);
         h.paint();
         let chunk = h.tree.chunk_of(node).expect("chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         let primitives = chunk_primitives(&h, node);
 
         let moved = LogicalRect::new(px(120.0), px(80.0), px(20.0), px(10.0));
@@ -4920,7 +4918,7 @@ mod tests {
         let report = h.paint();
         assert_eq!(report.rebuilt, 0, "仅位置变化不得重发射 chunk");
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "chunk 内容版本不得前进（否则合成端会重编码）"
         );
@@ -4960,7 +4958,7 @@ mod tests {
         );
         h.paint();
         let chunk = h.tree.chunk_of(node).expect("chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         set_layout(
             &mut h.tree,
             node,
@@ -4970,7 +4968,7 @@ mod tests {
         let report = h.paint();
         assert_eq!(report.rebuilt, 0, "全量帧也不得因纯位移重发射");
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "全量帧的纯位移不得推进内容版本"
         );
@@ -5550,7 +5548,7 @@ mod tests {
         };
         assert_ne!(layer.scroll, 0, "滚动层必须绑定滚动槽位");
         let chunk = h.tree.chunk_of(node).expect("canvas chunk");
-        let version = h.tree.chunks.get(chunk).expect("chunk").version;
+        let version = h.tree.chunks.chunk_payload(chunk);
         let palette = h.tree.chains().palette_payload();
         let words = crate::render::layer::layer_composite_words(
             &layer,
@@ -5575,7 +5573,7 @@ mod tests {
         );
         assert_eq!(only_instance_rect(&h), [0.0, 30.0, 20.0, 10.0]);
         assert_eq!(
-            h.tree.chunks.get(chunk).expect("chunk").version,
+            h.tree.chunks.chunk_payload(chunk),
             version,
             "滚动变化不得重画层 target 内容"
         );
@@ -7558,9 +7556,6 @@ mod tests {
         let _ = h.paint();
         let first_rect = chain_clip_rect(&h, child);
         let primitives_before = chunk_primitives(&h, child);
-        let chunk = h.tree.chunk_of(child).expect("child chunk");
-        let version = chunk_version(&h, chunk);
-
         set_layout(
             &mut h.tree,
             clipped,
@@ -7568,10 +7563,6 @@ mod tests {
         );
         let report = h.paint();
         assert!(report.rebuilt > 0, "clip 容器尺寸变化必须触发重建");
-        assert!(
-            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > version,
-            "子 chunk 必须重新编码"
-        );
         let second_rect = chain_clip_rect(&h, child);
         assert_ne!(first_rect, second_rect, "chain 的 clip 矩形必须随容器更新");
         assert_eq!(
@@ -7611,15 +7602,9 @@ mod tests {
                 .is_none(),
             "初始不在 clip 子树里"
         );
-        let version = chunk_version(&h, chunk);
-
         h.tree.append_child(clipped, child).expect("重挂");
         let report = h.paint();
         assert!(report.rebuilt > 0, "重挂到 clip 容器必须触发重建");
-        assert!(
-            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > version,
-            "子 chunk 必须重新编码"
-        );
         assert_eq!(
             chain_clip_rect(&h, child),
             h.tree.get(clipped).expect("容器").layout().bounds,
@@ -7816,8 +7801,8 @@ mod tests {
         assert_eq!(node.corner_radius, [0.0; 4], "折叠时半径清零");
     }
 
-    fn chunk_version(h: &Harness, chunk: ChunkId) -> u32 {
-        h.scene().chunk_state(chunk).expect("chunk 活着").0
+    fn chunk_version(h: &Harness, chunk: ChunkId) -> std::sync::Arc<[Primitive]> {
+        h.scene().chunk_payload(chunk).expect("chunk")
     }
 
     fn rendered_state(
@@ -7883,14 +7868,6 @@ mod tests {
         let first = h.paint();
         assert_eq!(first.rebuilt, 4, "四个有图元的节点首帧都要建 chunk");
         let order_before = h.order.clone();
-        let left_chunk = h.tree.chunk_of(left).expect("left chunk");
-        let right_chunk = h.tree.chunk_of(right).expect("right chunk");
-        let sibling_chunk = h.tree.chunk_of(sibling).expect("sibling chunk");
-        let (left_v, right_v, sibling_v) = (
-            chunk_version(&h, left_chunk),
-            chunk_version(&h, right_chunk),
-            chunk_version(&h, sibling_chunk),
-        );
         let counters_before = h.tree.paint_counters();
 
         h.mark_paint(left);
@@ -7921,20 +7898,6 @@ mod tests {
         );
         assert_eq!(h.order, order_before, "增量路径不得改绘制序");
         assert_eq!(h.scene().order(), order_before.as_slice());
-        assert!(
-            chunk_version(&h, left_chunk) > left_v,
-            "被改 chunk 的内容版本必须推进"
-        );
-        assert_eq!(
-            chunk_version(&h, right_chunk),
-            right_v,
-            "兄弟 chunk 不得被触碰"
-        );
-        assert_eq!(
-            chunk_version(&h, sibling_chunk),
-            sibling_v,
-            "无关子树 chunk 不得被触碰"
-        );
         #[cfg(feature = "test-support")]
         {
             let log = &report.log.chunks;
@@ -7967,8 +7930,6 @@ mod tests {
             .expect("child");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let chunk = h.tree.chunk_of(child).expect("child chunk");
-        let before = chunk_version(&h, chunk);
         let old_rect = chain_clip_rect(&h, child);
 
         let new_box = LogicalRect::new(px(4.0), px(6.0), px(70.0), px(80.0));
@@ -7979,10 +7940,6 @@ mod tests {
 
         let report = h.paint_incremental_work();
         assert!(report.rebuilt >= 1, "clip 上下文变化必须重建子树 chunk");
-        assert!(
-            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > before,
-            "子 chunk 必须重新编码"
-        );
         let chain = h
             .scene()
             .chunk_chain(h.tree.chunk_of(child).expect("child chunk"));
@@ -8433,8 +8390,8 @@ mod tests {
         h.paint();
         let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
         let second = h.tree.chunk_at(node, 1).expect("块 1 chunk");
-        let first_version = h.scene().chunk_state(first).expect("chunk").0;
-        let second_version = h.scene().chunk_state(second).expect("chunk").0;
+        let first_version = h.scene().chunk_payload(first);
+        let second_version = h.scene().chunk_payload(second);
 
         append_triangle(&mut h, id, 100.0, 100.0);
         assert_eq!(h.tree.mark_geometry_updated(id), 1, "绑定节点被标脏");
@@ -8442,12 +8399,12 @@ mod tests {
 
         assert_eq!(report.rebuilt, 1, "只重建尾块 chunk");
         assert_eq!(
-            h.scene().chunk_state(first).expect("chunk").0,
+            h.scene().chunk_payload(first),
             first_version,
             "第一块 chunk 内容版本不动（编码器整段复用）"
         );
         assert_ne!(
-            h.scene().chunk_state(second).expect("chunk").0,
+            h.scene().chunk_payload(second),
             second_version,
             "尾块 chunk 必须重建"
         );
@@ -8521,7 +8478,7 @@ mod tests {
         h.paint();
         assert_eq!(h.tree.chunk_count(node), 1);
         let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
-        let first_version = h.scene().chunk_state(first).expect("chunk").0;
+        let first_version = h.scene().chunk_payload(first);
 
         append_triangle(&mut h, id, 100.0, 100.0);
         h.tree.mark_geometry_updated(id);
@@ -8533,7 +8490,7 @@ mod tests {
         assert_eq!(h.scene().chunk_geometry(second), Some((id, 1)));
         assert_eq!(h.order, vec![first, second], "绘制序兜底重建后包含新 chunk");
         assert_eq!(
-            h.scene().chunk_state(first).expect("chunk").0,
+            h.scene().chunk_payload(first),
             first_version,
             "旧块 chunk 不动"
         );
@@ -8548,10 +8505,10 @@ mod tests {
             .expect("注册两块几何");
         let node = mount_geometry(&mut h, id);
         h.paint();
-        let versions: Vec<u32> = (0..2)
+        let versions: Vec<Option<std::sync::Arc<[Primitive]>>> = (0..2)
             .map(|chunk| {
                 let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
-                h.scene().chunk_state(chunk).expect("chunk").0
+                h.scene().chunk_payload(chunk)
             })
             .collect();
 
@@ -8559,7 +8516,7 @@ mod tests {
         assert_eq!(report.rebuilt, 0, "没有变化 ⇒ 零重建");
         for (chunk, version) in versions.iter().enumerate() {
             let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
-            assert_eq!(h.scene().chunk_state(chunk).expect("chunk").0, *version);
+            assert_eq!(h.scene().chunk_payload(chunk).as_ref(), version.as_ref());
         }
     }
 
@@ -8879,7 +8836,7 @@ mod tests {
         let first = h.paint();
         assert!(first.rebuilt >= 4, "四棵都产生像素");
         let sibling_chunk = h.tree.chunk_of(group_b).expect("group b chunk");
-        let sibling_version = h.scene().chunk_state(sibling_chunk).expect("chunk").0;
+        let sibling_version = h.scene().chunk_payload(sibling_chunk);
         let settled = h.paint();
         assert_eq!(settled.rebuilt, 0, "无变化 ⇒ 稳定帧零重建（I3）");
 
@@ -8893,7 +8850,7 @@ mod tests {
         let report = h.paint_incremental_work();
         assert_eq!(report.rebuilt, 2, "只重建 group_a + child_a 两条 chunk");
         assert_eq!(
-            h.scene().chunk_state(sibling_chunk).expect("chunk").0,
+            h.scene().chunk_payload(sibling_chunk),
             sibling_version,
             "兄弟子树整条复用（不因别人的调光重建）"
         );
@@ -9101,7 +9058,7 @@ mod tests {
             "screen-baked 内容按 α=1 发射，组 α 只经 palette/合成施加一次"
         );
         let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
 
         h.mark_paint(group);
         let report = h.paint_incremental(&[group]);
@@ -9110,7 +9067,7 @@ mod tests {
             "只有组根 chunk 重建；几何块 chunk 必须整块复用"
         );
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "几何块 chunk 版本不变（I3；没有写回戳时这里会被重建）"
         );
@@ -9155,7 +9112,7 @@ mod tests {
             "screen-baked 内容按 α=1 发射，组 α 不进图元颜色"
         );
         let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         assert_eq!(
             palette_alpha_of(&h, geometry),
             0.5,
@@ -9171,7 +9128,7 @@ mod tests {
         );
         let _ = h.paint_incremental_work();
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "组 α 变化不得重发射几何 chunk（screen-baked 内容 α=1）"
         );
@@ -9768,7 +9725,7 @@ mod tests {
                 h.mark_paint(target);
                 let report = h.paint_incremental(&[target]);
                 assert_eq!(report.rebuilt, 1, "{count} 个兄弟时只能重建 1 条 chunk");
-                assert!(chunk_version(&h, chunk) > version, "被改 chunk 必须重发射");
+                assert!(chunk_version(&h, chunk) != version, "被改 chunk 必须重发射");
                 assert_eq!(h.order, order_before, "稳定帧不得改绘制序");
                 assert_eq!(h.scene().order(), order_before.as_slice());
                 assert_eq!(
@@ -9811,7 +9768,7 @@ mod tests {
                 .iter()
                 .map(|node| h.tree.chunk_of(*node).expect("chunk"))
                 .collect();
-            let versions: Vec<u32> = chunks
+            let versions: Vec<std::sync::Arc<[Primitive]>> = chunks
                 .iter()
                 .map(|chunk| chunk_version(&h, *chunk))
                 .collect();
@@ -9841,7 +9798,7 @@ mod tests {
             );
             for (chunk, version) in chunks.iter().zip(versions) {
                 assert!(
-                    chunk_version(&h, *chunk) > version,
+                    chunk_version(&h, *chunk) != version,
                     "所有后代 chunk 必须重发射"
                 );
             }
@@ -11061,7 +11018,7 @@ mod tests {
                 effect.index(),
                 "screen-baked chunk 的 effect 必须指向所在层"
             );
-            let version = h.scene().chunk_state(chunk).expect("chunk").0;
+            let version = h.scene().chunk_payload(chunk);
             let _ = h.tree.set_style_patch_for_test(
                 group,
                 StylePatch {
@@ -11071,7 +11028,7 @@ mod tests {
             );
             let _ = h.paint_incremental_work();
             assert_eq!(
-                h.scene().chunk_state(chunk).expect("chunk").0,
+                h.scene().chunk_payload(chunk),
                 version,
                 "组 α 变化不得重发射 screen-baked chunk"
             );

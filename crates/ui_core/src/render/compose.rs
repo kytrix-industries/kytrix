@@ -34,12 +34,12 @@ struct SceneSource<'a> {
 }
 
 impl crate::paint::instance::ChunkSource for SceneSource<'_> {
-    fn chunk_state(
+    fn chunk_primitives(
         &self,
         id: crate::paint::scene::ChunkId,
-    ) -> Option<(u32, &[crate::paint::primitive::Primitive])> {
+    ) -> Option<&[crate::paint::primitive::Primitive]> {
         let chunk = self.scene.chunk(id)?;
-        Some((0, chunk.payload.as_ref()))
+        Some(chunk.payload.as_ref())
     }
 
     fn order(&self) -> &[crate::paint::scene::ChunkId] {
