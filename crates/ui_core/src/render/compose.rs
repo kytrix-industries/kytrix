@@ -439,6 +439,17 @@ pub(crate) fn expand_at(
         .scroll_table
         .viewports_to_payload(scale, &mut scroll_clip);
     let mut payload = FramePayload::full(encoder.buffer(), scroll_payload, scroll_clip);
+    payload.enforce_clip_limit(crate::render::frame::MAX_CLIP_ENTRIES);
+    debug_assert!(
+        payload.clip_limit_hits() == 0
+            || payload.clips().len() == crate::render::frame::MAX_CLIP_ENTRIES,
+        "clip 超限必须落在固定上限上"
+    );
+    debug_assert!(
+        payload.clip_limit_dropped() == 0
+            || payload.clips().len() == crate::render::frame::MAX_CLIP_ENTRIES,
+        "clip 截断计数必须与固定上限一致"
+    );
     payload.set_palette(Some(std::sync::Arc::clone(&palette)));
     payload.set_layers(Some(layers));
     payload.set_bounds_reliable(
@@ -1909,5 +1920,162 @@ mod expand_animation {
             immediate.payload.bounds_reliable(),
             wrapped.payload.bounds_reliable()
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod clip_table_limits {
+    use std::time::Instant;
+
+    use super::expand_at;
+    use crate::{
+        math::{LogicalRect, px},
+        node::builder::NodeBuilder,
+        paint::{color::Color, instance::FrameOp, style::PaintSpec, style_builder::StyleBuilder},
+        render::frame::MAX_CLIP_ENTRIES,
+        test_support::app::TestApp,
+    };
+
+    fn clipped_grid(count: usize) -> TestApp {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            for index in 0..count {
+                let x = (index % 64) as f32 * 3.0;
+                let y = (index / 64) as f32 * 3.0;
+                let clipped = NodeBuilder::boxed()
+                    .style(
+                        StyleBuilder::new()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .size(px(2.0), px(2.0))
+                            .overflow_hidden()
+                            .build(),
+                    )
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, root)
+                    .expect("裁剪容器");
+                NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(1.0), px(1.0)))
+                    .paint(PaintSpec {
+                        background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+                        ..PaintSpec::default()
+                    })
+                    .build(tree, clipped)
+                    .expect("内容盒");
+            }
+        }
+        let _ = app.drain().expect("首帧");
+        app
+    }
+
+    fn scene_of(app: &TestApp) -> std::sync::Arc<crate::paint::scene::Scene> {
+        app.app()
+            .window(app.window_id())
+            .expect("窗口")
+            .pending_scene()
+            .cloned()
+            .expect("提交 Scene")
+    }
+
+    fn assert_references_are_in_range(payload: &crate::render::frame::FramePayload) {
+        let len = payload.clips().len();
+        assert!(
+            len > 1 && len <= MAX_CLIP_ENTRIES,
+            "clip 表长度必须在上限内"
+        );
+        for instance in payload.instance_primitives() {
+            assert!(
+                (instance.params1[0] as usize) < len,
+                "实例 clip 引用越界：{} >= {len}",
+                instance.params1[0]
+            );
+        }
+        for op in payload.ops() {
+            if let FrameOp::Geometry { clip_index, .. } = op {
+                assert!(
+                    (*clip_index as usize) < len,
+                    "几何 op clip 引用越界：{clip_index} >= {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_beyond_the_clip_limit_degrades_conservatively_without_dropping_content() {
+        let app = clipped_grid(MAX_CLIP_ENTRIES + 8);
+        let scene = scene_of(&app);
+        let expanded = expand_at(&scene, Instant::now(), Instant::now()).expect("expand 超限场景");
+        let payload = &expanded.payload;
+        assert!(
+            payload.clip_limit_hits() > 0,
+            "超过上限必须命中保守降级并计数"
+        );
+        assert!(
+            payload.clip_limit_dropped() > 0,
+            "超过上限必须记录被截断的原始 clip 条目数"
+        );
+        assert_eq!(
+            payload.clips().len(),
+            MAX_CLIP_ENTRIES,
+            "超限后 clip 表必须稳定停在上限"
+        );
+        let conservative = payload.clips().last().expect("溢出项");
+        assert_eq!(conservative.meta, [0, 1, 0, 0], "溢出项必须是根矩形 clip");
+        assert!(
+            conservative.rect[2] - conservative.rect[0] > 1.0e6,
+            "溢出项必须保守放大（不得裁剪内容）：{:?}",
+            conservative.rect
+        );
+        assert!(
+            payload.drawn_instances() as usize >= MAX_CLIP_ENTRIES + 8,
+            "保守降级不得丢弃内容实例（drawn={}）",
+            payload.drawn_instances()
+        );
+        assert_references_are_in_range(payload);
+        let again = expand_at(&scene, Instant::now(), Instant::now()).expect("再次 expand");
+        assert_eq!(
+            again.payload.clips().len(),
+            MAX_CLIP_ENTRIES,
+            "每帧重建的表长必须稳定"
+        );
+        assert_eq!(
+            again.payload.clip_limit_hits(),
+            payload.clip_limit_hits(),
+            "同一场景每帧重建的命中计数必须稳定"
+        );
+        assert_eq!(
+            again.payload.clip_limit_dropped(),
+            payload.clip_limit_dropped(),
+            "同一场景每帧重建的截断计数必须稳定"
+        );
+        assert_eq!(
+            again.payload.clip_bytes(),
+            payload.clip_bytes(),
+            "同一场景每帧重建的 clip 表必须一致"
+        );
+    }
+
+    #[test]
+    fn a_scene_within_the_clip_limit_keeps_a_stable_rebuilt_table() {
+        let app = clipped_grid(64);
+        let scene = scene_of(&app);
+        let expanded = expand_at(&scene, Instant::now(), Instant::now()).expect("expand 场景");
+        let payload = &expanded.payload;
+        assert_eq!(payload.clip_limit_hits(), 0, "上限内不得触发保守降级");
+        assert_eq!(payload.clip_limit_dropped(), 0, "上限内不得截断 clip 表");
+        assert!(payload.clips().len() > 1, "场景必须真的带 clip 链");
+        assert!(payload.clips().len() < MAX_CLIP_ENTRIES);
+        assert_references_are_in_range(payload);
+        let again = expand_at(&scene, Instant::now(), Instant::now()).expect("再次 expand");
+        assert_eq!(again.payload.clips().len(), payload.clips().len());
+        assert_eq!(again.payload.clip_bytes(), payload.clip_bytes());
+        assert_eq!(again.payload.clip_limit_hits(), 0);
     }
 }

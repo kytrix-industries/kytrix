@@ -595,6 +595,22 @@ impl GpuRenderer {
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or_else(|| init_error("renderCommandEncoder", "returned nil"))?;
             let root = bind(&encoder, &bindings, self.surface, self.scale);
+            let clear_draws = if full {
+                0
+            } else {
+                match frame.plan() {
+                    Plan::Partial(damage) => clear_damage_rects(
+                        &encoder,
+                        &bindings,
+                        self.surface,
+                        &damage,
+                        self.clear_color,
+                        root,
+                    ),
+                    Plan::Idle | Plan::Full => 0,
+                }
+            };
+            draw_calls = draw_calls.saturating_add(clear_draws);
             let whole = [0, 0, self.surface.0 as i32, self.surface.1 as i32];
             let mut scene = ScenePass {
                 encoder: &encoder,
@@ -816,6 +832,42 @@ fn bind(
         });
     }
     root
+}
+
+fn clear_damage_rects(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    bindings: &PassBindings<'_>,
+    surface: (u32, u32),
+    damage: &DamageRects,
+    clear_color: [f32; 4],
+    frame: RootUniform,
+) -> u32 {
+    let mut draws = 0u32;
+    for rect in damage.as_slice() {
+        let Some(scissor) = clipped_rect(rect, surface) else {
+            continue;
+        };
+        if draws == 0 {
+            encoder.setRenderPipelineState(bindings.pipeline.clear());
+        }
+        encoder.setScissorRect(scissor);
+        let uniform = frame.with_clear_color(clear_color);
+        unsafe {
+            encoder.setVertexBytes_length_atIndex(
+                NonNull::from(uniform.words()).cast::<c_void>(),
+                ROOT_UNIFORM_BYTES,
+                2,
+            );
+            encoder.setFragmentBytes_length_atIndex(
+                NonNull::from(uniform.words()).cast::<c_void>(),
+                ROOT_UNIFORM_BYTES,
+                2,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        draws = draws.saturating_add(1);
+    }
+    draws
 }
 
 const DRAWABLE_SYNC_SLOTS: usize = MAXIMUM_DRAWABLE_COUNT;
@@ -1113,8 +1165,10 @@ impl UploadArena {
         let instance_count = payload.instance_count();
         let run_count = payload.run_count();
         let quad_count = payload.quad_count();
-        let clips = payload.clips();
-        let clip_count = clips.len() as u32;
+        let clip_count = payload
+            .clips()
+            .len()
+            .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
         let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
         let mut capacity_grew = false;
@@ -1209,7 +1263,10 @@ impl UploadArena {
             write_upload(&self.slots[slot].instances, instances);
             write_upload(&self.slots[slot].runs, runs);
             write_upload(&self.slots[slot].quads, quads);
-            write_upload(&self.slots[slot].clips, payload.clip_bytes());
+            write_upload(
+                &self.slots[slot].clips,
+                payload.clip_bytes_bounded(crate::render::frame::MAX_CLIP_ENTRIES),
+            );
             #[cfg(test)]
             {
                 self.slots[slot].instance_uploads += 1;
@@ -1951,9 +2008,9 @@ mod tests {
         clipped_rect, merge_damage, whole_scissor,
     };
     use crate::{
-        math::{DeviceRect, dp},
+        math::{DeviceRect, dp, px},
         render::{
-            compositor::{DamageRects, MAX_DRAW_PASSES, clamped_copy_metrics},
+            compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan, clamped_copy_metrics},
             damage::MAX_DAMAGE_RECTS,
         },
     };
@@ -2551,6 +2608,167 @@ mod tests {
             dm1_08_uploaded_frames(&renderer),
             crate::render::frame::MAX_FRAMES_IN_FLIGHT as u32 + 1,
             "epoch=0（首帧/resync/旧载荷）必须每帧上传"
+        );
+    }
+
+    fn clear_test_payload() -> crate::render::frame::FramePayload {
+        use crate::paint::{
+            color::Color,
+            instance::InstanceEncoder,
+            primitive::{Primitive, Quad, QuadPaint},
+            scene::ChunkStore,
+        };
+
+        let mut chunks = ChunkStore::empty();
+        let chunk = chunks.new_chunk();
+        assert!(chunks.push(
+            chunk,
+            Primitive::Quad(Quad {
+                bounds: crate::math::LogicalRect::new(px(8.0), px(8.0), px(32.0), px(32.0)),
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid {
+                    fill: Color::srgb(1.0, 0.0, 0.0, 1.0),
+                    border: None,
+                },
+            })
+        ));
+        assert!(chunks.push(
+            chunk,
+            Primitive::Quad(Quad {
+                bounds: crate::math::LogicalRect::new(px(44.0), px(44.0), px(8.0), px(8.0)),
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid {
+                    fill: Color::srgb(0.0, 1.0, 0.0, 1.0),
+                    border: None,
+                },
+            })
+        ));
+        chunks.set_order(&[chunk]);
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &chunks,
+                crate::math::DevicePixelRatio::ONE,
+                crate::paint::color::ColorResolver,
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode");
+        crate::render::frame::FramePayload::full(buffer, Vec::new(), Vec::new())
+    }
+
+    fn submit_clear_frame(
+        renderer: &mut super::GpuRenderer,
+        index: u32,
+        payload: &crate::render::frame::FramePayload,
+        plan: Plan,
+    ) {
+        let mut frame = FramePlan::new(plan, plan == Plan::Full);
+        let mut timings = crate::render::timer::FrameTimings::new();
+        renderer
+            .submit_snapshot(
+                crate::window::FrameIndex::from_raw(index),
+                payload,
+                &mut frame,
+                &mut timings,
+            )
+            .expect("submit snapshot");
+    }
+
+    fn clear_test_pixel(image: &super::ReadbackImage, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y as usize) * (image.width as usize) + (x as usize)) * 4;
+        image.rgba8[offset..offset + 4]
+            .try_into()
+            .expect("4 bytes per pixel")
+    }
+
+    #[cfg(feature = "test-support")]
+    fn damage_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> DeviceRect {
+        DeviceRect::new(dp(x0), dp(y0), dp(x1), dp(y1))
+    }
+
+    #[cfg(feature = "test-support")]
+    fn incremental_clear_reference(clear: [f32; 4]) -> ([u8; 4], [u8; 4], [u8; 4]) {
+        let mut reference =
+            super::GpuRenderer::new_offscreen((64, 64)).expect("reference renderer");
+        reference.set_background_color(clear);
+        submit_clear_frame(
+            &mut reference,
+            1,
+            &crate::render::frame::FramePayload::empty(),
+            Plan::Full,
+        );
+        let baseline = reference.readback().expect("reference readback");
+        let expected = clear_test_pixel(&baseline, 24, 24);
+
+        let mut renderer = super::GpuRenderer::new_offscreen((64, 64)).expect("subject renderer");
+        renderer.set_background_color(clear);
+        submit_clear_frame(&mut renderer, 1, &clear_test_payload(), Plan::Full);
+        let mut damage = DamageRects::new();
+        assert!(damage.push(damage_rect(8, 8, 40, 40)));
+        submit_clear_frame(
+            &mut renderer,
+            2,
+            &crate::render::frame::FramePayload::empty(),
+            Plan::Partial(damage),
+        );
+        let image = renderer.readback().expect("subject readback");
+        (
+            expected,
+            clear_test_pixel(&image, 24, 24),
+            clear_test_pixel(&image, 48, 48),
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incremental_frames_clear_the_damage_to_the_clear_color() {
+        let (baseline, cleared, sentinel) = incremental_clear_reference([0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(
+            cleared, baseline,
+            "增量帧 damage 内必须清回背景色，不能残留上一帧"
+        );
+        assert_eq!(
+            sentinel,
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incremental_frames_clear_a_dark_intermediate_background_bit_exactly() {
+        let background = [0.02, 0.025, 0.03, 1.0];
+        let (baseline, cleared, sentinel) = incremental_clear_reference(background);
+        assert_eq!(
+            cleared, baseline,
+            "深色中间背景的 damage 内 clear 必须与 MTLLoadAction::Clear 逐字节一致（含 sRGB 转换）"
+        );
+        assert!(
+            baseline[..3]
+                .iter()
+                .all(|channel| *channel > 0 && *channel < 255),
+            "前置条件：背景必须是非 0/255 的中间色：{baseline:?}"
+        );
+        assert_eq!(
+            sentinel,
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn incremental_frames_clear_transparent_damage_to_zero_alpha() {
+        let (baseline, cleared, sentinel) = incremental_clear_reference([0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            cleared, baseline,
+            "透明背景下 damage 内必须清回全透明，不能残留上一帧"
+        );
+        assert_eq!(cleared[3], 0, "透明背景 clear 后 alpha 必须回到 0");
+        assert_eq!(
+            sentinel,
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
         );
     }
 }

@@ -279,3 +279,20 @@ float4 ps_run(RunVsOut input) : SV_Target {
                      : clip_item_mask_frag(world_px, input.clip_index, input.position.xy, clips);
     return apply_gamma(color * input.alpha * mask);
 }
+
+struct ClearVsOut {
+    float4 position : SV_Position;
+};
+
+[shader("vertex")]
+ClearVsOut vs_clear(uint vertex_id : SV_VertexID) {
+    ClearVsOut o;
+    float2 corner = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+    o.position = float4(corner * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+
+[shader("fragment")]
+float4 ps_clear(ClearVsOut input) : SV_Target {
+    return root.draw.color0;
+}

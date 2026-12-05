@@ -219,8 +219,10 @@ pub(super) fn write_uploads(
     payload: &FramePayload,
 ) -> Result<InstanceUpload, EngineError> {
     let instance_count = payload.instance_count();
-    let clips = payload.clips();
-    let clip_count = clips.len() as u32;
+    let clip_count = payload
+        .clips()
+        .len()
+        .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
     let run_count = payload.run_count();
     let quad_count = payload.quad_count();
     let mut capacity_grew = false;
@@ -379,7 +381,7 @@ pub(super) fn write_uploads(
         let instances = payload.instance_bytes();
         let runs = payload.run_bytes();
         let quads = payload.quad_bytes();
-        let clips = payload.clip_bytes();
+        let clips = payload.clip_bytes_bounded(crate::render::frame::MAX_CLIP_ENTRIES);
         #[cfg(feature = "perf-probe")]
         {
             uploaded =

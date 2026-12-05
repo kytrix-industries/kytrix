@@ -7,13 +7,19 @@ use bytes::Bytes;
 
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
-#[cfg(any(test, feature = "test-support"))]
-use crate::paint::instance::GpuPrimitive;
 use crate::{
-    paint::instance::{FrameOp, GeometryDrawGpu, GpuClipEntry, InstanceBuffer},
+    paint::instance::{
+        FrameOp, GeometryDrawGpu, GpuClipEntry, GpuGlyphRun, GpuPrimitive, InstanceBuffer,
+    },
     render::{chain::Palettes, compositor::Plan, stats::RenderStats, timer::GpuTimerSample},
     window::FrameIndex,
 };
+
+pub(crate) const MAX_CLIP_ENTRIES: usize = 2048;
+
+const CLIP_KIND_RECT: u32 = 1;
+
+const CONSERVATIVE_CLIP_RECT: [f32; 4] = [-1.0e7, -1.0e7, 2.0e7, 2.0e7];
 
 pub(crate) struct FramePayload {
     instances: Bytes,
@@ -34,6 +40,8 @@ pub(crate) struct FramePayload {
     layers: Option<Arc<[crate::render::layer::LayerOp]>>,
     bounds_reliable: bool,
     content_epoch: u32,
+    clip_limit_hits: u32,
+    clip_limit_dropped: u32,
 }
 
 impl FramePayload {
@@ -78,6 +86,8 @@ impl FramePayload {
             layers: None,
             bounds_reliable: true,
             content_epoch: 0,
+            clip_limit_hits: 0,
+            clip_limit_dropped: 0,
         }
     }
 
@@ -125,6 +135,7 @@ impl FramePayload {
         &self.quads
     }
 
+    #[cfg(test)]
     pub(crate) fn clip_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.clips)
     }
@@ -198,7 +209,92 @@ impl FramePayload {
             layers: None,
             bounds_reliable: true,
             content_epoch: 0,
+            clip_limit_hits: 0,
+            clip_limit_dropped: 0,
         }
+    }
+
+    pub(crate) fn clip_limit_hits(&self) -> u32 {
+        self.clip_limit_hits
+    }
+
+    pub(crate) fn clip_limit_dropped(&self) -> u32 {
+        self.clip_limit_dropped
+    }
+
+    pub(crate) fn clip_bytes_bounded(&self, max_entries: usize) -> &[u8] {
+        let count = self.clips.len().min(max_entries);
+        bytemuck::cast_slice(&self.clips[..count])
+    }
+
+    pub(crate) fn enforce_clip_limit(&mut self, max_entries: usize) -> u32 {
+        assert!(max_entries >= 2, "clip 表至少保留哨兵与溢出项");
+        if self.clips.len() <= max_entries {
+            debug_assert!(!self.clips.is_empty(), "clip 表必须包含哨兵项");
+            return 0;
+        }
+        let overflow = max_entries - 1;
+        let dropped = self.clips.len() - max_entries;
+        self.clips.truncate(overflow);
+        self.clips.push(GpuClipEntry {
+            rect: CONSERVATIVE_CLIP_RECT,
+            corner_radius: [0.0; 4],
+            meta: [0, CLIP_KIND_RECT, 0, 0],
+        });
+        let redirected = |index: u32| -> bool { index != 0 && (index as usize) >= overflow };
+        let remap = |index: u32| -> u32 {
+            if redirected(index) {
+                overflow as u32
+            } else {
+                index
+            }
+        };
+        let mut hits = 0u32;
+        let instance_size = std::mem::size_of::<GpuPrimitive>();
+        let mut instances: Vec<GpuPrimitive> = self
+            .instances
+            .chunks_exact(instance_size)
+            .map(bytemuck::pod_read_unaligned::<GpuPrimitive>)
+            .collect();
+        for instance in &mut instances {
+            let index = instance.params1[0] as u32;
+            if redirected(index) {
+                hits = hits.saturating_add(1);
+                instance.params1[0] = remap(index) as f32;
+            }
+        }
+        self.instances = Bytes::copy_from_slice(bytemuck::cast_slice(&instances));
+        let run_size = std::mem::size_of::<GpuGlyphRun>();
+        let mut runs: Vec<GpuGlyphRun> = self
+            .runs
+            .chunks_exact(run_size)
+            .map(bytemuck::pod_read_unaligned::<GpuGlyphRun>)
+            .collect();
+        for run in &mut runs {
+            let index = run.meta[0] & crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK;
+            if redirected(index) {
+                hits = hits.saturating_add(1);
+                run.meta[0] = (run.meta[0]
+                    & !crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK)
+                    | remap(index);
+            }
+        }
+        self.runs = Bytes::copy_from_slice(bytemuck::cast_slice(&runs));
+        for op in &mut self.ops {
+            let FrameOp::Geometry { clip_index, .. } = op else {
+                continue;
+            };
+            if redirected(*clip_index) {
+                hits = hits.saturating_add(1);
+                *clip_index = remap(*clip_index);
+            }
+        }
+        debug_assert!(self.clips.len() <= max_entries);
+        self.clip_limit_hits = self.clip_limit_hits.saturating_add(hits);
+        self.clip_limit_dropped = self
+            .clip_limit_dropped
+            .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
+        hits
     }
 }
 
@@ -487,7 +583,7 @@ mod tests {
     };
     use crate::{
         math::{DeviceRect, dp, px},
-        paint::instance::InstanceEncoder,
+        paint::instance::{FrameOp, GpuClipEntry, GpuGlyphRun, GpuPrimitive, InstanceEncoder},
         render::{
             compositor::{DamageRects, Plan},
             stats::RenderStats,
@@ -1163,5 +1259,134 @@ mod tests {
         let rects = partial_rects(expanded.plan);
         assert!(rects.contains(&damage_rect(6.0, 6.0, 12.0, 12.0)));
         assert!(rects.contains(&damage_rect(30.0, 30.0, 36.0, 36.0)));
+    }
+
+    fn clip_entry(rect: [f32; 4]) -> GpuClipEntry {
+        GpuClipEntry {
+            rect,
+            corner_radius: [0.0; 4],
+            meta: [0, 1, 0, 0],
+        }
+    }
+
+    fn zero_instance(clip_index: f32) -> GpuPrimitive {
+        GpuPrimitive {
+            bounds: [0.0; 4],
+            corner_radius: [0.0; 4],
+            color0: [0.0; 4],
+            color1: [0.0; 4],
+            params0: [0.0; 4],
+            params1: [clip_index, 0.0, 0.0, 0.0],
+            uv: [0.0; 4],
+            clip_rect: [0.0; 4],
+        }
+    }
+
+    #[test]
+    fn clip_overflow_is_collapsed_to_one_conservative_entry_and_remapped() {
+        let mut payload = FramePayload::empty();
+        payload.clips = (0..8).map(|index| clip_entry([index as f32; 4])).collect();
+        payload.instances = bytes::Bytes::from(
+            bytemuck::cast_slice(&[
+                zero_instance(1.0),
+                zero_instance(3.0),
+                zero_instance(9.0),
+                zero_instance(0.0),
+            ])
+            .to_vec(),
+        );
+        payload.instance_count = 4;
+        payload.drawn_instances = 4;
+        payload.runs = bytes::Bytes::from(
+            bytemuck::cast_slice(&[GpuGlyphRun {
+                color: [1.0; 4],
+                clip_rect: [0.0; 4],
+                meta: [
+                    6 | (3 << crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_SHIFT),
+                    2,
+                ],
+            }])
+            .to_vec(),
+        );
+        payload.run_count = 1;
+        payload.drawn_runs = 1;
+        payload.ops = vec![FrameOp::Geometry {
+            index: 0,
+            clip_index: 9,
+            clip_rect: [0; 4],
+            bounds: damage_rect(0.0, 0.0, 1.0, 1.0),
+            effect: 0,
+        }];
+        let max = 4;
+        let hits = payload.enforce_clip_limit(max);
+        assert_eq!(
+            hits, 4,
+            "边界项(3)、超限实例(9)、glyph run(6) 与几何(9) 都必须被计为重定向"
+        );
+        assert_eq!(payload.clip_limit_hits(), hits);
+        assert_eq!(
+            payload.clip_limit_dropped(),
+            4,
+            "8 条表截断到 4 条 ⇒ 丢弃 4 条"
+        );
+        assert_eq!(payload.clips().len(), max);
+        let overflow = max - 1;
+        let conservative = &payload.clips()[overflow];
+        assert_eq!(conservative.meta, [0, 1, 0, 0], "溢出项是根矩形 clip");
+        assert_eq!(
+            conservative.rect,
+            super::CONSERVATIVE_CLIP_RECT,
+            "溢出项必须保守放大而不是裁剪内容"
+        );
+        let instances = bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes());
+        assert_eq!(instances[0].params1[0], 1.0, "上限内引用保持不变");
+        assert_eq!(
+            instances[1].params1[0], overflow as f32,
+            "边界索引 == max-1 的原始条目被保守项替换，引用同样重定向并计数"
+        );
+        assert_eq!(
+            instances[2].params1[0], overflow as f32,
+            "超限引用折叠到溢出项"
+        );
+        assert_eq!(instances[3].params1[0], 0.0, "哨兵引用保持不变");
+        let runs = bytemuck::cast_slice::<u8, GpuGlyphRun>(payload.run_bytes());
+        assert_eq!(
+            runs[0].meta[0] & crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK,
+            overflow as u32,
+            "glyph run 的 clip 引用同样折叠"
+        );
+        assert_eq!(
+            runs[0].meta[0] >> crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_SHIFT,
+            3,
+            "折叠只改索引，不改变链深字段"
+        );
+        let FrameOp::Geometry { clip_index, .. } = payload.ops()[0] else {
+            panic!("必须是几何 op")
+        };
+        assert_eq!(clip_index, overflow as u32);
+        for instance in bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes()) {
+            assert!((instance.params1[0] as usize) < payload.clips().len());
+        }
+        assert_eq!(payload.enforce_clip_limit(max), 0, "第二次执行必须幂等");
+        assert_eq!(payload.clip_limit_hits(), hits);
+        assert_eq!(payload.clip_limit_dropped(), 4, "截断计数同样幂等");
+    }
+
+    #[test]
+    fn a_clip_table_within_the_limit_is_left_untouched() {
+        let mut payload = FramePayload::empty();
+        payload.clips = (0..3).map(|index| clip_entry([index as f32; 4])).collect();
+        let before = payload.clip_bytes().to_vec();
+        payload.instances =
+            bytes::Bytes::from(bytemuck::cast_slice(&[zero_instance(2.0)]).to_vec());
+        payload.instance_count = 1;
+        payload.drawn_instances = 1;
+        assert_eq!(payload.enforce_clip_limit(super::MAX_CLIP_ENTRIES), 0);
+        assert_eq!(payload.clip_limit_hits(), 0);
+        assert_eq!(payload.clip_limit_dropped(), 0);
+        assert_eq!(payload.clips().len(), 3);
+        assert_eq!(payload.clip_bytes(), before.as_slice());
+        let instances = bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes());
+        assert_eq!(instances[0].params1[0], 2.0);
     }
 }

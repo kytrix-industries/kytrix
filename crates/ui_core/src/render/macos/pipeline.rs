@@ -92,12 +92,14 @@ fn load_library(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlendMode {
     Premultiplied,
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineLayout {
     Quad,
     QuadRun,
+    Clear,
     Layer,
     GeometryUi,
     GeometryTextured(AtlasKind),
@@ -113,7 +115,7 @@ impl PipelineLayout {
 
     fn vertex_stride(self) -> Option<usize> {
         match self {
-            Self::Quad | Self::QuadRun | Self::Layer => None,
+            Self::Quad | Self::QuadRun | Self::Clear | Self::Layer => None,
             Self::GeometryUi => Some(12),
             Self::GeometryTextured(_) => Some(16),
         }
@@ -121,7 +123,7 @@ impl PipelineLayout {
 
     fn second_attribute(self) -> Option<MTLVertexFormat> {
         match self {
-            Self::Quad | Self::QuadRun | Self::Layer => None,
+            Self::Quad | Self::QuadRun | Self::Clear | Self::Layer => None,
             Self::GeometryUi => Some(MTLVertexFormat::Float),
             Self::GeometryTextured(_) => Some(MTLVertexFormat::Float2),
         }
@@ -131,6 +133,7 @@ impl PipelineLayout {
         match self {
             Self::Quad => (QUAD_METALLIB, "vs_main", "ps_main"),
             Self::QuadRun => (QUAD_METALLIB, "vs_run", "ps_run"),
+            Self::Clear => (QUAD_METALLIB, "vs_clear", "ps_clear"),
             Self::Layer => (LAYER_METALLIB, "vs_layer", "ps_layer"),
             Self::GeometryUi => (GEOMETRY_METALLIB, "vs_ui", "ps_ui"),
             Self::GeometryTextured(AtlasKind::Image) => {
@@ -161,6 +164,7 @@ pub(crate) struct PipelineKey {
 pub(crate) struct PipelineSet {
     quad: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quad_run: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    clear: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     layer: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_ui: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     geometry_image: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -168,7 +172,7 @@ pub(crate) struct PipelineSet {
 }
 
 impl PipelineSet {
-    pub(crate) const KEYS: usize = 6;
+    pub(crate) const KEYS: usize = 7;
 
     pub(crate) fn keys(format: MTLPixelFormat, blend: BlendMode) -> [PipelineKey; Self::KEYS] {
         [
@@ -181,6 +185,11 @@ impl PipelineSet {
                 format,
                 blend,
                 layout: PipelineLayout::QuadRun,
+            },
+            PipelineKey {
+                format,
+                blend: BlendMode::Replace,
+                layout: PipelineLayout::Clear,
             },
             PipelineKey {
                 format,
@@ -215,6 +224,7 @@ impl PipelineSet {
         let [
             quad,
             quad_run,
+            clear,
             layer,
             geometry_ui,
             geometry_image,
@@ -223,6 +233,7 @@ impl PipelineSet {
         Self {
             quad,
             quad_run,
+            clear,
             layer,
             geometry_ui,
             geometry_image,
@@ -232,6 +243,10 @@ impl PipelineSet {
 
     pub(crate) fn quad(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
         &self.quad
+    }
+
+    pub(crate) fn clear(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        &self.clear
     }
 
     pub(crate) fn layer(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
@@ -262,6 +277,7 @@ impl PipelineSet {
         let pointers = [
             Retained::as_ptr(&self.quad),
             Retained::as_ptr(&self.quad_run),
+            Retained::as_ptr(&self.clear),
             Retained::as_ptr(&self.layer),
             Retained::as_ptr(&self.geometry_ui),
             Retained::as_ptr(&self.geometry_image),
@@ -321,6 +337,7 @@ pub(crate) fn build_pipeline(
             attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
             attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
         }
+        BlendMode::Replace => {}
     }
     attachment.setWriteMask(MTLColorWriteMask::All);
     device
@@ -369,22 +386,28 @@ mod tests {
     #[test]
     fn the_pipeline_set_keys_match_the_geometry_selector() {
         let keys = PipelineSet::keys(MTLPixelFormat::BGRA8Unorm_sRGB, BlendMode::Premultiplied);
-        assert_eq!(keys.len(), 6);
+        assert_eq!(keys.len(), 7);
         assert_eq!(keys[0].layout, PipelineLayout::Quad);
         assert_eq!(keys[1].layout, PipelineLayout::QuadRun);
-        assert_eq!(keys[2].layout, PipelineLayout::Layer);
+        assert_eq!(keys[2].layout, PipelineLayout::Clear);
         assert_eq!(
-            keys[3].layout,
+            keys[2].blend,
+            BlendMode::Replace,
+            "clear 必须覆盖写而非混合"
+        );
+        assert_eq!(keys[3].layout, PipelineLayout::Layer);
+        assert_eq!(
+            keys[4].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Ui)
         );
         assert_eq!(
-            keys[4].layout,
+            keys[5].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Image,
             })
         );
         assert_eq!(
-            keys[5].layout,
+            keys[6].layout,
             PipelineLayout::for_geometry(GeometryPipeline::Textured {
                 atlas: AtlasKind::Glyph,
             })
@@ -395,6 +418,7 @@ mod tests {
         for layout in [
             PipelineLayout::Quad,
             PipelineLayout::QuadRun,
+            PipelineLayout::Clear,
             PipelineLayout::Layer,
         ] {
             assert_eq!(layout.vertex_stride(), None, "{layout:?} 不用顶点缓冲");

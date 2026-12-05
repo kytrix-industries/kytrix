@@ -299,7 +299,7 @@ struct PipelineCache {
 impl PipelineCache {
     fn new() -> Self {
         Self {
-            entries: HashMap::with_capacity_and_hasher(5, RandomState::new()),
+            entries: HashMap::with_capacity_and_hasher(7, RandomState::new()),
         }
     }
 }
@@ -489,10 +489,10 @@ mod tests {
             .expect("pipeline set");
         let cached = cached_pipelines(&core);
         assert_eq!(
-            cached, 6,
-            "一套 PSO 是 6 条（quad / run / layer / ui / image / glyph）"
+            cached, 7,
+            "一套 PSO 是 7 条（quad / run / clear / layer / ui / image / glyph）"
         );
-        assert!(first.distinct_states(), "6 条 PSO 不能是同一个对象");
+        assert!(first.distinct_states(), "7 条 PSO 不能是同一个对象");
         let second = core
             .pipeline_set(format, BlendMode::Premultiplied)
             .expect("pipeline set");
@@ -502,6 +502,10 @@ mod tests {
             "第二次请求不能新增缓存条目"
         );
         assert!(std::ptr::eq(first.quad(), second.quad()), "quad 命中缓存");
+        assert!(
+            std::ptr::eq(first.clear(), second.clear()),
+            "clear 命中缓存"
+        );
         assert!(
             std::ptr::eq(first.quad_run(), second.quad_run()),
             "run 命中缓存"

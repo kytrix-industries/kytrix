@@ -2000,8 +2000,10 @@ impl UploadArena {
         let instance_count = payload.instance_count();
         let run_count = payload.run_count();
         let quad_count = payload.quad_count();
-        let clips = payload.clips();
-        let clip_count = clips.len() as u32;
+        let clip_count = payload
+            .clips()
+            .len()
+            .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
         let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
         let alpha_count = palette.map_or(1, |palette| palette.alpha_table_len());
@@ -2093,7 +2095,7 @@ impl UploadArena {
                 let instances = payload.instance_bytes();
                 let runs = payload.run_bytes();
                 let quads = payload.quad_bytes();
-                let clip_bytes = payload.clip_bytes();
+                let clip_bytes = payload.clip_bytes_bounded(crate::render::frame::MAX_CLIP_ENTRIES);
                 #[cfg(feature = "perf-probe")]
                 {
                     uploaded = crate::render::stats::glyph_upload_bytes(
