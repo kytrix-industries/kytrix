@@ -382,7 +382,7 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
         quit: state.quit.pending(),
     };
     if !macos_pump::app_round(gate) {
-        sync_display_pacing(app, &state.windows, gate.continuous);
+        sync_display_pacing(app, &state.windows);
         for native in state.windows.iter_mut() {
             native.update_a11y(app);
         }
@@ -390,13 +390,10 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     }
 
     app.run_frame_hook();
-    let continuous = app.needs_continuous_frames();
-    let wake = state.dispatcher.take_frame_wake();
-    if wake || changed || (tick && continuous) {
-        frame_all(app, &state.windows)?;
-    }
-
-    sync_display_pacing(app, &state.windows, continuous);
+    state.dispatcher.take_frame_wake();
+    app.begin_frame_tick()?;
+    sync_begin_frame_clocks(app, &state.windows);
+    sync_display_pacing(app, &state.windows);
 
     if let Some((target, cursor)) = app.take_cursor_change()
         && let Some(native) = state
@@ -423,7 +420,7 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     }
 
     if let Some(native) = state.windows.first() {
-        native.set_animating(app.needs_continuous_frames() || app.a11y_retry_pending());
+        native.set_animating(app.a11y_retry_pending());
         native.set_wake_deadline(app.next_wake_deadline());
     }
 
@@ -462,11 +459,28 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn sync_display_pacing(app: &mut App, windows: &[NativeWindow], continuous: bool) {
+fn sync_begin_frame_clocks(app: &mut App, windows: &[NativeWindow]) {
     for native in windows {
+        let id = native.id();
+        let animating = app.window_needs_service(id);
+        let minimized = !native.is_visible();
+        let native_refresh_hz = native.maximum_frames_per_second();
+        let Some(window) = app.window_mut(id) else {
+            continue;
+        };
+        window.set_frame_refresh_hz(native_refresh_hz);
+        let wants_frame = window.wants_frame();
+        let refresh_hz = window.frame_refresh_hz();
+        window.sync_begin_frame_clock(minimized, animating, wants_frame, refresh_hz);
+    }
+}
+
+fn sync_display_pacing(app: &mut App, windows: &[NativeWindow]) {
+    for native in windows {
+        let id = native.id();
         let visible = native.is_visible();
-        if let Some(window) = app.window_mut(native.id()) {
-            window.set_frame_refresh_hz(native.maximum_frames_per_second());
+        let continuous = app.window_needs_service(id);
+        if let Some(window) = app.window_mut(id) {
             window.sync_pacing(continuous && visible);
         }
     }
@@ -630,16 +644,6 @@ fn recover_window_renderer(
 
 fn request_full_republish_after_recovery(window: &mut Window) {
     window.force_full_republish();
-}
-
-fn frame_all(app: &mut App, windows: &[NativeWindow]) -> Result<(), EngineError> {
-    let visible: SmallVec<[WindowId; 8]> = windows
-        .iter()
-        .filter(|native| native.is_visible())
-        .map(NativeWindow::id)
-        .collect();
-    app.frame_tick_visible(&visible)?;
-    Ok(())
 }
 
 unsafe extern "C-unwind" fn pump_callback(info: *mut c_void) {

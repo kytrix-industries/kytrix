@@ -1,4 +1,4 @@
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 use std::time::Instant;
 
 use super::{App, RemoveOutcome, input};
@@ -239,7 +239,7 @@ pub(crate) fn frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> 
     frame_tick_among(app, None)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
 pub(crate) fn frame_tick_visible(
     app: &mut App,
     visible: &[WindowId],
@@ -294,7 +294,7 @@ fn frame_tick_among(
     })
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> {
     app.poll_window_resources();
     let mut candidates: Vec<(bool, Instant, u64, u32)> = Vec::with_capacity(app.windows.len());

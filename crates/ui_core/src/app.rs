@@ -1986,7 +1986,7 @@ impl App {
         window_set::frame_tick(self)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
     pub(crate) fn frame_tick_visible(
         &mut self,
         visible: &[crate::window::WindowId],
@@ -1994,7 +1994,7 @@ impl App {
         window_set::frame_tick_visible(self, visible)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub(crate) fn begin_frame_tick(
         &mut self,
     ) -> Result<crate::window::resources::FrameTickReport, EngineError> {

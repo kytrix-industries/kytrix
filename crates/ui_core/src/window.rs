@@ -2,7 +2,7 @@ mod a11y;
 pub(crate) mod canvas_text;
 mod focus;
 mod frame;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) mod frame_clock;
 mod paint;
 pub(crate) mod record;
@@ -281,7 +281,7 @@ pub struct Window {
     canvas_text_pending_frames: u8,
     canvas_text_skip_frames: u8,
     refresh_hz: Option<f32>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     frame_clock: frame_clock::FrameClock,
     input_frame_pending: bool,
     scheduler: FrameScheduler,
@@ -389,7 +389,7 @@ impl Window {
             dpi_epoch: 0,
             scroll_epoch: 0,
             refresh_hz: None,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
             frame_clock: frame_clock::FrameClock::default(),
             input_frame_pending: false,
             scheduler: FrameScheduler::new(),
@@ -715,11 +715,11 @@ impl Window {
     pub(crate) fn take_input_frame_pending(&mut self) -> bool {
         core::mem::take(&mut self.input_frame_pending)
     }
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub(crate) fn frame_clock(&self) -> &frame_clock::FrameClock {
         &self.frame_clock
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn sync_begin_frame_clock(
         &self,
         minimized: bool,
@@ -745,7 +745,7 @@ impl Window {
             self.wake_renderer();
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn wake_renderer(&self) {
         if let Some(renderer) = self.renderer.as_ref() {
             renderer.wake();
