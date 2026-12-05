@@ -1181,7 +1181,7 @@ impl SelectorState {
             .label(t_smol!(self.translate, "common.retry"))
             .on_click(move |ctx| {
                 requested.set(true);
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, parent)?;
         self.retry_button = Some(button);

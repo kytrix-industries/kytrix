@@ -460,7 +460,6 @@ impl FrameTicker {
                 if driving.load(Ordering::Acquire) {
                     let handle = handle.clone();
                     handle.send(move |app| {
-                        app.request_frame_hook();
                         let _ = app.request_frame(window);
                     });
                 }

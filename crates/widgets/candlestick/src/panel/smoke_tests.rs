@@ -102,6 +102,7 @@ fn the_panel_builds_syncs_and_releases_cleanly() {
         !harness.with_cx(|cx| panel.sync(cx, &config).expect("steady sync")),
         "a steady sync does no work"
     );
+    harness.drain();
     let requests = harness.frame_requests();
     harness.drain();
     assert_eq!(

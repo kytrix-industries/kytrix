@@ -948,7 +948,7 @@ impl FinancialIndexWidget {
         let app = cx.app_mut();
         match app.after(window, FLASH_TICK, move |app| {
             fired.set(true);
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }) {
             Ok(timer) => self.flash_timer = Some(timer),
             Err(error) => log::warn!("the financial index flash could not be timed: {error}"),
@@ -976,7 +976,7 @@ impl FinancialIndexWidget {
                 let on_confirm = Rc::new(
                     move |app: &mut App, selection: Vec<SelectedFinancialIndex>| {
                         app.write(&confirmed, Some(selection));
-                        let _ = app.request_repaint(window);
+                        let _ = app.request_frame(window);
                     },
                 );
                 match IndexSelector::open(cx, &self.config.selection, on_confirm) {
@@ -1217,7 +1217,7 @@ impl FinancialIndexWidget {
             .on_click(move |ctx| {
                 let _ = ctx.write(&requests, Some(HeaderRequest::Choose));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         choose = choose.disabled(disabled);
         choose.build(cx.app_mut(), window, wrapper)?;
@@ -1279,7 +1279,7 @@ impl FinancialIndexWidget {
             .on_click(move |ctx| {
                 let _ = ctx.write(&requests, Some(HeaderRequest::Mode(mode)));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, wrapper)?;
         Ok(ModeControl { wrapper, button })

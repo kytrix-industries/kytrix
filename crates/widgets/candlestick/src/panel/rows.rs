@@ -274,7 +274,7 @@ impl Rows<'_, '_> {
                 .a11y_label(caption.clone())
                 .on_click(move |ctx| {
                     ctx.write(&edits, Some(PanelEdit::ToggleExpanded(id)));
-                    let _ = ctx.app_mut().request_repaint(window);
+                    let _ = ctx.app_mut().request_frame(window);
                 });
             caret.build(self.cx.app_mut(), window, row)?;
             self.controls.push(Control::Button(caret));
@@ -307,7 +307,7 @@ impl Rows<'_, '_> {
                         enabled: checked,
                     }),
                 );
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         toggle.build(self.cx.app_mut(), window, row)?;
         self.controls.push(Control::Toggle(toggle));
@@ -480,7 +480,7 @@ impl Rows<'_, '_> {
                         on: checked,
                     }),
                 );
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         toggle.build(self.cx.app_mut(), window, holder)?;
         self.controls.push(Control::Toggle(toggle));
@@ -648,7 +648,7 @@ impl Rows<'_, '_> {
             .a11y_label(label)
             .on_click(move |ctx| {
                 ctx.write(&edits, Some(PanelEdit::RemoveLine { id, index }));
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(self.cx.app_mut(), window, holder)?;
         self.controls.push(Control::Button(button));
@@ -680,7 +680,7 @@ impl Rows<'_, '_> {
             .a11y_label(label)
             .on_click(move |ctx| {
                 ctx.write(&edits, Some(PanelEdit::AddLine(id)));
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(self.cx.app_mut(), window, holder)?;
         self.controls.push(Control::Button(button));
@@ -756,7 +756,7 @@ impl Rows<'_, '_> {
         let window = self.cx.window();
         self.cx.app_mut().on_action(action.clone(), move |ctx| {
             ctx.write(&edits, Some(PanelEdit::ToggleExpanded(id)));
-            let _ = ctx.app_mut().request_repaint(window);
+            let _ = ctx.app_mut().request_frame(window);
         });
         self.actions.push(action.clone());
         action

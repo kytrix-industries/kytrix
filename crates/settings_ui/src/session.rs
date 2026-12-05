@@ -173,7 +173,7 @@ impl SettingsStore {
             change.apply(&mut candidate);
         }
         if candidate == current {
-            app.request_repaint(window).ok();
+            app.request_frame(window).ok();
             return Ok(());
         }
 
@@ -181,7 +181,7 @@ impl SettingsStore {
         if let Err(error) = &result {
             *self.inner.failure.borrow_mut() = Some(error.clone());
         }
-        app.request_repaint(window).ok();
+        app.request_frame(window).ok();
         result
     }
 

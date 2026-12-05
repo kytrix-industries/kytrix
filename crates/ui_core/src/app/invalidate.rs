@@ -46,10 +46,6 @@ pub(crate) fn request_full_repaint(app: &mut App, window: WindowId) -> Result<()
     Ok(())
 }
 
-pub(crate) fn request_repaint_window(app: &mut App, window: WindowId) -> Result<(), EngineError> {
-    request_full_repaint(app, window)
-}
-
 pub(crate) fn request_node_repaint(
     app: &mut App,
     window: WindowId,

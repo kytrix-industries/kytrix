@@ -432,7 +432,7 @@ impl DialogState {
             if let Some(address) = address {
                 ctx.write(&add_request, Some(address));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             }
         });
         Ok(())
@@ -577,7 +577,7 @@ impl DialogState {
                         if *ctx.read(&ready) && ctx.read(&operation).is_none() {
                             ctx.update(&reload, |requests| *requests += 1);
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(app, window, parent)?;
@@ -615,7 +615,7 @@ impl DialogState {
                         if let Some(address) = address {
                             ctx.write(&add_request, Some(address));
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(app, window, parent)?;
@@ -631,7 +631,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         ctx.update(&reload, |requests| *requests += 1);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.retry = Some(button);
@@ -667,7 +667,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         dialog.close(ctx.app_mut());
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.close = Some(button);
@@ -862,7 +862,7 @@ impl DialogState {
                         if let Some(address) = address {
                             ctx.write(&delete_request, Some(address));
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(cx.app_mut(), window, slot)?;

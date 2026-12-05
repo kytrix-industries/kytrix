@@ -500,7 +500,7 @@ impl ProfileMenu {
                 result,
             });
             handle.send(move |app| {
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         });
     }
@@ -576,7 +576,7 @@ impl ProfileMenu {
                 result,
             });
             handle.send(move |app| {
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         });
     }
@@ -913,7 +913,7 @@ impl ProfileMenu {
             };
             let _ = events.send(MenuEvent::SignIn { outcome });
             handle.send(move |app| {
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         });
         state.sign_in = Some(cancel);
@@ -921,7 +921,7 @@ impl ProfileMenu {
         let confirm = t_smol!(translate, "window.account.cancel_sign_in");
         let on_confirm: AlertAction = Rc::new(move |app: &mut App| {
             let _ = app.write(&request, Some(MenuRequest::CancelSignIn));
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         });
         self.show_alert(
             app,
@@ -1011,7 +1011,7 @@ impl ProfileMenu {
             let result = accounts.create_dashboard_handoff().await;
             let _ = events.send(MenuEvent::Handoff { user_id, result });
             handle.send(move |app| {
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         });
     }
@@ -1066,7 +1066,7 @@ impl ProfileMenu {
         let window = state.window;
         let on_confirm: AlertAction = Rc::new(move |app: &mut App| {
             let _ = app.write(&request, Some(MenuRequest::ConfirmSignOut));
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         });
         self.show_alert(
             app,
@@ -1120,7 +1120,7 @@ impl ProfileMenu {
                 if clears_account {
                     let _ = events.send(MenuEvent::Invalidated);
                     handle.send(move |app| {
-                        let _ = app.request_repaint(window);
+                        let _ = app.request_frame(window);
                     });
                 }
                 let next = tokio::select! {
@@ -1333,7 +1333,7 @@ fn trigger_on_click(
     move |ctx| {
         ctx.write(&request, Some(MenuRequest::Trigger));
         let window = ctx.window();
-        let _ = ctx.app_mut().request_repaint(window);
+        let _ = ctx.app_mut().request_frame(window);
     }
 }
 

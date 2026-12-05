@@ -564,7 +564,7 @@ impl PageView for TranslationPage {
         }
 
         if changed {
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }
 
         Ok(())

@@ -92,7 +92,7 @@ impl ConfigHub {
     fn repaint_all(app: &mut App) {
         let windows: Vec<_> = app.windows().map(|(id, _)| id).collect();
         for window in windows {
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }
     }
 

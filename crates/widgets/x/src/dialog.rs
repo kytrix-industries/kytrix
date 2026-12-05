@@ -825,7 +825,7 @@ impl DialogState {
                         }
                         ctx.write(&page, DialogPage::Add);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.add_account = Some(button);
@@ -851,7 +851,7 @@ impl DialogState {
                         }
                         ctx.update(&reload, |requests| *requests += 1);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.refresh = Some(button);
@@ -868,7 +868,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         ctx.write(&page, DialogPage::Monitored);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.back = Some(button);
@@ -917,7 +917,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         dialog.close(ctx.app_mut());
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.close = Some(button);
@@ -932,7 +932,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         ctx.update(&reload, |requests| *requests += 1);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.retry = Some(button);
@@ -1167,7 +1167,7 @@ impl DialogState {
                         if let Some(x_user_id) = x_user_id {
                             ctx.write(&delete_request, Some(x_user_id));
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(cx.app_mut(), window, slot)?;
@@ -1256,7 +1256,7 @@ impl DialogState {
                         if let Some(username) = username {
                             ctx.write(&add_request, Some(username));
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(cx.app_mut(), window, slot)?;
@@ -2225,7 +2225,7 @@ fn offer_search(
     };
     ctx.write(search_request, Some(query));
     let window = ctx.window();
-    let _ = ctx.app_mut().request_repaint(window);
+    let _ = ctx.app_mut().request_frame(window);
 }
 
 fn report_text(notice: &SelectionNotice, translate: &Translate) -> (SmolStr, SmolStr) {

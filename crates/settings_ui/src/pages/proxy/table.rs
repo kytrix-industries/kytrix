@@ -250,7 +250,7 @@ fn open_row(
         ProxyIntent::Edit(name)
     };
     ctx.write(&request, Some(intent));
-    let _ = ctx.app_mut().request_repaint(window);
+    let _ = ctx.app_mut().request_frame(window);
 }
 
 impl PageView for ProxyTablePage {
@@ -324,7 +324,7 @@ impl PageView for ProxyTablePage {
             .label(add_label)
             .on_click(move |ctx: &mut ActionCtx<'_>| {
                 ctx.write(&request, Some(ProxyIntent::Add));
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         add_button.build(app, window, add_holder)?;
         self.add_button = Some(add_button);

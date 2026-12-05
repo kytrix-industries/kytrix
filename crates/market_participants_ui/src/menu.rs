@@ -497,7 +497,7 @@ impl MenuInner {
             let result = directory.load(venue).await;
             if outcome_tx.send(LoadOutcome { venue, result }).is_ok() {
                 wake.send(move |app| {
-                    let _ = app.request_repaint(window);
+                    let _ = app.request_frame(window);
                 });
             }
         }));

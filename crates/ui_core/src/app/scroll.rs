@@ -190,14 +190,14 @@ pub(crate) fn scroll_to(
         geometry: true,
         order: false,
     });
-    app.request_frame_hook();
+    app.wake();
     app.rewindow_virtual(window, node);
     Ok(())
 }
 
 pub(crate) fn normalize_scroll_offsets(app: &mut App, window: WindowId) {
     if app.clamp_scroll_offsets(window) {
-        app.request_frame_hook();
+        app.wake();
     }
 }
 

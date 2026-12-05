@@ -529,7 +529,7 @@ impl GalleryCore {
                             core.toggle_filter(category);
                             core.chrome.as_ref().map(|chrome| chrome.input.editable)
                         };
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                         if let Some(input) = input {
                             ctx.app_mut().set_focus(window, Some(input));
                         }

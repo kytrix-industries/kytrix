@@ -731,7 +731,7 @@ impl HyperliquidWalletWidget {
                 ctx.write(&intent, Some(Intent::OpenWallet(index)));
                 ctx.update(&intents, |count| *count += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
             self.row_actions.push(action);
         }
@@ -787,7 +787,7 @@ impl HyperliquidWalletWidget {
                     ctx.write(&intent, Some(Intent::SelectTab(tab)));
                     ctx.update(&intents, |count| *count += 1);
                     let window = ctx.window();
-                    let _ = ctx.app_mut().request_repaint(window);
+                    let _ = ctx.app_mut().request_frame(window);
                 });
             button.build(cx.app_mut(), window, strip)?;
             self.tab_buttons.push((tab, button));
@@ -1765,7 +1765,7 @@ impl HyperliquidWalletWidget {
                     ctx.write(&intent, Some(Intent::RetryWallet(target.clone())));
                     ctx.update(&intents, |count| *count += 1);
                     let window = ctx.window();
-                    let _ = ctx.app_mut().request_repaint(window);
+                    let _ = ctx.app_mut().request_frame(window);
                 });
             button.build(cx.app_mut(), window, slot)?;
             retry = Some(button);
@@ -1794,7 +1794,7 @@ impl HyperliquidWalletWidget {
                     ctx.write(&intent, Some(Intent::RetryTimeline(target.clone())));
                     ctx.update(&intents, |count| *count += 1);
                     let window = ctx.window();
-                    let _ = ctx.app_mut().request_repaint(window);
+                    let _ = ctx.app_mut().request_frame(window);
                 });
             button.build(cx.app_mut(), window, slot)?;
             timeline_retry = Some(button);
@@ -1919,7 +1919,7 @@ impl HyperliquidWalletWidget {
                 ctx.write(&intent_signal, Some(intent.clone()));
                 ctx.update(&intents, |count| *count += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         let wrapper = NodeBuilder::boxed()
             .style(StyleBuilder::new().flex_none().build())
@@ -2016,7 +2016,7 @@ impl HyperliquidWalletWidget {
         if let Some(list) = &self.list {
             for (index, node) in list.mounted_rows(cx.app()) {
                 if Some(index) == previous || Some(index) == self.hovered_row {
-                    let _ = cx.request_node_repaint(node);
+                    let _ = cx.request_repaint(node);
                 }
             }
         }

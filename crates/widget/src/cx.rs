@@ -153,10 +153,6 @@ impl<'a> WidgetCx<'a> {
         self.app.request_node_repaint(self.window, node)
     }
 
-    pub fn request_node_repaint(&mut self, node: NodeId) -> Result<bool, EngineError> {
-        self.app.request_node_repaint(self.window, node)
-    }
-
     pub fn set_a11y_patch(&mut self, node: NodeId, patch: A11yPatch) -> Result<(), EngineError> {
         self.app.set_a11y_patch(self.window, node, patch)
     }

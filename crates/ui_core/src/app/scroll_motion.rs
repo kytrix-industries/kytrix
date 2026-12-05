@@ -184,7 +184,7 @@ fn apply_target(app: &mut App, window: WindowId, node: NodeId, offset: LogicalPo
     release_virtual(app, window, node);
     let handle = ScrollHandle::new(window, node);
     let _ = app.scroll_to(&handle, offset);
-    app.request_frame_hook();
+    app.wake();
 }
 
 pub(crate) fn catch_up_all(app: &mut App, window: WindowId, finish: bool) {

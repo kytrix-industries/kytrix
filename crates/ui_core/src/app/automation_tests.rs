@@ -132,8 +132,11 @@ fn the_frame_cursor_should_be_the_committed_one() {
     frame(&mut app, window);
     let first = app.frame_index(window).expect("alive").get();
 
-    app.request_repaint_window(window)
-        .expect("the window is alive");
+    app.request_repaint(
+        window,
+        LogicalRect::new(px(0.0), px(0.0), px(16.0), px(16.0)),
+    )
+    .expect("the window is alive");
     frame(&mut app, window);
     let second = app.frame_index(window).expect("alive").get();
 

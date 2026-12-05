@@ -309,7 +309,7 @@ impl InstrumentSelector {
             selector.finish(app);
             return false;
         }
-        let _ = app.request_repaint(window);
+        let _ = app.request_frame(window);
         true
     }
 
@@ -341,7 +341,7 @@ impl SelectorState {
                 let handle = app.handle();
                 Arc::new(move || {
                     handle.send(move |app| {
-                        let _ = app.request_repaint(window);
+                        let _ = app.request_frame(window);
                     });
                 })
             },
@@ -695,7 +695,7 @@ impl SelectorState {
         self.follow_catalog_generation(app);
         self.write_list_message(app);
         if ranked {
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
         }
 
         let mut changed = false;
@@ -708,7 +708,7 @@ impl SelectorState {
             .and_then(|dialog| dialog.sync(app).ok())
             .unwrap_or(false);
         if changed {
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
         }
         if self.closed.get() {
             self.finish(app);
@@ -973,7 +973,7 @@ impl SelectorState {
             if let Err(error) = self.list.set_items(app, self.matched.len()) {
                 log::warn!("refilling the listing list failed: {error}");
             }
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
         }
         self.write_selected(app);
     }

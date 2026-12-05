@@ -750,7 +750,7 @@ impl SolanaWalletWidget {
             .on_click(move |ctx| {
                 ctx.update(&manage_requests, |requests| *requests += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, wrapper)?;
 
@@ -2515,7 +2515,7 @@ mod tests {
             "the stand-in says the feed holds nothing"
         );
         assert!(
-            !harness.tree().child_count(empty) == 0,
+            harness.tree().child_count(empty) != 0,
             "the stand-in draws its sentence"
         );
         let list = pane.widget.list.as_ref().expect("the body built the list");

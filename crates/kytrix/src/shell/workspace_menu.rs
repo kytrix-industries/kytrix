@@ -537,7 +537,7 @@ impl MenuInner {
                 activate_intents
                     .borrow_mut()
                     .push(Intent::SelectWorkspace(name.clone()));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
                 activate_panel.close(app);
             });
         }

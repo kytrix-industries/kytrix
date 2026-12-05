@@ -762,7 +762,7 @@ impl FormBuild<'_> {
                 &authenticated,
                 authorization == Authorization::UsernameAndPassword,
             );
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         });
         self.choice_row(app, parent, AUTHORIZATION_SELECTOR, label, &select)?;
         self.controls.borrow_mut().authorization = Some(select.clone());
@@ -797,7 +797,7 @@ impl FormBuild<'_> {
                 return;
             };
             draft.borrow_mut().resolve_dns_at_remote = DnsMode::of_id(id).resolve_dns_at_remote();
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         });
         self.choice_row(app, parent, DNS_MODE_SELECTOR, label, &select)?;
         self.controls.borrow_mut().dns_mode = Some(select.clone());
@@ -970,7 +970,7 @@ fn confirm(
                     .unwrap_or_default();
                 app.write(&errors[field.index()], message);
             }
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
             return;
         }
     };
@@ -988,7 +988,7 @@ fn confirm(
     {
         dialog.close(app);
     }
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn layout_box(

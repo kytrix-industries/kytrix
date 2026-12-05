@@ -544,7 +544,7 @@ impl XWidget {
                     return;
                 };
                 ctx.write(&retry_request, Some(url));
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
 
         Self {
@@ -1038,7 +1038,7 @@ impl XWidget {
             button = button.on_click(move |ctx| {
                 ctx.update(&requests, |requests| *requests += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         } else {
             button = button.disabled(true);

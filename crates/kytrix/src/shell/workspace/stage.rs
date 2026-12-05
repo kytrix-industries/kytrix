@@ -160,7 +160,7 @@ impl Stage {
         let window = self.window;
         WidgetConfigChange::new(move |app: &mut App| {
             dirty.set(true);
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         })
     }
 
@@ -514,7 +514,7 @@ impl Stage {
                         delta,
                     };
                     let window = ctx.window();
-                    ctx.app_mut().request_repaint(window).ok();
+                    ctx.app_mut().request_frame(window).ok();
                     intents.borrow_mut().push(intent);
                 }
             });

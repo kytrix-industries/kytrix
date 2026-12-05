@@ -20,6 +20,16 @@ use crate::{
     window::WindowOptions,
 };
 
+pub fn device_dir() -> &'static str {
+    if cfg!(windows) {
+        "warp"
+    } else if cfg!(target_os = "macos") {
+        "metal-real"
+    } else {
+        "lavapipe"
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SnapshotCase {
     pub scene: SnapshotScene,

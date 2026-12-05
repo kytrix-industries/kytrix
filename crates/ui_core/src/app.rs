@@ -496,11 +496,6 @@ impl App {
         }
     }
 
-    pub fn request_frame_hook(&mut self) {
-        self.note_frame_hook_trigger(FrameHookTrigger::Explicit);
-        self.wake();
-    }
-
     pub(crate) fn note_frame_hook_trigger(&mut self, trigger: FrameHookTrigger) {
         self.frame_hook_triggers.insert(trigger);
     }
@@ -1020,10 +1015,6 @@ impl App {
         damage: crate::math::LogicalRect,
     ) -> Result<(), EngineError> {
         invalidate::request_repaint(self, window, damage)
-    }
-
-    pub fn request_repaint_window(&mut self, window: WindowId) -> Result<(), EngineError> {
-        invalidate::request_repaint_window(self, window)
     }
 
     pub fn request_node_repaint(

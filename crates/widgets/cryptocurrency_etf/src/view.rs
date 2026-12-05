@@ -1111,7 +1111,7 @@ impl CryptocurrencyEtfWidget {
             .on_click(move |ctx| {
                 ctx.update(&requests, |request| *request = Some(HeaderRequest::Refresh));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, parent)?;
         Ok(button)
@@ -1299,7 +1299,7 @@ fn hand_over_select(
         return;
     };
     app.write(&requests, Some(request));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn sync_chosen(select: &Select, cx: &mut WidgetCx<'_>, id: &SmolStr, disabled: bool) {

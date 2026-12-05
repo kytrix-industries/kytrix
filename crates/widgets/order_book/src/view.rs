@@ -266,7 +266,7 @@ fn tick_depth(app: &mut App, state: Rc<DepthTickerState>) {
     let span = *app.read(&state.span);
     let next = depth_animation_progress_after(progress, span, DEPTH_ANIMATION_TICK);
     app.write(&state.progress, next);
-    let _ = app.request_repaint(state.window);
+    let _ = app.request_frame(state.window);
     if !depth_is_active(next, span) {
         state.ticking.set(false);
         return;
@@ -1887,7 +1887,7 @@ fn hand_over_selection(
     window: WindowId,
 ) {
     app.write(&requests, Some(selection));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn hand_over_header_request(
@@ -1897,7 +1897,7 @@ fn hand_over_header_request(
     window: WindowId,
 ) {
     app.write(&requests, Some(request));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn aligned_text(size: LogicalPx) -> TextStylePatch {

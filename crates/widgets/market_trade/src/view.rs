@@ -814,7 +814,7 @@ fn hand_over_selection(
     window: WindowId,
 ) {
     app.write(&requests, Some(selection));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 #[cfg(test)]

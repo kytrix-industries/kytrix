@@ -224,7 +224,7 @@ impl Shell {
     fn apply_intent(&mut self, app: &mut App, intent: Intent) -> Result<(), EngineError> {
         if let Some(control) = intent.window_control() {
             let _ = app.request_window_control(self.window, control);
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
             return Ok(());
         }
         match intent {

@@ -1742,8 +1742,10 @@ fn advancing_the_clock_should_fire_the_armed_countdown() {
     pane.draw(&mut harness);
     assert!(pane.widget.countdown_timer.is_some());
 
+    let requests = harness.frame_requests();
+    harness.advance(Duration::from_millis(1_100));
     assert!(
-        harness.advance(Duration::from_millis(1_100)),
+        harness.frame_requests() > requests,
         "the timer's callback asks for the frame that presents its write"
     );
     pane.frame(&mut harness);

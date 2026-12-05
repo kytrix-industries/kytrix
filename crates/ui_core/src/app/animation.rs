@@ -1574,7 +1574,8 @@ mod target_tests {
         );
 
         for _ in 0..3 {
-            app.app_mut().request_frame_hook();
+            app.app_mut()
+                .note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::Explicit);
             app.app_mut().run_frame_hook();
         }
         assert_eq!(
@@ -1582,25 +1583,6 @@ mod target_tests {
             5,
             "反向门禁：强制每轮请求 hook ⇒ 计数必须增长（计数器能发现变异）"
         );
-    }
-
-    #[test]
-    fn request_frame_hook_wakes_the_hook_without_an_animation() {
-        use std::{cell::Cell, rc::Rc};
-
-        let (mut app, _) = app_with_box(PaintSpec::default());
-        let calls = Rc::new(Cell::new(0u32));
-        let counted = Rc::clone(&calls);
-        app.app_mut().on_frame(move |_| {
-            counted.set(counted.get() + 1);
-        });
-        app.app_mut().run_frame_hook();
-        assert_eq!(calls.get(), 1);
-        app.app_mut().run_frame_hook();
-        assert_eq!(calls.get(), 1, "空闲轮不得跑 hook");
-        app.app_mut().request_frame_hook();
-        app.app_mut().run_frame_hook();
-        assert_eq!(calls.get(), 2, "request_frame_hook 是显式触发源");
     }
 
     fn animated_translate(app: &TestApp, node: crate::node::id::NodeId) -> LogicalPoint {

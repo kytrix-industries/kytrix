@@ -309,7 +309,7 @@ impl<S: PredictionEventSource> PredictionEventSelector<S> {
             return false;
         }
         selector.inner.borrow_mut().reload(app);
-        let _ = app.request_repaint(window);
+        let _ = app.request_frame(window);
         true
     }
 
@@ -441,7 +441,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                 .map_err(PredictionSelectorError::Market);
             if tx.send(LoadOutcome { generation, result }).is_ok() {
                 repaint.send(move |app| {
-                    let _ = app.request_repaint(window);
+                    let _ = app.request_frame(window);
                 });
             }
         });
@@ -479,7 +479,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
             }
         }
         self.bump_revision();
-        let _ = app.request_repaint(self.window);
+        let _ = app.request_frame(self.window);
     }
 
     fn search_changed(&mut self, app: &mut App, query: &str) {
@@ -700,7 +700,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
             let repaint = repaint.clone();
             move || {
                 repaint.send(move |app| {
-                    let _ = app.request_repaint(window);
+                    let _ = app.request_frame(window);
                 });
             }
         };
@@ -810,7 +810,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                 if outcome.is_err() {
                     self.translation = None;
                     self.bump_revision();
-                    let _ = app.request_repaint(self.window);
+                    let _ = app.request_frame(self.window);
                 }
             }
             TranslationEvent::Chunk {
@@ -834,7 +834,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                         run.cancel.cancel();
                     }
                     self.bump_revision();
-                    let _ = app.request_repaint(self.window);
+                    let _ = app.request_frame(self.window);
                     return;
                 }
                 let Ok(translated) = outcome else {
@@ -855,7 +855,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                     }
                 }
                 self.bump_revision();
-                let _ = app.request_repaint(self.window);
+                let _ = app.request_frame(self.window);
             }
             TranslationEvent::TimedOut { generation } => {
                 if self
@@ -870,7 +870,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
                     run.cancel.cancel();
                 }
                 self.bump_revision();
-                let _ = app.request_repaint(self.window);
+                let _ = app.request_frame(self.window);
             }
         }
     }
@@ -884,7 +884,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         if !self.translations.is_empty() {
             self.translations.clear();
             self.bump_revision();
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
         }
     }
 
@@ -1350,7 +1350,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
             .and_then(|dialog| dialog.sync(app).ok())
             .unwrap_or(false);
         if changed {
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
         }
         if self.closed.get() {
             self.finish(app);
@@ -1367,7 +1367,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         self.settings_language = settings_language;
         self.cancel_translation(app);
         self.bump_revision();
-        let _ = app.request_repaint(self.window);
+        let _ = app.request_frame(self.window);
     }
 
     fn follow_search(&mut self, app: &mut App) {
@@ -1884,7 +1884,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         self.selected = Some(event);
         self.selected_title = Some(title);
         self.bump_revision();
-        let _ = app.request_repaint(self.window);
+        let _ = app.request_frame(self.window);
     }
 
     fn finish(&mut self, app: &mut App) {

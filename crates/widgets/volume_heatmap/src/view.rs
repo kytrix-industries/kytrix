@@ -956,7 +956,7 @@ impl VolumeHeatMapWidget {
                     return;
                 };
                 app.write(&requests, Some(HeaderRequest::Venue(venue)));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         let items = self.venue_items(&translate);
         select
@@ -1074,7 +1074,7 @@ impl VolumeHeatMapWidget {
             .on_click(move |ctx| {
                 ctx.update(&requests, |request| *request = Some(HeaderRequest::Refresh));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, parent)?;
         Ok(button)

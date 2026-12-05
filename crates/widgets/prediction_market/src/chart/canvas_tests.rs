@@ -615,7 +615,7 @@ fn a_font_stack_change_should_not_rewrite_the_chart_canvas() {
     harness
         .app
         .app_mut()
-        .request_repaint(window)
+        .request_frame(window)
         .expect("the host repaints after a font stack change");
     harness.app.drain();
 
