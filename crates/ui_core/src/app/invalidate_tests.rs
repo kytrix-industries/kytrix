@@ -1370,3 +1370,144 @@ fn hiding_and_showing_a_subtree_converges_layout_work() {
         "恢复显示后 LAYOUT 工作必须排空"
     );
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn display_none_hide_show_converges_layout_and_scene() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let container = NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(20.0),
+            px(20.0),
+            px(60.0),
+            px(60.0),
+        )))
+        .paint(paint())
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("container");
+    NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(5.0),
+            px(5.0),
+            px(20.0),
+            px(20.0),
+        )))
+        .paint(paint())
+        .build(
+            app.window_mut(window).expect("window").tree_mut(),
+            container,
+        )
+        .expect("child");
+    frame(&mut app, window);
+    assert_eq!(
+        primitives(&app, window),
+        2,
+        "前置：容器与子节点各有一条图元"
+    );
+
+    let mut style = app
+        .window(window)
+        .expect("window")
+        .tree()
+        .get(container)
+        .expect("container")
+        .style()
+        .clone();
+    for round in 0..10 {
+        let mut hidden = style.clone();
+        hidden.display(taffy::style::Display::None);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(container, hidden)
+            .expect("container");
+        frame(&mut app, window);
+        assert!(
+            !app.window(window).expect("window").tree().has_layout_work(),
+            "第 {round} 次隐藏后不得残留 LAYOUT"
+        );
+        assert_eq!(primitives(&app, window), 0, "隐藏子树零图元");
+
+        let mut shown = style.clone();
+        shown.display(taffy::style::Display::Flex);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(container, shown)
+            .expect("container");
+        frame(&mut app, window);
+        assert!(
+            !app.window(window).expect("window").tree().has_layout_work(),
+            "第 {round} 次显示后不得残留 LAYOUT"
+        );
+        assert_eq!(primitives(&app, window), 2, "恢复后图元必须回来");
+        style = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(container)
+            .expect("container")
+            .style()
+            .clone();
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn clip_resize_culls_and_restores_descendant_pixels() {
+    let (_rt, mut app, window) = setup();
+    let root = app.window(window).expect("window").tree().root();
+    let container_rect = LogicalRect::new(px(20.0), px(20.0), px(80.0), px(80.0));
+    let mut style = positioned(container_rect);
+    style.clip = crate::paint::style::Clip::Bounds;
+    let container = NodeBuilder::boxed()
+        .style(style)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("clip 容器");
+    NodeBuilder::boxed()
+        .style(positioned(LogicalRect::new(
+            px(40.0),
+            px(10.0),
+            px(20.0),
+            px(20.0),
+        )))
+        .paint(paint())
+        .build(
+            app.window_mut(window).expect("window").tree_mut(),
+            container,
+        )
+        .expect("child");
+    frame(&mut app, window);
+    assert_eq!(primitives(&app, window), 1, "前置：子节点在图元里");
+
+    let mut shrunk = positioned(LogicalRect::new(px(20.0), px(20.0), px(0.0), px(0.0)));
+    shrunk.clip = crate::paint::style::Clip::Bounds;
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style(container, shrunk)
+        .expect("container");
+    frame(&mut app, window);
+    assert_eq!(
+        primitives(&app, window),
+        0,
+        "clip 缩小到零面积后子树必须被完全裁剪（不得残留图元）"
+    );
+
+    let mut restored = positioned(container_rect);
+    restored.clip = crate::paint::style::Clip::Bounds;
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .set_style(container, restored)
+        .expect("container");
+    frame(&mut app, window);
+    assert_eq!(primitives(&app, window), 1, "clip 恢复后子树必须重新绘制");
+    assert!(!app.window(window).expect("window").tree().has_layout_work());
+}
+
+#[cfg(feature = "test-support")]
+fn primitives(app: &App, window: WindowId) -> usize {
+    app.window(window).expect("window").scene().iter().count()
+}

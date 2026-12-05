@@ -500,4 +500,83 @@ mod tests {
             "不存在的窗口返回 None（平台建窗路径据此跳过）"
         );
     }
+
+    #[test]
+    fn display_none_subtree_leaves_the_a11y_projection_and_repairs_focus() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions {
+            title: SmolStr::new_static("a11y-hidden"),
+            size: LogicalSize::new(px(320.0), px(240.0)),
+            ..WindowOptions::default()
+        });
+        let root = app.window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(10.0), px(10.0), px(80.0), px(30.0)))
+            .focus(crate::focus::behavior::FocusBehavior::Programmatic)
+            .paint(white())
+            .bind_a11y(|_cx| A11yPatch {
+                label: Some(SmolStr::new_static("按钮")),
+                ..A11yPatch::default()
+            })
+            .build(app.window_mut(window).expect("window").tree_mut(), root)
+            .expect("焦点节点");
+        let first = app.frame(window).expect("window").expect("首帧");
+        assert!(
+            matches!(first, FrameOutcome::Committed(_)),
+            "首帧必须提交（实际 {first:?}）"
+        );
+        let _ = app.a11y_take(window).expect("首笔 a11y 交付");
+        assert!(app.set_focus(window, Some(node)), "前置：节点可聚焦");
+        let _ = app.frame(window).expect("window").expect("焦点帧");
+        let _ = app.a11y_take(window);
+
+        let mut hidden = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("节点")
+            .style()
+            .clone();
+        hidden.display(taffy::style::Display::None);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(node, hidden)
+            .expect("节点");
+        let _ = app.frame(window).expect("window").expect("隐藏帧");
+        assert_ne!(
+            app.focus(window).node,
+            Some(node),
+            "display:none 后焦点必须从隐藏节点修复离开"
+        );
+        let snapshot = app.a11y_take(window).expect("语义变化必须交付 a11y");
+        assert!(
+            snapshot.node_for(node).is_none_or(|record| record.hidden),
+            "display:none 节点不得出现在可见语义树"
+        );
+
+        let mut shown = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("节点")
+            .style()
+            .clone();
+        shown.display(taffy::style::Display::Flex);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(node, shown)
+            .expect("节点");
+        let _ = app.frame(window).expect("window").expect("显示帧");
+        let snapshot = app.a11y_take(window).expect("恢复显示必须交付 a11y");
+        let record = snapshot.node_for(node).expect("恢复后节点回到 a11y 树");
+        assert!(!record.hidden, "恢复显示后节点不得再标记 hidden");
+    }
 }

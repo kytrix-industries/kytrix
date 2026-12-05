@@ -3559,4 +3559,77 @@ mod tests {
         let diff = compare_pixels(&merged_pixels, &split_pixels, &[]);
         assert_eq!(diff.span, 0, "glyph 合批像素差必须为 0：{diff:?}");
     }
+
+    #[test]
+    fn a_clip_shrunk_to_empty_culls_descendant_pixels_and_restore_repaints_them() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let clip_style = |width: f32| {
+            let mut style = StyleBuilder::new()
+                .absolute()
+                .left(px(10.0))
+                .top(px(10.0))
+                .size(px(width), px(60.0))
+                .build();
+            style.clip = crate::paint::style::Clip::Bounds;
+            style
+        };
+        let container = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(clip_style(60.0))
+                .build(tree, root)
+                .expect("clip 容器")
+        };
+        let child = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(40.0))
+                        .top(px(10.0))
+                        .size(px(20.0), px(20.0))
+                        .build(),
+                )
+                .paint(blue())
+                .build(tree, container)
+                .expect("子节点")
+        };
+        let _ = drain(&mut app);
+        let before = baseline(&app);
+        assert_eq!(
+            pixel_at(&before, (60, 30)),
+            BLUE,
+            "前置：clip 容器有面积时子节点像素可见"
+        );
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.set_style(container, clip_style(0.0)).expect("容器");
+        }
+        let _ = drain(&mut app);
+        let shrunk = baseline(&app);
+        assert_eq!(
+            pixel_at(&shrunk, (60, 30)),
+            WHITE,
+            "clip 缩小到零面积后子节点不得残留像素（完全裁剪）"
+        );
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.set_style(container, clip_style(60.0)).expect("容器");
+        }
+        let _ = drain(&mut app);
+        let restored = baseline(&app);
+        assert_eq!(
+            pixel_at(&restored, (60, 30)),
+            BLUE,
+            "clip 恢复后子节点像素必须重新绘制"
+        );
+        let _ = child;
+    }
 }

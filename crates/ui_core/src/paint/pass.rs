@@ -1133,6 +1133,13 @@ fn paint_node_emit(
         }
         hide_node_content(context, node, clip, total);
     }
+    if clip.covering.is_some_and(crate::math::DeviceRect::is_empty)
+        && transform.is_none()
+        && state.scroll.is_none()
+    {
+        hide_subtree(context, node, clip, total);
+        return Ok(None);
+    }
     let scroll_layer = state
         .scroll
         .filter(|_| context.mode.is_full() && !hidden && popup_scale.is_none())
@@ -7625,8 +7632,11 @@ mod tests {
         let report = h.paint();
 
         assert!(
-            chain_clip_rect(&h, child).is_empty(),
-            "空 padding box 必须原样进 chain（即使 rect 为空）"
+            h.tree
+                .chunk_of(child)
+                .and_then(|chunk| h.scene().chunk_primitives(chunk))
+                .is_none_or(<[Primitive]>::is_empty),
+            "空 padding box 完全裁剪子树：不得生成图元（B1 在 CPU 侧直接剔除）"
         );
         assert_eq!(report.damage.rects, 0, "空 clip 内的 damage 必须被裁空");
         assert!(!report.damage.full);
@@ -12077,5 +12087,81 @@ mod tests {
             0.25,
             "重绘后调色板的 α 必须是新值（无旧 α 残留）"
         );
+    }
+
+    #[test]
+    fn display_none_container_clears_descendant_chunks_and_restores_on_show() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let container = NodeBuilder::boxed()
+            .style(fixed_style(60.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("挂载容器");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, container)
+            .expect("挂载子节点");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(!h.scene().is_empty(), "前置：容器与子节点都已绘制");
+
+        let mut style = h.tree.get(container).expect("容器").style().clone();
+        style.display(taffy::style::Display::None);
+        h.tree.set_style(container, style).expect("容器存在");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(h.scene().is_empty(), "display:none 子树不得留下任何图元");
+        assert!(
+            chunk_primitives(&h, child).is_empty(),
+            "子节点 chunk 必须清空"
+        );
+
+        let mut style = h.tree.get(container).expect("容器").style().clone();
+        style.display(taffy::style::Display::Flex);
+        h.tree.set_style(container, style).expect("容器存在");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(
+            !chunk_primitives(&h, child).is_empty(),
+            "恢复显示后子节点必须重新发射图元"
+        );
+    }
+
+    #[test]
+    fn an_empty_clip_culls_descendant_primitives() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let mut style = fixed_style(60.0, 20.0);
+        style.clip = crate::paint::style::Clip::Bounds;
+        let clipped = NodeBuilder::boxed()
+            .style(style)
+            .build(&mut h.tree, root)
+            .expect("挂载 clip 容器");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, clipped)
+            .expect("挂载子节点");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(
+            !chunk_primitives(&h, child).is_empty(),
+            "前置：clip 容器有面积时子节点可见"
+        );
+
+        let zero = crate::node::tree::LayoutBox {
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(0.0), px(0.0)),
+            border: crate::math::LogicalEdges::ZERO,
+        };
+        let _ = h.tree.set_layout_for_test(clipped, zero);
+        let _ = h.tree.mark_subtree_paint(clipped);
+        let _ = h.paint();
+        assert!(
+            chunk_primitives(&h, child).is_empty(),
+            "clip 容器零面积时子节点不得生成图元（旧实现会留下被完全裁剪的图元）"
+        );
+        assert!(h.scene().is_empty(), "完全裁剪后场景必须为空");
     }
 }

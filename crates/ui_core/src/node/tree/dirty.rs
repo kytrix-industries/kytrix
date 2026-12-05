@@ -368,6 +368,27 @@ pub(crate) fn touch(tree: &mut NodeTree, node: NodeId, flags: DirtyFlags) -> boo
     true
 }
 
+pub(crate) fn clear_layout_subtree(tree: &mut NodeTree, root: NodeId) -> usize {
+    if tree.dirty_layout.is_empty()
+        && tree
+            .arena
+            .get(root)
+            .is_some_and(|target| !target.dirty().contains(DirtyFlags::LAYOUT))
+    {
+        return 0;
+    }
+    let mut ids: Vec<NodeId> = Vec::new();
+    tree.for_each_subtree(root, |id| ids.push(id));
+    let cleared = ids.len();
+    for id in ids {
+        if let Some(target) = tree.arena.get_mut(id) {
+            target.dirty.remove(DirtyFlags::LAYOUT);
+        }
+        tree.dirty_layout.remove(id);
+    }
+    cleared
+}
+
 pub(crate) fn touch_layout_only(tree: &mut NodeTree, node: NodeId) -> bool {
     let Some(target) = tree.arena.get_mut(node) else {
         return false;
