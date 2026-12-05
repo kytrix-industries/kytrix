@@ -5,10 +5,7 @@ use smol_str::SmolStr;
 use crate::{
     layout::Axis,
     math::LogicalPx,
-    node::{
-        id::NodeId,
-        signal::{DerivedId, SignalScope},
-    },
+    node::{id::NodeId, signal::SignalScope},
     paint::atlas::AtlasKind,
     resources::DecodeCause,
     window::WindowId,
@@ -138,12 +135,6 @@ pub enum EngineError {
         scope: SignalScope,
         reader: NodeId,
     },
-
-    #[error(
-        "cyclic derived value {derived:?}: its compute closure depends on itself (directly or \
-         through another derived value)"
-    )]
-    CyclicDerived { derived: DerivedId },
 
     #[error(
         "invalid measure for {node:?} on the {axis:?} axis: {value} \
@@ -399,9 +390,6 @@ mod tests {
                 scope: SignalScope::from_index(2),
                 reader: NodeId::for_test(10, 1),
             },
-            EngineError::CyclicDerived {
-                derived: DerivedId::for_test(0),
-            },
             EngineError::InvalidMeasure {
                 node: NodeId::for_test(4, 1),
                 axis: Axis::X,
@@ -590,17 +578,6 @@ mod tests {
             text.contains("text hit target"),
             "v2.1 E5 复用该变体表示「不能作为文本命中目标」：{text}"
         );
-    }
-
-    #[test]
-    fn cyclic_derived_display_mentions_self_dependency() {
-        let text = EngineError::CyclicDerived {
-            derived: DerivedId::for_test(2),
-        }
-        .to_string();
-
-        assert!(text.contains("DerivedId(2)"), "{text}");
-        assert!(text.contains("itself"), "{text}");
     }
 
     #[test]

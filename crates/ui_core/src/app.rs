@@ -53,9 +53,9 @@ use crate::{
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize},
     node::{
         builder::NodeBuilder,
-        dependency::{DependencyGraph, EvalStack, ReadCtx},
+        dependency::DependencyGraph,
         id::NodeId,
-        signal::{Derived, Signal, SignalId, SignalRef, SignalScope, StateStore, Transient},
+        signal::{Signal, SignalId, SignalRef, SignalScope, StateStore, Transient},
     },
     paint::{color::Color, style::Cursor},
     platform::dispatcher::{Dispatcher, UserTask},
@@ -100,7 +100,6 @@ pub struct App {
     store: StateStore,
     graph: DependencyGraph,
     windows: ahash::HashMap<WindowId, Window>,
-    eval_stack: EvalStack,
     wake_requested: bool,
     next_window_id: u32,
     runtime: tokio::runtime::Handle,
@@ -398,10 +397,9 @@ impl App {
         let dispatcher = Dispatcher::new();
 
         Self {
-            store: StateStore::with_capacity(64, 16),
+            store: StateStore::with_capacity(64),
             graph: DependencyGraph::new(),
             windows: ahash::HashMap::default(),
-            eval_stack: EvalStack::new(),
             wake_requested: false,
             next_window_id: 1,
             runtime: runtime.clone(),
@@ -950,13 +948,6 @@ impl App {
         signal_api::transient_scoped(self, scope, initial)
     }
 
-    pub fn derived<T: Clone + 'static>(
-        &mut self,
-        compute: impl Fn(&mut ReadCtx<'_>) -> T + 'static,
-    ) -> Derived<T> {
-        signal_api::derived(self, compute)
-    }
-
     pub fn write<T: Clone + PartialEq + 'static>(&mut self, signal: &Signal<T>, value: T) -> bool {
         signal_api::write(self, signal, value)
     }
@@ -1029,14 +1020,6 @@ impl App {
         node: NodeId,
     ) -> Result<bool, EngineError> {
         invalidate::request_node_repaint(self, window, node)
-    }
-
-    pub fn set_root_style(
-        &mut self,
-        window: WindowId,
-        patch: crate::paint::style::StylePatch,
-    ) -> Result<(), EngineError> {
-        inherit::set_root_style(self, window, patch)
     }
 
     pub fn set_cache_mode(
@@ -2498,11 +2481,6 @@ impl App {
 
     fn invalidate(&mut self, signal: SignalId) {
         style_pass::invalidate(self, signal)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn eval_stack_is_empty_for_test(&self) -> bool {
-        signal_api::eval_stack_is_empty_for_test(self)
     }
 
     #[cfg(feature = "automation")]

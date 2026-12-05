@@ -1,24 +1,19 @@
-use std::{any::Any, rc::Rc};
-
 use smallvec::SmallVec;
 
 use crate::{
-    error::EngineError,
     focus::visible::FocusStyle,
     interaction::style::{HoverStyle, InteractionStyle, PressStyle},
     node::{
         id::NodeId,
-        signal::{
-            Derived, DerivedId, DerivedStore, Signal, SignalId, SignalRef, SignalSlot, Transient,
-        },
+        signal::{Signal, SignalId, SignalRef, SignalSlot, Transient},
     },
     window::WindowId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Owner {
-    Node { window: WindowId, node: NodeId },
-    Derived(DerivedId),
+pub(crate) struct Owner {
+    pub window: WindowId,
+    pub node: NodeId,
 }
 
 pub(crate) type OwnerSet = SmallVec<[Owner; 2]>;
@@ -92,10 +87,8 @@ impl DependencyGraph {
                 continue;
             };
             for owner in owners {
-                if let Owner::Node { node, .. } = owner
-                    && !removed.contains(node)
-                {
-                    return Some(*node);
+                if !removed.contains(&owner.node) {
+                    return Some(owner.node);
                 }
             }
         }
@@ -195,69 +188,11 @@ impl ReadTracker {
     }
 }
 
-pub(crate) struct EvalStack {
-    stack: SmallVec<[DerivedId; 8]>,
-}
-
-impl EvalStack {
-    pub(crate) fn new() -> Self {
-        Self {
-            stack: SmallVec::new(),
-        }
-    }
-
-    pub(crate) fn contains(&self, id: DerivedId) -> bool {
-        self.stack.contains(&id)
-    }
-
-    pub(crate) fn push(&mut self, id: DerivedId) {
-        self.stack.push(id);
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<DerivedId> {
-        self.stack.pop()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.stack.clear();
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.stack.is_empty()
-    }
-}
-
-pub(crate) struct EvalGuard<'a> {
-    stack: &'a mut EvalStack,
-    id: DerivedId,
-}
-
-impl<'a> EvalGuard<'a> {
-    pub(crate) fn enter(stack: &'a mut EvalStack, id: DerivedId) -> Self {
-        stack.push(id);
-        Self { stack, id }
-    }
-
-    pub(crate) fn stack_mut(&mut self) -> &mut EvalStack {
-        self.stack
-    }
-}
-
-impl Drop for EvalGuard<'_> {
-    fn drop(&mut self) {
-        let popped = self.stack.pop();
-        debug_assert_eq!(popped, Some(self.id), "eval stack is not LIFO");
-    }
-}
-
 pub struct ReadCtx<'a> {
     values: &'a [SignalSlot],
     focus: FocusStyle,
     interaction: InteractionStyle<'a>,
-    derived: &'a mut DerivedStore,
-    graph: &'a mut DependencyGraph,
     tracker: &'a mut ReadTracker,
-    eval_stack: &'a mut EvalStack,
     owner: Owner,
 }
 
@@ -266,20 +201,14 @@ impl<'a> ReadCtx<'a> {
         values: &'a [SignalSlot],
         focus: FocusStyle,
         interaction: InteractionStyle<'a>,
-        derived: &'a mut DerivedStore,
-        graph: &'a mut DependencyGraph,
         tracker: &'a mut ReadTracker,
-        eval_stack: &'a mut EvalStack,
         owner: Owner,
     ) -> Self {
         Self {
             values,
             focus,
             interaction,
-            derived,
-            graph,
             tracker,
-            eval_stack,
             owner,
         }
     }
@@ -329,28 +258,6 @@ impl<'a> ReadCtx<'a> {
         self.slot(id).read_transient(id)
     }
 
-    pub fn read_derived<T: 'static>(
-        &mut self,
-        derived: &Derived<T>,
-    ) -> Result<SignalRef<T>, EngineError> {
-        let id = derived.id();
-        let handle = self.derived.handle(id);
-        self.tracker.record(handle);
-        if self.derived.is_dirty(id) {
-            self.eval_derived(id)?;
-        }
-        if self.derived.reads_focus(id) {
-            self.tracker.record_focus();
-        }
-        if self.derived.reads_hover(id) {
-            self.tracker.record_hover();
-        }
-        if self.derived.reads_pressed(id) {
-            self.tracker.record_press();
-        }
-        Ok(self.derived.read_value::<T>(id))
-    }
-
     #[cfg(test)]
     #[must_use]
     pub fn peek<T: 'static>(&self, signal: &Signal<T>) -> SignalRef<T> {
@@ -363,90 +270,22 @@ impl<'a> ReadCtx<'a> {
             .expect("signal id out of range: engine invariant broken")
             .live(id)
     }
-
-    fn eval_derived(&mut self, id: DerivedId) -> Result<(), EngineError> {
-        if self.eval_stack.contains(id) {
-            return Err(EngineError::CyclicDerived { derived: id });
-        }
-        let mut guard = EvalGuard::enter(&mut *self.eval_stack, id);
-
-        let Some(compute) = self.derived.take_compute(id) else {
-            debug_assert!(
-                false,
-                "derived compute closure is missing outside evaluation"
-            );
-            return Err(EngineError::CyclicDerived { derived: id });
-        };
-
-        let mut nested = ReadTracker::new();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut nested_ctx = ReadCtx {
-                values: self.values,
-                focus: self.focus,
-                interaction: self.interaction,
-                derived: &mut *self.derived,
-                graph: &mut *self.graph,
-                tracker: &mut nested,
-                eval_stack: guard.stack_mut(),
-                owner: Owner::Derived(id),
-            };
-            compute(&mut nested_ctx)
-        }));
-        self.derived.put_compute(id, compute);
-        let value: Box<dyn Any> = match outcome {
-            Ok(value) => value,
-            Err(payload) => std::panic::resume_unwind(payload),
-        };
-
-        self.derived.store_value(id, Rc::from(value));
-
-        let nested_reads_focus = nested.reads_focus();
-        if nested_reads_focus {
-            self.tracker.record_focus();
-        }
-        self.derived.set_reads_focus(id, nested_reads_focus);
-        let nested_reads_hover = nested.reads_hover();
-        if nested_reads_hover {
-            self.tracker.record_hover();
-        }
-        self.derived.set_reads_hover(id, nested_reads_hover);
-        let nested_reads_pressed = nested.reads_pressed();
-        if nested_reads_pressed {
-            self.tracker.record_press();
-        }
-        self.derived.set_reads_pressed(id, nested_reads_pressed);
-
-        for ancestor in nested.hover_ancestors() {
-            self.tracker.record_hover_ancestor(*ancestor);
-        }
-        if nested.wake_requested() {
-            self.tracker.record_wake();
-        }
-
-        let old = self.derived.deps(id);
-        self.graph
-            .replace_deps(Owner::Derived(id), old, nested.as_slice());
-        self.derived.set_deps(id, nested.into_inner());
-
-        drop(guard);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DependencyGraph, EvalStack, Owner, OwnerSet, ReadCtx, ReadTracker};
+    use super::{DependencyGraph, Owner, OwnerSet, ReadCtx, ReadTracker};
     use crate::{
         focus::visible::FocusStyle,
         node::{
             id::NodeId,
-            signal::{DerivedId, SignalId},
+            signal::{SignalId, StateStore},
         },
         window::WindowId,
     };
 
     fn node_owner(index: u32) -> Owner {
-        Owner::Node {
+        Owner {
             window: WindowId::for_test(1),
             node: NodeId::for_test(index, 1),
         }
@@ -549,29 +388,13 @@ mod tests {
     }
 
     #[test]
-    fn eval_stack_push_pop_and_contains() {
-        let mut stack = EvalStack::new();
-        let id = DerivedId::for_test(0);
-
-        assert!(stack.is_empty());
-        stack.push(id);
-        assert!(stack.contains(id));
-        assert!(!stack.is_empty());
-        assert_eq!(stack.pop(), Some(id));
-        assert!(stack.is_empty());
-    }
-
-    #[test]
     fn peek_reads_without_tracking() {
-        let mut store = crate::node::signal::StateStore::with_capacity(1, 0);
+        let mut store = StateStore::with_capacity(1);
         let id = store.push_owned(7u32);
-        let (values, derived) = store.split();
-        let graph = &mut DependencyGraph::new();
         let mut tracker = ReadTracker::new();
-        let mut eval_stack = EvalStack::new();
         let signal = crate::node::signal::Signal::<u32>::new(id);
         let ctx = ReadCtx::new(
-            values,
+            store.values(),
             FocusStyle {
                 focused: false,
                 visible: false,
@@ -582,10 +405,7 @@ mod tests {
                 press: crate::interaction::style::PressStyle::default(),
                 hover_chain: &[],
             },
-            derived,
-            graph,
             &mut tracker,
-            &mut eval_stack,
             node_owner(0),
         );
 

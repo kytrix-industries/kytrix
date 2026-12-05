@@ -225,7 +225,7 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
                 for signal in deps {
                     app.graph.detach(
                         signal,
-                        Owner::Node {
+                        Owner {
                             window,
                             node: removed_node,
                         },

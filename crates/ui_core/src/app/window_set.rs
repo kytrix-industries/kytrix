@@ -121,7 +121,7 @@ fn remove(
         for signal in deps {
             app.graph.detach(
                 signal,
-                Owner::Node {
+                Owner {
                     window,
                     node: removed_node,
                 },
@@ -493,7 +493,7 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     for node in nodes {
         if let Some(deps) = window.tree().deps(node) {
             for signal in deps {
-                app.graph.detach(*signal, Owner::Node { window: id, node });
+                app.graph.detach(*signal, Owner { window: id, node });
             }
         }
     }

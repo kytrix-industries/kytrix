@@ -1,4 +1,4 @@
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use super::{App, StylePassReport};
 use crate::{
@@ -117,7 +117,6 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         graph,
         windows,
         text,
-        eval_stack,
         ..
     } = app;
     let window_state = windows.get_mut(&window)?;
@@ -128,8 +127,6 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
     let tree = window_state.tree_mut();
     let hover_chain = style::chain(tree, hover_target);
     let press_chain = style::chain(tree, press_target);
-    debug_assert!(eval_stack.is_empty(), "上一帧的派生求值栈泄漏");
-    eval_stack.clear();
 
     let mut evaluated = 0usize;
     let mut text_evaluated = 0usize;
@@ -149,14 +146,14 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         let bind_a11y = tree.take_bind_a11y(node);
         if compute.is_none() && bind_text.is_none() && bind_a11y.is_none() {
             let ghost_deps = tree.deps(node).unwrap_or(&[]);
-            graph.replace_deps(Owner::Node { window, node }, ghost_deps, &[]);
+            graph.replace_deps(Owner { window, node }, ghost_deps, &[]);
             tree.set_deps(node, SmallVec::new());
             tree.set_interaction_subscription(node, InteractionSubscription::EMPTY);
             tree.clear_bind(node);
             continue;
         }
 
-        let (values, derived) = store.split();
+        let values = store.values();
         let mut tracker = ReadTracker::new();
         let focus = visible::style(tree, node, focus_target, focus_visible);
         let interaction = style::InteractionStyle {
@@ -169,11 +166,8 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
                 values,
                 focus,
                 interaction,
-                derived,
-                graph,
                 &mut tracker,
-                &mut *eval_stack,
-                Owner::Node { window, node },
+                Owner { window, node },
             );
             let patch = compute
                 .as_ref()
@@ -270,56 +264,34 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
 
 pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
     app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
-    let App {
-        store,
-        graph,
-        windows,
-        ..
-    } = app;
-    let mut worklist: SmallVec<[SignalId; 8]> = smallvec![signal];
+    let App { graph, windows, .. } = app;
+    let Some(owners) = graph.dependents_mut(signal) else {
+        return;
+    };
+    owners.retain(|owner| {
+        windows
+            .get(&owner.window)
+            .is_some_and(|w| w.tree().get(owner.node).is_ok())
+    });
+    if owners.is_empty() {
+        graph.remove_signal(signal);
+        return;
+    }
+    let snapshot: SmallVec<[Owner; 8]> = owners.iter().copied().collect();
     let mut marked = 0usize;
-
-    while let Some(current) = worklist.pop() {
-        let Some(owners) = graph.dependents_mut(current) else {
+    for owner in snapshot {
+        let Owner { window, node } = owner;
+        let Some(target) = windows.get_mut(&window) else {
             continue;
         };
-        owners.retain(|owner| match owner {
-            Owner::Node { window, node } => windows
-                .get(window)
-                .is_some_and(|w| w.tree().get(*node).is_ok()),
-            Owner::Derived(_) => true,
-        });
-        let empty = owners.is_empty();
-        let snapshot: SmallVec<[Owner; 8]> = owners.iter().copied().collect();
-        if empty {
-            graph.remove_signal(current);
-            continue;
+        let a11y_only = target.tree().has_a11y_bind(node) && !target.tree().has_visual_bind(node);
+        if a11y_only {
+            let _ = target.a11y_note_binding(node);
         }
-
-        for owner in snapshot {
-            match owner {
-                Owner::Node { window, node } => {
-                    let Some(target) = windows.get_mut(&window) else {
-                        continue;
-                    };
-                    let a11y_only =
-                        target.tree().has_a11y_bind(node) && !target.tree().has_visual_bind(node);
-                    if a11y_only {
-                        let _ = target.a11y_note_binding(node);
-                    }
-                    if target.tree_mut().mark_bind(node) {
-                        marked += 1;
-                    }
-                }
-                Owner::Derived(derived) => {
-                    if store.mark_derived_dirty(derived) {
-                        worklist.push(store.derived_handle(derived));
-                    }
-                }
-            }
+        if target.tree_mut().mark_bind(node) {
+            marked += 1;
         }
     }
-
     if marked > 0 {
         app.request_frame();
     }

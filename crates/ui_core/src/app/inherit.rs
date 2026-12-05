@@ -1,22 +1,5 @@
 use super::App;
-use crate::{node::tree::style::StyleResolveStats, paint::style::StylePatch, window::WindowId};
-
-pub(crate) fn set_root_style(
-    app: &mut App,
-    window: WindowId,
-    patch: StylePatch,
-) -> Result<(), crate::error::EngineError> {
-    let target = app
-        .windows
-        .get_mut(&window)
-        .ok_or(crate::error::EngineError::UnknownWindow { window })?;
-    let tree = target.tree_mut();
-    let root = tree.root();
-    tree.set_style_patch(root, patch);
-    tree.mark_paint(root);
-    app.request_frame();
-    Ok(())
-}
+use crate::{node::tree::style::StyleResolveStats, window::WindowId};
 
 pub(crate) fn last_style_resolve(app: &App, window: WindowId) -> Option<StyleResolveStats> {
     app.windows
@@ -72,6 +55,16 @@ mod tests {
             .value()
     }
 
+    fn set_root_patch(app: &mut TestApp, window: crate::window::WindowId, patch: StylePatch) {
+        {
+            let target = app.app_mut().window_mut(window).expect("window");
+            let root = target.tree().root();
+            target.tree_mut().set_style_patch(root, patch);
+            target.tree_mut().mark_paint(root);
+        }
+        app.app_mut().request_frame();
+    }
+
     #[test]
     fn inherited_font_size_reshapes_text_and_root_foreground_tints_it() {
         let mut app = TestApp::new();
@@ -99,18 +92,17 @@ mod tests {
         app.drain().expect("warm frame");
         let small = text_width(&app, text);
 
-        app.app_mut()
-            .set_root_style(
-                window,
-                StylePatch {
-                    text: TextStylePatch {
-                        size: Some(px(20.0)),
-                        ..TextStylePatch::default()
-                    },
-                    ..StylePatch::default()
+        set_root_patch(
+            &mut app,
+            window,
+            StylePatch {
+                text: TextStylePatch {
+                    size: Some(px(20.0)),
+                    ..TextStylePatch::default()
                 },
-            )
-            .expect("root style");
+                ..StylePatch::default()
+            },
+        );
         let record = app.drain().expect("reshape frame");
         let shaped = record.stats.text.map_or(0, |report| report.shaped);
         assert!(shaped > 0, "继承字号变化必须触发重整形（shaped={shaped}）");
@@ -120,15 +112,14 @@ mod tests {
             "继承字号 14→20 后文本宽度必须变宽：{small} → {large}"
         );
 
-        app.app_mut()
-            .set_root_style(
-                window,
-                StylePatch {
-                    foreground: Some(Color::WHITE),
-                    ..StylePatch::default()
-                },
-            )
-            .expect("root foreground");
+        set_root_patch(
+            &mut app,
+            window,
+            StylePatch {
+                foreground: Some(Color::WHITE),
+                ..StylePatch::default()
+            },
+        );
         app.drain().expect("paint frame");
         let colors = chunk_colors(app.app().window(window).expect("window").tree(), text);
         assert_eq!(
@@ -262,15 +253,14 @@ mod tests {
     }
 
     fn root_foreground(app: &mut TestApp, window: crate::window::WindowId, color: Option<Color>) {
-        app.app_mut()
-            .set_root_style(
-                window,
-                StylePatch {
-                    foreground: color,
-                    ..StylePatch::default()
-                },
-            )
-            .expect("root foreground");
+        set_root_patch(
+            app,
+            window,
+            StylePatch {
+                foreground: color,
+                ..StylePatch::default()
+            },
+        );
     }
 
     #[test]

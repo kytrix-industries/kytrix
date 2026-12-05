@@ -125,6 +125,16 @@ impl Fixture {
         assert!(record.rendered, "本帧必须提交：{record:?}");
         record
     }
+
+    fn set_root_patch(&mut self, patch: crate::paint::style::StylePatch) {
+        {
+            let tree = self.tree_mut();
+            let root = tree.root();
+            tree.set_style_patch(root, patch);
+            tree.mark_paint(root);
+        }
+        self.app.request_frame();
+    }
 }
 
 fn images(record: &FrameRecord, node: NodeId) -> Vec<PrimitiveRecord> {
@@ -335,16 +345,10 @@ fn fixed_tint_ignores_inherited_foreground_and_follow_tint_uses_it() {
         "无继承前景时 FollowForeground 回退到 modulation"
     );
 
-    fixture
-        .app
-        .set_root_style(
-            fixture.window,
-            crate::paint::style::StylePatch {
-                foreground: Some(Color::BLACK),
-                ..crate::paint::style::StylePatch::default()
-            },
-        )
-        .expect("root foreground");
+    fixture.set_root_patch(crate::paint::style::StylePatch {
+        foreground: Some(Color::BLACK),
+        ..crate::paint::style::StylePatch::default()
+    });
     let record = fixture.committed();
     assert_eq!(
         image(&record, fixed_node).image_modulation,

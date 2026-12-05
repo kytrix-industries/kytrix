@@ -1,12 +1,7 @@
-use std::any::Any;
-
 use super::App;
 #[cfg(feature = "test-support")]
 use crate::node::dependency::DependencyGraph;
-use crate::node::{
-    dependency::ReadCtx,
-    signal::{Derived, Signal, SignalRef, SignalScope, Transient},
-};
+use crate::node::signal::{Signal, SignalRef, SignalScope, Transient};
 
 #[cfg(feature = "test-support")]
 pub(crate) fn dependency_graph(app: &App) -> &DependencyGraph {
@@ -39,16 +34,6 @@ pub(crate) fn transient_scoped<T: Clone + 'static>(
 ) -> Transient<T> {
     let id = app.store.push_transient_scoped(scope, initial);
     Transient::new(id)
-}
-
-pub(crate) fn derived<T: Clone + 'static>(
-    app: &mut App,
-    compute: impl Fn(&mut ReadCtx<'_>) -> T + 'static,
-) -> Derived<T> {
-    let boxed: Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>> =
-        Box::new(move |cx| Box::new(compute(cx)));
-    let (id, _handle) = app.store.push_derived(boxed);
-    Derived::new(id)
 }
 
 pub(crate) fn signal_scope(app: &mut App) -> SignalScope {
@@ -152,11 +137,6 @@ pub(crate) fn read_with<T: 'static, R>(
 #[must_use]
 pub(crate) fn read_transient<T: 'static>(app: &App, transient: &Transient<T>) -> SignalRef<T> {
     app.store.read_transient(transient.id())
-}
-
-#[cfg(test)]
-pub(crate) fn eval_stack_is_empty_for_test(app: &App) -> bool {
-    app.eval_stack.is_empty()
 }
 
 #[cfg(test)]

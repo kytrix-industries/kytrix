@@ -994,7 +994,6 @@ fn note_press_change(app: &mut App, window: WindowId, previous: Option<NodeId>) 
     let previous_chain = crate::interaction::style::chain(tree, previous);
     let next_chain = crate::interaction::style::chain(tree, next);
     let marked = crate::interaction::style::invalidate_press(tree, &previous_chain, &next_chain);
-    app.store.mark_press_readers_dirty();
     if marked > 0 {
         app.request_frame();
     }
@@ -1036,7 +1035,6 @@ fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
         target.pointer_mut().hovered = next;
         crate::interaction::style::invalidate_hover(target.tree_mut(), &old_chain, &new_chain);
     }
-    app.store.mark_hover_readers_dirty();
     app.events.push(
         window,
         Event::HoverChanged {
@@ -1104,11 +1102,10 @@ pub(crate) fn cleanup_removed_pointer_state(
             pointer.scroll_session = None;
         }
     }
-    if let Some(chain) = removed_press_chain {
-        if let Some(target) = app.windows.get_mut(&window) {
-            crate::interaction::style::invalidate_press(target.tree_mut(), &chain, &[]);
-        }
-        app.store.mark_press_readers_dirty();
+    if let Some(chain) = removed_press_chain
+        && let Some(target) = app.windows.get_mut(&window)
+    {
+        crate::interaction::style::invalidate_press(target.tree_mut(), &chain, &[]);
     }
     let Some(chain) = removed_hover_chain else {
         return;
@@ -1117,7 +1114,6 @@ pub(crate) fn cleanup_removed_pointer_state(
         target.pointer_mut().hovered = None;
         crate::interaction::style::invalidate_hover(target.tree_mut(), &chain, &[]);
     }
-    app.store.mark_hover_readers_dirty();
     let left: Vec<NodeId> = chain.to_vec();
     app.events.push(
         window,

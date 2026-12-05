@@ -10,7 +10,7 @@ use crate::{
         visible::FocusStyle,
     },
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::Derived},
+    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
     paint::{
         color::Color,
         style::{FocusRing, StylePatch},
@@ -1683,16 +1683,15 @@ fn visible_flip_recomputes_sibling_focus_readers() {
 }
 
 #[test]
-fn derived_focus_reads_are_rebound_on_focus_change() {
+fn focus_reads_are_rebound_on_focus_change() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let derived: Derived<bool> = app.derived(|cx| cx.focus().visible);
     let button = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
-        .on_click(Action::custom("focus.test.derived"))
+        .on_click(Action::custom("focus.test.direct"))
         .focus(FocusBehavior::Tab)
-        .bind_style(move |cx| StylePatch {
-            focus_ring: (*cx.read_derived(&derived).expect("无环")).then(ring),
+        .bind_style(|cx| StylePatch {
+            focus_ring: cx.focus().visible.then(ring),
             ..StylePatch::default()
         })
         .build(app.window_mut(window).expect("window").tree_mut(), root)
@@ -1700,14 +1699,14 @@ fn derived_focus_reads_are_rebound_on_focus_change() {
     frame(&mut app, window);
     assert!(
         ring_quads(&app, window).is_empty(),
-        "无焦点时 derived 驱动的条件环不得出现"
+        "无焦点时读焦点的条件环不得出现"
     );
     assert!(
         app.window(window)
             .expect("window")
             .tree()
             .subscribed_to(button, crate::interaction::InteractionState::Focus),
-        "derived 里读焦点必须传播到读它的节点"
+        "bind 里读焦点必须把节点登记为焦点订阅者"
     );
     app.window_mut(window)
         .expect("window")
@@ -1718,13 +1717,13 @@ fn derived_focus_reads_are_rebound_on_focus_change() {
 
     assert!(
         dirty(&app, window, button).contains(DirtyFlags::BIND),
-        "读过 derived 的节点必须重算"
+        "读焦点的节点必须在焦点变化后重算"
     );
     frame(&mut app, window);
     let rings = ring_quads(&app, window);
     assert!(
         rings.iter().any(|(node, _)| *node == button),
-        "derived 把焦点状态带回样式时必须重绘：{rings:?}"
+        "焦点状态变化必须重绘条件环：{rings:?}"
     );
 }
 

@@ -18,7 +18,7 @@ use crate::{
         scroll::{ScrollSession, SessionKind},
     },
     math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
-    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::Derived},
+    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
     paint::{
         color::{Color, ColorResolver},
         primitive::Primitive,
@@ -6802,17 +6802,16 @@ fn hover_moving_between_siblings_invalidates_both_sides() {
 }
 
 #[test]
-fn a_derived_hover_reader_is_invalidated_and_rebound() {
+fn a_hover_reader_is_invalidated_and_rebound() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let hovered: Derived<bool> = app.derived(|cx| cx.hover().within);
     let node = mount_style_probe(
         &mut app,
         window,
         root,
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
-        move |cx| StylePatch {
-            background: (*cx.read_derived(&hovered).expect("无环")).then_some(Color::WHITE),
+        |cx| StylePatch {
+            background: cx.hover().within.then_some(Color::WHITE),
             ..StylePatch::default()
         },
     );
@@ -6822,7 +6821,7 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
             .expect("window")
             .tree()
             .subscribed_to(node, crate::interaction::InteractionState::Hover),
-        "derived 里读 hover 必须传播到读它的节点"
+        "bind 里读 hover 必须把节点登记为悬停订阅者"
     );
     clear_dirty(&mut app, window);
 
@@ -6833,7 +6832,7 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
     let dirty = dirty_of(&app, window, node);
     assert!(
         dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "derived 读 hover 的节点必须随 hover 变化重算：{dirty:?}"
+        "读 hover 的节点必须随 hover 变化重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(
@@ -6849,24 +6848,23 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
     let dirty = dirty_of(&app, window, node);
     assert!(
         dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "离开悬停同样必须让 derived 读者重算：{dirty:?}"
+        "离开悬停同样必须让 hover 读者重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(style_patch_of(&app, window, node).background, None);
 }
 
 #[test]
-fn a_derived_press_reader_is_invalidated_and_rebound() {
+fn a_press_reader_is_invalidated_and_rebound() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let pressed: Derived<bool> = app.derived(|cx| cx.pressed().within);
     let node = mount_style_probe(
         &mut app,
         window,
         root,
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
-        move |cx| StylePatch {
-            background: (*cx.read_derived(&pressed).expect("无环")).then_some(Color::WHITE),
+        |cx| StylePatch {
+            background: cx.pressed().within.then_some(Color::WHITE),
             ..StylePatch::default()
         },
     );
@@ -6876,7 +6874,7 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
             .expect("window")
             .tree()
             .subscribed_to(node, crate::interaction::InteractionState::Press),
-        "derived 里读 press 必须传播到读它的节点"
+        "bind 里读 press 必须把节点登记为按压订阅者"
     );
     clear_dirty(&mut app, window);
 
@@ -6887,7 +6885,7 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
     let dirty = dirty_of(&app, window, node);
     assert!(
         dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "derived 读 press 的节点必须随按下重算：{dirty:?}"
+        "读 press 的节点必须随按下重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(
@@ -6903,7 +6901,7 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
     let dirty = dirty_of(&app, window, node);
     assert!(
         dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "抬起同样必须让 derived 读者重算：{dirty:?}"
+        "抬起同样必须让 press 读者重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(style_patch_of(&app, window, node).background, None);

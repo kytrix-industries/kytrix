@@ -153,11 +153,8 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         store,
         graph,
         windows,
-        eval_stack,
         ..
     } = app;
-    debug_assert!(eval_stack.is_empty(), "上一帧的派生求值栈泄漏");
-    eval_stack.clear();
     let Some(target) = windows.get_mut(&window) else {
         return;
     };
@@ -176,11 +173,11 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
         }
         let Some(bind) = tree.take_bind_a11y(node) else {
             let ghost_deps = tree.deps(node).unwrap_or(&[]);
-            graph.replace_deps(Owner::Node { window, node }, ghost_deps, &[]);
+            graph.replace_deps(Owner { window, node }, ghost_deps, &[]);
             tree.set_deps(node, SmallVec::new());
             continue;
         };
-        let (values, derived) = store.split();
+        let values = store.values();
         let mut tracker = ReadTracker::new();
         let focus = crate::focus::visible::style(tree, node, focus_target, focus_visible);
         let interaction = crate::interaction::style::InteractionStyle {
@@ -193,11 +190,8 @@ pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
                 values,
                 focus,
                 interaction,
-                derived,
-                graph,
                 &mut tracker,
-                &mut *eval_stack,
-                Owner::Node { window, node },
+                Owner { window, node },
             );
             (bind(&mut ctx), ctx.owner())
         };

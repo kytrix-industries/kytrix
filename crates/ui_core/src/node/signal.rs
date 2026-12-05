@@ -1,8 +1,6 @@
 use std::{any::Any, fmt, marker::PhantomData, num::NonZeroU32, ops::Deref, rc::Rc};
 
-use smallvec::SmallVec;
-
-use crate::node::{dependency::ReadCtx, id::next_generation};
+use crate::node::id::next_generation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignalId {
@@ -48,26 +46,6 @@ impl fmt::Debug for SignalId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DerivedId(u32);
-
-impl DerivedId {
-    #[must_use]
-    pub const fn index(self) -> u32 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn to_bits(self) -> u64 {
-        self.0 as u64
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn for_test(index: u32) -> Self {
-        Self(index)
-    }
-}
-
 pub struct Signal<T> {
     id: SignalId,
     _marker: PhantomData<fn() -> T>,
@@ -104,38 +82,6 @@ impl<T> Signal<T> {
     }
 
     pub(crate) const fn id(self) -> SignalId {
-        self.id
-    }
-}
-
-pub struct Derived<T> {
-    id: DerivedId,
-    _marker: PhantomData<fn() -> T>,
-}
-
-impl<T> Clone for Derived<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for Derived<T> {}
-
-impl<T> std::fmt::Debug for Derived<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Derived(#{})", self.id.index())
-    }
-}
-
-impl<T> Derived<T> {
-    pub(crate) const fn new(id: DerivedId) -> Self {
-        Self {
-            id,
-            _marker: PhantomData,
-        }
-    }
-
-    pub(crate) const fn id(self) -> DerivedId {
         self.id
     }
 }
@@ -241,7 +187,6 @@ impl SignalScope {
 
 pub(crate) enum SignalValue {
     Owned(Rc<dyn Any>),
-    Derived(DerivedId),
     Transient(Rc<dyn Any>),
 }
 
@@ -270,24 +215,20 @@ impl SignalSlot {
     pub(crate) fn owned_ref<T: 'static>(&self) -> Option<&T> {
         match self.value.as_ref()? {
             SignalValue::Owned(value) => value.downcast_ref::<T>(),
-            SignalValue::Derived(_) | SignalValue::Transient(_) => None,
+            SignalValue::Transient(_) => None,
         }
     }
 
     pub(crate) fn transient_ref<T: 'static>(&self) -> Option<&T> {
         match self.value.as_ref()? {
             SignalValue::Transient(value) => value.downcast_ref::<T>(),
-            SignalValue::Owned(_) | SignalValue::Derived(_) => None,
+            SignalValue::Owned(_) => None,
         }
     }
 
     pub(crate) fn read_owned<T: 'static>(&self, id: SignalId) -> SignalRef<T> {
         match self.expect_value() {
             SignalValue::Owned(value) => SignalRef::from_any(Rc::clone(value), id),
-            SignalValue::Derived(derived) => panic!(
-                "signal #{}: slot is the handle of derived {derived:?}, not a plain signal",
-                id.index()
-            ),
             SignalValue::Transient(_) => {
                 panic!("signal #{}: slot is a transient value", id.index())
             }
@@ -297,7 +238,7 @@ impl SignalSlot {
     pub(crate) fn read_transient<T: 'static>(&self, id: SignalId) -> SignalRef<T> {
         match self.expect_value() {
             SignalValue::Transient(value) => SignalRef::from_any(Rc::clone(value), id),
-            SignalValue::Owned(_) | SignalValue::Derived(_) => {
+            SignalValue::Owned(_) => {
                 panic!("signal #{}: slot is not a transient value", id.index())
             }
         }
@@ -307,9 +248,8 @@ impl SignalSlot {
     fn owned_slot_mut(&mut self, id: SignalId, operation: &'static str) -> &mut Rc<dyn Any> {
         match self.value.as_mut() {
             Some(SignalValue::Owned(existing)) => existing,
-            Some(SignalValue::Derived(_) | SignalValue::Transient(_)) => panic!(
-                "signal #{}: {operation}() targets a transient/derived slot — use the matching \
-                 entry point",
+            Some(SignalValue::Transient(_)) => panic!(
+                "signal #{}: {operation}() targets a transient slot — use the matching entry point",
                 id.index()
             ),
             None => panic!(
@@ -364,9 +304,8 @@ impl SignalSlot {
     pub(crate) fn write_transient<T: 'static>(&mut self, id: SignalId, value: T) {
         let existing = match self.value.as_mut() {
             Some(SignalValue::Transient(existing)) => existing,
-            Some(SignalValue::Owned(_) | SignalValue::Derived(_)) => panic!(
-                "signal #{}: write_transient() targets a plain/derived slot — use the matching \
-                 entry point",
+            Some(SignalValue::Owned(_)) => panic!(
+                "signal #{}: write_transient() targets a plain slot — use the matching entry point",
                 id.index()
             ),
             None => panic!(
@@ -409,170 +348,9 @@ fn stale_handle_panic(id: SignalId, slot: &SignalSlot) -> ! {
     )
 }
 
-pub(crate) struct DerivedSlot {
-    handle: SignalId,
-    compute: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>>>,
-    cache: Option<Rc<dyn Any>>,
-    dirty: bool,
-    reads_focus: bool,
-    reads_hover: bool,
-    reads_pressed: bool,
-    deps: SmallVec<[SignalId; 8]>,
-}
-
-pub(crate) struct DerivedStore {
-    slots: Vec<DerivedSlot>,
-}
-
-impl DerivedStore {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            slots: Vec::with_capacity(capacity),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        handle: SignalId,
-        compute: Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>>,
-    ) {
-        self.slots.push(DerivedSlot {
-            handle,
-            compute: Some(compute),
-            cache: None,
-            dirty: true,
-            reads_focus: false,
-            reads_hover: false,
-            reads_pressed: false,
-            deps: SmallVec::new(),
-        });
-    }
-
-    pub(crate) fn is_dirty(&self, id: DerivedId) -> bool {
-        self.slot(id).dirty
-    }
-
-    pub(crate) fn handle(&self, id: DerivedId) -> SignalId {
-        self.slot(id).handle
-    }
-
-    pub(crate) fn take_compute(
-        &mut self,
-        id: DerivedId,
-    ) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>>> {
-        self.slot_mut(id).compute.take()
-    }
-
-    pub(crate) fn put_compute(
-        &mut self,
-        id: DerivedId,
-        compute: Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>>,
-    ) {
-        self.slot_mut(id).compute = Some(compute);
-    }
-
-    pub(crate) fn store_value(&mut self, id: DerivedId, value: Rc<dyn Any>) {
-        let slot = self.slot_mut(id);
-        slot.cache = Some(value);
-        slot.dirty = false;
-    }
-
-    pub(crate) fn read_value<T: 'static>(&self, id: DerivedId) -> SignalRef<T> {
-        let slot = self.slot(id);
-        let cache = slot
-            .cache
-            .as_ref()
-            .expect("derived value has not been evaluated");
-        SignalRef::from_any(Rc::clone(cache), slot.handle)
-    }
-
-    pub(crate) fn deps(&self, id: DerivedId) -> &[SignalId] {
-        &self.slot(id).deps
-    }
-
-    pub(crate) fn reads_focus(&self, id: DerivedId) -> bool {
-        self.slot(id).reads_focus
-    }
-
-    pub(crate) fn set_reads_focus(&mut self, id: DerivedId, reads_focus: bool) {
-        self.slot_mut(id).reads_focus = reads_focus;
-    }
-
-    pub(crate) fn reads_hover(&self, id: DerivedId) -> bool {
-        self.slot(id).reads_hover
-    }
-
-    pub(crate) fn set_reads_hover(&mut self, id: DerivedId, reads_hover: bool) {
-        self.slot_mut(id).reads_hover = reads_hover;
-    }
-
-    pub(crate) fn reads_pressed(&self, id: DerivedId) -> bool {
-        self.slot(id).reads_pressed
-    }
-
-    pub(crate) fn set_reads_pressed(&mut self, id: DerivedId, reads_pressed: bool) {
-        self.slot_mut(id).reads_pressed = reads_pressed;
-    }
-
-    pub(crate) fn mark_focus_readers_dirty(&mut self) {
-        for slot in &mut self.slots {
-            if slot.reads_focus {
-                slot.dirty = true;
-            }
-        }
-    }
-
-    pub(crate) fn mark_hover_readers_dirty(&mut self) {
-        for slot in &mut self.slots {
-            if slot.reads_hover {
-                slot.dirty = true;
-            }
-        }
-    }
-
-    pub(crate) fn mark_press_readers_dirty(&mut self) {
-        for slot in &mut self.slots {
-            if slot.reads_pressed {
-                slot.dirty = true;
-            }
-        }
-    }
-
-    pub(crate) fn set_deps(&mut self, id: DerivedId, deps: SmallVec<[SignalId; 8]>) {
-        self.slot_mut(id).deps = deps;
-    }
-
-    pub(crate) fn mark_dirty(&mut self, id: DerivedId) -> bool {
-        let slot = self.slot_mut(id);
-        if slot.dirty {
-            false
-        } else {
-            slot.dirty = true;
-            true
-        }
-    }
-
-    fn slot(&self, id: DerivedId) -> &DerivedSlot {
-        self.slots
-            .get(id.index() as usize)
-            .expect("derived id out of range: engine invariant broken")
-    }
-
-    fn slot_mut(&mut self, id: DerivedId) -> &mut DerivedSlot {
-        self.slots
-            .get_mut(id.index() as usize)
-            .expect("derived id out of range: engine invariant broken")
-    }
-}
-
 pub(crate) struct StateStore {
     values: Vec<SignalSlot>,
     free_slots: Vec<u32>,
-    derived: DerivedStore,
     scopes: Vec<ScopeSlot>,
 }
 
@@ -582,11 +360,10 @@ struct ScopeSlot {
 }
 
 impl StateStore {
-    pub(crate) fn with_capacity(signals: usize, derived: usize) -> Self {
+    pub(crate) fn with_capacity(signals: usize) -> Self {
         Self {
             values: Vec::with_capacity(signals),
             free_slots: Vec::new(),
-            derived: DerivedStore::with_capacity(derived),
             scopes: vec![ScopeSlot {
                 released: false,
                 signals: Vec::new(),
@@ -594,8 +371,8 @@ impl StateStore {
         }
     }
 
-    pub(crate) fn split(&mut self) -> (&[SignalSlot], &mut DerivedStore) {
-        (&self.values, &mut self.derived)
+    pub(crate) fn values(&self) -> &[SignalSlot] {
+        &self.values
     }
 
     pub(crate) fn new_scope(&mut self) -> SignalScope {
@@ -670,16 +447,6 @@ impl StateStore {
         self.push_slot(SignalValue::Transient(Rc::new(value)), scope)
     }
 
-    pub(crate) fn push_derived(
-        &mut self,
-        compute: Box<dyn Fn(&mut ReadCtx<'_>) -> Box<dyn Any>>,
-    ) -> (DerivedId, SignalId) {
-        let derived_id = DerivedId(u32::try_from(self.derived.len()).expect("派生槽位溢出 u32"));
-        let handle = self.push_slot(SignalValue::Derived(derived_id), SignalScope::ROOT);
-        self.derived.push(handle, compute);
-        (derived_id, handle)
-    }
-
     #[cfg(test)]
     pub(crate) fn set_owned<T: 'static>(&mut self, id: SignalId, value: T) {
         self.live_slot_mut(id).write_owned(id, value);
@@ -744,26 +511,6 @@ impl StateStore {
     #[inline]
     pub(crate) fn is_live(&self, id: SignalId) -> bool {
         self.slot_if_live(id).is_some()
-    }
-
-    pub(crate) fn mark_derived_dirty(&mut self, id: DerivedId) -> bool {
-        self.derived.mark_dirty(id)
-    }
-
-    pub(crate) fn mark_focus_readers_dirty(&mut self) {
-        self.derived.mark_focus_readers_dirty();
-    }
-
-    pub(crate) fn mark_hover_readers_dirty(&mut self) {
-        self.derived.mark_hover_readers_dirty();
-    }
-
-    pub(crate) fn mark_press_readers_dirty(&mut self) {
-        self.derived.mark_press_readers_dirty();
-    }
-
-    pub(crate) fn derived_handle(&self, id: DerivedId) -> SignalId {
-        self.derived.handle(id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -866,14 +613,9 @@ impl StateStore {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::{Cell, RefCell},
-        marker::PhantomData,
-        mem::size_of,
-        rc::Rc,
-    };
+    use std::{cell::Cell, marker::PhantomData, mem::size_of, rc::Rc};
 
-    use super::{Derived, Signal, SignalId, SignalRef, SignalScope, StateStore, Transient};
+    use super::{Signal, SignalId, SignalScope, StateStore, Transient};
     use crate::{
         app::App,
         error::EngineError,
@@ -981,7 +723,7 @@ mod tests {
 
     #[test]
     fn rewriting_an_owned_value_reuses_its_allocation() {
-        let mut store = StateStore::with_capacity(1, 0);
+        let mut store = StateStore::with_capacity(1);
         let id = store.push_owned(String::from("first"));
         let before = store.owned_ref::<String>(id).expect("value") as *const String;
         store.set_owned(id, String::from("second-longer-than-inline"));
@@ -995,7 +737,7 @@ mod tests {
 
     #[test]
     fn read_returns_shared_guard_without_copying() {
-        let mut store = StateStore::with_capacity(1, 0);
+        let mut store = StateStore::with_capacity(1);
         let id = store.push_owned(String::from("price"));
 
         let first = store.read_owned::<String>(id);
@@ -1105,122 +847,6 @@ mod tests {
             deps(&app, window, node).is_empty(),
             "transient 读不得登记依赖"
         );
-    }
-
-    #[test]
-    fn derived_is_lazy() {
-        let calls = Rc::new(Cell::new(0u32));
-        let counted = Rc::clone(&calls);
-        let (_rt, mut app) = new_app();
-        let derived: Derived<u32> = app.derived(move |_cx| {
-            counted.set(counted.get() + 1);
-            42
-        });
-
-        assert_eq!(calls.get(), 0, "注册时不得求值");
-        assert_eq!(derived.id().index(), 0);
-    }
-
-    #[test]
-    fn derived_caches_until_invalidated() {
-        let calls = Rc::new(Cell::new(0u32));
-        let counted = Rc::clone(&calls);
-        let (_rt, mut app) = new_app();
-        let source: Signal<u32> = app.signal(1);
-        let derived: Derived<u32> = app.derived(move |cx| {
-            counted.set(counted.get() + 1);
-            *cx.read(&source) * 2
-        });
-        let window = app.create_window(WindowOptions::default());
-        let node = build_node(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-            opacity: Some(*cx.read_derived(&derived).expect("无环") as f32),
-            ..StylePatch::default()
-        });
-
-        app.refresh_styles(window).expect("窗口存在");
-        assert_eq!(calls.get(), 1, "首次读必须求值一次");
-        app.refresh_styles(window).expect("窗口存在");
-        assert_eq!(calls.get(), 1, "未失效时命中缓存");
-
-        assert!(app.write(&source, 3));
-        assert!(dirty(&app, window, node).contains(DirtyFlags::PAINT));
-        app.refresh_styles(window).expect("窗口存在");
-        assert_eq!(calls.get(), 2, "失效后必须重算");
-    }
-
-    #[test]
-    fn derived_chain_propagates_invalidation() {
-        let (_rt, mut app) = new_app();
-        let source: Signal<u32> = app.signal(2);
-        let inner: Derived<u32> = app.derived(move |cx| *cx.read(&source) + 1);
-        let outer: Derived<u32> =
-            app.derived(move |cx| *cx.read_derived(&inner).expect("无环") * 10);
-        let window = app.create_window(WindowOptions::default());
-        let node = build_node(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-            opacity: Some(*cx.read_derived(&outer).expect("无环") as f32),
-            ..StylePatch::default()
-        });
-        app.refresh_styles(window).expect("窗口存在");
-
-        let node_deps = deps(&app, window, node);
-        assert_eq!(node_deps.len(), 1);
-        assert_ne!(node_deps[0], source.id(), "节点依赖的是派生的句柄 id");
-
-        assert!(app.write(&source, 9));
-        assert!(dirty(&app, window, node).contains(DirtyFlags::PAINT));
-    }
-
-    #[test]
-    fn derived_cycle_is_reported_not_panicking() {
-        let (_rt, mut app) = new_app();
-        let unrelated: Signal<u32> = app.signal(7);
-        let slot: Rc<RefCell<Option<Derived<u32>>>> = Rc::new(RefCell::new(None));
-        let seen = Rc::new(Cell::new(false));
-
-        let observed = Rc::clone(&seen);
-        let alias = Rc::clone(&slot);
-        let a: Derived<u32> = app.derived(move |cx| {
-            let borrowed = alias.borrow();
-            match borrowed.as_ref() {
-                Some(derived) => match cx.read_derived(derived) {
-                    Ok(value) => *value,
-                    Err(EngineError::CyclicDerived { .. }) => {
-                        observed.set(true);
-                        0
-                    }
-                    Err(_) => 0,
-                },
-                None => 0,
-            }
-        });
-        *slot.borrow_mut() = Some(a);
-
-        let window = app.create_window(WindowOptions::default());
-        let node = build_node(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-            opacity: Some(*cx.read_derived(&a).expect("外层不得 panic") as f32),
-            ..StylePatch::default()
-        });
-        app.refresh_styles(window).expect("窗口存在");
-
-        assert!(seen.get(), "自引必须被 EvalStack 检出并上报 CyclicDerived");
-        let node_deps = deps(&app, window, node);
-        assert_eq!(node_deps.len(), 1, "节点只依赖派生的**句柄** id");
-        assert_ne!(
-            node_deps[0],
-            unrelated.id(),
-            "节点没读过那个普通信号 ⇒ 它不能出现在依赖里（句柄 id 与信号 id 是同一 id 空间）"
-        );
-        assert!(!app.take_wake_request());
-    }
-
-    #[test]
-    fn split_borrow_returns_disjoint_views() {
-        let mut store = StateStore::with_capacity(2, 1);
-        let id = store.push_owned(1u32);
-        let (values, derived) = store.split();
-
-        assert_eq!(values[id.index() as usize].owned_ref::<u32>(), Some(&1));
-        assert_eq!(derived.len(), 0);
     }
 
     fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -1345,45 +971,6 @@ mod tests {
     }
 
     #[test]
-    fn derived_read_is_a_snapshot_and_does_not_block_writes() {
-        let (_rt, mut app) = new_app();
-        let source: Signal<u32> = app.signal(1);
-        let derived: Derived<u32> = app.derived(move |cx| *cx.read(&source) * 10);
-        let captured: Rc<RefCell<Option<SignalRef<u32>>>> = Rc::new(RefCell::new(None));
-        let store = Rc::clone(&captured);
-        let window = app.create_window(WindowOptions::default());
-        let node = build_node(&mut app, window, move |cx: &mut ReadCtx<'_>| {
-            *store.borrow_mut() = Some(cx.read_derived(&derived).expect("无环"));
-            StylePatch {
-                opacity: Some(*cx.read(&source) as f32),
-                ..StylePatch::default()
-            }
-        });
-        app.refresh_styles(window).expect("窗口存在");
-        let snapshot = captured.borrow_mut().take().expect("闭包存下了守卫");
-        assert_eq!(*snapshot, 10, "派生值 = source × 10（首轮）");
-
-        assert!(app.write(&source, 2), "派生读快照不阻止写上游");
-        app.refresh_styles(window).expect("窗口存在");
-        assert_eq!(
-            *snapshot, 10,
-            "旧快照保持旧值（快照语义，不失效、不 panic）"
-        );
-        assert!(
-            !dirty(&app, window, node).is_empty(),
-            "上游变化沿派生链失效读者"
-        );
-        drop(snapshot);
-
-        let fresh = {
-            app.write(&source, 3);
-            app.refresh_styles(window).expect("窗口存在");
-            captured.borrow_mut().take().expect("闭包再次存下守卫")
-        };
-        assert_eq!(*fresh, 30, "新快照反映新上游值");
-    }
-
-    #[test]
     fn batch_coalesces_n_writes_into_one_frame_request() {
         let (_rt, mut app) = new_app();
         let signal: Signal<u32> = app.signal(0);
@@ -1428,24 +1015,6 @@ mod tests {
             dirty(&app, window, node).contains(DirtyFlags::BIND),
             "节点被标 BIND，下一帧样式求值会看到最终值"
         );
-    }
-
-    #[test]
-    fn batch_does_not_evaluate_derived_values_inline() {
-        let calls = Rc::new(Cell::new(0u32));
-        let counted = Rc::clone(&calls);
-        let (_rt, mut app) = new_app();
-        let source: Signal<u32> = app.signal(1);
-        let _derived: Derived<u32> = app.derived(move |cx| {
-            counted.set(counted.get() + 1);
-            *cx.read(&source) * 2
-        });
-
-        app.batch(|app| {
-            app.write(&source, 2);
-            app.write(&source, 3);
-        });
-        assert_eq!(calls.get(), 0, "写（含批内）不得重入派生求值");
     }
 
     #[test]
@@ -1573,7 +1142,7 @@ mod tests {
 
     #[test]
     fn releasing_a_scope_recycles_slots_and_bumps_generation() {
-        let mut store = StateStore::with_capacity(4, 0);
+        let mut store = StateStore::with_capacity(4);
         let scope = store.new_scope();
         let old = store.push_owned_scoped(scope, 7u32);
         assert_eq!((old.index(), old.generation()), (0, 1));
@@ -1606,7 +1175,7 @@ mod tests {
 
     #[test]
     fn stale_handle_read_is_a_deterministic_panic_with_diagnostic() {
-        let mut store = StateStore::with_capacity(2, 0);
+        let mut store = StateStore::with_capacity(2);
         let scope = store.new_scope();
         let old = store.push_owned_scoped(scope, 1u32);
         store.release_scope(scope);
@@ -1633,7 +1202,7 @@ mod tests {
 
     #[test]
     fn stale_handle_write_is_a_noop_and_never_touches_the_reused_value() {
-        let mut store = StateStore::with_capacity(2, 0);
+        let mut store = StateStore::with_capacity(2);
         let scope = store.new_scope();
         let old = store.push_owned_scoped(scope, 1u32);
         store.release_scope(scope);
@@ -1662,7 +1231,7 @@ mod tests {
 
     #[test]
     fn read_guard_survives_the_release_as_a_value_snapshot() {
-        let mut store = StateStore::with_capacity(1, 0);
+        let mut store = StateStore::with_capacity(1);
         let scope = store.new_scope();
         let id = store.push_owned_scoped(scope, String::from("frozen"));
 
@@ -1674,7 +1243,7 @@ mod tests {
 
     #[test]
     fn generation_exhaustion_retires_the_slot_instead_of_wrapping() {
-        let mut store = StateStore::with_capacity(1, 0);
+        let mut store = StateStore::with_capacity(1);
         let scope = store.new_scope();
         let id = store.push_owned_scoped(scope, 1u32);
         let almost = store.force_generation_for_test(id, u32::MAX);
@@ -1695,7 +1264,7 @@ mod tests {
         const CYCLES: usize = 1000;
         const SIGNALS_PER_WINDOW: usize = 8;
 
-        let mut store = StateStore::with_capacity(4, 0);
+        let mut store = StateStore::with_capacity(4);
         let mut peak: Option<usize> = None;
         for cycle in 0..CYCLES {
             let scope = store.new_scope();
@@ -1726,11 +1295,11 @@ mod tests {
 
     #[test]
     fn recycling_a_slot_clears_its_dependency_entries() {
-        let mut store = StateStore::with_capacity(2, 0);
+        let mut store = StateStore::with_capacity(2);
         let mut graph = DependencyGraph::new();
         let scope = store.new_scope();
         let old = store.push_owned_scoped(scope, 1u32);
-        let owner = Owner::Node {
+        let owner = Owner {
             window: WindowId::for_test(1),
             node: NodeId::for_test(1, 1),
         };
@@ -1755,7 +1324,7 @@ mod tests {
 
     #[test]
     fn minting_into_a_released_scope_is_a_diagnostic_panic() {
-        let mut store = StateStore::with_capacity(1, 0);
+        let mut store = StateStore::with_capacity(1);
         let scope = store.new_scope();
         store.push_owned_scoped(scope, 1u32);
         store.release_scope(scope);
@@ -1773,7 +1342,7 @@ mod tests {
 
     #[test]
     fn root_scope_is_never_released() {
-        let mut store = StateStore::with_capacity(2, 0);
+        let mut store = StateStore::with_capacity(2);
         let root_signal = store.push_owned(1u32);
         assert_eq!(
             store.release_scope(SignalScope::ROOT),

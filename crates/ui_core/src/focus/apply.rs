@@ -25,9 +25,6 @@ pub(crate) fn apply(
     if let Some(node) = change.next {
         crate::focus::reveal::apply(app, window, node);
     }
-    if change.node_changed || change.visible_changed {
-        crate::app::focus::invalidate_derived_focus_readers(app);
-    }
     if change.node_changed {
         emit_focus_changed(app, window, &change, origin);
     }
@@ -40,7 +37,6 @@ pub(crate) fn refresh_visible(app: &mut App, window: WindowId) {
         return;
     };
     write_state(app, window, &change);
-    crate::app::focus::invalidate_derived_focus_readers(app);
     app.request_frame();
 }
 

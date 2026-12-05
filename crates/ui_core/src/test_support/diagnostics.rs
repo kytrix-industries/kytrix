@@ -309,9 +309,9 @@ pub struct SignalDump {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DependencyOwnerDump {
-    Node { window: WindowId, node: NodeId },
-    Derived(crate::node::signal::DerivedId),
+pub struct DependencyOwnerDump {
+    pub window: WindowId,
+    pub node: NodeId,
 }
 
 #[must_use]
@@ -322,20 +322,17 @@ pub fn dependency_dump(app: &App) -> DependencyGraphDump {
         .map(|(signal, owners)| {
             let mut owners: Vec<DependencyOwnerDump> = owners
                 .iter()
-                .map(|owner| match *owner {
-                    crate::node::dependency::Owner::Node { window, node } => {
-                        DependencyOwnerDump::Node { window, node }
-                    }
-                    crate::node::dependency::Owner::Derived(derived) => {
-                        DependencyOwnerDump::Derived(derived)
-                    }
+                .map(|owner| DependencyOwnerDump {
+                    window: owner.window,
+                    node: owner.node,
                 })
                 .collect();
-            owners.sort_by_key(|owner| match owner {
-                DependencyOwnerDump::Node { window, node } => {
-                    (0u8, window.to_bits(), node.index(), node.generation())
-                }
-                DependencyOwnerDump::Derived(derived) => (1u8, derived.index(), 0, 0),
+            owners.sort_by_key(|owner| {
+                (
+                    owner.window.to_bits(),
+                    owner.node.index(),
+                    owner.node.generation(),
+                )
             });
             SignalDump {
                 signal: *signal,
@@ -367,14 +364,12 @@ impl fmt::Display for DependencyGraphDump {
                 signal.owners.len()
             )?;
             for owner in &signal.owners {
-                match owner {
-                    DependencyOwnerDump::Node { window, node } => {
-                        writeln!(f, "    node w{} n{}", window.to_bits(), node.index())?;
-                    }
-                    DependencyOwnerDump::Derived(derived) => {
-                        writeln!(f, "    derived {}", derived.index())?;
-                    }
-                }
+                writeln!(
+                    f,
+                    "    node w{} n{}",
+                    owner.window.to_bits(),
+                    owner.node.index()
+                )?;
             }
         }
         Ok(())
@@ -544,8 +539,8 @@ pub fn metal_gpu_core_generation() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        A11yNodeDump, A11yTreeDump, DamageOverlay, DependencyGraphDump, DependencyOwnerDump,
-        FrameDump, InstanceDump, OpDump, a11y_dump, dependency_dump, frame_dump,
+        A11yNodeDump, A11yTreeDump, DamageOverlay, DependencyGraphDump, FrameDump, InstanceDump,
+        OpDump, a11y_dump, dependency_dump, frame_dump,
     };
     use crate::{
         a11y::{A11yAction, A11yNodeId, A11yRole},
@@ -785,10 +780,8 @@ mod tests {
         assert_eq!(dump.edges, 1, "{dump:?}");
         assert_eq!(dump.signals.len(), 1);
         assert_eq!(dump.signals[0].signal.index(), signal.id().index());
-        assert!(matches!(
-            dump.signals[0].owners[0],
-            DependencyOwnerDump::Node { .. }
-        ));
+        assert_eq!(dump.signals[0].owners.len(), 1);
+        assert_eq!(dump.signals[0].owners[0].window, window);
         assert!(dump.to_string().contains("node w"));
     }
 

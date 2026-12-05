@@ -26,10 +26,6 @@ pub(crate) fn focus_state(app: &App, window: WindowId) -> FocusState {
     }
 }
 
-pub(crate) fn invalidate_derived_focus_readers(app: &mut App) {
-    app.store.mark_focus_readers_dirty();
-}
-
 #[must_use]
 pub(crate) fn focus_scope(app: &App, window: WindowId) -> Option<NodeId> {
     app.windows.get(&window).and_then(scope::topmost_trap)
@@ -179,7 +175,6 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
             window_state.request_damage(damage);
         }
     }
-    invalidate_derived_focus_readers(app);
     if let Some(node) = next {
         crate::focus::reveal::apply(app, window, node);
     }

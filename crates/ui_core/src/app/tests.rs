@@ -9,7 +9,7 @@ use crate::{
         dependency::ReadCtx,
         dirty::DirtyFlags,
         id::NodeId,
-        signal::{Derived, Signal, SignalId},
+        signal::{Signal, SignalId},
     },
     paint::style::StylePatch,
     window::{FrameOutcome, WindowId, WindowOptions},
@@ -606,7 +606,6 @@ fn new_app_has_no_windows() {
 
     assert_eq!(app.windows().count(), 0);
     assert!(app.window(WindowId::for_test(0)).is_none());
-    assert!(app.eval_stack_is_empty_for_test());
     let joined = app.runtime_handle().spawn(async { 7u8 });
     drop(joined);
 }
@@ -975,65 +974,6 @@ fn refresh_styles_marks_a11y_on_enabled_change() {
 }
 
 #[test]
-fn eval_guard_pops_on_panic_and_the_derived_closure_is_restored() {
-    let (_rt, mut app) = new_app();
-    let attempts = Rc::new(Cell::new(0u32));
-    let counter = Rc::clone(&attempts);
-    let flaky: Derived<f32> = app.derived(move |_cx| -> f32 {
-        counter.set(counter.get() + 1);
-        if counter.get() == 1 {
-            panic!("派生闭包第一次求值炸了")
-        }
-        7.0
-    });
-    let window = app.create_window(WindowOptions::default());
-    let doomed = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        opacity: Some(cx.read_derived(&flaky).map(|v| *v).unwrap_or(0.0)),
-        ..StylePatch::default()
-    });
-    let survivor = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        opacity: Some(cx.read_derived(&flaky).map(|v| *v).unwrap_or(0.0)),
-        ..StylePatch::default()
-    });
-
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = app.refresh_styles(window);
-    }));
-    assert!(outcome.is_err(), "闭包 panic 必须向上传播");
-    assert!(
-        app.eval_stack_is_empty_for_test(),
-        "EvalGuard::drop 必须在 panic 展开时出栈"
-    );
-
-    let report = app.refresh_styles(window).expect("窗口仍在");
-    assert_eq!(
-        report.evaluated, 1,
-        "panic 的那个节点闭包已丢（跳过），另一个节点仍被求值"
-    );
-    assert_eq!(attempts.get(), 2, "第二次求值必须真的重跑派生闭包");
-    let opacity = app
-        .window(window)
-        .expect("窗口存在")
-        .tree()
-        .get(survivor)
-        .expect("存在")
-        .style_patch()
-        .opacity;
-    assert_eq!(
-        opacity,
-        Some(7.0),
-        "闭包被放回 ⇒ 重试成功并写回真实值；旧实现返回 CyclicDerived 后这里会是 Some(0.0)"
-    );
-    assert!(
-        app.window(window)
-            .expect("窗口存在")
-            .tree()
-            .get(doomed)
-            .is_ok()
-    );
-}
-
-#[test]
 fn write_isolates_sibling_nodes() {
     let (_rt, mut app) = new_app();
     let signal_a: Signal<u32> = app.signal(0);
@@ -1064,23 +1004,6 @@ fn write_isolates_sibling_nodes() {
         "非读者（含 REUSABLE）必须完全不变"
     );
     assert!(app.take_wake_request(), "有节点变脏 ⇒ 必须请求唤醒");
-}
-
-#[test]
-fn write_only_derived_does_not_wake() {
-    let (_rt, mut app) = new_app();
-    let signal: Signal<u32> = app.signal(1);
-    let derived: Derived<u32> = app.derived(move |cx| *cx.read(&signal) * 2);
-    let window = app.create_window(WindowOptions::default());
-
-    assert!(app.write(&signal, 2));
-    assert!(!app.take_wake_request(), "只有派生失效 → 不唤醒");
-
-    let report = app.refresh_styles(window).expect("窗口存在");
-    assert_eq!(report.evaluated, 0, "没有节点读该派生");
-    assert!(!report.wake_requested);
-    assert!(app.write(&signal, 3));
-    let _ = derived;
 }
 
 #[test]
