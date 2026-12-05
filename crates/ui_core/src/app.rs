@@ -1899,7 +1899,7 @@ impl App {
         animation::has_animations(self)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    #[cfg(test)]
     pub(crate) fn needs_continuous_frames(&self) -> bool {
         animation::needs_continuous_frames(self)
     }
@@ -1984,14 +1984,6 @@ impl App {
 
     pub fn frame_tick(&mut self) -> Result<crate::window::resources::FrameTickReport, EngineError> {
         window_set::frame_tick(self)
-    }
-
-    #[cfg(any(target_os = "linux", all(target_os = "macos", test)))]
-    pub(crate) fn frame_tick_visible(
-        &mut self,
-        visible: &[crate::window::WindowId],
-    ) -> Result<crate::window::resources::FrameTickReport, EngineError> {
-        window_set::frame_tick_visible(self, visible)
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]

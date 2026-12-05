@@ -954,12 +954,12 @@ pub(crate) fn needs_service(app: &App, window: WindowId) -> bool {
             .is_some_and(|target| !target.scroll_handoffs().is_empty())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn has_animations(app: &App) -> bool {
     !app.animations.is_empty()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn needs_continuous_frames(app: &App) -> bool {
     has_animations(app)
         || app
@@ -2545,7 +2545,7 @@ mod cpu_motion_tests {
             app.app_mut()
                 .window_mut(window)
                 .expect("window")
-                .attach_frame_sink(sink.clone());
+                .attach_frame_sink(sink);
             let root = app.app().window(window).expect("window").tree().root();
             NodeBuilder::boxed()
                 .layout_override(LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)))

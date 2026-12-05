@@ -858,9 +858,9 @@ impl NativeWindow {
         self.destroyed
     }
 
-    pub(crate) fn set_animating(&self, active: bool) {
+    pub(crate) fn set_a11y_retry(&self, active: bool) {
         let refresh = self.maximum_frames_per_second().max(1.0);
-        wake::set_animating(active, f64::from(1.0 / refresh));
+        wake::set_a11y_retry(active, f64::from(1.0 / refresh));
     }
 
     pub(crate) fn set_wake_deadline(&self, deadline: Option<Instant>) {

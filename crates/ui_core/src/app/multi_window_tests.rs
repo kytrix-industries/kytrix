@@ -800,48 +800,6 @@ fn frame_tick_keeps_pumping_a_running_animation_into_damage() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_platform_pump_only_schedules_windows_it_reports_visible() {
-    let runtime = runtime();
-    let mut app = App::new(runtime.handle().clone());
-    app.use_engine_clock();
-    let mut windows = Vec::with_capacity(3);
-    for index in 0..3u8 {
-        let window = app.create_window(WindowOptions {
-            title: smol_str::SmolStr::new_static("visible-subset"),
-            size: LogicalSize::new(px(320.0), px(240.0)),
-            ..WindowOptions::default()
-        });
-        mount_box(
-            &mut app,
-            window,
-            LogicalRect::new(
-                px(8.0 + f32::from(index) * 16.0),
-                px(8.0),
-                px(32.0),
-                px(32.0),
-            ),
-            Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
-        );
-        app.request_repaint(window).expect("repaint");
-        windows.push(window);
-    }
-    let report = app.frame_tick_visible(&windows[..1]).expect("frame tick");
-    assert_eq!(report.built, 1, "只有平台报告可见的窗口参与调度");
-    assert_eq!(report.deferred, 0, "不可见窗口不是候选，不得计 K 顺延");
-    assert_eq!(
-        app.window(windows[1])
-            .expect("window exists")
-            .frame_index()
-            .get(),
-        0,
-        "不可见窗口不得被构建"
-    );
-    let report = app.frame_tick().expect("frame tick");
-    assert_eq!(report.built, 2, "后续 tick 仍按 K=2 构建其余窗口");
-}
-
 #[test]
 fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
     let runtime = runtime();

@@ -854,9 +854,11 @@ impl Shared {
         if !hz.is_finite() || hz <= 0.0 {
             return;
         }
-        let nanos = Duration::from_secs_f32(1.0 / hz).as_nanos();
-        let nanos = u64::try_from(nanos).unwrap_or(DEFAULT_REFRESH_NANOS);
-        self.refresh_nanos.store(nanos, Ordering::Release);
+        let nanos = (1.0 / f64::from(hz) * 1e9).round();
+        if !(1.0..=1e9).contains(&nanos) {
+            return;
+        }
+        self.refresh_nanos.store(nanos as u64, Ordering::Release);
     }
 
     fn refresh_period(&self) -> Duration {
@@ -2433,6 +2435,42 @@ mod tests {
         assert_eq!(shared.refresh_period(), period, "非法刷新率必须忽略");
         shared.note_refresh_hz(f32::NAN);
         assert_eq!(shared.refresh_period(), period, "NaN 刷新率必须忽略");
+    }
+
+    #[test]
+    fn an_unusable_refresh_hint_cannot_poison_the_present_period() {
+        let shared = test_shared();
+        shared.note_refresh_hz(120.0);
+        let period = shared.refresh_period();
+        assert_eq!(period, Duration::from_nanos(8_333_333));
+        for hz in [
+            0.0,
+            -60.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30,
+            1e30,
+        ] {
+            shared.note_refresh_hz(hz);
+            assert_eq!(
+                shared.refresh_period(),
+                period,
+                "非法刷新率提示 {hz} 必须被忽略（不得产生 0ns/超长周期）"
+            );
+        }
+        shared.note_refresh_hz(1.0);
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_secs(1),
+            "1s 周期是允许的上界"
+        );
+        shared.note_refresh_hz(1e9);
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_nanos(1),
+            "1ns 周期是允许的下界"
+        );
     }
 
     #[test]

@@ -376,7 +376,6 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
         timer_due: app
             .next_wake_deadline()
             .is_some_and(|deadline| deadline <= Instant::now()),
-        continuous: app.needs_continuous_frames(),
         a11y_retry: app.a11y_retry_pending(),
         a11y_backlog: app.a11y_backlog_pending(),
         quit: state.quit.pending(),
@@ -420,7 +419,7 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     }
 
     if let Some(native) = state.windows.first() {
-        native.set_animating(app.a11y_retry_pending());
+        native.set_a11y_retry(app.a11y_retry_pending());
         native.set_wake_deadline(app.next_wake_deadline());
     }
 
