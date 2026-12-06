@@ -106,6 +106,7 @@ pub(crate) fn mark_atlas_page_received(
     window.gpu_atlas.set_spec(kind, spec);
 }
 
+#[cfg(test)]
 pub(crate) fn glyph_layer_received(window: &Window, kind: AtlasKind, layer: u16) -> bool {
     window.gpu_atlas.layer(kind, layer).is_some()
 }

@@ -302,6 +302,8 @@ pub struct Window {
     gpu_atlas: crate::render::atlas::WindowAtlasPages,
     image_drawable_layers: u32,
     #[cfg(test)]
+    atlas_upload_bytes: u64,
+    #[cfg(test)]
     atlas_participating_override: Option<bool>,
     #[cfg(all(test, windows))]
     atlas_upload_failure_from: Option<u16>,
@@ -405,6 +407,8 @@ impl Window {
             presentation: VecDeque::with_capacity(FRAME_PRESENTATION_HISTORY),
             gpu_atlas: crate::render::atlas::WindowAtlasPages::default(),
             image_drawable_layers: u32::MAX,
+            #[cfg(test)]
+            atlas_upload_bytes: 0,
             #[cfg(test)]
             atlas_participating_override: None,
             #[cfg(all(test, windows))]
@@ -914,6 +918,10 @@ impl Window {
         self.pending_scene.as_ref()
     }
 
+    pub(crate) fn published_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
+        self.published_scene.as_ref()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn scroll_slots(&self) -> &[crate::render::delta::ScrollSlotPaint] {
@@ -996,11 +1004,9 @@ impl Window {
     pub(crate) fn has_renderer(&self) -> bool {
         surface::has_renderer(self)
     }
+    #[cfg(test)]
     pub(crate) fn glyph_layer_received(&self, layer: u16) -> bool {
         surface::glyph_layer_received(self, AtlasKind::Glyph, layer)
-    }
-    pub(crate) fn color_glyph_layer_received(&self, layer: u16) -> bool {
-        surface::glyph_layer_received(self, AtlasKind::ColorGlyph, layer)
     }
     pub(crate) fn glyph_layer_needs_upload(
         &self,
@@ -1028,6 +1034,17 @@ impl Window {
     pub(crate) fn image_drawable_layers(&self) -> u32 {
         self.image_drawable_layers
     }
+    #[cfg(test)]
+    pub(crate) fn add_atlas_upload_bytes(&mut self, bytes: u64) {
+        self.atlas_upload_bytes = self.atlas_upload_bytes.saturating_add(bytes);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn atlas_upload_bytes(&self) -> u64 {
+        self.atlas_upload_bytes
+    }
+
     pub(crate) fn set_image_drawable_layers(&mut self, layers: u32) {
         self.image_drawable_layers = layers;
     }

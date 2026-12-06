@@ -96,7 +96,7 @@ fn text_eviction_pass(
     let Some(Ok(resolution)) = app.resolve_canvas_text(window) else {
         return Err(EngineError::UnknownWindow { window });
     };
-    Ok(resolution.evicted)
+    Ok(resolution.pending)
 }
 
 fn layout_rect(tree: &crate::node::tree::NodeTree, node: NodeId) -> LogicalRect {

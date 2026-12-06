@@ -22,7 +22,19 @@ pub(crate) fn request_frame(app: &mut App) {
 
 pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
     app.text_runtime.begin_frame();
-    app.text_runtime.plan_atlas_frame_boundary();
+    app.text_runtime.atlas_fanout = 0;
+    let in_screen: ahash::HashSet<crate::paint::atlas::AtlasPageKey> = app
+        .window_set
+        .windows
+        .values()
+        .filter_map(|target| target.published_scene())
+        .flat_map(|scene| scene.atlas_pages().iter().copied())
+        .collect();
+    app.text_runtime.plan_atlas_frame_boundary(&in_screen);
+    if app.text_runtime.atlas_boundary.evicted.is_some() {
+        app.repaint_text_if_atlas_changed();
+        app.wake();
+    }
     if let Some(error) = app
         .window_set
         .windows
@@ -36,7 +48,6 @@ pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutco
         return Some(Ok(FrameOutcome::Idle));
     }
     perf_frame_begin!(window);
-    app.text_runtime.atlas_fanout = 0;
     let outcome = frame_impl(app, window);
 
     let committed = matches!(
@@ -250,7 +261,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     if clamped {
         app.wake();
     }
-    let mut resolution = if has_canvas {
+    let resolution = if has_canvas {
         match perf_stage!(Text, app.resolve_canvas_text(window)) {
             Some(Ok(report)) => report,
             Some(Err(error)) => {
@@ -265,36 +276,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     } else {
         super::canvas_text::CanvasTextReport::default()
     };
-    let mut resolve_rounds = 0usize;
-    while resolution.evicted && resolve_rounds < super::text_pass::MAX_LAYOUT_TEXT_PASSES {
-        text_layout = {
-            perf_guard!(TextRegen);
-            match perf_stage!(Text, app.layout_text(window)) {
-                Some(Ok(report)) => report,
-                Some(Err(error)) => {
-                    app.abort_frame(window, ticket);
-                    return Some(Err(error));
-                }
-                None => {
-                    app.abort_frame(window, ticket);
-                    return None;
-                }
-            }
-        };
-        resolution = match perf_stage!(Text, app.resolve_canvas_text(window)) {
-            Some(Ok(report)) => report,
-            Some(Err(error)) => {
-                app.abort_frame(window, ticket);
-                return Some(Err(error));
-            }
-            None => {
-                app.abort_frame(window, ticket);
-                return None;
-            }
-        };
-        resolve_rounds += 1;
-    }
-    if resolution.evicted || resolution.pending {
+    if resolution.pending {
         app.wake();
     }
     let placement = match perf_stage!(
@@ -471,18 +453,57 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         page: app.resources.page_extent(),
         layers: u32::try_from(image_pages).expect("image atlas page count fits u32"),
     });
+    let glyph_content: Option<Vec<u64>> = glyph_spec.map(|spec| {
+        (0..spec.layers as u16)
+            .map(|layer| {
+                app.text_runtime
+                    .glyph_atlas
+                    .device_page(crate::paint::atlas::AtlasKind::Glyph, layer)
+                    .map_or(0, |page| page.content_epoch)
+            })
+            .collect()
+    });
+    let color_glyph_content: Option<Vec<u64>> = color_glyph_spec.map(|spec| {
+        (0..spec.layers as u16)
+            .map(|layer| {
+                app.text_runtime
+                    .glyph_atlas
+                    .device_page(crate::paint::atlas::AtlasKind::ColorGlyph, layer)
+                    .map_or(0, |page| page.content_epoch)
+            })
+            .collect()
+    });
     let deferred = app.window_set.windows.get(&window).is_some_and(|target| {
         use crate::paint::atlas::AtlasKind;
         target.has_renderer()
             && (target.atlas_rects_pending()
                 || glyph_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::Glyph, spec)
-                        || (0..spec.layers as u16).any(|layer| !target.glyph_layer_received(layer))
+                        || (0..spec.layers as u16).any(|layer| {
+                            target.glyph_layer_needs_upload(
+                                AtlasKind::Glyph,
+                                layer,
+                                glyph_content
+                                    .as_ref()
+                                    .and_then(|content| content.get(usize::from(layer)))
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                        })
                 })
                 || color_glyph_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::ColorGlyph, spec)
-                        || (0..spec.layers as u16)
-                            .any(|layer| !target.color_glyph_layer_received(layer))
+                        || (0..spec.layers as u16).any(|layer| {
+                            target.glyph_layer_needs_upload(
+                                AtlasKind::ColorGlyph,
+                                layer,
+                                color_glyph_content
+                                    .as_ref()
+                                    .and_then(|content| content.get(usize::from(layer)))
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                        })
                 })
                 || image_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::Image, spec)

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     math::{LogicalPoint, LogicalRect},
-    paint::{geometry::GeometryId, primitive::Primitive},
+    paint::{atlas::AtlasPageKey, geometry::GeometryId, primitive::Primitive},
 };
 
 pub(crate) const CHUNK_RETIRE_FRAMES: u32 = 3;
@@ -768,6 +768,7 @@ pub(crate) struct Scene {
     damage: DamagePlan,
     image_layers: u32,
     content_epoch: u32,
+    atlas_pages: Arc<[AtlasPageKey]>,
 }
 
 impl Scene {
@@ -828,6 +829,10 @@ impl Scene {
         self.content_epoch
     }
 
+    pub(crate) fn atlas_pages(&self) -> &[AtlasPageKey] {
+        &self.atlas_pages
+    }
+
     #[cfg(test)]
     pub(crate) fn with_zero_bake_for_test(&self) -> Scene {
         let chunks: Vec<ChunkSnapshot> = self
@@ -860,6 +865,7 @@ impl Scene {
             damage: self.damage.clone(),
             image_layers: self.image_layers,
             content_epoch: self.content_epoch,
+            atlas_pages: Arc::clone(&self.atlas_pages),
         }
     }
 
@@ -906,6 +912,26 @@ pub(crate) struct SceneBuilder<'a> {
     pub image_layers: u32,
     pub content_changed: bool,
     pub meta: SceneMeta,
+}
+
+fn collect_atlas_pages<'a>(
+    primitives: impl IntoIterator<Item = &'a Primitive>,
+    out: &mut ahash::HashSet<AtlasPageKey>,
+) {
+    for primitive in primitives {
+        match primitive {
+            Primitive::GlyphRun(run) => {
+                for glyph in &run.glyphs {
+                    out.insert(AtlasPageKey::new(glyph.tile.atlas, glyph.tile.page));
+                }
+            }
+            Primitive::Image(image) => {
+                out.insert(AtlasPageKey::new(image.tile.atlas, image.tile.page));
+            }
+            Primitive::Canvas(canvas) => collect_atlas_pages(canvas.primitives().iter(), out),
+            _ => {}
+        }
+    }
 }
 
 impl<'a> SceneBuilder<'a> {
@@ -982,6 +1008,12 @@ impl<'a> SceneBuilder<'a> {
             }
         });
         let geometries = Arc::new(GeometryTable::collect(&snapshots, geometry));
+        let mut atlas_pages: ahash::HashSet<AtlasPageKey> = ahash::HashSet::default();
+        for snapshot in &snapshots {
+            collect_atlas_pages(snapshot.payload.iter(), &mut atlas_pages);
+        }
+        let atlas_pages: Arc<[AtlasPageKey]> =
+            Arc::from(atlas_pages.into_iter().collect::<Vec<_>>());
         Scene {
             meta,
             chunks: Arc::from(snapshots),
@@ -996,6 +1028,7 @@ impl<'a> SceneBuilder<'a> {
             damage,
             image_layers,
             content_epoch,
+            atlas_pages,
         }
     }
 }

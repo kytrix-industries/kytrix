@@ -24,6 +24,26 @@ impl AtlasKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AtlasPageKey {
+    kind: AtlasKind,
+    page: u16,
+}
+
+impl AtlasPageKey {
+    pub(crate) const fn new(kind: AtlasKind, page: u16) -> Self {
+        Self { kind, page }
+    }
+
+    pub(crate) const fn kind(self) -> AtlasKind {
+        self.kind
+    }
+
+    pub(crate) const fn page(self) -> u16 {
+        self.page
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AtlasTile {
     pub atlas: AtlasKind,

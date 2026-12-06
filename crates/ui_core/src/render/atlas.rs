@@ -78,12 +78,6 @@ impl WindowAtlasPages {
     }
 
     pub(crate) fn set_spec(&mut self, kind: AtlasKind, spec: AtlasArraySpec) {
-        if !self.matches(kind, spec) {
-            let old_layers = self.kind(kind).layers.len();
-            for layer in (spec.layers as usize..old_layers).rev() {
-                self.remove_layer(kind, u16::try_from(layer).unwrap_or(u16::MAX));
-            }
-        }
         self.kind_mut(kind).set_spec(spec);
     }
 
@@ -112,6 +106,7 @@ impl WindowAtlasPages {
         slot[index] = Some(AtlasLayerCopy { content });
     }
 
+    #[cfg(test)]
     pub(crate) fn remove_layer(&mut self, kind: AtlasKind, layer: u16) {
         if let Some(slot) = self.kind_mut(kind).layers.get_mut(usize::from(layer)) {
             *slot = None;

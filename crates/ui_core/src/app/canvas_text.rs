@@ -15,7 +15,6 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CanvasTextReport {
-    pub evicted: bool,
     pub pending: bool,
 }
 
@@ -47,145 +46,121 @@ pub(crate) fn resolve_canvas_text(
         .retain(|node, _| node_set.contains(node));
 
     let mut report = CanvasTextReport::default();
-    let mut rounds = 0usize;
     let mut pass_skipped = 0usize;
     let mut pass_skipped_color = 0usize;
-    loop {
-        let generation = glyph_atlas.atlas_epoch();
-        let color_generation = glyph_atlas.color_atlas_epoch();
-        let eviction_epoch = glyph_atlas.eviction_epoch();
-        for node in &nodes {
-            let Some(canvas) = target.tree().canvas(*node).cloned() else {
-                continue;
+    let generation = glyph_atlas.atlas_epoch();
+    let color_generation = glyph_atlas.color_atlas_epoch();
+    for node in &nodes {
+        let Some(canvas) = target.tree().canvas(*node).cloned() else {
+            continue;
+        };
+        let Some(canvas_generation) = target.tree().canvas_generation(*node) else {
+            continue;
+        };
+        let key = CanvasTextKey {
+            canvas_generation,
+            font_stack_version,
+            dpr_bits,
+            atlas_epoch: generation,
+            color_atlas_epoch: color_generation,
+        };
+        if target
+            .canvas_text()
+            .get(node)
+            .is_some_and(|existing| existing.key == key && !existing.pending)
+        {
+            continue;
+        }
+        let mut recipes: Vec<TextContent> = Vec::new();
+        collect_recipes(&canvas, &mut recipes);
+        let mut lines: Vec<Rc<crate::text::ShapedLine>> = Vec::with_capacity(recipes.len());
+        let mut skipped = 0usize;
+        let mut skipped_color = 0usize;
+        for recipe in recipes {
+            let (shaped, _hit) = text.shape_cached(&recipe);
+            let width = shaped.max_content_size().width;
+            let style = crate::text::ResolvedTextStyle::new(&recipe.style, recipe.runs());
+            let layout_key = crate::text::keys::LayoutKey::new(
+                crate::text::keys::ShapeKey::new(&recipe, text.font_stack_version()),
+                width,
+                &style,
+            );
+            let layout = if let Some(cached) = text_cache.get_layout(&layout_key) {
+                cached
+            } else {
+                let layout = std::sync::Arc::new(shaped.layout(width, style.alignment));
+                text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
+                layout
             };
-            let Some(canvas_generation) = target.tree().canvas_generation(*node) else {
-                continue;
+            let ellipsis = text.ellipsis_for(&style);
+            let raster_generation = glyph_atlas.atlas_epoch();
+            let mut context = RasterCtx {
+                raster,
+                glyph_atlas,
+                generation: raster_generation,
+                scale,
             };
-            let key = CanvasTextKey {
-                canvas_generation,
-                font_stack_version,
-                dpr_bits,
-                atlas_epoch: generation,
-                color_atlas_epoch: color_generation,
-                glyph_eviction_epoch: eviction_epoch,
+            let mut resolved = match layout.resolve(&mut context) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
             };
-            if target
-                .canvas_text()
-                .get(node)
-                .is_some_and(|existing| existing.key == key && !existing.pending)
-            {
-                continue;
-            }
-            let mut recipes: Vec<TextContent> = Vec::new();
-            collect_recipes(&canvas, &mut recipes);
-            let mut lines: Vec<Rc<crate::text::ShapedLine>> = Vec::with_capacity(recipes.len());
-            let mut skipped = 0usize;
-            let mut skipped_color = 0usize;
-            for recipe in recipes {
-                let (shaped, _hit) = text.shape_cached(&recipe);
-                let width = shaped.max_content_size().width;
-                let style = crate::text::ResolvedTextStyle::new(&recipe.style, recipe.runs());
-                let layout_key = crate::text::keys::LayoutKey::new(
-                    crate::text::keys::ShapeKey::new(&recipe, text.font_stack_version()),
-                    width,
-                    &style,
-                );
-                let layout = if let Some(cached) = text_cache.get_layout(&layout_key) {
-                    cached
-                } else {
-                    let layout = std::sync::Arc::new(shaped.layout(width, style.alignment));
-                    text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
-                    layout
-                };
-                let ellipsis = text.ellipsis_for(&style);
-                let raster_generation = glyph_atlas.atlas_epoch();
-                let mut context = RasterCtx {
-                    raster,
-                    glyph_atlas,
-                    generation: raster_generation,
-                    scale,
-                };
-                let mut resolved = match layout.resolve(&mut context) {
+            let mut budget = crate::text::atlas::RasterBudget::unlimited();
+            loop {
+                let fill = match layout.raster_fill(&mut context, &mut resolved, &mut budget) {
                     Ok(value) => value,
                     Err(error) => return Some(Err(error)),
                 };
-                let mut budget = crate::text::atlas::RasterBudget::unlimited();
-                loop {
-                    let fill = match layout.raster_fill(&mut context, &mut resolved, &mut budget) {
-                        Ok(value) => value,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    if fill.deferred == 0 {
-                        break;
-                    }
+                if fill.deferred == 0 {
+                    break;
                 }
-                let stats = context.glyph_atlas.take_stats();
-                skipped += stats.skipped;
-                skipped_color += stats.skipped_color;
-                let emitted = match layout.emit(
-                    &mut context,
-                    &resolved,
-                    &style,
-                    width,
-                    ellipsis.as_deref(),
-                ) {
+            }
+            let stats = context.glyph_atlas.take_stats();
+            skipped += stats.skipped;
+            skipped_color += stats.skipped_color;
+            let emitted =
+                match layout.emit(&mut context, &resolved, &style, width, ellipsis.as_deref()) {
                     Ok(value) => value,
                     Err(error) => return Some(Err(error)),
                 };
-                let mut diagnostics = layout.diagnostics.clone();
-                diagnostics.extend(resolved.take_diagnostics());
-                text.push_diagnostics(diagnostics);
-                lines.push(Rc::new(emitted.line));
-            }
-            pass_skipped += skipped;
-            pass_skipped_color += skipped_color;
-            let skipped = skipped + skipped_color;
-            if skipped > 0 {
-                text.push_diagnostics(vec![TextDiagnostic::AtlasFull { skipped }]);
-            }
-            let key = CanvasTextKey {
-                atlas_epoch: glyph_atlas.atlas_epoch(),
-                color_atlas_epoch: glyph_atlas.color_atlas_epoch(),
-                glyph_eviction_epoch: glyph_atlas.eviction_epoch(),
-                ..key
-            };
-            let atlases = crate::window::canvas_text::GlyphAtlases {
-                mono_epoch: glyph_atlas.atlas_epoch(),
-                color_epoch: glyph_atlas.color_atlas_epoch(),
-            };
-            let live = lines_are_live(&lines, atlases);
-            let previous_live = target
-                .canvas_text()
-                .get(node)
-                .is_some_and(|existing| lines_are_live(&existing.lines, atlases));
-            let pending = skipped > 0 || !live;
-            if live || !previous_live {
-                target.canvas_text_mut().insert(
-                    *node,
-                    ResolvedCanvasText {
-                        key,
-                        lines,
-                        pending,
-                    },
-                );
-            } else if let Some(existing) = target.canvas_text_mut().get_mut(node) {
-                existing.pending = true;
-            }
-            let _ = target.tree_mut().mark_paint(*node);
+            let mut diagnostics = layout.diagnostics.clone();
+            diagnostics.extend(resolved.take_diagnostics());
+            text.push_diagnostics(diagnostics);
+            lines.push(Rc::new(emitted.line));
         }
-        let evicted = glyph_atlas.take_evicted() > 0;
-        let generation_changed = glyph_atlas.atlas_epoch() != generation
-            || glyph_atlas.color_atlas_epoch() != color_generation;
-        if !evicted && !generation_changed {
-            break;
+        pass_skipped += skipped;
+        pass_skipped_color += skipped_color;
+        let skipped = skipped + skipped_color;
+        if skipped > 0 {
+            text.push_diagnostics(vec![TextDiagnostic::AtlasFull { skipped }]);
         }
-        report.evicted = true;
-        target.tree_mut().invalidate_text_lines();
-        target.tree_mut().mark_canvas_nodes_paint();
-        rounds += 1;
-        if rounds >= super::text_pass::MAX_LAYOUT_TEXT_PASSES {
-            break;
+        let key = CanvasTextKey {
+            atlas_epoch: glyph_atlas.atlas_epoch(),
+            color_atlas_epoch: glyph_atlas.color_atlas_epoch(),
+            ..key
+        };
+        let atlases = crate::window::canvas_text::GlyphAtlases {
+            mono_epoch: glyph_atlas.atlas_epoch(),
+            color_epoch: glyph_atlas.color_atlas_epoch(),
+        };
+        let live = lines_are_live(&lines, atlases);
+        let previous_live = target
+            .canvas_text()
+            .get(node)
+            .is_some_and(|existing| lines_are_live(&existing.lines, atlases));
+        let pending = skipped > 0 || !live;
+        if live || !previous_live {
+            target.canvas_text_mut().insert(
+                *node,
+                ResolvedCanvasText {
+                    key,
+                    lines,
+                    pending,
+                },
+            );
+        } else if let Some(existing) = target.canvas_text_mut().get_mut(node) {
+            existing.pending = true;
         }
+        let _ = target.tree_mut().mark_paint(*node);
     }
     report.pending = nodes.iter().any(|node| {
         target
@@ -204,15 +179,6 @@ pub(crate) fn resolve_canvas_text(
         target.reset_canvas_text_pending();
         false
     };
-    if report.evicted {
-        for (id, other) in windows.iter_mut() {
-            if *id == window {
-                continue;
-            }
-            other.tree_mut().invalidate_text_lines();
-            other.tree_mut().mark_canvas_nodes_paint();
-        }
-    }
     if escalated {
         let kind = if pass_skipped_color > pass_skipped {
             AtlasKind::ColorGlyph
@@ -837,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn new_glyph_tiles_are_ready_before_the_atlas_upload() {
+    fn new_glyph_tiles_are_present_in_the_first_committed_scene() {
         let mut app = TestApp::new();
         let node = mount(&mut app, text_canvas(&[("Hello", LogicalPoint::ZERO)]));
         let outcome = app.window().drain().expect("frame");
@@ -865,15 +831,78 @@ mod tests {
                 "no unresolved recipe reaches the scene"
             );
         }
-        assert_eq!(
-            app.app().text_runtime.glyph_atlas.dirty_span_count(),
-            0,
-            "resolution ran before upload_atlas_pages consumed the dirty rects"
-        );
         assert!(matches!(
             app.window().drain().expect("second frame"),
             FrameOutcome::Idle
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canvas_text_pages_are_registered_for_frame_boundary_protection() {
+        use crate::paint::atlas::AtlasKind;
+
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window exists")
+            .enable_offscreen_renderer()
+            .expect("offscreen renderer");
+        let _ = mount(&mut app, text_canvas(&[("Hello", LogicalPoint::ZERO)]));
+        assert!(matches!(
+            app.window().drain().expect("frame"),
+            FrameOutcome::Committed(_)
+        ));
+        let scene = app
+            .app()
+            .window(window)
+            .expect("window exists")
+            .published_scene()
+            .expect("committed scene");
+        assert!(
+            !scene.atlas_pages().is_empty(),
+            "Canvas 内嵌 GlyphRun 的页必须进入在屏集合"
+        );
+        assert!(
+            scene
+                .atlas_pages()
+                .iter()
+                .any(|page| page.kind().is_glyph()),
+            "Canvas 文本必须登记 glyph atlas 页"
+        );
+        let page = app
+            .app()
+            .text_runtime
+            .glyph_atlas
+            .device_page(AtlasKind::Glyph, 0)
+            .expect("canvas text opened page 0");
+        app.app_mut().text_runtime.begin_frame();
+        app.app_mut().text_runtime.begin_frame();
+        app.app_mut()
+            .text_runtime
+            .glyph_atlas
+            .request_eviction_for_test();
+        let _ = app.window().drain().expect("demand frame");
+        assert!(
+            app.app().text_runtime.atlas_boundary.candidates.is_empty(),
+            "在屏页必须被保护，候选为空"
+        );
+        assert!(
+            app.app().text_runtime.atlas_boundary.evicted.is_none(),
+            "在屏页不得被 demand 边界淘汰"
+        );
+        let after = app
+            .app()
+            .text_runtime
+            .glyph_atlas
+            .device_page(AtlasKind::Glyph, 0)
+            .expect("page survives");
+        assert_eq!(
+            after.handle, page.handle,
+            "已提交 Scene 中 Canvas 文本引用的页不得被帧边界淘汰"
+        );
     }
 
     #[test]

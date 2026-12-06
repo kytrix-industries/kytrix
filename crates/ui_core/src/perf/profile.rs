@@ -54,7 +54,6 @@ pub struct AtlasPageProfile {
 pub struct AtlasProfile {
     pub glyph: AtlasPageProfile,
     pub color: AtlasPageProfile,
-    pub eviction_epoch: u32,
     pub total_rasters: usize,
     pub total_evictions: usize,
     pub pages: u32,
@@ -484,7 +483,6 @@ mod tests {
                     generation: 2,
                 },
                 color: AtlasPageProfile::default(),
-                eviction_epoch: 3,
                 total_rasters: 10,
                 total_evictions: 1,
                 atlas_epoch: 5,
@@ -503,7 +501,6 @@ mod tests {
         assert_eq!(json["atlas"]["glyph"]["used_bytes"], 1_024);
         assert_eq!(json["atlas"]["glyph"]["generation"], 2);
         assert_eq!(json["atlas"]["color"]["tiles"], 0);
-        assert_eq!(json["atlas"]["eviction_epoch"], 3);
         assert_eq!(json["atlas"]["total_rasters"], 10);
         assert_eq!(json["atlas"]["atlas_epoch"], 5);
         assert_eq!(json["atlas"]["page_epoch"], 7);
