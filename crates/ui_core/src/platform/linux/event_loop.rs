@@ -156,7 +156,6 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                 state.set_cursor_shape(window, cursor);
             }
             let _ = app.take_capture_requests();
-            state.degrade_text_input_if_silent(Instant::now());
             for pending in state.clipboard_mut().take_pending_sends() {
                 let _ = register_pending_send(&loop_handle, pending);
             }
@@ -276,10 +275,6 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                 surface::IDLE_TIMEOUT
             };
             let timeout = match state.next_key_repeat_in(Instant::now()) {
-                Some(due) => timeout.min(due),
-                None => timeout,
-            };
-            let timeout = match state.next_ime_degrade_in(Instant::now()) {
                 Some(due) => timeout.min(due),
                 None => timeout,
             };

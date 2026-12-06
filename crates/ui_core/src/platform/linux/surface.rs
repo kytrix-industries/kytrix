@@ -974,7 +974,7 @@ impl WaylandState {
             return;
         }
         let previous = self.text_input_route.focus();
-        let change = self.text_input_route.reconcile(Instant::now());
+        let change = self.text_input_route.reconcile();
         self.apply_ime_change(previous, change, emit_end);
     }
 
@@ -1105,23 +1105,6 @@ impl WaylandState {
         self.flush_ime_state(focus as usize, &text_input);
     }
 
-    pub(crate) fn degrade_text_input_if_silent(&mut self, now: Instant) -> bool {
-        if !self.text_input_route.should_degrade(now) {
-            return false;
-        }
-        if let Some(index) = self.text_input_route.focus()
-            && let Some(window) = self.windows.get_mut(index as usize)
-        {
-            window.ime.reset();
-        }
-        self.redraw = true;
-        true
-    }
-
-    pub(crate) fn next_ime_degrade_in(&self, now: Instant) -> Option<Duration> {
-        self.text_input_route.next_degrade_in(now)
-    }
-
     pub(crate) fn set_cursor_shape(&mut self, window: crate::window::WindowId, cursor: Cursor) {
         let Some(index) = self.window_index(window) else {
             return;
@@ -1181,20 +1164,11 @@ impl WaylandState {
                 }),
             ));
         }
-        let ime_takes_text = self.text_input_route.takes_text();
-        if should_emit_text(state, repeat, ime_takes_text, composing)
-            && !text_input::text_blocked_by_modifiers(self.modifiers)
+        if let Some(text) =
+            keyboard_text(xkb_state, keycode, state, repeat, composing, self.modifiers)
         {
-            let text = xkb_state.key_get_utf8(keycode);
-            if !text.is_empty() && text.chars().all(|c| !c.is_control()) {
-                self.events.push((
-                    window,
-                    Event::Input(InputEvent::Text {
-                        text: SmolStr::new(text),
-                        timestamp,
-                    }),
-                ));
-            }
+            self.events
+                .push((window, Event::Input(InputEvent::Text { text, timestamp })));
         }
     }
 
@@ -1293,6 +1267,26 @@ impl WaylandState {
                 detail: smol_str::format_smolstr!("dispatch_pending: {error}"),
             })
     }
+}
+
+fn keyboard_text(
+    xkb_state: &mut xkb::State,
+    keycode: xkb::Keycode,
+    state: KeyState,
+    repeat: bool,
+    composing: bool,
+    modifiers: Modifiers,
+) -> Option<SmolStr> {
+    if !should_emit_text(state, repeat, false, composing)
+        || text_input::text_blocked_by_modifiers(modifiers)
+    {
+        return None;
+    }
+    let text = xkb_state.key_get_utf8(keycode);
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(SmolStr::new(text))
 }
 
 fn classify_backend_error(error: &wayland_client::backend::WaylandError) -> WaylandErrorKind {
@@ -2002,7 +1996,6 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 cursor_begin,
                 cursor_end,
             } => {
-                state.text_input_route.note_im_event();
                 if let Some(index) = state.text_input_route.focus() {
                     state.windows[index as usize]
                         .ime
@@ -2010,13 +2003,9 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state.text_input_route.note_im_event();
                 if let Some(index) = state.text_input_route.focus() {
                     state.windows[index as usize].ime.note_commit(text);
                 }
-            }
-            zwp_text_input_v3::Event::DeleteSurroundingText { .. } => {
-                state.text_input_route.note_im_event();
             }
             zwp_text_input_v3::Event::Done { serial } => {
                 let matches = state.text_input_route.settle(serial);
@@ -2344,6 +2333,8 @@ fn key_code(evdev: u32) -> KeyCode {
 
 #[cfg(test)]
 mod tests {
+    use xkbcommon::xkb;
+
     use super::{
         KeyRepeat, choose_integer_scale, key_code, pointer_scroll_event, refresh_hz_from_millihz,
         scroll_event,
@@ -2497,16 +2488,136 @@ mod tests {
         assert_eq!(phase, ScrollPhase::Update);
     }
 
-    #[test]
-    fn repeated_key_down_still_emits_text_on_the_xkb_fallback() {
-        use crate::event::{KeyState, should_emit_text};
+    fn us_xkb_state() -> xkb::State {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("us 键盘布局必须可编译");
+        xkb::State::new(&keymap)
+    }
 
-        assert!(should_emit_text(KeyState::Down, false, false, false));
-        assert!(
-            should_emit_text(KeyState::Down, true, false, false),
-            "合成重复必须继续产生文本（P0 回归）"
+    fn focused_text_input_route() -> crate::platform::wayland::text_input::TextInputRoute {
+        let mut route = crate::platform::wayland::text_input::TextInputRoute::default();
+        route.add_window();
+        route.set_policy(0, true, true);
+        route.focus_in(0);
+        assert!(route.reconcile().enable);
+        assert_eq!(route.focus(), Some(0), "前置：text-input 已聚焦/启用");
+        route
+    }
+
+    #[test]
+    fn a_focused_text_input_still_emits_keyboard_text_on_the_translate_key_path() {
+        use crate::{event::KeyState, platform::wayland::ime::ImeState};
+
+        let _route = focused_text_input_route();
+        let ime = ImeState::new();
+        let mut xkb_state = us_xkb_state();
+        let text = super::keyboard_text(
+            &mut xkb_state,
+            xkb::Keycode::new(10),
+            KeyState::Down,
+            false,
+            ime.composing(),
+            Modifiers::empty(),
         );
-        assert!(!should_emit_text(KeyState::Down, true, true, false));
+        assert_eq!(
+            text.as_deref(),
+            Some("1"),
+            "text-input 聚焦但没有 preedit ⇒ translate_key 路径必须产出键盘 Text（P-03）"
+        );
+        let repeated = super::keyboard_text(
+            &mut xkb_state,
+            xkb::Keycode::new(19),
+            KeyState::Down,
+            true,
+            ime.composing(),
+            Modifiers::empty(),
+        );
+        assert_eq!(
+            repeated.as_deref(),
+            Some("0"),
+            "按键自动重复必须继续产生文本（P0 回归）"
+        );
+        assert_eq!(
+            super::keyboard_text(
+                &mut xkb_state,
+                xkb::Keycode::new(10),
+                KeyState::Up,
+                false,
+                ime.composing(),
+                Modifiers::empty(),
+            ),
+            None,
+            "key up 不得产生文本"
+        );
+    }
+
+    #[test]
+    fn a_composing_ime_suppresses_keyboard_text_on_the_translate_key_path() {
+        use crate::{
+            event::{ImeEvent, KeyState},
+            platform::wayland::ime::ImeState,
+        };
+
+        let _route = focused_text_input_route();
+        let mut ime = ImeState::new();
+        ime.note_preedit(Some("ni".to_owned()), 2, 2);
+        let preedit = ime.take_events();
+        assert!(
+            matches!(preedit.as_slice(), [ImeEvent::Preedit { .. }]),
+            "组合期只产生 preedit"
+        );
+        let mut xkb_state = us_xkb_state();
+        assert!(
+            ime.composing(),
+            "前置：preedit 已进入组合态（text-input 聚焦）"
+        );
+        assert_eq!(
+            super::keyboard_text(
+                &mut xkb_state,
+                xkb::Keycode::new(10),
+                KeyState::Down,
+                false,
+                ime.composing(),
+                Modifiers::empty(),
+            ),
+            None,
+            "preedit 组合进行中 ⇒ translate_key 路径必须抑制键盘 Text（避免与 IM 重复）"
+        );
+
+        ime.note_preedit(None, -1, -1);
+        ime.note_commit(Some("你".to_owned()));
+        let committed = ime.take_events();
+        assert_eq!(
+            committed
+                .iter()
+                .filter(|event| matches!(event, ImeEvent::Commit { .. }))
+                .count(),
+            1,
+            "提交只投递一次"
+        );
+        assert!(!ime.composing());
+        assert_eq!(
+            super::keyboard_text(
+                &mut xkb_state,
+                xkb::Keycode::new(10),
+                KeyState::Down,
+                false,
+                ime.composing(),
+                Modifiers::empty(),
+            )
+            .as_deref(),
+            Some("1"),
+            "提交结束组合后 translate_key 路径恢复透传"
+        );
     }
 
     #[test]

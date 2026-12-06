@@ -1,12 +1,8 @@
-use std::time::{Duration, Instant};
-
 use crate::{
     event::Modifiers,
     math::{LogicalRect, px},
     window::ImeContentType,
 };
-
-pub(crate) const NO_IM_FALLBACK: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FocusChange {
@@ -42,9 +38,6 @@ pub(crate) struct TextInputRoute {
     policies: Vec<WindowImePolicy>,
     commits: u32,
     acked: u32,
-    saw_im_event: bool,
-    degraded: bool,
-    first_enable_at: Option<Instant>,
 }
 
 impl TextInputRoute {
@@ -76,7 +69,7 @@ impl TextInputRoute {
         }
     }
 
-    pub(crate) fn reconcile(&mut self, now: Instant) -> FocusChange {
+    pub(crate) fn reconcile(&mut self) -> FocusChange {
         let desired = self.desired_focus();
         if desired == self.focus {
             return FocusChange::default();
@@ -86,9 +79,6 @@ impl TextInputRoute {
             enable: desired.is_some(),
         };
         self.focus = desired;
-        if change.enable {
-            self.first_enable_at.get_or_insert(now);
-        }
         change
     }
 
@@ -150,39 +140,6 @@ impl TextInputRoute {
         }
         self.acked = serial;
         true
-    }
-
-    pub(crate) fn note_im_event(&mut self) {
-        self.saw_im_event = true;
-        self.degraded = false;
-    }
-
-    #[must_use]
-    pub(crate) fn takes_text(&self) -> bool {
-        self.focus.is_some() && !self.degraded
-    }
-
-    pub(crate) fn should_degrade(&mut self, now: Instant) -> bool {
-        if self.degraded || self.saw_im_event {
-            return false;
-        }
-        let Some(first_enable_at) = self.first_enable_at else {
-            return false;
-        };
-        if now.duration_since(first_enable_at) < NO_IM_FALLBACK {
-            return false;
-        }
-        self.degraded = true;
-        true
-    }
-
-    #[must_use]
-    pub(crate) fn next_degrade_in(&self, now: Instant) -> Option<Duration> {
-        if self.degraded || self.saw_im_event {
-            return None;
-        }
-        let first_enable_at = self.first_enable_at?;
-        Some(NO_IM_FALLBACK.saturating_sub(now.duration_since(first_enable_at)))
     }
 }
 
@@ -274,11 +231,9 @@ pub(crate) fn text_blocked_by_modifiers(modifiers: Modifiers) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::{
-        CONTENT_HINT_HIDDEN_TEXT, CONTENT_HINT_SENSITIVE_DATA, NO_IM_FALLBACK, TextInputRoute,
-        content_type_bits, text_blocked_by_modifiers,
+        CONTENT_HINT_HIDDEN_TEXT, CONTENT_HINT_SENSITIVE_DATA, TextInputRoute, content_type_bits,
+        text_blocked_by_modifiers,
     };
     use crate::{
         event::Modifiers,
@@ -298,10 +253,10 @@ mod tests {
         route
     }
 
-    fn route_with_focus(now: Instant) -> TextInputRoute {
+    fn route_with_focus() -> TextInputRoute {
         let mut route = route_with_text_targets(&[0]);
         route.focus_in(0);
-        let change = route.reconcile(now);
+        let change = route.reconcile();
         assert!(change.enable && !change.disable);
         route.note_commit();
         route
@@ -309,11 +264,10 @@ mod tests {
 
     #[test]
     fn focus_changes_disable_the_previous_surface_first() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[1, 2]);
         route.focus_in(1);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange {
                 disable: false,
                 enable: true
@@ -322,7 +276,7 @@ mod tests {
         assert_eq!(route.focus(), Some(1));
         route.focus_in(2);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange {
                 disable: true,
                 enable: true
@@ -333,21 +287,19 @@ mod tests {
 
     #[test]
     fn entering_the_same_surface_twice_is_a_no_op() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[3]);
         route.focus_in(3);
-        assert!(route.reconcile(now).enable);
+        assert!(route.reconcile().enable);
         route.focus_in(3);
-        assert_eq!(route.reconcile(now), super::FocusChange::default());
+        assert_eq!(route.reconcile(), super::FocusChange::default());
     }
 
     #[test]
     fn only_the_focused_window_is_reported_as_the_ime_target() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[5]);
         route.focus_in(5);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange {
                 disable: false,
                 enable: true
@@ -369,11 +321,10 @@ mod tests {
 
     #[test]
     fn disable_is_idempotent_and_reports_whether_it_changed_anything() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[1]);
         assert_eq!(route.disable(), super::FocusChange::default());
         route.focus_in(1);
-        assert!(route.reconcile(now).enable);
+        assert!(route.reconcile().enable);
         assert_eq!(
             route.disable(),
             super::FocusChange {
@@ -386,25 +337,23 @@ mod tests {
 
     #[test]
     fn removing_a_window_reindexes_the_ime_target() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[0, 1, 2, 3]);
         route.focus_in(3);
-        assert!(route.reconcile(now).enable);
+        assert!(route.reconcile().enable);
         route.reindex_removed(1);
         assert_eq!(route.focus(), Some(2));
         route.reindex_removed(2);
         assert_eq!(route.focus(), None);
         route.set_policy(1, true, true);
         route.focus_in(1);
-        assert!(route.reconcile(now).enable);
+        assert!(route.reconcile().enable);
         route.reindex_removed(5);
         assert_eq!(route.focus(), Some(1));
     }
 
     #[test]
     fn only_a_matching_done_serial_allows_new_state_to_be_sent() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
+        let mut route = route_with_focus();
         assert!(route.commit_in_flight(), "刚 commit 过 ⇒ 有批在飞");
         assert!(route.settle(1), "commit 次数 = 1 ⇒ serial 1 匹配");
         assert!(
@@ -422,164 +371,26 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_seat_degrades_to_the_keyboard_text_path() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
-        assert!(
-            route.takes_text(),
-            "enable 之后先由 IME 接管文本（最多给 1.5 s）"
-        );
-
-        assert!(
-            !route.should_degrade(now + NO_IM_FALLBACK - Duration::from_millis(1)),
-            "未到窗口期不得降级"
-        );
-        assert_eq!(
-            route.next_degrade_in(now),
-            Some(NO_IM_FALLBACK),
-            "事件循环需要知道还要等多久"
-        );
-
-        assert!(route.should_degrade(now + NO_IM_FALLBACK), "到期降级");
-        assert!(!route.takes_text(), "降级后键盘通路必须产生字符");
-        assert!(
-            !route.should_degrade(now + NO_IM_FALLBACK * 2),
-            "降级是一次性事件"
-        );
-        assert_eq!(route.next_degrade_in(now + NO_IM_FALLBACK), None);
-    }
-
-    #[test]
-    fn an_im_event_upgrades_back_from_the_fallback() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
-        route.note_im_event();
-        assert!(
-            !route.should_degrade(now + NO_IM_FALLBACK * 3),
-            "有 IM 证据时永不降级"
-        );
-        assert!(route.takes_text());
-        assert_eq!(route.next_degrade_in(now), None);
-    }
-
-    #[test]
-    fn a_late_im_event_restores_ime_ownership() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
-        assert!(route.should_degrade(now + NO_IM_FALLBACK));
-        assert!(!route.takes_text());
-        route.note_im_event();
-        assert!(route.takes_text(), "IM 一旦说话就必须重新独占文本通路");
-    }
-
-    #[test]
-    fn switching_focus_does_not_restart_the_fallback_timer() {
-        let now = Instant::now();
-        let mut route = route_with_text_targets(&[7, 8]);
-        route.focus_in(7);
-        assert!(route.reconcile(now).enable);
-        route.note_commit();
-        let switched_at = now + Duration::from_millis(100);
-        route.focus_in(8);
-        let change = route.reconcile(switched_at);
-        assert!(
-            change.disable && change.enable,
-            "换 surface = 先 disable 再 enable"
-        );
-        assert_eq!(
-            route.next_degrade_in(switched_at),
-            Some(NO_IM_FALLBACK - Duration::from_millis(100)),
-            "换焦点不能把 1.5 s 的窗口期重新发一遍"
-        );
-        assert!(
-            route.should_degrade(now + NO_IM_FALLBACK),
-            "降级时刻仍以首次 enable 为起点"
-        );
-        assert!(!route.takes_text());
-    }
-
-    #[test]
-    fn switching_focus_does_not_undo_a_degraded_seat() {
-        let now = Instant::now();
-        let mut route = route_with_text_targets(&[7, 8]);
-        route.focus_in(7);
-        assert!(route.reconcile(now).enable);
-        assert!(route.should_degrade(now + NO_IM_FALLBACK));
-        assert!(!route.takes_text());
-
-        let later = now + NO_IM_FALLBACK * 2;
-        route.focus_in(8);
-        assert!(route.reconcile(later).enable);
-        assert!(
-            !route.takes_text(),
-            "换焦点后键盘文本必须继续产生（旧实现会在这里再开一个 1.5 s 的真空）"
-        );
-        assert!(
-            !route.should_degrade(later + NO_IM_FALLBACK),
-            "降级状态是 per-seat 的，不会因为换 surface 重新判定一次"
-        );
-        assert_eq!(route.next_degrade_in(later), None, "已经判定过，不再计时");
-    }
-
-    #[test]
-    fn disabling_the_focus_does_not_forget_the_seat_verdict() {
-        let now = Instant::now();
-        let mut route = route_with_text_targets(&[0, 2]);
-        route.focus_in(0);
-        assert!(route.reconcile(now).enable);
-        assert!(route.should_degrade(now + NO_IM_FALLBACK));
-        route.disable();
-        assert!(!route.takes_text(), "没有焦点时键盘通路本来就该产生文本");
-
-        route.focus_in(2);
-        assert!(route.reconcile(now + NO_IM_FALLBACK * 3).enable);
-        assert!(
-            !route.takes_text(),
-            "重新聚焦不得再开一个 1.5 s 的 IME 窗口期"
-        );
-        assert_eq!(route.next_degrade_in(now + NO_IM_FALLBACK * 3), None);
-    }
-
-    #[test]
-    fn an_im_event_is_remembered_for_the_whole_seat() {
-        let now = Instant::now();
-        let mut route = route_with_text_targets(&[0, 3]);
-        route.focus_in(0);
-        assert!(route.reconcile(now).enable);
-        route.note_im_event();
-        route.disable();
-        route.focus_in(3);
-        assert!(route.reconcile(now + Duration::from_secs(10)).enable);
-        assert!(route.takes_text());
-        assert!(!route.should_degrade(now + Duration::from_secs(60)));
-        assert_eq!(route.next_degrade_in(now + Duration::from_secs(60)), None);
-    }
-
-    #[test]
     fn a_non_text_focus_neither_enables_nor_disables() {
-        let now = Instant::now();
         let mut route = TextInputRoute::default();
         route.add_window();
         route.set_policy(0, true, false);
         route.focus_in(0);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange::default(),
             "没有文本目标 ⇒ 协议对象保持 disable（不得凭空 enable）"
         );
         assert_eq!(route.focus(), None);
-        assert!(!route.takes_text(), "非编辑焦点上字符走键盘通路");
     }
 
     #[test]
     fn an_app_disabled_text_target_is_disabled_and_yields_text_to_the_keyboard() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
-        assert!(route.takes_text(), "前置：IME 已接管文本");
+        let mut route = route_with_focus();
 
         route.set_policy(0, false, true);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange {
                 disable: true,
                 enable: false
@@ -587,20 +398,18 @@ mod tests {
             "应用禁用 ⇒ 协议 disable（旧实现只写 App 状态、从不产生 disable）"
         );
         assert_eq!(route.focus(), None);
-        assert!(!route.takes_text(), "禁用后键盘通路必须产生字符");
     }
 
     #[test]
     fn re_enabling_a_text_target_enables_the_surface_again() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
+        let mut route = route_with_focus();
         route.set_policy(0, false, true);
-        assert!(route.reconcile(now).disable);
+        assert!(route.reconcile().disable);
         route.note_commit();
 
         route.set_policy(0, true, true);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange {
                 disable: false,
                 enable: true
@@ -608,43 +417,39 @@ mod tests {
             "策略恢复 + 仍聚焦文本 ⇒ 重新 enable"
         );
         assert_eq!(route.focus(), Some(0));
-        assert!(route.takes_text());
     }
 
     #[test]
     fn a_focus_change_while_app_disabled_never_enables() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[0, 1]);
         route.set_policy(0, false, true);
         route.set_policy(1, false, true);
 
         route.focus_in(0);
-        assert_eq!(route.reconcile(now), super::FocusChange::default());
+        assert_eq!(route.reconcile(), super::FocusChange::default());
         route.focus_in(1);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange::default(),
             "禁用态换焦点不得 enable（旧实现在每个 enter 上无条件 enable）"
         );
         route.focus_out(1);
-        assert_eq!(route.reconcile(now), super::FocusChange::default());
-        assert!(!route.takes_text());
+        assert_eq!(route.reconcile(), super::FocusChange::default());
     }
 
     #[test]
     fn a_lost_text_target_emits_disable_exactly_once() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
+        let mut route = route_with_focus();
         route.set_policy(0, true, false);
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange {
                 disable: true,
                 enable: false
             }
         );
         assert_eq!(
-            route.reconcile(now),
+            route.reconcile(),
             super::FocusChange::default(),
             "已经 disable ⇒ 后续轮次不得重复 disable（⇒ End 不得重复）"
         );
@@ -652,14 +457,13 @@ mod tests {
 
     #[test]
     fn text_to_non_text_to_text_yields_one_disable_and_one_enable() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
+        let mut route = route_with_focus();
 
         route.set_policy(0, true, false);
-        let lost = route.reconcile(now);
+        let lost = route.reconcile();
         route.note_commit();
         route.set_policy(0, true, true);
-        let regained = route.reconcile(now);
+        let regained = route.reconcile();
         route.note_commit();
 
         assert_eq!(
@@ -677,19 +481,17 @@ mod tests {
             }
         );
         assert_eq!(route.focus(), Some(0));
-        assert!(route.takes_text());
         assert!(route.settle(3));
         assert!(!route.commit_in_flight());
     }
 
     #[test]
     fn policy_changes_while_a_commit_is_in_flight_do_not_disturb_the_serial_state() {
-        let now = Instant::now();
-        let mut route = route_with_focus(now);
+        let mut route = route_with_focus();
         assert!(route.commit_in_flight(), "前置：首次 enable 的 commit 在飞");
 
         route.set_policy(0, false, true);
-        let change = route.reconcile(now);
+        let change = route.reconcile();
         assert!(change.disable);
         assert!(
             route.commit_in_flight(),
@@ -700,22 +502,21 @@ mod tests {
         assert!(!route.settle(1), "在飞的旧 batch（serial 1）不得放行新状态");
         assert!(route.settle(2), "匹配 serial 2 之后才允许回写");
         assert!(!route.commit_in_flight());
-        assert!(!route.reconcile(now).disable, "已经 disable，不重复变化");
+        assert!(!route.reconcile().disable, "已经 disable，不重复变化");
     }
 
     #[test]
     fn a_stale_focus_out_does_not_clear_the_new_focus() {
-        let now = Instant::now();
         let mut route = route_with_text_targets(&[0, 1]);
         route.focus_in(1);
-        assert!(route.reconcile(now).enable);
+        assert!(route.reconcile().enable);
         assert!(route.is_keyboard_focus(1), "候选目标 = 键盘焦点窗口");
         route.focus_out(0);
-        assert_eq!(route.reconcile(now), super::FocusChange::default());
+        assert_eq!(route.reconcile(), super::FocusChange::default());
         assert_eq!(route.focus(), Some(1));
         assert!(route.is_keyboard_focus(1), "迟到的 leave 不得清掉新候选");
         route.focus_out(1);
-        assert!(route.reconcile(now).disable);
+        assert!(route.reconcile().disable);
         assert_eq!(route.focus(), None);
         assert!(!route.is_keyboard_focus(1), "失焦后不再持有候选");
     }
@@ -836,14 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn no_focus_means_the_keyboard_path_always_owns_text() {
-        let route = TextInputRoute::default();
-        assert!(!route.takes_text());
-        assert_eq!(route.focus(), None);
-        assert_eq!(route.next_degrade_in(Instant::now()), None);
-    }
-
-    #[test]
     fn sensitive_content_types_set_both_hints() {
         let password = content_type_bits(ImeContentType::Password);
         assert_eq!(password.purpose, 8, "content_purpose = password");
@@ -892,5 +685,18 @@ mod tests {
         );
         assert!(!text_blocked_by_modifiers(Modifiers::empty()));
         assert!(!text_blocked_by_modifiers(Modifiers::SHIFT));
+    }
+    #[test]
+    fn a_focused_text_target_does_not_by_itself_suppress_keyboard_text() {
+        let route = route_with_focus();
+        assert_eq!(route.focus(), Some(0), "前置：text-input 已聚焦");
+        assert!(
+            crate::event::should_emit_text(crate::event::KeyState::Down, false, false, false),
+            "text-input 聚焦但没有 preedit ⇒ wl_keyboard 文本必须透传（P-03）"
+        );
+        assert!(
+            !crate::event::should_emit_text(crate::event::KeyState::Down, false, false, true),
+            "preedit 组合进行中 ⇒ 键盘文本抑制，避免与 IM 提交重复"
+        );
     }
 }
