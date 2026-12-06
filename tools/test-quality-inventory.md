@@ -27,14 +27,14 @@
 
 | 编号 | 类别 | 出现处 | 其中 src | 其中 examples | 涉及文件 | 高密度文件（单文件 ≥ 20 处） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | `cfg(feature = "test-support")` | 557 | 546 | 11 | 85 | 9 |
+| 1 | `cfg(feature = "test-support")` | 558 | 547 | 11 | 86 | 9 |
 | 2 | `cfg(feature = "perf-probe")` | 374 | 366 | 8 | 44 | 5 |
 | 3 | `cfg(feature = "automation")` | 11 | 11 | 0 | 4 | 0 |
 | 4 | `cfg(feature = "hud")` | 75 | 69 | 6 | 18 | 0 |
 | 5 | `include_str!` | 17 | 17 | 0 | 6 | 0 |
 | 6 | `#[ignore]` | 3 | 3 | 0 | 2 | 0 |
-| — | cfg 插桩合计（四个 feature） | 1017 | 992 | 25 | 95 | 19 |
-| — | 全部类别合计 | 1037 | 1012 | 25 | 100 | 19 |
+| — | cfg 插桩合计（四个 feature） | 1018 | 993 | 25 | 96 | 19 |
+| — | 全部类别合计 | 1038 | 1013 | 25 | 101 | 19 |
 
 ## 重点文件
 
@@ -55,8 +55,8 @@
 
 ## 1. `cfg(feature = "test-support")`
 
-- 出现处：557（其中 src 546、examples 11）
-- 涉及文件：85
+- 出现处：558（其中 src 547、examples 11）
+- 涉及文件：86
 - 高密度文件（单文件 ≥ 20 处）：9
 
 ### 分文件计数
@@ -133,6 +133,7 @@
 | `crates/ui_core/src/paint/scene.rs` | 1 |
 | `crates/ui_core/src/perf/probe.rs` | 1 |
 | `crates/ui_core/src/perf/profile.rs` | 1 |
+| `crates/ui_core/src/platform/windows/event_loop/tests.rs` | 1 |
 | `crates/ui_core/src/render/chain.rs` | 1 |
 | `crates/ui_core/src/render/frame.rs` | 1 |
 | `crates/ui_core/src/render/layer.rs` | 1 |
@@ -166,16 +167,16 @@
 - `crates/ui_core/src/a11y.rs:678`
 - `crates/ui_core/src/a11y/adapter.rs:49`
 - `crates/ui_core/src/a11y/adapter.rs:63`
-- `crates/ui_core/src/a11y/adapter.rs:82`
-- `crates/ui_core/src/a11y/adapter.rs:95`
-- `crates/ui_core/src/a11y/adapter.rs:114`
-- `crates/ui_core/src/a11y/adapter.rs:192`
-- `crates/ui_core/src/a11y/adapter.rs:198`
-- `crates/ui_core/src/a11y/adapter.rs:222`
-- `crates/ui_core/src/a11y/adapter.rs:1243`
-- `crates/ui_core/src/a11y/adapter.rs:1278`
-- `crates/ui_core/src/a11y/adapter.rs:1339`
-- `crates/ui_core/src/a11y/adapter.rs:1829`
+- `crates/ui_core/src/a11y/adapter.rs:84`
+- `crates/ui_core/src/a11y/adapter.rs:97`
+- `crates/ui_core/src/a11y/adapter.rs:118`
+- `crates/ui_core/src/a11y/adapter.rs:196`
+- `crates/ui_core/src/a11y/adapter.rs:202`
+- `crates/ui_core/src/a11y/adapter.rs:226`
+- `crates/ui_core/src/a11y/adapter.rs:1264`
+- `crates/ui_core/src/a11y/adapter.rs:1299`
+- `crates/ui_core/src/a11y/adapter.rs:1360`
+- `crates/ui_core/src/a11y/adapter.rs:1850`
 - `crates/ui_core/src/app.rs:117`
 - `crates/ui_core/src/app.rs:130`
 - `crates/ui_core/src/app.rs:371`
@@ -417,6 +418,7 @@
 - `crates/ui_core/src/platform/macos/event_loop.rs:683`
 - `crates/ui_core/src/platform/macos/event_loop.rs:687`
 - `crates/ui_core/src/platform/macos/event_loop.rs:725`
+- `crates/ui_core/src/platform/windows/event_loop/tests.rs:3`
 - `crates/ui_core/src/popup/tests.rs:18`
 - `crates/ui_core/src/popup/tests.rs:406`
 - `crates/ui_core/src/popup/tests.rs:437`
@@ -774,9 +776,9 @@
 - `crates/ui_core/examples/demo/scene.rs:228`
 - `crates/ui_core/examples/demo/scene.rs:344`
 - `crates/ui_core/examples/demo/scene.rs:373`
-- `crates/ui_core/src/a11y/adapter.rs:82`
-- `crates/ui_core/src/a11y/adapter.rs:114`
-- `crates/ui_core/src/a11y/adapter.rs:222`
+- `crates/ui_core/src/a11y/adapter.rs:84`
+- `crates/ui_core/src/a11y/adapter.rs:118`
+- `crates/ui_core/src/a11y/adapter.rs:226`
 - `crates/ui_core/src/app.rs:117`
 - `crates/ui_core/src/app.rs:371`
 - `crates/ui_core/src/app.rs:429`
@@ -1297,8 +1299,8 @@
 ### 出现位置
 
 - `crates/ui_core/src/platform/macos_pump.rs:175`
-- `crates/ui_core/src/platform/windows/event_loop/pump.rs:821`
-- `crates/ui_core/src/platform/windows/event_loop/pump.rs:840`
+- `crates/ui_core/src/platform/windows/event_loop/pump.rs:820`
+- `crates/ui_core/src/platform/windows/event_loop/pump.rs:839`
 - `crates/ui_core/src/render/colorspace.rs:54`
 - `crates/ui_core/src/render/colorspace.rs:58`
 - `crates/ui_core/src/render/colorspace.rs:62`

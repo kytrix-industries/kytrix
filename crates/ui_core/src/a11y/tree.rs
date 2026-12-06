@@ -89,22 +89,117 @@ impl<'a> A11yBuildContext<'a> {
 
 pub(crate) type PatchParentIndex = ahash::HashMap<NodeId, SmallVec<[NodeId; 2]>>;
 
-pub(crate) fn collect_patch_parents(tree: &NodeTree) -> PatchParentIndex {
-    let mut index: PatchParentIndex = ahash::HashMap::default();
-    let mut candidates: SmallVec<[(NodeId, NodeId); 16]> = SmallVec::new();
-    tree.for_each_dfs(|node| {
-        if let Some(parent) = patch_child(tree, node)
-            .and_then(|patch| patch.a11y_parent)
-            .and_then(|parent| resolve_parent(tree, node, parent))
-            && !patch_parent_cycle(tree, node, parent)
-        {
-            candidates.push((node, parent));
-        }
-    });
-    for (node, parent) in candidates {
-        index.entry(parent).or_default().push(node);
+#[derive(Default)]
+pub(crate) struct PatchParents {
+    children: PatchParentIndex,
+    parent_of: ahash::HashMap<NodeId, NodeId>,
+    pending: ahash::HashSet<NodeId>,
+}
+
+impl PatchParents {
+    pub(crate) fn rebuild(tree: &NodeTree) -> Self {
+        let mut parents = Self::default();
+        tree.for_each_dfs(|node| match declared_patch_parent(tree, node) {
+            Some(parent) => parents.insert(node, parent),
+            None if declares_patch_parent(tree, node) => {
+                parents.pending.insert(node);
+            }
+            None => {}
+        });
+        parents
     }
-    index
+
+    pub(crate) fn index(&self) -> &PatchParentIndex {
+        &self.children
+    }
+
+    pub(crate) fn reconcile(&mut self, tree: &mut NodeTree, dirty: &[NodeId]) -> bool {
+        let mut changed = false;
+        let existing: SmallVec<[(NodeId, NodeId); 8]> = self
+            .parent_of
+            .iter()
+            .map(|(child, parent)| (*child, *parent))
+            .collect();
+        for (child, old_parent) in existing {
+            match declared_patch_parent(tree, child) {
+                Some(new_parent) if new_parent == old_parent => {}
+                new_parent => {
+                    self.remove(child);
+                    changed |= tree.mark_a11y(old_parent);
+                    changed |= tree.mark_a11y(child);
+                    if let Some(new_parent) = new_parent {
+                        self.insert(child, new_parent);
+                        changed |= tree.mark_a11y(new_parent);
+                    } else if declares_patch_parent(tree, child) {
+                        self.pending.insert(child);
+                    }
+                }
+            }
+        }
+        for child in dirty {
+            if self.parent_of.contains_key(child) {
+                continue;
+            }
+            if tree.get(*child).is_err() || !declares_patch_parent(tree, *child) {
+                self.pending.remove(child);
+                continue;
+            }
+            let Some(parent) = declared_patch_parent(tree, *child) else {
+                self.pending.insert(*child);
+                continue;
+            };
+            self.pending.remove(child);
+            self.insert(*child, parent);
+            changed |= tree.mark_a11y(parent);
+            changed |= tree.mark_a11y(*child);
+        }
+        let retry: SmallVec<[NodeId; 8]> = self.pending.iter().copied().collect();
+        for child in retry {
+            if tree.get(child).is_err() || !declares_patch_parent(tree, child) {
+                self.pending.remove(&child);
+                continue;
+            }
+            let Some(parent) = declared_patch_parent(tree, child) else {
+                continue;
+            };
+            self.pending.remove(&child);
+            self.insert(child, parent);
+            changed |= tree.mark_a11y(parent);
+            changed |= tree.mark_a11y(child);
+        }
+        changed
+    }
+
+    fn insert(&mut self, child: NodeId, parent: NodeId) {
+        self.pending.remove(&child);
+        self.parent_of.insert(child, parent);
+        let children = self.children.entry(parent).or_default();
+        if !children.contains(&child) {
+            children.push(child);
+        }
+    }
+
+    fn remove(&mut self, child: NodeId) -> Option<NodeId> {
+        self.pending.remove(&child);
+        let parent = self.parent_of.remove(&child)?;
+        if let Some(children) = self.children.get_mut(&parent) {
+            children.retain(|candidate| *candidate != child);
+            if children.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
+        Some(parent)
+    }
+}
+
+fn declares_patch_parent(tree: &NodeTree, node: NodeId) -> bool {
+    patch_child(tree, node).is_some_and(|patch| patch.a11y_parent.is_some())
+}
+
+fn declared_patch_parent(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
+    let requested = patch_child(tree, node).and_then(|patch| patch.a11y_parent)?;
+    let parent = resolve_parent(tree, node, requested)?;
+    (!patch_parent_cycle(tree, node, parent)).then_some(parent)
 }
 
 fn patch_parent_cycle(tree: &NodeTree, node: NodeId, parent: NodeId) -> bool {
@@ -121,44 +216,6 @@ fn patch_parent_cycle(tree: &NodeTree, node: NodeId, parent: NodeId) -> bool {
         cursor = patch_child(tree, current).and_then(|patch| patch.a11y_parent);
     }
     false
-}
-
-pub(crate) fn note_patch_parent_changes(
-    previous: &PatchParentIndex,
-    next: &PatchParentIndex,
-    tree: &mut NodeTree,
-) -> bool {
-    let mut dirty: SmallVec<[NodeId; 16]> = SmallVec::new();
-    for (node, parents) in next {
-        if previous.get(node) != Some(parents) {
-            dirty.push(*node);
-            if let Some(previous) = previous.get(node) {
-                dirty.extend(previous.iter().copied());
-            }
-            dirty.extend(parents.iter().copied());
-        }
-    }
-    for (node, parents) in previous {
-        if !next.contains_key(node) {
-            dirty.push(*node);
-            dirty.extend(parents.iter().copied());
-        }
-    }
-    for (parent, children) in next {
-        if previous.get(parent) != Some(children) {
-            dirty.push(*parent);
-        }
-    }
-    for parent in previous.keys() {
-        if !next.contains_key(parent) {
-            dirty.push(*parent);
-        }
-    }
-    let changed = !dirty.is_empty();
-    for node in dirty {
-        tree.mark_a11y(node);
-    }
-    changed
 }
 
 pub(crate) struct A11yRecord {
