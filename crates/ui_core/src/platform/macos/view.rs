@@ -46,6 +46,7 @@ pub(crate) struct ViewIvars {
     ime: RefCell<ImeState>,
     a11y: RefCell<Option<MacA11y>>,
     modifiers: Cell<u8>,
+    command_repeat: Cell<Option<bool>>,
     ime_cursor: Cell<Option<LogicalRect>>,
     cursor: Cell<Cursor>,
     pointer_inside: Cell<bool>,
@@ -99,6 +100,7 @@ define_class!(
             let repeat = event.isARepeat();
             let timestamp = event_timestamp(event);
             let ivars = self.ivars();
+            ivars.command_repeat.set(Some(repeat));
             let token = ivars.ime.borrow_mut().begin_key();
             let _scope = KeyScope {
                 ime: &ivars.ime,
@@ -107,6 +109,7 @@ define_class!(
             let ime_handled = self
                 .inputContext()
                 .is_some_and(|context| context.handleEvent(event));
+            ivars.command_repeat.set(None);
             let (composing, text_taken) = {
                 let ime = ivars.ime.borrow();
                 (ime.has_marked(), ime.takes_text(token))
@@ -451,7 +454,17 @@ define_class!(
         }
 
         #[unsafe(method(doCommandBySelector:))]
-        unsafe fn do_command_by_selector(&self, _selector: objc2::runtime::Sel) {
+        unsafe fn do_command_by_selector(&self, selector: objc2::runtime::Sel) {
+            let Some(repeat) = self.ivars().command_repeat.get() else {
+                return;
+            };
+            let Some(name) = selector.name().to_str().ok() else {
+                return;
+            };
+            let Some(input) = command_input(name, self.modifiers(), repeat, Instant::now()) else {
+                return;
+            };
+            self.push_event(Event::Input(input));
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
@@ -579,6 +592,7 @@ impl GuiView {
             ime: RefCell::new(ImeState::new()),
             a11y: RefCell::new(None),
             modifiers: Cell::new(0),
+            command_repeat: Cell::new(None),
             ime_cursor: Cell::new(None),
             ime_enabled: Cell::new(true),
             cursor: Cell::new(Cursor::Default),
@@ -837,6 +851,74 @@ fn object_text(object: &AnyObject) -> String {
     description.to_string()
 }
 
+fn command_input(
+    selector: &str,
+    live: Modifiers,
+    repeat: bool,
+    timestamp: Instant,
+) -> Option<InputEvent> {
+    if live.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META) {
+        return None;
+    }
+    let (code, mapped) = command_key(selector)?;
+    Some(InputEvent::Key {
+        code,
+        state: KeyState::Down,
+        repeat,
+        modifiers: mapped | live.intersection(Modifiers::SHIFT),
+        timestamp,
+    })
+}
+
+fn command_key(selector: &str) -> Option<(KeyCode, Modifiers)> {
+    let shift = Modifiers::SHIFT;
+    let word = Modifiers::ALT;
+    let command = Modifiers::META;
+    Some(match selector {
+        "moveLeft:" => (KeyCode::ArrowLeft, Modifiers::empty()),
+        "moveLeftAndModifySelection:" => (KeyCode::ArrowLeft, shift),
+        "moveWordLeft:" => (KeyCode::ArrowLeft, word),
+        "moveWordLeftAndModifySelection:" => (KeyCode::ArrowLeft, word | shift),
+        "moveToBeginningOfLine:" | "moveToLeftEndOfLine:" => (KeyCode::ArrowLeft, command),
+        "moveToBeginningOfLineAndModifySelection:" | "moveToLeftEndOfLineAndModifySelection:" => {
+            (KeyCode::ArrowLeft, command | shift)
+        }
+        "moveRight:" => (KeyCode::ArrowRight, Modifiers::empty()),
+        "moveRightAndModifySelection:" => (KeyCode::ArrowRight, shift),
+        "moveWordRight:" => (KeyCode::ArrowRight, word),
+        "moveWordRightAndModifySelection:" => (KeyCode::ArrowRight, word | shift),
+        "moveToEndOfLine:" | "moveToRightEndOfLine:" => (KeyCode::ArrowRight, command),
+        "moveToEndOfLineAndModifySelection:" | "moveToRightEndOfLineAndModifySelection:" => {
+            (KeyCode::ArrowRight, command | shift)
+        }
+        "moveUp:" => (KeyCode::ArrowUp, Modifiers::empty()),
+        "moveUpAndModifySelection:" => (KeyCode::ArrowUp, shift),
+        "moveToBeginningOfDocument:" => (KeyCode::ArrowUp, command),
+        "moveToBeginningOfDocumentAndModifySelection:" => (KeyCode::ArrowUp, command | shift),
+        "moveDown:" => (KeyCode::ArrowDown, Modifiers::empty()),
+        "moveDownAndModifySelection:" => (KeyCode::ArrowDown, shift),
+        "moveToEndOfDocument:" => (KeyCode::ArrowDown, command),
+        "moveToEndOfDocumentAndModifySelection:" => (KeyCode::ArrowDown, command | shift),
+        "pageUp:" | "scrollPageUp:" => (KeyCode::PageUp, Modifiers::empty()),
+        "pageDown:" | "scrollPageDown:" => (KeyCode::PageDown, Modifiers::empty()),
+        "scrollToBeginningOfDocument:" => (KeyCode::Home, Modifiers::empty()),
+        "scrollToEndOfDocument:" => (KeyCode::End, Modifiers::empty()),
+        "insertNewline:"
+        | "insertNewlineIgnoringFieldEditor:"
+        | "insertParagraphSeparator:"
+        | "insertLineBreak:" => (KeyCode::Enter, Modifiers::empty()),
+        "insertTab:" | "insertTabIgnoringFieldEditor:" => (KeyCode::Tab, Modifiers::empty()),
+        "insertBacktab:" => (KeyCode::Tab, shift),
+        "deleteBackward:" => (KeyCode::Backspace, Modifiers::empty()),
+        "deleteWordBackward:" => (KeyCode::Backspace, word),
+        "deleteForward:" => (KeyCode::Delete, Modifiers::empty()),
+        "deleteWordForward:" => (KeyCode::Delete, word),
+        "cancelOperation:" => (KeyCode::Escape, Modifiers::empty()),
+        "selectAll:" => (KeyCode::KeyA, command),
+        _ => return None,
+    })
+}
+
 fn key_code(code: u16) -> KeyCode {
     match code {
         0x00 => KeyCode::KeyA,
@@ -1001,12 +1083,14 @@ fn scroll_phase(event: &NSEvent) -> ScrollPhase {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use objc2::{AnyThread, msg_send, rc::Retained, runtime::AnyObject};
     use objc2_app_kit::NSUnderlineStyleAttributeName;
     use objc2_foundation::{NSMutableAttributedString, NSNumber, NSRange, NSString};
 
-    use super::{key_code, object_text};
-    use crate::event::KeyCode;
+    use super::{command_input, command_key, key_code, object_text};
+    use crate::event::{InputEvent, KeyCode, KeyState, Modifiers};
 
     fn as_any_object<T>(object: &T) -> &AnyObject {
         unsafe { &*(object as *const T).cast::<AnyObject>() }
@@ -1051,5 +1135,171 @@ mod tests {
         assert_eq!(key_code(0x38), KeyCode::ShiftLeft);
         assert_eq!(key_code(0x3C), KeyCode::ShiftRight);
         assert_eq!(key_code(0xFFFF), KeyCode::Unidentified(0xFFFF));
+    }
+
+    fn key_of(input: InputEvent) -> (KeyCode, Modifiers, KeyState, bool) {
+        match input {
+            InputEvent::Key {
+                code,
+                state,
+                repeat,
+                modifiers,
+                ..
+            } => (code, modifiers, state, repeat),
+            other => panic!("必须映射成 Key 事件：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ime_command_selectors_map_to_engine_keys() {
+        let empty = Modifiers::empty();
+        let shift = Modifiers::SHIFT;
+        let word = Modifiers::ALT;
+        let command = Modifiers::META;
+        let cases = [
+            ("moveLeft:", KeyCode::ArrowLeft, empty),
+            ("moveLeftAndModifySelection:", KeyCode::ArrowLeft, shift),
+            ("moveWordLeft:", KeyCode::ArrowLeft, word),
+            (
+                "moveWordLeftAndModifySelection:",
+                KeyCode::ArrowLeft,
+                word | shift,
+            ),
+            ("moveToBeginningOfLine:", KeyCode::ArrowLeft, command),
+            ("moveToLeftEndOfLine:", KeyCode::ArrowLeft, command),
+            (
+                "moveToBeginningOfLineAndModifySelection:",
+                KeyCode::ArrowLeft,
+                command | shift,
+            ),
+            ("moveRight:", KeyCode::ArrowRight, empty),
+            ("moveRightAndModifySelection:", KeyCode::ArrowRight, shift),
+            ("moveWordRight:", KeyCode::ArrowRight, word),
+            (
+                "moveWordRightAndModifySelection:",
+                KeyCode::ArrowRight,
+                word | shift,
+            ),
+            ("moveToEndOfLine:", KeyCode::ArrowRight, command),
+            ("moveToRightEndOfLine:", KeyCode::ArrowRight, command),
+            (
+                "moveToEndOfLineAndModifySelection:",
+                KeyCode::ArrowRight,
+                command | shift,
+            ),
+            (
+                "moveToRightEndOfLineAndModifySelection:",
+                KeyCode::ArrowRight,
+                command | shift,
+            ),
+            ("moveUp:", KeyCode::ArrowUp, empty),
+            ("moveUpAndModifySelection:", KeyCode::ArrowUp, shift),
+            ("moveToBeginningOfDocument:", KeyCode::ArrowUp, command),
+            (
+                "moveToBeginningOfDocumentAndModifySelection:",
+                KeyCode::ArrowUp,
+                command | shift,
+            ),
+            ("moveDown:", KeyCode::ArrowDown, empty),
+            ("moveDownAndModifySelection:", KeyCode::ArrowDown, shift),
+            ("moveToEndOfDocument:", KeyCode::ArrowDown, command),
+            (
+                "moveToEndOfDocumentAndModifySelection:",
+                KeyCode::ArrowDown,
+                command | shift,
+            ),
+            ("pageUp:", KeyCode::PageUp, empty),
+            ("pageDown:", KeyCode::PageDown, empty),
+            ("scrollPageUp:", KeyCode::PageUp, empty),
+            ("scrollPageDown:", KeyCode::PageDown, empty),
+            ("scrollToBeginningOfDocument:", KeyCode::Home, empty),
+            ("scrollToEndOfDocument:", KeyCode::End, empty),
+            ("insertNewline:", KeyCode::Enter, empty),
+            ("insertNewlineIgnoringFieldEditor:", KeyCode::Enter, empty),
+            ("insertParagraphSeparator:", KeyCode::Enter, empty),
+            ("insertLineBreak:", KeyCode::Enter, empty),
+            ("insertTab:", KeyCode::Tab, empty),
+            ("insertTabIgnoringFieldEditor:", KeyCode::Tab, empty),
+            ("insertBacktab:", KeyCode::Tab, shift),
+            ("deleteBackward:", KeyCode::Backspace, empty),
+            ("deleteWordBackward:", KeyCode::Backspace, word),
+            ("deleteForward:", KeyCode::Delete, empty),
+            ("deleteWordForward:", KeyCode::Delete, word),
+            ("cancelOperation:", KeyCode::Escape, empty),
+            ("selectAll:", KeyCode::KeyA, command),
+        ];
+        for (selector, code, modifiers) in cases {
+            assert_eq!(
+                command_key(selector),
+                Some((code, modifiers)),
+                "selector {selector} 的引擎按键映射"
+            );
+            let input = command_input(selector, Modifiers::empty(), false, Instant::now())
+                .unwrap_or_else(|| panic!("selector {selector} 必须投递引擎事件"));
+            assert_eq!(
+                key_of(input),
+                (code, modifiers, KeyState::Down, false),
+                "selector {selector} 必须投递一次按下事件"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_still_extends_a_plain_command_selection() {
+        let input = command_input("moveLeft:", Modifiers::SHIFT, false, Instant::now())
+            .expect("Shift+Left 必须映射");
+        assert_eq!(
+            key_of(input),
+            (KeyCode::ArrowLeft, Modifiers::SHIFT, KeyState::Down, false),
+            "selector 未区分选择扩展时，活动 Shift 必须补上"
+        );
+    }
+
+    #[test]
+    fn command_modifiers_keep_the_key_down_path_authoritative() {
+        for live in [
+            Modifiers::CONTROL,
+            Modifiers::ALT,
+            Modifiers::META,
+            Modifiers::CONTROL | Modifiers::ALT | Modifiers::META,
+            Modifiers::META | Modifiers::SHIFT,
+        ] {
+            assert!(
+                command_input("moveLeft:", live, false, Instant::now()).is_none(),
+                "带命令修饰键（{live:?}）时 keyDown 已投递物理按键，doCommand 不得重复投递"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_or_unsupported_selectors_are_not_forwarded() {
+        for selector in [
+            "insertText:",
+            "transpose:",
+            "yank:",
+            "complete:",
+            "deleteToBeginningOfLine:",
+            "deleteToEndOfLine:",
+            "moveToBeginningOfParagraph:",
+            "moveToEndOfParagraph:",
+            "",
+        ] {
+            assert!(
+                command_key(selector).is_none(),
+                "未映射的 selector {selector} 不得凭空产生按键"
+            );
+            assert!(command_input(selector, Modifiers::empty(), false, Instant::now()).is_none());
+        }
+    }
+
+    #[test]
+    fn auto_repeat_reaches_the_engine_for_held_commands() {
+        let input = command_input("deleteBackward:", Modifiers::empty(), true, Instant::now())
+            .expect("重复的 Backspace 必须映射");
+        assert_eq!(
+            key_of(input),
+            (KeyCode::Backspace, Modifiers::empty(), KeyState::Down, true),
+            "按住删除键时的自动重复必须被保留"
+        );
     }
 }
