@@ -457,7 +457,7 @@ mod tests {
             record::FrameRecord,
             snapshot::{SnapshotImage, gpu_guard},
         },
-        text::TextStylePatch,
+        text::{TextAlign, TextStylePatch},
         window::FrameIndex,
     };
 
@@ -3631,5 +3631,127 @@ mod tests {
             "clip 恢复后子节点像素必须重新绘制"
         );
         let _ = child;
+    }
+
+    #[test]
+    fn alignment_change_moves_glyph_pixels_without_reshaping_the_text() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "m4-01 alignment".into(),
+            size: crate::math::LogicalSize::new(px(320.0), px(96.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        backdrop(&mut app);
+        let window = app.window_id();
+        let node = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let root = tree.root();
+            let container = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(8.0))
+                        .size(px(240.0), px(48.0))
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("容器");
+            NodeBuilder::text(
+                "MMMM",
+                TextStylePatch {
+                    size: Some(px(32.0)),
+                    color: Some(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+                    alignment: Some(TextAlign::Left),
+                    ..TextStylePatch::default()
+                },
+            )
+            .style(StyleBuilder::new().size(px(240.0), px(48.0)).build())
+            .build(tree, container)
+            .expect("文本节点")
+        };
+        let _ = drain(&mut app);
+        let left = baseline(&app);
+        let region = text_region(&app, node);
+        let left_ink = ink_span(&left, region).expect("左对齐必须有字形像素");
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let mut content = tree.text_content(node).expect("文本内容").clone();
+            content.style = content.style.clone().with_alignment(TextAlign::Center);
+            tree.set_text_content(node, content);
+        }
+        app.app_mut()
+            .refresh_text(window)
+            .expect("窗口")
+            .expect("refresh");
+        app.app_mut()
+            .layout_text(window)
+            .expect("窗口")
+            .expect("layout");
+        app.app_mut().wake();
+        let _ = drain(&mut app);
+        let centered = baseline(&app);
+        let centered_ink = ink_span(&centered, region).expect("居中对齐必须有字形像素");
+        assert!(
+            centered_ink.0 > left_ink.0 + 20,
+            "居中后字形像素必须整体右移：left={left_ink:?} centered={centered_ink:?}"
+        );
+        assert!(
+            centered_ink.1 > left_ink.1 + 20,
+            "居中后字形右边界必须右移：left={left_ink:?} centered={centered_ink:?}"
+        );
+        let shifted = compare_pixels(&left, &centered, &[]);
+        assert!(shifted.span > 0, "alignment 变化必须产生像素差异");
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let mut content = tree.text_content(node).expect("文本内容").clone();
+            content.style = content.style.clone().with_alignment(TextAlign::Left);
+            tree.set_text_content(node, content);
+        }
+        app.app_mut()
+            .refresh_text(window)
+            .expect("窗口")
+            .expect("refresh");
+        app.app_mut()
+            .layout_text(window)
+            .expect("窗口")
+            .expect("layout");
+        app.app_mut().wake();
+        let _ = drain(&mut app);
+        let restored = baseline(&app);
+        let diff = compare_pixels(&left, &restored, &[]);
+        assert!(
+            diff.span <= 1,
+            "恢复左对齐必须回到原像素基线：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+    }
+
+    fn text_region(app: &TestApp, node: NodeId) -> DeviceRect {
+        let window = app.app().window(app.window_id()).expect("窗口");
+        let bounds = window.tree().get(node).expect("文本节点").layout().bounds;
+        window.device_pixel_ratio().to_covering_device_rect(bounds)
+    }
+
+    fn ink_span(image: &SnapshotImage, region: DeviceRect) -> Option<(u32, u32)> {
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let y0 = region.y0.value().max(0) as u32;
+        let y1 = (region.y1.value().max(0) as u32).min(image.height);
+        let x0 = region.x0.value().max(0) as u32;
+        let x1 = (region.x1.value().max(0) as u32).min(image.width);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let value = pixel(image, x, y);
+                if value[3] > 0 && value.iter().take(3).all(|channel| *channel < 200) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        (min_x != u32::MAX).then_some((min_x, max_x))
     }
 }

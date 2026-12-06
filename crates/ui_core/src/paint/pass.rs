@@ -3529,13 +3529,13 @@ struct EditDecorations {
 
 fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
     let editable = tree.editable(node)?;
-    let content = tree.text_content(node)?;
-    let shaped = tree.text_slot(node)?.layout().shaped();
+    let slot = tree.text_slot(node)?;
+    let shaped = slot.layout().shaped();
     if shaped.text() != editable.display_text() {
         return None;
     }
     let width = tree.text_layout_width(node)?;
-    let alignment = crate::text::ResolvedTextStyle::resolve(&content.style).alignment;
+    let alignment = slot.explicit_style().alignment;
     let selection = editable.selection();
     let selection_rects = if selection.is_collapsed() {
         Vec::new()
@@ -3552,7 +3552,7 @@ fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
         .flatten();
     let mut underlines = Vec::new();
     if let Some(ranges) = editable.composition_ranges() {
-        let font_size = crate::text::ResolvedTextStyle::resolve(&editable.spec().text_style).size;
+        let font_size = slot.explicit_style().size;
         for (index, range) in ranges.iter().enumerate() {
             let thickness = if index % 2 == 0 { px(1.0) } else { px(1.5) };
             underlines.extend(shaped.composition_underline_rects(

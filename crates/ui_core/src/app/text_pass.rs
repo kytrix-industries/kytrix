@@ -700,17 +700,31 @@ pub(crate) fn refresh_text(
             ShapeKey::new(&content, text.font_stack_version())
         };
         let resolved_style = crate::text::ResolvedTextStyle::new(&content.style, content.runs());
+        let content_width = tree.text_content_width(node);
+        let laid_width = if content_width > crate::math::LogicalPx::ZERO {
+            content_width
+        } else {
+            shaped.max_content_size().width
+        };
+        let expected_layout = LayoutKey::new(key, laid_width, &content.style.resolved());
         let unchanged = tree.text_slot(node).is_some_and(|slot| {
             slot.layout_key().shape() == key
                 && slot.dpi_epoch() == dpi_epoch
                 && std::sync::Arc::ptr_eq(&slot.layout().shaped, &shaped)
         });
         if unchanged {
-            if tree
+            let style_changed = tree
                 .text_slot(node)
-                .is_some_and(|slot| slot.explicit_style() != &resolved_style)
-            {
+                .is_some_and(|slot| slot.explicit_style() != &resolved_style);
+            let layout_changed = tree
+                .text_slot(node)
+                .is_some_and(|slot| slot.layout_key() != &expected_layout);
+            if style_changed {
                 tree.refresh_text_style(node, std::sync::Arc::new(resolved_style));
+            }
+            if layout_changed {
+                tree.mark_text_layout_dirty(node);
+                tree.mark_paint(node);
             }
             report.skipped += 1;
             continue;
@@ -721,18 +735,10 @@ pub(crate) fn refresh_text(
         } else {
             shaped.measure(known, available)
         };
-        let content_width = tree.text_content_width(node);
-        let laid_width = if content_width > crate::math::LogicalPx::ZERO {
-            content_width
-        } else {
-            shaped.max_content_size().width
-        };
-        let layout_key =
-            std::sync::Arc::new(LayoutKey::new(key, laid_width, &content.style.resolved()));
         tree.set_text_shaped(
             node,
             std::sync::Arc::clone(&shaped),
-            layout_key,
+            std::sync::Arc::new(expected_layout),
             std::sync::Arc::new(resolved_style),
             dpi_epoch,
             measured,
@@ -927,8 +933,15 @@ pub(crate) fn layout_text(
                     editable.set_placeholder_line(std::rc::Rc::new(emitted.line), width);
                 }
             }
+            let Some(layout_key) = tree
+                .text_slot(node)
+                .map(|slot| LayoutKey::new(slot.layout_key().shape(), width, &content_resolved))
+            else {
+                continue;
+            };
             let up_to_date = tree.text_slot(node).is_some_and(|slot| {
                 slot.laid()
+                    && slot.layout_key() == &layout_key
                     && slot.laid_width_bits() == width.value().to_bits()
                     && slot.generation() == generation
                     && slot.color_generation() == color_generation
@@ -938,12 +951,6 @@ pub(crate) fn layout_text(
                 reused += 1;
                 continue;
             }
-            let Some(layout_key) = tree
-                .text_slot(node)
-                .map(|slot| LayoutKey::new(slot.layout_key().shape(), width, &content_resolved))
-            else {
-                continue;
-            };
             let glyph_key = GlyphDataKey::new(layout_key, scale, content_resolved.size, 0);
             let cached = text_cache
                 .get_glyphs(&glyph_key)
@@ -960,7 +967,12 @@ pub(crate) fn layout_text(
                 });
                 if same_runs {
                     if let Some(slot) = tree.text_slot_mut(node) {
-                        slot.refresh_generation(width, generation, color_generation);
+                        slot.refresh_generation(
+                            std::sync::Arc::new(layout_key),
+                            width,
+                            generation,
+                            color_generation,
+                        );
                     }
                 } else {
                     let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
@@ -969,6 +981,7 @@ pub(crate) fn layout_text(
                     if let Some(slot) = tree.text_slot_mut(node) {
                         slot.reload_laid_layout(
                             std::sync::Arc::clone(&cached.layout),
+                            std::sync::Arc::new(layout_key),
                             runs,
                             std::sync::Arc::new(style),
                             width,
@@ -1035,6 +1048,7 @@ pub(crate) fn layout_text(
                 if let Some(slot) = tree.text_slot_mut(node) {
                     slot.mark_raster_pending(
                         std::sync::Arc::clone(&placeholder.layout),
+                        std::sync::Arc::new(layout_key),
                         runs,
                         std::sync::Arc::new(style),
                         width,
@@ -1089,6 +1103,7 @@ pub(crate) fn layout_text(
             if let Some(slot) = tree.text_slot_mut(node) {
                 slot.reload_laid_layout(
                     laid_layout,
+                    std::sync::Arc::new(layout_key),
                     runs,
                     std::sync::Arc::new(style),
                     width,

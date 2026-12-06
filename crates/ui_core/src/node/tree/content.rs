@@ -788,9 +788,17 @@ pub(crate) fn text_selection_rects(
             detail: SmolStr::new_static("text has not been shaped yet"),
         });
     };
+    if tree.text_dirty_pending(node) {
+        return Err(EngineError::TextShape {
+            node,
+            detail: SmolStr::new_static(
+                "text content/style changed since the last shape; wait for the text pass",
+            ),
+        });
+    }
     let shaped = slot.layout().shaped();
     let width = expected_layout_width(tree, shaped, node);
-    Ok(shaped.selection_rects(width, shaped.style().alignment, anchor, focus))
+    Ok(shaped.selection_rects(width, slot.explicit_style().alignment, anchor, focus))
 }
 
 pub(crate) fn text_caret_rect(
@@ -817,9 +825,17 @@ pub(crate) fn text_caret_rect(
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
+    if tree.text_dirty_pending(node) {
+        return Err(EngineError::TextShape {
+            node,
+            detail: SmolStr::new_static(
+                "text content/style changed since the last shape; wait for the text pass",
+            ),
+        });
+    }
     let text = content.text.as_str();
     if shaped.text() != text
-        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
+        || !shaped.same_shaping_inputs(slot.explicit_style())
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(EngineError::TextShape {
@@ -851,13 +867,13 @@ pub(crate) fn text_caret_rect(
         });
     }
 
-    let mut rect = shaped.caret_rect(expected_width, shaped.style().alignment, byte_index);
+    let mut rect = shaped.caret_rect(expected_width, slot.explicit_style().alignment, byte_index);
     if rect.size.width <= LogicalPx::ZERO {
         rect.size.width = px(1.0);
     }
     if rect.size.height <= LogicalPx::ZERO {
-        let style_size = shaped.style().size.max(px(1.0));
-        let line_height = shaped.style().line_height.unwrap_or(1.0).max(0.0);
+        let style_size = slot.explicit_style().size.max(px(1.0));
+        let line_height = slot.explicit_style().line_height.unwrap_or(1.0).max(0.0);
         rect.size.height = (style_size * line_height).max(px(1.0));
     }
     Ok(rect)
@@ -900,9 +916,10 @@ pub(crate) fn text_byte_index_at(
         return Err(EngineError::StaleNode { node });
     };
     let shaped = slot.layout().shaped();
-    if !slot.laid()
+    if tree.text_dirty_pending(node)
+        || !slot.laid()
         || shaped.text() != content.text.as_str()
-        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
+        || !shaped.same_shaping_inputs(slot.explicit_style())
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(EngineError::StaleNode { node });
@@ -911,7 +928,7 @@ pub(crate) fn text_byte_index_at(
     if slot.laid_width_bits() != width.value().to_bits() {
         return Err(EngineError::StaleNode { node });
     }
-    Ok(shaped.byte_index_at(width, shaped.style().alignment, local_point))
+    Ok(shaped.byte_index_at(width, slot.explicit_style().alignment, local_point))
 }
 
 pub(crate) fn invalidate_text_line(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -2284,6 +2301,7 @@ impl TextSlot {
     pub(crate) fn reload_laid_layout(
         &mut self,
         layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         runs: SmallVec<[crate::text::RunHeader; 1]>,
         explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         laid_width: LogicalPx,
@@ -2291,6 +2309,7 @@ impl TextSlot {
         color_generation: u32,
     ) {
         self.layout = layout;
+        self.layout_key = layout_key;
         self.runs = runs;
         self.explicit_style = explicit_style;
         self.laid_width_bits = laid_width.value().to_bits();
@@ -2301,10 +2320,12 @@ impl TextSlot {
 
     pub(crate) fn refresh_generation(
         &mut self,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         laid_width: LogicalPx,
         generation: u32,
         color_generation: u32,
     ) {
+        self.layout_key = layout_key;
         self.laid_width_bits = laid_width.value().to_bits();
         self.generation = generation;
         self.color_generation = color_generation;
@@ -2314,6 +2335,7 @@ impl TextSlot {
     pub(crate) fn mark_raster_pending(
         &mut self,
         layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         runs: SmallVec<[crate::text::RunHeader; 1]>,
         explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         laid_width: LogicalPx,
@@ -2321,6 +2343,7 @@ impl TextSlot {
         color_generation: u32,
     ) {
         self.layout = layout;
+        self.layout_key = layout_key;
         self.runs = runs;
         self.explicit_style = explicit_style;
         self.laid_width_bits = laid_width.value().to_bits();

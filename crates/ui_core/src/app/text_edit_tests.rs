@@ -7654,3 +7654,76 @@ fn break_word_multiline_keeps_latin_words_whole() {
         }
     }
 }
+
+#[cfg(feature = "test-support")]
+#[test]
+fn inherited_font_size_drives_ime_composition_geometry() {
+    use crate::{
+        paint::color::ColorResolver,
+        test_support::{app::TestApp, record::PrimitiveKind},
+    };
+
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    {
+        let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+        let root = tree.root();
+        let _ = tree.set_style_patch_for_test(
+            root,
+            StylePatch {
+                text: TextStylePatch {
+                    size: Some(px(20.0)),
+                    ..TextStylePatch::default()
+                },
+                ..StylePatch::default()
+            },
+        );
+    }
+    let composition_color = solid_color(0.0, 0.8, 0.0, 1.0);
+    let caret_color = solid_color(1.0, 0.0, 0.0, 1.0);
+    let mut editable = spec(TextStylePatch::default(), false);
+    editable.composition_color = composition_color;
+    editable.caret_color = caret_color;
+    let node = test_editable_offset_child(&mut app, editable, 200.0, "abcd");
+    assert!(app.app_mut().set_focus(window, Some(node)));
+    app.drain().expect("聚焦帧");
+    crate::text_edit::set_selection(app.app_mut(), window, node, 2, 2).expect("光标");
+    assert!(preedit(
+        app.app_mut(),
+        window,
+        "ni",
+        Some(2),
+        smallvec::smallvec![0..1, 1..2],
+        None,
+    ));
+    app.drain().expect("组合帧");
+
+    let metrics = app.app().text_edit_metrics(window, node).expect("度量");
+    assert!(
+        metrics.line_height > px(20.0),
+        "继承字号 20 的行高必须大于 20（实际 {:?}）",
+        metrics.line_height
+    );
+    let origin = node_origin(app.app(), window, node);
+    let baseline = metrics.first_baseline.expect("首行基线");
+    let quads = node_quads(&app, node);
+    let kinds = chunk_kinds(&app, node);
+    assert_eq!(
+        kinds,
+        vec![
+            PrimitiveKind::GlyphRun,
+            PrimitiveKind::Quad,
+            PrimitiveKind::Quad,
+            PrimitiveKind::Quad
+        ]
+    );
+    for (index, quad) in quads[..2].iter().enumerate() {
+        assert_eq!(quad.fill, ColorResolver.resolve(composition_color));
+        assert!(
+            (quad.bounds.origin.y - (origin.y + baseline + px(2.0))).abs() <= px(0.5),
+            "clause {index} 下划线 y 必须用生效字号 20（+0.10*20=2px）：{:?} vs {origin:?}+{baseline}",
+            quad.bounds
+        );
+    }
+    assert_eq!(quads[2].fill, ColorResolver.resolve(caret_color));
+}

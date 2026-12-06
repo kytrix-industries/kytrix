@@ -827,6 +827,7 @@ impl ShapedText {
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
+    #[cfg(test)]
     pub(crate) fn style(&self) -> &ResolvedTextStyle {
         &self.style
     }

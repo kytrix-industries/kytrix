@@ -472,4 +472,82 @@ mod tests {
         }
         println!("E14 style resolve: {stats:?}");
     }
+
+    #[test]
+    fn inherited_font_size_drives_caret_hit_and_selection_geometry() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let text = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            let container = NodeBuilder::boxed()
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .size(px(400.0), px(200.0))
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("container");
+            NodeBuilder::text("Wide text", TextStylePatch::default())
+                .build(tree, container)
+                .expect("text")
+        };
+        app.drain().expect("warm frame");
+        let small = text_width(&app, text);
+
+        set_root_patch(
+            &mut app,
+            window,
+            StylePatch {
+                text: TextStylePatch {
+                    size: Some(px(20.0)),
+                    ..TextStylePatch::default()
+                },
+                ..StylePatch::default()
+            },
+        );
+        app.drain().expect("inherited size frame");
+        let large = text_width(&app, text);
+        assert!(
+            large > small * 1.3,
+            "继承字号 14→20 后文本宽度必须变宽：{small} → {large}"
+        );
+
+        let tree = app.app().window(window).expect("window").tree();
+        assert_eq!(
+            tree.text_slot(text)
+                .expect("text slot")
+                .explicit_style()
+                .size,
+            px(20.0),
+            "生效样式必须记录祖先字号"
+        );
+        let caret0 = tree
+            .text_caret_rect(text, 0)
+            .expect("祖先字号下 caret 必须可查询（不得因原始样式校验而失败）");
+        let caret4 = tree.text_caret_rect(text, 4).expect("caret4");
+        assert!(
+            caret4.origin.x > caret0.origin.x + px(5.0),
+            "生效字号下的字符 advance 必须变宽：{caret0:?} vs {caret4:?}"
+        );
+        assert!(caret0.size.height >= px(16.0), "{caret0:?}");
+        let hit = tree
+            .text_byte_index_at(
+                text,
+                crate::math::LogicalPoint::new(
+                    caret0.origin.x + px(1.0),
+                    caret0.origin.y + px(1.0),
+                ),
+            )
+            .expect("祖先字号下命中必须可查询");
+        assert_eq!(hit, 0);
+        let selection = tree
+            .text_selection_rects(text, 0, 4)
+            .expect("祖先字号下选区必须可查询");
+        assert!(!selection.is_empty());
+        assert!(selection[0].size.width > px(0.0), "{selection:?}");
+    }
 }

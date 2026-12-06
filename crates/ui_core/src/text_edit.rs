@@ -2173,7 +2173,7 @@ pub(crate) fn metrics(
         return Err(layout_error(node));
     };
     let shaped = slot.layout().shaped();
-    let metrics = shaped.line_metrics(width, shaped.style().alignment);
+    let metrics = shaped.line_metrics(width, slot.explicit_style().alignment);
     Ok(TextEditMetrics {
         line_height: metrics.line_height,
         first_baseline: metrics.first_baseline,
@@ -2958,18 +2958,14 @@ fn with_editable_layout<R>(
     let editable = tree
         .editable(node)
         .ok_or(EngineError::TextEditNotAvailable { node })?;
-    let shaped = tree
-        .text_slot(node)
-        .ok_or_else(|| layout_error(node))?
-        .layout()
-        .shaped();
+    let slot = tree.text_slot(node).ok_or_else(|| layout_error(node))?;
+    let shaped = slot.layout().shaped();
+    let alignment = slot.explicit_style().alignment;
     let width = tree
         .text_layout_width(node)
         .ok_or_else(|| layout_error(node))?;
     shaped
-        .with_broken_layout(width, shaped.style().alignment, |layout| {
-            body(editable, layout)
-        })
+        .with_broken_layout(width, alignment, |layout| body(editable, layout))
         .ok_or_else(|| EngineError::TextEditLayout {
             node,
             detail: SmolStr::new_static("editable text has no parley layout"),
@@ -2991,7 +2987,7 @@ fn layout_matches(app: &App, window: WindowId, node: NodeId) -> Result<bool, Eng
     let shaped = slot.layout().shaped();
     Ok(shaped.text() == editable.display_text()
         && tree.text_content(node).is_some_and(|content| {
-            shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
+            shaped.same_shaping_inputs(slot.explicit_style())
                 && shaped.inline_boxes() == content.inline_boxes.as_ref()
         }))
 }
@@ -3132,7 +3128,7 @@ fn ready_layout_width(tree: &NodeTree, node: NodeId) -> Result<LogicalPx, Engine
     };
     let shaped = slot.layout().shaped();
     if shaped.text() != content.text.as_str()
-        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
+        || !shaped.same_shaping_inputs(slot.explicit_style())
         || shaped.inline_boxes() != content.inline_boxes.as_ref()
     {
         return Err(layout_error(node));

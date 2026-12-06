@@ -2174,3 +2174,160 @@ fn ime_cursor_area_includes_ancestor_popup_transform_offsets() {
     assert_eq!(shifted.origin.x, base.origin.x);
     assert_eq!(shifted.size, base.size);
 }
+
+#[test]
+fn alignment_only_change_relayouts_only_the_changed_node() {
+    let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
+    let (changed, sibling) = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        let changed = NodeBuilder::text(
+            "hello world",
+            crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Left),
+        )
+        .style(text_style(Some(120.0)))
+        .build(w.tree_mut(), root)
+        .expect("变更节点");
+        let sibling = NodeBuilder::text(
+            "hello world",
+            crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Left),
+        )
+        .style(text_style(Some(120.0)))
+        .build(w.tree_mut(), root)
+        .expect("sibling");
+        (changed, sibling)
+    };
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    let initial = text_layout(&mut app, window);
+    assert_eq!(
+        initial.laid + initial.reused,
+        2,
+        "前置：两个节点都必须完成一次布局"
+    );
+    let sibling_layout = std::sync::Arc::clone(
+        &app.window(window)
+            .expect("窗口存在")
+            .tree()
+            .text_slot(sibling)
+            .expect("sibling slot")
+            .layout,
+    );
+
+    set_text(
+        &mut app,
+        window,
+        changed,
+        "hello world",
+        crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Center),
+    );
+    let pass = refresh(&mut app, window);
+    assert_eq!(pass.shaped, 0, "alignment 不进 ShapeKey，必须复用 shaped");
+    assert_eq!(pass.skipped, 1);
+    let laid = text_layout(&mut app, window);
+    assert_eq!(laid.laid, 1, "alignment-only 必须只重排变更节点");
+
+    let tree = app.window(window).expect("窗口存在").tree();
+    assert!(
+        std::sync::Arc::ptr_eq(
+            &sibling_layout,
+            &tree.text_slot(sibling).expect("sibling").layout
+        ),
+        "未变更节点的已排好行必须原样保留"
+    );
+    let centered = tree.text_caret_rect(changed, 0).expect("居中 caret");
+    let left = tree.text_caret_rect(sibling, 0).expect("左对齐 caret");
+    assert!(
+        centered.origin.x > left.origin.x + px(10.0),
+        "居中节点的 caret 必须相对左对齐右移：{centered:?} vs {left:?}"
+    );
+    assert_eq!(
+        tree.text_byte_index_at(
+            changed,
+            crate::math::LogicalPoint::new(
+                centered.origin.x + px(1.0),
+                centered.origin.y + px(1.0)
+            )
+        )
+        .expect("居中命中"),
+        0
+    );
+}
+
+#[test]
+fn marking_text_dirty_with_the_same_alignment_reuses_the_layout() {
+    let (_rt, mut app, window, _node) = text_app("hello", Some(120.0));
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    assert_eq!(text_layout(&mut app, window).laid, 1);
+
+    app.window_mut(window)
+        .expect("窗口存在")
+        .tree_mut()
+        .mark_all_text_dirty();
+    let pass = refresh(&mut app, window);
+    assert_eq!(pass.shaped, 0);
+    assert_eq!(pass.skipped, 1);
+    let laid = text_layout(&mut app, window);
+    assert_eq!(laid.laid, 0, "同值 alignment update 不得重排");
+    assert_eq!(laid.reused, 1);
+}
+
+#[test]
+fn shared_shaped_run_keeps_each_nodes_alignment_geometry() {
+    let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
+    let (left, centered) = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        let left = NodeBuilder::text(
+            "hello",
+            crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Left),
+        )
+        .style(text_style(Some(200.0)))
+        .build(w.tree_mut(), root)
+        .expect("左对齐节点");
+        let centered = NodeBuilder::text(
+            "hello",
+            crate::text::TextStylePatch::new(px(16.0))
+                .with_alignment(crate::text::TextAlign::Center),
+        )
+        .style(text_style(Some(200.0)))
+        .build(w.tree_mut(), root)
+        .expect("居中节点");
+        (left, centered)
+    };
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    text_layout(&mut app, window);
+
+    let tree = app.window(window).expect("窗口存在").tree();
+    assert!(
+        std::sync::Arc::ptr_eq(
+            &tree.text_slot(left).expect("左 slot").layout().shaped,
+            &tree.text_slot(centered).expect("中 slot").layout().shaped
+        ),
+        "前置：alignment 不进 ShapeKey，两个节点必须共享同一 shaped 快照"
+    );
+    let left_caret = tree.text_caret_rect(left, 0).expect("左 caret");
+    let centered_caret = tree.text_caret_rect(centered, 0).expect("中 caret");
+    assert!(
+        centered_caret.origin.x > left_caret.origin.x + px(20.0),
+        "共享 run 必须按每个节点自己的 alignment 取几何：{left_caret:?} vs {centered_caret:?}"
+    );
+    let left_selection = tree.text_selection_rects(left, 0, 2).expect("左选区");
+    let centered_selection = tree.text_selection_rects(centered, 0, 2).expect("中选区");
+    assert!(left_selection[0].origin.x < centered_selection[0].origin.x);
+    assert_eq!(
+        tree.text_byte_index_at(
+            centered,
+            crate::math::LogicalPoint::new(
+                centered_caret.origin.x + px(1.0),
+                centered_caret.origin.y + px(1.0)
+            )
+        )
+        .expect("中 hit"),
+        0
+    );
+}

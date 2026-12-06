@@ -2460,7 +2460,7 @@ mod p11_fix_tests {
         node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
         paint::{
             color::Color,
-            style::{Clip, PaintSpec, Style},
+            style::{Clip, PaintSpec, Style, StylePatch},
             style_builder::StyleBuilder,
         },
         text::{TextAlign, TextDirection, TextStylePatch},
@@ -3564,6 +3564,109 @@ mod p11_fix_tests {
         assert_eq!(
             wakes, 0,
             "无 AT/无捕获时 a11y 绝不能唤醒泵（RE-05：否则单核 100% 忙等）"
+        );
+    }
+
+    #[test]
+    fn text_run_metrics_use_each_runs_own_alignment_with_an_inherited_size() {
+        let mut app = TestApp::new();
+        app.enable_a11y_capture();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let _ = tree.set_style_patch_for_test(
+                root,
+                StylePatch {
+                    text: TextStylePatch {
+                        size: Some(px(20.0)),
+                        ..TextStylePatch::default()
+                    },
+                    ..StylePatch::default()
+                },
+            );
+        }
+        let build_run = |app: &mut TestApp, top: f32, alignment: TextAlign, id: &'static str| {
+            let window = app.window_id();
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let input = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(top))
+                        .size(px(240.0), px(24.0))
+                        .build(),
+                )
+                .a11y(A11yOverride {
+                    role: Some(A11yRole::TextInput),
+                    label: Some(SmolStr::new_static("输入")),
+                    ..A11yOverride::default()
+                })
+                .build(tree, root)
+                .expect("input");
+            NodeBuilder::text(
+                "abc",
+                TextStylePatch {
+                    alignment: Some(alignment),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(160.0), px(24.0)))
+            .id(id)
+            .build(tree, input)
+            .expect("text run")
+        };
+        let left = build_run(&mut app, 0.0, TextAlign::Left, "left");
+        let centered = build_run(&mut app, 40.0, TextAlign::Center, "center");
+        let _ = app.drain().expect("frame");
+        app.assert_a11y_contract();
+
+        let tree = app.app().window(window).expect("window").tree();
+        assert!(
+            std::sync::Arc::ptr_eq(
+                &tree.text_slot(left).expect("left slot").layout().shaped,
+                &tree
+                    .text_slot(centered)
+                    .expect("center slot")
+                    .layout()
+                    .shaped
+            ),
+            "前置：alignment 不进 ShapeKey，两个 text run 必须共享 shaped 快照"
+        );
+        assert_eq!(
+            tree.text_slot(left)
+                .expect("left slot")
+                .explicit_style()
+                .size,
+            px(20.0),
+            "前置：字号必须来自祖先继承"
+        );
+
+        let snapshot = app.a11y().expect("a11y delivery");
+        let left_record = snapshot.node_for(left).expect("left record");
+        let centered_record = snapshot.node_for(centered).expect("center record");
+        assert_eq!(left_record.role, A11yRole::TextRun);
+        assert_eq!(
+            left_record.character_lengths,
+            centered_record.character_lengths
+        );
+        assert!(
+            left_record
+                .character_widths
+                .iter()
+                .all(|width| *width > 0.0)
+        );
+        let shift = centered_record.character_positions[0] - left_record.character_positions[0];
+        assert!(
+            shift > 10.0,
+            "共享 run 的 a11y 位置必须按每个节点自己的 alignment 计算：left={:?} center={:?}",
+            left_record.character_positions,
+            centered_record.character_positions
+        );
+        assert_eq!(
+            left_record.character_widths, centered_record.character_widths,
+            "同字号同文本的 advance 必须一致"
         );
     }
 }
